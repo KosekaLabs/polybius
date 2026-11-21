@@ -85,6 +85,12 @@ const POSTS_WINDOW: Duration = Duration::from_secs(60);
 /// How many messages `read` gives when not told, and at most.
 const READ_DEFAULT: i64 = 50;
 const READ_MAX: i64 = 200;
+/// How many messages `search` gives, unless asked, and at most; the most words it looks for; and the longest text it
+/// shows of each message (the rest is read with `read`).
+const SEARCH_DEFAULT: i64 = 20;
+const SEARCH_MAX: i64 = 50;
+const SEARCH_WORDS: usize = 8;
+const SEARCH_TEXT: usize = 600;
 
 /// Whom a piece of work is for: who asked it (with whose rights it works), and the agent, with its own folders (where
 /// it may attach files from), and the place it works in.
@@ -445,7 +451,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          person or agent, is a party, with a role: a head (who runs the workspace), a member or an agent; in a channel, \
          its leads run it. `parties` and `channels` say who is where, and which repositories each may have changed; \
          `read` reads your direct conversation with a party, or a channel you are in (with `new` true, only what is \
-         new there since you last read it, as a notice gives you to). You write as people do, through a draft the \
+         new there since you last read it, as a notice gives you to), and `search` finds the messages holding given \
+         words in any of them (voice messages' transcripts too). You write as people do, through a draft the \
          others see live as you write it: `draft` sets your draft in a place (to a party, in your direct conversation \
          with them, opened if needed; or in a channel), or adds to it with `append`; `attach` adds a file from your own \
          folders (your copies, your inbox, your home) to it; `send` posts it, with its files. {answer} `post` writes a \
@@ -548,6 +555,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "parties" => parties(state, caller).await,
         "channels" => channels(state, caller).await,
         "read" => read(state, caller, arguments).await,
+        "search" => search(state, caller, arguments).await,
         "post" => post(state, caller, calls, arguments).await,
         "draft" => drafting::draft(state, caller, calls, arguments).await,
         "attach" => drafting::attach(state, caller, calls, arguments).await,
@@ -1047,6 +1055,86 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
     Ok(answer)
 }
 
+/// `search`: the messages holding every word asked for (in their text, or a voice message's transcript), in one
+/// conversation (`in`, as `read` takes it) or in every one the agent is in, newest first, each with where it is (and
+/// its thread) for `read` to take it from there. It marks nothing read.
+async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let text = arguments["text"].as_str().unwrap_or_default();
+    let words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+    if words.is_empty() {
+        return Err("Say what to look for in `text`.".into());
+    }
+    if words.len() > SEARCH_WORDS {
+        return Err(format!("Look for {SEARCH_WORDS} words at most."));
+    }
+    let limit = arguments["limit"].as_i64().unwrap_or(SEARCH_DEFAULT).clamp(1, SEARCH_MAX);
+    let before = id_in(arguments, "before")?.unwrap_or(Id::MAX);
+    let agent = caller.agent.id;
+    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    // Where it looks, each with how `read` names it.
+    let places: Vec<(Channel, String)> = match arguments["in"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(place) => match readable(state, caller, place).await? {
+            (Some(channel), said) => vec![(channel, said)],
+            (None, said) => return Ok(json!({ "in": said, "messages": [], "older": false })),
+        },
+        None => crate::chat::conversations_of(&state.db, agent)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|c| {
+                let said = place_named(&c, agent, &users);
+                (c, said)
+            })
+            .collect(),
+    };
+    let ids: Vec<Id> = places.iter().map(|(c, _)| c.id).collect();
+    let mut found = crate::chat::search_ids(&state.db, &ids, &words, before, limit + 1).await.map_err(failed)?;
+    let older = found.len() as i64 > limit;
+    found.truncate(limit as usize);
+    let mut messages = crate::chat::messages_by_ids(&state.db, &found).await.map_err(failed)?;
+    messages.sort_by_key(|m| std::cmp::Reverse(m.id));
+    let shown: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let mut shown = message(m, &users, None);
+            if let Some((_, said)) = places.iter().find(|(c, _)| c.id == m.channel_id) {
+                shown["in"] = json!(said);
+            }
+            if let Some(root) = m.thread_root {
+                shown["thread"] = json!(root);
+            }
+            if let Some(text) = shown["text"].as_str().filter(|t| t.chars().count() > SEARCH_TEXT) {
+                let cut: String = text.chars().take(SEARCH_TEXT).collect();
+                shown["text"] = json!(format!("{cut}…"));
+                shown["cut"] = Value::Bool(true);
+            }
+            shown
+        })
+        .collect();
+    let mut answer = json!({ "text": text, "messages": shown, "older": older });
+    if let [(_, said)] = places.as_slice()
+        && arguments["in"].is_string()
+    {
+        answer["in"] = json!(said);
+    }
+    if shown.is_empty() {
+        answer["note"] = json!("No message holds all those words there.");
+    } else if older {
+        let last = found.last().copied().unwrap_or_default();
+        answer["note"] = json!(format!("There are older ones: ask again with `before` {last}."));
+    }
+    Ok(answer)
+}
+
+/// How `read` names a conversation the agent is in: `#channel`, or `@party` for its direct conversation with them.
+fn place_named(channel: &Channel, agent: Id, users: &[User]) -> String {
+    if channel.kind == ChannelKind::Channel {
+        return format!("#{}", channel.name);
+    }
+    let other = channel.members.iter().find(|id| **id != agent).copied().unwrap_or(agent);
+    users.iter().find(|u| u.id == other).map_or_else(|| format!("#{}", channel.id), |u| format!("@{}", u.username))
+}
+
 /// A message the agent had read and was edited `count` times since, as `read` shows it (`shown`: as it shows a message):
 /// who wrote it and when, how many times it was edited, and how to see what changed, without its text again.
 fn edited_since(shown: &Value, id: Id, count: i64) -> Value {
@@ -1268,6 +1356,25 @@ fn workspace_listing() -> Value {
                         were edited since, too, not only how many times they were edited." },
                 },
                 "required": ["from"],
+            },
+        },
+        {
+            "name": "search",
+            "description": "Finds the messages holding every word you give (in their text, or a voice message's \
+                transcript; letters' case aside), in one conversation you may read (`in`, as with `read`) or in every \
+                conversation and channel you are in, newest first. Each comes as `read` shows it, with where it is \
+                (`in`) and its thread, if it is in one: `read` takes it from there (with `before` its id plus one, or \
+                `thread`). Marks nothing read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "The words to find, all of them, anywhere in a message \
+                        (8 at most): `release day`, `Ada passkey`." },
+                    "in": { "type": "string", "description": format!("Where to look, if in one place only: {place}.") },
+                    "limit": { "type": "integer", "description": "How many messages, 20 if not given, at most 50." },
+                    "before": { "type": "integer", "description": "Only messages older than this message id, to page back." },
+                },
+                "required": ["text"],
             },
         },
         {
@@ -1886,6 +1993,7 @@ pub(crate) mod tests {
                 "parties",
                 "channels",
                 "read",
+                "search",
                 "post",
                 "draft",
                 "attach",
@@ -1928,18 +2036,18 @@ pub(crate) mod tests {
                 "browser_share"
             ]
         );
-        assert_eq!(listed["tools"][22]["inputSchema"]["required"], json!(["message"]));
-        assert_eq!(listed["tools"][13]["inputSchema"]["required"], json!(["party"]));
+        assert_eq!(listed["tools"][23]["inputSchema"]["required"], json!(["message"]));
         assert_eq!(listed["tools"][14]["inputSchema"]["required"], json!(["party"]));
+        assert_eq!(listed["tools"][15]["inputSchema"]["required"], json!(["party"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[43..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[44..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[46..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[47..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -1958,15 +2066,16 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][45]["inputSchema"]["required"], json!(["command"]));
-        assert_eq!(listed["tools"][26]["inputSchema"]["required"], json!(["command", "for"]));
-        assert_eq!(listed["tools"][28]["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(with["tools"][46]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["command", "for"]));
+        assert_eq!(listed["tools"][29]["inputSchema"]["required"], json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
-        assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
-        assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to"]));
-        assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["to", "text"]));
+        assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to", "path"]));
+        assert_eq!(listed["tools"][7]["inputSchema"]["required"], json!(["to"]));
+        assert_eq!(listed["tools"][4]["inputSchema"]["required"], json!(["to", "text"]));
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
+        assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["text"]));
         let (name, config) = server_with(false, Offered::Workspace);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
@@ -2259,6 +2368,59 @@ pub(crate) mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
+    #[tokio::test]
+    async fn search_finds_every_word_where_the_agent_is() {
+        let (state, data, users) = workspace("search").await;
+        let calls = Calls::default();
+        let bo = caller(&users, 1);
+        let search = async |arguments: Value| call(&state, &bo, &calls, "search", &arguments).await;
+        let texts = |got: &Value| -> Vec<String> {
+            got["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect()
+        };
+        assert!(search(json!({ "text": "  " })).await.unwrap_err().contains("`text`"));
+        // In a channel it is in, case aside; a reply with its thread.
+        let got = search(json!({ "text": "LUNCH" })).await.unwrap();
+        assert_eq!((texts(&got), got["messages"][0]["in"].as_str()), (vec!["Lunch?".to_owned()], Some("#team")));
+        let got = search(json!({ "text": "yes" })).await.unwrap();
+        assert_eq!((got["messages"][0]["in"].as_str(), got["messages"][0]["thread"].as_i64()), (Some("#team"), Some(1)));
+        // Never where it is not.
+        assert_eq!(texts(&search(json!({ "text": "between" })).await.unwrap()), Vec::<String>::new());
+        // Its direct conversations too, newest first; every word, anywhere in the message.
+        call(&state, &bo, &calls, "post", &json!({ "to": "@cy", "text": "From Bo: is lunch at noon?" })).await.unwrap();
+        let got = search(json!({ "text": "lunch" })).await.unwrap();
+        assert_eq!(texts(&got), ["From Bo: is lunch at noon?", "Lunch?"]);
+        assert_eq!(got["messages"][0]["in"], "@cy");
+        assert_eq!(texts(&search(json!({ "text": "noon lunch" })).await.unwrap()), ["From Bo: is lunch at noon?"]);
+        // In one place; never one it is not in.
+        let got = search(json!({ "text": "lunch", "in": "#team" })).await.unwrap();
+        assert_eq!((texts(&got), got["in"].as_str()), (vec!["Lunch?".to_owned()], Some("#team")));
+        assert!(search(json!({ "text": "lunch", "in": "#design" })).await.unwrap_err().contains("not in #design"));
+        // Paged back.
+        let got = search(json!({ "text": "lunch", "limit": 1 })).await.unwrap();
+        assert_eq!(got["older"], true);
+        let last = got["messages"][0]["id"].as_i64().unwrap();
+        assert!(got["note"].as_str().unwrap().contains(&format!("`before` {last}")));
+        let got = search(json!({ "text": "lunch", "before": last })).await.unwrap();
+        assert_eq!((texts(&got), got["older"].as_bool()), (vec!["Lunch?".to_owned()], Some(false)));
+        // A voice message, by its transcript; and it marks nothing read.
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
+                 VALUES (1, 2, 'voice.webm', 'audio/webm', 10, 'voice', 3000, 'Pizza on Friday', 0)",
+                (),
+            )
+            .await
+            .unwrap();
+        let got = search(json!({ "text": "pizza friday" })).await.unwrap();
+        assert_eq!(got["messages"][0]["id"], 1);
+        assert!(crate::reads::marks(&state.db, 4).await.unwrap().is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[tokio::test]
     async fn read_gives_what_is_new_once_with_its_files_in_place() {
         use polybius_protocol::marks::mark;

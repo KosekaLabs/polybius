@@ -164,6 +164,11 @@ pub async fn all_channels(db: &Db) -> ApiResult<Vec<Channel>> {
     channels_where(db, "c.kind = 'channel' AND c.archived_at IS NULL", ()).await
 }
 
+/// The conversations `user` is in, channels (archived ones aside) and direct conversations alike.
+pub async fn conversations_of(db: &Db, user: Id) -> ApiResult<Vec<Channel>> {
+    channels_where(db, "c.archived_at IS NULL AND c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [user]).await
+}
+
 /// The channels the admin archived, by name.
 pub async fn archived_channels(db: &Db) -> ApiResult<Vec<Channel>> {
     channels_where(db, "c.kind = 'channel' AND c.archived_at IS NOT NULL", ()).await
@@ -1367,6 +1372,45 @@ pub async fn messages_by_ids(db: &Db, ids: &[Id]) -> ApiResult<Vec<Message>> {
     };
     complete(db, &mut messages).await?;
     Ok(messages)
+}
+
+/// The messages of the conversations `channels` holding every one of `words` (in their text, or a voice message's
+/// transcript; letters' case aside), older than `before`: their ids, newest first, `limit` at most.
+pub async fn search_ids(db: &Db, channels: &[Id], words: &[String], before: Id, limit: i64) -> ApiResult<Vec<Id>> {
+    if channels.is_empty() || words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut params: Vec<turso::Value> = channels.iter().map(|id| turso::Value::Integer(*id)).collect();
+    let places: Vec<String> = (1..=channels.len()).map(|n| format!("?{n}")).collect();
+    let places = places.join(", ");
+    let mut found = String::new();
+    for word in words {
+        params.push(turso::Value::Text(word.to_lowercase()));
+        let n = params.len();
+        found.push_str(&format!(
+            " AND (instr(lower(m.body), ?{n}) > 0 OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id \
+             AND instr(lower(coalesce(a.transcript, '')), ?{n}) > 0))"
+        ));
+    }
+    params.push(turso::Value::Integer(before));
+    let before_at = params.len();
+    params.push(turso::Value::Integer(limit.clamp(1, MAX_PAGE)));
+    let limit_at = params.len();
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT m.id FROM messages m WHERE m.channel_id IN ({places}){found} AND m.id < ?{before_at}
+                 ORDER BY m.id DESC LIMIT ?{limit_at}"
+            ),
+            turso::params_from_iter(params),
+        )
+        .await?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ids.push(row.get::<Id>(0)?);
+    }
+    Ok(ids)
 }
 
 /// A thread's messages, its first message then the replies, oldest first (for the agents).
