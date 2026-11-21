@@ -12,8 +12,8 @@
 //
 // One layout per language (QWERTY for English, AZERTY for French: the interface's language, unless the settings choose
 // one), under a row of digits that is always there. Three sections, the letters, the symbols and the emoji, share the
-// bottom row, whose five keys never move: the key to the symbols in the bottom-left corner, tab, the space bar in the
-// middle, new line, and the key to the emoji in the bottom-right corner; each leads back where it came from at a second
+// bottom row, whose six keys never move: the key to the symbols in the bottom-left corner, a comma and a full stop (in
+// tab's place, in the "suggestions" preview), the space bar in the middle, new line, and the key to the emoji in the bottom-right corner; each leads back where it came from at a second
 // tap. Right above the symbols' key, Shift; right above the emoji's, delete. Every character's key is the same size.
 //
 // In the symbols and the emoji, the two rows under the digits are a strip that a finger slides sideways, both rows
@@ -277,9 +277,11 @@ function rowsOf(layout, layer, favourites = null) {
 		[{kind: "shift", w: 1.5}, ...third, {kind: "backspace", w: 1.5}],
 		[
 			{kind: "layer", to: "symbols", w: 1.5},
-			// (In the "suggestions" preview, a full stop in tab's place, as Quentin asked; held, the rest of punctuation.)
-			char(".", {w: 1.5, lead: 0.25, trail: 0.25}),
-			{kind: "space", w: 4},
+			// (In the "suggestions" preview, a comma and a full stop in tab's place, as Quentin asked; the full stop held,
+			// the rest of punctuation.)
+			char(","),
+			char("."),
+			{kind: "space", w: 3.5},
 			{kind: "return", w: 1.5},
 			{kind: "layer", to: "emoji", w: 1.5},
 		],
