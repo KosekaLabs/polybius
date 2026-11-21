@@ -42,8 +42,9 @@
 //
 // and says when its text changed by itself (`changed(hooks)`: a message sent, a draft put back), so Shift follows.
 //
-// Login and password fields never see it: only the message box asks for it. Its stylesheet (keyboard.css) sits beside
-// it, and loads as soon as this device asks for the keyboard, so the first tap brings it up at once.
+// Besides the message box, the fields that ask for it (`data-own-keyboard`: the sign-up and sign-in pages') type with
+// it too (see "Fields" below). Its stylesheet (keyboard.css) sits beside it, and loads as soon as this device asks for
+// the keyboard, so the first tap brings it up at once.
 
 const STYLESHEET = new URL("keyboard.css", import.meta.url).href
 const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
@@ -1740,10 +1741,200 @@ function onResize() {
 	setInset(room)
 }
 
-// The settings changed (keyboard.rs): the boxes ask for this keyboard or the system's again, and it shows anew.
+// ---- Fields: a page's own inputs that ask for it ---------------------------------------------------------------------
+//
+// Besides the message box, a field marked `data-own-keyboard` (an input of text, or a text area: the sign-up and sign-in
+// pages' fields) types with this keyboard on a phone, never with the system's: it asks the browser for none
+// (`inputmode="none"`, set as it comes into the page, so that the system's never shows even for a moment), and the
+// keyboard comes as it takes the focus and goes as it loses it. It types into the field as a person would (the browser's
+// `input` event follows each change, so the page sees it); new line presses Enter (the field's form is sent, unless the
+// page took the key), tab goes to the next such field, and the bar above the keyboard sends the field's form. A field
+// whose words start no sentence (`autocapitalize="off"`, an address, a password) gets no capital by itself and no ". "
+// from two spaces. The page leaves room for the keyboard under its fields (`data-keyboard-room`, keyboard.css), and the
+// field stays in view above it.
+
+const FIELDS = "input[data-own-keyboard], textarea[data-own-keyboard]"
+const SET_MODE = "data-pkb-inputmode" // (the field's own `inputmode`, while the keyboard's stands in its place)
+const fieldHooks = new WeakMap()
+let fieldWatch = null
+
+// Whether `node` is a field this keyboard types into now.
+const ownField = (node) => Boolean(node?.matches?.(FIELDS)) && !node.readOnly && !node.disabled && wanted()
+
+// Every field that asks for it asks the browser for no keyboard of its own while this device asks for this one (and
+// those that come later, as they come); else they have the system's again.
+function applyFields() {
+	if (typeof document.querySelectorAll !== "function") return
+	const on = wanted()
+	const mark = (field) => {
+		if (!field.hasAttribute(SET_MODE)) field.setAttribute(SET_MODE, field.getAttribute("inputmode") ?? "")
+		field.setAttribute("inputmode", "none")
+	}
+	if (on) {
+		for (const field of document.querySelectorAll(FIELDS)) mark(field)
+		if (!fieldWatch && typeof MutationObserver === "function" && document.body) {
+			fieldWatch = new MutationObserver((records) => {
+				for (const record of records) {
+					for (const node of record.addedNodes) {
+						if (node.nodeType !== 1) continue
+						if (node.matches(FIELDS)) mark(node)
+						for (const field of node.querySelectorAll(FIELDS)) mark(field)
+					}
+				}
+			})
+			fieldWatch.observe(document.body, {childList: true, subtree: true})
+		}
+	} else {
+		fieldWatch?.disconnect()
+		fieldWatch = null
+		for (const field of document.querySelectorAll(`[${SET_MODE}]`)) {
+			const own = field.getAttribute(SET_MODE)
+			if (own) field.setAttribute("inputmode", own)
+			else field.removeAttribute("inputmode")
+			field.removeAttribute(SET_MODE)
+		}
+	}
+}
+
+// The characters before `at` that one delete takes: the last character as a person sees it (an emoji of several code
+// points, a letter and its accent), or (`byWord`) the last word and the spaces after it.
+function deleteFrom(text, at, byWord) {
+	if (at <= 0) return 0
+	const before = text.slice(0, at)
+	if (byWord) return before.replace(/[^\s]*\s*$/u, "").length
+	if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+		let last = 0
+		for (const {index} of new Intl.Segmenter(undefined, {granularity: "grapheme"}).segment(before)) last = index
+		return last
+	}
+	const code = before.codePointAt(at - 2)
+	return at - (at >= 2 && code > 0xffff ? 2 : 1)
+}
+
+// Whether a field's words start sentences (a capital by itself, ". " from two spaces): as it says, a text area's by
+// default; never an address's or a password's.
+function capitalizes(field) {
+	if (["email", "url", "password"].includes(field.type)) return false
+	const given = (field.getAttribute("autocapitalize") ?? (field.tagName === "TEXTAREA" ? "sentences" : "off")).toLowerCase()
+	return !["off", "none"].includes(given)
+}
+
+// What the keyboard needs of a field (the same as of the message box: see the top of this file).
+function hooksOf(field) {
+	let hooks = fieldHooks.get(field)
+	if (hooks) return hooks
+	const span = () => {
+		const end = field.value.length
+		try {
+			const start = field.selectionStart ?? end
+			return [start, field.selectionEnd ?? start]
+		} catch {
+			return [end, end]
+		}
+	}
+	// `text` in place of the field's characters from `start` to `end`, the caret after it; then the page told.
+	const put = (start, end, text) => {
+		const multiline = field.tagName === "TEXTAREA"
+		let words = multiline ? text : text.replace(/[\r\n]+/g, " ")
+		const room = field.maxLength > 0 ? field.maxLength - (field.value.length - (end - start)) : Infinity
+		if ([...words].length > room) words = [...words].slice(0, Math.max(0, room)).join("")
+		if (!words && start === end) return
+		try {
+			field.setRangeText(words, start, end, "end")
+		} catch {
+			// (A field that keeps no caret, an address's: its characters written anew, the caret at its end.)
+			field.value = field.value.slice(0, start) + words + field.value.slice(end)
+		}
+		const init = {bubbles: true, inputType: words ? "insertText" : "deleteContentBackward", data: words || null}
+		if (typeof InputEvent === "function") field.dispatchEvent(new InputEvent("input", init))
+		else if (typeof Event === "function") field.dispatchEvent(new Event("input", {bubbles: true}))
+	}
+	hooks = {
+		root: field,
+		editor: field,
+		text() {
+			const [start, end] = span()
+			return {before: field.value.slice(0, start), after: field.value.slice(end), code: !capitalizes(field)}
+		},
+		insert(text) {
+			const [start, end] = span()
+			put(start, end, text)
+		},
+		backspace(byWord) {
+			const [start, end] = span()
+			if (start !== end) put(start, end, "")
+			else if (start > 0) put(deleteFrom(field.value, start, byWord), start, "")
+		},
+		enter() {
+			const init = {key: "Enter", code: "Enter", bubbles: true, cancelable: true}
+			const pressed = typeof KeyboardEvent !== "function" || field.dispatchEvent(new KeyboardEvent("keydown", init))
+			if (!pressed) return
+			if (field.tagName === "TEXTAREA") hooks.insert("\n")
+			else if (field.form) field.form.requestSubmit()
+		},
+		tab() {
+			const all = [...document.querySelectorAll(FIELDS)].filter((each) => !each.disabled && !each.readOnly && each.offsetParent !== null)
+			const next = all[all.indexOf(field) + 1]
+			if (next) next.focus()
+			else field.blur()
+		},
+		replace(before, after, text) {
+			const [start, end] = span()
+			put(Math.max(0, start - before), Math.min(field.value.length, end + after), text)
+		},
+		move(steps) {
+			const [start] = span()
+			const to = clampTo(start + steps, 0, field.value.length)
+			if (to === start) return false
+			try {
+				field.setSelectionRange(to, to)
+				return true
+			} catch {
+				return false
+			}
+		},
+		blur() {
+			field.blur()
+		},
+		ready: () => Boolean(field.form),
+		send() {
+			field.form?.requestSubmit()
+		},
+	}
+	fieldHooks.set(field, hooks)
+	return hooks
+}
+
+// A field took the focus: the keyboard types into it, and the field stays in view above it once it is up.
+function onFieldFocus(event) {
+	const field = event.target
+	if (!ownField(field)) return
+	// (Marked now if it came in some other way.)
+	if (field.getAttribute("inputmode") !== "none") {
+		field.setAttribute(SET_MODE, field.getAttribute("inputmode") ?? "")
+		field.setAttribute("inputmode", "none")
+	}
+	show(hooksOf(field))
+	setTimeout(() => {
+		if (shown?.editor === field && typeof field.scrollIntoView === "function") field.scrollIntoView({block: "nearest", behavior: "smooth"})
+	}, slideMs() + 60)
+}
+
+function onFieldBlur(event) {
+	const hooks = fieldHooks.get(event.target)
+	if (hooks) hide(hooks)
+}
+
+if (typeof document.addEventListener === "function") {
+	document.addEventListener("focusin", onFieldFocus, true)
+	document.addEventListener("focusout", onFieldBlur, true)
+}
+
+// The settings changed (keyboard.rs): the boxes and the fields ask for this keyboard or the system's again, and it shows anew.
 window.addEventListener(CHANGED, () => {
 	settings = prefs()
 	prepare()
+	applyFields()
 	if (shown && !wanted()) hide(shown, true)
 	else if (shown) {
 		const hooks = shown
