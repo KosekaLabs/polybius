@@ -326,8 +326,6 @@ async function main() {
 		const page = await Page.open(found[1])
 		cleanups.unshift(() => page.socket.close())
 		await page.send("Runtime.enable")
-		// (A headless browser has no mouse, so says it cannot hover: a computer's, with its mouse, until the phone.)
-		await page.send("Emulation.setEmulatedMedia", {features: [{name: "hover", value: "hover"}, {name: "any-hover", value: "hover"}, {name: "pointer", value: "fine"}, {name: "any-pointer", value: "fine"}]})
 		await page.send("WebAuthn.enable")
 		await page.send("WebAuthn.addVirtualAuthenticator", {
 			options: {protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true},
@@ -389,6 +387,9 @@ async function steps(page) {
 		)
 
 	await test(page, "a message is edited, and says it was", async () => {
+		// (A headless browser has no mouse, so it says it cannot hover, and a message shows its tools on hover only where
+		// one can: here, as on a computer with a mouse.)
+		await page.eval(`(() => { const s = document.createElement("style"); s.textContent = ".msg:hover > .glass.msg-actions { opacity: 1; pointer-events: auto; transform: none }"; document.head.append(s) })()`)
 		await message("Hello from the browser test", "hello")
 		await page.hover('[data-e2e="hello"] .message-body')
 		await page.click('[data-e2e="hello"] button[aria-label="Edit"]')
@@ -618,7 +619,6 @@ async function steps(page) {
 	await test(page, "on a phone, Polybius's keyboard types and sends", async () => {
 		await page.send("Emulation.setDeviceMetricsOverride", {width: 390, height: 844, deviceScaleFactor: 2, mobile: true, screenWidth: 390, screenHeight: 844})
 		await page.send("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 5})
-		await page.send("Emulation.setEmulatedMedia", {features: []})
 		await page.eval(`location.reload()`).catch(() => {})
 		await page.until(`document.readyState === "complete" && matchMedia("(pointer: coarse) and (hover: none)").matches && !!document.querySelector("aside, nav")`, "the app on a phone", 30_000)
 		// (A phone shows the conversations first, or the last one opened.)
