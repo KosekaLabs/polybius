@@ -230,6 +230,11 @@ fn in_open_folders(path: &str, opened: &std::collections::HashSet<String>) -> bo
     folders_above(path).all(|folder| opened.contains(folder))
 }
 
+/// Whether every folder holding `path` is open but the notes' folder itself (the top, among the notes alone).
+fn in_open_folders_below_notes(path: &str, opened: &std::collections::HashSet<String>) -> bool {
+    in_notes(path) && folders_above(path).filter(|folder| *folder != NOTES).all(|folder| opened.contains(folder))
+}
+
 /// The folders of a conversation's tree, by their paths; none while the tree is empty (not loaded yet).
 fn existing_folders(entries: &[Entry]) -> Option<std::collections::HashSet<String>> {
     if entries.is_empty() {
@@ -649,7 +654,9 @@ pub fn Folder() -> View {
             entries
                 .iter()
                 .filter(|e| shown.contains(e.path.as_str()))
-                .filter(|e| in_open_folders(&e.path, &open))
+                // (Among the notes alone, their folder is the top, open whether or not it was opened in the whole
+                // repository's view.)
+                .filter(|e| in_open_folders(&e.path, &open) || (!everything && in_open_folders_below_notes(&e.path, &open)))
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -1813,6 +1820,10 @@ mod tests {
         opened.remove("docs");
         opened.insert("docs/old".to_owned());
         assert!(!in_open_folders("docs/old/Plan.md", &opened));
+        // Among the notes alone, their folder is open even if it never was in the whole repository's view.
+        assert!(in_open_folders_below_notes(".polybius/Base.md", &opened));
+        assert!(!in_open_folders_below_notes(".polybius/docs/Plan.md", &opened));
+        assert!(!in_open_folders_below_notes("README.md", &opened));
     }
 
     #[test]
