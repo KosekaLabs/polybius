@@ -1,7 +1,7 @@
 //! The quick search ("barre-icones" preview): a finger swiping up from the message box brings a search field down in
 //! the conversation's header's place (the header gives way while it is open), the keyboard up, and the channels and
-//! the parties under it, narrowed as one types; a tap (or Enter, for the first) opens one. A tap beside them, or
-//! Escape, puts it away.
+//! the parties under it, narrowed as one types; a tap (or Enter, for the first) opens one. A tap beside them, a swipe
+//! down while the list is at its top, or Escape, puts it away.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -30,17 +30,31 @@ fn answers(name: &str, query: &str) -> bool {
     name.to_lowercase().contains(query)
 }
 
+// (Read through the event's own fields: where its first finger is, and how many there are.)
+fn field(of: &JsValue, name: &str) -> Option<JsValue> {
+    js_sys::Reflect::get(of, &JsValue::from_str(name)).ok()
+}
+
+fn spot(e: &web_sys::TouchEvent) -> Option<(f64, f64)> {
+    let first = field(e, "touches").and_then(|t| field(&t, "0")).filter(JsValue::is_object)?;
+    Some((field(&first, "clientX")?.as_f64()?, field(&first, "clientY")?.as_f64()?))
+}
+
+fn fingers(e: &web_sys::TouchEvent) -> Option<f64> {
+    field(e, "touches").and_then(|t| field(&t, "length")).and_then(|n| n.as_f64())
+}
+
+/// Whether a swipe from `from` to `to` (each x, y) goes down far enough, and more down than sideways, to put the
+/// search away.
+fn pulled_down(from: (f64, f64), to: (f64, f64)) -> bool {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    dy > SWIPE_PX && dy > UPRIGHT * dx.abs()
+}
+
 /// Swipes up from the message box open the search.
 fn watch_swipes(open: Signal<bool>) {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
     let from: Rc<RefCell<Option<(f64, f64)>>> = Rc::default();
-    // (Read through the event's own fields: where its first finger is, and how many there are.)
-    let field = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &JsValue::from_str(name)).ok();
-    let spot = move |e: &web_sys::TouchEvent| {
-        let first = field(e, "touches").and_then(|t| field(&t, "0")).filter(JsValue::is_object)?;
-        Some((field(&first, "clientX")?.as_f64()?, field(&first, "clientY")?.as_f64()?))
-    };
-    let fingers = move |e: &web_sys::TouchEvent| field(e, "touches").and_then(|t| field(&t, "length")).and_then(|n| n.as_f64());
     let on_start = {
         let from = from.clone();
         Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |e: web_sys::TouchEvent| {
@@ -133,6 +147,42 @@ fn search(store: Store, open: Signal<bool>) -> View {
             Found::Party(user) => crate::parties::open_direct(store, user),
         }
     };
+    // A swipe down begun while the list is at its top (nothing more above its first row), on the list or the field (never
+    // on the keyboard), puts the search away; one that scrolls the list back up to its top only scrolls it.
+    let list = create_node_ref();
+    let pull: Rc<RefCell<Option<(f64, f64)>>> = Rc::default();
+    let at_top = move || {
+        list.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()).is_none_or(|l| l.scroll_top() <= 0)
+    };
+    let on_touchstart = {
+        let pull = pull.clone();
+        move |e: web_sys::TouchEvent| {
+            let on_keyboard = e
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .is_some_and(|el| el.closest(".pkb").ok().flatten().is_some());
+            *pull.borrow_mut() = if !on_keyboard && fingers(&e) == Some(1.0) && at_top() { spot(&e) } else { None };
+        }
+    };
+    let on_touchmove = {
+        let pull = pull.clone();
+        move |e: web_sys::TouchEvent| {
+            let Some(now) = spot(&e) else { return };
+            if !at_top() {
+                *pull.borrow_mut() = None;
+                return;
+            }
+            let from = *pull.borrow();
+            if from.is_some_and(|from| pulled_down(from, now)) {
+                *pull.borrow_mut() = None;
+                open.set(false);
+            }
+        }
+    };
+    let on_touchend = {
+        let pull = pull.clone();
+        move |_: web_sys::TouchEvent| *pull.borrow_mut() = None
+    };
     // The field takes the focus once it is in the page (and the keyboard comes with it).
     on_mount(move || {
         gloo_timers::callback::Timeout::new(20, move || {
@@ -143,11 +193,20 @@ fn search(store: Store, open: Signal<bool>) -> View {
         .forget();
     });
     view! {
-        div(class="quick-search", role="dialog", aria-label=tr("Search channels and people")) {
+        div(
+            class="quick-search",
+            role="dialog",
+            aria-label=tr("Search channels and people"),
+            on:touchstart=on_touchstart,
+            on:touchmove=on_touchmove,
+            on:touchend=on_touchend.clone(),
+            on:touchcancel=on_touchend,
+        ) {
             div(class="backdrop quick-search-veil", on:click=move |_| open.set(false))
             // (The list reaches the window's top and bottom, so its rows pass under the field's blur and the one over the
             // keyboard; a tap on it beside its rows puts the search away, as on the veil.)
             div(
+                r#ref=list,
                 class="quick-search-results",
                 role="list",
                 on:click=move |e: web_sys::MouseEvent| {
@@ -224,6 +283,15 @@ fn search(store: Store, open: Signal<bool>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swipe_down_puts_the_search_away() {
+        assert!(pulled_down((100.0, 200.0), (110.0, 290.0)));
+        // Too short, sideways, or up: not.
+        assert!(!pulled_down((100.0, 200.0), (100.0, 240.0)));
+        assert!(!pulled_down((100.0, 200.0), (200.0, 270.0)));
+        assert!(!pulled_down((100.0, 200.0), (100.0, 100.0)));
+    }
 
     #[test]
     fn a_name_answers_what_it_holds() {
