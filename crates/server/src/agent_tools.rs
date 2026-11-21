@@ -58,6 +58,7 @@ mod browsing;
 mod drafting;
 mod history;
 mod lookups;
+mod own;
 mod sessions;
 mod terminal_read;
 mod voice;
@@ -474,7 +475,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          and their subagents (`tell` sends a message into one, waking it if idle), `unmerged` your work not on a main \
          branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
          message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
-         looks cut short), and `requests` your requests and what became of them (approved, denied or still \
+         looks cut short), `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
+         place), and `requests` your requests and what became of them (approved, denied or still \
          waiting).{terminal}"
     )
 }
@@ -581,6 +583,8 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
         "transcribe" => voice::transcribe(state, caller, arguments).await,
+        "edit" => own::edit(state, caller, arguments).await,
+        "delete" => own::delete(state, caller, arguments).await,
         "job" => crate::agent_jobs::job(state, caller, calls, arguments).await,
         "jobs" => crate::agent_jobs::jobs(state, caller, arguments).await,
         "watch" => crate::agent_jobs::watch(state, caller, calls, arguments).await,
@@ -1706,6 +1710,35 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "edit",
+            "description": "Gives a message of yours a new text, as a person corrects theirs: a slip, a wrong figure, \
+                a status that changed. It shows as edited, its history keeps what it said before, and an agent it \
+                newly mentions is asked. Its files stay: name one in the text as `read` shows it (`[attached: name]`) \
+                to keep it there, else it shows after the text. Only your own messages, where the person you work for \
+                can see them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "integer", "description": "Your message's id (as `post` or `send` answered)." },
+                    "text": { "type": "string", "description": "Its whole new text, in Markdown." },
+                },
+                "required": ["message", "text"],
+            },
+        },
+        {
+            "name": "delete",
+            "description": "Deletes a message of yours, with its files: one posted by mistake, or in the wrong place. \
+                A thread's first message only if no one else replied in it (their replies would go with it): edit it \
+                instead. Only your own messages, where the person you work for can see them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "integer", "description": "Your message's id." },
+                },
+                "required": ["message"],
+            },
+        },
+        {
             "name": "requests",
             "description": "Your requests and what became of them, newest first: what you asked to do as you worked (a \
                 command, a file, a plan…), your proposals for the workspace's AGENTS.md, your reads of a terminal, and \
@@ -2036,6 +2069,8 @@ pub(crate) mod tests {
                 "notices",
                 "edits",
                 "transcribe",
+                "edit",
+                "delete",
                 "requests",
                 "time",
                 "location",
@@ -2064,12 +2099,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[45..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[47..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[48..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[50..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -2088,9 +2123,9 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][47]["inputSchema"]["required"], json!(["command"]));
-        assert_eq!(listed["tools"][28]["inputSchema"]["required"], json!(["command", "for"]));
-        assert_eq!(listed["tools"][30]["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(with["tools"][49]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(listed["tools"][30]["inputSchema"]["required"], json!(["command", "for"]));
+        assert_eq!(listed["tools"][32]["inputSchema"]["required"], json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to", "path"]));
@@ -2099,6 +2134,8 @@ pub(crate) mod tests {
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["text"]));
         assert_eq!(listed["tools"][24]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(listed["tools"][25]["inputSchema"]["required"], json!(["message", "text"]));
+        assert_eq!(listed["tools"][26]["inputSchema"]["required"], json!(["message"]));
         let (name, config) = server_with(false, Offered::Workspace);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
