@@ -4709,6 +4709,15 @@
 		border-radius: var(--radius);
 	}
 
+	/* Among the notes, where an entry dragged would go: a line above or below the row it is over. */
+	.row-pill.drop-before {
+		box-shadow: inset 0 2px 0 rgb(var(--accent));
+	}
+
+	.row-pill.drop-after {
+		box-shadow: inset 0 -2px 0 rgb(var(--accent));
+	}
+
 	.folder-chevron {
 		display: inline-flex;
 		flex-shrink: 0;

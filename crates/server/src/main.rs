@@ -50,6 +50,7 @@ mod memory;
 mod message_edits;
 mod mirror;
 mod monitor;
+mod notes_order;
 mod notices;
 mod order;
 mod parties;

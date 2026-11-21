@@ -1193,10 +1193,10 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
     }
     let mut panes = vec![(Pane::Chat, "chat-round-line", tr("Chat"))];
     if has_folder {
-        panes.push((Pane::Folder, "folder-with-files", tr("Files")));
+        panes.push((Pane::Folder, "folder-with-files", tr("Repo")));
     }
     if has_code && !has_folder {
-        panes.push((Pane::Folder, "folder-with-files", tr("Files")));
+        panes.push((Pane::Folder, "folder-with-files", tr("Repo")));
     }
     let segments = panes
         .into_iter()

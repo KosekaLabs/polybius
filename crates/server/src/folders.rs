@@ -10,8 +10,11 @@
 //! starts changing the file, or at the server's next start. The history reads change by change, and git stores one
 //! version of the file per burst of editing, not one per second.
 //!
+//! The notes (notes, canvases, pages) live in the repository's `.polybius` folder, in the order people put them in by
+//! dragging (`notes_order`), the same for everyone; the rest of the repository shows too when asked.
+//!
 //! What git does not track lives beside it in the repository's folder, under `polybius/`: the drafts, the icons people
-//! give files and folders, and, later, the conversation itself.
+//! give files and folders, the notes' order, and, later, the conversation itself.
 
 use polybius_protocol::words::words;
 use std::{
@@ -64,8 +67,9 @@ fn clean_path(raw: &str) -> ApiResult<String> {
     if trimmed.is_empty() || trimmed.len() > 500 {
         return Err(bad());
     }
-    for name in trimmed.split('/') {
-        if !valid_name(name) {
+    for (at, name) in trimmed.split('/').enumerate() {
+        // (The notes' folder, at the top, is the one hidden name allowed.)
+        if !(valid_name(name) || (at == 0 && name == crate::notes_order::NOTES)) {
             return Err(bad());
         }
     }
@@ -100,7 +104,7 @@ fn opens_as_text(path: &str) -> bool {
 
 /// Whether a path is hidden: one of its names begins with a dot (`.keep`, `.github/…`).
 fn is_hidden(path: &str) -> bool {
-    path.split('/').any(|name| name.starts_with('.'))
+    path.split('/').enumerate().any(|(at, name)| name.starts_with('.') && !(at == 0 && name == crate::notes_order::NOTES))
 }
 
 /// The folders a path is in, the nearest first (the top left out).
@@ -508,6 +512,13 @@ pub async fn tree(
             .map(|(at, name)| (!(at + 1 < names.len() || e.kind == EntryKind::Folder), name.to_lowercase()))
             .collect::<Vec<_>>()
     });
+    // The notes' folder in the order people gave it.
+    let mut order = crate::notes_order::read(&repo).await;
+    if crate::notes_order::arrange(&mut entries, &mut order)
+        && let Err(e) = crate::notes_order::write(&repo, &order).await
+    {
+        tracing::warn!("Could not keep the order of the notes of {id}: {e}");
+    }
     Ok(Json(entries))
 }
 
@@ -658,7 +669,16 @@ pub async fn move_entry(
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let (from, to) = (clean_path(&form.from)?, clean_path(&form.to)?);
-        if to == from || to.starts_with(&format!("{from}/")) {
+        // (Only its place among the notes beside it.)
+        if to == from {
+            let _lock = locked(&state, id).await?;
+            let mut order = crate::notes_order::read(&repo).await;
+            crate::notes_order::place(&mut order, &to, form.before.as_deref());
+            crate::notes_order::write(&repo, &order).await.map_err(|_| ApiError::Internal)?;
+            changed(&state, &channel, &to, false);
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        if to.starts_with(&format!("{from}/")) {
             return Err(ApiError::BadRequest("A folder cannot move into itself.".into()));
         }
         let empty = state.git.write_blob(&repo, Vec::new()).await?;
@@ -691,6 +711,14 @@ pub async fn move_entry(
         let message = format!("Move {from} to {to}");
         commit_change(&state.git, &repo, &branch, tip.as_deref(), &removed, &added, &message, &identity).await?;
         follow_icons(&repo, &from, Some(&to)).await;
+        let mut order = crate::notes_order::read(&repo).await;
+        crate::notes_order::moved(&mut order, &from, &to);
+        if form.before.is_some() {
+            crate::notes_order::place(&mut order, &to, form.before.as_deref());
+        }
+        if let Err(e) = crate::notes_order::write(&repo, &order).await {
+            tracing::warn!("Could not keep the order of the notes of {id}: {e}");
+        }
         changed(&state, &channel, &from, false);
         changed(&state, &channel, &to, false);
         Ok(StatusCode::NO_CONTENT)
@@ -1117,7 +1145,12 @@ mod tests {
     #[test]
     fn paths_are_checked() {
         assert_eq!(clean_path(" Notes/Plan.md ").unwrap(), "Notes/Plan.md");
-        for bad in ["", "../x", "a//b", ".git/config", "a/.hidden", "a\\b", "a:b", "sub/.GitModules", "a /b"] {
+        // (The notes' folder, at the top only, is the one hidden name allowed.)
+        assert_eq!(clean_path(".polybius/Base.md").unwrap(), ".polybius/Base.md");
+        assert!(!is_hidden(".polybius/Ideas/One.md") && is_hidden(".polybius/Ideas/.keep") && is_hidden("a/.polybius"));
+        for bad in
+            ["", "../x", "a//b", ".git/config", "a/.hidden", "a\\b", "a:b", "sub/.GitModules", "a /b", "a/.polybius/x.md"]
+        {
             assert!(clean_path(bad).is_err(), "{bad:?}");
         }
         assert_eq!(repository_path("Notes /a:b.md").as_deref(), Some("Notes/a_b.md"));
