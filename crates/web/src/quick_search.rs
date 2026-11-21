@@ -145,64 +145,77 @@ fn search(store: Store, open: Signal<bool>) -> View {
     view! {
         div(class="quick-search", role="dialog", aria-label=tr("Search channels and people")) {
             div(class="backdrop quick-search-veil", on:click=move |_| open.set(false))
-            div(class="quick-search-top") {
-                label(class="quick-search-field glass") {
-                    (crate::ui::icon("magnifier", "h-5 w-5 flex-none text-muted"))
-                    input(
-                        r#ref=field,
-                        class="quick-search-input",
-                        r#type="search",
-                        enterkeyhint="go",
-                        autocomplete="off",
-                        placeholder=tr("Search channels and people…"),
-                        on:input=move |e: web_sys::Event| {
-                            let value = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).map(|i| i.value()).unwrap_or_default();
-                            query.set(value);
-                        },
-                        on:keydown=move |e: web_sys::KeyboardEvent| match e.key().as_str() {
-                            "Escape" => open.set(false),
-                            "Enter" => {
-                                if let Some(first) = found.with(|f| f.first().copied()) {
-                                    go(first);
-                                }
+            // (The list reaches the window's top and bottom, so its rows pass under the field's blur and the one over the
+            // keyboard; a tap on it beside its rows puts the search away, as on the veil.)
+            div(
+                class="quick-search-results",
+                role="list",
+                on:click=move |e: web_sys::MouseEvent| {
+                    if e.target() == e.current_target() {
+                        open.set(false);
+                    }
+                },
+            ) {
+                Keyed(
+                    list=found,
+                    view=move |item| {
+                        let (face, name) = match item {
+                            Found::Channel(id) => {
+                                let shown = store.channel(id);
+                                let face = match shown.as_ref() {
+                                    Some(c) => crate::ui::channel_face(id, c.picture, c.icon.clone(), "h-9 w-9", "h-[18px] w-[18px]"),
+                                    None => view! {},
+                                };
+                                (face, shown.map(|c| store.title(&c)).unwrap_or_default())
                             }
-                            _ => {}
-                        },
-                    )
-                }
-                div(class="quick-search-results", role="list") {
-                    Keyed(
-                        list=found,
-                        view=move |item| {
-                            let (face, name) = match item {
-                                Found::Channel(id) => {
-                                    let shown = store.channel(id);
-                                    let face = match shown.as_ref() {
-                                        Some(c) => crate::ui::channel_face(id, c.picture, c.icon.clone(), "h-9 w-9", "h-[18px] w-[18px]"),
-                                        None => view! {},
-                                    };
-                                    (face, shown.map(|c| store.title(&c)).unwrap_or_default())
-                                }
-                                Found::Party(user) => (
-                                    crate::parties::face(store, user, "h-9 w-9 text-xs"),
-                                    store.user(user).map(|u| u.display_name).unwrap_or_default(),
-                                ),
-                            };
-                            view! {
-                                button(r#type="button", class="row-pill side-row quick-search-row", role="listitem", on:click=move |_| go(item)) {
-                                    (face)
-                                    span(class="min-w-0 flex-1 truncate") { (name) }
-                                }
+                            Found::Party(user) => (
+                                crate::parties::face(store, user, "h-9 w-9 text-xs"),
+                                store.user(user).map(|u| u.display_name).unwrap_or_default(),
+                            ),
+                        };
+                        view! {
+                            button(r#type="button", class="row-pill side-row quick-search-row", role="listitem", on:click=move |_| go(item)) {
+                                (face)
+                                span(class="min-w-0 flex-1 truncate") { (name) }
                             }
-                        },
-                        key=|item| *item,
-                    )
-                    (if found.with(Vec::is_empty) {
-                        view! { p(class="px-1 py-1 text-sm text-faint") { (tr("Nothing by that name.")) } }
-                    } else {
-                        view! {}
-                    })
-                }
+                        }
+                    },
+                    key=|item| *item,
+                )
+                (if found.with(Vec::is_empty) {
+                    view! { p(class="px-1 py-1 text-sm text-faint") { (tr("Nothing by that name.")) } }
+                } else {
+                    view! {}
+                })
+            }
+            // The blurs the rows pass under, as a conversation's pass under its header and its message box: at the top,
+            // under the field, and over the keyboard, reaching down behind it.
+            div(class="quick-search-blur upper", data-blur="to top", aria-hidden="true")
+            div(class="quick-search-blur lower", data-blur="to bottom", aria-hidden="true")
+            // The field, drawn as the message box is: its words straight on the blur, no pill around them.
+            label(class="quick-search-field") {
+                (crate::ui::icon("magnifier", "h-5 w-5 flex-none text-muted"))
+                input(
+                    r#ref=field,
+                    class="quick-search-input",
+                    r#type="search",
+                    enterkeyhint="go",
+                    autocomplete="off",
+                    placeholder=tr("Search channels and people…"),
+                    on:input=move |e: web_sys::Event| {
+                        let value = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).map(|i| i.value()).unwrap_or_default();
+                        query.set(value);
+                    },
+                    on:keydown=move |e: web_sys::KeyboardEvent| match e.key().as_str() {
+                        "Escape" => open.set(false),
+                        "Enter" => {
+                            if let Some(first) = found.with(|f| f.first().copied()) {
+                                go(first);
+                            }
+                        }
+                        _ => {}
+                    },
+                )
             }
         }
     }
