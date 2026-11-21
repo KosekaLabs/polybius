@@ -962,11 +962,16 @@ pub async fn set_grant(
 /// something else.
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
     updaters_only(&state, &me).await?;
-    let (source, follow) = (source(&state).await?, follows(&state).await?);
-    if last_of(&source, &follow).is_none_or(|c| now() - c.at > FRESH) {
-        check_soon(&state);
-    }
+    check_if_stale(&state).await;
     Ok(Json(overview(&state).await?))
+}
+
+/// Starts a check of the source when the last one is not recent, or checked something else (it runs on its own).
+pub async fn check_if_stale(state: &AppState) {
+    let (Ok(source), Ok(follow)) = (source(state).await, follows(state).await) else { return };
+    if last_of(&source, &follow).is_none_or(|c| now() - c.at > FRESH) {
+        check_soon(state);
+    }
 }
 
 /// `PUT /api/updates`: changes the source (the admin), or what is followed (those who may update); the source is

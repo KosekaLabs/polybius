@@ -458,7 +458,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          elsewhere is answered in that conversation, not here. `update` updates Polybius (it builds what Polybius \
          follows in its update source, then restarts into it) when an admin lets you: it starts in the background, \
          and Polybius restarts only once your work ends, so after calling it, say that it started and end your turn at \
-         once. Whatever Polybius tells you on its own, you can also look up: `seen` says who has read up to a message, \
+         once; `version` says which version runs, and what of its source is not live yet. Whatever Polybius tells you \
+         on its own, you can also look up: `seen` says who has read up to a message, \
          `downloads` who viewed or downloaded a file you sent, `presence` whether a party is online, idle or offline, \
          `profile` what anyone's profile shows (their role, bio, devices, commits, time connected, channels), \
          `session` how long your session has left and how many subagents run, `sessions` your other sessions under way \
@@ -552,6 +553,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "attach" => drafting::attach(state, caller, calls, arguments).await,
         "send" => drafting::send(state, caller, calls, arguments).await,
         "update" => update(state, caller, arguments).await,
+        "version" => version(state, caller).await,
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
@@ -874,6 +876,25 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
                  handoff current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
                  that it is live and carry on your work.",
+    }))
+}
+
+/// Which version of Polybius runs: with what is not in it yet and how updates go, for an agent that may update or
+/// works for someone who may (what `polybius update` says on the server); else only which version runs.
+async fn version(state: &AppState, caller: &Caller) -> Result<Value, String> {
+    let agent = as_now(state, &caller.agent).await?;
+    let asker = as_now(state, &caller.asker).await?;
+    if crate::updates::may_update(&agent) || crate::updates::may_update(&asker) {
+        crate::updates::check_if_stale(state).await;
+        return Ok(json!({ "version": crate::updates::described(state).await.map_err(failed)? }));
+    }
+    let running = crate::updates::overview(state).await.map_err(failed)?.running;
+    Ok(json!({
+        "runs": running.commit.as_deref().map_or_else(
+            || "a version built by hand: which commit is not known".to_owned(),
+            |commit| crate::deploy::named(running.follows.as_deref(), commit),
+        ),
+        "built_at": running.built_at.map(crate::db::utc),
     }))
 }
 
@@ -1350,6 +1371,14 @@ fn workspace_listing() -> Value {
                         commits are in (they come in only then), rather than now, from what is in already." },
                 },
             },
+        },
+        {
+            "name": "version",
+            "description": "Which version of Polybius runs now, and what it follows; for those who may update (you or \
+                the person you work for, as with `update`), also what of its source is not in it yet (what the next \
+                update would bring, commit by commit), an update's step while one is under way, and why the last one \
+                failed, if it did. To know whether a change is live yet.",
+            "inputSchema": { "type": "object", "properties": {} },
         },
         {
             "name": "seen",
@@ -1856,6 +1885,7 @@ pub(crate) mod tests {
                 "send",
                 "terminal",
                 "update",
+                "version",
                 "seen",
                 "downloads",
                 "presence",
@@ -1960,7 +1990,16 @@ pub(crate) mod tests {
         // Not let: not even for the admin.
         let refused = update(&ada).await;
         assert!(refused.starts_with("You may not update Polybius"), "{refused}");
+        // `version`: which version runs; for those who may update (here the admin it works for), what of the source is
+        // not in it yet and how updates go; for anyone else, only which version runs.
+        let full = call(&state, &ada, &calls, "version", &json!({})).await.unwrap();
+        assert!(full["version"].as_str().unwrap().starts_with("Polybius follows "), "{full}");
+        let only = call(&state, &bo, &calls, "version", &json!({})).await.unwrap();
+        assert!(only.get("version").is_none() && only["runs"].is_string(), "{only}");
         crate::updates::grant(&state, users[3].id, true, None).await.unwrap();
+        // (Let, the agent sees it all, whoever it works for.)
+        let let_now = call(&state, &bo, &calls, "version", &json!({})).await.unwrap();
+        assert!(let_now["version"].is_string(), "{let_now}");
         // Let, it updates whoever asks: whether they may have it is its own to check (`may`), as it is autonomous. It
         // starts (and stops here at the source, which is not there).
         for who in [&ada, &bo] {
@@ -2002,6 +2041,7 @@ pub(crate) mod tests {
         crate::updates::grant(&state, users[3].id, false, None).await.unwrap();
         assert!(update(&ada).await.starts_with("You may not update Polybius"));
         assert!(told(&users[0], None).contains("`update` updates Polybius"));
+        assert!(told(&users[0], None).contains("`version` says which version runs"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
