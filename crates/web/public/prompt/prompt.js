@@ -1556,6 +1556,14 @@ function mount(host, options) {
 	}
 
 	function emit() {
+		// A voice message recording whose chip left the text (deleted, cut, however) is thrown away: it stops, for good.
+		if (recordingFile && !recordingFile.finishing && recordingState !== "idle" && !model.files.includes(recordingFile)) {
+			const file = recordingFile
+			recordingFile = null
+			clearTimeout(finishTimer)
+			file.thrownAway = true
+			notify("onDiscard")
+		}
 		notify("onChange", getContent())
 	}
 
@@ -1591,10 +1599,26 @@ function mount(host, options) {
 
 	function restore(entry, range) {
 		lastKind = null
-		model = {text: entry.text, files: entry.files.slice()}
+		model = withoutThrownAway({text: entry.text, files: entry.files.slice()})
 		remembered = range
 		render(true, range)
 		emit()
+	}
+
+	// A step of the history without the voice messages thrown away while they recorded: undone, they never come back.
+	function withoutThrownAway(step) {
+		if (!step.files.some((file) => file && file.thrownAway)) return step
+		let text = ""
+		const files = []
+		for (let i = 0, seen = -1; i < step.text.length; i++) {
+			if (step.text[i] === OBJECT) {
+				const file = step.files[++seen]
+				if (file && file.thrownAway) continue
+				files.push(file)
+			}
+			text += step.text[i]
+		}
+		return {text, files}
 	}
 
 	function undo() {
