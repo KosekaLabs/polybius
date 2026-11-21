@@ -160,7 +160,7 @@ pub async fn piece(
             entry.early.clear();
             return Ok(StatusCode::NO_CONTENT);
         }
-        let look = !ready.is_empty() && entry.next % EVERY == 0 && !entry.working;
+        let look = !ready.is_empty() && entry.next.is_multiple_of(EVERY) && !entry.working;
         (entry.file.clone(), ready, look)
     };
     if !ready.is_empty() {

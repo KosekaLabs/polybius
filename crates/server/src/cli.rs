@@ -325,7 +325,7 @@ async fn ask_on(mut stream: tokio::net::UnixStream, words: &[String]) -> Result<
 fn become_owner(layout: &Layout) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let root = layout.root();
-    let owner = std::fs::metadata(&root).context(format!("Could not find {}.", root.display()))?;
+    let owner = std::fs::metadata(root).context(format!("Could not find {}.", root.display()))?;
     let (uid, gid) = (owner.uid(), owner.gid());
     if uid == 0 {
         bail!("{} belongs to root: Polybius runs as another user, who should own it.", root.display());
