@@ -539,6 +539,32 @@ pub(crate) fn browser(chrome: &FsPath, profile: &FsPath) -> Result<tokio::proces
     Ok(command)
 }
 
+/// The whole app tried in a real browser before an update installs it (`test`, the build's
+/// `crates/web/tests/e2e/app.test.mjs`): Node (`node`, its folder), the agents' headless browser (`chrome`), the new
+/// server (`binary`) and web client (`site`), all read only, contained without the network (the test's server and
+/// browser speak over the container's own loopback), with a private `/tmp` for their data and what a failure shows.
+pub(crate) fn browser_test(
+    node: &FsPath,
+    chrome: &FsPath,
+    test: &FsPath,
+    binary: &FsPath,
+    site: &FsPath,
+) -> Result<tokio::process::Command, String> {
+    let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
+    let mut command = jail(&bwrap, false);
+    for folder in [Some(node), chrome.parent(), test.parent(), binary.parent(), Some(site)].into_iter().flatten() {
+        command.arg("--ro-bind").arg(folder.as_os_str()).arg(folder.as_os_str());
+    }
+    command.args(["--chdir", "/tmp", "--clearenv", "--setenv", "LANG", "C.UTF-8", "--setenv", "HOME", "/tmp"]);
+    command.arg("--setenv").arg("PATH").arg(format!("{}:/usr/local/bin:/usr/bin:/bin", node.join("bin").display()));
+    command.args(["--setenv", "POLYBIUS_E2E_OUT", "/tmp"]);
+    command.arg("--setenv").arg("POLYBIUS_SERVER").arg(binary.as_os_str());
+    command.arg("--setenv").arg("POLYBIUS_WEB").arg(site.as_os_str());
+    command.arg("--setenv").arg("POLYBIUS_BROWSER").arg(chrome.as_os_str());
+    command.arg(node.join("bin/node").as_os_str()).arg(test.as_os_str());
+    Ok(command)
+}
+
 /// Claude Code, contained, with the agent `agent`'s home (its username; `layout` is for it, see `agents::state_for`) as
 /// its container shows it (see `view::signing_in`), and the server's settings for Claude Code over its own, read only:
 /// for `auth status` and `auth login`.
@@ -1311,7 +1337,7 @@ fn author_for<'a>(asker: &'a User, me: &User, standing: bool) -> Option<&'a User
 
 /// Node and npm for the container (at `/opt/node` there, read only): the server's, in `POLYBIUS_NODE` or else
 /// `~/.local/node`, if it has them.
-fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
+pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
     let configured = std::env::var("POLYBIUS_NODE").ok().filter(|n| !n.trim().is_empty()).map(|n| PathBuf::from(n.trim()));
     let folder = std::fs::canonicalize(configured.or_else(|| user_home.map(|h| h.join(".local/node")))?).ok()?;
     folder.join("bin/node").is_file().then_some(folder)

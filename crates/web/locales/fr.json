@@ -2058,6 +2058,7 @@
 	"it is longer than {max} characters": "elle dépasse {max} caractères",
 	"{agent} proposed a new conduct for the agents, but {why}, so it was not put to the admins.": "{agent} a proposé une nouvelle conduite pour les agents, mais {why}, donc elle n’a pas été soumise aux administrateurs.",
 	"Testing the agents": "Test des agents",
+	"Trying the interface in a browser": "Essai de l'interface dans un navigateur",
 	"Polybius's keyboard, for every field on a phone. On this device.": "Le clavier de Polybius, pour chaque champ sur un téléphone. Sur cet appareil.",
 	"Opened {address}": "A ouvert {address}",
 	"Read the page": "A lu la page",

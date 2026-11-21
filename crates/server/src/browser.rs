@@ -249,7 +249,7 @@ fn above_pipe(fd: OwnedFd) -> Result<OwnedFd, String> {
 }
 
 /// The browser's program: `POLYBIUS_BROWSER`, else Chrome for Testing's headless shell, downloaded on first use.
-async fn program(layout: &Layout) -> Result<PathBuf, String> {
+pub(crate) async fn program(layout: &Layout) -> Result<PathBuf, String> {
     if let Some(configured) = std::env::var_os("POLYBIUS_BROWSER").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(configured));
     }
