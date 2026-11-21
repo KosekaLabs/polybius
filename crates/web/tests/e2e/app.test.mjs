@@ -761,14 +761,12 @@ async function steps(page) {
 		for (const letter of ["h", "i"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
 		// (A sentence starts with a capital.)
 		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Hi")`, "the words typed in the box")
-		// Two quick taps on the bar above the keyboard send. (Found once, then given back to back: on a busy server, a
-		// look at the page between them could leave them further apart than a double tap's.)
+		// Two quick taps on the bar above the keyboard send. (Sent all four at once, not each after the browser's answer
+		// to the one before: on a busy server, those answers alone could leave the taps further apart than a double
+		// tap's 400 ms.)
 		const bar = await page.still(".pkb-grip")
-		for (let i = 0; i < 2; i++) {
-			await page.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [bar]})
-			await page.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
-			await sleep(40)
-		}
+		const touches = ["touchStart", "touchEnd", "touchStart", "touchEnd"]
+		await Promise.all(touches.map((type) => page.send("Input.dispatchTouchEvent", {type, touchPoints: type === "touchStart" ? [bar] : []})))
 		await page.until(
 			`!document.querySelector(".pbx-editor").textContent.includes("Hi") &&
 				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hi")`,
