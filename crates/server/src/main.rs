@@ -443,6 +443,7 @@ fn api() -> Router<AppState> {
             "/channels/{id}/raw",
             get(folders::raw).post(folders::upload_raw).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)),
         )
+        .route("/channels/{id}/archive", get(folders::archive))
         .route("/live", get(live::connect))
         .merge(terminal::routes(terminal::shared()))
         .merge(monitor::routes())

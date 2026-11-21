@@ -401,8 +401,9 @@
 }
 
 /* A picture, as a miniature standing in the line like a picture in a document: taller than a line (the line grows to
- * it), as tall on every picture (`--pbx-shot`, less on a phone's narrow box), as wide as the picture is, between three
- * quarters of its height and twice it (cut to fit beyond). Its name shows in its preview. */
+ * it), as tall on every picture (`--pbx-shot`, less on a phone's narrow box), and as wide as its own shape makes it:
+ * never cut. Only a picture wider than three times its height is shown whole, smaller, within that width. Its name
+ * shows in its preview. */
 .pbx {
 	--pbx-shot: 96px;
 }
@@ -437,11 +438,12 @@
 	border-radius: 0;
 }
 
+/* (Its height given outright, not as a share of the face's: the width then follows the picture's own shape.) */
 .pbx-shot .pbx-chip-face img {
 	width: auto;
-	min-width: calc(var(--pbx-shot) * 0.75);
-	max-width: calc(var(--pbx-shot) * 2);
-	height: 100%;
+	max-width: calc(var(--pbx-shot) * 3);
+	height: var(--pbx-shot);
+	object-fit: contain;
 }
 
 .pbx-shot .pbx-chip-face .pbx-icon {
