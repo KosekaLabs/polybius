@@ -390,7 +390,13 @@ async function steps(page) {
 		await message("Hello from the browser test", "hello")
 		await page.hover('[data-e2e="hello"] .message-body')
 		await page.click('[data-e2e="hello"] button[aria-label="Edit"]')
-		await page.until(`!!document.querySelector('[data-e2e="hello"] .pbx-editor')`, "the message's own box")
+		const opened = await page.until(`!!document.querySelector(".msg .pbx-editor")`, "the message's own box", 3_000).catch(() => false)
+		if (!opened) {
+			console.error("DEBUG", await page.eval(`(() => { const b = document.querySelector('[data-e2e="hello"] button[aria-label="Edit"]'); if (!b) return "no button, msgs: " + document.querySelectorAll(".msg").length;
+				const s = getComputedStyle(b.parentElement); const r = b.getBoundingClientRect(); const at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+				return JSON.stringify({opacity: s.opacity, pe: s.pointerEvents, r, at: at && (at.outerHTML.slice(0, 200)), hover: !!document.querySelector('[data-e2e="hello"]:hover')}) })()`))
+		}
+		await page.until(`!!document.querySelector(".msg .pbx-editor")`, "the message's own box")
 		await page.click('[data-e2e="hello"] .pbx-editor')
 		// (Its words chosen whole, and written over.)
 		await page.eval(`(() => { const e = document.querySelector('[data-e2e="hello"] .pbx-editor'); e.focus();
