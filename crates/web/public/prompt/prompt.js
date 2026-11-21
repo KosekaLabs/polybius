@@ -1310,6 +1310,9 @@ function mount(host, options) {
 	const bandTop = element("div", "pbx-band pbx-band-top")
 	const bandBottom = element("div", "pbx-band pbx-band-bottom")
 	const caret = element("div", "pbx-caret")
+	// (The rest of the word Polybius's keyboard suggests, after the caret, in the "suggestions" preview: keyboard.js.)
+	const ghost = element("div", "pbx-ghost")
+	ghost.setAttribute("aria-hidden", "true")
 	// Attach and record, side by side (in the bubble look, record at the end, in the send button's place while there is
 	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes the record button's place,
 	// beside attach, and the send button shows (the recording is something to send).
@@ -1363,6 +1366,7 @@ function mount(host, options) {
 		bandTop,
 		bandBottom,
 		caret,
+		ghost,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,
@@ -1415,6 +1419,8 @@ function mount(host, options) {
 	let clickY = null // after a click: the line nearest to it
 	let breath = "a"
 	let drawsCaret = false // Polybius's own keyboard types here: the box draws its caret on a touch screen too
+	let ghostText = "" // the suggested rest of the word, shown after the caret (keyboard.js)
+	let ghostFont = "" // the text's font, read once for the ghost
 	let scrollEdge = null // how far from the text's faded edges the caret is kept (--pbx-scroll-edge, read once)
 
 	const bandStates = [
@@ -2102,6 +2108,7 @@ function mount(host, options) {
 	}
 
 	function hideCaret() {
+		ghost.removeAttribute("data-shown")
 		if (!caretShown) return
 		caretShown = false
 		caret.removeAttribute("data-shown")
@@ -2334,6 +2341,24 @@ function mount(host, options) {
 			caretShown = true
 			caret.setAttribute("data-shown", "")
 		}
+		placeGhost(x, y, spot.height, inner + (editor.clientWidth || 0) - box.left)
+	}
+
+	// The ghost of the suggested word, right after the caret, as far as the text's right side (faded where it is cut).
+	function placeGhost(x, y, height, right) {
+		const room = right - (x + 3)
+		if (!ghostText || !drawsCaret || room < 24) return ghost.removeAttribute("data-shown")
+		if (!ghostFont) {
+			const style = getComputedStyle(editor)
+			ghostFont = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+			ghost.style.font = ghostFont
+			ghost.style.letterSpacing = style.letterSpacing
+		}
+		ghost.style.transform = `translate(${x + 3}px, ${y}px)`
+		ghost.style.height = `${height}px`
+		ghost.style.lineHeight = `${height}px`
+		ghost.style.maxWidth = `${room}px`
+		ghost.setAttribute("data-shown", "")
 	}
 
 	// ---- Polybius's own keyboard (keyboard.js), on a phone where its person turned it on ----------------------------
@@ -2447,6 +2472,14 @@ function mount(host, options) {
 			return true
 		},
 		blur: () => editor.blur(),
+		// The rest of the word suggested, shown after the caret until the text or the caret moves on ("" for none).
+		ghost(text) {
+			if (text === ghostText) return
+			ghostText = text
+			ghost.textContent = text
+			if (!text) ghost.removeAttribute("data-shown")
+			scheduleCaret(false)
+		},
 		// Whether there is something to send (the keyboard's bar sends it, swiped up), and sending it. A box without
 		// tools (a message edited) sends with its own button: the bar sends nothing there.
 		ready: () => takesFiles && canSend(),
