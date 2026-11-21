@@ -60,12 +60,14 @@ impl From<Device> for OpenOn {
     }
 }
 
-/// The other party of a direct conversation, and whether it is an agent: what decides the words for someone writing
-/// there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// The other party of a direct conversation, and whether it is an agent (and the writer one too: agents between
+/// themselves): what decides the words for someone writing there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Party {
     pub id: Id,
     pub agent: bool,
+    /// Both the writer and this party are agents.
+    pub agents: bool,
 }
 
 /// Where something a person does goes on, as the tracker needs it: who hears of it (the conversation's members), and
@@ -82,15 +84,17 @@ impl From<Arc<[Id]>> for Audience {
     }
 }
 
-/// In a direct conversation between `writer` and one other party, that party (and whether it is an agent); in the
-/// writer's notes to self, the writer. None in a channel, or for someone not in it.
+/// In a direct conversation between `writer` and one other party, that party (whether it is an agent, and whether the
+/// writer is one too); in the writer's notes to self, the writer. None in a channel, or for someone not in it.
 pub async fn other_party(db: &Db, channel: &Channel, writer: Id) -> Option<Party> {
     if own_notes(channel, writer) {
-        return Some(Party { id: writer, agent: false });
+        return Some(Party { id: writer, ..Party::default() });
     }
     let other = other_member(channel, writer)?;
-    let agent = crate::auth::user_by_id(db, other).await.ok().flatten()?.is_agent;
-    Some(Party { id: other, agent })
+    let is_agent = async |id| crate::auth::user_by_id(db, id).await.ok().flatten().map(|user| user.is_agent);
+    let agent = is_agent(other).await?;
+    let agents = agent && is_agent(writer).await.unwrap_or(false);
+    Some(Party { id: other, agent, agents })
 }
 
 /// Whether `channel` is `writer`'s notes to self: a direct conversation with no one else in it.
@@ -142,11 +146,12 @@ impl Status {
 
 /// For whom `writer` writes (records, attaches a file), for `viewer`, from the other party of each direct conversation
 /// they do it in: the viewer, else an agent (not the viewer) or themselves (their notes: grinding too, for anyone else),
-/// else others (a person who is not the viewer); in no direct conversation, a channel. Where they do it in several
-/// places, the first of these wins.
+/// else, for an agent writing, another agent (huddling, `agents`), else others (a person who is not the viewer); in no
+/// direct conversation, a channel. Where they do it in several places, the first of these wins.
 pub fn writing_to(with: &[Party], viewer: Id, writer: Id) -> WritingTo {
     let each = with.iter().map(|party| match party {
         Party { id, .. } if *id == viewer => WritingTo::You,
+        Party { agents: true, .. } => WritingTo::Agents,
         Party { agent: true, .. } => WritingTo::Agent,
         Party { id, .. } if *id == writer => WritingTo::Agent,
         Party { .. } => WritingTo::Others,
@@ -1243,11 +1248,16 @@ mod tests {
     }
 
     fn person(id: Id) -> Party {
-        Party { id, agent: false }
+        Party { id, ..Party::default() }
     }
 
     fn agent(id: Id) -> Party {
-        Party { id, agent: true }
+        Party { id, agent: true, agents: false }
+    }
+
+    /// An agent, written to by another agent.
+    fn fellow(id: Id) -> Party {
+        Party { id, agent: true, agents: true }
     }
 
     #[test]
@@ -1272,6 +1282,10 @@ mod tests {
         assert_eq!(writing_to(&[person(CY)], ADA, CY), WritingTo::Agent);
         assert_eq!(writing_to(&[person(CY)], AGENT, CY), WritingTo::Agent);
         assert_eq!(writing_to(&[person(CY)], CY, CY), WritingTo::You);
+        // An agent writing to another agent: huddling for everyone else, written to for that agent.
+        assert_eq!(writing_to(&[fellow(ROBOT)], ADA, AGENT), WritingTo::Agents);
+        assert_eq!(writing_to(&[fellow(ROBOT)], ROBOT, AGENT), WritingTo::You);
+        assert_eq!(writing_to(&[person(ADA), fellow(ROBOT)], ADA, AGENT), WritingTo::You);
     }
 
     fn conversation(kind: &str, members: &[Id]) -> Channel {
@@ -1355,9 +1369,9 @@ mod tests {
     #[test]
     fn an_agent_writes_through_its_draft_like_anyone() {
         let mut tracker = Tracker::default();
-        // To another agent: grinding for people, written to for that agent.
-        writes(&mut tracker, AGENT, 20, Some(agent(ROBOT)), true);
-        assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::Agent));
+        // To another agent: huddling for people, written to for that agent.
+        writes(&mut tracker, AGENT, 20, Some(fellow(ROBOT)), true);
+        assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::Agents));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::You));
         // To Cy instead: written to for him, to others for Ada and the other agent.
         writes(&mut tracker, AGENT, 20, None, false);

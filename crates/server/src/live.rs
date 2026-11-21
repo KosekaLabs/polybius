@@ -472,7 +472,7 @@ mod tests {
         let (mut ada, mut bo) = (Reader::new(ADA), Reader::new(BO));
 
         // Cy writes to Ada: she reads he writes to her, Bo that he writes to others.
-        cy_writes(&live, 10, Some(Party { id: ADA, agent: false }), true);
+        cy_writes(&live, 10, Some(Party { id: ADA, ..Party::default() }), true);
         let began = sent(&mut heard);
         let (to_ada, to_bo) = (read(&mut ada, &began), read(&mut bo, &began));
         assert_eq!(words(&to_ada), [Some(WritingTo::You)]);
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(words(&read(&mut bo, &stopped)), [None]);
 
         // He writes to Bo: Ada hears he writes to another person, Bo that he writes to him.
-        cy_writes(&live, 12, Some(Party { id: BO, agent: false }), true);
+        cy_writes(&live, 12, Some(Party { id: BO, ..Party::default() }), true);
         let to_bo = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &to_bo)), [Some(WritingTo::Others)]);
         assert_eq!(words(&read(&mut bo, &to_bo)), [Some(WritingTo::You)]);
