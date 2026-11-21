@@ -185,12 +185,13 @@ pub fn previews_card(store: Store) -> View {
         let branch = preview.branch.clone();
         view! {
             li(class="space-y-1/3 py-1") {
-                div(class="flex items-center justify-between gap-1") {
-                    span(class="min-w-0 leading-tight") {
+                // (Where the buttons leave the name too little room, a phone's, they go under it.)
+                div(class="flex flex-wrap items-center justify-between gap-1") {
+                    span(class="min-w-[10rem] flex-1 leading-tight") {
                         span(class="block truncate font-medium") { (name) }
                         span(class="block truncate font-mono text-xs text-faint") { (branch) }
                     }
-                    div(class="flex shrink-0 flex-wrap items-center justify-end gap-1/2") { (open) (manage) }
+                    div(class="flex flex-wrap items-center gap-1/2") { (open) (manage) }
                 }
                 p(class="text-xs text-muted") { (said) }
             }
