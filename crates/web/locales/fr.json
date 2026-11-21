@@ -853,7 +853,6 @@
 	"Lists folders, reads text files and runs programs that only read, on the whole server beyond its container, as the server's user. Never a file of secrets, and secret-looking values are hidden. For an admin's requests.": "Liste les dossiers, lit les fichiers texte et lance des programmes qui ne font que lire, sur tout le serveur au-delà de son conteneur, en tant qu’utilisateur du serveur. Jamais un fichier de secrets, et les valeurs qui ressemblent à des secrets sont masquées. Pour les demandes d’un administrateur.",
 	"Live": "En direct",
 	"Load (1, 5, 15 min)": "Charge (1, 5, 15 min)",
-	"Load older messages": "Charger les messages plus anciens",
 	"Loading the icons…": "Chargement des icônes…",
 	"Loading…": "Chargement…",
 	"Looking…": "Recherche…",

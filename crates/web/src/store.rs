@@ -297,7 +297,7 @@ pub struct Store {
     /// Whether older messages may exist before the first one loaded.
     pub more_before: Signal<bool>,
     /// Whether a page of older messages is being loaded.
-    loading_older: Signal<bool>,
+    pub loading_older: Signal<bool>,
     /// The thread open beside the conversation.
     pub thread: Signal<Option<Thread>>,
     /// Where the person stands in each of their conversations: what they read, and what others wrote (`reads.rs`).
