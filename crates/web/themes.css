@@ -49,8 +49,8 @@
 	--space-6: calc(var(--space) * 6);
 	--space-8: calc(var(--space) * 8);
 
-	/* One rounding for every rounded rectangle; a pane's corner is concentric with a 36px pill one space inside it. */
-	--radius: calc(18px + var(--space));
+	/* One rounding for every rounded rectangle (the "coins-nets" preview: tighter than the official one's 28px). */
+	--radius: calc(10px + var(--space));
 	/* A message's one inset: how far its picture sits from its corner, concentric with it. Everything in a message
 	   keeps it from the message's edges and from each other (its text, a code block, a voice message, its files). */
 	--msg-inset: var(--space);
@@ -170,7 +170,7 @@
    it all the same); a space lower, the top line is clear of it. */
 @media (max-width: 767px) {
 	:root {
-		--top-inset: calc(var(--radius) - var(--entry-height) / 2);
+		--top-inset: max(var(--space-1-2), calc(var(--radius) - var(--entry-height) / 2));
 	}
 }
 
