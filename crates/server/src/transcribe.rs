@@ -54,10 +54,13 @@ const MOST_TOKENS: usize = 224;
 /// Past this likelihood of no speech in a window, it gives nothing (Whisper's own threshold).
 const NO_SPEECH: f64 = m::NO_SPEECH_THRESHOLD;
 
-/// The download under way (bytes so far, of how many), and the last one's problem.
-static DOWNLOAD: Mutex<(Option<(u64, u64)>, Option<String>)> = Mutex::new((None, None));
+/// A download's state: the one under way (bytes so far, of how many), and the last one's problem.
+type Download = (Option<(u64, u64)>, Option<String>);
 
-fn download() -> std::sync::MutexGuard<'static, (Option<(u64, u64)>, Option<String>)> {
+/// The download under way, and the last one's problem.
+static DOWNLOAD: Mutex<Download> = Mutex::new((None, None));
+
+fn download() -> std::sync::MutexGuard<'static, Download> {
     DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
