@@ -176,7 +176,7 @@ fn doing(activity: Activity) -> &'static str {
     match activity {
         Activity::Typing => tr("Writing…"),
         Activity::Recording => tr("Recording…"),
-        Activity::Attaching => tr("Uploading…"),
+        Activity::Attaching => tr("Attaching…"),
     }
 }
 
@@ -806,7 +806,7 @@ mod tests {
         let typing = PartyStatus { activity: Some(Activity::Typing), ..PartyStatus::default() };
         assert_eq!(line(&typing), "Writing…");
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..PartyStatus::default() };
-        assert_eq!(line(&attaching), "Uploading…");
+        assert_eq!(line(&attaching), "Attaching…");
         let drafting = PartyStatus { activity: Some(Activity::Typing), thinking: true, ..PartyStatus::default() };
         assert_eq!(line(&drafting), "Writing…");
         // Then what an agent's own turn does.
@@ -844,7 +844,7 @@ mod tests {
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Others), ..recording.clone() }), "Chatting…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..recording.clone() }), "Collaborating…");
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..writes(Some(WritingTo::You)) };
-        assert_eq!(line(&attaching), "Uploading…");
+        assert_eq!(line(&attaching), "Attaching…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Agent), ..attaching.clone() }), "Grinding…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..attaching }), "Collaborating…");
         assert_eq!(line(&writes(Some(WritingTo::Channel))), "Collaborating…");
