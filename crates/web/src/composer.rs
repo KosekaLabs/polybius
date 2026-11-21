@@ -824,8 +824,21 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // draft, if the composer is gone by then).
     let upload = move |file: web_sys::File| {
         #[allow(clippy::cast_possible_truncation)]
-        let upload = Upload { key: new_key(), name: file.name(), mime: file.type_(), size: file.size() as i64, voice_ms: None };
-        upload_into(store, key, upload, file.into(), true);
+        let attach = move |blob: web_sys::Blob, name: String, mime: String| {
+            let upload = Upload { key: new_key(), name, mime, size: blob.size() as i64, voice_ms: None };
+            upload_into(store, key, upload, blob, true);
+        };
+        // A picture not every browser shows (a HEIC from an iPhone) is made into one that every browser shows first.
+        if crate::pictures::converted_type(&file.name(), &file.type_()).is_some() {
+            spawn_local(async move {
+                // (Into the place's draft even if its box has gone meanwhile.)
+                let (blob, name, mime) = crate::pictures::displayable(file).await;
+                attach(blob, name, mime);
+            });
+        } else {
+            let (name, mime) = (file.name(), file.type_());
+            attach(file.into(), name, mime);
+        }
     };
 
     // Sends what the prompt holds: it empties at once, so the next message can be written while this one is on its
