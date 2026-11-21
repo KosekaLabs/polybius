@@ -26,7 +26,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Device, Id, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, ToolUse, WritingTo,
+    Channel, ChannelKind, Device, Id, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, ToolUse, WritingTo,
 };
 
 use crate::{AppState, db::Db};
@@ -758,6 +758,8 @@ pub async fn start(state: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    use polybius_protocol::Activity;
+
     use super::*;
 
     const CY: Id = 1;
