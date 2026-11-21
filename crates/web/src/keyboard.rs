@@ -1,8 +1,8 @@
 //! Polybius's own keyboard for the message box on a phone (`public/prompt/keyboard.js`): the only one there (the
 //! system's is never asked for in it), its layout (the interface's language's, or one chosen) and its
 //! haptics as this device asks. It suggests nothing. Kept in the browser's storage under one item that the island reads as
-//! it shows; a change here is told to it at once (an event). Besides the message box, the sign-up and sign-in pages'
-//! fields ask for it too (`data-own-keyboard`, welcome.rs). Its keys are buttons named for screen readers.
+//! it shows; a change here is told to it at once (an event). Besides the message box, every field of text in the
+//! app types with it (a terminal's aside). Its keys are buttons named for screen readers.
 
 use serde_json::{Value, json};
 use sycamore::prelude::*;
@@ -93,7 +93,7 @@ fn keep(prefs: Prefs) {
 
 /// The keyboard's card in the settings, for this device.
 pub fn keyboard_card() -> View {
-    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, in the message box on a phone. On this device."), keyboard_controls())
+    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, for every field on a phone. On this device."), keyboard_controls())
 }
 
 /// The keyboard's choices for this device (its layout and its haptics), each applied at once: in its card in the

@@ -58,6 +58,13 @@
 	will-change: transform;
 }
 
+/* Typing into a dialog's field: over the dialogs (70) and their veil, under the notices of an update (85) and the
+   passkeys' screen (90). */
+.pkb[data-raised],
+.pkb-pull[data-raised] {
+	z-index: 72;
+}
+
 .pkb[data-shown] {
 	transform: none;
 }
@@ -278,9 +285,9 @@
 	background-color: var(--hover);
 }
 
-/* A page whose fields type with the keyboard (`data-keyboard-room`: the sign-up and sign-in pages) leaves room for it
-   under its content as it rises, at its pace, so that every field can scroll above it, and a field scrolled into view
-   stops above it. */
+/* A scroller holding the field the keyboard types into (`data-keyboard-room`: the sign-up and sign-in pages for good,
+   else while the keyboard serves the field, keyboard.js) leaves room for it under its content as it rises, at its
+   pace, so that every field can scroll above it, and a field scrolled into view stops above it. */
 [data-keyboard-room] {
 	transition: padding-bottom var(--keyboard-slide, 0.28s) var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1));
 }
@@ -293,8 +300,18 @@
 	padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
 }
 
+/* A dialog rises above the keyboard while it shows, at its pace (a field of the dialog is what it types into). */
+.dialog-frame {
+	transition: padding-bottom var(--keyboard-slide, 0.28s) var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+:root.own-keyboard-up .dialog-frame {
+	padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
+}
+
 @media (prefers-reduced-motion: reduce) {
-	[data-keyboard-room] {
+	[data-keyboard-room],
+	.dialog-frame {
 		transition: none;
 	}
 }

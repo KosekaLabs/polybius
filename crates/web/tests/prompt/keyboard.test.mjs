@@ -903,16 +903,16 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 	}
 })
 
-// A field of a page that asks for the keyboard (an input, as the sign-up page's), with its caret.
+// A field of text of the page (an input, as the sign-up page's), with its caret.
 function field({type = "text", capitals = "off"} = {}) {
 	const input = new FakeElement("input")
 	input.type = type
+	input.setAttribute("type", type)
 	input.value = ""
 	input.selectionStart = 0
 	input.selectionEnd = 0
 	input.readOnly = false
 	input.disabled = false
-	input.setAttribute("data-own-keyboard", "")
 	input.setAttribute("autocapitalize", capitals)
 	const heard = []
 	input.dispatchEvent = (event) => {
@@ -940,7 +940,7 @@ function field({type = "text", capitals = "off"} = {}) {
 	return {input, heard, sent}
 }
 
-test("a page's field that asks for it types with it: no capital by itself where it starts none, new line sends its form", () => {
+test("a page's field of text types with it: no capital by itself where it starts none, new line sends its form", () => {
 	const {input, heard, sent} = field()
 	fakeDocument.activeElement = input
 	fakeDocument.dispatch("focusout", {target: editor})
@@ -979,6 +979,33 @@ test("a page's field that asks for it types with it: no capital by itself where 
 	assert.equal(state.text.toLowerCase(), `${before}x`.toLowerCase())
 	assert.equal(name.input.value, "Bo")
 	tap("Delete")
+})
+
+test("a terminal's field keeps the system's keyboard; a dialog's field raises the keyboard over the dialogs", () => {
+	const terminal = new FakeElement("div")
+	terminal.className = "xterm"
+	const {input: helper} = field()
+	terminal.append(helper)
+	helper.focus()
+	flush()
+	assert.equal(helper.getAttribute("inputmode"), null, "the terminal reads its own keys")
+	assert.ok(!panel.hasAttribute("data-raised"))
+	const frame = new FakeElement("div")
+	frame.className = "dialog-frame"
+	const {input} = field()
+	frame.append(input)
+	input.focus()
+	flush()
+	assert.equal(input.getAttribute("inputmode"), "none")
+	assert.ok(panel.hasAttribute("data-raised"), "over the dialogs")
+	tap("o")
+	assert.equal(input.value, "o")
+	// The box again: under them.
+	fakeDocument.activeElement = editor
+	fakeDocument.dispatch("focusout", {target: input})
+	keyboard.show(hooks)
+	flush()
+	assert.ok(!panel.hasAttribute("data-raised"))
 })
 
 test("a field's delete takes a whole emoji, and a field with no caret of its own is written whole", () => {
