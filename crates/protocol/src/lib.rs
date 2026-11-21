@@ -2776,6 +2776,52 @@ pub struct UpdateNotice {
     pub words: Option<words::Words>,
 }
 
+/// The web client's previews (`GET /api/previews`): other versions of the interface, each built from a branch
+/// `design/<name>` of the source Polybius updates from and served beside the official one, for the team to try before
+/// one is adopted. Anyone may open one; those who may update build and remove them. `problem` says why the source's
+/// branches could not be read, if they could not (the previews built are listed all the same).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Previews {
+    pub previews: Vec<Preview>,
+    pub may_build: bool,
+    pub problem: Option<String>,
+}
+
+/// One preview: its name (its branch's, `design/` taken off), its branch, what was built of it (if it was), the commit
+/// its branch is at in the source now (if the branch is still there), and whether it is being built or its last build
+/// failed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preview {
+    pub name: String,
+    pub branch: String,
+    pub built: Option<PreviewBuild>,
+    pub tip: Option<String>,
+    pub state: PreviewState,
+}
+
+/// A preview as it was built: from which commit, when, and by whom (a username).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewBuild {
+    pub commit: String,
+    pub at: Timestamp,
+    pub by: String,
+}
+
+/// Whether a preview is being built, or why its last build failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PreviewState {
+    #[default]
+    Idle,
+    Building,
+    Failed {
+        problem: String,
+    },
+}
+
+/// The cookie that says which preview a device shows (its name), served in place of the official web client.
+pub const PREVIEW_COOKIE: &str = "polybius-preview";
+
 /// What `GET /api/updates` answers (the admins, and those an admin lets update): the git source Polybius follows and
 /// what it follows there (a version branch `vN`, `dev`, or a tag `vN-phase.i`), the version running, the newest
 /// commit of what it follows when the last check found it, whether that is an update, the new commits (newest first,

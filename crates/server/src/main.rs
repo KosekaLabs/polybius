@@ -54,6 +54,7 @@ mod notices;
 mod order;
 mod parties;
 mod pending;
+mod previews;
 mod presence;
 mod passkeys;
 mod profile;
@@ -99,7 +100,7 @@ use axum::{
 };
 use mabe::{Context, Result};
 use polybius_protocol::Health;
-use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 use crate::{db::Db, layout::Layout, live::Live};
@@ -368,6 +369,8 @@ fn api() -> Router<AppState> {
         .route("/updates/check", post(updates::check_now))
         .route("/updates/rollback", post(updates::rollback))
         .route("/updates/grants/{id}", put(updates::set_grant))
+        .route("/previews", get(previews::view))
+        .route("/previews/{name}", post(previews::build_now).delete(previews::remove))
         .route("/agent", get(agents::view).put(agents::edit))
         .route("/providers", get(providers::list).post(providers::create))
         .route("/providers/{id}", put(providers::edit).delete(providers::remove))
@@ -627,8 +630,14 @@ pub async fn serve(layout: Layout) -> Result<()> {
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;
 
+    // The web client: the official one, or on a device that opened a preview, that preview's (see `previews`).
+    let opening = axum::Router::new()
+        .route("/preview", get(previews::leave))
+        .route("/preview/{name}", get(previews::open))
+        .with_state(state.clone());
     let app = workspaces::app(install.clone())
-        .fallback_service(ServeDir::new(&web).append_index_html_on_directories(true))
+        .merge(opening)
+        .fallback_service(previews::site(web.clone(), state.layout.previews()))
         .layer(axum::middleware::from_fn_with_state(state.clone(), same_origin))
         .layer(axum::middleware::from_fn(page_policy))
         .layer(CompressionLayer::new().compress_when(worth_compressing))
