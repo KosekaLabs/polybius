@@ -98,6 +98,8 @@ const REORDER_EVENT: &str = "polybius-reorder";
 /// page. The order shows at once and goes to the server, which tells everyone.
 pub fn listen_for_reorder(store: Store) {
     let Some(window) = web_sys::window() else { return };
+    // (The event comes from outside the app's reactive context: what it calls runs in the app's, `may_untracked` needs one.)
+    let scope = use_current_scope();
     let on_reorder = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
         let detail = e.detail();
         let list = js_sys::Reflect::get(&detail, &JsValue::from_str("list")).ok().and_then(|l| l.as_string());
@@ -107,9 +109,11 @@ pub fn listen_for_reorder(store: Store) {
             return;
         };
         let ids: Vec<Id> = ids.iter().filter_map(|id| id.as_f64()).map(|id| id as Id).collect();
-        if list.as_deref() == Some("channels") && store.may_untracked(Act::OrderChannels) {
-            store.reorder_channels(ids);
-        }
+        scope.run_in(|| {
+            if list.as_deref() == Some("channels") && store.may_untracked(Act::OrderChannels) {
+                store.reorder_channels(ids);
+            }
+        });
     });
     let _ = window.add_event_listener_with_callback(REORDER_EVENT, on_reorder.as_ref().unchecked_ref());
     on_reorder.forget(); // lives as long as the page
