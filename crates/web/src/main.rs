@@ -45,6 +45,7 @@ mod open_folders;
 mod page;
 mod parties;
 mod passkeys;
+mod pictures;
 mod player;
 mod previews;
 mod profile;
