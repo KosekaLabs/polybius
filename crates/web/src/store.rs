@@ -76,8 +76,6 @@ pub enum Dialog {
     NoAccess,
     /// An agent's browser tab, watched live (`browser_tabs`).
     BrowserTab(u32),
-    /// Correcting the transcript of a voice message placed in a message's text (`attachments::transcript_editor`).
-    Transcript(Id),
 }
 
 /// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).

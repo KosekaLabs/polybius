@@ -855,31 +855,10 @@
 	display: none;
 }
 
+/* A voice message's, a menu, is as wide whether its transcript is long, short or not made yet. */
 .pbx-preview[data-menu] {
+	width: min(288px, 100%);
 	pointer-events: auto;
-}
-
-/* "Correct it", under a voice message's transcript while it is in the box. */
-.pbx-preview-correct {
-	align-self: flex-start;
-	height: 1.875rem;
-	padding: 0 0.75rem;
-	border-radius: 9999px;
-	color: var(--pbx-muted);
-	font: inherit;
-	font-size: 0.8125rem;
-	font-weight: 500;
-	cursor: pointer;
-	transition:
-		background-color 0.2s var(--pbx-ease),
-		color 0.2s var(--pbx-ease);
-}
-
-.pbx-preview-correct:hover,
-.pbx-preview-correct:focus-visible {
-	background-color: var(--pbx-hover);
-	color: var(--pbx-text);
-	outline: none;
 }
 
 .pbx-preview-name {

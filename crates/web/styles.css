@@ -3038,9 +3038,9 @@
 		pointer-events: auto;
 	}
 
-	/* A voice message's whose transcript one may correct: its button can be reached. */
-	.file-preview[data-correctable] {
-		pointer-events: auto;
+	/* A voice message's, a menu, is as wide whether its transcript is long, short or not made yet. */
+	.file-preview:has(> .voice-said) {
+		width: min(288px, calc(100vw - var(--space-2)));
 	}
 
 	.file-preview-name {
@@ -3110,13 +3110,6 @@
 		pointer-events: auto;
 	}
 
-	/* (Followed by a button, "Correct it", its bottom stays inside the menu's padding.) */
-	.voice-said:not(:last-child) {
-		margin-bottom: 0;
-		border-bottom-left-radius: 0;
-		border-bottom-right-radius: 0;
-	}
-
 	.voice-said-scroll {
 		max-height: 14rem;
 		overflow-y: auto;
@@ -3136,6 +3129,13 @@
 
 	.voice-said-text.faint {
 		color: rgb(var(--faint));
+	}
+
+	/* Still in the box, it is corrected right there: pressed into, typed. */
+	.voice-said-text[data-editable] {
+		cursor: text;
+		caret-color: rgb(var(--accent));
+		outline: none;
 	}
 
 	.voice-said-blur {
@@ -3174,7 +3174,14 @@
 		font-size: 0.8125rem;
 		font-weight: 500;
 		line-height: 1.4;
+		white-space: nowrap;
 		pointer-events: none;
+	}
+
+	.voice-said-head > :first-child {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.voice-said-length {

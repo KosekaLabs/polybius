@@ -888,8 +888,8 @@ function drawRecording(chip, face, type, file) {
 // is called once a picture is in, since its size moves the preview. A voice message's shows its transcript under its
 // header ("Voice message" and its length): it scrolls edge to edge of the menu, under the header and the menu's bottom
 // edge, each over a blur gradient (`data-blur`, blur.js; styled in Polybius's styles.css, `.voice-said`, as a sent
-// message's, `attachments::voice_said_html`); and, with `correct` (still in the box, its transcript made), "Correct
-// it" under it.
+// message's, `attachments::voice_said_html`); and, with `correct` (still in the box, its transcript made), the
+// transcript is corrected right there: typed into, kept when it loses focus or on Enter, put back on Escape.
 function drawPreview(preview, file, placed, correct) {
 	if (isVoice(file)) {
 		const box = element("div", "voice-said")
@@ -899,6 +899,15 @@ function drawPreview(preview, file, placed, correct) {
 		said.textContent = transcript || tr("No transcript yet.")
 		said.toggleAttribute("data-none", !transcript)
 		if (!transcript) said.classList.add("faint")
+		if (correct && transcript) {
+			said.contentEditable = "plaintext-only"
+			if (said.contentEditable !== "plaintext-only") said.contentEditable = "true"
+			said.spellcheck = true
+			said.setAttribute("data-editable", "")
+			said.setAttribute("role", "textbox")
+			said.setAttribute("aria-multiline", "true")
+			said.setAttribute("aria-label", tr("Transcript"))
+		}
 		scroll.append(said)
 		const blur = (where, direction) => {
 			const field = element("div", `voice-said-blur ${where}`)
@@ -914,13 +923,6 @@ function drawPreview(preview, file, placed, correct) {
 		head.append(label, length)
 		box.append(scroll, blur("upper", "to top"), blur("lower", "to bottom"), head)
 		preview.replaceChildren(box)
-		if (correct && transcript) {
-			const button = element("button", "pbx-preview-correct")
-			button.type = "button"
-			button.dataset.correct = ""
-			button.textContent = tr("Correct it")
-			preview.append(button)
-		}
 		return
 	}
 	const name = element("div", "pbx-preview-name")
@@ -2055,10 +2057,27 @@ function mount(host, options) {
 		placePreview()
 	}
 
+	// What was typed into a voice message's transcript, in its menu, handed to the host to keep (unchanged or
+	// emptied, nothing: emptied, it says what it said again).
+	function keepTranscript(said) {
+		const file = previewedFile
+		if (!file || !mayCorrect(file)) return
+		const was = typeof file.transcript === "string" ? file.transcript.trim() : ""
+		const now = said.textContent.trim()
+		if (!now) said.textContent = was
+		if (!now || now === was) return
+		const corrected = copyFile(file)
+		corrected.transcript = now
+		notify("onCorrect", corrected)
+	}
+
 	function hidePreview() {
 		clearTimeout(previewTimer)
 		previewTimer = 0
 		if (!previewed) return
+		// (A transcript being corrected is kept as the menu closes: a press elsewhere closes it before it loses focus.)
+		const editing = document.activeElement
+		if (editing && preview.contains(editing) && editing.hasAttribute?.("data-editable")) keepTranscript(editing)
 		previewed.removeAttribute("data-previewed")
 		previewed.querySelector('[data-part="text"]')?.removeAttribute("aria-expanded")
 		previewed = null
@@ -3051,7 +3070,7 @@ function mount(host, options) {
 			// transcript's button of the voice message whose transcript shows (its click closes it).
 			const chip = event.target.closest?.(".pbx-chip")
 			if (chip && chip === previewed && (event.pointerType !== "mouse" || partAt(event.target, chip) === "text")) return
-			// (A press in the preview itself: its transcript scrolled, "Correct it" pressed.)
+			// (A press in the preview itself: its transcript scrolled, or pressed into to correct it.)
 			if (preview.contains(event.target)) return
 			hidePreview()
 		},
@@ -3220,13 +3239,28 @@ function mount(host, options) {
 		const row = event.target.closest?.(".pbx-party")
 		return row && mentions.contains(row) ? Number(row.dataset.index) : -1
 	}
-	// "Correct it", in a voice message's menu: the host opens its transcript to correct.
-	listen(preview, "click", (event) => {
-		if (!event.target.closest?.("[data-correct]")) return
-		event.preventDefault()
-		const file = previewedFile
-		hidePreview()
-		if (file && mayCorrect(file)) notify("onCorrect", copyFile(file))
+	// A voice message's transcript, corrected in its menu: what is typed is kept once it loses focus (Enter, a press
+	// elsewhere), and handed to the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
+	const transcriptIn = (event) => {
+		const said = event.target.closest?.(".voice-said-text[data-editable]")
+		return said && preview.contains(said) ? said : null
+	}
+	listen(preview, "keydown", (event) => {
+		const said = transcriptIn(event)
+		if (!said || event.isComposing) return
+		if (event.key === "Escape") {
+			event.preventDefault()
+			event.stopPropagation()
+			said.textContent = typeof previewedFile?.transcript === "string" ? previewedFile.transcript.trim() : ""
+			said.blur()
+		} else if (event.key === "Enter" && !event.shiftKey) {
+			event.preventDefault()
+			said.blur()
+		}
+	})
+	listen(preview, "focusout", (event) => {
+		const said = transcriptIn(event)
+		if (said) keepTranscript(said)
 	})
 
 	listen(mentions, "click", (event) => {

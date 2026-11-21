@@ -1694,7 +1694,7 @@ fn workspace_listing() -> Value {
         {
             "name": "transcribe",
             "description": "A message's voice recordings transcribed again by the server's model, in the language you \
-                name (`fr`), else in the one the model hears, saying which: a recording taken for another language is \
+                name (`fr`), else in the one the model hears, saying which, and which model (the admins' choice): a recording taken for another language is \
                 translated or cut short (a transcript far too short for its length), and this gives what was said. \
                 Each with the transcript the message keeps; the message is not changed (its sender corrects their own). \
                 Only a message the person you work for can see too; a few seconds of the server's processor per \
