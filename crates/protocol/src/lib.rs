@@ -837,7 +837,7 @@ pub struct Transcription {
 /// Transcription on the server's graphics cards (`Transcription::card`), as the server's command line set it (`polybius
 /// transcription`): whether this server's Polybius can (built with CUDA, the `cuda` feature), where voice messages go
 /// (`mode`), the file whose presence keeps them off the cards (`busy_file`: a path on the server, empty for none), and
-/// where the last one was transcribed. Read only: nothing of it is taken from a `PUT`.
+/// where the last one was transcribed, and whether the model is on a card now (or why not). Read only: nothing of it is taken from a `PUT`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptionCard {
     #[serde(default)]
@@ -848,6 +848,19 @@ pub struct TranscriptionCard {
     pub busy_file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<CardUse>,
+    /// The model on a card now, waiting for voice messages, if it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_card: Option<CardHeld>,
+    /// Why the model last left a card, or cannot go on one now (`card 0 had only 300 MiB free`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub let_go: Option<String>,
+}
+
+/// The speech-to-text model on a graphics card: which card (its number), and which model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardHeld {
+    pub card: u32,
+    pub model: SpeechModel,
 }
 
 /// Where voice messages are transcribed: on a graphics card when one has room (`auto`, the default), on a card

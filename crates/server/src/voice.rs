@@ -27,11 +27,26 @@ use crate::{
 const LONGEST_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Transcribes the voice message `id` in the background: by the server's command if it names one, else by the model
-/// an admin chose (`transcribe`), unless transcription is off.
-pub fn transcribe_later(state: AppState, id: Id) {
+/// an admin chose (`transcribe`), unless transcription is off. `live`: its uploader and the key of its recording, sent
+/// live as it was made, whose parts were transcribed then (only what is left after them is transcribed now).
+pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
     tokio::spawn(async move {
         let path = file_path(&state.layout.files(), id);
-        let transcript = if crate::transcribe::by_command() {
+        let heard_live = match &live {
+            Some((owner, key)) if !crate::transcribe::by_command() => {
+                crate::transcribe::live::finish(&state, *owner, key, &path).await
+            }
+            _ => None,
+        };
+        let transcript = if let Some(heard) = heard_live {
+            match heard {
+                Ok(text) => text,
+                Err(problem) => {
+                    tracing::warn!("The transcription of {id} failed: {problem}");
+                    String::new()
+                }
+            }
+        } else if crate::transcribe::by_command() {
             by_command(id, &path).await
         } else if crate::transcribe::on(&state).await {
             match crate::transcribe::transcript(&state, &path).await {

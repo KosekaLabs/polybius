@@ -19,12 +19,13 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use candle_core::{D, Device, IndexOp, Tensor};
+use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::whisper::{self as m, Config};
 use polybius_protocol::{SpeechModel, Transcription, access::Act};
 
 mod card;
+pub mod live;
 pub use card::{command, worker};
 
 use crate::{
@@ -81,6 +82,12 @@ static POOL: LazyLock<Option<rayon::ThreadPool>> =
 /// Whether a command of the server's transcribes instead (`voice`).
 pub fn by_command() -> bool {
     std::env::var("POLYBIUS_TRANSCRIBE").is_ok_and(|c| !c.trim().is_empty())
+}
+
+/// Starts what transcription keeps running: the guard of the model on a graphics card, and the live recordings' care.
+pub fn start(state: &AppState) {
+    card::start(state);
+    live::start(state);
 }
 
 /// The model the admins chose (base when none did).
@@ -173,19 +180,30 @@ pub struct Heard {
 /// `transcript`, in the language `language` (`fr`, as Whisper names it) if given, rather than the one the model takes
 /// it to be: one taken for another is translated, or cut short, rather than written down.
 pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>) -> Result<Heard, String> {
-    let language = language.map(str::to_owned);
+    let ask =
+        card::Ask { audio: path.to_string_lossy().into_owned(), language: language.map(str::to_owned), ..card::Ask::default() };
+    part(state, ask, false).await.and_then(|heard| heard.ok_or_else(|| "not on the graphics card".into()))
+}
+
+/// The transcript of what `ask` names (a part of a recording), on the graphics card if the model is there, else (unless
+/// `card_only`: none then) on the processor.
+async fn part(state: &AppState, ask: card::Ask, card_only: bool) -> Result<Option<Heard>, String> {
     let model = chosen(state).await;
     if model == SpeechModel::Off {
         return Err("transcription is off".into());
     }
     let dir = ensure(&state.layout.models(), model).await?;
     // (On the graphics card when it may go there, else on the processor.)
-    if let Some(heard) = card::transcribe(state, model, &dir, path, language.as_deref()).await {
-        return Ok(heard);
+    if let Some(heard) = card::transcribe(state, model, &dir, &ask, !card_only).await {
+        return Ok(Some(heard));
     }
-    let path = path.to_owned();
+    if card_only {
+        return Ok(None);
+    }
+    let card::Ask { audio: path, from, to, language } = ask;
     let done = tokio::task::spawn_blocking(move || {
-        let audio = decode(&path)?;
+        let audio = decode(Path::new(&path))?;
+        let audio = between(&audio, from, to);
         let mut engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
         if engine.as_ref().is_none_or(|e| e.model != model) {
             *engine = None;
@@ -201,7 +219,7 @@ pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>
             Some(code) => Some(engine.language(code)?),
             None => None,
         };
-        let mut run = || engine.transcribe(&audio, forced).map_err(|e| e.to_string());
+        let mut run = || engine.transcribe(audio, forced).map_err(|e| e.to_string());
         match POOL.as_ref() {
             Some(pool) => pool.install(run),
             None => run(),
@@ -219,7 +237,7 @@ pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>
             let_go();
         }
     });
-    done
+    done.map(Some)
 }
 
 /// Lets go of the model in memory, unless a recording is going through it (it stays: its own idle time comes after).
@@ -235,7 +253,14 @@ fn let_go() {
 async fn overview(state: &AppState) -> Transcription {
     let (models, model) = (state.layout.models(), chosen(state).await);
     let (mode, busy_file) = card::chosen(state).await;
-    let card = polybius_protocol::TranscriptionCard { built: card::BUILT, mode, busy_file, last: card::last() };
+    let card = polybius_protocol::TranscriptionCard {
+        built: card::BUILT,
+        mode,
+        busy_file,
+        last: card::last(),
+        on_card: card::on_card(),
+        let_go: card::let_go_why(),
+    };
     let status = status();
     Transcription {
         model,
@@ -292,6 +317,15 @@ fn decode(path: &Path) -> Result<Vec<f32>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
     let (samples, rate) = decode_from(Box::new(file)).map_err(|e| format!("Could not decode the recording: {e}"))?;
     Ok(resample(&samples, rate, m::SAMPLE_RATE as u32))
+}
+
+/// The part of `audio` (mono, 16 kHz) from `from` seconds to `to` (its end if none).
+fn between(audio: &[f32], from: f64, to: Option<f64>) -> &[f32] {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let at = |seconds: f64| ((seconds.max(0.0) * f64::from(m::SAMPLE_RATE as u32)) as usize).min(audio.len());
+    let start = at(from);
+    let end = to.map_or(audio.len(), at).max(start);
+    &audio[start..end]
 }
 
 /// Decodes any recording Symphonia reads (Opus too), its channels mixed down. Answers the samples and their rate.
@@ -402,8 +436,12 @@ fn mel_filters(mels: usize, n_fft: usize, rate: f64) -> Vec<f32> {
     const MIN_LOG_HZ: f64 = 1000.0;
     let min_log_mel = MIN_LOG_HZ / F_SP;
     let log_step = 6.4_f64.ln() / 27.0;
-    let to_mel = |hz: f64| if hz >= MIN_LOG_HZ { min_log_mel + (hz / MIN_LOG_HZ).ln() / log_step } else { hz / F_SP };
-    let to_hz = |mel: f64| if mel >= min_log_mel { MIN_LOG_HZ * (log_step * (mel - min_log_mel)).exp() } else { F_SP * mel };
+    let to_mel = |hz: f64| {
+        if hz >= MIN_LOG_HZ { min_log_mel + (hz / MIN_LOG_HZ).ln() / log_step } else { hz / F_SP }
+    };
+    let to_hz = |mel: f64| {
+        if mel >= min_log_mel { MIN_LOG_HZ * (log_step * (mel - min_log_mel)).exp() } else { F_SP * mel }
+    };
     let bins = n_fft / 2 + 1;
     let (lo, hi) = (to_mel(0.0), to_mel(rate / 2.0));
     let points: Vec<f64> = (0..mels + 2).map(|i| to_hz(lo + (hi - lo) * i as f64 / (mels + 1) as f64)).collect();
@@ -501,6 +539,8 @@ struct Engine {
     model: SpeechModel,
     /// Where it runs: the processor, or a graphics card (`gpu`).
     device: Device,
+    /// Its numbers: 32-bit on the processor, 16-bit on a card (half the memory, many times faster there).
+    dtype: DType,
     encoder: crate::whisper::Encoder,
     decoder: crate::whisper::Decoder,
     config: Config,
@@ -525,7 +565,8 @@ impl Engine {
         // (Mapped rather than read whole: the larger models' files are gigabytes, and the server's memory is shared.)
         // SAFETY: a model's files are only ever written as `.part` files then renamed (`ensure`), never in place, so the
         // file mapped does not change while it is read.
-        let weights = unsafe { VarBuilder::from_mmaped_safetensors(&[dir.join("model.safetensors")], m::DTYPE, &device) }
+        let dtype = if device.is_cuda() { DType::F16 } else { m::DTYPE };
+        let weights = unsafe { VarBuilder::from_mmaped_safetensors(&[dir.join("model.safetensors")], dtype, &device) }
             .map_err(|e| format!("model.safetensors: {e}"))?;
         let encoder = crate::whisper::Encoder::load(weights.pp("model.encoder"), &config).map_err(|e| e.to_string())?;
         let decoder = crate::whisper::Decoder::load(weights.pp("model.decoder"), &config).map_err(|e| e.to_string())?;
@@ -541,6 +582,7 @@ impl Engine {
         Ok(Self {
             model,
             device,
+            dtype,
             languages: tokens.languages(start, transcribe),
             no_speech: m::NO_SPEECH_TOKENS.iter().find_map(|name| tokens.id(name).ok()),
             end: tokens.id(m::EOT_TOKEN)?,
@@ -574,7 +616,7 @@ impl Engine {
         let mels = self.config.num_mel_bins;
         let mel = m::audio::pcm_to_mel(&self.config, audio, &self.filters);
         let frames = mel.len() / mels;
-        let mel = Tensor::from_vec(mel, (1, mels, frames), &device)?;
+        let mel = Tensor::from_vec(mel, (1, mels, frames), &device)?.to_dtype(self.dtype)?;
         // (Only the recording's own frames: the padding `pcm_to_mel` adds after them is silence.)
         let heard = audio.len().div_ceil(m::HOP_LENGTH).min(frames);
         let mut text = Vec::new();

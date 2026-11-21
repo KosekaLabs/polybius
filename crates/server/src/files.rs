@@ -414,6 +414,8 @@ pub struct UploadQuery {
     /// `voice` for a voice message; otherwise an image or a file, by its type.
     kind: Option<String>,
     duration_ms: Option<i64>,
+    /// For a voice message, the key of its recording sent live as it was made (`transcribe::live`).
+    live: Option<String>,
 }
 
 /// A file name safe to show and to send back in a header: no path, no control characters, at most 200 characters.
@@ -423,7 +425,7 @@ fn clean_name(raw: &str) -> String {
     if name.trim().is_empty() { "file".into() } else { name.trim().to_owned() }
 }
 
-/// `POST /api/uploads?name=&kind=&duration_ms=`: stores a file (the body, streamed to disk) to send with a message.
+/// `POST /api/uploads?name=&kind=&duration_ms=&live=`: stores a file (the body, streamed to disk) to send with a message.
 pub async fn upload(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -441,7 +443,9 @@ pub async fn upload(
         Some("voice") if VOICE_TYPES.contains(&declared.as_str()) => (AttachmentKind::Voice, declared),
         Some("voice") => match sniff_audio(temporary.path()).await {
             Some(audio) => (AttachmentKind::Voice, audio.to_owned()),
-            None => return Err(ApiError::BadRequest("A voice message must be an audio recording.".into())),
+            None => {
+                return Err(ApiError::BadRequest("A voice message must be an audio recording.".into()));
+            }
         },
         _ if IMAGE_TYPES.contains(&declared.as_str()) => (AttachmentKind::Image, declared),
         // Anything else is a file to download, whatever it claims to be.
@@ -475,7 +479,7 @@ pub async fn upload(
         return Err(ApiError::Internal);
     }
     if kind == AttachmentKind::Voice {
-        crate::voice::transcribe_later(state.clone(), id);
+        crate::voice::transcribe_later(state.clone(), id, query.live.map(|key| (me.id, key)));
     }
     let attachment = Attachment { id, name, mime, size, kind, duration_ms, transcript: None };
     Ok((StatusCode::CREATED, Json(attachment)))

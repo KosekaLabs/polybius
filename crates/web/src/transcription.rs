@@ -136,9 +136,19 @@ pub fn transcription_card(store: Store) -> View {
         let busy =
             if card.busy_file.is_empty() { String::new() } else { trf("Not while {path} is there.", &[("path", &card.busy_file)]) };
         let last = if card.built { card_words(&card) } else { String::new() };
+        let now = match (&card.on_card, &card.let_go) {
+            _ if !card.built || card.mode == CardMode::Processor => String::new(),
+            (Some(held), _) => trf(
+                "The model ({model}) is on graphics card {card}, ready.",
+                &[("model", &model_name(held.model)), ("card", &held.card)],
+            ),
+            (None, Some(why)) => trf("The model is not on a graphics card now: {why}.", &[("why", why)]),
+            (None, None) => tr("The model is not on a graphics card now.").to_owned(),
+        };
         view! {
             div(class="space-y-1/2 text-sm text-muted") {
                 p { (tr("Where voice messages are transcribed:")) " " (mode) " " (busy) }
+                p { (now) }
                 p { (last) }
                 p(class="hint") { (tr("Set on the server: polybius transcription device auto|card|processor.")) }
             }
@@ -149,7 +159,7 @@ pub fn transcription_card(store: Store) -> View {
         div(class="space-y-1") {
             (crate::ui::choice(options.clone(), move || info.with(|i| i.as_ref().map(|i| i.model)), pick, "", tr("Model"), tr("Model")))
             p(class="hint") {
-                (tr("Whisper, run on the server itself, so no recording leaves it. Tiny is the fastest; each size after it is slower and more accurate, Large (Turbo) the most accurate (French included), Medium slower than it and less accurate. A model is downloaded once from Hugging Face, then kept in memory while voice messages come, and let go of after a quarter of an hour without one."))
+                (tr("Whisper, run on the server itself, so no recording leaves it. Tiny is the fastest; each size after it is slower and more accurate, Large (Turbo) the most accurate (French included), Medium slower than it and less accurate. A model is downloaded once from Hugging Face, then kept in memory while voice messages come, and let go of after a quarter of an hour without one; on a graphics card it stays, while the card has room."))
             }
             (move || match info.get_clone() {
                 None => view! { p(class="hint") { (tr("Looking…")) } },

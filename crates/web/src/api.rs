@@ -202,10 +202,19 @@ pub async fn delete_with<T: DeserializeOwned>(path: &str, body: &impl Serialize)
 }
 
 /// Uploads a file (a `Blob` or a `File`) to send with a message.
-pub async fn upload(blob: &web_sys::Blob, name: &str, voice_ms: Option<i64>) -> ApiResult<polybius_protocol::Attachment> {
+pub async fn upload(
+    blob: &web_sys::Blob,
+    name: &str,
+    voice_ms: Option<i64>,
+    live: Option<&str>,
+) -> ApiResult<polybius_protocol::Attachment> {
     let mut path = format!("/api/uploads?name={}", crate::markdown::encode(name));
     if let Some(ms) = voice_ms {
         path.push_str(&format!("&kind=voice&duration_ms={ms}"));
+    }
+    // (The recording's pieces went to the server as it was made: their transcript is under way.)
+    if let Some(key) = live {
+        path.push_str(&format!("&live={}", crate::markdown::encode(key)));
     }
     let mime = blob.type_();
     let request = Request::post(&ws_path(&path))

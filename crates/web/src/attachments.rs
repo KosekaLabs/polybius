@@ -696,6 +696,11 @@ pub struct Pieces {
 }
 
 impl Pieces {
+    /// The key its pieces went to the server under, as it was recorded (`/api/voice/live/{key}`).
+    pub fn live_key(&self) -> String {
+        self.id.to_string()
+    }
+
     pub fn forget(&self) {
         crate::keep::forget_recording(self.place, self.id);
     }
@@ -939,6 +944,11 @@ impl Recorder {
                 #[allow(clippy::cast_possible_truncation)]
                 let ms = clock.borrow().total_ms() as i64;
                 crate::keep::keep_piece(place, id, seq, &mime, ms, &data);
+                // (And sent to the server as it comes, which transcribes it while it is recorded.)
+                let piece = data.clone();
+                spawn_local(async move {
+                    let _ = api::send_blob::<()>("PUT", &format!("/api/voice/live/{id}/{seq}"), &piece).await;
+                });
                 chunks.borrow_mut().push(data);
             })
         };
@@ -967,6 +977,9 @@ impl Recorder {
                 let pieces = Pieces { place, id };
                 if end.get() == End::Discard {
                     pieces.forget();
+                    spawn_local(async move {
+                        let _ = api::delete::<()>(&format!("/api/voice/live/{id}")).await;
+                    });
                     return;
                 }
                 let parts = js_sys::Array::new();

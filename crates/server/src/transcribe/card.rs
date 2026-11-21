@@ -1,19 +1,23 @@
 //! Voice messages transcribed on the server's graphics card, when this Polybius was built with CUDA (the `cuda`
 //! feature, NVIDIA's cards; others to come), many times faster than on the processor, so the larger models come back
-//! in seconds. Nothing to set up: by default (`auto`) a voice message goes on a card when one has room for it, and on
-//! the processor otherwise. Only the server's command line changes that (`polybius transcription device
+//! in seconds. Nothing to set up: by default (`auto`) the model lives on a card when one has room for it, and voice
+//! messages go on the processor otherwise. Only the server's command line changes that (`polybius transcription device
 //! auto|card|processor`, and `polybius transcription busy-file PATH|none`), not the settings.
 //!
-//! A card is shared, first of all with what trains on it, so it is taken only for the moment a voice message needs
-//! it, and only when that leaves the others room:
+//! A card is shared, first of all with what trains on it, so the model stays there only while it leaves the others
+//! room, and makes way at once when they need it:
 //!
-//! - **Each voice message has a process of its own** (`polybius whisper-worker`), which loads the model onto the card,
-//!   transcribes, and exits: nothing of the card stays held between two voice messages. One at a time.
+//! - **The model is resident**: a process of its own (`polybius whisper-worker`) loads it onto the card as the server
+//!   starts (or as soon as there is room), in 16-bit numbers (half the memory of the processor's 32), and keeps it
+//!   there; each voice message is a line sent to it, its transcript a line back, in seconds. One at a time.
 //! - **The card with the most memory free**, of all the server's.
+//! - **A guard** looks at the card every `GUARD_HELD`: when its free memory falls under `RELEASE` (something else
+//!   needs it), the worker is ended at once, its memory with it, and the processor takes over; it loads again once
+//!   the model and `MARGIN` fit again. Ended too when the busy file comes, the model chosen changes, or the device.
 //! - **Not while the busy file is there**: a path on the server named with the command line (a training's marker while
 //!   it times itself, say), there and naming no process that ended (a line `pid <n>`).
-//! - **Not without room** (`auto`): the model's weights (as 32-bit numbers, the same results as the processor's) and its
-//!   work need to be free on the card, and `MARGIN` more beside them for the others. `card` tries it all the same.
+//! - **Not without room** (`auto`): the model's weights and its work need to be free on the card, and `MARGIN` more
+//!   beside them for the others. `card` tries it all the same.
 //! - **The processor takes over** whenever the card is not to be used, or fails, and the admins see why.
 //!
 //! Each kernel candle runs is compiled for the card by its driver the first time (`CUDA_CACHE_*`): it keeps them.
@@ -25,7 +29,7 @@ use std::{
 };
 
 use candle_core::Device;
-use polybius_protocol::{CardMode, CardUse, SpeechModel};
+use polybius_protocol::{CardHeld, CardMode, CardUse, SpeechModel};
 use serde::{Deserialize, Serialize};
 
 use super::{Engine, Heard};
@@ -41,18 +45,53 @@ pub const BUILT: bool = cfg!(feature = "cuda");
 const MODE: &str = "transcription_device";
 /// The installation's setting naming the busy file.
 const BUSY_FILE: &str = "transcription_card_busy_file";
-/// What stays free on the card beside the model, for what else runs there, in MiB.
+/// What stays free on the card beside the model, for what else runs there, as it loads, in MiB.
 const MARGIN: u64 = 1200;
+/// Under this much free on its card, in MiB, the model makes way at once: something else needs the card's memory (a
+/// quarter of it while a voice message goes through, whose own work takes some for a few seconds).
+const RELEASE: u64 = 400;
 /// What the model needs beside its weights (the card's context, cuBLAS's workspace, a window's work), in MiB: large v3
-/// turbo was seen taking 4,252 MiB in all on an RTX 5060 Ti (its weights 3,086).
+/// turbo was seen taking 4,252 MiB in all on an RTX 5060 Ti with its weights in 32-bit numbers (3,086 of them).
 const WORKING: u64 = 1300;
 /// How long a voice message may take on the card before the processor takes over.
 const LONGEST: Duration = Duration::from_secs(5 * 60);
+/// How long the worker may take to load the model onto the card, and have the driver compile candle's kernels for it
+/// the first time.
+const LOADING: Duration = Duration::from_secs(10 * 60);
+/// How often the guard looks at the card while the model is on it.
+const GUARD_HELD: Duration = Duration::from_secs(2);
+/// How often it looks for room for it, while it is not.
+const GUARD_WAITING: Duration = Duration::from_secs(10);
+/// How long after a worker failed to load before another is tried.
+const AFTER_FAILURE: Duration = Duration::from_secs(5 * 60);
 
-/// One voice message on the card at a time.
-static ONE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
+/// The worker, while the model is on a card. Its lock is the one voice message at a time.
+static RESIDENT: LazyLock<tokio::sync::Mutex<Option<Resident>>> = LazyLock::new(tokio::sync::Mutex::default);
+/// What is on a card, and the worker's process, seen without waiting for a voice message to end (the guard ends the
+/// process at once).
+static HELD: Mutex<Option<(CardHeld, u32)>> = Mutex::new(None);
+/// Why the model last left a card, or could not go on one.
+static LET_GO: Mutex<Option<String>> = Mutex::new(None);
 /// Where the last voice message was transcribed.
 static LAST: Mutex<Option<CardUse>> = Mutex::new(None);
+
+fn held() -> Option<(CardHeld, u32)> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// What is on a card now, if anything.
+pub fn on_card() -> Option<CardHeld> {
+    held().map(|(held, _)| held)
+}
+
+/// Why the model last left a card, or could not go on one.
+pub fn let_go_why() -> Option<String> {
+    LET_GO.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn set_let_go(why: Option<String>) {
+    *LET_GO.lock().unwrap_or_else(PoisonError::into_inner) = why;
+}
 
 /// Where the last voice message was transcribed, if one was since the server started.
 pub fn last() -> Option<CardUse> {
@@ -117,7 +156,7 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
     }
 }
 
-/// What a model needs free on the card, in MiB: its weights as 32-bit numbers, and its work.
+/// What a model needs free on the card, in MiB: its weights as 16-bit numbers, and its work.
 pub fn need(model: SpeechModel) -> u64 {
     let parameters: u64 = match model {
         SpeechModel::Off => 0,
@@ -127,7 +166,7 @@ pub fn need(model: SpeechModel) -> u64 {
         SpeechModel::Medium => 769,
         SpeechModel::Turbo => 809,
     };
-    parameters * 1_000_000 * 4 / (1024 * 1024) + WORKING
+    parameters * 1_000_000 * 2 / (1024 * 1024) + WORKING
 }
 
 /// Whether the busy file says the card is busy: there, and not naming a process that ended.
@@ -180,45 +219,217 @@ async fn which(state: &AppState, model: SpeechModel) -> Result<u32, CardUse> {
     Ok(index)
 }
 
-/// What the worker answers.
-#[derive(Serialize, Deserialize)]
-struct Answer {
-    text: String,
-    language: Option<String>,
+/// The worker: the model on a card, waiting for voice messages.
+struct Resident {
+    held: CardHeld,
+    /// (Ended with it: `kill_on_drop`.)
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 }
 
-/// Transcribes the recording at `path` on the card, if it may go there now; none if it may not, or failed (the
-/// processor takes over: the admins see why).
-pub async fn transcribe(
-    state: &AppState,
-    model: SpeechModel,
-    dir: &Path,
-    path: &Path,
-    language: Option<&str>,
-) -> Option<Heard> {
-    let _one = ONE.lock().await;
-    let card = match which(state, model).await {
-        Ok(card) => card,
-        Err(why) => {
-            remember(why);
-            return None;
+/// What the worker is asked: the recording at `audio`, from `from` seconds to `to` (its end if none), in `language`
+/// (as Whisper names it) if given, else the one it hears.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Ask {
+    pub audio: String,
+    #[serde(default)]
+    pub from: f64,
+    #[serde(default)]
+    pub to: Option<f64>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// What the worker answers: first that the model is loaded (`ready`), then each transcript, or what went wrong.
+#[derive(Default, Serialize, Deserialize)]
+struct Answer {
+    #[serde(default)]
+    ready: bool,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    problem: Option<String>,
+}
+
+/// Starts the guard, which puts the model on a card and keeps it there while it may stay (built with CUDA only).
+pub fn start(state: &AppState) {
+    if !BUILT {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut wait_until = None::<tokio::time::Instant>;
+        loop {
+            guard(&state, &mut wait_until).await;
+            tokio::time::sleep(if held().is_some() { GUARD_HELD } else { GUARD_WAITING }).await;
         }
+    });
+}
+
+/// One look of the guard's: lets the model go if it may not stay, or puts it on a card if it may go there now.
+async fn guard(state: &AppState, wait_until: &mut Option<tokio::time::Instant>) {
+    let model = super::chosen(state).await;
+    let (mode, busy_file) = chosen(state).await;
+    let wanted = model != SpeechModel::Off
+        && !super::by_command()
+        && mode != CardMode::Processor
+        && super::downloaded(&state.layout.models(), model);
+    let now = held();
+    if !wanted {
+        if now.is_some() {
+            release("the server no longer transcribes on the graphics card, or another model was chosen".into());
+        }
+        return;
+    }
+    if now.as_ref().is_some_and(|(h, _)| h.model != model) {
+        release(format!("the model {} was chosen", model.name()));
+        return;
+    }
+    if busy(&busy_file) {
+        if now.is_some() {
+            release("the busy file came".into());
+        } else {
+            set_let_go(Some("the busy file is there".into()));
+        }
+        return;
+    }
+    let Some(cards) = cards().await else { return };
+    if let Some((h, _)) = now {
+        let free = cards.iter().find(|(index, _)| *index == h.card).map(|(_, free)| *free);
+        // (While it transcribes, its own work takes some of the card's memory for a few seconds, and gives it back:
+        // only far less free then ends it.)
+        let working = RESIDENT.try_lock().is_err();
+        let least = if working { RELEASE / 4 } else { RELEASE };
+        match free {
+            Some(free) if free < least => release(format!("card {} had only {free} MiB free", h.card)),
+            None => release(format!("card {} no longer answers", h.card)),
+            Some(_) => {
+                // (A worker that ended on its own is let go of, to load again.)
+                if let Ok(mut resident) = RESIDENT.try_lock()
+                    && let Some(r) = resident.as_mut()
+                    && r.child.try_wait().ok().flatten().is_some()
+                {
+                    *resident = None;
+                    forget_held();
+                    set_let_go(Some("its process ended".into()));
+                }
+            }
+        }
+        return;
+    }
+    if wait_until.is_some_and(|until| tokio::time::Instant::now() < until) {
+        return;
+    }
+    let Some((card, free)) = cards.into_iter().max_by_key(|(_, free)| *free) else {
+        return;
     };
-    match run(card, model, dir, path, language).await {
+    let need = need(model) + MARGIN;
+    if mode == CardMode::Auto && free < need {
+        set_let_go(Some(format!("card {card} has {free} MiB free, {need} needed")));
+        return;
+    }
+    // (Not while a voice message loads it itself.)
+    let Ok(mut resident) = RESIDENT.try_lock() else {
+        return;
+    };
+    if resident.is_some() {
+        return;
+    }
+    let dir = super::folder(&state.layout.models(), model);
+    match spawn(card, model, &dir).await {
+        Ok(loaded) => {
+            tracing::info!("The speech-to-text model {} is on graphics card {card}", model.name());
+            *resident = Some(loaded);
+            set_let_go(None);
+            *wait_until = None;
+        }
+        Err(problem) => {
+            tracing::warn!("The speech-to-text model {} could not go on graphics card {card}: {problem}", model.name());
+            set_let_go(Some(format!("it could not load on card {card}: {problem}")));
+            *wait_until = Some(tokio::time::Instant::now() + AFTER_FAILURE);
+        }
+    }
+}
+
+fn forget_held() {
+    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Ends the worker at once (even in the middle of a voice message, which the processor then takes), and says why.
+fn release(why: String) {
+    if let Some((held, pid)) = HELD.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        tracing::info!("The speech-to-text model leaves graphics card {}: {why}", held.card);
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: a plain signal to the worker's own process, which this server started and has not reaped yet
+            // (its `Child` is still held, so its number cannot have gone to another process).
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    set_let_go(Some(why));
+    if let Ok(mut resident) = RESIDENT.try_lock() {
+        *resident = None;
+    }
+}
+
+/// Transcribes what `ask` names on a card, if it may go there now (and `load`, loading the model there if it is not
+/// yet); none if it may not, or failed (the processor takes over: the admins see why).
+pub async fn transcribe(state: &AppState, model: SpeechModel, dir: &Path, ask: &Ask, load: bool) -> Option<Heard> {
+    let mut resident = RESIDENT.lock().await;
+    let (mode, busy_file) = chosen(state).await;
+    if !BUILT || mode == CardMode::Processor || busy(&busy_file) || resident.as_ref().is_some_and(|r| r.held.model != model) {
+        *resident = None;
+        forget_held();
+    }
+    if resident.as_ref().is_some_and(|r| held().is_none_or(|(h, _)| h != r.held)) {
+        // (The guard ended it.)
+        *resident = None;
+    }
+    if resident.is_none() && !load {
+        return None;
+    }
+    if resident.is_none() {
+        let card = match which(state, model).await {
+            Ok(card) => card,
+            Err(why) => {
+                remember(why);
+                return None;
+            }
+        };
+        match spawn(card, model, dir).await {
+            Ok(loaded) => *resident = Some(loaded),
+            Err(problem) => {
+                tracing::warn!("Transcription on graphics card {card} failed, the processor takes over: {problem}");
+                remember(CardUse::Failed { problem });
+                return None;
+            }
+        }
+    }
+    let worker = resident.as_mut()?;
+    match ask_worker(worker, ask).await {
         Ok(heard) => {
             remember(CardUse::Card);
             Some(heard)
         }
         Err(problem) => {
-            tracing::warn!("Transcription on the graphics card failed, the processor takes over: {problem}");
+            let card = worker.held.card;
+            *resident = None;
+            // (Ended by the guard: it said why.)
+            if held().is_some() {
+                forget_held();
+                tracing::warn!("Transcription on graphics card {card} failed, the processor takes over: {problem}");
+                set_let_go(Some(format!("it failed: {problem}")));
+            }
             remember(CardUse::Failed { problem });
             None
         }
     }
 }
 
-/// Runs the worker, and reads its answer.
-async fn run(card: u32, model: SpeechModel, dir: &Path, path: &Path, language: Option<&str>) -> Result<Heard, String> {
+/// Starts a worker on `card`, and waits for the model to be loaded there.
+async fn spawn(card: u32, model: SpeechModel, dir: &Path) -> Result<Resident, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = tokio::process::Command::new(exe);
     command
@@ -226,50 +437,115 @@ async fn run(card: u32, model: SpeechModel, dir: &Path, path: &Path, language: O
         .arg(card.to_string())
         .arg(model.name())
         .arg(dir)
-        .arg(path)
-        .arg(language.unwrap_or_default())
         // (The driver keeps the kernels it compiled for the card: room for all of candle's.)
         .env("CUDA_CACHE_MAXSIZE", "4294967296")
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(LONGEST, command.output())
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let input = child.stdin.take().ok_or("no input")?;
+    let mut output = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.stdout.take().ok_or("no output")?));
+    let mut errors = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.stderr.take().ok_or("no output")?));
+    let first = tokio::time::timeout(LOADING, output.next_line())
+        .await
+        .map_err(|_| format!("not loaded after {} minutes", LOADING.as_secs() / 60))?
+        .map_err(|e| e.to_string())?;
+    let ready = first.as_deref().and_then(|l| serde_json::from_str::<Answer>(l).ok());
+    match ready {
+        Some(Answer { ready: true, .. }) => {}
+        Some(Answer { problem: Some(problem), .. }) => return Err(problem),
+        _ => {
+            // (What it said as it stopped.)
+            let mut last = String::new();
+            while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(2), errors.next_line()).await {
+                if !line.trim().is_empty() {
+                    last = line;
+                }
+            }
+            return Err(if last.is_empty() { "it stopped".into() } else { last.trim().chars().take(300).collect() });
+        }
+    }
+    // (What it says from now on goes to the server's log.)
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = errors.next_line().await {
+            tracing::warn!("whisper-worker: {line}");
+        }
+    });
+    let held = CardHeld { card, model };
+    let pid = child.id().unwrap_or_default();
+    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some((held.clone(), pid));
+    Ok(Resident { held, child, input, output })
+}
+
+/// Asks the worker, and reads its answer.
+async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Heard, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut line = serde_json::to_string(ask).map_err(|e| e.to_string())?;
+    line.push('\n');
+    worker.input.write_all(line.as_bytes()).await.map_err(|e| format!("it stopped ({e})"))?;
+    worker.input.flush().await.map_err(|e| format!("it stopped ({e})"))?;
+    let answer = tokio::time::timeout(LONGEST, worker.output.next_line())
         .await
         .map_err(|_| format!("no answer after {} minutes", LONGEST.as_secs() / 60))?
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
-        let said = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it stopped").trim();
-        return Err(said.chars().take(300).collect());
+        .map_err(|e| e.to_string())?
+        .ok_or("it stopped")?;
+    let answer: Answer = serde_json::from_str(&answer).map_err(|e| format!("its answer: {e}"))?;
+    match answer.problem {
+        Some(problem) => Err(problem),
+        None => Ok(Heard { text: answer.text, language: answer.language }),
     }
-    let answer: Answer = serde_json::from_slice(&out.stdout).map_err(|e| format!("its answer: {e}"))?;
-    Ok(Heard { text: answer.text, language: answer.language })
 }
 
-/// `polybius whisper-worker <card> <model> <folder> <recording> [language]`: transcribes one recording on the card
-/// numbered `card`, prints its transcript (JSON) and exits.
+/// `polybius whisper-worker <card> <model> <folder>`: loads the model in `folder` onto the card numbered `card` (in
+/// 16-bit numbers), says it is ready (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`,
+/// JSON), answering each on a line of its output, until its input ends.
 pub fn worker(args: &[String]) -> mabe::Result<()> {
-    match work(args) {
-        Ok(answer) => {
-            println!("{answer}");
-            Ok(())
+    use std::io::{BufRead, Write};
+    let say = |answer: &Answer| {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{}", serde_json::to_string(answer).unwrap_or_default());
+        let _ = out.flush();
+    };
+    let loaded = (|| {
+        let [card, model, dir] = args else {
+            return Err("Usage: polybius whisper-worker CARD MODEL FOLDER".to_owned());
+        };
+        let card: usize = card.parse().map_err(|_| format!("no card {card}"))?;
+        let model = SpeechModel::from_name(model).filter(|m| *m != SpeechModel::Off).ok_or(format!("no model {model}"))?;
+        let device = Device::new_cuda(card).map_err(|e| format!("the card: {e}"))?;
+        let mut engine = Engine::load(model, Path::new(dir), device)?;
+        // (A second of silence, so the kernels are compiled for the card, and its memory taken, before the first
+        // voice message.)
+        engine.transcribe(&[0.0; 16_000], None).map_err(|e| e.to_string())?;
+        Ok(engine)
+    })();
+    let mut engine = match loaded {
+        Ok(engine) => engine,
+        Err(problem) => {
+            say(&Answer { problem: Some(problem.clone()), ..Answer::default() });
+            mabe::bail!("{problem}")
         }
-        Err(problem) => mabe::bail!("{problem}"),
+    };
+    say(&Answer { ready: true, ..Answer::default() });
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let answer =
+            match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| heard(&mut engine, &ask)) {
+                Ok(heard) => Answer { text: heard.text, language: heard.language, ..Answer::default() },
+                Err(problem) => Answer { problem: Some(problem), ..Answer::default() },
+            };
+        say(&answer);
     }
+    Ok(())
 }
 
-fn work(args: &[String]) -> Result<String, String> {
-    let [card, model, dir, path, rest @ ..] = args else {
-        return Err("Usage: polybius whisper-worker CARD MODEL FOLDER RECORDING [LANGUAGE]".into());
-    };
-    let card: usize = card.parse().map_err(|_| format!("no card {card}"))?;
-    let model = SpeechModel::from_name(model).filter(|m| *m != SpeechModel::Off).ok_or(format!("no model {model}"))?;
-    let language = rest.first().map(|l| l.trim()).filter(|l| !l.is_empty());
-    let device = Device::new_cuda(card).map_err(|e| format!("the card: {e}"))?;
-    let audio = super::decode(Path::new(path))?;
-    let mut engine = Engine::load(model, Path::new(dir), device)?;
-    let forced = language.map(|code| engine.language(code)).transpose()?;
-    let heard = engine.transcribe(&audio, forced).map_err(|e| e.to_string())?;
-    serde_json::to_string(&Answer { text: heard.text, language: heard.language }).map_err(|e| e.to_string())
+/// What `ask` names, transcribed by `engine`.
+fn heard(engine: &mut Engine, ask: &Ask) -> Result<Heard, String> {
+    let audio = super::decode(Path::new(&ask.audio))?;
+    let audio = super::between(&audio, ask.from, ask.to);
+    let forced = ask.language.as_deref().map(|code| engine.language(code)).transpose()?;
+    engine.transcribe(audio, forced).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -284,8 +560,8 @@ mod tests {
 
     #[test]
     fn what_a_model_needs_on_the_card() {
-        assert_eq!(need(SpeechModel::Tiny), 148 + WORKING);
-        assert_eq!(need(SpeechModel::Turbo), 3086 + WORKING);
+        assert_eq!(need(SpeechModel::Tiny), 74 + WORKING);
+        assert_eq!(need(SpeechModel::Turbo), 1543 + WORKING);
     }
 
     #[test]
