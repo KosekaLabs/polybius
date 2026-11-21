@@ -230,6 +230,11 @@
 			var(--glass-lift);
 	}
 
+	/* Polybius's mark (black, transparent) in the app's own places: white in a dark mode. */
+	:root[data-mode="dark"] .polybius-mark {
+		filter: invert(1);
+	}
+
 	/* A pane whose content passes under its own bars: its glass is a layer behind the content (::before) rather than
 	   the pane itself. A backdrop filter only sees what lies behind its nearest ancestor with a backdrop filter, a
 	   filter, a mask or an opacity below 1: on the pane, the blurs inside it would see only the pane's own translucent

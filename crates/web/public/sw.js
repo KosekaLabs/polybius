@@ -79,7 +79,7 @@ self.addEventListener("push", (event) => {
 		self.registration.showNotification(data.title || "Polybius", {
 			body: data.body || "",
 			icon: "/icons/icon-192.png",
-			badge: "/icons/icon-192.png",
+			badge: "/icons/mark-192.png",
 			// A newer notification from the same conversation (or thread) replaces the one before it.
 			tag: data.tag || undefined,
 			renotify: Boolean(data.tag),

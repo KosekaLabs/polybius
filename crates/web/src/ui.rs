@@ -65,7 +65,7 @@ pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> V
             }
             None => view! {
                 span(class=format!("face-picture grid place-items-center rounded-full glass-chip {size}")) {
-                    img(src="/icons/icon.svg", alt="", class=mark)
+                    img(src="/icons/mark.svg", alt="", class=format!("polybius-mark {mark}"))
                 }
             },
         })

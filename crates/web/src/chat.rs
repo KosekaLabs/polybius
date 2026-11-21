@@ -754,7 +754,7 @@ fn message_view(
     let lead = if with_header && polybius_speaks {
         view! {
             span(class="grid h-9 w-9 flex-none place-items-center rounded-full glass-chip", title="Polybius") {
-                img(src="/icons/icon.svg", alt="", class="h-4 w-4")
+                img(src="/icons/mark.svg", alt="", class="polybius-mark h-4 w-4")
             }
         }
     } else if with_header {
