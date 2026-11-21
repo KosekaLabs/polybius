@@ -1,10 +1,11 @@
 // The whole app in a real browser: a server of its own (a data folder of its own, on a port of its own), the web client
 // as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
 // with its passkey (a virtual one), a channel made, a message written and sent, then edited, a thread replied in, one
-// deleted, a second person invited who sees a mention of them come live, a voice message recorded (a fake microphone),
-// sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and a canvas made and
-// kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and sending on a phone's
-// screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash notice).
+// deleted, a second person invited who sees a mention of them come live and talks in private, a voice message recorded
+// (a fake microphone), sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and
+// a canvas made and kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and
+// sending on a phone's screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash
+// notice).
 //
 //   node crates/web/tests/e2e/app.test.mjs
 //
@@ -476,11 +477,13 @@ async function steps(page) {
 		)
 	})
 
+	// (The second person's page, open until their direct conversation is tried.)
+	let bo = null
 	await test(page, "a second person is invited, and sees a mention of them come live", async () => {
 		const invite = await api(page, "POST", "/api/invites")
 		assert.ok(invite.status < 300 && invite.said?.token, `no invite was made (${invite.status})`)
-		const bo = await person(invite.said.token, true)
-		try {
+		bo = await person(invite.said.token, true)
+		{
 			await signUp(bo, "Bo Builder", "bo")
 			const {said} = await api(page, "GET", "/api/workspace")
 			const id = said?.users?.find((u) => u.username === "bo")?.id
@@ -513,9 +516,50 @@ async function steps(page) {
 			await page.until(mention, "the message with its mention, on Ada's page")
 			// It reaches Bo at once, the mention marked.
 			await bo.until(mention, "the message with its mention, on Bo's page")
+		}
+	})
+
+	// (The sidebar's row of the party named `name` on `on`, tagged `tag`.)
+	const partyRow = (on, name, tag) =>
+		on.until(
+			`(() => { const b = [...document.querySelectorAll("button.side-row")].find((b) => b.textContent.includes(${JSON.stringify(name)}));
+				if (!b) return null; b.setAttribute("data-e2e", ${JSON.stringify(tag)}); return true })()`,
+			`${name} in the sidebar`
+		)
+	// (Whether `words` show as a message, outside the message box.)
+	const said = (words) => `[...document.querySelectorAll(".message-body")].some((b) => !b.closest(".pbx") && b.textContent.trim() === ${JSON.stringify(words)})`
+
+	await test(page, "a direct conversation: unread until read, answered live", async () => {
+		try {
+			await partyRow(page, "Bo Builder", "bo")
+			await page.click('[data-e2e="bo"]')
+			await page.until(`!!document.querySelector('[data-e2e="bo"][aria-current="page"]') && !!document.querySelector(".pbx-editor")`, "the conversation with Bo")
+			await page.click(".pbx-editor")
+			await page.send("Input.insertText", {text: "A word in private"})
+			await page.key("Enter", "Enter", 13)
+			await page.until(said("A word in private"), "the private message, on Ada's page")
+			// Bo, still in the channel, sees it unread in the sidebar; opened, it is read.
+			await partyRow(bo, "Ada Lovelace", "ada")
+			await bo.until(`document.querySelector('[data-e2e="ada"]').classList.contains("unread")`, "Ada's conversation marked unread on Bo's page")
+			await bo.click('[data-e2e="ada"]')
+			await bo.until(said("A word in private"), "the private message, on Bo's page")
+			await bo.until(`!document.querySelector('[data-e2e="ada"]').classList.contains("unread")`, "the conversation read")
+			// Bo answers, and Ada sees it come.
+			await bo.click(".pbx-editor")
+			await bo.send("Input.insertText", {text: "Got it"})
+			await bo.key("Enter", "Enter", 13)
+			await page.until(said("Got it"), "Bo's answer, on Ada's page")
 		} finally {
 			await page.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
 		}
+		// Back to the channel, for the steps after.
+		await page.until(
+			`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+				if (!e) return null; e.setAttribute("data-e2e", "channel-back"); return true })()`,
+			"the channel in the sidebar"
+		)
+		await page.click('[data-e2e="channel-back"]')
+		await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
 	})
 
 	await test(page, "the record button records a voice message, and stops it", async () => {
