@@ -477,7 +477,7 @@ pub fn App() -> View {
             Phase::Loading => view! {
                 div(class="app-root grid place-items-center") {
                     div(class="flex flex-col items-center gap-1 text-sm text-faint") {
-                        span(class="glass grid h-14 w-14 place-items-center rounded-full") { img(src="/icons/icon.svg", alt="", class="h-7 w-7") }
+                        span(class="glass grid h-14 w-14 place-items-center rounded-full") { img(src="/icons/mark.svg", alt="", class="polybius-mark h-7 w-7") }
                         (tr("Connecting…"))
                     }
                 }
