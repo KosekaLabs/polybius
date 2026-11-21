@@ -3556,6 +3556,11 @@ pub(crate) mod tests {
             !told.contains(&format!("{branch} in {} (held for", view::repository(&view::name(&channel)).display())),
             "{told}"
         );
+        // The same commits brought again (a lane, at every session's end) stay on that branch: no new one, no card.
+        let done = landed_for(&state, &channel, &repo, &now, &now, &forged, Landing::Branch("kept"), place, Some(&bo)).await;
+        assert!(done.held && done.said.english().contains(&format!("on the branch {branch}")), "{}", done.said.english());
+        assert_eq!(unmerged::held(&state, channel.id).await.len(), 1);
+        assert_eq!(newest_held_card(&state).await, Some(id));
         // Work built on them is held too, but not put to the admin again.
         let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("e.md", "e\n")], "feat: e")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
