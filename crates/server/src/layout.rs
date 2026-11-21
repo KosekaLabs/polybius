@@ -647,6 +647,22 @@ impl Layout {
         }
     }
 
+    /// Where the web client's previews are served from, each in a folder of its own (see `previews`).
+    pub fn previews(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data, .. } => data.join("previews"),
+            Self::V2 { home, .. } => home.join("previews"),
+        }
+    }
+
+    /// The log of the last preview built.
+    pub fn preview_log(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data, .. } => data.join("preview.log"),
+            Self::V2 { home, .. } => home.join("logs").join("preview.log"),
+        }
+    }
+
     /// Where an earlier version kept the update's log.
     pub fn earlier_update_log(&self) -> PathBuf {
         match self {

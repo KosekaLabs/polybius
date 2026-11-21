@@ -53,6 +53,7 @@ use crate::{
 };
 
 pub(crate) mod authorship;
+mod designs;
 mod lanes;
 mod session;
 pub(crate) mod signed;
@@ -868,7 +869,10 @@ fn instructions(
          repository's own conventions, as its {INSTRUCTIONS} says, ending with the line `Asked-by: {asker_name}` \
          (Polybius reads it); leave nothing uncommitted that should not go in, stay on its main branch, and build on \
          what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings your \
-         commits into the channels' repositories and tells each channel."
+         commits into the channels' repositories and tells each channel. To try another version of a project's \
+         interface beside its main branch (a preview), make a local branch `design/<name>` from the main branch, commit \
+         there, and come back to the main branch before you finish: it comes into the channel's branch of the same \
+         name, never onto its main branch."
     );
     // What the heads' permission mode lets it do (Claude Code holds it to that; this says so beforehand), and how it
     // asks for the rest, when it can ask.
@@ -2290,6 +2294,10 @@ pub async fn work(
                 changes.push(not_in_yet(me, &copy.channel, &problem));
             }
         }
+        // Its design branches too, from work that went well (see `designs`).
+        if matches!(landing, Landing::Main) {
+            changes.extend(designs::bring_in(state, copy, me, Some(&asker)).await);
+        }
     }
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
@@ -2434,7 +2442,9 @@ async fn bring_in_as(
         copy_git(state, &copy.path, None, &["add", "--all"], &[]).await?;
         copy_git(state, &copy.path, None, &["commit", "--quiet", "--no-verify", "-m", &message], &by).await?;
     }
-    let tip = copy_git(state, &copy.path, None, &["rev-parse", "HEAD"], &[]).await?;
+    // (A design branch checked out is not the main branch: the main branch's commits are its own, see `designs`.)
+    let head = if designs::on_a_design(state, copy).await { format!("refs/heads/{main}") } else { "HEAD".to_owned() };
+    let tip = copy_git(state, &copy.path, None, &["rev-parse", &head], &[]).await?;
     if !is_object_id(&tip) {
         return Ok(Brought { said: None, tip: None, branched: false });
     }
@@ -2463,10 +2473,10 @@ async fn bring_in_as(
     in_folder(state, &copy.path, None, &[&system_program("rm"), "-f", "--", &outgoing_text], &[]).await?;
     let not_base = format!("^{base}");
     let bundled =
-        copy_git(state, &copy.path, None, &["bundle", "create", "--quiet", &outgoing_text, "HEAD", &not_base], &[]).await;
+        copy_git(state, &copy.path, None, &["bundle", "create", "--quiet", &outgoing_text, &head, &not_base], &[]).await;
     // (A tip that shares nothing with the main branch leaves nothing to exclude.)
     if bundled.is_err() {
-        copy_git(state, &copy.path, None, &["bundle", "create", "--quiet", &outgoing_text, "HEAD"], &[]).await?;
+        copy_git(state, &copy.path, None, &["bundle", "create", "--quiet", &outgoing_text, &head], &[]).await?;
     }
     if !std::fs::symlink_metadata(&outgoing).is_ok_and(|m| m.is_file()) {
         return Err("the bundle of the commits is not where it should be".into());
@@ -2481,7 +2491,7 @@ async fn bring_in_as(
     let incoming = "refs/polybius/agent-incoming";
     let fetched = state
         .git
-        .run(&repo, &["fetch", "--quiet", "--no-tags", &outgoing_text, &format!("+HEAD:{incoming}")], None, 4096)
+        .run(&repo, &["fetch", "--quiet", "--no-tags", &outgoing_text, &format!("+{head}:{incoming}")], None, 4096)
         .await
         .map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&outgoing);
