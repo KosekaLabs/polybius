@@ -425,6 +425,12 @@ fn jail_of(calls: &crate::agent_tools::Calls) -> Result<std::sync::Arc<Jail>, St
     calls.jail().ok_or_else(|| "Jobs and watches need a session working in its container: this one has none.".into())
 }
 
+/// Whether a job of `agent` started from `place` still runs: that session's own copies stay while one does, as its
+/// container shows them (removed, its folder would be pulled from under it; see `Session::close`).
+pub fn runs_from(agent: Id, place: Place) -> bool {
+    live().values().any(|l| l.standing.agent == agent && l.standing.place == place && l.standing.spec.kind() == "job")
+}
+
 fn running_of(agent: Id, kind: &str) -> usize {
     live().values().filter(|l| l.standing.agent == agent && l.standing.spec.kind() == kind).count()
 }
@@ -1115,9 +1121,12 @@ mod tests {
         // One stopped: it says so; and its keeper's folder is gone.
         let long = run(&calls, "job", json!({ "command": "sleep 600", "for": "a long one" })).await;
         let long = long.unwrap()["job"].as_i64().unwrap();
+        assert!(runs_from(here.agent.id, (1, None)), "a job runs from here");
+        assert!(!runs_from(here.agent.id, (2, None)) && !runs_from(users[0].id, (1, None)));
         assert!(run(&calls, "jobs", json!({ "stop": 999 })).await.is_err());
         run(&calls, "jobs", json!({ "stop": long })).await.unwrap();
         assert_eq!(ended(long).await["state"], "was stopped: you stopped it");
+        assert!(!runs_from(here.agent.id, (1, None)), "no job runs from here any more");
         assert!(!state.layout.job_sockets().join(format!("job-{}-{long}", users[3].id)).exists());
         let _ = std::fs::remove_dir_all(&data);
     }
