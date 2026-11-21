@@ -1670,7 +1670,9 @@ pub struct ReadMark {
 /// Where the person stands in one of their conversations (`GET /api/reads`, and with the workspace): outside threads,
 /// the newest message they have read there, and the newest someone else wrote there that is new to them (none: none
 /// is); and the threads there that are theirs with replies new to them. The conversation is unread while that one is
-/// past the one read, or one of those threads has new replies. It is the person's, kept on the server, so each of
+/// past the one read, or one of those threads has a reply newer than the conversation as they last looked at it (its
+/// mark outside threads, which moves past a thread's replies as the conversation shows: what they glanced over shows
+/// as its thread's dot, not as the conversation unread). It is the person's, kept on the server, so each of
 /// their devices shows the same: their read marks move live on all of them (`Event::Read`).
 ///
 /// A thread is the person's when it is in a direct conversation, they wrote its first message, they have read in it
@@ -1695,9 +1697,10 @@ pub struct ReadState {
 }
 
 impl ReadState {
-    /// Whether something there is new to the person, outside threads or in one of their threads.
+    /// Whether something there is new to the person, outside threads or in one of their threads (a reply newer than
+    /// the conversation as they last looked at it).
     pub fn is_unread(&self) -> bool {
-        self.newest.is_some() || !self.threads.is_empty()
+        self.newest.is_some() || self.threads.iter().any(|t| self.read.is_none_or(|read| t.newest > read))
     }
 }
 

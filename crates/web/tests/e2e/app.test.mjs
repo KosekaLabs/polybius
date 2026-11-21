@@ -555,6 +555,44 @@ async function steps(page) {
 			await bo.send("Input.insertText", {text: "Got it"})
 			await bo.key("Enter", "Enter", 13)
 			await page.until(said("Got it"), "Bo's answer, on Ada's page")
+			// Ada goes back to the channel; Bo replies in a thread on her message. The conversation is unread for her,
+			// and once she has opened it, it stays read when she leaves it again (its thread's new reply shows as the
+			// dot on its reply count, not as the conversation's ring).
+			await page.until(
+				`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+					if (!e) return null; e.setAttribute("data-e2e", "channel-back"); return true })()`,
+				"the channel in the sidebar"
+			)
+			await page.click('[data-e2e="channel-back"]')
+			await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
+			await bo.until(
+				`(() => { const m = [...document.querySelectorAll(".msg")].filter((m) => !m.closest(".thread-pane"))
+					.find((m) => m.querySelector(".message-body")?.textContent.trim() === "A word in private");
+					if (!m) return null; m.setAttribute("data-e2e", "private"); return true })()`,
+				"Ada's message, on Bo's page"
+			)
+			await bo.hover('[data-e2e="private"] .message-body')
+			await bo.click('[data-e2e="private"] button[aria-label="Reply in a thread"]')
+			await bo.until(`!!document.querySelector(".thread-pane .pbx-editor")`, "the thread, on Bo's page")
+			await bo.click(".thread-pane .pbx-editor")
+			await bo.send("Input.insertText", {text: "And in a thread"})
+			await bo.key("Enter", "Enter", 13)
+			await partyRow(page, "Bo Builder", "bo")
+			await page.until(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`, "the thread's reply making Bo's conversation unread")
+			await page.click('[data-e2e="bo"]')
+			await page.until(said("A word in private"), "the conversation with Bo again")
+			// (Told to the server a second after it shows.)
+			await sleep(2000)
+			await page.click('[data-e2e="channel-back"]')
+			await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
+			await sleep(1500)
+			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread again once left")
+			// After a reload too (as the server tells it).
+			await page.send("Page.reload")
+			await partyRow(page, "Bo Builder", "bo")
+			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again")
+			await sleep(1000)
+			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread after a reload")
 		} finally {
 			await page.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
 		}

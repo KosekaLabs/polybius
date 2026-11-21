@@ -205,10 +205,22 @@ impl Standing {
     }
 
     /// Whether something not the person's own doing came to `channel` past what they read there, outside threads or
-    /// in one of their threads.
+    /// in one of their threads: a reply newer than the conversation as they last looked at it (`glanced`).
     pub fn is_unread(&self, channel: Id) -> bool {
-        self.newest.get(&channel).is_some_and(|newest| !self.has_read(channel, *newest))
-            || self.thread_newest.keys().any(|(c, root)| *c == channel && self.is_thread_unread(channel, *root))
+        self.newest.get(&channel).is_some_and(|newest| !self.has_read(channel, *newest)) || self.glanced(channel).is_some()
+    }
+
+    /// The newest reply new to the person in one of their threads in `channel` that is newer than the conversation as
+    /// they last looked at it (its mark outside threads), if one is: shown, the conversation is looked at up to it
+    /// (`follow`), and the thread's new replies show as its dot, no longer as the conversation unread.
+    pub fn glanced(&self, channel: Id) -> Option<Id> {
+        self.thread_newest
+            .iter()
+            .filter(|((c, root), newest)| {
+                *c == channel && self.is_thread_unread(channel, *root) && !self.has_read(channel, **newest)
+            })
+            .map(|(_, newest)| *newest)
+            .max()
     }
 
     /// The conversations unread.
@@ -467,6 +479,19 @@ pub fn follow(store: Store) {
         });
         if let Some((root, newest)) = thread {
             want(store, (channel, Some(root)), newest);
+        }
+    });
+    // The conversation shown is looked at up to its threads' newest replies too: they stay new in their threads (the
+    // dot on their reply count), but no longer make the conversation unread once it is left. (Told after this run:
+    // `want` moves the standing this follows.)
+    create_effect(move || {
+        let shown = store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat && !store.sidebar_open.get();
+        if !store.in_front.get() || !shown {
+            return;
+        }
+        let Some(channel) = store.current.get() else { return };
+        if let Some(reply) = store.standing.with(|s| s.glanced(channel)) {
+            spawn_local(async move { want(store, (channel, None), reply) });
         }
     });
 }
@@ -732,6 +757,30 @@ mod tests {
         }))
         .unwrap();
         Event::MessagePosted { message, root: Some(root) }
+    }
+
+    #[test]
+    fn a_conversation_looked_at_rings_no_more_for_its_threads() {
+        let mut standing = Standing::default();
+        standing.take(&[state(Some(5), None)]);
+        // A reply in a thread of a direct conversation, newer than all else there: the conversation is unread.
+        standing.hear(ME, "me", true, &replied(20, CLAUDE, 3, CLAUDE, "Session closed."));
+        assert!(standing.is_unread(7) && standing.is_thread_unread(7, 3));
+        assert_eq!(standing.glanced(7), Some(20));
+        // Shown, it is looked at up to that reply: the thread keeps its dot, the conversation rings no more.
+        standing.read_to(7, 20);
+        assert_eq!(standing.glanced(7), None);
+        assert!(!standing.is_unread(7) && standing.is_thread_unread(7, 3));
+        // A newer reply rings it again; the thread read, nothing is new.
+        standing.hear(ME, "me", true, &replied(21, CLAUDE, 3, CLAUDE, "Back."));
+        assert!(standing.is_unread(7));
+        standing.read_thread_to(7, 3, 21);
+        assert!(standing.unread().is_empty() && standing.glanced(7).is_none());
+        // As the server says it too.
+        let threads = vec![polybius_protocol::ThreadReadState { root: 3, read: None, newest: 21 }];
+        assert!(ReadState { channel_id: 7, read: Some(20), threads: threads.clone(), ..ReadState::default() }.is_unread());
+        assert!(!ReadState { channel_id: 7, read: Some(21), threads: threads.clone(), ..ReadState::default() }.is_unread());
+        assert!(ReadState { channel_id: 7, read: None, threads, ..ReadState::default() }.is_unread());
     }
 
     #[test]
