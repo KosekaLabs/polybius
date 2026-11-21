@@ -19,6 +19,7 @@ use crate::{
     api,
     i18n::{plural, tr, trf},
     markdown::{self, NoteContext},
+    menu::Choice,
     store::{CodeView, Store},
 };
 
@@ -327,6 +328,25 @@ fn shown_entries(entries: &[Entry], everything: bool) -> std::collections::HashS
     shown
 }
 
+/// What a row's ⋯ menu does.
+#[derive(Clone)]
+enum RowAction {
+    Rename,
+    Icon,
+    Delete,
+    MoveInto(String),
+}
+
+/// Whether `path` may move into `folder` ("" for the top): not into itself or what it holds, nor where it is already.
+fn can_move_into(path: &str, folder: &str) -> bool {
+    parent_of(path) != folder && !within(folder, path)
+}
+
+/// Whether what is dragged over carries files (from the computer).
+fn carries_files(e: &web_sys::DragEvent) -> bool {
+    e.data_transfer().is_some_and(|data| data.types().iter().any(|t| t.as_string().as_deref() == Some("Files")))
+}
+
 fn prompt(message: &str, default: &str) -> Option<String> {
     web_sys::window()?
         .prompt_with_message_and_default(message, default)
@@ -367,8 +387,13 @@ pub fn Folder() -> View {
     // Only documents show at first (notes, whiteboards, PDFs, and the folders holding them); the rest (code, images)
     // is there for whoever asks.
     let show_all = create_signal(false);
-    // The row whose actions are open (on a touch screen).
-    let menu_for = create_signal(None::<String>);
+    // The row whose ⋯ menu is open, and its button (the menu hangs from it).
+    let menu_for = create_signal(None::<(String, web_sys::Element)>);
+    // What is being dragged in the tree (its path), and the folder it would go into ("" for the top), lit meanwhile.
+    let dragged = create_signal(None::<String>);
+    let drop_into = create_signal(None::<String>);
+    // How many files are on their way in.
+    let uploading = create_signal(0usize);
     let picker = create_node_ref();
 
     create_effect(move || {
@@ -482,11 +507,9 @@ pub fn Folder() -> View {
             }
         });
     };
-    let on_upload = move |e: web_sys::Event| {
-        let Some(channel_id) = current.get() else { return };
-        let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
-        let Some(files) = input.files() else { return };
-        let folder = target_folder();
+    // Files put into a folder ("" for the top), each its own upload; the tree says how many are on their way.
+    let upload_files = move |files: web_sys::FileList, folder: String| {
+        let Some(channel_id) = current.get_untracked() else { return };
         for index in 0..files.length() {
             let Some(file) = files.get(index) else { continue };
             let path = joined(&folder, &file.name());
@@ -494,13 +517,23 @@ pub fn Folder() -> View {
                 show_all.set(true);
             }
             open_folders_of(opened, &path);
+            uploading.update(|n| *n += 1);
             spawn_local(async move {
-                match api::upload_to_folder(channel_id, &path, &file).await {
+                let done = api::upload_to_folder(channel_id, &path, &file).await;
+                if uploading.is_alive() {
+                    uploading.update(|n| *n = n.saturating_sub(1));
+                }
+                match done {
                     Ok(()) => load_tree(store, channel_id),
                     Err(e) => store.fail(e),
                 }
             });
         }
+    };
+    let on_upload = move |e: web_sys::Event| {
+        let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+        let Some(files) = input.files() else { return };
+        upload_files(files, target_folder());
         input.set_value("");
     };
 
@@ -509,14 +542,13 @@ pub fn Folder() -> View {
         store.note_dirty.get_untracked()
             && store.open_path.with_untracked(|open| open.as_deref().is_some_and(|open| within(open, path)))
     };
-    let rename = move |path: String| {
-        let Some(channel_id) = current.get() else { return };
+    // Moves (or renames) an entry; the note open and the folders opened follow it.
+    let move_entry = move |path: String, to: String| {
+        let Some(channel_id) = current.get_untracked() else { return };
         if busy_with(&path) {
             store.notice.set(Some(tr("The note open is still saving. Try again in a moment.").into()));
             return;
         }
-        let Some(name) = prompt(tr("New name"), name_of(&path)) else { return };
-        let to = joined(parent_of(&path), &name);
         spawn_local(async move {
             let form = MoveEntry { from: path.clone(), to: to.clone() };
             match api::post::<()>(&format!("/api/channels/{channel_id}/move"), &form).await {
@@ -536,6 +568,19 @@ pub fn Folder() -> View {
                 Err(e) => store.fail(e),
             }
         });
+    };
+    let rename = move |path: String| {
+        let Some(name) = prompt(tr("New name"), name_of(&path)) else { return };
+        let to = joined(parent_of(&path), &name);
+        if to != path {
+            move_entry(path, to);
+        }
+    };
+    // Into a folder ("" for the top): never into itself or what it holds, and not where it already is.
+    let move_into = move |path: String, folder: String| {
+        if can_move_into(&path, &folder) {
+            move_entry(path.clone(), joined(&folder, name_of(&path)));
+        }
     };
     let delete = move |path: String| {
         let Some(channel_id) = current.get() else { return };
@@ -642,47 +687,173 @@ pub fn Folder() -> View {
                 view! { span(class=class, aria-hidden="true") { (crate::ui::icon("alt-arrow-right", "h-3 w-3")) } }
             }
         };
-        let (rename_path, delete_path, icon_path) = (path.clone(), path.clone(), path.clone());
         let named = trf("Actions on {name}", &[("name", &name)]);
-        // On a touch screen nothing hovers: the row's actions open below it from its ⋯ button.
+        let titled = named.clone();
+        // One ⋯ button opens the row's actions: shown on hover with a mouse, always on a touch screen.
         let menu_open = {
             let path = path.clone();
-            create_selector(move || menu_for.with(|m| m.as_deref() == Some(path.as_str())))
+            create_selector(move || menu_for.with(|m| m.as_ref().is_some_and(|(p, _)| *p == path)))
         };
-        let toggle_menu = {
+        let open_menu = {
             let path = path.clone();
-            move |_| menu_for.set(if menu_open.get_untracked() { None } else { Some(path.clone()) })
+            move |e: web_sys::MouseEvent| {
+                let Some(button) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+                menu_for.set(if menu_open.get_untracked() { None } else { Some((path.clone(), button)) });
+            }
         };
-        let strip = {
-            let (rename_path, delete_path, icon_path) = (path.clone(), path.clone(), path.clone());
-            move || {
-                if !menu_open.get() {
-                    return view! {};
+        // Dragged onto another folder (or onto a file, into its folder), it moves there; files from the computer
+        // dropped on it are uploaded there.
+        let into = if kind == EntryKind::Folder { path.clone() } else { parent_of(&path).to_owned() };
+        let drag_start = {
+            let path = path.clone();
+            move |e: web_sys::DragEvent| {
+                if let Some(data) = e.data_transfer() {
+                    let _ = data.set_data("text/plain", &path);
+                    data.set_effect_allowed("move");
                 }
-                let (rename_path, delete_path, icon_path) = (rename_path.clone(), delete_path.clone(), icon_path.clone());
-                view! {
-                    div(class="row-actions") {
-                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); choose_icon(icon_path.clone()); }) { (crate::ui::icon("palette", "h-4 w-4")) (tr("Icon")) }
-                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); rename(rename_path.clone()); }) { (crate::ui::icon("pen", "h-4 w-4")) (tr("Rename")) }
-                        button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| { menu_for.set(None); delete(delete_path.clone()); }) { (crate::ui::icon("trash-bin-minimalistic", "h-4 w-4")) (tr("Delete")) }
+                menu_for.set(None);
+                dragged.set(Some(path.clone()));
+            }
+        };
+        let drag_over = {
+            let into = into.clone();
+            move |e: web_sys::DragEvent| {
+                let welcome = match dragged.get_clone_untracked() {
+                    Some(from) => can_move_into(&from, &into),
+                    None => carries_files(&e),
+                };
+                e.stop_propagation();
+                if !welcome {
+                    if drop_into.with_untracked(Option::is_some) {
+                        drop_into.set(None);
                     }
+                    return;
+                }
+                e.prevent_default();
+                if drop_into.with_untracked(|d| d.as_deref() != Some(into.as_str())) {
+                    drop_into.set(Some(into.clone()));
+                }
+            }
+        };
+        let dropped = {
+            let into = into.clone();
+            move |e: web_sys::DragEvent| {
+                e.prevent_default();
+                e.stop_propagation();
+                drop_into.set(None);
+                match dragged.get_clone_untracked() {
+                    Some(from) => {
+                        dragged.set(None);
+                        move_into(from, into.clone());
+                    }
+                    None => {
+                        if let Some(files) = e.data_transfer().and_then(|d| d.files()) {
+                            upload_files(files, into.clone());
+                        }
+                    }
+                }
+            }
+        };
+        let row_class = {
+            let path = path.clone();
+            move || {
+                let lit = kind == EntryKind::Folder && drop_into.with(|d| d.as_deref() == Some(path.as_str()));
+                match (is_open(), lit) {
+                    (_, true) => "row-pill drop-target group h-8 gap-0 p-0 pr-1/3",
+                    (true, false) => "row-pill active group h-8 gap-0 p-0 pr-1/3",
+                    (false, false) => "row-pill group h-8 gap-0 p-0 pr-1/3",
                 }
             }
         };
         view! {
-            div {
-                div(class=move || if is_open() { "row-pill active group h-8 gap-0 p-0 pr-1/3" } else { "row-pill group h-8 gap-0 p-0 pr-1/3" }) {
-                    button(r#type="button", class="flex min-w-0 flex-1 items-center gap-1/2 py-1/3 text-left text-sm", style=indent, aria-expanded=expanded, on:click=click) {
-                        (chevron) (glyph) span(class=label_class) { (label) }
-                    }
-                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label=tr("Change the icon"), title=tr("Change the icon"), on:click=move |_| choose_icon(icon_path.clone())) { (crate::ui::icon("palette", "h-3.5 w-3.5")) }
-                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label=tr("Rename"), title=tr("Rename"), on:click=move |_| rename(rename_path.clone())) { (crate::ui::icon("pen", "h-3.5 w-3.5")) }
-                    button(r#type="button", class="btn btn-icon btn-small btn-danger row-hover h-6 w-6", aria-label=tr("Delete"), title=tr("Delete"), on:click=move |_| delete(delete_path.clone())) { (crate::ui::icon("trash-bin-minimalistic", "h-3.5 w-3.5")) }
-                    button(r#type="button", class="btn btn-icon btn-small row-more h-7 w-7", aria-label=named, aria-expanded=move || menu_open.get().to_string(), on:click=toggle_menu) { (crate::ui::icon("menu-dots", "h-4 w-4")) }
+            div(
+                class=row_class,
+                draggable="true",
+                on:dragstart=drag_start,
+                on:dragend=move |_| { dragged.set(None); drop_into.set(None); },
+                on:dragover=drag_over,
+                on:drop=dropped,
+            ) {
+                button(r#type="button", class="flex min-w-0 flex-1 items-center gap-1/2 py-1/3 text-left text-sm", style=indent, aria-expanded=expanded, on:click=click) {
+                    (chevron) (glyph) span(class=label_class) { (label) }
                 }
-                (strip)
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-small row-menu h-7 w-7",
+                    aria-label=named,
+                    title=titled,
+                    aria-haspopup="menu",
+                    aria-expanded=move || menu_open.get().to_string(),
+                    on:click=open_menu,
+                ) { (crate::ui::icon("menu-dots", "h-4 w-4")) }
             }
         }
+    };
+    // The ⋯ menu of the row it was opened from: rename, change the icon, delete, or move into another folder.
+    let row_menu = move || {
+        let Some((path, anchor)) = menu_for.get_clone() else { return view! {} };
+        let folders: Vec<String> = store.tree.with_untracked(|entries| {
+            entries.iter().filter(|e| e.kind == EntryKind::Folder).map(|e| e.path.clone()).collect()
+        });
+        let mut choices = vec![
+            Choice::new(RowAction::Rename, tr("Rename")).with_icon("pen"),
+            Choice::new(RowAction::Icon, tr("Change the icon")).with_icon("palette"),
+            Choice::new(RowAction::Delete, tr("Delete")).with_icon("trash-bin-minimalistic"),
+        ];
+        let places = std::iter::once(String::new()).chain(folders).filter(|folder| can_move_into(&path, folder));
+        choices.extend(places.map(|folder| {
+            let label = if folder.is_empty() { tr("Top level").to_owned() } else { folder.clone() };
+            Choice::new(RowAction::MoveInto(folder), label).with_icon("folder").under(tr("Move to…"))
+        }));
+        let pick = move |action: RowAction| match action {
+            RowAction::Rename => rename(path.clone()),
+            RowAction::Icon => choose_icon(path.clone()),
+            RowAction::Delete => delete(path.clone()),
+            RowAction::MoveInto(folder) => move_into(path.clone(), folder),
+        };
+        crate::menu::anchored(anchor, tr("Actions on the file"), choices, 0, pick, move || menu_for.set(None))
+    };
+    // Dropped on the tree but on no row: to the top.
+    let list_drag_over = move |e: web_sys::DragEvent| {
+        let welcome = match dragged.get_clone_untracked() {
+            Some(from) => can_move_into(&from, ""),
+            None => carries_files(&e),
+        };
+        if welcome {
+            e.prevent_default();
+            if drop_into.with_untracked(|d| d.as_deref() != Some("")) {
+                drop_into.set(Some(String::new()));
+            }
+        } else if drop_into.with_untracked(Option::is_some) {
+            drop_into.set(None);
+        }
+    };
+    let list_drop = move |e: web_sys::DragEvent| {
+        e.prevent_default();
+        drop_into.set(None);
+        match dragged.get_clone_untracked() {
+            Some(from) => {
+                dragged.set(None);
+                move_into(from, String::new());
+            }
+            None => {
+                if let Some(files) = e.data_transfer().and_then(|d| d.files()) {
+                    upload_files(files, String::new());
+                }
+            }
+        }
+    };
+    let list_drag_leave = move |e: web_sys::DragEvent| {
+        // Only out of the list itself, not from one row onto another.
+        let list = e.current_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+        let to = e.related_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+        if list.is_some_and(|list| !list.contains(to.as_ref())) {
+            drop_into.set(None);
+        }
+    };
+    let on_way = move || match uploading.get() {
+        0 => view! {},
+        n => view! { p(class="px-1 py-1/3 text-sm text-muted", aria-live="polite") { (plural(n, "Uploading {n} file…", "Uploading {n} files…")) } },
     };
     // The pane's tools, one line of icons named by their tooltips: what makes a file or a folder, then (at the end) how
     // the files show: the other files beside the documents, and the repository's history and branches.
@@ -744,13 +915,25 @@ pub fn Folder() -> View {
                         (crate::ui::icon("history", "h-[18px] w-[18px]"))
                     }
                 }
-                div(class="under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pb-1", data-scroll-edges="fade") {
+                div(
+                    class=move || if drop_into.with(|d| d.as_deref() == Some("")) {
+                        "under-bars from-top drop-top absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pb-1"
+                    } else {
+                        "under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pb-1"
+                    },
+                    data-scroll-edges="fade",
+                    on:dragover=list_drag_over,
+                    on:drop=list_drop,
+                    on:dragleave=list_drag_leave,
+                ) {
+                    (on_way)
                     Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
                     // The channel's data folder, read only, under its documents. (Made again only for another
                     // conversation, never when the list of channels changes, so it stays as it was left.)
                     (move || current.get().map(|id| untrack(|| crate::data_folder::section(store, id))))
                 }
                 div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+                (row_menu)
             }
             (viewer(store))
         }

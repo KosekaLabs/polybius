@@ -1,5 +1,5 @@
 //! `transcribe`: a message's voice recordings transcribed again by the server's model, in a language the agent names
-//! if it does (`fr`), else in the one the model hears, saying which. A recording taken for another language than its
+//! if it does (`fr`), else in the one the model hears, saying which, and which model heard them. A recording taken for another language than its
 //! own is translated or cut short rather than written down ("for voice transcription." for eight seconds of French):
 //! with this, the agent reads what was said, rather than ask its sender to say it again. What the message keeps is
 //! not changed: its sender corrects their own transcript.
@@ -30,6 +30,8 @@ pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Va
     if !crate::transcribe::on(state).await {
         return Err("Transcription is off on this server (Settings → Transcription).".into());
     }
+    // (The model the admins chose, which hears them: Settings → Transcription.)
+    let model = format!("Whisper {}", crate::transcribe::chosen(state).await.name());
     let mut heard = Vec::new();
     for voice in voices {
         let path = crate::files::file_path(&state.layout.files(), voice.id);
@@ -45,6 +47,7 @@ pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Va
     Ok(json!({
         "message": id,
         "in": said,
+        "model": model,
         "voice": heard,
         "note": "`kept` is the transcript the message shows, `heard` this one, in `language`. The message is not \
             changed: its sender corrects their own transcript.",

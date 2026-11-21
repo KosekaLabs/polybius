@@ -356,12 +356,27 @@ async fn by_language(state: &AppState, people: Vec<Id>) -> Vec<(Spoken, Vec<Id>)
 /// Tells some people's devices something (a review of their pull request, say), unless Polybius is open in front of
 /// them: `payload` makes what each language says.
 pub fn tell(state: &AppState, recipients: Vec<Id>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
+    tell_with(state, recipients, true, payload);
+}
+
+/// Tells some people's devices something that must not go unseen (the day's backup failed), even with Polybius open
+/// in front of them.
+pub fn alert(state: &AppState, recipients: Vec<Id>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
+    tell_with(state, recipients, false, payload);
+}
+
+fn tell_with(
+    state: &AppState,
+    recipients: Vec<Id>,
+    unless_present: bool,
+    payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static,
+) {
     if state.push.is_none() {
         return;
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let present = state.live.present();
+        let present = if unless_present { state.live.present() } else { Default::default() };
         let recipients: Vec<Id> = recipients.into_iter().filter(|id| !present.contains(id)).collect();
         for (language, recipients) in by_language(&state, recipients).await {
             send(&state, &recipients, &payload(&language)).await;

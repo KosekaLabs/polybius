@@ -1968,6 +1968,7 @@ impl Task {
         } else if self.speaks {
             if !stopped {
                 crate::speaking::turn_ended(self.at, &text);
+                self.tell_of_draft_left();
             }
             (String::new(), None)
         } else {
@@ -2221,6 +2222,29 @@ impl Task {
             }
         }
         changes
+    }
+
+    /// A turn that ended with a draft of the agent's unsent in its place: the session is told so, once for each draft as
+    /// it stands (see `speaking`), woken for it if it is idle, else with its next input. The draft is never sent for it.
+    fn tell_of_draft_left(&self) {
+        let at = self.at;
+        let key = (at.agent, at.place.0, at.place.1);
+        let draft = self.state.live.drafts(|d| {
+            d.body(key).map(|body| {
+                let files = d.attachment_ids(key).unwrap_or_default();
+                format!("{body}\u{0}{files:?}")
+            })
+        });
+        if !crate::speaking::draft_to_tell(at, draft) {
+            return;
+        }
+        tokio::spawn(async move {
+            // (Once this turn's end has settled.)
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if !message(at, crate::speaking::DRAFT_LEFT, "note", None).await {
+                crate::speaking::draft_left(at);
+            }
+        });
     }
 
     /// A new version of the workspace's instructions it proposed goes to the admin.

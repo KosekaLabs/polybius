@@ -331,6 +331,9 @@ pub async fn mine(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
 }
 
 /// `POST /api/channels/{id}/reads`: the person has read the conversation (or a thread in it) up to a message there.
+/// Outside threads, the message may be a reply in one of its threads: the conversation shown, the person has looked
+/// at it up to that reply (its thread's new replies show as the thread's dot, no longer as the conversation unread,
+/// `ReadState::is_unread`).
 pub async fn read(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -338,8 +341,9 @@ pub async fn read(
     Json(form): Json<MarkRead>,
 ) -> ApiResult<StatusCode> {
     let channel = accessible_channel(&state.db, id, &me).await?;
-    let there =
-        place_of(&state.db, form.message_id).await?.is_some_and(|place| in_place(form.message_id, place, id, form.thread_root));
+    let there = place_of(&state.db, form.message_id).await?.is_some_and(|place| {
+        in_place(form.message_id, place, id, form.thread_root) || (form.thread_root.is_none() && place.0 == id)
+    });
     if !there {
         return Err(ApiError::NotFound("This message is not there.".into()));
     }
@@ -433,22 +437,25 @@ mod tests {
         assert_eq!((at(&kept, bo.id, Some(1)), at(&kept, bo.id, None)), (Some(2), Some(3)));
         assert_eq!((at(&kept, ada.id, Some(1)), at(&kept, ada.id, None)), (Some(1), None));
 
-        // Only where the message is.
-        for wrong in [MarkRead { thread_root: Some(1), message_id: 3 }, main(2), main(4), main(99)] {
+        // Only where the message is: outside threads, a reply in one of its threads too (the conversation looked at).
+        for wrong in [MarkRead { thread_root: Some(1), message_id: 3 }, main(4), main(99)] {
             assert!(matches!(post(&state, bo, wrong).await, Err(ApiError::NotFound(_))), "{wrong:?}");
         }
+        assert_eq!(post(&state, ada, main(2)).await.unwrap(), StatusCode::NO_CONTENT);
+        let kept = super::marks(&state.db, 1).await.unwrap();
+        assert_eq!(at(&kept, ada.id, None), Some(2));
 
         // Only in a conversation one is in, and its marks are read only by its members.
         assert!(matches!(post(&state, cy, main(3)).await, Err(ApiError::NotFound(_))));
         let refused = list(State(state.clone()), CurrentUser(cy.clone()), Path(1)).await;
         assert!(matches!(refused, Err(ApiError::NotFound(_))));
         let Json(listed) = list(State(state.clone()), CurrentUser(ada.clone()), Path(1)).await.unwrap();
-        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.len(), 4);
 
         // Someone who left no longer counts.
         state.db.conn().await.execute("DELETE FROM members WHERE channel_id = 1 AND user_id = 2", ()).await.unwrap();
         let kept = super::marks(&state.db, 1).await.unwrap();
-        assert_eq!(kept.iter().map(|m| m.user_id).collect::<Vec<_>>(), [ada.id]);
+        assert_eq!(kept.iter().map(|m| m.user_id).collect::<Vec<_>>(), [ada.id, ada.id]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -665,11 +672,15 @@ mod tests {
     async fn a_reply_is_unread_in_ones_own_threads() {
         let (state, data, users) = workspace("threads").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-        // Bo answered Ada's message in its thread: new to her, whose thread it is; the conversation is unread for it.
+        // Bo answered Ada's message in its thread: new to her, whose thread it is; the conversation is unread for it,
+        // until she looks at the conversation past that reply (it stays new in its thread).
         assert_eq!(threads(&state, ada, 1).await, [(1, None, 2)]);
+        post(&state, ada, MarkRead { thread_root: None, message_id: 1 }).await.unwrap();
+        let unread = async || states(&state.db, ada.id).await.unwrap().iter().any(|s| s.channel_id == 1 && s.is_unread());
+        assert!(unread().await);
         post(&state, ada, MarkRead { thread_root: None, message_id: 3 }).await.unwrap();
-        let mine = states(&state.db, ada.id).await.unwrap();
-        assert!(mine.iter().find(|s| s.channel_id == 1).is_some_and(ReadState::is_unread));
+        assert!(!unread().await);
+        assert_eq!(threads(&state, ada, 1).await, [(1, None, 2)]);
         // Not to Bo, whose reply it is, nor to the agent, whose thread it is not.
         assert!(threads(&state, bo, 1).await.is_empty());
         assert!(threads(&state, claude, 1).await.is_empty());

@@ -48,19 +48,29 @@ impl ApiError {
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
-}
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = self.status();
-        let (code, words) = match self {
+    /// Its sentence, as the person reads it.
+    pub fn words(self) -> Words {
+        self.said().1
+    }
+
+    /// Its code and its sentence.
+    fn said(self) -> (&'static str, Words) {
+        match self {
             ApiError::Unauthorized => ("unauthorized", Words::from("Sign in to continue.")),
             ApiError::Forbidden(words) => ("forbidden", words),
             ApiError::NotFound(words) => ("not_found", words),
             ApiError::BadRequest(words) => ("bad_request", words),
             ApiError::Conflict(words) => ("conflict", words),
             ApiError::Internal => ("internal", Words::from("Something went wrong on the server. Try again in a moment.")),
-        };
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        let (code, words) = self.said();
         (status, Json(Problem::new(code, words))).into_response()
     }
 }

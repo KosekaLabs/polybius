@@ -447,13 +447,16 @@ pub enum Activity {
     Recording,
 }
 
-/// To whom someone writes, as the one looking may know it: to them, in their direct conversation (`you`); to an agent,
-/// in a direct conversation with it (`agent`); or anywhere else (`others`): to another person, or in a channel. Where
-/// they write several at once, `you` comes first, then `agent`.
+/// For whom someone writes, records or attaches a file, as the one looking may know it: them, in their direct
+/// conversation (`you`); an agent, in a direct conversation with it (`agent`); for an agent writing, another agent
+/// (`agents`); another person, in a direct conversation with them (`others`); or a channel (`channel`). Where they do it
+/// in several places at once, the first of these wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WritingTo {
+    Channel,
     Others,
+    Agents,
     Agent,
     You,
 }
@@ -517,7 +520,8 @@ pub struct PartyStatus {
     pub last_active: Option<Timestamp>,
     #[serde(default)]
     pub activity: Option<Activity>,
-    /// While they write, to whom, for the one this status is sent to (none from an older server).
+    /// While they write, record or attach a file, for whom, in the terms of the one this status is sent to (none from
+    /// an older server, or while recording or attaching from one older still).
     #[serde(default)]
     pub writing_to: Option<WritingTo>,
     #[serde(default)]
@@ -1670,7 +1674,9 @@ pub struct ReadMark {
 /// Where the person stands in one of their conversations (`GET /api/reads`, and with the workspace): outside threads,
 /// the newest message they have read there, and the newest someone else wrote there that is new to them (none: none
 /// is); and the threads there that are theirs with replies new to them. The conversation is unread while that one is
-/// past the one read, or one of those threads has new replies. It is the person's, kept on the server, so each of
+/// past the one read, or one of those threads has a reply newer than the conversation as they last looked at it (its
+/// mark outside threads, which moves past a thread's replies as the conversation shows: what they glanced over shows
+/// as its thread's dot, not as the conversation unread). It is the person's, kept on the server, so each of
 /// their devices shows the same: their read marks move live on all of them (`Event::Read`).
 ///
 /// A thread is the person's when it is in a direct conversation, they wrote its first message, they have read in it
@@ -1695,9 +1701,10 @@ pub struct ReadState {
 }
 
 impl ReadState {
-    /// Whether something there is new to the person, outside threads or in one of their threads.
+    /// Whether something there is new to the person, outside threads or in one of their threads (a reply newer than
+    /// the conversation as they last looked at it).
     pub fn is_unread(&self) -> bool {
-        self.newest.is_some() || !self.threads.is_empty()
+        self.newest.is_some() || self.threads.iter().any(|t| self.read.is_none_or(|read| t.newest > read))
     }
 }
 

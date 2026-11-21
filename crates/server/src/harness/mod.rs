@@ -325,7 +325,7 @@ impl ToolKind {
 /// The kind of use a workspace tool is (see `agent_tools`), by its name.
 fn workspace_tool(tool: &str) -> ToolUse {
     match tool {
-        "draft" | "attach" | "send" | "post" | "tell" => ToolUse::Writing,
+        "draft" | "attach" | "send" | "post" | "tell" | "edit" | "delete" => ToolUse::Writing,
         tool if crate::memory::tools::TOOLS.contains(&tool) => ToolUse::Remembering,
         "update" | "server_run" | "job" => ToolUse::Executing,
         "search" => ToolUse::Searching,
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(used("TodoWrite"), ToolUse::Planning);
         // The workspace tools, by what they do.
         let workspace = |tool: &str| used(&format!("mcp__{}__{tool}", crate::agent_tools::SERVER));
-        for tool in ["draft", "attach", "send", "post", "tell"] {
+        for tool in ["draft", "attach", "send", "post", "tell", "edit", "delete"] {
             assert_eq!(workspace(tool), ToolUse::Writing, "{tool}");
         }
         for tool in ["remember", "recall", "forget", "memory_core"] {

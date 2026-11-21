@@ -365,6 +365,8 @@ pub fn App() -> View {
     // The voice recorder, above every view too: a recording goes on while the person looks elsewhere.
     let recorder = crate::attachments::Recorder::new();
     provide_context(recorder);
+    // Two taps of the right Option (Alt, AltGr) key record too, on a computer.
+    crate::record_key::install(store, recorder);
     // The members of the place where it records hear of it, and see it in its live draft, wherever the person is.
     let told = std::rc::Rc::new(std::cell::Cell::new(None::<crate::store::DraftKey>));
     create_effect(move || {
