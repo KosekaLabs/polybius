@@ -1,7 +1,10 @@
 // The whole app in a real browser: a server of its own (a data folder of its own, on a port of its own), the web client
 // as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
 // with its passkey (a virtual one), a conversation opened, a message written and sent, a voice message recorded (a fake
-// microphone). Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash notice).
+// microphone), sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and a
+// canvas made and kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and
+// sending on a phone's screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash
+// notice).
 //
 //   node crates/web/tests/e2e/app.test.mjs
 //
@@ -162,28 +165,39 @@ class Page {
 		if (this.crashes.length) throw new Error(`the app crashed: ${this.crashes.join("\n")}`)
 	}
 
-	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order), once it
-	// stays still: none of its own animations or its parents' running (the message box shrinks after a send), and no
-	// view transition (while one runs, its picture of the page takes the clicks), twice in a row a moment apart (a view
-	// transition starts a frame or two after what brings it).
-	async click(selector) {
+	// The middle of the element `selector` on the page, once it stays still: none of its own animations or its parents'
+	// running (the message box shrinks after a send), and no view transition (while one runs, its picture of the page
+	// takes the clicks), twice in a row a moment apart (a view transition starts a frame or two after what brings it).
+	async still(selector) {
 		const where = `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null;
 			if (document.getAnimations().some((a) => a.playState === "running" && a.effect?.pseudoElement?.startsWith("::view-transition"))) return null
 			for (let at = e; at; at = at.parentElement) {
 				if (at.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity)) return null
 			}
 			e.scrollIntoView({block: "center", behavior: "instant"}); const r = e.getBoundingClientRect(); return r.width && r.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`
-		let box = null
 		for (const end = Date.now() + STEP_MS; ; ) {
 			const before = await this.until(where, `${selector} to show, still`)
 			await sleep(150)
-			box = await this.eval(where).catch(() => null)
-			if (box && box.x === before.x && box.y === before.y) break
+			const box = await this.eval(where).catch(() => null)
+			if (box && box.x === before.x && box.y === before.y) return box
 			if (Date.now() > end) throw new Error(`waited ${STEP_MS / 1000} s for ${selector} to stay still`)
 		}
+	}
+
+	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order).
+	async click(selector) {
+		const box = await this.still(selector)
 		for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
 			await this.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: "left", clickCount: 1})
 		}
+	}
+
+	// A finger's tap at the middle of the element `selector` (on a touch screen).
+	async tap(selector) {
+		const box = await this.still(selector)
+		await this.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: box.x, y: box.y}]})
+		await sleep(60)
+		await this.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
 	}
 
 	// A mouse pressed at `from`, moved to `to` in small steps, and let go there (each a point {x, y} of the page).
@@ -489,6 +503,85 @@ async function steps(page) {
 		await mark("button, [role=tab], [role=radio]", "Chat", "chat")
 		await page.click('[data-e2e="chat"]')
 		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+	})
+
+	await test(page, "a canvas is made, and a rectangle drawn on it is kept", async () => {
+		await mark("button, [role=tab], [role=radio]", "Files", "files-again")
+		await page.click('[data-e2e="files-again"]')
+		await page.eval(`window.prompt = () => { window.e2eAskedCanvas = true; return "Sketch" }`)
+		for (let tries = 0; tries < 2; tries++) {
+			await page.click('button[aria-label="New canvas"]')
+			if (await page.until("window.e2eAskedCanvas", "the canvas's name to be asked", 2_000).catch(() => false)) break
+		}
+		// (The whiteboard loads the first time one opens.)
+		await page.until(`!!document.querySelector(".excalidraw canvas.interactive")`, "the whiteboard", 30_000)
+		const board = await page.still(".excalidraw canvas.interactive")
+		// The rectangle tool (its key, R), then a rectangle dragged on the board.
+		await page.click(".excalidraw canvas.interactive")
+		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "r", code: "KeyR", windowsVirtualKeyCode: 82, text: "r"})
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "r", code: "KeyR", windowsVirtualKeyCode: 82})
+		await page.drag({x: board.x - 80, y: board.y - 60}, {x: board.x + 80, y: board.y + 60})
+		await page.until(
+			`(async () => { const r = await fetch("/api/channels/${channelId}/note?path=Sketch.excalidraw"); if (!r.ok) return false;
+				const {content} = await r.json(); try { return JSON.parse(content).elements.some((e) => e.type === "rectangle" && !e.isDeleted) } catch { return false } })()`,
+			"the rectangle kept on the server",
+			30_000
+		)
+		await mark("button, [role=tab], [role=radio]", "Chat", "chat-again")
+		await page.click('[data-e2e="chat-again"]')
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+	})
+
+	// Whether a heading of the page reads `words`.
+	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
+
+	await test(page, "the settings change the mode and the language", async () => {
+		await mark("button", "Settings", "settings")
+		await page.click('[data-e2e="settings"]')
+		await page.until(heading("Settings"), "the settings")
+		for (const [mode, shown] of [["Dark", "dark"], ["Light", "light"]]) {
+			await mark("button, [role=radio], [role=tab]", mode, `mode-${shown}`)
+			await page.click(`[data-e2e="mode-${shown}"]`)
+			await page.until(`document.documentElement.getAttribute("data-mode") === "${shown}"`, `the ${shown} mode`)
+		}
+		// A language chosen is kept on the account, and the page comes back in it, on the settings.
+		await mark("button, [role=radio], [role=tab]", "Français", "french")
+		await page.click('[data-e2e="french"]')
+		await page.until(heading("Paramètres"), "the settings in French", 30_000)
+		await mark("button, [role=radio], [role=tab]", "English", "english")
+		await page.click('[data-e2e="english"]')
+		await page.until(heading("Settings"), "the settings in English again", 30_000)
+	})
+
+	// Last, as on a phone: a phone's screen, touch for a pointer (the message box types with Polybius's own keyboard
+	// there), the app loaded again.
+	await test(page, "on a phone, Polybius's keyboard types and sends", async () => {
+		await page.send("Emulation.setDeviceMetricsOverride", {width: 390, height: 844, deviceScaleFactor: 2, mobile: true, screenWidth: 390, screenHeight: 844})
+		await page.send("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 5})
+		await page.eval(`location.reload()`).catch(() => {})
+		await page.until(`document.readyState === "complete" && matchMedia("(pointer: coarse) and (hover: none)").matches && !!document.querySelector("aside, nav")`, "the app on a phone", 30_000)
+		// (A phone shows the conversations first, or the last one opened.)
+		if (!(await page.eval(`!!document.querySelector(".pbx-editor")`))) {
+			await mark("a, button, [role=button], li", channel, "channel-phone")
+			await page.tap('[data-e2e="channel-phone"]')
+		}
+		await page.tap(".pbx-editor")
+		await page.until(`(() => { const k = document.querySelector(".pkb"); return k && k.getClientRects().length > 0 && document.documentElement.classList.contains("own-keyboard-up") })()`, "Polybius's keyboard up")
+		for (const letter of ["h", "i"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
+		// (A sentence starts with a capital.)
+		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Hi")`, "the words typed in the box")
+		// Two quick taps on the bar above the keyboard send.
+		for (let i = 0; i < 2; i++) {
+			const bar = await page.middle(".pkb-grip")
+			await page.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [bar]})
+			await page.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
+			await sleep(80)
+		}
+		await page.until(
+			`!document.querySelector(".pbx-editor").textContent.includes("Hi") &&
+				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hi")`,
+			"the message sent from the keyboard"
+		)
 	})
 }
 
