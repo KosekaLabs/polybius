@@ -94,6 +94,12 @@ cargo test --workspace -- --nocapture                       # Runs all the tests
 cargo test -p polybius-server                               # Runs the server's tests only.
 ```
 
+The interface's JavaScript (the message box, the keyboard, the voice player) has its own tests, on a fake page, under `crates/web/tests/` (`node crates/web/tests/prompt/box.test.mjs`, and the others beside it). The whole app is tried in a real browser by `crates/web/tests/e2e/app.test.mjs`: it starts a server of its own on a free port, with a data folder of its own, opens the built interface in a headless Chrome, makes the first account with a virtual passkey, and writes, sends and records as a person would, failing on any crash of the app. Build the server and the interface first; it downloads Chrome for Testing's headless shell once into `target/e2e-browser`, unless `POLYBIUS_BROWSER` names a browser.
+
+```sh
+cargo build -p polybius-server && (cd crates/web && trunk build) && node crates/web/tests/e2e/app.test.mjs
+```
+
 You can build the project using the following commands:
 
 ```sh
