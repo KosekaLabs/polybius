@@ -46,9 +46,10 @@ const CHECK: Duration = Duration::from_secs(10 * 60);
 /// How long after a backup the next one is made.
 const DAILY: i64 = 24 * 60 * 60 * 1000;
 
-/// One backup at a time; and what went wrong with the last attempt, if anything did.
+/// One backup at a time; and what went wrong with the last attempt, if anything did, with the folder it was made in
+/// (said only while backups still go there: a folder chosen since makes it moot).
 static RUNNING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
-static PROBLEM: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+static PROBLEM: LazyLock<Mutex<Option<(PathBuf, String)>>> = LazyLock::new(|| Mutex::new(None));
 
 /// What a backup says of itself (`backup.json` in it).
 #[derive(Serialize, Deserialize)]
@@ -322,8 +323,23 @@ fn in_last(last: Option<&FsPath>, placed: &FsPath, legacy: Option<&FsPath>) -> O
 pub async fn make(state: &AppState, folder: &FsPath) -> ApiResult<Backup> {
     let Ok(_running) = RUNNING.try_lock() else { return Err(ApiError::Conflict("A backup is being made already.".into())) };
     let made = make_now(state, folder).await;
-    *PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = made.as_ref().err().map(|e| format!("{e}"));
+    *PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        made.as_ref().err().map(|e| (folder.to_owned(), format!("{e}")));
     made
+}
+
+/// Makes the day's backup if it is due (none in the last day, the folder chosen): answers whether one was attempted.
+async fn if_due(state: &AppState) -> bool {
+    let Ok(Some(folder)) = folder(state).await else { return false };
+    let listed = folder.clone();
+    let latest = tokio::task::spawn_blocking(move || list(&listed).first().map(|b| b.made_at)).await.ok().flatten();
+    if latest.is_some_and(|at| now() - at < DAILY) {
+        return false;
+    }
+    if let Err(e) = make(state, &folder).await {
+        tracing::error!("The day's backup could not be made: {e:?}");
+    }
+    true
 }
 
 /// Makes the backup; what it wrote goes if it fails.
@@ -567,14 +583,7 @@ pub fn schedule(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(CHECK).await;
-            let Ok(Some(folder)) = folder(&state).await else { continue };
-            let latest = list(&folder).first().map(|b| b.made_at);
-            if latest.is_some_and(|at| now() - at < DAILY) {
-                continue;
-            }
-            if let Err(e) = make(&state, &folder).await {
-                tracing::error!("The day's backup could not be made: {e:?}");
-            }
+            if_due(&state).await;
         }
     });
 }
@@ -640,7 +649,12 @@ async fn overview(state: &AppState) -> ApiResult<Backups> {
         }
         None => Vec::new(),
     };
-    let problem = PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let problem = PROBLEM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|(made_in, _)| folder.as_ref() == Some(made_in))
+        .map(|(_, problem)| problem.clone());
     // (The folder as chosen: the new layout's backups are in its `polybius-backup/`.)
     let chosen = chosen_in(&state.accounts).await?;
     Ok(Backups {
@@ -671,7 +685,13 @@ pub async fn edit(
 ) -> ApiResult<Json<Backups>> {
     admin_only(&state, &me).await?;
     to_completion(async move {
-        set(&state, form.folder.as_deref(), form.keep).await?;
+        let before = folder(&state).await?;
+        let now_in = set(&state, form.folder.as_deref(), form.keep).await?;
+        // (A folder chosen anew gets the day's backup at once if it is due, rather than at the next check.)
+        if now_in.is_some() && now_in != before {
+            let state = state.clone();
+            tokio::spawn(async move { if_due(&state).await });
+        }
         Ok(Json(overview(&state).await?))
     })
     .await
@@ -1130,6 +1150,28 @@ mod tests {
         assert!(!data.join("fonts/2").exists());
         assert_eq!(std::fs::read(data.join("fonts/1")).unwrap(), b"left");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_problem_is_said_only_while_backups_go_where_it_was() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("backup-problem").await;
+        // Its disk gone: the backup fails, and says why.
+        let gone = data.with_extension("unmounted");
+        crate::db::set_setting(&state.accounts, "backup_folder", Some(&gone.to_string_lossy())).await.unwrap();
+        let gone = folder(&state).await.unwrap().unwrap();
+        loop {
+            match make(&state, &gone).await {
+                Err(ApiError::Conflict(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                made => break assert!(made.is_err()),
+            }
+        }
+        let problem = overview(&state).await.unwrap().problem.unwrap();
+        assert!(problem.contains("is not there"), "{problem}");
+        // Another folder chosen: the old one's problem is not said of it.
+        let place = data.with_extension("backups");
+        std::fs::create_dir_all(&place).unwrap();
+        set(&state, Some(&place.to_string_lossy()), None).await.unwrap();
+        assert_eq!(overview(&state).await.unwrap().problem, None);
     }
 
     #[tokio::test]
