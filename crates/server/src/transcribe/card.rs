@@ -1,16 +1,19 @@
 //! Voice messages transcribed on the server's graphics card, when this Polybius was built with CUDA (the `cuda`
-//! feature) and the admins let it (Settings → Transcription), many times faster than on the processor, so the larger
-//! models come back in seconds.
+//! feature, NVIDIA's cards; others to come), many times faster than on the processor, so the larger models come back
+//! in seconds. Nothing to set up: by default (`auto`) a voice message goes on a card when one has room for it, and on
+//! the processor otherwise. Only the server's command line changes that (`polybius transcription device
+//! auto|card|processor`, and `polybius transcription busy-file PATH|none`), not the settings.
 //!
-//! The card is shared, first of all with what trains on it, so it is taken only for the moment a voice message needs
+//! A card is shared, first of all with what trains on it, so it is taken only for the moment a voice message needs
 //! it, and only when that leaves the others room:
 //!
 //! - **Each voice message has a process of its own** (`polybius whisper-worker`), which loads the model onto the card,
 //!   transcribes, and exits: nothing of the card stays held between two voice messages. One at a time.
-//! - **Not while the busy file is there**: a path on the server the admins name (a training's marker while it times
-//!   itself, say), there and naming no process that ended (a line `pid <n>`).
-//! - **Not without room**: the model's weights (as 32-bit numbers, the same results as the processor's) and its work
-//!   need to be free on the card, and `MARGIN` more beside them for the others.
+//! - **The card with the most memory free**, of all the server's.
+//! - **Not while the busy file is there**: a path on the server named with the command line (a training's marker while
+//!   it times itself, say), there and naming no process that ended (a line `pid <n>`).
+//! - **Not without room** (`auto`): the model's weights (as 32-bit numbers, the same results as the processor's) and its
+//!   work need to be free on the card, and `MARGIN` more beside them for the others. `card` tries it all the same.
 //! - **The processor takes over** whenever the card is not to be used, or fails, and the admins see why.
 //!
 //! Each kernel candle runs is compiled for the card by its driver the first time (`CUDA_CACHE_*`): it keeps them.
@@ -22,7 +25,7 @@ use std::{
 };
 
 use candle_core::Device;
-use polybius_protocol::{CardUse, SpeechModel};
+use polybius_protocol::{CardMode, CardUse, SpeechModel};
 use serde::{Deserialize, Serialize};
 
 use super::{Engine, Heard};
@@ -33,9 +36,9 @@ use crate::{
 
 /// Whether this Polybius was built to run on a graphics card.
 pub const BUILT: bool = cfg!(feature = "cuda");
-/// The installation's setting that lets transcription use the card (`on`; off until an admin turns it on, as the card
-/// may be another program's first).
-const ON: &str = "transcription_card";
+/// The installation's setting choosing where voice messages are transcribed (`auto`, the default, `card` or
+/// `processor`), set with the command line.
+const MODE: &str = "transcription_device";
 /// The installation's setting naming the busy file.
 const BUSY_FILE: &str = "transcription_card_busy_file";
 /// What stays free on the card beside the model, for what else runs there, in MiB.
@@ -60,19 +63,58 @@ fn remember(used: CardUse) {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(used);
 }
 
-/// What the admins chose: whether the card may be used, and the busy file (empty for none).
-pub async fn chosen(state: &AppState) -> (bool, String) {
-    let on = setting(&state.accounts, ON).await.ok().flatten().is_some_and(|v| v == "on");
+/// What the command line chose: where voice messages go, and the busy file (empty for none).
+pub async fn chosen(state: &AppState) -> (CardMode, String) {
+    let mode = setting(&state.accounts, MODE).await.ok().flatten().and_then(|m| CardMode::from_name(&m)).unwrap_or_default();
     let busy = setting(&state.accounts, BUSY_FILE).await.ok().flatten().unwrap_or_default();
-    (on, busy)
+    (mode, busy)
 }
 
-/// Keeps what the admins chose.
-pub async fn choose(state: &AppState, on: bool, busy_file: &str) -> Result<(), crate::error::ApiError> {
-    set_setting(&state.accounts, ON, Some(if on { "on" } else { "off" })).await?;
-    let busy = busy_file.trim();
-    set_setting(&state.accounts, BUSY_FILE, (!busy.is_empty()).then_some(busy)).await?;
-    Ok(())
+/// `polybius transcription …`: says where voice messages are transcribed, or changes it.
+pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String> {
+    let said = |e: crate::error::ApiError| e.to_string();
+    match words {
+        [] => {
+            let (mode, busy) = chosen(state).await;
+            let built = if BUILT { "built for NVIDIA's cards (CUDA)" } else { "built without CUDA: the processor only" };
+            let cards = match cards().await {
+                Some(cards) if !cards.is_empty() => cards
+                    .iter()
+                    .map(|(index, free)| format!("card {index}: {free} MiB free"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => "no card answered".into(),
+            };
+            let busy = if busy.is_empty() { "none".to_owned() } else { busy };
+            Ok(format!(
+                "Device: {} ({built}).\nCards: {cards}.\nBusy file: {busy}.\nChange them with `polybius transcription \
+                 device auto|card|processor` and `polybius transcription busy-file PATH|none`.",
+                mode.name()
+            ))
+        }
+        ["device", name] => {
+            let mode = CardMode::from_name(name).ok_or(format!("{name} is not a device: auto, card or processor."))?;
+            set_setting(&state.accounts, MODE, Some(mode.name())).await.map_err(said)?;
+            Ok(match mode {
+                CardMode::Auto => "Voice messages go on a graphics card when one has room for them, else on the processor.",
+                CardMode::Card => "Voice messages go on a graphics card (the processor only if the card fails).",
+                CardMode::Processor => "Voice messages go on the processor.",
+            }
+            .into())
+        }
+        ["busy-file", "none"] => {
+            set_setting(&state.accounts, BUSY_FILE, None).await.map_err(said)?;
+            Ok("No busy file: voice messages go on a card whenever the device allows.".into())
+        }
+        ["busy-file", path] => {
+            if !path.starts_with('/') {
+                return Err(format!("{path} is not a full path (it starts with /)."));
+            }
+            set_setting(&state.accounts, BUSY_FILE, Some(path)).await.map_err(said)?;
+            Ok(format!("While {path} is there, voice messages stay off the graphics cards."))
+        }
+        _ => Err("Usage: polybius transcription [device auto|card|processor | busy-file PATH|none]".into()),
+    }
 }
 
 /// What a model needs free on the card, in MiB: its weights as 32-bit numbers, and its work.
@@ -101,26 +143,41 @@ fn busy(file: &str) -> bool {
     pid.is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists())
 }
 
-/// The card's free memory, in MiB, as its driver says (`nvidia-smi`); none without a card.
-async fn free() -> Option<u64> {
+/// Each card's number and free memory, in MiB, as its driver says (`nvidia-smi`); none without a card.
+async fn cards() -> Option<Vec<(u32, u64)>> {
     let mut command = tokio::process::Command::new("nvidia-smi");
-    command.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits", "-i", "0"]).kill_on_drop(true);
+    command.args(["--query-gpu=index,memory.free", "--format=csv,noheader,nounits"]).kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(10), command.output()).await.ok()?.ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok()).flatten()
+    out.status.success().then(|| parse_cards(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// Why `model` cannot go on the card now, if it cannot.
-async fn not_now(state: &AppState, model: SpeechModel) -> Option<CardUse> {
-    let (on, busy_file) = chosen(state).await;
-    if !BUILT || !on {
-        return Some(CardUse::Off);
+/// `nvidia-smi`'s lines (`0, 5787`), read.
+fn parse_cards(text: &str) -> Vec<(u32, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let (index, free) = line.split_once(',')?;
+            Some((index.trim().parse().ok()?, free.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// The card `model` goes on now (its number), or why it goes on the processor.
+async fn which(state: &AppState, model: SpeechModel) -> Result<u32, CardUse> {
+    let (mode, busy_file) = chosen(state).await;
+    if !BUILT || mode == CardMode::Processor {
+        return Err(CardUse::Off);
     }
     if busy(&busy_file) {
-        return Some(CardUse::Busy);
+        return Err(CardUse::Busy);
     }
-    let Some(free) = free().await else { return Some(CardUse::NoCard) };
-    let need = need(model);
-    (free < need + MARGIN).then_some(CardUse::Memory { free, need: need + MARGIN })
+    let Some((index, free)) = cards().await.unwrap_or_default().into_iter().max_by_key(|(_, free)| *free) else {
+        return Err(CardUse::NoCard);
+    };
+    let need = need(model) + MARGIN;
+    if mode == CardMode::Auto && free < need {
+        return Err(CardUse::Memory { free, need });
+    }
+    Ok(index)
 }
 
 /// What the worker answers.
@@ -140,11 +197,14 @@ pub async fn transcribe(
     language: Option<&str>,
 ) -> Option<Heard> {
     let _one = ONE.lock().await;
-    if let Some(why) = not_now(state, model).await {
-        remember(why);
-        return None;
-    }
-    match run(model, dir, path, language).await {
+    let card = match which(state, model).await {
+        Ok(card) => card,
+        Err(why) => {
+            remember(why);
+            return None;
+        }
+    };
+    match run(card, model, dir, path, language).await {
         Ok(heard) => {
             remember(CardUse::Card);
             Some(heard)
@@ -158,11 +218,12 @@ pub async fn transcribe(
 }
 
 /// Runs the worker, and reads its answer.
-async fn run(model: SpeechModel, dir: &Path, path: &Path, language: Option<&str>) -> Result<Heard, String> {
+async fn run(card: u32, model: SpeechModel, dir: &Path, path: &Path, language: Option<&str>) -> Result<Heard, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = tokio::process::Command::new(exe);
     command
         .arg("whisper-worker")
+        .arg(card.to_string())
         .arg(model.name())
         .arg(dir)
         .arg(path)
@@ -184,8 +245,8 @@ async fn run(model: SpeechModel, dir: &Path, path: &Path, language: Option<&str>
     Ok(Heard { text: answer.text, language: answer.language })
 }
 
-/// `polybius whisper-worker <model> <folder> <recording> [language]`: transcribes one recording on the card, prints
-/// its transcript (JSON) and exits.
+/// `polybius whisper-worker <card> <model> <folder> <recording> [language]`: transcribes one recording on the card
+/// numbered `card`, prints its transcript (JSON) and exits.
 pub fn worker(args: &[String]) -> mabe::Result<()> {
     match work(args) {
         Ok(answer) => {
@@ -197,12 +258,13 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 }
 
 fn work(args: &[String]) -> Result<String, String> {
-    let [model, dir, path, rest @ ..] = args else {
-        return Err("Usage: polybius whisper-worker MODEL FOLDER RECORDING [LANGUAGE]".into());
+    let [card, model, dir, path, rest @ ..] = args else {
+        return Err("Usage: polybius whisper-worker CARD MODEL FOLDER RECORDING [LANGUAGE]".into());
     };
+    let card: usize = card.parse().map_err(|_| format!("no card {card}"))?;
     let model = SpeechModel::from_name(model).filter(|m| *m != SpeechModel::Off).ok_or(format!("no model {model}"))?;
     let language = rest.first().map(|l| l.trim()).filter(|l| !l.is_empty());
-    let device = Device::new_cuda(0).map_err(|e| format!("the card: {e}"))?;
+    let device = Device::new_cuda(card).map_err(|e| format!("the card: {e}"))?;
     let audio = super::decode(Path::new(path))?;
     let mut engine = Engine::load(model, Path::new(dir), device)?;
     let forced = language.map(|code| engine.language(code)).transpose()?;
@@ -213,6 +275,12 @@ fn work(args: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_card_is_read() {
+        assert_eq!(parse_cards("0, 5787\n1, 23000\n"), vec![(0, 5787), (1, 23000)]);
+        assert_eq!(parse_cards("No devices were found\n"), vec![]);
+    }
 
     #[test]
     fn what_a_model_needs_on_the_card() {
