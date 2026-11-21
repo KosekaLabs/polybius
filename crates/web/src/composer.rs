@@ -162,6 +162,11 @@ struct Content {
 }
 
 impl Content {
+    /// The files it holds that are uploaded.
+    fn file_ids(&self) -> Vec<Id> {
+        self.files.iter().filter_map(|f| f.id).collect()
+    }
+
     /// The draft to keep: the text and its files, in order (those uploaded, and those still uploading).
     fn draft(&self) -> Draft {
         let mut files = self.files.iter();
@@ -683,8 +688,13 @@ pub fn edit_box(
             set("initial", &to_js(&initial));
             let on_change = {
                 let callbacks = callbacks.clone();
+                let held = std::cell::RefCell::new(initial.file_ids());
                 Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                    in_box(scope, handle, || (callbacks.0)(from_js::<Content>(&value).unwrap_or_default().marked()));
+                    in_box(scope, handle, || {
+                        let content = from_js::<Content>(&value).unwrap_or_default();
+                        stop_taken_out(player, &held, &content);
+                        (callbacks.0)(content.marked());
+                    });
                 })
             };
             // (Saving and cancelling close the box: after the island's event, not in it.)
@@ -751,6 +761,16 @@ pub fn edit_box(
 fn in_box(scope: NodeHandle, handle: Signal<Option<JsValue>>, f: impl FnOnce()) {
     if handle.is_alive() {
         scope.run_in(f);
+    }
+}
+
+/// A message box's content changed: a voice message taken out of it (deleted, cut, undone, however) stops at once if it
+/// plays or is paused (`held`: the files the box held before, uploaded; sending empties the box without a change, so
+/// one sent plays on).
+fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<Id>>, content: &Content) {
+    let now = content.file_ids();
+    for gone in held.replace(now.clone()).into_iter().filter(|id| !now.contains(id)) {
+        player.let_go(gone);
     }
 }
 
@@ -942,14 +962,20 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     "parties": tr("Parties to mention")
                 })),
             );
-            set("initial", &to_js(&content_of(&draft)));
+            let first = content_of(&draft);
+            set("initial", &to_js(&first));
             // The callbacks belong to the island from now on (it drops them with the prompt); each checks that this
             // composer is still alive.
             let on_submit = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
                 in_box(scope, handle, || send(from_js(&value).unwrap_or_default()));
             });
+            let held = std::cell::RefCell::new(first.file_ids());
             let on_change = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                in_box(scope, handle, || keep(&from_js(&value).unwrap_or_default()));
+                in_box(scope, handle, || {
+                    let content = from_js(&value).unwrap_or_default();
+                    stop_taken_out(player, &held, &content);
+                    keep(&content);
+                });
             });
             let on_attach = Closure::<dyn FnMut()>::new(move || {
                 in_box(scope, handle, open_picker);
