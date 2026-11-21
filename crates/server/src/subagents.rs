@@ -197,7 +197,11 @@ pub fn restore(seat: Seat, kept: &Value) {
 
 /// The harness stopped in `seat`: its subagents went with it.
 pub fn ended(seat: Seat) {
-    tasks().remove(&seat);
+    // (Its commands still running in the background were cut with it: its next turn there is told, see `bash_gate`.)
+    let gone = tasks().remove(&seat);
+    if let Some(gone) = gone {
+        crate::bash_gate::cut(seat, gone);
+    }
     let mut ledger = ledger();
     let gone: Vec<String> = ledger.uses.iter().filter(|(_, (at, _))| *at == seat).map(|(id, _)| id.clone()).collect();
     for id in gone {

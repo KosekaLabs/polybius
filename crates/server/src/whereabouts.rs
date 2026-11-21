@@ -141,10 +141,15 @@ pub fn as_written(text: &str) -> String {
 /// `polybius tool-time`: the hook Claude Code runs after each tool, in the agent's container (whose clock and time zone
 /// are the server's): the server's time, added to the context after the tool's result.
 pub fn tool_time() -> mabe::Result<()> {
+    // (And the commands of its session that went quiet in the background, see `bash_gate::quiet_note`.)
+    let mut input = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), 1024 * 1024), &mut input);
+    let hook: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    let quiet = crate::bash_gate::quiet_note(&hook).map(|note| format!("\n\n{note}")).unwrap_or_default();
     let said = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
-            "additionalContext": format!("{}, the server's time", server_now()),
+            "additionalContext": format!("{}, the server's time{quiet}", server_now()),
         }
     });
     println!("{said}");
