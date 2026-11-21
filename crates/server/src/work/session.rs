@@ -1719,7 +1719,13 @@ impl Task {
                 super::lanes::keep(&self.state, copy).await;
             }
         }
-        for own in self.state.layout.session_own_copies(self.at.place).into_iter().filter(|_| !self.kept) {
+        // (Not while a job it started still runs: its container shows them, and removing them would pull its folder
+        // from under it. The next session here takes them up as they are, and the last to close removes them.)
+        let job_runs = crate::agent_jobs::runs_from(self.at.agent, self.at.place);
+        if job_runs && !self.kept {
+            tracing::info!("The agent's own copies in channel {} stay: a job of its still runs there", self.at.place.0);
+        }
+        for own in self.state.layout.session_own_copies(self.at.place).into_iter().filter(|_| !self.kept && !job_runs) {
             let shown = own.to_string_lossy().into_owned();
             let program = super::system_program("find");
             let find = [program.as_str(), &shown, "-mindepth", "1", "-delete"];
