@@ -1,7 +1,7 @@
 //! `edit` and `delete`: an agent's own messages corrected or taken back, as a person corrects or deletes theirs (the
-//! same rules: `chat::edit_message`, `chat::delete_message`). Only its own, never another's (it moderates nothing), and
-//! only where the person it works for can see them too. An edit is kept in the message's history and shown as edited;
-//! an agent it newly mentions is asked, as by a new message.
+//! same rules: `chat::edit_message`, `chat::delete_message`). Only its own, never another's (it moderates nothing), in
+//! a conversation it is in (as `post`, whoever asks: what it does for them is its to check, `may`). An edit is kept in
+//! the message's history and shown as edited; an agent it newly mentions is asked, as by a new message.
 
 use axum::{
     Json,
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{Caller, failed, id_in, lookups};
 use crate::{AppState, auth::CurrentUser};
 
-/// The agent's own message `id`, where the person it works for can see it, with how its place is named.
+/// The agent's own message `id`, in a conversation it is in, with how its place is named.
 async fn own(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, String), String> {
     let (message, _, said) = lookups::message_for(state, caller, id).await?;
     if message.author_id != caller.agent.id {
@@ -22,8 +22,8 @@ async fn own(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Stri
     Ok((message, said))
 }
 
-/// The files of a message (`files`) named in `text` as `read` and `edits` name them (`[attached: name]`, or with `, at path`)
-/// put back as their marks, so they stay where the text has them (a file not named shows after the text).
+/// The files of a message (`files`) named in `text` as `read` and `edits` name them (`[attached: name]`, or with
+/// `, at path`) put back as their marks, so they stay where the text has them (a file not named shows after the text).
 fn marks_back(text: &str, files: &[Attachment]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -129,8 +129,6 @@ mod tests {
         let refused = edit(&state, &ask, &json!({ "message": theirs.id, "text": "No." })).await.unwrap_err();
         assert!(refused.contains("not yours"), "{refused}");
         assert!(delete(&state, &ask, &json!({ "message": theirs.id })).await.unwrap_err().contains("not yours"));
-        // Nor where the person it works for cannot see (Ada is not in #team).
-        assert!(edit(&state, &caller(&users, 0), &json!({ "message": mine.id, "text": "Hm." })).await.is_err());
         // A thread of its own with Bo's reply in it stays; its own reply goes.
         let (reply, _) =
             crate::chat::post_anchored(&state, 3, agent, say("Fixed in a1b2c3.", Some(mine.id)), None).await.unwrap();
