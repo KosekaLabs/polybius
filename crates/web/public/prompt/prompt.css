@@ -151,23 +151,39 @@
 		"clig" 0;
 }
 
-/* Its text fades at its top and bottom edges only while it scrolls (`data-overflows`, prompt.js): WebKit leaves parts
-   of a masked text it is editing unpainted (words gone, a sentence cut, until the next keystroke paints them), so a
-   text that fits takes no mask at all. */
+/* Its text fades away at its top and bottom edges, over a line and a little more (`--pbx-fade-depth`, prompt.js), under
+   a blur that grows towards the edge (the bands), at an edge with more text beyond it only (`data-more-above`,
+   `data-more-below`): where the text simply begins or ends, nothing fades. Only while it scrolls (`data-overflows`):
+   WebKit leaves parts of a masked text it is editing unpainted (words gone, a sentence cut, until the next keystroke
+   paints them), so a text that fits takes no mask at all. (At an edge with nothing beyond, the fade is 0 deep: the
+   transparent stop and the opaque one meet at the edge, which shows nothing of it.) */
+.pbx {
+	--pbx-fade-top: 0px;
+	--pbx-fade-bottom: 0px;
+}
+
+.pbx[data-more-above] {
+	--pbx-fade-top: var(--pbx-fade-depth, 30px);
+}
+
+.pbx[data-more-below] {
+	--pbx-fade-bottom: var(--pbx-fade-depth, 30px);
+}
+
 .pbx[data-overflows] .pbx-editor {
 	-webkit-mask-image: linear-gradient(
 		to bottom,
-		transparent var(--pbx-scroll-clear),
-		#000 var(--pbx-scroll-edge),
-		#000 calc(100% - var(--pbx-scroll-edge)),
-		transparent calc(100% - var(--pbx-scroll-clear))
+		transparent 0,
+		#000 var(--pbx-fade-top),
+		#000 calc(100% - var(--pbx-fade-bottom)),
+		transparent 100%
 	);
 	mask-image: linear-gradient(
 		to bottom,
-		transparent var(--pbx-scroll-clear),
-		#000 var(--pbx-scroll-edge),
-		#000 calc(100% - var(--pbx-scroll-edge)),
-		transparent calc(100% - var(--pbx-scroll-clear))
+		transparent 0,
+		#000 var(--pbx-fade-top),
+		#000 calc(100% - var(--pbx-fade-bottom)),
+		transparent 100%
 	);
 }
 
@@ -966,8 +982,15 @@
 	z-index: 2;
 	left: var(--pbx-band-x);
 	right: var(--pbx-band-x);
-	height: var(--pbx-scroll-blur);
+	height: var(--pbx-fade-depth, var(--pbx-scroll-blur));
 	pointer-events: none;
+	/* (Hidden rather than faded: an opacity on the band would leave its layers' blurs nothing to see.) */
+	visibility: hidden;
+}
+
+.pbx[data-more-above] .pbx-band-top,
+.pbx[data-more-below] .pbx-band-bottom {
+	visibility: visible;
 }
 
 .pbx-band-top {

@@ -2336,6 +2336,15 @@ function mount(host, options) {
 	// Whether the text is longer than the box shows, so that it scrolls (its edges fade only then: prompt.css).
 	function markOverflow() {
 		root.toggleAttribute("data-overflows", editor.scrollHeight > editor.clientHeight + 1)
+		markEdges()
+	}
+
+	// Whether there is text beyond the top, or the bottom, of what the box shows: the text fades and blurs away at that
+	// edge only, over about a line (prompt.css), never where it simply begins or ends.
+	function markEdges() {
+		const beyond = editor.scrollHeight > editor.clientHeight + 1
+		root.toggleAttribute("data-more-above", beyond && editor.scrollTop > 1)
+		root.toggleAttribute("data-more-below", beyond && editor.scrollTop + editor.clientHeight < editor.scrollHeight - 1)
 	}
 
 	// Scrolls the text just enough that the caret is in full view, clear of the faded edges. Whether it scrolled.
@@ -2343,7 +2352,7 @@ function mount(host, options) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
 		const view = editor.getBoundingClientRect()
 		// (Read once: a style read at every frame of typing made the browser work out the page's styles again.)
-		if (scrollEdge === null) scrollEdge = cssNumber(getComputedStyle(root), "--pbx-scroll-edge", 10)
+		if (scrollEdge === null) scrollEdge = cssNumber(getComputedStyle(root), "--pbx-fade-depth", 10)
 		const edge = scrollEdge
 		let delta = 0
 		if (spot.top < view.top + edge) delta = spot.top - (view.top + edge)
@@ -2513,6 +2522,12 @@ function mount(host, options) {
 		const value = `${left}px`
 		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
 		const flat = editor.clientHeight === 0
+		// How deep the text's edges fade and blur: a line and a little more, at the box's own size.
+		const depth = `${Math.round((parseFloat(getComputedStyle(editor).lineHeight) || 24) * 1.25)}px`
+		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
+			root.style.setProperty("--pbx-fade-depth", depth)
+			scrollEdge = null
+		}
 		const style = getComputedStyle(root)
 		for (const state of bandStates) {
 			state.band.hidden = flat
@@ -3226,6 +3241,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "scroll", () => {
+		markEdges()
 		hidePreview()
 		scheduleCaret(false)
 	})
