@@ -1,0 +1,325 @@
+// The whole app in a real browser: a server of its own (a data folder of its own, on a port of its own), the web client
+// as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
+// with its passkey (a virtual one), a conversation opened, a message written and sent, a voice message recorded (a fake
+// microphone). Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash notice).
+//
+//   node crates/web/tests/e2e/app.test.mjs
+//
+// It needs the server built (`cargo build -p polybius-server`) and the web client (`trunk build` in `crates/web`), and
+// a headless Chrome: `POLYBIUS_BROWSER` names one, else Chrome for Testing's headless shell is downloaded once into
+// `target/e2e-browser`. `POLYBIUS_SERVER` and `POLYBIUS_WEB` name another server program or client.
+// No dependency: Node 22 or later (its own WebSocket and fetch).
+
+import assert from "node:assert/strict"
+import {spawn, execFileSync} from "node:child_process"
+import {existsSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
+import {tmpdir} from "node:os"
+import {join, resolve} from "node:path"
+import {fileURLToPath} from "node:url"
+import net from "node:net"
+
+const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
+const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
+const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
+const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+const STEP_MS = 20_000
+
+let checks = 0
+let failures = 0
+const cleanups = []
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+
+// ---- What it runs on ------------------------------------------------------------------------------------------------
+
+async function browserProgram() {
+	if (process.env.POLYBIUS_BROWSER) return process.env.POLYBIUS_BROWSER
+	const folder = join(repo, "target/e2e-browser")
+	const program = join(folder, "chrome-headless-shell-linux64/chrome-headless-shell")
+	if (existsSync(program)) return program
+	if (process.platform !== "linux" || process.arch !== "x64") {
+		throw new Error("no headless Chrome to download for this system: name one with POLYBIUS_BROWSER")
+	}
+	console.log("Downloading Chrome for Testing's headless shell (once)…")
+	const versions = await (await fetch(VERSIONS)).json()
+	const url = versions.channels.Stable.downloads["chrome-headless-shell"].find((d) => d.platform === "linux64").url
+	mkdirSync(folder, {recursive: true})
+	const archive = join(folder, "shell.zip")
+	writeFileSync(archive, Buffer.from(await (await fetch(url)).arrayBuffer()))
+	execFileSync("python3", ["-I", "-c", "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])", archive, folder])
+	rmSync(archive)
+	chmodSync(program, 0o755)
+	return program
+}
+
+function freePort() {
+	return new Promise((done, fail) => {
+		const probe = net.createServer()
+		probe.once("error", fail)
+		probe.listen(0, "127.0.0.1", () => {
+			const {port} = probe.address()
+			probe.close(() => done(port))
+		})
+	})
+}
+
+// Runs `program`, its output kept; resolves once `ready` matches a line of it (with the match).
+function run(program, args, env, ready, name) {
+	const child = spawn(program, args, {env: {...process.env, ...env}, stdio: ["ignore", "pipe", "pipe"]})
+	cleanups.push(() => child.kill("SIGKILL"))
+	let output = ""
+	return new Promise((done, fail) => {
+		const timer = setTimeout(() => fail(new Error(`${name} did not start:\n${output.slice(-3000)}`)), 60_000)
+		const hear = (chunk) => {
+			output += chunk
+			const found = ready.exec(output)
+			if (found) {
+				clearTimeout(timer)
+				done({child, found, output: () => output})
+			}
+		}
+		child.stdout.on("data", hear)
+		child.stderr.on("data", hear)
+		child.once("exit", (code) => {
+			clearTimeout(timer)
+			fail(new Error(`${name} stopped (${code}):\n${output.slice(-3000)}`))
+		})
+	})
+}
+
+// ---- The browser's protocol -----------------------------------------------------------------------------------------
+
+class Page {
+	static async open(endpoint) {
+		const socket = new WebSocket(endpoint)
+		await new Promise((done, fail) => {
+			socket.onopen = done
+			socket.onerror = fail
+		})
+		const page = new Page(socket)
+		const {targetId} = await page.send("Target.createTarget", {url: "about:blank"})
+		const {sessionId} = await page.send("Target.attachToTarget", {targetId, flatten: true})
+		page.session = sessionId
+		return page
+	}
+
+	constructor(socket) {
+		this.socket = socket
+		this.next = 1
+		this.waiting = new Map()
+		this.crashes = []
+		this.console = []
+		socket.onmessage = (event) => {
+			const message = JSON.parse(event.data)
+			if (message.id && this.waiting.has(message.id)) {
+				const {done, fail} = this.waiting.get(message.id)
+				this.waiting.delete(message.id)
+				if (message.error) fail(new Error(`${message.error.message} ${message.error.data || ""}`))
+				else done(message.result)
+				return
+			}
+			if (message.method === "Runtime.consoleAPICalled") {
+				const text = message.params.args.map((a) => a.value ?? a.description ?? "").join(" ")
+				this.console.push(`${message.params.type}: ${text}`)
+				if (text.includes("Polybius stopped")) this.crashes.push(text)
+			} else if (message.method === "Runtime.exceptionThrown") {
+				const details = message.params.exceptionDetails
+				this.crashes.push(details.exception?.description || details.text)
+			}
+		}
+	}
+
+	send(method, params = {}, session = method.startsWith("Target.") ? undefined : this.session) {
+		const id = this.next++
+		this.socket.send(JSON.stringify({id, method, params, sessionId: session}))
+		return new Promise((done, fail) => this.waiting.set(id, {done, fail}))
+	}
+
+	async eval(expression) {
+		const {result, exceptionDetails} = await this.send("Runtime.evaluate", {expression, awaitPromise: true, returnByValue: true})
+		if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || exceptionDetails.text)
+		return result.value
+	}
+
+	// Waits until `expression` is true-ish in the page; gives its value.
+	async until(expression, what, ms = STEP_MS) {
+		const end = Date.now() + ms
+		for (;;) {
+			this.healthy()
+			const value = await this.eval(expression).catch(() => null)
+			if (value) return value
+			if (Date.now() > end) throw new Error(`waited ${ms / 1000} s for ${what}`)
+			await sleep(100)
+		}
+	}
+
+	// Fails at once on a crash of the app.
+	healthy() {
+		if (this.crashes.length) throw new Error(`the app crashed: ${this.crashes.join("\n")}`)
+	}
+
+	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order).
+	async click(selector) {
+		const box = await this.until(
+			`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null;
+				e.scrollIntoView({block: "center", behavior: "instant"}); const r = e.getBoundingClientRect(); return r.width && r.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`,
+			`${selector} to show`
+		)
+		for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+			await this.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: "left", clickCount: 1})
+		}
+	}
+
+	async key(key, code, keyCode) {
+		for (const type of ["keyDown", "keyUp"]) {
+			await this.send("Input.dispatchKeyEvent", {type, key, code, windowsVirtualKeyCode: keyCode, text: type === "keyDown" && key === "Enter" ? "\r" : undefined})
+		}
+	}
+}
+
+// Once a step fails, the steps after it (which build on it) are not tried.
+let stopped = false
+
+async function test(page, name, body) {
+	if (stopped) {
+		console.log(`skipped ${name}`)
+		return
+	}
+	try {
+		await body()
+		await sleep(300)
+		page.healthy()
+		assert.equal(await page.eval(`!!document.querySelector(".crash")`), false, "the crash notice shows")
+		checks++
+		console.log(`ok ${name}`)
+	} catch (error) {
+		failures++
+		console.error(`FAIL ${name}\n  ${(error.stack || error.message).split("\n").slice(0, 8).join("\n  ")}`)
+		if (page.console.length) console.error(`  console:\n    ${page.console.slice(-10).join("\n    ")}`)
+		stopped = true
+		// What the page showed: its words here, its picture beside the browser.
+		const words = await page.eval(`document.body.innerText`).catch(() => "")
+		console.error(`  the page said:\n    ${String(words).trim().split("\n").filter(Boolean).slice(0, 30).join("\n    ")}`)
+		const shot = await page.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
+		if (shot) {
+			const file = join(repo, "target/e2e-failure.png")
+			writeFileSync(file, Buffer.from(shot.data, "base64"))
+			console.error(`  its picture: ${file}`)
+		}
+	}
+}
+
+// ---- The run ----------------------------------------------------------------------------------------------------------
+
+async function main() {
+	for (const [what, path] of [["the server (cargo build -p polybius-server)", serverProgram], ["the web client (trunk build)", join(web, "index.html")]]) {
+		if (!existsSync(path)) throw new Error(`build ${what} first: ${path} is missing`)
+	}
+	const data = mkdtempSync(join(tmpdir(), "polybius-e2e-"))
+	cleanups.push(() => rmSync(data, {recursive: true, force: true}))
+	const port = await freePort()
+	// (`localhost`, not an address: a passkey's domain is a name, never an address.)
+	const origin = `http://localhost:${port}`
+	const server = await run(
+		serverProgram,
+		[],
+		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, RUST_LOG: "info"},
+		/\?invite=([A-Za-z0-9_-]+)/,
+		"the server"
+	)
+	const invite = server.found[1]
+	await run(
+		await browserProgram(),
+		[
+			"--headless",
+			"--remote-debugging-port=0",
+			`--user-data-dir=${join(data, "browser")}`,
+			"--no-sandbox",
+			"--no-first-run",
+			"--disable-gpu",
+			"--disable-dev-shm-usage",
+			"--use-fake-ui-for-media-stream",
+			"--use-fake-device-for-media-stream",
+			"--autoplay-policy=no-user-gesture-required",
+			"--window-size=1280,800",
+			"about:blank",
+		],
+		{},
+		/DevTools listening on (ws:\/\/\S+)/,
+		"the browser"
+	).then(async ({found}) => {
+		const page = await Page.open(found[1])
+		cleanups.unshift(() => page.socket.close())
+		await page.send("Runtime.enable")
+		await page.send("WebAuthn.enable")
+		await page.send("WebAuthn.addVirtualAuthenticator", {
+			options: {protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true},
+		})
+		await page.send("Browser.grantPermissions", {origin, permissions: ["audioCapture"]}, undefined).catch(() => {})
+		await page.send("Page.navigate", {url: `${origin}/?invite=${invite}`})
+		await steps(page)
+	})
+}
+
+async function steps(page) {
+	await test(page, "the first account is made with its passkey", async () => {
+		await page.until(`!!document.querySelector('input[autocomplete="username"]')`, "the sign-up form")
+		for (const [field, value] of [["name", "Ada Lovelace"], ["username", "ada"]]) {
+			await page.eval(`(() => { const input = document.querySelector('input[autocomplete="${field}"]');
+				Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
+				input.dispatchEvent(new Event("input", {bubbles: true})) })()`)
+		}
+		await page.click('button[type="submit"]')
+		await page.until(`!document.querySelector('input[autocomplete="username"]') && !!document.querySelector("aside, nav")`, "the app, signed in", 30_000)
+	})
+
+	const channel = "Testing room"
+	await test(page, "a conversation opens with its message box", async () => {
+		const made = await page.eval(`fetch("/api/channels", {method: "POST", headers: {"content-type": "application/json", "x-polybius": "1"},
+			body: JSON.stringify({display_name: ${JSON.stringify(channel)}, topic: ""})}).then((r) => r.status)`)
+		assert.ok(made < 300, `the channel was not made (${made})`)
+		const entry = await page.until(
+			`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+				if (!e) return null; e.setAttribute("data-e2e", "channel"); return true })()`,
+			"the conversation in the sidebar"
+		)
+		assert.ok(entry)
+		await page.click('[data-e2e="channel"]')
+		await page.until(`!!document.querySelector(".pbx-editor") && getComputedStyle(document.querySelector(".pbx")).opacity !== "0"`, "the message box")
+	})
+
+	await test(page, "a message is written and sent", async () => {
+		await page.click(".pbx-editor")
+		await page.send("Input.insertText", {text: "Hello from the browser test"})
+		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Hello from the browser test")`, "the words in the box")
+		await page.key("Enter", "Enter", 13)
+		await page.until(
+			`!document.querySelector(".pbx-editor").textContent.includes("Hello") &&
+				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hello from the browser test")`,
+			"the message in the conversation"
+		)
+	})
+
+	await test(page, "the record button records a voice message, and stops it", async () => {
+		await page.click(".pbx-record")
+		await page.until(`!!document.querySelector(".pbx-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+		await sleep(1500)
+		page.healthy()
+		await page.click(".pbx-rec:not([hidden]), .pbx-record")
+		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message in the box")
+	})
+}
+
+try {
+	await main()
+} catch (error) {
+	failures++
+	console.error(`FAIL ${error.stack || error.message}`)
+} finally {
+	for (const cleanup of cleanups.reverse()) {
+		try {
+			cleanup()
+		} catch {}
+	}
+}
+console.log(`${checks} passed, ${failures} failed`)
+process.exit(failures ? 1 : 0)
