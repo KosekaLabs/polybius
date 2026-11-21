@@ -571,6 +571,8 @@ async function steps(page) {
 					if (!m) return null; m.setAttribute("data-e2e", "private"); return true })()`,
 				"Ada's message, on Bo's page"
 			)
+			// (Bo's page too shows a message's tools on hover, as the steps before made Ada's.)
+			await bo.eval(`(() => { const s = document.createElement("style"); s.textContent = ".msg:hover > .glass.msg-actions { opacity: 1; pointer-events: auto; transform: none }"; document.head.append(s) })()`)
 			await bo.hover('[data-e2e="private"] .message-body')
 			await bo.click('[data-e2e="private"] button[aria-label="Reply in a thread"]')
 			await bo.until(`!!document.querySelector(".thread-pane .pbx-editor")`, "the thread, on Bo's page")
@@ -589,9 +591,10 @@ async function steps(page) {
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread again once left")
 			// After a reload too (as the server tells it).
 			await page.send("Page.reload")
-			await partyRow(page, "Bo Builder", "bo")
 			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again")
 			await sleep(1000)
+			// (Its row found once the page has settled: the sidebar is drawn again as the workspace comes.)
+			await partyRow(page, "Bo Builder", "bo")
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread after a reload")
 		} catch (e) {
 			// (Bo's page too, to see what Bo saw.)
