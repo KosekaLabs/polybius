@@ -52,6 +52,7 @@ mod profile;
 mod providers;
 mod pulls;
 mod reads;
+mod record_key;
 mod resolve;
 mod review;
 mod running;
