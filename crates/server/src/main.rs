@@ -427,6 +427,11 @@ fn api() -> Router<AppState> {
         .route("/messages/{id}/thread", get(chat::thread))
         .route("/messages/{id}/edits", get(message_edits::versions))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
+        .route(
+            "/voice/live/{key}/{seq}",
+            put(transcribe::live::piece).layer(DefaultBodyLimit::max(transcribe::live::MOST_PIECE)),
+        )
+        .route("/voice/live/{key}", delete(transcribe::live::discard))
         .route("/files/{id}", get(files::serve))
         .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))
@@ -624,6 +629,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     builds::start(&state);
     monitor::start(&state);
     terminal::start(&state);
+    transcribe::start(&state);
     // The gateway the agents' harnesses reach their model providers through, on the loopback (see `gateway`).
     if let Err(e) = gateway::start().await {
         tracing::error!("Agents cannot work through OpenCode: {e}");

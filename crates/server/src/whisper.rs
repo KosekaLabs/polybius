@@ -124,8 +124,8 @@ fn convolution(inputs: usize, outputs: usize, stride: usize, vb: VarBuilder) -> 
     Ok(Conv1d::new(vb.get((outputs, inputs, 3), "weight")?, Some(vb.get(outputs, "bias")?), config))
 }
 
-/// The encoder's positions: Whisper's sinusoids.
-fn sinusoids(length: usize, channels: usize, device: &Device) -> Result<Tensor> {
+/// The encoder's positions: Whisper's sinusoids, in the model's numbers (`dtype`).
+fn sinusoids(length: usize, channels: usize, device: &Device, dtype: DType) -> Result<Tensor> {
     #[allow(clippy::cast_precision_loss)]
     let step = 10_000_f32.ln() / (channels / 2 - 1) as f32;
     #[allow(clippy::cast_precision_loss)]
@@ -135,7 +135,7 @@ fn sinusoids(length: usize, channels: usize, device: &Device) -> Result<Tensor> 
     let at = Tensor::arange(0, length as u32, device)?.to_dtype(DType::F32)?.unsqueeze(1)?;
     let shape = (length, channels / 2);
     let scaled = (at.broadcast_as(shape)? * inverse.broadcast_as(shape)?)?;
-    Tensor::cat(&[scaled.sin()?, scaled.cos()?], 1)
+    Tensor::cat(&[scaled.sin()?, scaled.cos()?], 1)?.to_dtype(dtype)
 }
 
 impl Encoder {
@@ -151,7 +151,7 @@ impl Encoder {
         Ok(Self {
             first: convolution(config.num_mel_bins, state, 1, vb.pp("conv1"))?,
             second: convolution(state, state, 2, vb.pp("conv2"))?,
-            positions: sinusoids(config.max_source_positions, state, vb.device())?,
+            positions: sinusoids(config.max_source_positions, state, vb.device(), vb.dtype())?,
             layers,
             norm: norm(state, vb.pp("layer_norm"))?,
         })
@@ -238,7 +238,7 @@ impl Decoder {
             let mask: Vec<f32> = (0..count)
                 .flat_map(|i| (0..before + count).map(move |j| if j > before + i { f32::NEG_INFINITY } else { 0.0 }))
                 .collect();
-            Some(Tensor::from_vec(mask, (count, before + count), device)?)
+            Some(Tensor::from_vec(mask, (count, before + count), device)?.to_dtype(audio.dtype())?)
         } else {
             None
         };
