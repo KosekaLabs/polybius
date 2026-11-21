@@ -679,9 +679,10 @@ async fn run(
     let tried = try_in_browser(&state.layout, &ready.build, &binary, &site).await?;
     note(&log, &tried);
     let version = named(Some(&target.followed), commit);
+    // (With what its browser test said, so an agent watching the update knows whether the interface was tried.)
     tell_agents(&format!(
         "The update to {version} finished building at {}, and the new version answers: Polybius installs it and \
-         restarts next.",
+         restarts next. {tried}",
         time_now()
     ))
     .await;
