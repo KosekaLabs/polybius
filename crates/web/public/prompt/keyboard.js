@@ -11,23 +11,29 @@
 // the compositor (styles.css, chat.rs), with no layout at each frame.
 //
 // One layout per language (QWERTY for English, AZERTY for French: the interface's language, unless the settings choose
-// one), under a row of digits that is always there. Three sections, the letters, the symbols and a few common emoji,
-// share the bottom row, whose five keys never move: the key to the symbols in the bottom-left corner, tab, the space bar
-// in the middle, new line, and the key to the emoji in the bottom-right corner; each leads back where it came from at a
-// second tap. Right above the symbols' key, Shift; right above the emoji's, delete. Every character's key is the same
-// size.
+// one), under a row of digits that is always there. Three sections, the letters, the symbols and the emoji, share the
+// bottom row, whose five keys never move: the key to the symbols in the bottom-left corner, tab, the space bar in the
+// middle, new line, and the key to the emoji in the bottom-right corner; each leads back where it came from at a second
+// tap. Right above the symbols' key, Shift; right above the emoji's, delete. Every character's key is the same size.
 //
-// A key shows what it types above the finger; held, a letter offers its accents, a symbol its kin. Shift, twice quickly
-// for capitals; the delete key repeats while held, then by words; two spaces end a sentence; held and slid, the space
-// bar moves the caret. A sentence starts with a capital. New line breaks the line and tab writes a tab (either chooses
-// in the list of parties an @ opened, as Enter and Tab do). It suggests nothing. Swiped down, it follows the finger and
-// goes (or comes back up, let go early); a tap outside it and the box puts it away too. It has no send key: a thin bar
-// lies right above it, across its width, as a phone's home indicator does. Swiped down from the bar, the keyboard
-// follows the finger and goes past a distance, else springs back; swiped up, a tint and a blur rise over everything
-// behind the keyboard, stronger as the finger goes, and let go past a distance the message is sent (the box's
-// `send()`; with nothing to send, the tint stays faint and nothing goes). A flick counts where the finger is let go,
-// however few moves the browser reported. Two quick taps on the bar send too (one alone does nothing), and so does a
-// screen reader's tap.
+// In the symbols and the emoji, the two rows under the digits are a strip that a finger slides sideways, both rows
+// together, in a loop with no end: every symbol (never a letter: accents are held on the letters), or every emoji, in
+// Unicode's order (emoji.js, loaded ahead; each device draws them in its own style). It follows the finger, coasts on
+// after a flick and stops on a whole column; its ends fade as keys pass them. The seven keys between Shift and delete
+// are that section's most used, the most used on the left (kept on this device as `polybius-keyboard-used`): they
+// change only as the section is opened again, never while it shows.
+//
+// A key shows what it types above the finger; held, a letter offers its accents, a symbol its kin, an emoji its skin
+// tones. Shift, twice quickly for capitals; the delete key repeats while held, then by words; two spaces end a
+// sentence; held and slid, the space bar moves the caret. A sentence starts with a capital. New line breaks the line
+// and tab writes a tab (either chooses in the list of parties an @ opened, as Enter and Tab do). It suggests nothing.
+// Swiped down, it follows the finger and goes (or comes back up, let go early); a tap outside it and the box puts it
+// away too. It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
+// Swiped down from the bar, the keyboard follows the finger and goes past a distance, else springs back; swiped up, a
+// tint and a blur rise over everything behind the keyboard, stronger as the finger goes, and let go past a distance the
+// message is sent (the box's `send()`; with nothing to send, the tint stays faint and nothing goes). A flick counts
+// where the finger is let go, however few moves the browser reported. Two quick taps on the bar send too (one alone
+// does nothing), and so does a screen reader's tap.
 //
 // The box hands it what it needs while it has the focus (`show(hooks)`, `hide(hooks)`):
 //
@@ -41,9 +47,12 @@
 
 const STYLESHEET = new URL("keyboard.css", import.meta.url).href
 const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
+const EMOJI_DATA = new URL("emoji.js", import.meta.url).href
 
-// Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed.
+// Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed; and what it
+// typed in the symbols and the emoji (this file writes it).
 const KEY = "polybius-keyboard"
+const USED = "polybius-keyboard-used"
 const CHANGED = "polybius-keyboard"
 
 const tr = (words) => window.polybiusStrings?.[words] ?? words
@@ -97,29 +106,29 @@ const LETTERS = {
 	azerty: ["azertyuiop", "qsdfghjklm", "wxcvbn’"],
 }
 
-// What chat, Markdown and code need most, on three rows as the letters are: ten, ten, and seven between the keys of the
-// sections. The rest is held (`KIN`): braces under the brackets, the backslash and the bar under the slash, the caret
-// under the tilde, the other currencies under the dollar or the euro. (The backtick shows, for code: it is under no key
-// of a phone's keyboard.)
-const SYMBOLS = {
-	qwerty: [
-		["-", "/", ":", ";", "(", ")", "$", "&", "@", '"'],
-		["[", "]", "#", "%", "*", "+", "=", "<", ">", "~"],
-		[".", ",", "?", "!", "'", "_", "`"],
-	],
-	azerty: [
-		["-", "/", ":", ";", "(", ")", "€", "&", "@", '"'],
-		["[", "]", "#", "%", "*", "+", "=", "<", ">", "~"],
-		[".", ",", "?", "!", "’", "_", "`"],
-	],
-}
-
-// A few common emoji, on the same three rows.
-const EMOJI = [
-	["😀", "😂", "🙂", "😉", "😊", "😍", "😘", "😎", "🤔", "😅"],
-	["😭", "😢", "😡", "👍", "👎", "👏", "🙏", "💪", "👋", "👀"],
-	["🎉", "🔥", "❤️", "✅", "💡", "🚀", "🙌"],
+// The symbols' strip, page by page (two rows of ten, which the strip lays out column by column): what chat, Markdown
+// and code need most first, then the rest, never a letter. On AZERTY, the euro and the typographic apostrophe take the
+// dollar's and the straight apostrophe's places, and theirs go where those were.
+const SYMBOL_PAGES = [
+	['-/:;()$&@"', "[]#%*+=<>~"],
+	["^{}\\|_`'.,", "?!¿¡…·•°§¶"],
+	["€£¥¢₹₩₽₺₿¤", "±×÷≠≈≤≥√∞‰"],
+	["«»“”‘’‹›„‚", "–—←→↑↓©®™№"],
+	["¹²³½¼¾′″¦¬", "★☆✓✗♪♭♯†‡※"],
 ]
+const AZERTY_SWAPS = {$: "€", "€": "$", "'": "’", "’": "'"}
+
+// The seven keys between Shift and delete before anything was typed there: what is most used in chat.
+const FAVOURITE_SYMBOLS = {
+	qwerty: [".", ",", "?", "!", "'", "_", "`"],
+	azerty: [".", ",", "?", "!", "’", "_", "`"],
+}
+const FAVOURITE_EMOJI = ["😂", "❤️", "👍", "🙏", "😭", "🔥", "🎉"]
+const FAVOURITES = 7
+
+// The emoji until the whole set (emoji.js) has come: the most common ones.
+const FEW_EMOJI = "😀 😂 🙂 😉 😊 😍 😘 😎 🤔 😅 😭 😢 😡 👍 👎 👏 🙏 💪 👋 👀 🎉 🔥 ❤️ ✅ 💡 🚀 🙌 🤣 🥰 😴"
+let emojiSet = {list: FEW_EMOJI.split(" "), tonable: new Set()}
 
 // What a key held offers, by layout: a letter's accents (in capitals while Shift is on), then punctuation's kin.
 const ACCENTS = {
@@ -142,6 +151,7 @@ const KIN = {
 	"]": "}",
 	"~": "^",
 }
+const TONES = ["\u{1F3FB}", "\u{1F3FC}", "\u{1F3FD}", "\u{1F3FE}", "\u{1F3FF}"]
 
 // The layout to show: the one chosen, else the interface's language's (AZERTY in French).
 function layoutFor(choice, language) {
@@ -151,26 +161,112 @@ function layoutFor(choice, language) {
 
 const char = (value, extra) => ({kind: "char", char: value, w: 1, ...extra})
 
+// The strip of a section ("symbols" or "emoji") in a layout: its columns, each [top, bottom] (`null`: an empty key, at
+// the end of an odd count), in the order a finger sliding left brings them.
+function stripOf(layout, layer) {
+	if (layer === "emoji") {
+		const list = emojiSet.list
+		const columns = []
+		for (let at = 0; at < list.length; at += 2) columns.push([list[at], list[at + 1] ?? null])
+		return columns
+	}
+	const swap = (value) => (layout === "azerty" ? (AZERTY_SWAPS[value] ?? value) : value)
+	return SYMBOL_PAGES.flatMap(([top, bottom]) => [...top].map((value, at) => [swap(value), swap([...bottom][at])]))
+}
+
+// The ten columns of a strip shown from column `from` on (whole, wrapping around its end), as two rows of characters.
+function stripRows(columns, from = 0) {
+	const rows = [[], []]
+	for (let at = 0; at < 10; at++) {
+		const [top, bottom] = columns[modulo(from + at, columns.length)]
+		rows[0].push(top)
+		rows[1].push(bottom)
+	}
+	return rows
+}
+
+const modulo = (value, count) => ((value % count) + count) % count
+
+// The seven keys between Shift and delete in a section: the characters typed there most (`used`: {char: {n, t}}), the
+// most used first (the latest first among equals), then the section's own, to make seven.
+function favouritesOf(layout, layer, used) {
+	const ranked = Object.entries(used?.[layer] ?? {})
+		.filter(([value, count]) => value && count && count.n > 0)
+		.sort(([, a], [, b]) => b.n - a.n || b.t - a.t)
+		.map(([value]) => value)
+	const defaults = layer === "emoji" ? FAVOURITE_EMOJI : FAVOURITE_SYMBOLS[layout === "azerty" ? "azerty" : "qwerty"]
+	const chosen = []
+	for (const value of [...ranked, ...defaults]) {
+		if (chosen.length === FAVOURITES) break
+		if (!chosen.includes(value)) chosen.push(value)
+	}
+	return chosen
+}
+
+// What this device has typed in the symbols and the emoji, as kept (JSON): {symbols: {char: {n, t}}, emoji: {…}}.
+function readUsed(text) {
+	let given = null
+	try {
+		given = JSON.parse(text)
+	} catch {}
+	const used = {symbols: {}, emoji: {}}
+	if (!given || typeof given !== "object") return used
+	for (const layer of ["symbols", "emoji"]) {
+		for (const [value, count] of Object.entries(given[layer] ?? {})) {
+			if (typeof value === "string" && value && Number.isFinite(count?.n) && count.n > 0) {
+				used[layer][value] = {n: count.n, t: Number(count.t) || 0}
+			}
+		}
+	}
+	return used
+}
+
+// The characters a section keeps counts of: the most used ones, so that what is kept stays small.
+const USED_KEPT = 60
+
+// `used` with one more of `value` typed in `layer` at `now` (only the `USED_KEPT` most used kept).
+function noteUse(used, layer, value, now) {
+	const counts = {...(used[layer] ?? {})}
+	const was = counts[value]
+	counts[value] = {n: (was?.n ?? 0) + 1, t: now}
+	const kept = Object.entries(counts)
+		.sort(([, a], [, b]) => b.n - a.n || b.t - a.t)
+		.slice(0, USED_KEPT)
+	return {...used, [layer]: Object.fromEntries(kept)}
+}
+
 // The rows of a section ("letters", "symbols" or "emoji") of a layout, as keys: {kind, w, lead, trail} and, for a
 // character, `char`; for a section's key, `to`. The digits on top, the keys at the third row's ends (Shift right above
 // the symbols' key, delete right above the emoji's) and the bottom row are the same in every section: Shift and
-// delete, the sections' keys, tab and new line all a key and a half, around a space bar of four in the middle.
-function rowsOf(layout, layer) {
+// delete, the sections' keys, tab and new line all a key and a half, around a space bar of four in the middle. In the
+// symbols and the emoji, the two rows under the digits are the strip (as it stands at its start; `strip` on each), and
+// the seven keys between Shift and delete the section's `favourites` (its own if not given).
+function rowsOf(layout, layer, favourites = null) {
 	const qwerty = layout !== "azerty"
 	const chars = (row) => [...row].map((value) => char(value))
-	const [first, second, third] =
-		layer === "emoji" ? EMOJI : layer === "symbols" ? SYMBOLS[qwerty ? "qwerty" : "azerty"] : LETTERS[qwerty ? "qwerty" : "azerty"]
-	const middle = chars(second)
-	// (Nine keys in the middle row: half a key's room at each end, still the end keys' own.)
-	if (middle.length === 9) {
-		middle[0] = char(middle[0].char, {w: 1.5, lead: 0.5})
-		middle[8] = char(middle[8].char, {w: 1.5, trail: 0.5})
+	let first, middle, third
+	if (layer === "letters") {
+		const [top, second, bottom] = LETTERS[qwerty ? "qwerty" : "azerty"]
+		first = chars(top)
+		middle = chars(second)
+		third = chars(bottom)
+		// (Nine keys in the middle row: half a key's room at each end, still the end keys' own.)
+		if (middle.length === 9) {
+			middle[0] = char(middle[0].char, {w: 1.5, lead: 0.5})
+			middle[8] = char(middle[8].char, {w: 1.5, trail: 0.5})
+		}
+	} else {
+		const [top, bottom] = stripRows(stripOf(layout, layer))
+		first = top.map((value) => (value === null ? {kind: "blank", w: 1} : char(value)))
+		middle = bottom.map((value) => (value === null ? {kind: "blank", w: 1} : char(value)))
+		first.strip = middle.strip = true
+		third = (favourites ?? favouritesOf(layout, layer, null)).map((value) => char(value))
 	}
 	return [
 		chars(DIGITS),
-		chars(first),
+		first,
 		middle,
-		[{kind: "shift", w: 1.5}, ...chars(third), {kind: "backspace", w: 1.5}],
+		[{kind: "shift", w: 1.5}, ...third, {kind: "backspace", w: 1.5}],
 		[
 			{kind: "layer", to: "symbols", w: 1.5},
 			{kind: "tab", w: 1.5},
@@ -188,13 +284,45 @@ function nextLayer(to, layer, back = "letters") {
 	return layer === "emoji" ? back : "emoji"
 }
 
-// What holding the key `value` offers in a layout, in capitals while Shift is on (only what stays one character).
+// An emoji in each skin tone, after itself as it is: the tone right after its first character (a presentation selector
+// there gives way to it), as Unicode writes them (tools/emoji.mjs keeps only those it fits).
+function tonesOf(emoji) {
+	const [first, ...rest] = [...emoji]
+	if (rest[0] === "\u{FE0F}") rest.shift()
+	return [emoji, ...TONES.map((tone) => first + tone + rest.join(""))]
+}
+
+// What holding the key `value` offers in a layout, in capitals while Shift is on (only what stays one character); an
+// emoji that has them, its skin tones.
 function alternativesFor(layout, value, shifted) {
+	if (emojiSet.tonable.has(value)) return tonesOf(value)
 	const lower = value.toLowerCase()
 	const accents = ACCENTS[layout === "azerty" ? "azerty" : "qwerty"][lower]
 	const found = accents ?? KIN[value] ?? ""
 	const shown = [...found].map((c) => (shifted && accents ? c.toUpperCase() : c))
 	return shown.filter((c) => [...c].length === 1)
+}
+
+// The whole set of emoji (emoji.js), asked for once, as soon as this device asks for the keyboard; until it comes, a
+// few common ones. (`then`: the strip shown again with them.)
+let emojiAsked = false
+function loadEmoji(then) {
+	if (emojiAsked) return
+	emojiAsked = true
+	let loading = null
+	try {
+		loading = import(EMOJI_DATA)
+	} catch {}
+	Promise.resolve(loading)
+		.then((data) => {
+			if (!data?.EMOJI) return
+			const words = (text) => String(text || "").split(" ").filter(Boolean)
+			emojiSet = {list: words(data.EMOJI), tonable: new Set(words(data.TONABLE))}
+			then?.()
+		})
+		.catch(() => {
+			emojiAsked = false
+		})
 }
 
 // ====================================================================================================================
@@ -256,6 +384,15 @@ const EMPTY_PULL = 0.3
 // `GRIP_DOUBLE_MS` of each other send.
 const GRIP_TAP_MS = 350
 const GRIP_DOUBLE_MS = 400
+// The strip of the symbols and the emoji: how far a finger goes sideways before it slides it (pixels); how far a flick
+// carries it on (its speed times this, in milliseconds), how long it may take to settle; how many columns it keeps (the
+// ten shown, the two a slide shows in part, and one ahead).
+const STRIP_START = 8
+const STRIP_COAST_MS = 325
+const STRIP_SPEED_MAX = 8
+const STRIP_SETTLE_MS = 220
+const STRIP_GLIDE_MAX_MS = 1100
+const STRIP_POOL = 13
 
 let sheet = null
 let panel = null
@@ -276,6 +413,9 @@ let gripTouched = 0 // when a finger last came down on the bar, whatever it then
 let slide = {up: false, timer: 0, room: 0}
 let tap = null // a finger down outside the keyboard and the box: {x, y, time, target}
 let refreshFrame = 0
+let strip = null // the strip shown: {layer, columns, el, room, track, pool: [{el, k, keys}], pos (columns), glide}
+const stripAt = {symbols: 0, emoji: 0} // where each section's strip stood
+let used = null // what this device typed in the symbols and the emoji (`readUsed`), read once
 
 function whenStyled(callback) {
 	if (!sheet) {
@@ -369,6 +509,7 @@ function home(hooks) {
 // brings it up at once.
 function prepare() {
 	if (!wanted()) return
+	loadEmoji(emojiCame)
 	whenStyled(() => {
 		if (!panel) build()
 		// (Its keys drawn ahead, for the layout it will most likely show: the first tap only slides it in.)
@@ -383,15 +524,24 @@ function prepare() {
 
 // Draws the keys of the section shown.
 function drawKeys() {
-	const rows = rowsOf(state.layout, state.layer)
+	stopGlide()
+	// (The section's most used, as they stand now: they change only when it is drawn again.)
+	const favourites = state.layer === "letters" ? null : favouritesOf(state.layout, state.layer, usedNow())
+	const rows = rowsOf(state.layout, state.layer, favourites)
 	drawnWith = window.polybiusStrings ?? null
-	parts.keys.replaceChildren(
-		...rows.map((row) => {
-			const line = element("div", "pkb-row")
-			for (const key of row) line.append(keyButton(key))
-			return line
-		})
-	)
+	strip = null
+	const lines = []
+	for (const row of rows) {
+		if (row.strip) {
+			// (Its two rows are one strip.)
+			if (!strip) lines.push(buildStrip())
+			continue
+		}
+		const line = element("div", "pkb-row")
+		for (const key of row) line.append(keyButton(key))
+		lines.push(line)
+	}
+	parts.keys.replaceChildren(...lines)
 	parts.keys.dataset.layer = state.layer
 	for (const button of parts.keys.querySelectorAll('.pkb-key[data-kind="layer"]')) {
 		const on = button.key.to === state.layer
@@ -452,6 +602,190 @@ function keyButton(key) {
 	return button
 }
 
+// ---- The strip of the symbols and the emoji ------------------------------------------------------------------------
+//
+// Two rows of keys laid out column by column on a track that slides sideways: the track moves on the compositor (one
+// transform), and its few columns (`STRIP_POOL`) are taken from the end it leaves to the end it comes to, each column
+// at its place (`k`, counted from the strip's start, past its end and before it: a loop) showing the strip's column
+// `k` (modulo its length). A slide only changes the track's transform and, as a column passes, one column's place and
+// two keys' characters.
+
+function buildStrip() {
+	const el = element("div", "pkb-strip")
+	const room = element("div", "pkb-strip-room")
+	const track = element("div", "pkb-strip-track")
+	room.append(track)
+	el.append(room)
+	const pool = []
+	for (let at = 0; at < STRIP_POOL; at++) {
+		const column = element("div", "pkb-strip-column")
+		const keys = [stripKey(), stripKey()]
+		column.append(...keys)
+		track.append(column)
+		pool.push({el: column, k: null, keys})
+	}
+	const columns = stripOf(state.layout, state.layer)
+	// (Where it stood when last shown, a whole column, within the strip's length.)
+	const pos = modulo(Math.round(stripAt[state.layer] || 0), columns.length)
+	strip = {layer: state.layer, columns, el, room, track, pool, pos, glide: 0}
+	placeStrip(pos)
+	return el
+}
+
+function stripKey() {
+	const button = keyButton({kind: "blank", w: 1})
+	button.inStrip = true
+	return button
+}
+
+// A key of the strip shows `value` (`null`: none, an empty place).
+function fillKey(button, value) {
+	button.key = value === null ? {kind: "blank", w: 1} : char(value)
+	button.dataset.kind = button.key.kind
+	button.firstChild.textContent = value ?? ""
+	if (value === null) button.removeAttribute("aria-label")
+	else button.setAttribute("aria-label", value)
+	if (value !== null && strip?.layer === "emoji") button.dataset.emoji = ""
+	else delete button.dataset.emoji
+}
+
+// The strip at `pos` (in columns from its start, a fraction while it slides): its track moved, and the columns that
+// came into view filled.
+function placeStrip(pos) {
+	if (!strip) return
+	strip.pos = pos
+	stripAt[strip.layer] = pos
+	strip.track.style.transform = `translateX(${(-pos * 10).toFixed(4)}%)`
+	const first = Math.floor(pos) - 1
+	for (let k = first; k < first + STRIP_POOL; k++) {
+		const column = strip.pool[modulo(k, STRIP_POOL)]
+		if (column.k === k) continue
+		column.k = k
+		column.el.style.transform = `translateX(${k * 100}%)`
+		const [top, bottom] = strip.columns[modulo(k, strip.columns.length)]
+		fillKey(column.keys[0], top)
+		fillKey(column.keys[1], bottom)
+	}
+}
+
+// A column's width (pixels), as measured.
+function stripColumn() {
+	const room = measured().strip
+	return room && room.width > 0 ? room.width / 10 : 36
+}
+
+// The key of the strip under (x, y), from where the strip stands (its keys move: their measured places would not do).
+function stripKeyAt(x, y) {
+	const room = measured().strip
+	if (!strip || !room) return null
+	const k = Math.floor(strip.pos + (x - room.left) / stripColumn())
+	const row = y - room.top < room.height / 2 ? 0 : 1
+	return strip.pool.find((column) => column.k === k)?.keys[row] ?? null
+}
+
+// Slides the strip to the whole column `to`, easing out over `ms` (at once with less motion asked for).
+function glideTo(to, ms = STRIP_SETTLE_MS) {
+	if (!strip) return
+	stopGlide()
+	const from = strip.pos
+	if (from === to || reducedMotion.matches || !(ms > 0)) {
+		placeStrip(to)
+		settled()
+		return
+	}
+	const start = clockNow()
+	const step = () => {
+		if (!strip) return
+		const t = Math.min(1, (clockNow() - start) / ms)
+		placeStrip(from + (to - from) * (1 - (1 - t) ** 3))
+		if (t < 1) strip.glide = requestAnimationFrame(step)
+		else {
+			strip.glide = 0
+			settled()
+		}
+	}
+	strip.glide = requestAnimationFrame(step)
+}
+
+function stopGlide() {
+	if (!strip?.glide) return
+	cancelAnimationFrame(strip.glide)
+	strip.glide = 0
+}
+
+// The strip came to rest: its ends fade back to the pane's margin.
+function settled() {
+	strip?.el.removeAttribute("data-moving")
+}
+
+const clockNow = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now())
+
+// A finger slides the strip, from where it is now (the strip does not jump to it).
+function startSwipe(press, event) {
+	clearTimeout(press.timer)
+	press.done = true
+	press.button.removeAttribute("data-pressed")
+	hidePreview()
+	stopGlide()
+	press.swipe = {from: event.clientX, pos: strip.pos, trail: [{x: event.clientX, time: Date.now()}]}
+	strip.el.setAttribute("data-moving", "")
+	buzz()
+}
+
+function moveSwipe(press, event) {
+	const now = Date.now()
+	const {swipe} = press
+	swipe.trail.push({x: event.clientX, time: now})
+	while (swipe.trail.length > 2 && now - swipe.trail[0].time > 100) swipe.trail.shift()
+	placeStrip(swipe.pos - (event.clientX - swipe.from) / stripColumn())
+}
+
+// The finger let go (`event`, where; none: taken away): flicked, the strip coasts on as far as its speed carries it,
+// slowing down; then, or else, it settles on the nearest whole column.
+function endSwipe(press, event = null) {
+	if (!press.swipe || !strip) return
+	if (event) moveSwipe(press, event)
+	const last = press.swipe.trail.at(-1)
+	// (Its speed over the last tenth of a second before it let go: none if it stood still meanwhile; over a frame at
+	// least, and no faster than a finger goes, should the browser report moves in a burst.)
+	const trail = press.swipe.trail.filter((point) => last.time - point.time <= 100)
+	press.swipe = null
+	const first = trail[0]
+	const raw = event && trail.length > 1 ? (last.x - first.x) / Math.max(16, last.time - first.time) : 0
+	const speed = clampTo(raw, -STRIP_SPEED_MAX, STRIP_SPEED_MAX)
+	const width = stripColumn()
+	const to = Math.round(strip.pos - (speed * STRIP_COAST_MS) / width)
+	// (Leaving as fast as the finger went: an ease out starts at three times its mean speed.)
+	const distance = Math.abs(to - strip.pos) * width
+	const ms = Math.abs(speed) > 0.05 ? clampTo((3 * distance) / Math.abs(speed), STRIP_SETTLE_MS, STRIP_GLIDE_MAX_MS) : STRIP_SETTLE_MS
+	glideTo(to, ms)
+}
+
+// What this device typed in the symbols and the emoji, read once.
+function usedNow() {
+	if (!used) {
+		let text = null
+		try {
+			text = localStorage.getItem(USED)
+		} catch {}
+		used = readUsed(text)
+	}
+	return used
+}
+
+// One more `value` typed in `layer`, kept on this device.
+function noteUsed(layer, value) {
+	used = noteUse(usedNow(), layer, value, Date.now())
+	try {
+		localStorage.setItem(USED, JSON.stringify(used))
+	} catch {}
+}
+
+// The whole set of emoji came: the emoji shown again with them, unless a finger is on the keys.
+function emojiCame() {
+	if (parts?.keys.firstChild && state.layer === "emoji" && !presses.size) drawKeys()
+}
+
 // Letters in capitals while Shift is on, and the Shift key in its state.
 function drawShift() {
 	const upper = state.layer === "letters" && state.shift !== "off"
@@ -494,12 +828,29 @@ function measured() {
 	if (geometry) return geometry
 	const frame = panel.getBoundingClientRect()
 	const keys = []
+	// (A face's inset in its key, the same for every character's key.)
+	let inset = null
 	for (const button of parts.keys.querySelectorAll(".pkb-key")) {
+		// (The strip's keys move: the strip itself is measured, and they are found from where it stands.)
+		if (button.inStrip) continue
 		const box = button.getBoundingClientRect()
 		const face = button.firstChild.getBoundingClientRect()
 		keys.push({button, box, face: {left: face.left - frame.left, top: face.top - frame.top, width: face.width, height: face.height}})
+		if (!inset && button.key?.kind === "char") inset = {x: face.left - box.left, y: face.top - box.top}
 	}
-	geometry = {keys, width: panel.clientWidth, previewHeight: 0}
+	let room = null
+	if (strip) {
+		const rect = strip.room.getBoundingClientRect()
+		room = {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height}
+	}
+	geometry = {
+		keys,
+		width: panel.clientWidth,
+		previewHeight: 0,
+		frame: {left: frame.left, top: frame.top},
+		inset: inset ?? {x: 3, y: 5},
+		strip: room,
+	}
 	return geometry
 }
 const remeasure = () => {
@@ -508,7 +859,9 @@ const remeasure = () => {
 
 // The key under a finger at (x, y), by the measured places (a finger on the gap between two faces is on its key).
 function keyAt(x, y) {
-	for (const {button, box} of measured().keys) if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) return button
+	const {keys, strip: room} = measured()
+	if (room && x >= room.left && x < room.right && y >= room.top && y < room.bottom) return stripKeyAt(x, y)
+	for (const {button, box} of keys) if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) return button
 	return null
 }
 
@@ -516,14 +869,22 @@ function keyAt(x, y) {
 function keyNear(x, y) {
 	let nearest = null
 	let distance = Infinity
-	for (const {button, box} of measured().keys) {
-		if (!box.width || !box.height) continue
+	const {keys, strip: room} = measured()
+	const away = (box) => {
 		const dx = Math.max(box.left - x, 0, x - box.right)
 		const dy = Math.max(box.top - y, 0, y - box.bottom)
-		if (dx * dx + dy * dy < distance) {
-			distance = dx * dx + dy * dy
+		return dx * dx + dy * dy
+	}
+	for (const {button, box} of keys) {
+		if (!box.width || !box.height) continue
+		if (away(box) < distance) {
+			distance = away(box)
 			nearest = button
 		}
+	}
+	// (Beside the strip: its key at that end of its row.)
+	if (room && room.width && room.height && away(room) < distance) {
+		return stripKeyAt(clampTo(x, room.left, room.right - 1), clampTo(y, room.top, room.bottom - 1))
 	}
 	return nearest
 }
@@ -555,14 +916,30 @@ function onKeyDown(event) {
 	for (const [id, press] of presses) {
 		if (!press.done && !press.alternatives && !press.sliding && (press.key.kind === "char" || press.key.kind === "space")) {
 			press.done = true
+			press.rolled = true
 			clearTimeout(press.timer)
 			if (press.key.kind === "char") commit(press, press.key.char)
 			else pressSpace()
 		}
 		if (id === event.pointerId) presses.delete(id)
 	}
-	const press = {id: event.pointerId, button, key: button.key, x: event.clientX, y: event.clientY, time: Date.now()}
+	const press = {
+		id: event.pointerId,
+		button,
+		key: button.key,
+		x: event.clientX,
+		y: event.clientY,
+		time: Date.now(),
+		inStrip: Boolean(button.inStrip),
+	}
 	presses.set(event.pointerId, press)
+	// A finger on the strip while it coasts stops it there, and types nothing (as a scroller caught); it may slide it on.
+	if (press.inStrip && strip?.glide) {
+		stopGlide()
+		press.caught = true
+		press.done = true
+		return
+	}
 	button.setAttribute("data-pressed", "")
 	buzz()
 	switch (press.key.kind) {
@@ -596,6 +973,10 @@ function onKeyMove(event) {
 	}
 	const press = presses.get(event.pointerId)
 	if (!press) return
+	if (press.swipe) {
+		moveSwipe(press, event)
+		return
+	}
 	if (press.alternatives) {
 		if (!press.done) pickAlternative(press, event.clientX)
 		return
@@ -605,6 +986,12 @@ function onKeyMove(event) {
 	const dy = event.clientY - press.y
 	if (!press.sliding && dy > SWIPE_START && dy > Math.abs(dx) * 1.5) {
 		startDrag(press, event)
+		return
+	}
+	// Sideways on the strip: it slides with the finger, and nothing is typed.
+	if (press.inStrip && strip && !press.rolled && Math.abs(dx) > STRIP_START && Math.abs(dx) > Math.abs(dy)) {
+		startSwipe(press, event)
+		moveSwipe(press, event)
 		return
 	}
 	if (press.done) return
@@ -653,6 +1040,9 @@ function onKeyUp(event) {
 	const press = presses.get(event.pointerId)
 	if (!press) return
 	presses.delete(event.pointerId)
+	// The strip let go of: it coasts on, or settles; a finger that caught it lets it settle.
+	if (press.swipe) endSwipe(press, event)
+	else if (press.caught && strip) glideTo(Math.round(strip.pos))
 	release(press)
 	lastPressed = {button: press.button, time: Date.now()}
 	if (press.done || !shown) return
@@ -782,6 +1172,8 @@ function onKeyClick(event) {
 
 function release(press) {
 	clearTimeout(press.timer)
+	// (The strip taken from the finger: it settles where it is.)
+	if (press.swipe) endSwipe(press)
 	if (press.repeat) stopRepeat()
 	press.button.removeAttribute("data-pressed")
 	press.button.removeAttribute("data-sliding")
@@ -794,6 +1186,8 @@ const isUpper = () => state.layer === "letters" && state.shift !== "off"
 // Types a character (in capitals while Shift is on), Shift then off unless locked.
 function commit(press, value) {
 	if (!shown) return
+	// (What is typed in the symbols and the emoji counts towards their most used, the digits aside.)
+	if (state.layer !== "letters" && !DIGITS.includes(value)) noteUsed(state.layer, value)
 	const upper = isUpper() && value === value.toLowerCase()
 	shown.insert(upper ? value.toUpperCase() : value)
 	if (state.shift === "once") {
@@ -864,7 +1258,21 @@ function stopRepeat() {
 
 // A key's face, as measured, in the keyboard's own frame.
 function faceBox(button) {
-	const known = measured().keys.find((key) => key.button === button)
+	const room = measured()
+	if (button.inStrip && strip && room.strip) {
+		// (A key of the strip: from where the strip stands.)
+		const column = strip.pool.find((each) => each.keys.includes(button))
+		const width = stripColumn()
+		const height = room.strip.height / 2
+		const {x, y} = room.inset
+		return {
+			left: room.strip.left - room.frame.left + ((column?.k ?? 0) - strip.pos) * width + x,
+			top: room.strip.top - room.frame.top + (column?.keys[1] === button ? height : 0) + y,
+			width: Math.max(0, width - 2 * x),
+			height: Math.max(0, height - 2 * y),
+		}
+	}
+	const known = room.keys.find((key) => key.button === button)
 	if (known) return known.face
 	const face = button.firstChild.getBoundingClientRect()
 	const frame = panel.getBoundingClientRect()
@@ -1196,6 +1604,7 @@ function show(hooks) {
 	const fresh = shown !== hooks
 	shown = hooks
 	settings = prefs()
+	loadEmoji(emojiCame)
 	whenStyled(() => {
 		if (shown !== hooks) return
 		if (!panel) build()
@@ -1208,6 +1617,7 @@ function show(hooks) {
 			state.layer = "letters"
 			drawKeys()
 		} else if (fresh) setLayer("letters")
+		else if (panel.hidden && state.layer !== "letters") drawKeys() // (its most used, as they stand now)
 		watchOutside(true)
 		if (drag) drag = null
 		settleBack()
@@ -1230,6 +1640,11 @@ function hide(hooks, now = false) {
 		presses.clear()
 		if (grip) endGrip(false)
 		stopRepeat()
+		if (strip) {
+			stopGlide()
+			placeStrip(Math.round(strip.pos))
+			settled()
+		}
 		watchOutside(false)
 		drag = null
 		if (panel && !panel.hidden) {
