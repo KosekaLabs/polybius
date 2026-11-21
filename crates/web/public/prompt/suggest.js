@@ -210,7 +210,7 @@ const alone = (rank) => 1 / ((rank + 8) * 10)
 
 // The (at most) `count` best words for the context, best first, each as it should be written (a capital at a
 // sentence's start, or as typed).
-export function suggest(data, context, count = 3) {
+export function suggest(data, context, count = 3, layout = "qwerty") {
 	if (!data || !context) return []
 	const {typed, previous} = context
 	const lowered = fold(typed)
@@ -249,6 +249,7 @@ export function suggest(data, context, count = 3) {
 		for (const entry of data.words) if (entry.bare.startsWith(loweredBare)) consider(entry.word, entry.rank)
 		for (const word of Object.keys(mine.words)) if (bare(word).startsWith(loweredBare)) consider(mine.forms?.[word] || word, data.rank.get(word))
 		if (data.language === "fr") elided(data, loweredBare, after, mine, typedLower, scores)
+		slips(data, loweredBare, after, afterPair, mine, scores, layout)
 	} else {
 		for (const [word] of pairFollowers) consider(word, data.rank.get(word.toLowerCase()))
 		for (const [word] of followers) consider(word, data.rank.get(word.toLowerCase()))
@@ -303,6 +304,95 @@ function elided(data, typed, after, mine, typedLower, scores) {
 	}
 }
 
+// ---- Slips of the finger ------------------------------------------------------------------------------------------
+
+// The letters' rows of the keyboard's layouts, each with how far it starts in from the first (in keys).
+const ROWS = {
+	qwerty: [["qwertyuiop", 0], ["asdfghjkl", 0.5], ["zxcvbnm", 1.5]],
+	azerty: [["azertyuiop", 0], ["qsdfghjklm", 0], ["wxcvbn", 1.5]],
+}
+const nearby = {}
+
+// The keys around each key of a layout (beside it, above and below it).
+function neighbours(layout) {
+	if (nearby[layout]) return nearby[layout]
+	const keys = []
+	;(ROWS[layout] || ROWS.qwerty).forEach(([row, inset], y) => [...row].forEach((key, i) => keys.push({key, x: i + inset, y})))
+	const near = {}
+	for (const a of keys) near[a.key] = new Set(keys.filter((b) => b !== a && Math.abs(a.y - b.y) <= 1 && Math.abs(a.x - b.x) <= (a.y === b.y ? 1 : 0.75)).map((b) => b.key))
+	return (nearby[layout] = near)
+}
+
+// How likely `typed` is `target` mistyped (0: not one slip away): a key's neighbour hit in its place (likelier than
+// another key), two letters swapped, one left out or one too many (likelier where it is doubled or a neighbour). Where
+// `target` is only the start of a word, a letter left out or added at its very end is not a slip: the word goes on.
+export function slip(typed, target, near, whole = true) {
+	const n = typed.length
+	const m = target.length
+	if (n === m) {
+		const diff = []
+		for (let i = 0; i < n; i++) if (typed[i] !== target[i]) diff.push(i)
+		if (diff.length === 1) return near[target[diff[0]]]?.has(typed[diff[0]]) ? 0.3 : n >= 5 ? 0.04 : 0
+		if (diff.length === 2 && diff[1] === diff[0] + 1 && typed[diff[0]] === target[diff[1]] && typed[diff[1]] === target[diff[0]]) return 0.2
+		if (diff.length === 2 && n >= 6 && diff.every((i) => near[target[i]]?.has(typed[i]))) return 0.04
+		return 0
+	}
+	if (Math.abs(n - m) !== 1 || Math.min(n, m) < 3) return 0
+	const [long, short] = n > m ? [typed, target] : [target, typed]
+	let i = 0
+	while (i < short.length && long[i] === short[i]) i++
+	if (long.slice(i + 1) !== short.slice(i)) return 0
+	if (!whole && i >= short.length) return 0
+	// (Nor a letter before the word's first: "cest" is not "est".)
+	if (n > m && i === 0) return 0
+	const letter = long[i]
+	const twin = long[i - 1] === letter || long[i + 1] === letter
+	// (A letter too many: often a neighbour of the one beside it; a letter left out: often a doubled one.)
+	if (twin) return 0.25
+	if (n > m && (near[long[i - 1]]?.has(letter) || near[long[i + 1]]?.has(letter))) return 0.2
+	return 0.1
+}
+
+// Words one slip away from what was typed (whole, or the start of a longer word), as likely as they are here, less so
+// where what was typed is a word of its own or the start of others.
+function slips(data, typed, after, afterPair, mine, scores, layout) {
+	// (Not where what was typed is a word: "demain" is not "semaine" mistyped, nor the lists' "cest" "est".)
+	if (typed.length < 3 || data.misspelt?.has(typed) || (data.rank.get(typed) ?? Infinity) < 8000 || typed in mine.words) return
+	const near = neighbours(layout)
+	const damp = scores.size > 0 ? 0.3 : 1
+	const n = typed.length
+	const found = new Map()
+	const weigh = (word, lower, rank, base) => {
+		if (data.misspelt?.has(lower)) return
+		let best = 0
+		for (const length of [n - 1, n, n + 1]) {
+			if (length > base.length || length < 3) continue
+			const whole = length === base.length
+			const likely = slip(typed, base.slice(0, length), near, whole) * (whole ? 1 : 0.8)
+			if (likely > best) best = likely
+		}
+		if (!best) return
+		let score = rank === undefined ? 0.00002 : alone(rank)
+		score += 0.8 * (after.get(lower) || 0) + 0.9 * (afterPair.get(lower) || 0)
+		if (mine.words[lower]) score += 0.004 * Math.min(mine.words[lower], 20)
+		score *= best * damp
+		if (score > (found.get(word)?.score ?? 0)) found.set(word, {word, score})
+	}
+	// (A slip is rarely in both of the first two letters: the rest are not looked at.)
+	const close = (base) => base[0] === typed[0] || base[1] === typed[1] || (base[0] === typed[1] && base[1] === typed[0])
+	for (const entry of data.words) {
+		const base = entry.bare
+		if (base.length < n - 1 || !close(base) || base.startsWith(typed)) continue
+		weigh(entry.word, entry.word.toLowerCase(), entry.rank, base)
+	}
+	for (const word of Object.keys(mine.words)) {
+		const base = bare(word)
+		if (base.length < n - 1 || !close(base) || base.startsWith(typed)) continue
+		weigh(mine.forms?.[word] || word, word, data.rank.get(word), base)
+	}
+	for (const [word, entry] of found) if (entry.score > (scores.get(word)?.score ?? 0)) scores.set(word, entry)
+}
+
 // French's apostrophes as they are typeset (’), as Polybius's AZERTY types them; English's as the list has them.
 const apostrophes = (word, language) => (language === "fr" ? word.replace(/'/g, "’") : word)
 
@@ -320,14 +410,14 @@ function written(word, typed, starts) {
 
 // The suggestions for the text around the caret: {typed, words} (`typed`, what the chosen word replaces), or null.
 // `fallback` is the language to start with; `then` is called once a list it waited for has come.
-export function suggestionsFor(before, after, fallback, then) {
+export function suggestionsFor(before, after, fallback, then, layout) {
 	const context = contextOf(before, after)
 	if (!context) return null
 	for (const language of Object.keys(LISTS)) list(language, then)
 	const language = languageOf(before, fallback)
 	const data = lists[language] || lists[fallback] || Object.values(lists)[0]
 	if (!data) return null
-	const words = suggest(data, context)
+	const words = suggest(data, context, 3, layout)
 	return words.length ? {typed: context.typed, words, language} : null
 }
 
