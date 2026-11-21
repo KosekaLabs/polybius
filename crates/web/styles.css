@@ -5401,10 +5401,11 @@
 
 	/* A round glass button, as a code block's Copy and Run are: the circle is the button, as tall as a tab, so it sits as
 	   far from the pane's right edge as from its top (the tabs' inset, --term-gap), and the tabs scroll under it,
-	   blurred through its glass. */
+	   blurred through its glass. (A sticky box keeps to its scroller's padding already: `right: 0` is that inset; a
+	   gap more put it twice as far from the right edge as from the top.) */
 	.terminal-new {
 		position: sticky;
-		right: var(--term-gap);
+		right: 0;
 		display: grid;
 		flex: none;
 		place-items: center;
