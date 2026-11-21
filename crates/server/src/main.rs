@@ -65,6 +65,7 @@ mod reads;
 mod repos;
 mod resident;
 mod rollover;
+mod running;
 mod screentime;
 mod secrets;
 mod selftest;
@@ -386,6 +387,8 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/sign-in/code", post(agents::sign_in_agent_code))
         .route("/agents/{id}/sign-out", post(agents::sign_out_agent))
         .route("/agents/{id}/stop", post(jobs::stop_agent))
+        .route("/agents/{id}/running", get(running::view))
+        .route("/agents/{id}/running/stop", post(running::stop))
         .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
         .route("/agents/{id}/usage", get(usage::view))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))

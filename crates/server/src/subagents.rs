@@ -153,6 +153,16 @@ pub fn tasks_in(seat: Seat) -> Vec<(BackgroundTask, i64)> {
     tasks().get(&seat).cloned().unwrap_or_default()
 }
 
+/// The background tasks of all of `agent`'s sessions, each with its seat and when it was first seen: for a head's view
+/// of what it runs (see `running`).
+pub fn tasks_of(agent: Id) -> Vec<(Seat, BackgroundTask, i64)> {
+    tasks()
+        .iter()
+        .filter(|(seat, _)| seat.agent == agent)
+        .flat_map(|(seat, listed)| listed.iter().map(|(task, since)| (*seat, task.clone(), *since)))
+        .collect()
+}
+
 /// The subagents at work in `seat`, as the ledger has them, for a session its keeper holds through a restart (see
 /// `restore`).
 pub fn snapshot(seat: Seat) -> Value {

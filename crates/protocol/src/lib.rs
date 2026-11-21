@@ -3085,6 +3085,45 @@ pub struct AgentWork {
     pub stopping: u32,
 }
 
+/// What an agent runs apart from its turns (`GET /api/agents/{id}/running`, the heads only, Settings → Agents, "What
+/// runs"): its commands in the background of its sessions, and its jobs, each with what it is for, where it was
+/// started (a conversation, a thread in it) and since when (ms).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Running {
+    pub kind: RunningKind,
+    /// Its id: a command's task, as its harness names it, or a job's number.
+    pub id: String,
+    pub what: String,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread: Option<Id>,
+    /// Its conversation, as the agent's tools name it (`@ada`, `#design`); empty if it cannot be named.
+    #[serde(default)]
+    pub place: String,
+    pub since: i64,
+}
+
+/// What kind of thing runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunningKind {
+    /// A command in the background of one of its sessions: it ends with the session.
+    Command,
+    /// A job (the agent's `job` tool): it outlives its sessions.
+    Job,
+}
+
+/// What `POST /api/agents/{id}/running/stop` is given: which of the agent's commands or jobs a head stops. The agent is
+/// told who stopped it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRunning {
+    pub kind: RunningKind,
+    pub id: String,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread: Option<Id>,
+}
+
 /// What `POST /api/agents/{id}/stop` answers: in how many places the agent's work was stopped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoppedWork {
