@@ -888,6 +888,11 @@ async fn try_in_browser(layout: &Layout, build: &Path, binary: &Path, site: &Pat
     };
     let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
     // (2: it could not begin, its server or browser not started there: the server's own matter, not the version's.)
+    // (Nor is a container that could not be made: bubblewrap's own words.)
+    if let Some(why) = said.lines().find(|l| l.starts_with("bwrap:")).filter(|_| !output.status.success()) {
+        let why: String = why.chars().take(400).collect();
+        return Ok(format!("The interface could not be tried in a browser on this server: {why}"));
+    }
     if output.status.code() == Some(2) {
         let why: String = said.lines().find(|l| l.starts_with("FAIL")).unwrap_or("no word of why").chars().take(400).collect();
         return Ok(format!("The interface could not be tried in a browser on this server: {why}"));
