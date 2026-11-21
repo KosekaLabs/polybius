@@ -17,7 +17,10 @@
 //! What it does not know runs under the ceiling, which bounds whatever it misses.
 
 use std::{
+    collections::HashMap,
     io::{BufRead, Read, Write},
+    path::PathBuf,
+    sync::{LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -32,6 +35,8 @@ use crate::{
     AppState,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
+    harness::BackgroundTask,
+    jobs::Seat,
 };
 
 /// The longest a foreground command runs, unless a head set another for the agent: 30 seconds.
@@ -93,13 +98,20 @@ pub async fn edit(
     Ok(Json(BashCeiling { seconds: ceiling_seconds(&state, agent.id).await }))
 }
 
-/// What the agent is told as a turn begins in `seat`, when commands of its own still run there in the background: each
-/// (what it is for, and for how long), so it keeps track of them and stops what is dead.
-pub fn still_running(seat: crate::jobs::Seat) -> Option<String> {
-    still_running_at(&crate::subagents::tasks_in(seat), crate::db::now())
+/// What the agent is told as a turn begins in `seat`: the commands of its own that still run there in the background
+/// (what each is for, and for how long), so it keeps track of them and stops what is dead; and, once, those its last
+/// session there had running when it ended, cut with it.
+pub fn still_running(seat: Seat) -> Option<String> {
+    let now = crate::db::now();
+    let running = still_running_at(&crate::subagents::tasks_in(seat), now);
+    let cut = cut_told(&take_cut(seat), now);
+    let told: Vec<String> = [running, cut].into_iter().flatten().collect();
+    (!told.is_empty()).then(|| told.join("\n\n"))
 }
 
-fn still_running_at(tasks: &[(crate::harness::BackgroundTask, i64)], now: i64) -> Option<String> {
+/// Commands, in words: `"Run the tests" (12 minutes), "a command" (3 hours)`; none if there are none (subagents are
+/// told otherwise).
+fn listed(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String> {
     let listed: Vec<String> = tasks
         .iter()
         .filter(|(task, _)| task.kind != "local_agent")
@@ -115,13 +127,130 @@ fn still_running_at(tasks: &[(crate::harness::BackgroundTask, i64)], now: i64) -
             format!("\"{what}\" ({long})")
         })
         .collect();
-    (!listed.is_empty()).then(|| {
+    (!listed.is_empty()).then(|| listed.join(", "))
+}
+
+fn still_running_at(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String> {
+    listed(tasks, now).map(|listed| {
         format!(
-            "Still running in the background here: {}. You are told when each ends; stop what is dead or no longer \
-             needed.",
-            listed.join(", ")
+            "Still running in the background here: {listed}. You are told when each ends; stop what is dead or no \
+             longer needed."
         )
     })
+}
+
+fn cut_told(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String> {
+    listed(tasks, now).map(|listed| {
+        format!(
+            "Your last session here ended while these commands ran in the background, and they were cut with it (for \
+             how long they had run): {listed}. Start again what is still needed: a `job` outlives a session."
+        )
+    })
+}
+
+/// The commands each place's last session had running in the background when it ended, with when each began: told
+/// once, as its next turn begins there. (Kept in memory: a restart takes its sessions back whole, see `keeper`.)
+type Cut = HashMap<Seat, Vec<(BackgroundTask, i64)>>;
+static CUT: LazyLock<Mutex<Cut>> = LazyLock::new(Mutex::default);
+
+fn cut_kept() -> std::sync::MutexGuard<'static, Cut> {
+    CUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The session in `seat` ended with these background tasks listed: its commands among them were cut with it.
+pub fn cut(seat: Seat, tasks: Vec<(BackgroundTask, i64)>) {
+    let commands: Vec<_> = tasks.into_iter().filter(|(task, _)| task.kind != "local_agent").collect();
+    if !commands.is_empty() {
+        cut_kept().entry(seat).or_default().extend(commands);
+    }
+}
+
+fn take_cut(seat: Seat) -> Vec<(BackgroundTask, i64)> {
+    cut_kept().remove(&seat).unwrap_or_default()
+}
+
+/// How long a command running in the background may print nothing before the agent is told: 15 minutes.
+const QUIET: Duration = Duration::from_secs(15 * 60);
+/// The file, in a session's folder of command outputs, that keeps which quiet commands it was told of (each with its
+/// output's time then), so it is told once for each quiet spell.
+const QUIET_KEPT: &str = ".polybius-quiet";
+
+/// What the hook after each tool (`whereabouts::tool_time`, in the agent's container) adds to its context: the
+/// commands of its session (`session_id` in the hook's input) running in the background that have printed nothing for
+/// `QUIET`, each told once until it prints again. A command runs while a process of the container writes its output
+/// (Claude Code points each background command's output at `…/<session>/tasks/<id>.output`); its output's time says
+/// when it last printed.
+pub fn quiet_note(hook: &Value) -> Option<String> {
+    let session = hook["session_id"].as_str().filter(|s| !s.is_empty() && !s.contains('/'))?;
+    let running = running_outputs(std::path::Path::new("/proc"), session);
+    quiet_in(&running, std::time::SystemTime::now())
+}
+
+/// The output files of the commands of `session` running now, as the processes under `proc` write them.
+fn running_outputs(proc: &std::path::Path, session: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc) else { return found };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(output) = std::fs::read_link(entry.path().join("fd/1")) else { continue };
+        let is_task = output.extension().is_some_and(|e| e == "output")
+            && output.parent().is_some_and(|tasks| {
+                tasks.file_name().is_some_and(|n| n == "tasks")
+                    && tasks.parent().and_then(|p| p.file_name()).is_some_and(|n| n == session)
+            });
+        if is_task && !found.contains(&output) {
+            found.push(output);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Of the outputs `running`, those quiet for `QUIET` at `now` and not told yet for this quiet spell, in words; each
+/// one told is kept as told (in its folder's `QUIET_KEPT`).
+fn quiet_in(running: &[PathBuf], now: std::time::SystemTime) -> Option<String> {
+    let mut told: Vec<String> = Vec::new();
+    for output in running {
+        let Some(folder) = output.parent() else { continue };
+        let Some(id) = output.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        let Ok(changed) = std::fs::metadata(output).and_then(|m| m.modified()) else { continue };
+        let Ok(quiet_for) = now.duration_since(changed) else { continue };
+        if quiet_for < QUIET {
+            continue;
+        }
+        let stamp = changed.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+        let kept_at = folder.join(QUIET_KEPT);
+        let kept = std::fs::read_to_string(&kept_at).unwrap_or_default();
+        let entry = format!("{id} {stamp}");
+        if kept.lines().any(|line| line == entry) {
+            continue;
+        }
+        let kept: String = kept.lines().filter(|l| !l.starts_with(&format!("{id} "))).map(|l| format!("{l}\n")).collect();
+        let _ = std::fs::write(&kept_at, format!("{kept}{entry}\n"));
+        let last = last_line(output).map(|l| format!(", its last line: \"{l}\"")).unwrap_or_default();
+        told.push(format!("{id} (quiet for {} minutes{last})", quiet_for.as_secs() / 60));
+    }
+    (!told.is_empty()).then(|| {
+        format!(
+            "Running in the background and printing nothing for a while: {}. Is it still needed? Look at its output, \
+             or stop it if it is stuck.",
+            told.join("; ")
+        )
+    })
+}
+
+/// The last line an output holds (200 characters at most), if any.
+fn last_line(output: &std::path::Path) -> Option<String> {
+    let mut file = std::fs::File::open(output).ok()?;
+    let length = file.metadata().ok()?.len();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(length.saturating_sub(4096))).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let line = tail.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    Some(line.chars().take(200).collect())
 }
 
 /// What becomes of a shell command.
@@ -575,7 +704,7 @@ mod tests {
 
     #[test]
     fn a_turn_is_told_what_still_runs_in_the_background() {
-        let task = |id: &str, kind: &str, description: &str| crate::harness::BackgroundTask {
+        let task = |id: &str, kind: &str, description: &str| BackgroundTask {
             id: id.to_owned(),
             kind: kind.to_owned(),
             description: description.to_owned(),
@@ -596,6 +725,74 @@ mod tests {
             told.starts_with("Still running in the background here: \"Run the tests\" (12 minutes), \"a command\" (3 hours).")
         );
     }
+
+    #[test]
+    fn commands_cut_with_a_session_are_told_once_in_its_place() {
+        let task = |id: &str, kind: &str| BackgroundTask {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            description: format!("Do {id}"),
+        };
+        let seat = Seat::new((9_911, None), 77);
+        let other = Seat::new((9_912, None), 77);
+        let now = crate::db::now();
+        cut(seat, vec![(task("b1", "local_bash"), now - 5 * 60_000), (task("a1", "local_agent"), now)]);
+        cut(other, vec![(task("a2", "local_agent"), now)]);
+        let told = still_running(seat).unwrap();
+        assert!(told.starts_with("Your last session here ended while these commands ran in the background"), "{told}");
+        assert!(told.contains("\"Do b1\" (5 minutes)") && !told.contains("a1"), "{told}");
+        // Once, and only where it ran; a subagent is not a command.
+        assert_eq!(still_running(seat), None);
+        assert_eq!(still_running(other), None);
+    }
+
+    #[test]
+    fn a_quiet_command_is_told_once_for_each_quiet_spell() {
+        let root = std::env::temp_dir().join(format!("polybius-quiet-{}", std::process::id()));
+        let tasks = root.join("s-1").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let (quiet, busy) = (tasks.join("bq1.output"), tasks.join("bb2.output"));
+        std::fs::write(&quiet, "building…\nstep 3 of 9\n").unwrap();
+        std::fs::write(&busy, "ok\n").unwrap();
+        let running = [busy.clone(), quiet.clone()];
+        let changed = std::fs::metadata(&quiet).unwrap().modified().unwrap();
+        // Not yet quiet long enough.
+        assert_eq!(quiet_in(&running, changed + Duration::from_secs(60)), None);
+        let later = changed + Duration::from_secs(20 * 60);
+        // (The busy one printed since.)
+        let file = std::fs::File::options().append(true).open(&busy).unwrap();
+        file.set_modified(later - Duration::from_secs(30)).unwrap();
+        let told = quiet_in(&running, later).unwrap();
+        assert!(told.contains("bq1 (quiet for 20 minutes, its last line: \"step 3 of 9\")"), "{told}");
+        assert!(!told.contains("bb2"), "{told}");
+        // Told once for this spell; again once it printed and went quiet again.
+        assert_eq!(quiet_in(&running, later + Duration::from_secs(60)), None);
+        let file = std::fs::File::options().append(true).open(&quiet).unwrap();
+        file.set_modified(later).unwrap();
+        assert!(quiet_in(&running, later + QUIET + Duration::from_secs(1)).unwrap().contains("bq1"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn running_commands_are_found_by_the_output_their_processes_write() {
+        let root = std::env::temp_dir().join(format!("polybius-proc-{}", std::process::id()));
+        let fake = |pid: &str, target: &str| {
+            let fd = root.join(pid).join("fd");
+            std::fs::create_dir_all(&fd).unwrap();
+            std::os::unix::fs::symlink(target, fd.join("1")).unwrap();
+        };
+        fake("10", "/tmp/claude-1/-w/s-1/tasks/b1.output");
+        fake("11", "/tmp/claude-1/-w/s-1/tasks/b1.output");
+        fake("12", "/tmp/claude-1/-w/s-2/tasks/b2.output");
+        fake("13", "/dev/null");
+        std::fs::create_dir_all(root.join("self")).unwrap();
+        let found = running_outputs(&root, "s-1");
+        assert_eq!(found, vec![PathBuf::from("/tmp/claude-1/-w/s-1/tasks/b1.output")]);
+        assert!(quiet_note(&json!({ "session_id": "../x" })).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+
 
     #[tokio::test]
     async fn only_a_head_sets_the_ceiling_and_the_gate_is_told_it() {
