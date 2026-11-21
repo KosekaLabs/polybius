@@ -331,10 +331,28 @@ fn shown_entries(entries: &[Entry], everything: bool) -> std::collections::HashS
 /// What a row's ⋯ menu does.
 #[derive(Clone)]
 enum RowAction {
+    Download,
     Rename,
     Icon,
     Delete,
     MoveInto(String),
+}
+
+/// Downloads a file of the tree, or a folder as a ZIP, as a link would.
+fn download(channel_id: Option<Id>, path: &str, folder: bool) {
+    let Some(channel_id) = channel_id else { return };
+    let url = if folder {
+        format!("/api/channels/{channel_id}/archive?path={}", markdown::encode(path))
+    } else {
+        format!("/api/channels/{channel_id}/raw?path={}&download=true", markdown::encode(path))
+    };
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Ok(link) = document.create_element("a") else { return };
+    let _ = link.set_attribute("href", &url);
+    let _ = link.set_attribute("download", "");
+    if let Ok(link) = link.dyn_into::<web_sys::HtmlElement>() {
+        link.click();
+    }
 }
 
 /// Whether `path` may move into `folder` ("" for the top): not into itself or what it holds, nor where it is already.
@@ -360,8 +378,12 @@ fn confirm(message: &str) -> bool {
     web_sys::window().and_then(|w| w.confirm_with_message(message).ok()).unwrap_or(false)
 }
 
-/// Reloads the tree of the conversation open.
+/// Reloads the tree of the conversation open. A direct conversation has none: the pane stays made while one is open
+/// (it went back to the chat), and asks for nothing.
 fn load_tree(store: Store, channel_id: Id) {
+    if store.channel(channel_id).is_some_and(|c| c.kind == polybius_protocol::ChannelKind::Direct) {
+        return;
+    }
     spawn_local(async move {
         match api::get::<Vec<Entry>>(&format!("/api/channels/{channel_id}/tree")).await {
             Ok(entries) if store.current.get_untracked() == Some(channel_id) => {
@@ -789,13 +811,15 @@ pub fn Folder() -> View {
             }
         }
     };
-    // The ⋯ menu of the row it was opened from: rename, change the icon, delete, or move into another folder.
+    // The ⋯ menu of the row it was opened from: download, rename, change the icon, delete, or move into another folder.
     let row_menu = move || {
         let Some((path, anchor)) = menu_for.get_clone() else { return view! {} };
         let folders: Vec<String> = store.tree.with_untracked(|entries| {
             entries.iter().filter(|e| e.kind == EntryKind::Folder).map(|e| e.path.clone()).collect()
         });
+        let is_folder = folders.contains(&path);
         let mut choices = vec![
+            Choice::new(RowAction::Download, tr("Download")).with_icon("download-minimalistic"),
             Choice::new(RowAction::Rename, tr("Rename")).with_icon("pen"),
             Choice::new(RowAction::Icon, tr("Change the icon")).with_icon("palette"),
             Choice::new(RowAction::Delete, tr("Delete")).with_icon("trash-bin-minimalistic"),
@@ -806,6 +830,7 @@ pub fn Folder() -> View {
             Choice::new(RowAction::MoveInto(folder), label).with_icon("folder").under(tr("Move to…"))
         }));
         let pick = move |action: RowAction| match action {
+            RowAction::Download => download(current.get_untracked(), &path, is_folder),
             RowAction::Rename => rename(path.clone()),
             RowAction::Icon => choose_icon(path.clone()),
             RowAction::Delete => delete(path.clone()),
@@ -1352,8 +1377,8 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
 }
 
 /// A page (an HTML file): shown in a frame of its own (`page.rs`: sandboxed, following the theme, reading its channel's
-/// data folder through this page), or edited as code, saved like a note. The frame stays while the code shows, and is given the new code when the page shows again; while
-/// the page shows, a change made elsewhere shows at once.
+/// data folder through this page), filling the whole pane. Its code is never shown: agents make and change pages, and
+/// people use them (or download them, from the tree's menu). A change made elsewhere shows at once.
 fn page_view(store: Store, channel_id: Id, path: String) -> View {
     let file = TextFile::open(store, channel_id, &path);
     let (content, loaded) = (file.content, file.loaded);
@@ -1377,25 +1402,15 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
     let srcdoc = move || given.with(|g| g.as_deref().map(|html| crate::page::srcdoc(html, &token))).unwrap_or_default();
     let title = shown_name(name_of(&path)).to_owned();
     let frame_title = title.clone();
-    let typing = file.clone();
     let (status, warning) = (
         file.status(),
         file.conflict_banner(store, tr("Someone else changed this page since you opened it. Your changes are not saved yet.")),
     );
-    let switch = crate::ui::segmented(
-        vec![crate::ui::Segment::new(false, tr("Page")), crate::ui::Segment::new(true, tr("Code"))],
-        move || Some(code.get()),
-        move |c| code.set(c),
-        "glass-chip shrink-0",
-        tr("Show"),
-    );
-
     // On a phone, the page is put away by pulling it down from the pane's top (`pull_to_close`).
     let (pulled, grabber) = pull_to_close(store, code);
 
-    // The page fills the whole pane, with no header: only its status and the switch to its code float over its
-    // top corner (and the warning of a conflict under them). Its code shows under a header with its name, scrolling
-    // under it through its blur.
+    // The page fills the whole pane, with no header: only its status floats over its top corner (and the warning of
+    // a conflict under it).
     view! {
         div(class="page-sheet absolute inset-0", style=move || pulled.get_clone()) {
             header(class=move || if code.get() { "pane-bar top pb-1" } else { "pane-bar top over-page pb-1" }, data-size-var="--bar-top") {
@@ -1403,7 +1418,6 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
                     button(r#type="button", class=move || if code.get() { "btn btn-small md:hidden" } else { "hidden" }, on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
                     h2(class=move || if code.get() { "min-w-0 flex-1 truncate text-base font-semibold" } else { "min-w-0 flex-1 truncate text-base font-semibold invisible" }, aria-hidden=move || (!code.get()).to_string()) { (title) }
                     (status)
-                    (switch)
                 }
                 (warning)
             }
@@ -1428,20 +1442,6 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
             } else {
                 view! {}
             })
-            textarea(
-                class=move || if code.get() && loaded.get() {
-                    "under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none"
-                } else {
-                    "hidden"
-                },
-                aria-label=tr("The page's code"),
-                "spellcheck"="false",
-                autocapitalize="off",
-                autocomplete="off",
-                "autocorrect"="off",
-                bind:value=content,
-                on:input=move |e| typing.typed(store, e),
-            )
         }
     }
 }

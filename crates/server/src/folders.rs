@@ -784,6 +784,41 @@ pub async fn raw(
     Ok(response.into_response())
 }
 
+/// `GET /api/channels/{id}/archive?path=`: a folder of the files, downloaded whole as a ZIP of what the main branch holds
+/// there.
+pub async fn archive(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<Response> {
+    let (_, repo) = files_of(&state, id, &me).await?;
+    let path = clean_path(&query.path)?;
+    let (_, tip) = main_branch(&state.git, &repo).await?;
+    let not_found = || ApiError::NotFound(words("{path} does not exist.").with("path", &query.path));
+    let tip = tip.ok_or_else(not_found)?;
+    item(&state.git, &repo, Some(&tip), &path).await?.filter(|i| i.kind == "tree").ok_or_else(not_found)?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    let (tree, prefix) = (format!("{tip}:{path}"), format!("--prefix={name}/"));
+    let ran = state.git.run(&repo, &["archive", "--format=zip", &prefix, &tree], None, ARCHIVE_MOST).await?;
+    if !ran.ok {
+        return Err(not_found());
+    }
+    if ran.truncated {
+        return Err(ApiError::BadRequest("This folder is too large to download here.".into()));
+    }
+    let mut response = ran.stdout.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    headers.insert(header::CONTENT_DISPOSITION, crate::files::disposition(false, &format!("{name}.zip")));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    Ok(response.into_response())
+}
+
+/// The largest folder downloaded whole, as a ZIP.
+const ARCHIVE_MOST: usize = 4 * crate::files::MAX_UPLOAD;
+
 /// `POST /api/channels/{id}/raw?path=`: adds a file (the body), replacing one of the same name, as a commit.
 pub async fn upload_raw(
     State(state): State<AppState>,

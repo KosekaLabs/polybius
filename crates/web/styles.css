@@ -2427,15 +2427,16 @@
 		background-color: var(--hover);
 	}
 
-	/* Hovered or focused, a message shows its actions on devices that hover. On a touch screen a tap does nothing:
-	   only holding a message shows them (or a keyboard's focus). */
+	/* Hovered, a message shows its actions on devices that hover: only the message under the pointer, never one
+	   clicked before (its focus stays, but its actions go with the pointer). A keyboard's focus shows them too. On a
+	   touch screen a tap does nothing: only holding a message shows them. */
 	@media (hover: hover) {
 		.msg:hover {
 			background-color: var(--hover);
 		}
 
 		.msg:hover > .glass.msg-actions,
-		.msg:focus-within > .glass.msg-actions {
+		.msg:has(:focus-visible) > .glass.msg-actions {
 			opacity: 1;
 			pointer-events: auto;
 			transform: none;
@@ -2975,8 +2976,11 @@
 		}
 	}
 
+	/* A picture keeps its own shape, never cut: as tall as every picture, as wide as its shape makes it (one wider than
+	   three times its height shown whole within that width). */
 	a.file-chip[data-image] .file-chip-face {
-		display: block;
+		display: grid;
+		place-items: center;
 		width: auto;
 		min-width: calc(var(--shot) * 0.75);
 		height: 100%;
@@ -2987,9 +2991,10 @@
 	.message-body a.file-chip[data-image] .file-chip-face img,
 	a.file-chip[data-image] .file-chip-face img {
 		width: auto;
-		min-width: calc(var(--shot) * 0.75);
-		max-width: calc(var(--shot) * 2);
-		height: 100%;
+		min-width: 0;
+		max-width: calc(var(--shot) * 3);
+		height: var(--shot);
+		object-fit: contain;
 	}
 
 	a.file-chip[data-image] .file-chip-type {
@@ -3673,8 +3678,9 @@
 		animation: menu-out var(--fast) var(--ease-soft) both;
 	}
 
+	/* (Its words start where the options' icons do.) */
 	.menu-heading {
-		padding: var(--space-1-2) var(--space) var(--space-1-3);
+		padding: var(--space-1-2) var(--space) var(--space-1-3) var(--space-1-2);
 		color: rgb(var(--faint));
 		font-size: 0.6875rem;
 		font-weight: 600;
