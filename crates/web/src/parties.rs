@@ -9,8 +9,8 @@
 //! they are idle, none while they are offline. Under the name, only what they are doing wherever it happens (never
 //! where): writing, recording or attaching a file, an agent thinking or, while a tool use of its own is under way, its
 //! kind in a word (`Reading…`, `Executing…`); else `Online`, `Idle for 12 min` or `Last online 3 h ago`. Of someone
-//! writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an agent ("Grinding…"), or
-//! anything else ("Chatting…"). Each entry opens its party's
+//! writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an agent ("Grinding…"), an
+//! agent to another ("Huddling…"), to another person ("Chatting…"), or in a channel ("Collaborating…"). Each entry opens its party's
 //! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (A head stops
 //! an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
 //! one's editable bubble, unless their live draft shows it; an agent's work never does. A direct conversation's header
@@ -210,14 +210,15 @@ pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
 }
 
 /// What someone writing, recording or attaching a file is doing, in a word, by for whom: what it is, only for the one
-/// looking (or from an older server, which does not say); else grinding for an agent, chatting for another person,
-/// channeling in a channel, whatever it is.
+/// looking (or from an older server, which does not say); else grinding for an agent, huddling for an agent with
+/// another, chatting for another person, collaborating in a channel, whatever it is.
 fn writing(activity: Activity, to: Option<WritingTo>) -> &'static str {
     match to {
         Some(WritingTo::You) | None => doing(activity),
         Some(WritingTo::Agent) => tr("Grinding…"),
+        Some(WritingTo::Agents) => tr("Huddling…"),
         Some(WritingTo::Others) => tr("Chatting…"),
-        Some(WritingTo::Channel) => tr("Channeling…"),
+        Some(WritingTo::Channel) => tr("Collaborating…"),
     }
 }
 
@@ -840,12 +841,14 @@ mod tests {
         assert_eq!(line(&recording), "Recording…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Agent), ..recording.clone() }), "Grinding…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Others), ..recording.clone() }), "Chatting…");
-        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..recording.clone() }), "Channeling…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..recording.clone() }), "Collaborating…");
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..writes(Some(WritingTo::You)) };
         assert_eq!(line(&attaching), "Attaching a file…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Agent), ..attaching.clone() }), "Grinding…");
-        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..attaching }), "Channeling…");
-        assert_eq!(line(&writes(Some(WritingTo::Channel))), "Channeling…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..attaching }), "Collaborating…");
+        assert_eq!(line(&writes(Some(WritingTo::Channel))), "Collaborating…");
+        // An agent writing to another agent, whoever looks (but that agent): huddling.
+        assert_eq!(line(&PartyStatus { thinking: true, ..writes(Some(WritingTo::Agents)) }), "Huddling…");
     }
 
     #[test]

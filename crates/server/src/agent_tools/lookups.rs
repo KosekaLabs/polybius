@@ -218,10 +218,12 @@ pub(super) async fn downloads(state: &AppState, caller: &Caller, arguments: &Val
 /// What a party is doing, in words, as the agent sees it (`writing_to` said from its side).
 fn doing(status: &polybius_protocol::PartyStatus) -> Option<String> {
     let words = match (status.activity, status.tool) {
-        // Only for the one it is for, what it is; else for whom, as people see it: an agent, another person, a channel.
+        // Only for the one it is for, what it is; else for whom, as people see it: an agent, agents between themselves,
+        // another person, a channel.
         (Some(_), _) if status.writing_to == Some(WritingTo::Agent) => "grinding (busy with an agent)",
+        (Some(_), _) if status.writing_to == Some(WritingTo::Agents) => "huddling (busy with another agent)",
         (Some(_), _) if status.writing_to == Some(WritingTo::Others) => "chatting (busy with someone else)",
-        (Some(_), _) if status.writing_to == Some(WritingTo::Channel) => "channeling (busy in a channel)",
+        (Some(_), _) if status.writing_to == Some(WritingTo::Channel) => "collaborating (busy in a channel)",
         (Some(Activity::Typing), _) if status.writing_to == Some(WritingTo::You) => "writing to you",
         (Some(Activity::Typing), _) => "writing",
         (Some(Activity::Recording), _) if status.writing_to == Some(WritingTo::You) => "recording a voice message for you",
