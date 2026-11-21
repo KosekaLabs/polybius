@@ -10,7 +10,7 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 ## 2026-11-21, from Amon (10:35 UTC, msg 2861)
 
-19. **Tests that make sure every feature works:** the record button's crash (fixed in db74a5a) passed every test, the Rust ones and the message box's on a fake page. **Built 2026-11-21:** `crates/web/tests/e2e/app.test.mjs` tries the whole app in a real headless browser (sign-up with a passkey, a conversation, a message, a voice message recorded, sent and played, a picture attached and sent, then moved in the box with a mouse and a finger, a note made and written), and every update runs it on the version it installs, a failed step stopping the update (`Log.md`, 11:08). Left: more features as steps (settings, the keyboard on a phone's screen size, whiteboards).
+19. **Tests that make sure every feature works:** the record button's crash (fixed in db74a5a) passed every test, the Rust ones and the message box's on a fake page. **Built 2026-11-21:** `crates/web/tests/e2e/app.test.mjs` tries the whole app in a real headless browser (sign-up with a passkey, a conversation, a message, a voice message recorded, sent and played, a picture attached and sent, then moved in the box with a mouse and a finger, a note made and written, a rectangle drawn on a canvas, the dark mode and French chosen in the settings, Polybius's keyboard typing and sending on a phone's screen), and every update runs it on the version it installs, a failed step stopping the update (`Log.md`, 11:08). Left: more features as steps as they come (threads, mentions, an agent's answer).
 
 ## 2026-11-20, from Amon (21:58 UTC, msg 2734)
 
