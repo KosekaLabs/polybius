@@ -2099,7 +2099,7 @@ function suggestNow() {
 	const {before, after, code} = hooks.text()
 	lastText.set(hooks, before + after)
 	if (!suggester) return loadSuggester()
-	const found = code || inInlineCode(before) || state.layer === "emoji" ? null : suggester.suggestionsFor(before, after, suggestLanguage(), afterEdit)
+	const found = code || inInlineCode(before) || state.layer === "emoji" ? null : suggester.suggestionsFor(before, after, suggestLanguage(), afterEdit, state.layout)
 	if (!found) return clearSuggestions(hooks)
 	const box = pillsFor(hooks)
 	box.typed = found.typed

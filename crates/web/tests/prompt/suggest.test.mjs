@@ -57,4 +57,24 @@ check("English: an apostrophe dropped comes back", () => {
 	assert.ok(words("it is its", "en").includes("it's"))
 })
 
+check("a slip of the finger is corrected: a neighbour's key, two letters swapped, one left out or too many", () => {
+	const azerty = (before) => S.suggestionsFor(before, "", "fr", null, "azerty")?.words ?? []
+	assert.equal(azerty("par exemole")[0], "exemple")
+	assert.equal(azerty("exemo")[0], "exemple")
+	assert.equal(azerty("bonjoir")[0], "bonjour")
+	assert.equal(azerty("comemnt")[0], "comment")
+	assert.equal(azerty("beaucoip")[0], "beaucoup")
+	assert.equal(azerty("maintenat")[0], "maintenant")
+	assert.equal(azerty("sinplement")[0], "simplement")
+	assert.equal(S.suggestionsFor("I wnat", "", "en", null, "qwerty").words[0], "want")
+})
+
+check("a word typed right is not taken for a slip", () => {
+	assert.deepEqual(words("demain"), [])
+	assert.ok(!words("les").includes("mes"))
+	assert.ok(!words("cest").includes("est"))
+	assert.equal(S.slip("demain", "semain", {s: new Set(["d"])}), 0.3)
+	assert.equal(S.slip("xest", "est", {}), 0)
+})
+
 console.log(`suggest: ${passed} passed`)
