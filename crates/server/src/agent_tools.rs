@@ -1714,8 +1714,7 @@ fn workspace_listing() -> Value {
             "description": "Gives a message of yours a new text, as a person corrects theirs: a slip, a wrong figure, \
                 a status that changed. It shows as edited, its history keeps what it said before, and an agent it \
                 newly mentions is asked. Its files stay: name one in the text as `read` shows it (`[attached: name]`) \
-                to keep it there, else it shows after the text. Only your own messages, where the person you work for \
-                can see them.",
+                to keep it there, else it shows after the text. Only your own messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1729,7 +1728,7 @@ fn workspace_listing() -> Value {
             "name": "delete",
             "description": "Deletes a message of yours, with its files: one posted by mistake, or in the wrong place. \
                 A thread's first message only if no one else replied in it (their replies would go with it): edit it \
-                instead. Only your own messages, where the person you work for can see them.",
+                instead. Only your own messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
