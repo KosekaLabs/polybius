@@ -18,7 +18,7 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 ## 2026-11-19, from Amon (00:36–01:11 UTC), first of all
 
-2. **Notices and tools, everywhere (Amon, 00:49 and 01:11, a principle for every agent):** whatever Polybius can tell an agent, it tells as a very small notice in its context, and the agent can also ask for the same thing with a tool (as a message's notice and `read`; someone writing to it and `presence`). His three ideas are built (`Log.md`, 14:35: its sessions' ends across sessions, a branch of its merged by someone, a card it waits on decided). Keep expanding it, and build any other tool that makes agents more capable.
+2. **Notices and tools, everywhere (Amon, 00:49 and 01:11, a principle for every agent):** whatever Polybius can tell an agent, it tells as a very small notice in its context, and the agent can also ask for the same thing with a tool (as a message's notice and `read`; someone writing to it and `presence`). His three ideas are built (`Log.md`, 14:35: its sessions' ends across sessions, a branch of its merged by someone, a card it waits on decided), and since: `version` (what is live, the last update's log), `search` (messages, voice transcripts included, wherever the agent is) and `transcribe` (a voice message heard again, in a language it names), all 2026-11-21. Keep expanding it, and build any other tool that makes agents more capable.
 
 ## 2026-11-18, from Amon (21:49–21:51 UTC), for phones and computers
 
