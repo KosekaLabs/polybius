@@ -357,6 +357,9 @@ struct Session {
     rolling: AtomicBool,
     /// When it was first found rolling with no turn under way: its overtime runs from then.
     wrapped: Mutex<Option<Instant>>,
+    /// A message waits for it to close, to start a fresh session (see `awaited`): ending, it shows at work, and rolling
+    /// over it closes as soon as its turn ends, its background tasks ending with it.
+    awaited: AtomicBool,
     stop: Notify,
     /// The server lets it go, its keeper holding it on (see `release`).
     release: Notify,
@@ -417,7 +420,7 @@ impl Session {
     /// else once its overtime is over (its background tasks end with it then).
     fn rolled(&self, state: &State, now: Instant) -> Option<Why> {
         let mut wrapped = self.wrapped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        rolled(state, &mut wrapped, now, self.limits().overtime)
+        rolled(state, &mut wrapped, now, self.limits().overtime, self.awaited.load(Ordering::SeqCst))
     }
 
     /// Whether a ping to keep its context warm is due now (see `warm_due`): marked as asked for if so. Never while it
@@ -575,9 +578,19 @@ pub fn activity() -> Vec<(Seat, bool, Option<ToolUse>, usize)> {
         .into_iter()
         .map(|(seat, session)| {
             let state = *session.state();
-            let tool = if state.running { session.tools().latest() } else { None };
-            // (A ping to keep it warm is not work: the agent does not show at work for it.)
-            (seat, (state.running || state.pending > 0) && !state.warming(), tool, crate::subagents::at_work_in(seat))
+            // (Rolling over, from its call to its close: said so, rather than its latest tool use.)
+            let tool = if session.rolling.load(Ordering::SeqCst) {
+                Some(ToolUse::Rolling)
+            } else if state.running {
+                session.tools().latest()
+            } else {
+                None
+            };
+            // (A ping to keep it warm is not work: the agent does not show at work for it. A message waiting for it to
+            // close, to start a fresh one, is.)
+            let awaited = session.awaited.load(Ordering::SeqCst);
+            let turn = ((state.running || state.pending > 0) && !state.warming()) || awaited;
+            (seat, turn, tool, crate::subagents::at_work_in(seat))
         })
         .collect()
 }
@@ -663,6 +676,7 @@ fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol
         renewing: AtomicBool::new(false),
         rolling: AtomicBool::new(false),
         wrapped: Mutex::new(None),
+        awaited: AtomicBool::new(false),
         stop: Notify::new(),
         release: Notify::new(),
         kept,
@@ -791,8 +805,17 @@ pub fn ending(seat: Seat) -> bool {
     find(seat).is_some_and(|session| session.rolling.load(Ordering::SeqCst) || session.retiring.load(Ordering::SeqCst))
 }
 
+/// A message waits for a place's ending session to close (it took none, see `ending`), to start a fresh one: the
+/// session shows at work meanwhile, and one rolling over closes as soon as its turn ends (see `rolled`).
+pub fn awaited(seat: Seat) {
+    if let Some(session) = find(seat) {
+        session.awaited.store(true, Ordering::SeqCst);
+        session.check.notify_one();
+    }
+}
+
 /// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
-/// background tasks have its overtime). Returns whether one was live.
+/// background tasks have its overtime, unless a message waits for it to close). Returns whether one was live.
 pub fn roll(seat: Seat) -> bool {
     let Some(session) = find(seat) else { return false };
     session.rolling.store(true, Ordering::SeqCst);
@@ -1024,15 +1047,17 @@ pub fn closing(state: &State, now: Instant, limits: &Limits, working: bool) -> O
 }
 
 /// Whether a session asked to roll over closes now (see `Session::rolled`): at once if it has nothing to do, else once
-/// `overtime` has passed since it was first seen with no turn under way (`wrapped`, set then). A message counted as
-/// waiting does not hold that clock back: one its harness never said it took would otherwise keep a session with
-/// background tasks from ever rolling over (it takes no more messages meanwhile, so none should be waiting).
-fn rolled(state: &State, wrapped: &mut Option<Instant>, now: Instant, overtime: Duration) -> Option<Why> {
+/// `overtime` has passed since it was first seen with no turn under way (`wrapped`, set then), or as soon as its turn
+/// has ended when a message waits for it to close (`awaited`: someone waits, which outweighs its background tasks). A
+/// message counted as waiting does not hold that clock back: one its harness never said it took would otherwise keep a
+/// session with background tasks from ever rolling over (it takes no more messages meanwhile, so none should be
+/// waiting).
+fn rolled(state: &State, wrapped: &mut Option<Instant>, now: Instant, overtime: Duration, awaited: bool) -> Option<Why> {
     if wrapped.is_none() && !state.running {
         *wrapped = Some(now);
     }
     let over = wrapped.is_some_and(|since| now.saturating_duration_since(since) >= overtime);
-    (state.idle() || over).then_some(Why::Rolled)
+    (state.idle() || over || (awaited && !state.running)).then_some(Why::Rolled)
 }
 
 /// What a session's limit asks of it.
@@ -1462,18 +1487,22 @@ pub(crate) mod tests {
         let mut wrapped = None;
         // Its turn under way: it waits for it, its overtime not yet begun.
         let turn = State { running: true, background: true, ..State::new(start) };
-        assert_eq!(rolled(&turn, &mut wrapped, start, overtime), None);
+        assert_eq!(rolled(&turn, &mut wrapped, start, overtime, false), None);
         assert_eq!(wrapped, None);
         // Its turn over, its background tasks running and a message counted as waiting that it never said it took (as
         // Claude's wake-ups' session had): its overtime runs all the same, and it closes at its end.
         let waiting = State { pending: 1, background: true, ..State::new(start) };
         let ended = start + Duration::from_secs(60);
-        assert_eq!(rolled(&waiting, &mut wrapped, ended, overtime), None);
+        assert_eq!(rolled(&waiting, &mut wrapped, ended, overtime, false), None);
         assert_eq!(wrapped, Some(ended));
-        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime / 2, overtime), None);
-        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime, overtime), Some(Why::Rolled));
+        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime / 2, overtime, false), None);
+        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime, overtime, false), Some(Why::Rolled));
         // With nothing to do, at once.
-        assert_eq!(rolled(&State::new(start), &mut None, start, overtime), Some(Why::Rolled));
+        assert_eq!(rolled(&State::new(start), &mut None, start, overtime, false), Some(Why::Rolled));
+        // A message waiting for it to close: once its turn ends, at once, its background tasks ending with it.
+        let background = State { background: true, ..State::new(start) };
+        assert_eq!(rolled(&turn, &mut None, start, overtime, true), None);
+        assert_eq!(rolled(&background, &mut None, start, overtime, true), Some(Why::Rolled));
     }
 
     #[test]
