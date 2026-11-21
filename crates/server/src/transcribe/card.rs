@@ -40,8 +40,9 @@ const ON: &str = "transcription_card";
 const BUSY_FILE: &str = "transcription_card_busy_file";
 /// What stays free on the card beside the model, for what else runs there, in MiB.
 const MARGIN: u64 = 1200;
-/// What the model needs beside its weights (the card's context, cuBLAS's workspace, a window's work), in MiB.
-const WORKING: u64 = 700;
+/// What the model needs beside its weights (the card's context, cuBLAS's workspace, a window's work), in MiB: large v3
+/// turbo was seen taking 4,252 MiB in all on an RTX 5060 Ti (its weights 3,086).
+const WORKING: u64 = 1300;
 /// How long a voice message may take on the card before the processor takes over.
 const LONGEST: Duration = Duration::from_secs(5 * 60);
 
