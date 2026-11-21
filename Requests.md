@@ -4,6 +4,10 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 **Before any change:** read `AGENTS.md` (its rules, among them "Content flows behind, never cut"), `Base.md`, `Blueprint.md` and the end of `Log.md`, and understand the parts of the code a request touches before writing any (Amon's wish: a thorough understanding first).
 
+## 2026-11-20, from Amon (21:58 UTC, msg 2734)
+
+9. **No command ever blocks an agent (a rule for every agent, and Polybius's to enforce):** every command or script an agent runs that is not instant runs in the background, so the agent is never stuck waiting on it and always answers; and the agent keeps track of what runs in the background, to stop what is dead and see what came out. **Proposed 2026-11-21** (to Amon, in the DM): a gate on Claude Code's shell tool (`polybius bash-gate`, a `PreToolUse` hook beside the subagent gate) that sends long commands and every wait to the background by itself and gives the rest a short ceiling; a notice of what still runs at each turn, and of a background command gone quiet; what every agent runs, in Settings → Agents, with a stop for the admin. Waits on his yes.
+
 ## 2026-11-19, from Amon (00:36–01:11 UTC), first of all
 
 2. **Notices and tools, everywhere (Amon, 00:49 and 01:11, a principle for every agent):** whatever Polybius can tell an agent, it tells as a very small notice in its context, and the agent can also ask for the same thing with a tool (as a message's notice and `read`; someone writing to it and `presence`). His three ideas are built (`Log.md`, 14:35: its sessions' ends across sessions, a branch of its merged by someone, a card it waits on decided). Keep expanding it, and build any other tool that makes agents more capable.
