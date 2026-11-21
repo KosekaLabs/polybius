@@ -18,6 +18,8 @@ const START = "<s>"
 
 // Letters without their accents, in lower case: "École" and "ecole" are both "ecole", so "eco" finds "école".
 export const fold = (text) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/’/g, "'")
+// And without its apostrophes: "cest" finds "c'est", "dont" finds "don't", as phones' keyboards do.
+export const bare = (text) => fold(text).replace(/'/g, "")
 
 const lists = {} // language → {words: [{word, folded, rank}], rank: Map(lower → rank), next: Map(lower → [[word, count]]), totals}
 const asked = {}
@@ -39,10 +41,10 @@ function list(language, then) {
 	return null
 }
 
-// A list as loaded (`{words: "de je est…", next: {"je": "suis 812 vais 300 …"}}`), ready to search.
+// A list as loaded (`{lang: "fr", words: "de je est…", next: {"je": "suis 812 vais 300 …"}}`), ready to search.
 export function prepared(data) {
-	const words = data.words.split(" ").map((word, rank) => ({word, folded: fold(word), rank}))
-	const rank = new Map(words.map((entry) => [entry.word.toLowerCase(), entry.rank]))
+	const all = data.words.split(" ").map((word, rank) => ({word, folded: fold(word), bare: bare(word), rank}))
+	const rank = new Map(all.map((entry) => [entry.word.toLowerCase(), entry.rank]))
 	const next = new Map()
 	const totals = new Map()
 	for (const [before, followers] of Object.entries(data.next || {})) {
@@ -57,7 +59,29 @@ export function prepared(data) {
 		next.set(before.toLowerCase(), pairs)
 		totals.set(before.toLowerCase(), total)
 	}
-	return {words, rank, next, totals}
+	const language = data.lang || ""
+	// (French's elided words are words of their own in the lists, "c'" then "est"; what is written without the
+	// apostrophe, "cest", "jai", "quil", the subtitles the lists come from have too: never proposed.)
+	const misspelt = new Set(language === "fr" ? all.filter((entry) => elisionOf(entry.word, rank)).map((entry) => entry.word) : [])
+	const words = all.filter((entry) => !misspelt.has(entry.word))
+	return {language, words, rank, next, totals, misspelt}
+}
+
+// French's elided words ("c'", "j'", "qu'"), without their apostrophe, longest first.
+const HEADS = ["quoiqu", "puisqu", "lorsqu", "jusqu", "qu", "c", "j", "l", "d", "n", "m", "s", "t"]
+const VOWEL = /^[aeiouyh]/u
+
+// Whether a word of the list is an elided word and the next written as one with its apostrophe lost ("cest", "dun"):
+// a head, then a commoner word starting with a vowel, the word itself far down the list ("dans", "la" are words).
+function elisionOf(word, rank) {
+	const lower = word.toLowerCase()
+	const own = rank.get(lower)
+	if (own === undefined || own < 500 || /'/u.test(lower)) return false
+	return HEADS.some((head) => {
+		if (!lower.startsWith(head)) return false
+		const rest = lower.slice(head.length)
+		return VOWEL.test(fold(rest)) && rank.has(`${head}'`) && (rank.get(rest) ?? Infinity) < own
+	})
 }
 
 // ---- What one sent ------------------------------------------------------------------------------------------------
@@ -207,9 +231,14 @@ export function suggest(data, context, count = 3) {
 		mineAfter += n
 	}
 	const scores = new Map()
+	const loweredBare = bare(typed)
+	const typedLower = typed.toLowerCase().replace(/’/g, "'")
 	const consider = (word, rank) => {
 		const lower = word.toLowerCase()
-		if (lowered && (!fold(word).startsWith(lowered) || fold(word) === lowered)) return
+		// (What was typed is not proposed again, but its accents and apostrophes are: "execute" gives "exécute",
+		// "dont" gives "don't".)
+		if (lowered && (!bare(word).startsWith(loweredBare) || lower.replace(/’/g, "'") === typedLower)) return
+		if (data.misspelt?.has(lower)) return
 		let score = rank === undefined ? 0 : alone(rank)
 		score += (afterPair.size ? 0.45 : 0.8) * (after.get(lower) || 0) + 0.9 * (afterPair.get(lower) || 0)
 		if (minePairs.has(lower)) score += 1.2 * (minePairs.get(lower) / Math.max(mineAfter, 1)) + 0.05
@@ -217,8 +246,9 @@ export function suggest(data, context, count = 3) {
 		if (score > (scores.get(word)?.score ?? 0)) scores.set(word, {word, score})
 	}
 	if (lowered) {
-		for (const entry of data.words) if (entry.folded.startsWith(lowered)) consider(entry.word, entry.rank)
-		for (const word of Object.keys(mine.words)) if (fold(word).startsWith(lowered)) consider(mine.forms?.[word] || word, data.rank.get(word))
+		for (const entry of data.words) if (entry.bare.startsWith(loweredBare)) consider(entry.word, entry.rank)
+		for (const word of Object.keys(mine.words)) if (bare(word).startsWith(loweredBare)) consider(mine.forms?.[word] || word, data.rank.get(word))
+		if (data.language === "fr") elided(data, loweredBare, after, mine, typedLower, scores)
 	} else {
 		for (const [word] of pairFollowers) consider(word, data.rank.get(word.toLowerCase()))
 		for (const [word] of followers) consider(word, data.rank.get(word.toLowerCase()))
@@ -232,11 +262,49 @@ export function suggest(data, context, count = 3) {
 		const key = fold(word)
 		if (seen.has(key)) continue
 		seen.add(key)
-		best.push(written(word, typed, context.starts))
+		best.push(apostrophes(written(word, typed, context.starts), data.language))
 		if (best.length === count) break
 	}
 	return best
 }
+
+// French's elided word and the next, typed without the apostrophe ("cest", "jaimerais", "quil"), as one suggestion
+// ("c'est"): as likely as the elided word is here, and the word after it is after it (the lists' pairs, else its rank).
+function elided(data, typed, after, mine, typedLower, scores) {
+	for (const head of HEADS) {
+		if (!typed.startsWith(head) || typed.length === head.length) continue
+		const rest = typed.slice(head.length)
+		if (!VOWEL.test(rest)) continue
+		const elision = `${head}'`
+		const rank = data.rank.get(elision)
+		if (rank === undefined) continue
+		// (Less so where what was typed is a common word of its own: "je", "les", "du".)
+		const common = (data.rank.get(typedLower) ?? Infinity) < 2000 ? 0.3 : 1
+		const likely = common * (alone(rank) + 0.8 * (after.get(elision) || 0))
+		const followers = data.next.get(elision) || []
+		const total = Math.max(data.totals.get(elision) || 0, 1)
+		const following = new Map(followers.map(([word, n]) => [word.toLowerCase(), n / total]))
+		const add = (word, score) => {
+			const whole = elision + word
+			if (whole === typedLower) return
+			if (mine.pairs[`${elision} ${word.toLowerCase()}`]) score += 0.004 * Math.min(mine.pairs[`${elision} ${word.toLowerCase()}`], 20)
+			if (score > (scores.get(whole)?.score ?? 0)) scores.set(whole, {word: whole, score})
+		}
+		for (const [word] of followers) if (bare(word).startsWith(rest) && !/-[^\s]*-|-ce$|-tu$/u.test(word)) add(word, likely * (following.get(word.toLowerCase()) + 0.2 * alone(data.rank.get(word.toLowerCase()) ?? 1e6)))
+		// (Other words may follow "l'", "d'", "j'"…, never one with a hyphen, nor the commonest ("et", "est": what follows
+		// an elided word among them is in its pairs already), nor anything but what the lists have after "c'".)
+		if (head === "c") return
+		for (const entry of data.words) {
+			if (entry.rank < 100 || !entry.bare.startsWith(rest) || !VOWEL.test(entry.folded) || /-/u.test(entry.word) || following.has(entry.word.toLowerCase())) continue
+			add(entry.word, likely * 10 * alone(entry.rank))
+		}
+		// (Only the longest head that fits: "qu" is not "q", "jusqu" not "j".)
+		return
+	}
+}
+
+// French's apostrophes as they are typeset (’), as Polybius's AZERTY types them; English's as the list has them.
+const apostrophes = (word, language) => (language === "fr" ? word.replace(/'/g, "’") : word)
 
 // A word as it goes in: in capitals if all of what was typed was (two letters or more), with a capital if what was
 // typed started with one or the sentence starts here, else as the list has it.
