@@ -517,7 +517,8 @@ pub struct PartyStatus {
     pub last_active: Option<Timestamp>,
     #[serde(default)]
     pub activity: Option<Activity>,
-    /// While they write, to whom, for the one this status is sent to (none from an older server).
+    /// While they write, record or attach a file, for whom, in the terms of the one this status is sent to (none from
+    /// an older server, or while recording or attaching from one older still).
     #[serde(default)]
     pub writing_to: Option<WritingTo>,
     #[serde(default)]
