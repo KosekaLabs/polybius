@@ -490,16 +490,16 @@ mod tests {
         assert_eq!(words(&read(&mut ada, &moved)), [Some(WritingTo::Channel)]);
         assert_eq!(words(&read(&mut bo, &moved)), [Some(WritingTo::Channel)]);
 
-        // And to Bo: Ada, for whom it is still another person than her, hears it changed; and so does Bo, written to.
-        cy_writes(&live, 12, Some(Party { id: BO, agent: false }), true);
-        let to_bo = sent(&mut heard);
-        assert_eq!(words(&read(&mut ada, &to_bo)), [Some(WritingTo::Others)]);
-        assert_eq!(words(&read(&mut bo, &to_bo)), [Some(WritingTo::You)]);
-
         // He stops: both hear it.
         cy_writes(&live, 11, None, false);
         let stopped = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &stopped)), [None]);
         assert_eq!(words(&read(&mut bo, &stopped)), [None]);
+
+        // He writes to Bo: Ada hears he writes to another person, Bo that he writes to him.
+        cy_writes(&live, 12, Some(Party { id: BO, agent: false }), true);
+        let to_bo = sent(&mut heard);
+        assert_eq!(words(&read(&mut ada, &to_bo)), [Some(WritingTo::Others)]);
+        assert_eq!(words(&read(&mut bo, &to_bo)), [Some(WritingTo::You)]);
     }
 }

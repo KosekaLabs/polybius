@@ -1324,20 +1324,20 @@ mod tests {
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
 
-        // In a channel only: to others, for all.
+        // In a channel only: a channel, for all.
         writes(&mut tracker, CY, 10, None, false);
         writes(&mut tracker, CY, 11, None, false);
         let changes = writes(&mut tracker, CY, 12, None, true);
         for viewer in [ADA, AGENT, BO] {
-            assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Others));
+            assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Channel));
         }
         // Recording somewhere shows before writing, and says for whom it records, not to whom he writes: here, in a
-        // channel, for others.
+        // channel.
         writes(&mut tracker, CY, 10, Some(person(ADA)), true);
         let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 13) };
         tracker.activity(recording, true, members(), 1_000);
         assert_eq!(tracker.status(CY, ADA, 1_000).activity, Some(Activity::Recording));
-        assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::Others));
+        assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::Channel));
         // Recording for an agent, or attaching a file for it: for an agent, as writing to it.
         tracker.activity(recording, false, members(), 1_000);
         let for_agent = Audience { members: Arc::from(vec![CY, AGENT]), with: Some(agent(AGENT)) };
