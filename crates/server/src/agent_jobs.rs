@@ -895,6 +895,37 @@ pub(crate) async fn watches(state: &AppState, caller: &Caller, arguments: &Value
     Ok(json!({ "watches": listed }))
 }
 
+/// `agent`'s jobs running now, for a head's view of what it runs (see `running`): each one's number, what it is for
+/// (its command when it said nothing), where it was started and when.
+pub fn running_jobs(agent: Id) -> Vec<(i64, String, Place, i64)> {
+    live()
+        .values()
+        .filter(|l| l.standing.agent == agent)
+        .filter_map(|l| match &l.standing.spec {
+            Spec::Job(spec) => {
+                let what = if spec.purpose.trim().is_empty() { spec.command.chars().take(120).collect() } else { spec.purpose.clone() };
+                Some((l.standing.id, what, l.standing.place, l.standing.started_at))
+            }
+            Spec::Watch(_) => None,
+        })
+        .collect()
+}
+
+/// A head (`who`) stops `agent`'s job `id`: its end is told to the agent quietly, as when it stops one itself. Whether
+/// it ran.
+pub async fn stop_job(agent: Id, id: i64, who: &str) -> bool {
+    let input = {
+        let mut live = live();
+        let Some(job) = live.get_mut(&(agent, id)).filter(|l| matches!(l.standing.spec, Spec::Job(_))) else { return false };
+        job.stopping.get_or_insert((format!("{who} stopped it from the settings"), false));
+        job.input.clone()
+    };
+    if let Some(input) = input {
+        let _ = input.kill().await;
+    }
+    true
+}
+
 /// Stops all of `agent`'s jobs, and ends its watches, as `who` (a head stopped all its work, or it is being removed).
 /// Answers how many there were.
 pub fn stop_all(agent: Id, who: &str) -> usize {

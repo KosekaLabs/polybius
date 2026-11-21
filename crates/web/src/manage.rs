@@ -750,6 +750,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                 span(class="label mb-0") { (tr("Work")) }
                 (work_row(store, id, work))
             }
+            (crate::running::running_list(store, id))
             div {
                 span(class="label") { (tr("Usage")) }
                 (usage)

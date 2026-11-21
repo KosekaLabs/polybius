@@ -2153,5 +2153,15 @@
 	"The longest one of its shell commands may keep it waiting. Builds, tests, installs, downloads, servers and every wait go to the background by themselves, so it always answers.": "Le plus long qu’une de ses commandes peut le faire attendre. Compilations, tests, installations, téléchargements, serveurs et toute attente passent d’eux-mêmes en arrière-plan : il répond toujours.",
 	"{n} second": "{n} seconde",
 	"{n} seconds": "{n} secondes",
-	"A command's ceiling is one of those offered, from 10 seconds to 10 minutes.": "La limite d’une commande est l’une de celles proposées, de 10 secondes à 10 minutes."
+	"A command's ceiling is one of those offered, from 10 seconds to 10 minutes.": "La limite d’une commande est l’une de celles proposées, de 10 secondes à 10 minutes.",
+	"for under a minute": "depuis moins d’une minute",
+	"for {time}": "depuis {time}",
+	"a conversation": "une conversation",
+	"Nothing runs in the background.": "Rien ne tourne en arrière-plan.",
+	"Command": "Commande",
+	"Job": "Tâche",
+	"Stop {what}": "Arrêter {what}",
+	"What runs": "Ce qui tourne",
+	"It no longer runs.": "Cela ne tourne plus.",
+	"Its processes could not be found: it may have just ended.": "Ses processus sont introuvables : elle vient peut-être de se terminer."
 }
