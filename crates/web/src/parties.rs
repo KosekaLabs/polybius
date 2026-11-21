@@ -176,7 +176,7 @@ fn doing(activity: Activity) -> &'static str {
     match activity {
         Activity::Typing => tr("Writing…"),
         Activity::Recording => tr("Recording…"),
-        Activity::Attaching => tr("Attaching a file…"),
+        Activity::Attaching => tr("Uploading…"),
     }
 }
 
@@ -192,6 +192,7 @@ fn tool_words(tool: ToolUse) -> &'static str {
         ToolUse::Planning => tr("Planning…"),
         ToolUse::Remembering => tr("Remembering…"),
         ToolUse::Writing => tr("Writing…"),
+        ToolUse::Rolling => tr("Regrouping…"),
         ToolUse::Working => tr("Working…"),
     }
 }
@@ -222,7 +223,7 @@ fn writing(activity: Activity, to: Option<WritingTo>) -> &'static str {
     }
 }
 
-/// What a party is doing now, wherever it happens (never where), in a word or two: a person or an agent writing a draft,
+/// What a party is doing now, wherever it happens (never where), in a word: a person or an agent writing a draft,
 /// recording or attaching a file (by for whom, `Writing…`, `Grinding…`), else what an agent's own turn is doing. None while they do
 /// none of these.
 pub fn doing_words(status: Option<&PartyStatus>) -> Option<String> {
@@ -805,7 +806,7 @@ mod tests {
         let typing = PartyStatus { activity: Some(Activity::Typing), ..PartyStatus::default() };
         assert_eq!(line(&typing), "Writing…");
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..PartyStatus::default() };
-        assert_eq!(line(&attaching), "Attaching a file…");
+        assert_eq!(line(&attaching), "Uploading…");
         let drafting = PartyStatus { activity: Some(Activity::Typing), thinking: true, ..PartyStatus::default() };
         assert_eq!(line(&drafting), "Writing…");
         // Then what an agent's own turn does.
@@ -843,7 +844,7 @@ mod tests {
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Others), ..recording.clone() }), "Chatting…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..recording.clone() }), "Collaborating…");
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..writes(Some(WritingTo::You)) };
-        assert_eq!(line(&attaching), "Attaching a file…");
+        assert_eq!(line(&attaching), "Uploading…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Agent), ..attaching.clone() }), "Grinding…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..attaching }), "Collaborating…");
         assert_eq!(line(&writes(Some(WritingTo::Channel))), "Collaborating…");
@@ -937,6 +938,7 @@ mod tests {
             (ToolUse::Planning, "Planning…"),
             (ToolUse::Remembering, "Remembering…"),
             (ToolUse::Writing, "Writing…"),
+            (ToolUse::Rolling, "Regrouping…"),
             (ToolUse::Working, "Working…"),
         ];
         for (tool, said) in words {

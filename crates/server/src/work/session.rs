@@ -471,6 +471,8 @@ async fn send_once(
             Err(Undelivered::Paused) => return Ok(Sent::Paused),
             Err(Undelivered::Refused(problem)) => {
                 tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.place.0);
+                // (Someone waits: it shows at work meanwhile, and rolling over it ends with its turn.)
+                resident::awaited(at);
             }
             Err(Undelivered::Idle) => {}
         }

@@ -464,8 +464,8 @@ pub enum WritingTo {
 /// The kind of tool use of its own an agent has under way, in one word beside its name (`Reading…`), whatever harness
 /// it works through: reading (a file, or a workspace tool that looks something up), editing a file, executing a command,
 /// searching (files, or its tools), browsing the web, delegating to a subagent, planning, remembering (its memory
-/// tools), writing a message (its tools that write one), or anything else, working. A kind an older client does not
-/// know reads as working.
+/// tools), writing a message (its tools that write one), regrouping (rolling over: its session ending, its context nearly full,
+/// a fresh one to follow), or anything else, working. A kind an older client does not know reads as working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolUse {
@@ -478,6 +478,7 @@ pub enum ToolUse {
     Planning,
     Remembering,
     Writing,
+    Rolling,
     #[default]
     #[serde(other)]
     Working,
@@ -496,6 +497,7 @@ impl ToolUse {
             ToolUse::Planning => "planning",
             ToolUse::Remembering => "remembering",
             ToolUse::Writing => "writing",
+            ToolUse::Rolling => "rolling",
             ToolUse::Working => "working",
         }
     }
