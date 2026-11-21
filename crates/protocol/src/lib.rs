@@ -714,6 +714,19 @@ pub struct SessionLimit {
     pub hours: Option<u32>,
 }
 
+/// The longest one of an agent's shell commands runs in the foreground, in seconds (`GET` and `PUT
+/// /api/agents/{id}/bash-ceiling`, the heads only): one of `BASH_CEILING_SECONDS`, `DEFAULT_BASH_CEILING_SECONDS` until a
+/// head sets it. What is known to take long, and every wait, goes to the background whatever it is (the server's bash
+/// gate); it bounds the rest. It applies to the agent's next command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashCeiling {
+    pub seconds: u32,
+}
+
+/// The ceilings the settings offer, in seconds.
+pub const BASH_CEILING_SECONDS: [u32; 6] = [10, 30, 60, 120, 300, 600];
+pub const DEFAULT_BASH_CEILING_SECONDS: u32 = 30;
+
 /// The session limits the settings offer, in hours (and no limit).
 pub const SESSION_HOURS: [u32; 6] = [1, 2, 3, 6, 12, 24];
 pub const DEFAULT_SESSION_HOURS: u32 = 3;

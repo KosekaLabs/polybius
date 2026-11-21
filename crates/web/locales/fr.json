@@ -2148,5 +2148,10 @@
 	"This passkey is not one of yours.": "Cette clé d’accès n’est pas l’une des vôtres.",
 	"This is your last passkey: add another before removing it.": "C’est votre dernière clé d’accès : ajoutez-en une autre avant de la retirer.",
 	"This recovery link is not valid: it was used, or it expired.": "Ce lien de récupération n’est pas valide : il a été utilisé, ou il a expiré.",
-	"An account is made with a passkey.": "Un compte se crée avec une clé d’accès."
+	"An account is made with a passkey.": "Un compte se crée avec une clé d’accès.",
+	"Foreground commands": "Commandes au premier plan",
+	"The longest one of its shell commands may keep it waiting. Builds, tests, installs, downloads, servers and every wait go to the background by themselves, so it always answers.": "Le plus long qu’une de ses commandes peut le faire attendre. Compilations, tests, installations, téléchargements, serveurs et toute attente passent d’eux-mêmes en arrière-plan : il répond toujours.",
+	"{n} second": "{n} seconde",
+	"{n} seconds": "{n} secondes",
+	"A command's ceiling is one of those offered, from 10 seconds to 10 minutes.": "La limite d’une commande est l’une de celles proposées, de 10 secondes à 10 minutes."
 }

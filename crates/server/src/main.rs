@@ -14,6 +14,7 @@ mod approvals;
 mod archive;
 mod auth;
 mod backups;
+mod bash_gate;
 mod browser;
 mod builds;
 mod channel_data;
@@ -388,6 +389,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
         .route("/agents/{id}/usage", get(usage::view))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
+        .route("/agents/{id}/bash-ceiling", get(bash_gate::view).put(bash_gate::edit))
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
         .route("/agents/{id}/context-window", get(rollover::view).put(rollover::edit))
         .route("/agents/{id}/idle-rollover", get(rollover::view_idle).put(rollover::edit_idle))
@@ -743,6 +745,8 @@ fn main() -> Result<()> {
         Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2..).unwrap_or_default()),
         // The hook Claude Code runs before each subagent, which asks the server whether it may start.
         Some("subagent-gate") => return subagents::gate(args.get(1)),
+        // The hook Claude Code runs before each shell command, which sends what would block the agent to the background.
+        Some("bash-gate") => return bash_gate::gate(args.get(1)),
         // The hook Claude Code runs after each tool: the server's time, stamped on what the tool gave.
         Some("tool-time") => return whereabouts::tool_time(),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
