@@ -1493,7 +1493,7 @@
 	"Where it took the most": "Là où il a le plus consommé",
 	"Where its memory comes from": "D’où vient sa mémoire",
 	"Which memories": "Quels souvenirs",
-	"Whisper, run on the server's processor, so no recording leaves it. Tiny is the fastest; each size after it is slower and more accurate, Large (Turbo) the most accurate (French included), Medium slower than it and less accurate. A model is downloaded once from Hugging Face, then kept in memory while voice messages come, and let go of after a quarter of an hour without one.": "Whisper, exécuté sur le processeur du serveur : aucun enregistrement n’en sort. Très petit est le plus rapide ; chaque taille après lui est plus lente et plus précise, Grand (Turbo) la plus précise (en français aussi), Moyen plus lent que lui et moins précis. Un modèle est téléchargé une fois depuis Hugging Face, puis gardé en mémoire tant que des messages vocaux arrivent, et libéré après un quart d’heure sans aucun.",
+	"Whisper, run on the server itself, so no recording leaves it. Tiny is the fastest; each size after it is slower and more accurate, Large (Turbo) the most accurate (French included), Medium slower than it and less accurate. A model is downloaded once from Hugging Face, then kept in memory while voice messages come, and let go of after a quarter of an hour without one.": "Whisper, exécuté sur le processeur du serveur : aucun enregistrement n’en sort. Très petit est le plus rapide ; chaque taille après lui est plus lente et plus précise, Grand (Turbo) la plus précise (en français aussi), Moyen plus lent que lui et moins précis. Un modèle est téléchargé une fois depuis Hugging Face, puis gardé en mémoire tant que des messages vocaux arrivent, et libéré après un quart d’heure sans aucun.",
 	"Word": "Mot",
 	"Words that must not go out": "Mots qui ne doivent pas sortir",
 	"Working…": "Traitement…",
@@ -2202,5 +2202,17 @@
 	"There is no branch {branch} in the source.": "Il n’y a pas de branche {branch} dans la source.",
 	"There is no such preview.": "Cet aperçu n’existe pas.",
 	"This device shows the preview {name}.": "Cet appareil affiche l’aperçu {name}.",
-	"This preview is being built: remove it once it is done.": "Cet aperçu est en construction : supprimez-le une fois qu’il est prêt."
+	"This preview is being built: remove it once it is done.": "Cet aperçu est en construction : supprimez-le une fois qu’il est prêt.",
+	"This server's Polybius was built without CUDA: voice messages are transcribed on the processor.": "Le Polybius de ce serveur a été compilé sans CUDA : les messages vocaux sont transcrits sur le processeur.",
+	"No voice message has been transcribed since the server started.": "Aucun message vocal n’a été transcrit depuis le démarrage du serveur.",
+	"The last voice message was transcribed on the graphics card.": "Le dernier message vocal a été transcrit sur la carte graphique.",
+	"The last voice message was transcribed on the processor: the graphics card is off.": "Le dernier message vocal a été transcrit sur le processeur : la carte graphique est désactivée.",
+	"The last voice message was transcribed on the processor: the busy file was there.": "Le dernier message vocal a été transcrit sur le processeur : le fichier d’occupation était là.",
+	"The last voice message was transcribed on the processor: the graphics card had {free} MiB free, {need} needed.": "Le dernier message vocal a été transcrit sur le processeur : la carte graphique avait {free} Mio libres, il en fallait {need}.",
+	"The last voice message was transcribed on the processor: no graphics card answered.": "Le dernier message vocal a été transcrit sur le processeur : aucune carte graphique n’a répondu.",
+	"The last voice message was transcribed on the processor: the graphics card failed ({problem}).": "Le dernier message vocal a été transcrit sur le processeur : la carte graphique a échoué ({problem}).",
+	"Use the graphics card": "Utiliser la carte graphique",
+	"Many times faster. Each voice message takes it only while it is transcribed, and only when the model leaves 1.2 GB free beside it; else the processor does.": "Bien plus rapide. Chaque message vocal ne la prend que le temps de sa transcription, et seulement si le modèle y laisse 1,2 Go libres à côté de lui ; sinon, le processeur s’en charge.",
+	"Busy file": "Fichier d’occupation",
+	"A path on the server: while this file is there, voice messages stay off the graphics card (a training's marker, say). If it names a process (a line `pid` and its number), it counts only while that process runs.": "Un chemin sur le serveur : tant que ce fichier est là, les messages vocaux ne vont pas sur la carte graphique (le marqueur d’un entraînement, par exemple). S’il nomme un processus (une ligne `pid` suivie de son numéro), il ne compte que tant que ce processus tourne."
 }
