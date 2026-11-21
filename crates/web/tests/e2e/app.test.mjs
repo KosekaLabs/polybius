@@ -28,7 +28,8 @@ const STEP_MS = 20_000
 let checks = 0
 let failures = 0
 let picture = ""
-// Whether the run could not even begin (no server, no browser): it ends with 2 then, a failed step with 1.
+// Whether the run could not even begin (nothing built, no browser): it ends with 2 then, a failed step (or a server that
+// does not start) with 1.
 let unready = false
 const cleanups = []
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
@@ -171,6 +172,39 @@ class Page {
 		for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
 			await this.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: "left", clickCount: 1})
 		}
+	}
+
+	// A mouse pressed at `from`, moved to `to` in small steps, and let go there (each a point {x, y} of the page).
+	async drag(from, to, steps = 10) {
+		await this.send("Input.dispatchMouseEvent", {type: "mouseMoved", x: from.x, y: from.y})
+		await this.send("Input.dispatchMouseEvent", {type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1})
+		for (let i = 1; i <= steps; i++) {
+			const [x, y] = [from.x + ((to.x - from.x) * i) / steps, from.y + ((to.y - from.y) * i) / steps]
+			await this.send("Input.dispatchMouseEvent", {type: "mouseMoved", x, y, button: "left", buttons: 1})
+			await sleep(20)
+		}
+		await this.send("Input.dispatchMouseEvent", {type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1})
+	}
+
+	// A finger put down at `from`, held for `hold` ms, moved to `to` in small steps, and lifted there.
+	async touchDrag(from, to, hold = 600, steps = 10) {
+		await this.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: from.x, y: from.y}]})
+		await sleep(hold)
+		for (let i = 1; i <= steps; i++) {
+			const [x, y] = [from.x + ((to.x - from.x) * i) / steps, from.y + ((to.y - from.y) * i) / steps]
+			await this.send("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [{x, y}]})
+			await sleep(20)
+		}
+		await this.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
+	}
+
+	// The middle of the element `selector`, on the page.
+	async middle(selector) {
+		return this.until(
+			`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const r = e.getBoundingClientRect();
+				return r.width && r.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`,
+			`${selector} to show`
+		)
 	}
 
 	async key(key, code, keyCode) {
@@ -346,13 +380,66 @@ async function steps(page) {
 		await page.key("Enter", "Enter", 13)
 		await page.until(`${shown(".file-chip[data-image]")}.length === 1`, "the picture in the conversation", 30_000)
 	})
+
+	// Where a character of the box's words is on the page: the left edge of the first character of `word` (or the
+	// right edge of its last, with `after`), halfway down its line.
+	const at = (word, after = false) => `(() => {
+		const walker = document.createTreeWalker(document.querySelector(".pbx-editor"), NodeFilter.SHOW_TEXT)
+		for (let node; (node = walker.nextNode()); ) {
+			const found = node.data.indexOf(${JSON.stringify(word)})
+			if (found < 0) continue
+			const range = document.createRange()
+			const char = ${after} ? found + ${word.length} - 1 : found
+			range.setStart(node, char)
+			range.setEnd(node, char + 1)
+			const box = range.getBoundingClientRect()
+			return {x: ${after} ? box.right - 1 : box.left + 1, y: box.top + box.height / 2}
+		}
+		return null
+	})()`
+	// The box's words before its file, and after it (the invisible characters that hold the caret left out).
+	const around = `(() => {
+		const editor = document.querySelector(".pbx-editor")
+		const chip = editor.querySelector(".pbx-chip")
+		if (!chip) return null
+		const [before, after] = [document.createRange(), document.createRange()]
+		before.setStart(editor, 0)
+		before.setEndBefore(chip)
+		after.setStartAfter(chip)
+		after.setEnd(editor, editor.childNodes.length)
+		const bare = (range) => range.toString().replace(/[\u200b-\u200d\u2060\ufeff]/g, "").trim()
+		return {before: bare(before), after: bare(after)}
+	})()`
+
+	await test(page, "a file is moved in the box with a mouse, then with a finger", async () => {
+		await page.click(".pbx-editor")
+		await page.send("Input.insertText", {text: "Words first"})
+		const {root} = await page.send("DOM.getDocument", {depth: 0})
+		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})
+		await page.send("DOM.setFileInputFiles", {nodeId, files: [picture]})
+		await page.until(`(() => { const chip = document.querySelector(".pbx-editor .pbx-chip"); return chip && !chip.hasAttribute("data-pending") })()`, "the picture in the box, uploaded")
+		assert.deepEqual(await page.eval(around), {before: "Words first", after: ""}, "the picture comes after the words")
+		// Pressed with the mouse and dragged before the words.
+		const start = await page.until(at("Words"), "the words in the box")
+		await page.drag(await page.middle(".pbx-editor .pbx-chip"), start)
+		await page.until(`(() => { const a = ${around}; return a && a.before === "" && a.after === "Words first" })()`, "the picture before the words", 5_000)
+		// Held with a finger, then moved after them (as on a phone).
+		const end = await page.until(at("first", true), "the words in the box")
+		await page.touchDrag(await page.middle(".pbx-editor .pbx-chip"), {x: end.x + 2, y: end.y})
+		await page.until(`(() => { const a = ${around}; return a && a.before === "Words first" && a.after === "" })()`, "the picture after the words again", 5_000)
+		// (Focused, not clicked: a click might land on the picture and open it.)
+		await page.eval(`document.querySelector(".pbx-editor").focus()`)
+		await page.key("Enter", "Enter", 13)
+		await page.until(`${shown(".file-chip[data-image]")}.length === 2`, "the second picture in the conversation", 30_000)
+	})
 }
 
 try {
 	await main()
 } catch (error) {
 	failures++
-	if (!checks && !stopped) unready = true
+	// (A new server that does not start is the version's fault, never the machine's.)
+	if (!checks && !stopped && !error.message.startsWith("the server ")) unready = true
 	console.error(`FAIL ${error.stack || error.message}`)
 } finally {
 	for (const cleanup of cleanups.reverse()) {
