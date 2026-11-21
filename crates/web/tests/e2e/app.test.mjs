@@ -1,10 +1,10 @@
 // The whole app in a real browser: a server of its own (a data folder of its own, on a port of its own), the web client
 // as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
-// with its passkey (a virtual one), a conversation opened, a message written and sent, then edited, a thread replied in,
-// a second person invited who sees a mention of them come live, a voice message recorded (a fake microphone), sent and
-// played, a picture attached, then moved in the box with a mouse and a finger, a note and a canvas made and kept, the
-// mode and the language chosen in the settings, and Polybius's own keyboard typing and sending on a phone's screen.
-// Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash notice).
+// with its passkey (a virtual one), a channel made, a message written and sent, then edited, a thread replied in, one
+// deleted, a second person invited who sees a mention of them come live, a voice message recorded (a fake microphone),
+// sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and a canvas made and
+// kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and sending on a phone's
+// screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash notice).
 //
 //   node crates/web/tests/e2e/app.test.mjs
 //
@@ -373,19 +373,20 @@ async function steps(page) {
 
 	const channel = "Testing room"
 	let channelId = null
-	await test(page, "a conversation opens with its message box", async () => {
-		const made = await page.eval(`fetch("/api/channels", {method: "POST", headers: {"content-type": "application/json", "x-polybius": "1"},
-			body: JSON.stringify({display_name: ${JSON.stringify(channel)}, topic: ""})}).then(async (r) => ({status: r.status, id: r.ok ? (await r.json()).id : null}))`)
-		assert.ok(made.status < 300, `the channel was not made (${made.status})`)
-		channelId = made.id
-		const entry = await page.until(
-			`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
-				if (!e) return null; e.setAttribute("data-e2e", "channel"); return true })()`,
-			"the conversation in the sidebar"
-		)
-		assert.ok(entry)
-		await page.click('[data-e2e="channel"]')
+	await test(page, "a channel is made from the sidebar, and opens with its message box", async () => {
+		await page.click('button[aria-label="New channel"]')
+		await page.click('input[placeholder="Website redesign"]')
+		await page.send("Input.insertText", {text: channel})
+		await page.until(`!document.querySelector('form button[type="submit"]').disabled`, "the channel's name taken")
+		await page.click('form button[type="submit"]')
 		await page.until(`!!document.querySelector(".pbx-editor") && getComputedStyle(document.querySelector(".pbx")).opacity !== "0"`, "the message box")
+		await page.until(
+			`[...document.querySelectorAll("a, button, [role=button], li")].some((e) => e.textContent.trim() === ${JSON.stringify(channel)})`,
+			"the channel in the sidebar"
+		)
+		const {said} = await api(page, "GET", "/api/workspace")
+		channelId = said?.channels?.find((c) => c.display_name === channel)?.id
+		assert.ok(channelId, "the server has no such channel")
 	})
 
 	await test(page, "a message is written and sent", async () => {
@@ -453,6 +454,26 @@ async function steps(page) {
 		await page.until(`/1 reply/.test(document.querySelector('[data-e2e="root"] .thread-count')?.textContent || "")`, "\"1 reply\" under the message")
 		await page.click('.thread-pane button[aria-label="Close the thread"]')
 		await page.until(`!document.querySelector(".thread-pane")`, "the thread closed")
+	})
+
+	await test(page, "a message is deleted", async () => {
+		await page.click(".pbx-editor")
+		await page.send("Input.insertText", {text: "A message to delete"})
+		await page.key("Enter", "Enter", 13)
+		await message("A message to delete", "doomed")
+		// (Asked with the browser's own confirm: answered yes here.)
+		await page.eval(`window.confirm = () => { window.e2eConfirmed = true; return true }`)
+		await page.hover('[data-e2e="doomed"] .message-body')
+		await page.click('[data-e2e="doomed"] button[aria-label="Delete"]')
+		await page.until("window.e2eConfirmed", "the delete to be confirmed")
+		await page.until(
+			`![...document.querySelectorAll(".message-body")].some((b) => !b.closest(".pbx") && b.textContent.trim() === "A message to delete")`,
+			"the message gone from the conversation"
+		)
+		await page.until(
+			`fetch("/api/channels/${channelId}/messages").then((r) => r.ok ? r.text() : "").then((t) => t.length > 0 && !t.includes("A message to delete"))`,
+			"the message gone from the server"
+		)
 	})
 
 	await test(page, "a second person is invited, and sees a mention of them come live", async () => {
