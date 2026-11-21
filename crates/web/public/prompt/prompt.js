@@ -2742,6 +2742,7 @@ function mount(host, options) {
 	const MOVE_HOLD = 350
 	const MOVE_EDGE = 28
 	let move = null // {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before}
+	let pan = null // a finger that moved off a file before its hold: it scrolls the text, {y, top}
 	let movedAt = -Infinity // when a move ended: the click its lift brings does nothing
 
 	function movable(chip, target) {
@@ -2776,9 +2777,10 @@ function mount(host, options) {
 		if (!move) return
 		if (!move.lifted) {
 			if (Math.hypot(x - move.x, y - move.y) <= (move.touch ? TAP_SLOP : MOVE_SLOP)) return
-			// A finger that moves before its hold is a scroll.
+			// A finger that moves before its hold is a scroll (the text's own: the browser's was kept from it).
 			if (move.touch) {
 				clearTimeout(move.timer)
+				pan = {y: move.y, top: editor.scrollTop}
 				move = null
 				return
 			}
@@ -2866,23 +2868,51 @@ function mount(host, options) {
 	listen(document, "pointercancel", (event) => {
 		if (move && !move.touch && event.pointerId === move.pointer) endMove(false)
 	})
+	// A finger on a file it may move: the browser does nothing of its own with it. Held, Safari would start its own
+	// selection (the file selected, its loupe), which takes the touch back and ends the move before it began; moved,
+	// it would scroll the page, not the text. So the box does both: held, it lifts the file; moved first, it scrolls
+	// the text under the finger (`pan`). A tap stays a tap (its lift is the box's: `touchend`).
+	listen(
+		editor,
+		"touchstart",
+		(event) => {
+			pan = null
+			if (event.touches.length !== 1 || !event.cancelable) return
+			const chip = event.target.closest?.(".pbx-chip")
+			// (A voice message's bars under the finger seek, `scrub`: the page does not scroll under them either.)
+			if (chip && ((move?.touch && chip === move.chip) || chip === scrub?.chip)) event.preventDefault()
+		},
+		{passive: false}
+	)
 	// A finger's move goes by its touches: once lifted, the text does not scroll under it.
 	listen(
 		editor,
 		"touchmove",
 		(event) => {
-			if (!move || !move.touch) return
 			const point = event.touches[0]
+			if (pan) {
+				if (!point || event.touches.length > 1) {
+					pan = null
+					return
+				}
+				editor.scrollTop = pan.top + (pan.y - point.clientY)
+				if (event.cancelable !== false) event.preventDefault()
+				return
+			}
+			if (!move || !move.touch) return
 			if (!point || event.touches.length > 1) {
 				endMove(false)
 				return
 			}
 			followMove(point.clientX, point.clientY)
-			if (move?.lifted && event.cancelable !== false) event.preventDefault()
+			// (Moved before its hold: it scrolls from where the finger came down.)
+			if (pan) editor.scrollTop = pan.top + (pan.y - point.clientY)
+			if ((move?.lifted || pan) && event.cancelable !== false) event.preventDefault()
 		},
 		{passive: false}
 	)
 	listen(editor, "touchend", (event) => {
+		if (!event.touches.length) pan = null
 		if (!move || !move.touch) return
 		const lifted = move.lifted
 		endMove(lifted)
@@ -2890,6 +2920,7 @@ function mount(host, options) {
 		if (lifted) event.preventDefault()
 	})
 	listen(editor, "touchcancel", () => {
+		pan = null
 		if (move?.touch) endMove(false)
 	})
 	listen(document, "selectstart", (event) => {

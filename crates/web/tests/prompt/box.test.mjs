@@ -363,6 +363,28 @@ await test("a chip has no ×; a tap shows its preview and a second hides it, nei
 	assert.equal(b.content(), "ab@Fcd")
 })
 
+await test("a finger on a file: Safari's own hold is kept from it, and a finger that moves first scrolls the text", () => {
+	const b = mount(linux, "ab@Fcd")
+	const chip = b.editor.querySelector(".pbx-chip")
+	const down = (y) => {
+		b.editor.dispatch("pointerdown", {target: chip, pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, clientX: 5, clientY: y})
+		return b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: y}], cancelable: true})
+	}
+	// (Held, Safari would select the file and take the touch back, ending the move before it began.)
+	assert.ok(down(50).defaultPrevented, "the browser does nothing of its own with a finger on a file")
+	b.editor.scrollTop = 100
+	const moved = b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 5, clientY: 20}], cancelable: true})
+	assert.equal(b.editor.scrollTop, 130, "the text scrolls under the finger")
+	b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 5, clientY: 0}], cancelable: true})
+	assert.equal(b.editor.scrollTop, 150)
+	assert.ok(moved.defaultPrevented)
+	b.editor.dispatch("touchend", {target: chip, touches: []})
+	assert.equal(b.content(), "ab@Fcd", "a scroll moves no file")
+	// A finger elsewhere in the text is the browser's, as always.
+	const text = b.editor.firstChild
+	assert.equal(b.editor.dispatch("touchstart", {target: text, touches: [{clientX: 5, clientY: 5}], cancelable: true}).defaultPrevented, false)
+})
+
 await test("without tools (a message edited): no files taken, Escape heard", () => {
 	const host = new FakeElement("div")
 	let escaped = 0
@@ -1026,10 +1048,11 @@ await test("a finger held on a file lifts it, then moves it; a finger that moves
 			b.editor.dispatch("pointerdown", {target: chip, pointerType: "touch", button: 0, pointerId: id, isPrimary: true, clientX: x * 10 + 5, clientY: 0})
 			b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: x * 10 + 5, clientY: 0}]})
 		}
-		// Moved at once: a scroll; nothing moves, and the text is let scroll.
+		// Moved at once: a scroll, the box's own (the browser's was kept from the finger); nothing moves.
 		down(1, 3)
-		const scroll = b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 35, clientY: 40}]})
-		assert.ok(!scroll.defaultPrevented)
+		b.editor.scrollTop = 50
+		b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 35, clientY: 40}]})
+		assert.equal(b.editor.scrollTop, 10, "the text follows the finger")
 		await sleep(400)
 		assert.ok(!chip.hasAttribute("data-moving"))
 		b.editor.dispatch("touchend", {target: chip, touches: []})

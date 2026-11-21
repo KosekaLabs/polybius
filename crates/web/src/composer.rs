@@ -662,6 +662,8 @@ pub fn edit_box(
 ) -> View {
     let host = create_node_ref();
     let handle = create_signal(None::<JsValue>);
+    // (The island calls back from outside the app's reactive context: each callback runs in this box's own scope.)
+    let scope = use_current_scope();
     let initial = Content::of_message(body, files);
     let callbacks = std::rc::Rc::new((changed, save, cancel));
     let player = use_context::<crate::player::Player>();
@@ -682,9 +684,7 @@ pub fn edit_box(
             let on_change = {
                 let callbacks = callbacks.clone();
                 Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                    if handle.is_alive() {
-                        (callbacks.0)(from_js::<Content>(&value).unwrap_or_default().marked());
-                    }
+                    in_box(scope, handle, || (callbacks.0)(from_js::<Content>(&value).unwrap_or_default().marked()));
                 })
             };
             // (Saving and cancelling close the box: after the island's event, not in it.)
@@ -693,36 +693,28 @@ pub fn edit_box(
                 Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
                     let body = from_js::<Content>(&value).unwrap_or_default().marked();
                     let callbacks = callbacks.clone();
-                    spawn_local(async move {
-                        if handle.is_alive() {
-                            (callbacks.1)(body);
-                        }
-                    });
+                    spawn_local(async move { in_box(scope, handle, || (callbacks.1)(body)) });
                 })
             };
             let on_escape = Closure::<dyn FnMut()>::new(move || {
                 let callbacks = callbacks.clone();
-                spawn_local(async move {
-                    if handle.is_alive() {
-                        (callbacks.2)();
-                    }
-                });
+                spawn_local(async move { in_box(scope, handle, || (callbacks.2)()) });
             });
             let on_play = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                if handle.is_alive() {
-                    play_in_box(player, channel_id, store.me_id(), &value);
-                }
+                in_box(scope, handle, || play_in_box(player, channel_id, store.me_id(), &value));
             });
             let on_speed = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                if let Some(id) = from_js::<FileRef>(&value).and_then(|f| f.id).filter(|_| handle.is_alive()) {
-                    player.next_speed(id);
+                if let Some(id) = from_js::<FileRef>(&value).and_then(|f| f.id) {
+                    in_box(scope, handle, || {
+                        player.next_speed(id);
+                    });
                 }
             });
             let on_seek = Closure::<dyn FnMut(JsValue, f64)>::new(move |value: JsValue, fraction: f64| {
-                let Some(file) = from_js::<FileRef>(&value).filter(|_| handle.is_alive()) else { return };
+                let Some(file) = from_js::<FileRef>(&value) else { return };
                 if let (Some(id), Some(ms)) = (file.id, file.voice_ms) {
                     #[allow(clippy::cast_precision_loss)]
-                    player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0);
+                    in_box(scope, handle, || player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0));
                 }
             });
             set("onChange", &on_change.into_js_value());
@@ -751,6 +743,15 @@ pub fn edit_box(
     });
     // (In the message's own type size.)
     view! { div(r#ref=host, class="prompt-host text-[15px]") }
+}
+
+/// What the island calls back with (a JavaScript event, outside the app's reactive context) runs in the box's own
+/// `scope`, as an event of the app's would: what it calls may use what needs one (`untrack`, a context, a new signal),
+/// which would otherwise stop the app ("no root found"). Nothing runs once the box is gone (its `handle` with it).
+fn in_box(scope: NodeHandle, handle: Signal<Option<JsValue>>, f: impl FnOnce()) {
+    if handle.is_alive() {
+        scope.run_in(f);
+    }
 }
 
 /// A voice message's chip pressed in a message box (`value`, its file as the island describes it): it plays, or pauses,
@@ -791,6 +792,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let host = create_node_ref();
     let picker = create_node_ref();
     let handle = create_signal(None::<JsValue>);
+    // (The island calls back from outside the app's reactive context: each callback runs in this box's own scope.)
+    let scope = use_current_scope();
     // (The page's one: a recording goes on while the person looks elsewhere, and shows here again when they come back.)
     let recorder = use_context::<Recorder>();
     let player = use_context::<crate::player::Player>();
@@ -943,64 +946,59 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             // The callbacks belong to the island from now on (it drops them with the prompt); each checks that this
             // composer is still alive.
             let on_submit = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                if handle.is_alive() {
-                    send(from_js(&value).unwrap_or_default());
-                }
+                in_box(scope, handle, || send(from_js(&value).unwrap_or_default()));
             });
             let on_change = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                if handle.is_alive() {
-                    keep(&from_js(&value).unwrap_or_default());
-                }
+                in_box(scope, handle, || keep(&from_js(&value).unwrap_or_default()));
             });
             let on_attach = Closure::<dyn FnMut()>::new(move || {
-                if handle.is_alive() {
-                    open_picker();
-                }
+                in_box(scope, handle, open_picker);
             });
             let on_files = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                if !handle.is_alive() {
-                    return;
-                }
-                for file in js_sys::Array::from(&value).iter() {
-                    if let Ok(file) = file.dyn_into::<web_sys::File>() {
-                        upload(file);
+                in_box(scope, handle, || {
+                    for file in js_sys::Array::from(&value).iter() {
+                        if let Ok(file) = file.dyn_into::<web_sys::File>() {
+                            upload(file);
+                        }
                     }
-                }
+                });
             });
             let on_record = Closure::<dyn FnMut()>::new(move || {
-                if handle.is_alive() {
-                    record();
-                }
+                in_box(scope, handle, record);
             });
             let on_play = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                if handle.is_alive() {
-                    play_in_box(player, channel_id, store.me_id(), &value);
-                }
+                in_box(scope, handle, || play_in_box(player, channel_id, store.me_id(), &value));
             });
             let on_speed = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                if let Some(id) = from_js::<FileRef>(&value).and_then(|f| f.id).filter(|_| handle.is_alive()) {
-                    player.next_speed(id);
+                if let Some(id) = from_js::<FileRef>(&value).and_then(|f| f.id) {
+                    in_box(scope, handle, || {
+                        player.next_speed(id);
+                    });
                 }
             });
             let on_seek = Closure::<dyn FnMut(JsValue, f64)>::new(move |value: JsValue, fraction: f64| {
-                let Some(file) = from_js::<FileRef>(&value).filter(|_| handle.is_alive()) else { return };
+                let Some(file) = from_js::<FileRef>(&value) else { return };
                 if let (Some(id), Some(ms)) = (file.id, file.voice_ms) {
                     #[allow(clippy::cast_precision_loss)]
-                    player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0);
+                    in_box(scope, handle, || player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0));
                 }
             });
             // A voice message's transcript corrected before it is sent ("Correct it", in its menu).
             let on_correct = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                let Some(file) = from_js::<FileRef>(&value).filter(|_| handle.is_alive()) else { return };
+                let Some(file) = from_js::<FileRef>(&value) else { return };
                 if let Some(id) = file.id {
-                    crate::attachments::correct_transcript(store, key, id, file.transcript.unwrap_or_default());
+                    in_box(scope, handle, || {
+                        crate::attachments::correct_transcript(store, key, id, file.transcript.unwrap_or_default());
+                    });
                 }
             });
             // The recording's × in the box throws it away.
             let on_discard = Closure::<dyn FnMut()>::new(move || {
-                if handle.is_alive() && untrack(|| recorder.busy_in(key)) {
-                    recorder.stop(true);
-                }
+                in_box(scope, handle, || {
+                    if untrack(|| recorder.busy_in(key)) {
+                        recorder.stop(true);
+                    }
+                });
             });
             set("onSubmit", &on_submit.into_js_value());
             set("onChange", &on_change.into_js_value());
@@ -1123,6 +1121,31 @@ mod tests {
             duration_ms: (kind == AttachmentKind::Voice).then_some(1_000),
             transcript: None,
         }
+    }
+
+    /// The island calls back from a JavaScript event, outside the app's reactive context: what it calls still has the
+    /// box's (a context, `untrack`), as the record button needs (it stopped the app, "no root found"); once the box
+    /// is gone, nothing runs.
+    #[test]
+    fn the_island_calls_back_into_the_box_scope() {
+        #[derive(Clone)]
+        struct Here(u8);
+        let mut taken = None;
+        let mut scope = None;
+        let mut handle = None;
+        let root = create_root(|| {
+            provide_context(Here(7));
+            scope = Some(use_current_scope());
+            handle = Some(create_signal(None::<JsValue>));
+        });
+        let (scope, handle) = (scope.unwrap(), handle.unwrap());
+        // (Outside the root now, as a JavaScript event is.)
+        in_box(scope, handle, || taken = Some(untrack(|| use_context::<Here>().0)));
+        assert_eq!(taken, Some(7));
+        root.dispose();
+        let mut ran = false;
+        in_box(scope, handle, || ran = true);
+        assert!(!ran, "nothing runs once the box is gone");
     }
 
     #[test]
