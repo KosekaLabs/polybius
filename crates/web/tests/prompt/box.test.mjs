@@ -471,6 +471,28 @@ await test("in a conversation, the record button is always there: it stops a rec
 	plain.destroy()
 })
 
+await test("the record button says the record key, as the device has it, and only while it starts or stops", async () => {
+	const host = new FakeElement("div")
+	const box = linux.window.polybiusPrompt.mount(host, {
+		look: "bubble",
+		labels: {record: "Record", resume: "Resume", recordKey: "Double-tap AltGr", stopKey: "Tap AltGr"},
+	})
+	const record = host.querySelector(".pbx-record")
+	assert.equal(record.title, "Record (Double-tap AltGr)")
+	box.setRecording({state: "recording", label: "0:01"})
+	assert.equal(record.title, "Put it in the message (Tap AltGr)")
+	box.setRecording({state: "paused", label: "0:02"})
+	assert.equal(record.title, "Resume")
+	box.setRecording({state: "idle", label: ""})
+	assert.equal(record.getAttribute("aria-label"), "Record (Double-tap AltGr)")
+	box.destroy()
+	// A phone has no key to say.
+	const other = new FakeElement("div")
+	const phone = linux.window.polybiusPrompt.mount(other, {look: "bubble", labels: {record: "Record", recordKey: null}})
+	assert.equal(other.querySelector(".pbx-record").title, "Record")
+	phone.destroy()
+})
+
 // ---- A voice message in the box, and one being recorded --------------------------------------------------------
 
 // (Objects from the box's own realm, compared as plain data.)

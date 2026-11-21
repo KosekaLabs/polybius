@@ -358,6 +358,29 @@ thread_local! {
     static PREVIEWS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// What goes with each place's voice message being stopped to be sent: the words and files written beside it.
     static WITH_VOICE: RefCell<HashMap<DraftKey, Content>> = RefCell::new(HashMap::new());
+    /// How each open message box starts a voice message, for the record key (`record_key.rs`).
+    static RECORDS: RefCell<HashMap<DraftKey, std::rc::Rc<dyn Fn()>>> = RefCell::new(HashMap::new());
+    /// The message box last written in (focused): the record key records there first.
+    static LAST_FOCUSED: Cell<Option<DraftKey>> = const { Cell::new(None) };
+}
+
+/// The record key's double tap starts a voice message: in the message box last written in, if it is open in the
+/// conversation shown (or its thread), else in the conversation's own message box, else in the last one written in.
+pub fn record_with_key(store: Store) {
+    let shown = store.current.get_untracked();
+    let last = LAST_FOCUSED.get();
+    let start = RECORDS.with(|r| {
+        let open = r.borrow();
+        let last = last.filter(|k| open.contains_key(k));
+        let place = last
+            .filter(|k| Some(k.0) == shown)
+            .or_else(|| shown.map(|c| (c, None)).filter(|k| open.contains_key(k)))
+            .or(last)?;
+        open.get(&place).cloned()
+    });
+    if let Some(start) = start {
+        start();
+    }
 }
 
 fn prompt_of(key: DraftKey) -> Option<JsValue> {
@@ -967,12 +990,14 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             };
             set("placeholder", &JsValue::from_str(&placeholder));
             set("look", &JsValue::from_str("bubble"));
+            let system = crate::record_key::System::here();
             set(
                 "labels",
                 &to_js(&serde_json::json!({
                     "attach": tr("Attach a file"), "record": tr("Record a voice message"),
                     "recording": tr("Recording {time}"), "send": tr("Send"), "pause": tr("Pause"), "resume": tr("Resume"),
-                    "parties": tr("Parties to mention")
+                    "parties": tr("Parties to mention"),
+                    "recordKey": system.start_hint(), "stopKey": system.stop_hint()
                 })),
             );
             let first = content_of(&draft);
@@ -1056,6 +1081,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
+                    let by_key: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || in_box(scope, handle, record));
+                    RECORDS.with(|r| r.borrow_mut().insert(key, by_key));
                     handle.set(Some(prompt));
                 }
                 Ok(prompt) => {
@@ -1071,6 +1098,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 let mut prompts = p.borrow_mut();
                 if prompts.get(&key).is_some_and(|open| js_sys::Object::is(open, &prompt)) {
                     prompts.remove(&key);
+                    RECORDS.with(|r| r.borrow_mut().remove(&key));
                 }
             });
             call(&prompt, "destroy", &[]);
@@ -1140,7 +1168,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     // all together.)
                     div(class="min-w-0") {
                         input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked)
-                        div(r#ref=host, class="prompt-host")
+                        div(r#ref=host, class="prompt-host", on:focusin=move |_| LAST_FOCUSED.set(Some(key)))
                     }
                 }
             }

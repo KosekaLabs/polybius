@@ -1321,7 +1321,9 @@ function mount(host, options) {
 	const takesFiles = options.tools !== false
 	const tools = element("div", "pbx-tools")
 	const attachButton = roundButton("pbx-attach", labels.attach, "add")
-	const recordButton = roundButton("pbx-record", labels.record, "microphone")
+	// The record button says the record key, as this device has it (`recordKey`, `stopKey`: none on a phone).
+	const withKey = (label, key) => (typeof key === "string" && key ? `${label} (${key})` : label)
+	const recordButton = roundButton("pbx-record", withKey(labels.record, labels.recordKey), "microphone")
 	const recording = element("button", "pbx-rec")
 	const recordingGlyph = element("span", "pbx-rec-glyph")
 	const recordingTime = element("span", "pbx-rec-time")
@@ -3669,7 +3671,11 @@ function mount(host, options) {
 		if (state !== "idle") showRecordingTime(label)
 		const action = state === "recording" ? labels.pause : labels.resume
 		const recordLabel =
-			state === "paused" ? labels.resume : state === "recording" && bubble ? tr("Put it in the message") : labels.record
+			state === "paused"
+				? labels.resume
+				: state === "recording" && bubble
+					? withKey(tr("Put it in the message"), labels.stopKey)
+					: withKey(labels.record, labels.recordKey)
 		recordButton.title = recordLabel
 		recordButton.setAttribute("aria-label", recordLabel)
 		recording.title = action
