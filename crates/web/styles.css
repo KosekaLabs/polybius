@@ -2940,11 +2940,17 @@
 
 	/* A picture in a message's text stands as its miniature, as in the message box (`prompt.css`, `.pbx-shot`): taller
 	   than a line, as tall on every picture (less on a phone), as wide as the picture is, between three quarters of
-	   its height and twice it. */
+	   its height and twice it; at the left of its line, the text wrapping around it as in a document (the message
+	   holds it: `.message-body`). */
+	.message-body {
+		display: flow-root;
+	}
+
 	a.file-chip[data-image] {
-		--shot: 76px;
+		--shot: 96px;
+		float: left;
 		height: var(--shot);
-		margin: 0.15em 0.12em;
+		margin: 0.15em 0.6em 0.3em 0;
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
@@ -2954,7 +2960,7 @@
 
 	@media (max-width: 640px) {
 		a.file-chip[data-image] {
-			--shot: 56px;
+			--shot: 72px;
 		}
 	}
 

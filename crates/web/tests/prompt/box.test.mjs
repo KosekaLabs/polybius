@@ -944,7 +944,7 @@ await test("a picture in the text stands as a miniature, another file as a pill"
 	b.box.destroy()
 })
 
-await test("a mouse moves a file in the text: pressed, dragged, let go; the text makes way for it as it goes", () => {
+await test("a mouse moves a file in the text: pressed, dragged, let go there; a caret shows where it would go", () => {
 	const b = mountVoice(linux, "ab @F cd ef", [imageOf(1)])
 	const forget = screenOf(linux, b.editor)
 	try {
@@ -955,17 +955,27 @@ await test("a mouse moves a file in the text: pressed, dragged, let go; the text
 		document.dispatch("pointermove", {pointerId: 3, clientX: 39, clientY: 0})
 		assert.equal(b.shown(), "ab @F cd ef")
 		assert.ok(!chip.hasAttribute("data-moving"))
-		// Dragged: it goes where the pointer is, at once.
+		// Dragged: lifted, the text as it is; its caret shows where it would go, once a frame.
+		const changes = b.named("onChange").length
 		document.dispatch("pointermove", {pointerId: 3, clientX: 85, clientY: 0})
 		assert.ok(chip.hasAttribute("data-moving"))
-		assert.equal(b.shown(), "ab  cd @Fef")
-		const changes = b.named("onChange").length
+		assert.equal(b.shown(), "ab @F cd ef", "nothing laid out again while it moves")
+		const drop = b.host.querySelector(".pbx-drop")
+		assert.ok(!drop.hasAttribute("data-shown"))
+		b.flush()
+		assert.ok(drop.hasAttribute("data-shown"), "its caret shows where it would go")
 		document.dispatch("pointermove", {pointerId: 3, clientX: 15, clientY: 0})
-		assert.equal(b.shown(), "a@Fb  cd ef")
-		// The same node goes along (a picture is not drawn again, a voice message keeps playing).
-		assert.equal(b.editor.querySelector(".pbx-chip"), chip)
+		b.flush()
+		assert.equal(b.shown(), "ab @F cd ef")
+		// Back over itself: it would stay, no caret.
+		document.dispatch("pointermove", {pointerId: 3, clientX: 35, clientY: 0})
+		b.flush()
+		assert.ok(!drop.hasAttribute("data-shown"))
 		assert.equal(b.named("onChange").length, changes, "said once it is let go, not at every step")
+		// Let go: it goes there, the same node (a picture is not drawn again, a voice message keeps playing).
 		document.dispatch("pointerup", {pointerId: 3, clientX: 15, clientY: 0})
+		assert.equal(b.editor.querySelector(".pbx-chip"), chip)
+		assert.ok(!drop.hasAttribute("data-shown"))
 		assert.ok(!chip.hasAttribute("data-moving"))
 		assert.equal(b.shown(), "a@Fb  cd ef")
 		const [, content] = b.named("onChange").at(-1)
@@ -1004,10 +1014,12 @@ await test("Escape puts a file being moved back where it was, and nothing is sai
 		const changes = b.named("onChange").length
 		b.editor.dispatch("pointerdown", {target: chip, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, clientX: 35, clientY: 0})
 		document.dispatch("pointermove", {pointerId: 2, clientX: 5, clientY: 0})
-		assert.equal(b.shown(), "@Fab  cd")
+		b.flush()
+		assert.ok(b.host.querySelector(".pbx-drop").hasAttribute("data-shown"))
 		const escape = b.editor.dispatch("keydown", keyOf("Escape"))
 		assert.ok(escape.defaultPrevented)
 		assert.equal(b.shown(), "ab @F cd")
+		assert.ok(!b.host.querySelector(".pbx-drop").hasAttribute("data-shown"))
 		document.dispatch("pointerup", {pointerId: 2, clientX: 5, clientY: 0})
 		assert.equal(b.shown(), "ab @F cd")
 		assert.equal(b.named("onChange").length, changes)
@@ -1087,7 +1099,7 @@ await test("a finger held on a file lifts it, then moves it; a finger that moves
 		assert.ok(chip.hasAttribute("data-moving"))
 		const moved = b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 105, clientY: 0}]})
 		assert.ok(moved.defaultPrevented)
-		assert.equal(b.shown(), "ab  cd ef@F")
+		assert.equal(b.shown(), "ab @F cd ef", "it goes once let go")
 		const lift = b.editor.dispatch("touchend", {target: chip, touches: []})
 		assert.ok(lift.defaultPrevented, "its lift brings no click")
 		assert.ok(!chip.hasAttribute("data-moving"))

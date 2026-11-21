@@ -1312,6 +1312,8 @@ function mount(host, options) {
 	const bandTop = element("div", "pbx-band pbx-band-top")
 	const bandBottom = element("div", "pbx-band pbx-band-bottom")
 	const caret = element("div", "pbx-caret")
+	// Where a file being moved would go, as a caret of its own (`move`).
+	const dropMark = element("div", "pbx-drop")
 	// Attach and record, side by side (in the bubble look, record at the end, in the send button's place while there is
 	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes the record button's place,
 	// beside attach, and the send button shows (the recording is something to send).
@@ -1334,7 +1336,7 @@ function mount(host, options) {
 	sendBar.append(element("span", "pbx-sendbar-line"))
 
 	placeholder.textContent = placeholderText
-	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
+	for (const decoration of [placeholder, bandTop, bandBottom, caret, dropMark]) decoration.setAttribute("aria-hidden", "true")
 	recording.type = "button"
 	recording.hidden = true
 	recording.append(recordingGlyph, recordingTime)
@@ -1365,6 +1367,7 @@ function mount(host, options) {
 		bandTop,
 		bandBottom,
 		caret,
+		dropMark,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,
@@ -2753,14 +2756,17 @@ function mount(host, options) {
 
 	// A file in the text (a picture, a voice message, any other) moves as a picture in a document does: with a mouse,
 	// pressed and dragged past `MOVE_SLOP` pixels; with a finger, held still for `MOVE_HOLD` ms, then dragged (a finger
-	// that moves first scrolls, and a short tap stays a tap). It goes where the pointer is as it moves, the text making
-	// way for it at once; let go, it stays there, as one step to undo; Escape (or a pointer the browser takes back) puts
-	// it back where it was. A voice message's bars are pressed to seek, never to move it; a recording stays where it
-	// records. Near the text's top or bottom edge (`MOVE_EDGE`), the text scrolls.
+	// that moves first scrolls, and a short tap stays a tap). Lifted, a copy of it follows the pointer, frame by frame,
+	// where it stands faded, and a caret of its own (`dropMark`) shows where it would go; the text stays as it is until
+	// it is let go there, as one step to undo (nothing is laid out again while it moves, so it never lags behind the
+	// pointer). Escape (or a pointer the browser takes back) puts it back. A voice message's bars are pressed to seek,
+	// never to move it; a recording stays where it records. Near the text's top or bottom edge (`MOVE_EDGE`), the text
+	// scrolls.
 	const MOVE_SLOP = 6
 	const MOVE_HOLD = 350
 	const MOVE_EDGE = 28
-	let move = null // {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before}
+	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, to, ghost, frame}
+	let move = null
 	let pan = null // a finger that moved off a file before its hold: it scrolls the text, {y, top}
 	let movedAt = -Infinity // when a move ended: the click its lift brings does nothing
 
@@ -2773,7 +2779,7 @@ function mount(host, options) {
 
 	function beginMove(chip, pointer, x, y, byTouch) {
 		endMove(false)
-		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null}
+		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null, last: {x, y}, to: null, ghost: null, frame: 0}
 		if (byTouch) move.timer = setTimeout(liftMove, MOVE_HOLD)
 	}
 
@@ -2789,11 +2795,35 @@ function mount(host, options) {
 		hidePreview()
 		move.chip.setAttribute("data-moving", "")
 		editor.setAttribute("data-moving", "")
+		// Its copy, over where it stands, follows the pointer from there.
+		if (typeof move.chip.cloneNode === "function") {
+			const rect = move.chip.getBoundingClientRect()
+			const box = root.getBoundingClientRect()
+			const ghost = move.chip.cloneNode(true)
+			for (const name of ["data-moving", "data-previewed", "data-sel"]) ghost.removeAttribute(name)
+			ghost.classList.add("pbx-ghost")
+			ghost.setAttribute("aria-hidden", "true")
+			ghost.style.left = `${rect.left - box.left}px`
+			ghost.style.top = `${rect.top - box.top}px`
+			ghost.style.width = `${rect.width}px`
+			ghost.style.height = `${rect.height}px`
+			root.append(ghost)
+			move.ghost = ghost
+			followGhost()
+		}
 		if (move.touch) navigator.vibrate?.(8)
+	}
+
+	// The copy at the pointer: moved by its transform alone, which lays nothing out.
+	function followGhost() {
+		if (!move?.ghost) return
+		const {x, y} = move.last
+		move.ghost.style.transform = `translate(${x - move.x}px, ${y - move.y}px) scale(1.04)`
 	}
 
 	function followMove(x, y) {
 		if (!move) return
+		move.last = {x, y}
 		if (!move.lifted) {
 			if (Math.hypot(x - move.x, y - move.y) <= (move.touch ? TAP_SLOP : MOVE_SLOP)) return
 			// A finger that moves before its hold is a scroll (the text's own: the browser's was kept from it).
@@ -2805,34 +2835,73 @@ function mount(host, options) {
 			}
 			liftMove()
 		}
+		followGhost()
 		const box = editor.getBoundingClientRect()
 		if (box.height > 0) {
 			if (y < box.top + MOVE_EDGE) editor.scrollTop -= 8
 			else if (y > box.bottom - MOVE_EDGE) editor.scrollTop += 8
 		}
-		const to = moveTarget(x, y)
-		if (to !== null) placeMoved(to)
+		// Where it would go, once a frame: what the pointer passes over between two is not looked at.
+		if (!move.frame) {
+			move.frame = requestAnimationFrame(() => {
+				if (!move) return
+				move.frame = 0
+				aimMove()
+			})
+		}
 	}
 
-	// Where the file being moved would go for a point of the screen: an offset of the text as it is, or null (outside
-	// the text, or over the file itself). Over another file, before it on its left half, after it on its right one.
+	// Where the file being moved would go for where the pointer is now (`move.to`: an offset of the text as it is, or
+	// null where it stays), shown by its caret. Outside the text, it keeps the last place it was over.
+	function aimMove() {
+		if (!move?.lifted) return
+		const target = moveTarget(move.last.x, move.last.y)
+		if (target === null) return
+		move.to = target.to
+		showDrop(target.state)
+	}
+
+	function showDrop(state) {
+		const to = move?.to
+		if (to === null || to === undefined) {
+			dropMark.removeAttribute("data-shown")
+			return
+		}
+		const spot = caretSpot(state, to)
+		const view = editor.getBoundingClientRect()
+		if (view.height > 0 && (spot.top < view.top - 1 || spot.top + spot.height > view.bottom + 1)) {
+			dropMark.removeAttribute("data-shown")
+			return
+		}
+		const box = root.getBoundingClientRect()
+		dropMark.style.transform = `translate(${spot.x - box.left - 1}px, ${spot.top - box.top}px)`
+		dropMark.style.height = `${spot.height}px`
+		dropMark.setAttribute("data-shown", "")
+	}
+
+	// Where the file being moved would go for a point of the screen: `{to, state}`, `to` an offset of the text as it
+	// is (null over the file itself, or right beside it: it stays), or null outside the text. Over another file, before
+	// it on its left half, after it on its right one.
 	function moveTarget(x, y) {
 		const point = pointFromScreen(x, y)
 		if (!point) return null
 		const element = point.node.nodeType === Node.ELEMENT_NODE ? point.node : point.node.parentElement
 		const over = element?.closest?.(".pbx-chip")
-		if (over === move.chip) return null
 		const state = scan()
+		if (over === move.chip) return {to: null, state}
+		const own = state.items.find((candidate) => candidate.kind === "chip" && candidate.node === move.chip)
+		let to = null
 		if (over && editor.contains(over)) {
 			const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.node === over)
 			if (!item) return null
 			const rect = over.getBoundingClientRect()
-			return x < rect.left + rect.width / 2 ? item.from : item.from + 1
-		}
-		return offsetOf(state, point.node, point.offset)
+			to = x < rect.left + rect.width / 2 ? item.from : item.from + 1
+		} else to = offsetOf(state, point.node, point.offset)
+		if (own && (to === own.from || to === own.from + 1)) to = null
+		return {to, state}
 	}
 
-	// Puts the file being moved at `to` (an offset of the text as it is now): the text makes way for it at once.
+	// Puts the file being moved at `to` (an offset of the text as it is now).
 	function placeMoved(to) {
 		const state = scan()
 		const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.node === move.chip)
@@ -2850,12 +2919,19 @@ function mount(host, options) {
 		render(true, remembered)
 	}
 
-	// Ends the move: the file stays where it went (`keep`), or goes back where it was.
+	// Ends the move: the file goes where its caret shows (`keep`), or stays where it was.
 	function endMove(keep) {
 		if (!move) return
 		clearTimeout(move.timer)
+		if (move.frame) cancelAnimationFrame(move.frame)
 		const ended = move
+		if (keep && ended.lifted) {
+			aimMove()
+			if (ended.to !== null) placeMoved(ended.to)
+		}
 		move = null
+		dropMark.removeAttribute("data-shown")
+		ended.ghost?.remove()
 		if (!ended.lifted) return
 		movedAt = Date.now()
 		ended.chip.removeAttribute("data-moving")
@@ -2866,12 +2942,6 @@ function mount(host, options) {
 			model.files.length !== start.files.length ||
 			model.files.some((file, index) => file !== start.files[index])
 		if (!changed) return
-		if (!keep) {
-			model = {text: start.text, files: start.files.slice()}
-			remembered = ended.before
-			render(true, ended.before)
-			return
-		}
 		record("move", ended.before)
 		emit()
 	}
@@ -2882,7 +2952,9 @@ function mount(host, options) {
 		if (move?.lifted) event.preventDefault()
 	})
 	listen(document, "pointerup", (event) => {
-		if (move && !move.touch && event.pointerId === move.pointer) endMove(true)
+		if (!move || move.touch || event.pointerId !== move.pointer) return
+		if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) move.last = {x: event.clientX, y: event.clientY}
+		endMove(true)
 	})
 	listen(document, "pointercancel", (event) => {
 		if (move && !move.touch && event.pointerId === move.pointer) endMove(false)
