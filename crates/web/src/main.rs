@@ -46,6 +46,7 @@ mod page;
 mod parties;
 mod passkeys;
 mod player;
+mod previews;
 mod profile;
 mod providers;
 mod pulls;
