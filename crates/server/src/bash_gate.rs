@@ -1,4 +1,4 @@
-//! No command ever blocks an agent (Amon, 2026-11-20): what an agent runs that is not instant runs in the background,
+//! No command ever blocks an agent: what an agent runs that is not instant runs in the background,
 //! so it is never stuck waiting on it, and answers whoever writes to it meanwhile. Polybius sees to it before each of
 //! its shell commands: Claude Code runs this very program first (`polybius bash-gate SOCKET`, a `PreToolUse` hook on
 //! its shell tool that Polybius sets in its settings, see `harness::claude_code::settings`), which judges the command
