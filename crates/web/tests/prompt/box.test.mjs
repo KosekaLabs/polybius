@@ -583,14 +583,14 @@ await test("a voice message's parts act in the box: play, speed, its transcript 
 	b.box.destroy()
 })
 
-await test("in the box, before it is sent, a voice message's transcript is corrected from its menu", () => {
+await test("in the box, before it is sent, a voice message's transcript is corrected right in its menu", () => {
 	const b = mountVoice(linux, "hi @F", [voiceOf(5)], {})
 	const corrections = []
 	const box2 = mountVoice(linux, "hi @F", [voiceOf(6)], {onCorrect: (file) => corrections.push(file)})
-	// Without a host that corrects, no "Correct it".
+	// Without a host that corrects, it is only read.
 	b.click(b.part(b.editor.querySelector(".pbx-chip"), "text"))
 	const plainPreview = b.host.querySelector(".pbx-preview")
-	assert.equal(plainPreview.querySelector("[data-correct]"), null)
+	assert.equal(plainPreview.querySelector("[data-editable]"), null)
 	// The menu is pressed into (its transcript scrolls), under its header and its bottom edge, each over a blur
 	// gradient; only the header's words over it.
 	assert.ok(plainPreview.hasAttribute("data-menu"))
@@ -603,27 +603,51 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	const chip = box2.editor.querySelector(".pbx-chip")
 	const preview = box2.host.querySelector(".pbx-preview")
 	box2.click(box2.part(chip, "text"))
-	const button = preview.querySelector("[data-correct]")
-	assert.ok(button, "Correct it")
-	assert.equal(button.textContent, "Correct it")
-	// A press in the menu keeps it (to scroll it, or to press "Correct it").
-	document.dispatch("pointerdown", {target: button, pointerType: "mouse", button: 0})
+	// No button: the transcript itself is typed into.
+	assert.equal(preview.querySelector("button"), null)
+	let text = preview.querySelector(".voice-said-text")
+	assert.ok(text.hasAttribute("data-editable"))
+	assert.notEqual(text.contentEditable, "inherit")
+	assert.equal(text.getAttribute("role"), "textbox")
+	// A press in the menu keeps it (to scroll it, or to type in it).
+	document.dispatch("pointerdown", {target: text, pointerType: "mouse", button: 0})
 	assert.equal(preview.hidden, false)
-	preview.dispatch("click", {target: button})
-	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello there"]])
-	assert.equal(preview.hidden, true, "the menu closes for the correction")
+	// Typed, then Enter: kept, and handed to the host; the menu stays.
+	text.focus()
+	text.textContent = "hello, there"
+	const enter = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
+	assert.ok(enter.defaultPrevented, "Enter adds no line")
+	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
+	assert.equal(preview.hidden, false)
+	// Saved by the host: the menu shows the new one.
+	box2.box.updateFile("v6", {transcript: "hello, there"})
+	text = preview.querySelector(".voice-said-text")
+	assert.equal(text.textContent, "hello, there")
+	// Unchanged, or emptied: nothing handed over (emptied, it says what it said).
+	text.focus()
+	text.blur()
+	text.focus()
+	text.textContent = "  "
+	text.blur()
+	assert.equal(corrections.length, 1)
+	assert.equal(text.textContent, "hello, there")
+	// Escape puts back what it said, and hands nothing over.
+	text.focus()
+	text.textContent = "something else"
+	preview.dispatch("keydown", {target: text, key: "Escape", stopPropagation() {}})
+	assert.equal(text.textContent, "hello, there")
+	assert.equal(corrections.length, 1)
 	// Still uploading, or with no transcript yet: nothing to correct.
 	box2.box.updateFile("v6", {pending: true})
 	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
-	assert.equal(preview.querySelector("[data-correct]"), null)
+	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
+	assert.equal(preview.querySelector("[data-editable]"), null)
 	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
 	box2.box.updateFile("v6", {pending: false, transcript: ""})
 	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
-	assert.equal(preview.querySelector("[data-correct]"), null)
-	assert.ok(preview.querySelector(".voice-said-text").classList.contains("faint"))
-	// Corrected by the host: the menu shows the new one.
-	box2.box.updateFile("v6", {transcript: "hello, there"})
-	assert.ok(preview.textContent.includes("hello, there"), preview.textContent)
+	text = preview.querySelector(".voice-said-text")
+	assert.equal(text.hasAttribute("data-editable"), false)
+	assert.ok(text.classList.contains("faint"))
 	box2.box.destroy()
 })
 

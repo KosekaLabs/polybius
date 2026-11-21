@@ -627,30 +627,28 @@ async function steps(page) {
 		const chip = ".pbx-editor .pbx-chip[data-voice]"
 		await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "the voice message uploaded")
 		const id = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
-		// Its transcript's button shows its menu; once the transcript is made, it says so, with "Correct it".
+		// Its transcript's button shows its menu; once the transcript is made, it says so, and may be typed into.
+		const said = ".pbx-preview .voice-said-text[data-editable]"
 		await page.click(`${chip} .pbx-voice-text`)
-		await page.until(`!!document.querySelector(".pbx-preview-correct")`, "the transcript made, and Correct it", 30_000)
+		await page.until(`!!document.querySelector(${JSON.stringify(said)})`, "the transcript made, to correct", 30_000)
 		assert.equal(await page.eval(`document.querySelector(".voice-said-text").textContent`), HEARD)
-		await page.click(".pbx-preview-correct")
-		const field = 'textarea[aria-label="Transcript"]'
-		await page.until(`document.querySelector(${JSON.stringify(field)})?.value === ${JSON.stringify(HEARD)}`, "the transcript to correct")
+		// Pressed into, its words chosen and typed over, then Enter: it is kept.
+		await page.click(said)
+		await page.until(`document.activeElement === document.querySelector(${JSON.stringify(said)})`, "the transcript focused")
+		await page.eval(`(() => { const said = document.querySelector(${JSON.stringify(said)}); const range = document.createRange();
+			range.selectNodeContents(said); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) })()`)
 		const corrected = "Hello from a corrected transcript"
-		await page.eval(`(() => { const field = document.querySelector(${JSON.stringify(field)});
-			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, ${JSON.stringify(corrected)});
-			field.dispatchEvent(new Event("input", {bubbles: true})) })()`)
-		await page.eval(`(() => { const save = [...document.querySelector(${JSON.stringify(field)}).parentElement.querySelectorAll("button")]
-			.find((b) => b.textContent.trim() === "Save"); save.setAttribute("data-e2e", "save-transcript"); return true })()`)
-		await page.click('[data-e2e="save-transcript"]')
-		await page.until(`!document.querySelector(${JSON.stringify(field)})`, "the correction closed")
+		await page.send("Input.insertText", {text: corrected})
+		await page.key("Enter", "Enter", 13)
+		await page.until(`document.activeElement !== document.querySelector(${JSON.stringify(said)})`, "the correction done")
 		// The server keeps it, and the box shows it.
 		await page.until(
 			`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json()).then((a) => a.transcript === ${JSON.stringify(corrected)})`,
 			"the corrected transcript kept"
 		)
-		await page.click(`${chip} .pbx-voice-text`)
 		await page.until(`document.querySelector(".voice-said-text")?.textContent === ${JSON.stringify(corrected)}`, "the corrected transcript in its menu")
 		await page.click(`${chip} .pbx-voice-text`)
-		await page.until(`!document.querySelector(".pbx-preview-correct")`, "its menu closed")
+		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "its menu closed")
 	})
 
 	// (Outside the message box: what the conversation shows.)

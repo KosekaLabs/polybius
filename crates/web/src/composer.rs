@@ -514,8 +514,8 @@ async fn await_transcript(store: Store, key: DraftKey, id: Id) {
     }
 }
 
-/// A transcript corrected in a place's message box (`attachments::transcript_editor`): its voice message's element
-/// there shows it, and its draft keeps it.
+/// A transcript corrected in a place's message box (in its voice message's menu): its voice message's element there
+/// shows it, and its draft keeps it.
 pub fn transcript_corrected(store: Store, key: DraftKey, attachment: &Attachment) {
     match prompt_of(key) {
         Some(prompt) => {
@@ -983,14 +983,18 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     in_box(scope, handle, || player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0));
                 }
             });
-            // A voice message's transcript corrected before it is sent ("Correct it", in its menu).
+            // A voice message's transcript corrected before it is sent (typed into, in its menu): saved, then shown
+            // in the box and kept in its draft.
             let on_correct = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
                 let Some(file) = from_js::<FileRef>(&value) else { return };
-                if let Some(id) = file.id {
-                    in_box(scope, handle, || {
-                        crate::attachments::correct_transcript(store, key, id, file.transcript.unwrap_or_default());
-                    });
-                }
+                let Some(id) = file.id else { return };
+                let form = polybius_protocol::EditTranscript { transcript: file.transcript.unwrap_or_default() };
+                spawn_local(async move {
+                    match api::patch::<Attachment>(&format!("/api/attachments/{id}"), &form).await {
+                        Ok(attachment) => in_box(scope, handle, || transcript_corrected(store, key, &attachment)),
+                        Err(e) => store.fail(e),
+                    }
+                });
             });
             // The recording's × in the box throws it away.
             let on_discard = Closure::<dyn FnMut()>::new(move || {

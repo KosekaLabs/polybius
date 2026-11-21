@@ -11,7 +11,7 @@ use std::{
 };
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Id, Message, VOICE_SPEEDS};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, VOICE_SPEEDS};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -256,9 +256,6 @@ thread_local! {
     static PREVIEW_WAIT: Cell<u32> = const { Cell::new(0) };
     /// What the last press was made with (`mouse`, `touch`, `pen`).
     static LAST_POINTER: RefCell<String> = RefCell::new("mouse".to_owned());
-    /// The transcript a voice message in a message box hands to its correction (`transcript_editor`), as it was then,
-    /// and the box's place.
-    static TO_CORRECT: RefCell<(String, Option<crate::store::DraftKey>)> = const { RefCell::new((String::new(), None)) };
 }
 
 /// How long a mouse rests on a chip before its preview shows, in milliseconds (as in the message box).
@@ -437,44 +434,6 @@ fn hide_preview_soon() {
         }
     })
     .forget();
-}
-
-/// Opens the correction of the transcript of the voice message `id` in the message box of `place`, as it is now.
-pub fn correct_transcript(store: Store, place: crate::store::DraftKey, id: Id, transcript: String) {
-    TO_CORRECT.with_borrow_mut(|t| *t = (transcript, Some(place)));
-    store.dialog.set(Some(crate::store::Dialog::Transcript(id)));
-}
-
-/// The transcript of the voice message `id`, still in a message box (`correct_transcript`), to correct: saved, its
-/// element in the box shows the new one, and it is sent with it. (Sent, a transcript is no longer corrected.)
-pub fn transcript_editor(store: Store, id: Id) -> View {
-    let (said, place) = TO_CORRECT.with_borrow(Clone::clone);
-    let draft = create_signal(said);
-    let close = move || store.dialog.set(None);
-    let save = move |_| {
-        let form = EditTranscript { transcript: draft.get_clone_untracked() };
-        close();
-        spawn_local(async move {
-            match api::patch::<Attachment>(&format!("/api/attachments/{id}"), &form).await {
-                Ok(attachment) => {
-                    if let Some(place) = place {
-                        crate::composer::transcript_corrected(store, place, &attachment);
-                    }
-                }
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    let small = "btn btn-small";
-    view! {
-        div(class="space-y-1") {
-            textarea(class="field text-sm", rows="6", aria-label=tr("Transcript"), bind:value=draft)
-            div(class="flex justify-end gap-1/3") {
-                button(r#type="button", class=small, on:click=move |_| close()) { (tr("Cancel")) }
-                button(r#type="button", class=small, on:click=save) { (tr("Save")) }
-            }
-        }
-    }
 }
 
 /// Opens a chip's file as a click on it would: a picture in a tab of its own, another file downloaded.
