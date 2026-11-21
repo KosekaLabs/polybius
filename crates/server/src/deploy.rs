@@ -54,9 +54,9 @@ use crate::{
 };
 
 /// How long each build (the server's, the web client's) may take.
-const BUILD_TIME: Duration = Duration::from_secs(3 * 60 * 60);
+pub(crate) const BUILD_TIME: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long getting the source may take.
-const SOURCE_TIME: Duration = Duration::from_secs(10 * 60);
+pub(crate) const SOURCE_TIME: Duration = Duration::from_secs(10 * 60);
 /// How many of its log's last lines a failed update shows.
 const TAIL: usize = 25;
 /// How many copies of the database updates keep in the workspace's folder (when backups go nowhere).
@@ -244,7 +244,7 @@ fn remember(layout: &Layout, said: &Words) {
 }
 
 /// Adds a line to an update's log.
-fn note(log: &Path, line: &str) {
+pub(crate) fn note(log: &Path, line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(file, "{line}");
     }
@@ -361,7 +361,7 @@ fn watcher(state: &AppState, notice: Option<Notice>, doing: Words) -> impl FnMut
 }
 
 /// `path` with `suffix` added to its name (`polybius.old`, `web.new`).
-fn beside(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().map(OsString::from).unwrap_or_default();
     name.push(suffix);
     path.with_file_name(name)
@@ -378,7 +378,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// The `PATH` builds run with: the toolchain's usual places first (a service's `PATH` lacks them), then the server's.
-fn build_path() -> OsString {
+pub(crate) fn build_path() -> OsString {
     let mut dirs = Vec::new();
     if let Some(home) = home() {
         dirs.push(home.join(".cargo/bin"));
@@ -391,7 +391,7 @@ fn build_path() -> OsString {
 }
 
 /// Where the builds in `build` put what they make: `CARGO_TARGET_DIR` if it is set, else the build's `target`.
-fn target_of(build: &Path) -> PathBuf {
+pub(crate) fn target_of(build: &Path) -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR").filter(|t| !t.is_empty()).map(PathBuf::from);
     match target {
         Some(target) if target.is_absolute() => target,
@@ -422,6 +422,12 @@ pub(crate) fn under_way() -> bool {
 /// Polybius (marked so) or empty (a build cleans its folder). Else why not.
 pub(crate) fn usable_build_folder(layout: &Layout) -> Result<PathBuf, String> {
     let build = layout.build().ok_or("There is no folder to build in: set POLYBIUS_BUILD.")?;
+    usable_as_build(layout, build)
+}
+
+/// `build`, if Polybius may build there: outside the workspace's folder, and either made by Polybius (marked so) or
+/// empty. Else why not.
+pub(crate) fn usable_as_build(layout: &Layout, build: PathBuf) -> Result<PathBuf, String> {
     if layout.overlaps(&build) {
         return Err("The build folder (POLYBIUS_BUILD) must be outside the workspace's folder.".into());
     }
@@ -741,7 +747,7 @@ async fn check_out(state: &AppState, ready: &Ready, log: &Path) -> Result<(), St
 }
 
 /// Runs git in a folder, what it says going to the log.
-async fn git(state: &AppState, dir: &Path, args: &[&str], log: &Path) -> Result<(), String> {
+pub(crate) async fn git(state: &AppState, dir: &Path, args: &[&str], log: &Path) -> Result<(), String> {
     let mut command = state.git.command();
     command.arg("-C").arg(dir).args(args);
     logged(&mut command, log)?;
@@ -751,6 +757,20 @@ async fn git(state: &AppState, dir: &Path, args: &[&str], log: &Path) -> Result<
 /// Runs a build in `dir`, at the lowest priority and on two cores, with the toolchain's `PATH` and nothing else of the
 /// server's environment (its secrets stay out of the build) but what the toolchain reads; what it says goes to the log.
 async fn build(ready: &Ready, dir: &Path, args: &[&str], log: &Path) -> Result<(), String> {
+    note(log, &format!("\n$ {}", args.join(" ")));
+    let mut command = build_command(&ready.path, dir, args);
+    command
+        // (What `polybius version` says it was built from, and the Updates section.)
+        .env("POLYBIUS_COMMIT", &ready.target.commit)
+        .env("POLYBIUS_REF", &ready.target.followed)
+        .env("POLYBIUS_BUILT_AT", now().to_string());
+    logged(&mut command, log)?;
+    finish(command, BUILD_TIME, args.first().unwrap_or(&"the build")).await
+}
+
+/// A build's command, to run in `dir`: at the lowest priority and on two cores, with `path` as its `PATH` and nothing
+/// else of the server's environment (its secrets stay out of the build) but what the toolchain reads.
+pub(crate) fn build_command(path: &std::ffi::OsStr, dir: &Path, args: &[&str]) -> Command {
     const KEPT: [&str; 18] = [
         "HOME",
         "USER",
@@ -771,7 +791,6 @@ async fn build(ready: &Ready, dir: &Path, args: &[&str], log: &Path) -> Result<(
         "SSL_CERT_DIR",
         "XDG_CACHE_HOME",
     ];
-    note(log, &format!("\n$ {}", args.join(" ")));
     let mut command = Command::new("nice");
     command.arg("-n").arg("19").args(args).current_dir(dir).env_clear();
     for name in KEPT {
@@ -780,24 +799,19 @@ async fn build(ready: &Ready, dir: &Path, args: &[&str], log: &Path) -> Result<(
         }
     }
     command
-        .env("PATH", &ready.path)
+        .env("PATH", path)
         .env("CARGO_BUILD_JOBS", "2")
         .env("CARGO_TERM_COLOR", "never")
         // (Trunk reads it as a flag: true or false.)
         .env("NO_COLOR", "true")
-        // (What `polybius version` says it was built from, and the Updates section.)
-        .env("POLYBIUS_COMMIT", &ready.target.commit)
-        .env("POLYBIUS_REF", &ready.target.followed)
-        .env("POLYBIUS_BUILT_AT", now().to_string())
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
-    logged(&mut command, log)?;
-    finish(command, BUILD_TIME, args.first().unwrap_or(&"the build")).await
+    command
 }
 
 /// Sends what a command prints, and its errors, to the log.
-fn logged(command: &mut Command, log: &Path) -> Result<(), String> {
+pub(crate) fn logged(command: &mut Command, log: &Path) -> Result<(), String> {
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(log);
     let file = opened.map_err(|e| format!("its log could not be opened ({e})"))?;
     let errors = file.try_clone().map_err(|e| format!("its log could not be opened ({e})"))?;
@@ -806,7 +820,7 @@ fn logged(command: &mut Command, log: &Path) -> Result<(), String> {
 }
 
 /// Waits for a command to end, within `limit` (beyond it, the command and what it started are stopped).
-async fn finish(mut command: Command, limit: Duration, what: &str) -> Result<(), String> {
+pub(crate) async fn finish(mut command: Command, limit: Duration, what: &str) -> Result<(), String> {
     let mut child = command.spawn().map_err(|e| format!("{what} could not start: {e}"))?;
     match tokio::time::timeout(limit, child.wait()).await {
         Ok(Ok(status)) if status.success() => Ok(()),

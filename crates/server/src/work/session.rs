@@ -2202,6 +2202,10 @@ impl Task {
                         copy.base = tip;
                     }
                     changes.extend(brought.said);
+                    // Its design branches too, from work that went well (see `designs`).
+                    if matches!(landing, Landing::Main) {
+                        changes.extend(super::designs::bring_in(&self.state, copy, &self.me, Some(&asker)).await);
+                    }
                 }
                 Err(problem) => {
                     tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);

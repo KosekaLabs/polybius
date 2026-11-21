@@ -250,7 +250,7 @@ fn refs_in(listed: &str) -> BTreeMap<String, String> {
 }
 
 /// The source's branches and tags, by full name, and the commit each leads to. Else why not.
-async fn look(state: &AppState, source: &str) -> Result<BTreeMap<String, String>, String> {
+pub(crate) async fn look(state: &AppState, source: &str) -> Result<BTreeMap<String, String>, String> {
     state.git.available().map_err(|e| e.to_string().trim_end_matches('.').to_owned())?;
     let mut command = state.git.command();
     command.args(["ls-remote", "--heads", "--tags", "--", source]);
