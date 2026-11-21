@@ -278,6 +278,82 @@
 	background-color: var(--hover);
 }
 
+/* An empty place at the end of the emoji's strip (an odd count). */
+.pkb-key[data-kind="blank"] .pkb-face {
+	visibility: hidden;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * The strip of the symbols and the emoji: two rows that slide sideways together, in a loop (keyboard.js). It reaches
+ * out to the pane's edges, its keys still where the rows' are; its track moves on the compositor, its columns placed
+ * on it each by its own transform. Keys never stop at a hard line there: past the keys' room they fade out over the
+ * pane's margin, and while the strip moves the fade reaches further in, as a scroller's edge does inside a pane of
+ * glass.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+@property --pkb-fade {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
+.pkb-strip {
+	--pkb-side: calc(var(--pkb-margin) - var(--pkb-gap-x));
+	--pkb-fade: 0px;
+	position: relative;
+	height: calc(var(--pkb-row) * 2);
+	margin: 0 calc(-1 * var(--pkb-side));
+	padding: 0 var(--pkb-side);
+	overflow: hidden;
+	touch-action: none;
+	-webkit-mask-image: linear-gradient(
+		to right,
+		transparent 0,
+		black calc(var(--pkb-side) + var(--pkb-fade)),
+		black calc(100% - var(--pkb-side) - var(--pkb-fade)),
+		transparent 100%
+	);
+	mask-image: linear-gradient(
+		to right,
+		transparent 0,
+		black calc(var(--pkb-side) + var(--pkb-fade)),
+		black calc(100% - var(--pkb-side) - var(--pkb-fade)),
+		transparent 100%
+	);
+	transition: --pkb-fade 0.24s ease-out;
+}
+
+.pkb-strip[data-moving] {
+	--pkb-fade: 22px;
+}
+
+.pkb-strip-room {
+	position: relative;
+	height: 100%;
+}
+
+.pkb-strip-track {
+	position: absolute;
+	inset: 0;
+	will-change: transform;
+}
+
+.pkb-strip-column {
+	position: absolute;
+	top: 0;
+	left: 0;
+	display: flex;
+	flex-direction: column;
+	width: 10%;
+	height: 100%;
+}
+
+.pkb-strip-column > .pkb-key {
+	flex: none;
+	width: 100%;
+	height: var(--pkb-row);
+}
+
 /* The space bar slid: it moves the caret, the other keys fade, as a trackpad. */
 .pkb-keys:has([data-sliding]) .pkb-key:not([data-sliding]) .pkb-face {
 	opacity: 0.35;
