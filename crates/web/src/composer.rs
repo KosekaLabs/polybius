@@ -162,6 +162,11 @@ struct Content {
 }
 
 impl Content {
+    /// The files it holds that are uploaded.
+    fn file_ids(&self) -> Vec<Id> {
+        self.files.iter().filter_map(|f| f.id).collect()
+    }
+
     /// The draft to keep: the text and its files, in order (those uploaded, and those still uploading).
     fn draft(&self) -> Draft {
         let mut files = self.files.iter();
@@ -353,6 +358,29 @@ thread_local! {
     static PREVIEWS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// What goes with each place's voice message being stopped to be sent: the words and files written beside it.
     static WITH_VOICE: RefCell<HashMap<DraftKey, Content>> = RefCell::new(HashMap::new());
+    /// How each open message box starts a voice message, for the record key (`record_key.rs`).
+    static RECORDS: RefCell<HashMap<DraftKey, std::rc::Rc<dyn Fn()>>> = RefCell::new(HashMap::new());
+    /// The message box last written in (focused): the record key records there first.
+    static LAST_FOCUSED: Cell<Option<DraftKey>> = const { Cell::new(None) };
+}
+
+/// The record key's double tap starts a voice message: in the message box last written in, if it is open in the
+/// conversation shown (or its thread), else in the conversation's own message box, else in the last one written in.
+pub fn record_with_key(store: Store) {
+    let shown = store.current.get_untracked();
+    let last = LAST_FOCUSED.get();
+    let start = RECORDS.with(|r| {
+        let open = r.borrow();
+        let last = last.filter(|k| open.contains_key(k));
+        let place = last
+            .filter(|k| Some(k.0) == shown)
+            .or_else(|| shown.map(|c| (c, None)).filter(|k| open.contains_key(k)))
+            .or(last)?;
+        open.get(&place).cloned()
+    });
+    if let Some(start) = start {
+        start();
+    }
 }
 
 fn prompt_of(key: DraftKey) -> Option<JsValue> {
@@ -514,8 +542,8 @@ async fn await_transcript(store: Store, key: DraftKey, id: Id) {
     }
 }
 
-/// A transcript corrected in a place's message box (`attachments::transcript_editor`): its voice message's element
-/// there shows it, and its draft keeps it.
+/// A transcript corrected in a place's message box (in its voice message's menu): its voice message's element there
+/// shows it, and its draft keeps it.
 pub fn transcript_corrected(store: Store, key: DraftKey, attachment: &Attachment) {
     match prompt_of(key) {
         Some(prompt) => {
@@ -683,8 +711,13 @@ pub fn edit_box(
             set("initial", &to_js(&initial));
             let on_change = {
                 let callbacks = callbacks.clone();
+                let held = std::cell::RefCell::new(initial.file_ids());
                 Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                    in_box(scope, handle, || (callbacks.0)(from_js::<Content>(&value).unwrap_or_default().marked()));
+                    in_box(scope, handle, || {
+                        let content = from_js::<Content>(&value).unwrap_or_default();
+                        stop_taken_out(player, &held, &content);
+                        (callbacks.0)(content.marked());
+                    });
                 })
             };
             // (Saving and cancelling close the box: after the island's event, not in it.)
@@ -754,6 +787,16 @@ fn in_box(scope: NodeHandle, handle: Signal<Option<JsValue>>, f: impl FnOnce()) 
     }
 }
 
+/// A message box's content changed: a voice message taken out of it (deleted, cut, undone, however) stops at once if it
+/// plays or is paused (`held`: the files the box held before, uploaded; sending empties the box without a change, so
+/// one sent plays on).
+fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<Id>>, content: &Content) {
+    let now = content.file_ids();
+    for gone in held.replace(now.clone()).into_iter().filter(|id| !now.contains(id)) {
+        player.let_go(gone);
+    }
+}
+
 /// A voice message's chip pressed in a message box (`value`, its file as the island describes it): it plays, or pauses,
 /// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom).
 fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &JsValue) {
@@ -804,8 +847,21 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // draft, if the composer is gone by then).
     let upload = move |file: web_sys::File| {
         #[allow(clippy::cast_possible_truncation)]
-        let upload = Upload { key: new_key(), name: file.name(), mime: file.type_(), size: file.size() as i64, voice_ms: None };
-        upload_into(store, key, upload, file.into(), true);
+        let attach = move |blob: web_sys::Blob, name: String, mime: String| {
+            let upload = Upload { key: new_key(), name, mime, size: blob.size() as i64, voice_ms: None };
+            upload_into(store, key, upload, blob, true);
+        };
+        // A picture not every browser shows (a HEIC from an iPhone) is made into one that every browser shows first.
+        if crate::pictures::converted_type(&file.name(), &file.type_()).is_some() {
+            spawn_local(async move {
+                // (Into the place's draft even if its box has gone meanwhile.)
+                let (blob, name, mime) = crate::pictures::displayable(file).await;
+                attach(blob, name, mime);
+            });
+        } else {
+            let (name, mime) = (file.name(), file.type_());
+            attach(file.into(), name, mime);
+        }
     };
 
     // Sends what the prompt holds: it empties at once, so the next message can be written while this one is on its
@@ -934,22 +990,30 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             };
             set("placeholder", &JsValue::from_str(&placeholder));
             set("look", &JsValue::from_str("bubble"));
+            let system = crate::record_key::System::here();
             set(
                 "labels",
                 &to_js(&serde_json::json!({
                     "attach": tr("Attach a file"), "record": tr("Record a voice message"),
                     "recording": tr("Recording {time}"), "send": tr("Send"), "pause": tr("Pause"), "resume": tr("Resume"),
-                    "parties": tr("Parties to mention")
+                    "parties": tr("Parties to mention"),
+                    "recordKey": system.start_hint(), "stopKey": system.stop_hint()
                 })),
             );
-            set("initial", &to_js(&content_of(&draft)));
+            let first = content_of(&draft);
+            set("initial", &to_js(&first));
             // The callbacks belong to the island from now on (it drops them with the prompt); each checks that this
             // composer is still alive.
             let on_submit = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
                 in_box(scope, handle, || send(from_js(&value).unwrap_or_default()));
             });
+            let held = std::cell::RefCell::new(first.file_ids());
             let on_change = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-                in_box(scope, handle, || keep(&from_js(&value).unwrap_or_default()));
+                in_box(scope, handle, || {
+                    let content = from_js(&value).unwrap_or_default();
+                    stop_taken_out(player, &held, &content);
+                    keep(&content);
+                });
             });
             let on_attach = Closure::<dyn FnMut()>::new(move || {
                 in_box(scope, handle, open_picker);
@@ -983,14 +1047,18 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     in_box(scope, handle, || player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0));
                 }
             });
-            // A voice message's transcript corrected before it is sent ("Correct it", in its menu).
+            // A voice message's transcript corrected before it is sent (typed into, in its menu): saved, then shown
+            // in the box and kept in its draft.
             let on_correct = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
                 let Some(file) = from_js::<FileRef>(&value) else { return };
-                if let Some(id) = file.id {
-                    in_box(scope, handle, || {
-                        crate::attachments::correct_transcript(store, key, id, file.transcript.unwrap_or_default());
-                    });
-                }
+                let Some(id) = file.id else { return };
+                let form = polybius_protocol::EditTranscript { transcript: file.transcript.unwrap_or_default() };
+                spawn_local(async move {
+                    match api::patch::<Attachment>(&format!("/api/attachments/{id}"), &form).await {
+                        Ok(attachment) => in_box(scope, handle, || transcript_corrected(store, key, &attachment)),
+                        Err(e) => store.fail(e),
+                    }
+                });
             });
             // The recording's × in the box throws it away.
             let on_discard = Closure::<dyn FnMut()>::new(move || {
@@ -1013,6 +1081,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
+                    let by_key: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || in_box(scope, handle, record));
+                    RECORDS.with(|r| r.borrow_mut().insert(key, by_key));
                     handle.set(Some(prompt));
                 }
                 Ok(prompt) => {
@@ -1028,6 +1098,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 let mut prompts = p.borrow_mut();
                 if prompts.get(&key).is_some_and(|open| js_sys::Object::is(open, &prompt)) {
                     prompts.remove(&key);
+                    RECORDS.with(|r| r.borrow_mut().remove(&key));
                 }
             });
             call(&prompt, "destroy", &[]);
@@ -1097,7 +1168,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     // all together.)
                     div(class="min-w-0") {
                         input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked)
-                        div(r#ref=host, class="prompt-host")
+                        div(r#ref=host, class="prompt-host", on:focusin=move |_| LAST_FOCUSED.set(Some(key)))
                     }
                 }
             }

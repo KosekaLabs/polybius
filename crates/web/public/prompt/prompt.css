@@ -404,18 +404,21 @@
  * it), as tall on every picture (`--pbx-shot`, less on a phone's narrow box), as wide as the picture is, between three
  * quarters of its height and twice it (cut to fit beyond). Its name shows in its preview. */
 .pbx {
-	--pbx-shot: 76px;
+	--pbx-shot: 96px;
 }
 
 @media (max-width: 640px) {
 	.pbx {
-		--pbx-shot: 56px;
+		--pbx-shot: 72px;
 	}
 }
 
+/* A picture stands at the left of its line, the text wrapping around it as in a document: beside it on as many lines as
+   it is tall, then under it, never leaving a band of empty lines beside it. */
 .pbx-chip.pbx-shot {
+	float: left;
 	height: var(--pbx-shot);
-	margin: 0.15em 0.12em;
+	margin: 0.15em 0.6em 0.3em 0;
 	padding: 0;
 	border-radius: 0.7em;
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
@@ -455,17 +458,55 @@
 	opacity: 0.55;
 }
 
-/* A file being moved in the text (held, then dragged): lifted where it stands, the text making way for it as it goes. */
+/* A file being moved in the text (held, then dragged): it stays faded where it stands while a copy of it follows the
+   pointer (`.pbx-ghost`, moved by its transform alone, every frame), and a caret of its own shows where it would go
+   (`.pbx-drop`); the text makes way for it once it is let go there. */
 .pbx-chip[data-moving] {
-	z-index: 1;
-	box-shadow: 0 6px 18px rgb(0 0 0 / 0.18);
+	opacity: 0.35;
 	cursor: grabbing;
-	transform: scale(1.04);
-	transition: transform 0.18s var(--pbx-ease);
+	transition: opacity 0.18s var(--pbx-ease);
 }
 
-.pbx-chip[data-moving]::before {
-	opacity: 0.12;
+.pbx-chip.pbx-ghost {
+	position: absolute;
+	z-index: 4;
+	float: none;
+	margin: 0;
+	box-shadow: 0 10px 24px rgb(0 0 0 / 0.22);
+	opacity: 0.94;
+	pointer-events: none;
+	transform-origin: center;
+	will-change: transform;
+	animation: pbx-ghost-in 0.16s var(--pbx-ease-out);
+}
+
+@keyframes pbx-ghost-in {
+	from {
+		opacity: 0;
+		box-shadow: 0 0 0 rgb(0 0 0 / 0);
+	}
+}
+
+.pbx-drop {
+	position: absolute;
+	z-index: 3;
+	top: 0;
+	left: 0;
+	width: 2px;
+	height: 1.2em;
+	border-radius: 1px;
+	background-color: var(--pbx-accent);
+	box-shadow: 0 0 6px rgb(var(--pbx-accent-rgb) / 0.35);
+	pointer-events: none;
+	opacity: 0;
+	transition:
+		transform 0.08s cubic-bezier(0.16, 1, 0.3, 1),
+		opacity 0.12s var(--pbx-ease);
+	will-change: transform;
+}
+
+.pbx-drop[data-shown] {
+	opacity: 1;
 }
 
 .pbx-editor[data-moving] {
@@ -855,31 +896,10 @@
 	display: none;
 }
 
+/* A voice message's, a menu, is as wide whether its transcript is long, short or not made yet. */
 .pbx-preview[data-menu] {
+	width: min(288px, 100%);
 	pointer-events: auto;
-}
-
-/* "Correct it", under a voice message's transcript while it is in the box. */
-.pbx-preview-correct {
-	align-self: flex-start;
-	height: 1.875rem;
-	padding: 0 0.75rem;
-	border-radius: 9999px;
-	color: var(--pbx-muted);
-	font: inherit;
-	font-size: 0.8125rem;
-	font-weight: 500;
-	cursor: pointer;
-	transition:
-		background-color 0.2s var(--pbx-ease),
-		color 0.2s var(--pbx-ease);
-}
-
-.pbx-preview-correct:hover,
-.pbx-preview-correct:focus-visible {
-	background-color: var(--pbx-hover);
-	color: var(--pbx-text);
-	outline: none;
 }
 
 .pbx-preview-name {

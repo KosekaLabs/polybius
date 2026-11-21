@@ -1,5 +1,6 @@
 //! Voice messages transcribed on the server itself, so no recording leaves it: Whisper (OpenAI's speech-to-text model,
-//! open weights under the MIT licence), run in Rust (candle) on the processor, on two threads, one recording at a time.
+//! open weights under the MIT licence), run in Rust (candle, through `whisper`) on the processor, on two threads, one
+//! recording at a time.
 //!
 //! - **The model** is an admin's choice (Settings → Transcription): off, tiny, base (the default), small, medium or
 //!   large v3 turbo, each the multilingual one (large v3's hears 128 mel bands, the others 80). Its files (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded once from its
@@ -18,9 +19,9 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use candle_core::{D, DType, Device, IndexOp, Tensor};
+use candle_core::{D, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::whisper::{self as m, Config, model::Whisper};
+use candle_transformers::models::whisper::{self as m, Config};
 use polybius_protocol::{SpeechModel, Transcription, access::Act};
 
 use crate::{
@@ -486,7 +487,8 @@ impl Tokens {
 /// A model loaded, with what it needs to transcribe.
 struct Engine {
     model: SpeechModel,
-    whisper: Whisper,
+    encoder: crate::whisper::Encoder,
+    decoder: crate::whisper::Decoder,
     config: Config,
     tokens: Tokens,
     filters: Vec<f32>,
@@ -512,7 +514,8 @@ impl Engine {
         // file mapped does not change while it is read.
         let weights = unsafe { VarBuilder::from_mmaped_safetensors(&[dir.join("model.safetensors")], m::DTYPE, &device) }
             .map_err(|e| format!("model.safetensors: {e}"))?;
-        let whisper = Whisper::load(&weights, config.clone()).map_err(|e| e.to_string())?;
+        let encoder = crate::whisper::Encoder::load(weights.pp("model.encoder"), &config).map_err(|e| e.to_string())?;
+        let decoder = crate::whisper::Decoder::load(weights.pp("model.decoder"), &config).map_err(|e| e.to_string())?;
         let (start, transcribe) = (tokens.id(m::SOT_TOKEN)?, tokens.id(m::TRANSCRIBE_TOKEN)?);
         let no_timestamps = tokens.id(m::NO_TIMESTAMPS_TOKEN)?;
         let mut suppress = vec![0_f32; config.vocab_size];
@@ -528,7 +531,8 @@ impl Engine {
             end: tokens.id(m::EOT_TOKEN)?,
             suppress: Tensor::new(suppress.as_slice(), &device).map_err(|e| e.to_string())?,
             filters: mel_filters(config.num_mel_bins, m::N_FFT, m::SAMPLE_RATE as f64),
-            whisper,
+            encoder,
+            decoder,
             config,
             tokens,
             start,
@@ -579,10 +583,10 @@ impl Engine {
     /// language's token), else the language the model hears there, with that language.
     fn window(&mut self, mel: &Tensor, forced: Option<u32>) -> candle_core::Result<(String, Option<u32>)> {
         let device = Device::Cpu;
-        let features = self.whisper.encoder.forward(mel, true)?;
+        let features = self.encoder.forward(mel)?;
         // The language: the likeliest after the start; and how likely no speech is there.
-        let first = self.whisper.decoder.forward(&Tensor::new(&[[self.start]], &device)?, &features, true)?;
-        let logits = self.whisper.decoder.final_linear(&first.i((.., 0..1))?)?.i(0)?.i(0)?.to_dtype(DType::F32)?;
+        self.decoder.start();
+        let logits = self.decoder.next(&[self.start], &features)?;
         if let Some(no_speech) = self.no_speech {
             let likely = candle_nn::ops::softmax(&logits, D::Minus1)?.i(no_speech as usize)?.to_scalar::<f32>()?;
             if f64::from(likely) > NO_SPEECH {
@@ -597,14 +601,12 @@ impl Engine {
                 self.languages.get(best as usize).copied().unwrap_or(self.languages[0])
             }
         };
+        // (Each next token is worked out from what the decoder kept of those before: the start, already given.)
         let mut sequence = vec![self.start, language, self.transcribe, self.no_timestamps];
         let prompt = sequence.len();
-        for step in 0..MOST_TOKENS {
-            let input = Tensor::new(sequence.as_slice(), &device)?.unsqueeze(0)?;
-            let out = self.whisper.decoder.forward(&input, &features, step == 0)?;
-            let last = out.dim(1)? - 1;
-            let logits = self.whisper.decoder.final_linear(&out.i((..1, last..))?)?.i(0)?.i(0)?;
-            let next = logits.broadcast_add(&self.suppress)?.argmax(D::Minus1)?.to_scalar::<u32>()?;
+        let mut logits = self.decoder.next(&sequence[1..], &features)?;
+        for _ in 0..MOST_TOKENS {
+            let next = crate::whisper::likeliest(&logits.broadcast_add(&self.suppress)?)?;
             if next == self.end {
                 break;
             }
@@ -613,6 +615,7 @@ impl Engine {
             if looping(&sequence[prompt..]) {
                 break;
             }
+            logits = self.decoder.next(&[next], &features)?;
         }
         Ok((self.tokens.text(&sequence[prompt..]).trim().to_owned(), Some(language)))
     }

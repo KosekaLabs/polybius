@@ -86,6 +86,7 @@ mod voice;
 mod wake;
 mod wakeups;
 mod whereabouts;
+mod whisper;
 mod work;
 mod workspaces;
 mod writing;

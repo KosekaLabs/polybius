@@ -260,6 +260,11 @@ export class FakeElement extends FakeNode {
 	focus() {
 		document.activeElement = this
 	}
+	// Focus leaves it: its `focusout` goes up to its ancestors, as in a browser.
+	blur() {
+		if (document.activeElement === this) document.activeElement = null
+		for (let at = this; at; at = at.parentNode) at.dispatch?.("focusout", {target: this})
+	}
 	get offsetWidth() {
 		return 0
 	}

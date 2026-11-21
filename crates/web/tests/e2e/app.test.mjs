@@ -2,7 +2,7 @@
 // as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
 // with its passkey (a virtual one), a channel made, a message written and sent, then edited, a thread replied in, one
 // deleted, a second person invited who sees a mention of them come live and talks in private, a voice message recorded
-// (a fake microphone), sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and
+// (a fake microphone), its transcript corrected in the box, sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and
 // a canvas made and kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and
 // sending on a phone's screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash
 // notice).
@@ -32,6 +32,8 @@ const STEP_MS = 20_000
 let checks = 0
 let failures = 0
 let picture = ""
+// What the server's transcription hears in a voice message.
+const HEARD = "Hello from the fake microphone"
 // The browser's DevTools address and the site's, for a second person's page.
 let browserAt = ""
 let site = ""
@@ -299,13 +301,17 @@ async function main() {
 		Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
 	)
 	cleanups.push(() => rmSync(data, {recursive: true, force: true}))
+	// The server's transcription: a command that hears the same words in every recording (no model to download).
+	const transcriber = join(data, "transcribe.sh")
+	writeFileSync(transcriber, `#!/bin/sh\necho ${JSON.stringify(HEARD)}\n`)
+	chmodSync(transcriber, 0o755)
 	const port = await freePort()
 	// (`localhost`, not an address: a passkey's domain is a name, never an address.)
 	const origin = `http://localhost:${port}`
 	const server = await run(
 		serverProgram,
 		[],
-		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, RUST_LOG: "info"},
+		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, POLYBIUS_TRANSCRIBE: transcriber, RUST_LOG: "info"},
 		/\?invite=([A-Za-z0-9_-]+)/,
 		"the server"
 	)
@@ -549,6 +555,52 @@ async function steps(page) {
 			await bo.send("Input.insertText", {text: "Got it"})
 			await bo.key("Enter", "Enter", 13)
 			await page.until(said("Got it"), "Bo's answer, on Ada's page")
+			// Ada goes back to the channel; Bo replies in a thread on her message. The conversation is unread for her,
+			// and once she has opened it, it stays read when she leaves it again (its thread's new reply shows as the
+			// dot on its reply count, not as the conversation's ring).
+			await page.until(
+				`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+					if (!e) return null; e.setAttribute("data-e2e", "channel-back"); return true })()`,
+				"the channel in the sidebar"
+			)
+			await page.click('[data-e2e="channel-back"]')
+			await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
+			await bo.until(
+				`(() => { const m = [...document.querySelectorAll(".msg")].filter((m) => !m.closest(".thread-pane"))
+					.find((m) => m.querySelector(".message-body")?.textContent.trim() === "A word in private");
+					if (!m) return null; m.setAttribute("data-e2e", "private"); return true })()`,
+				"Ada's message, on Bo's page"
+			)
+			// (Bo's page too shows a message's tools on hover, as the steps before made Ada's.)
+			await bo.eval(`(() => { const s = document.createElement("style"); s.textContent = ".msg:hover > .glass.msg-actions { opacity: 1; pointer-events: auto; transform: none }"; document.head.append(s) })()`)
+			await bo.hover('[data-e2e="private"] .message-body')
+			await bo.click('[data-e2e="private"] button[aria-label="Reply in a thread"]')
+			await bo.until(`!!document.querySelector(".thread-pane .pbx-editor")`, "the thread, on Bo's page")
+			await bo.click(".thread-pane .pbx-editor")
+			await bo.send("Input.insertText", {text: "And in a thread"})
+			await bo.key("Enter", "Enter", 13)
+			await partyRow(page, "Bo Builder", "bo")
+			await page.until(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`, "the thread's reply making Bo's conversation unread")
+			await page.click('[data-e2e="bo"]')
+			await page.until(said("A word in private"), "the conversation with Bo again")
+			// (Told to the server a second after it shows.)
+			await sleep(2000)
+			await page.click('[data-e2e="channel-back"]')
+			await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
+			await sleep(1500)
+			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread again once left")
+			// After a reload too (as the server tells it).
+			await page.send("Page.reload")
+			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again")
+			await sleep(1000)
+			// (Its row found once the page has settled: the sidebar is drawn again as the workspace comes.)
+			await partyRow(page, "Bo Builder", "bo")
+			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread after a reload")
+		} catch (e) {
+			// (Bo's page too, to see what Bo saw.)
+			const shot = await bo.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
+			if (shot) writeFileSync(join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure-bo.png"), Buffer.from(shot.data, "base64"))
+			throw e
 		} finally {
 			await page.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
 		}
@@ -569,6 +621,34 @@ async function steps(page) {
 		page.healthy()
 		await page.click(".pbx-rec:not([hidden]), .pbx-record")
 		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message in the box")
+	})
+
+	await test(page, "the voice message's transcript is corrected in the box, before it is sent", async () => {
+		const chip = ".pbx-editor .pbx-chip[data-voice]"
+		await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "the voice message uploaded")
+		const id = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+		// Its transcript's button shows its menu; once the transcript is made, it says so, and may be typed into.
+		const said = ".pbx-preview .voice-said-text[data-editable]"
+		await page.click(`${chip} .pbx-voice-text`)
+		await page.until(`!!document.querySelector(${JSON.stringify(said)})`, "the transcript made, to correct", 30_000)
+		assert.equal(await page.eval(`document.querySelector(".voice-said-text").textContent`), HEARD)
+		// Pressed into, its words chosen and typed over, then Enter: it is kept.
+		await page.click(said)
+		await page.until(`document.activeElement === document.querySelector(${JSON.stringify(said)})`, "the transcript focused")
+		await page.eval(`(() => { const said = document.querySelector(${JSON.stringify(said)}); const range = document.createRange();
+			range.selectNodeContents(said); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) })()`)
+		const corrected = "Hello from a corrected transcript"
+		await page.send("Input.insertText", {text: corrected})
+		await page.key("Enter", "Enter", 13)
+		await page.until(`document.activeElement !== document.querySelector(${JSON.stringify(said)})`, "the correction done")
+		// The server keeps it, and the box shows it.
+		await page.until(
+			`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json()).then((a) => a.transcript === ${JSON.stringify(corrected)})`,
+			"the corrected transcript kept"
+		)
+		await page.until(`document.querySelector(".voice-said-text")?.textContent === ${JSON.stringify(corrected)}`, "the corrected transcript in its menu")
+		await page.click(`${chip} .pbx-voice-text`)
+		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "its menu closed")
 	})
 
 	// (Outside the message box: what the conversation shows.)

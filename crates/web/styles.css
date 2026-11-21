@@ -1182,7 +1182,10 @@
 		display: inline-flex;
 		gap: var(--space-1-5);
 		max-width: 100%;
+		/* Scrolled sideways only when its choices are wider than it; never up or down, even by the pixel its padding's
+		   thirds may round to, so a page's scroll goes on over it rather than stopping there. */
 		overflow-x: auto;
+		overflow-y: hidden;
 		overscroll-behavior-x: contain;
 		padding: var(--space-1-3);
 		border-radius: 9999px;
@@ -1455,6 +1458,14 @@
 	 * as an entry, on the top line too, level with the sidebar's, below a phone's notch. */
 	.main-head {
 		padding-top: calc(var(--top-edge) + var(--top-inset));
+	}
+
+	/* The header's buttons each keep a layer of their own, pressed or not. On an iPhone, a strip of full blur once
+	   showed under the header's last button, down to the blur's end, with a hard edge (Amon, 2026-11-21): the blur's
+	   layers drawn there without their gradient, most likely as WebKit redrew them when the button's layer came and
+	   went with its press (the :active scale). With the layers never changing, there is nothing to redraw. */
+	.main-head .btn {
+		will-change: transform;
 	}
 
 	.side-action {
@@ -2940,11 +2951,17 @@
 
 	/* A picture in a message's text stands as its miniature, as in the message box (`prompt.css`, `.pbx-shot`): taller
 	   than a line, as tall on every picture (less on a phone), as wide as the picture is, between three quarters of
-	   its height and twice it. */
+	   its height and twice it; at the left of its line, the text wrapping around it as in a document (the message
+	   holds it: `.message-body`). */
+	.message-body {
+		display: flow-root;
+	}
+
 	a.file-chip[data-image] {
-		--shot: 76px;
+		--shot: 96px;
+		float: left;
 		height: var(--shot);
-		margin: 0.15em 0.12em;
+		margin: 0.15em 0.6em 0.3em 0;
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
@@ -2954,7 +2971,7 @@
 
 	@media (max-width: 640px) {
 		a.file-chip[data-image] {
-			--shot: 56px;
+			--shot: 72px;
 		}
 	}
 
@@ -3038,9 +3055,9 @@
 		pointer-events: auto;
 	}
 
-	/* A voice message's whose transcript one may correct: its button can be reached. */
-	.file-preview[data-correctable] {
-		pointer-events: auto;
+	/* A voice message's, a menu, is as wide whether its transcript is long, short or not made yet. */
+	.file-preview:has(> .voice-said) {
+		width: min(288px, calc(100vw - var(--space-2)));
 	}
 
 	.file-preview-name {
@@ -3110,13 +3127,6 @@
 		pointer-events: auto;
 	}
 
-	/* (Followed by a button, "Correct it", its bottom stays inside the menu's padding.) */
-	.voice-said:not(:last-child) {
-		margin-bottom: 0;
-		border-bottom-left-radius: 0;
-		border-bottom-right-radius: 0;
-	}
-
 	.voice-said-scroll {
 		max-height: 14rem;
 		overflow-y: auto;
@@ -3136,6 +3146,13 @@
 
 	.voice-said-text.faint {
 		color: rgb(var(--faint));
+	}
+
+	/* Still in the box, it is corrected right there: pressed into, typed. */
+	.voice-said-text[data-editable] {
+		cursor: text;
+		caret-color: rgb(var(--accent));
+		outline: none;
 	}
 
 	.voice-said-blur {
@@ -3174,7 +3191,14 @@
 		font-size: 0.8125rem;
 		font-weight: 500;
 		line-height: 1.4;
+		white-space: nowrap;
 		pointer-events: none;
+	}
+
+	.voice-said-head > :first-child {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.voice-said-length {
@@ -4649,26 +4673,34 @@
 	 * File rows of the notes.
 	 * ------------------------------------------------------------------------------------------------------------- */
 
-	.row-hover {
-		display: none;
+	/* A row's one ⋯ button: on hover (or with the keyboard, or while its menu is open) with a mouse, always on a
+	 * touch screen. */
+	.row-menu {
+		display: inline-flex;
 	}
 
 	@media (hover: hover) {
-		.group:hover .row-hover,
-		.group:focus-within .row-hover {
-			display: inline-flex;
+		.row-menu {
+			visibility: hidden;
+		}
+
+		.group:hover .row-menu,
+		.group:focus-within .row-menu,
+		.row-menu[aria-expanded="true"] {
+			visibility: visible;
 			animation: appear var(--fast) var(--ease);
 		}
 	}
 
-	.row-more {
-		display: none;
+	/* Where what is dragged would go: the folder lit, or the whole tree for its top. */
+	.row-pill.drop-target {
+		background-color: rgb(var(--accent-soft));
+		box-shadow: inset 0 0 0 1px rgb(var(--accent) / 0.5);
 	}
 
-	@media (hover: none) {
-		.row-more {
-			display: inline-flex;
-		}
+	.drop-top {
+		box-shadow: inset 0 0 0 2px rgb(var(--accent) / 0.35);
+		border-radius: var(--radius);
 	}
 
 	.folder-chevron {
@@ -4680,13 +4712,6 @@
 
 	.folder-chevron.open {
 		transform: rotate(90deg);
-	}
-
-	.row-actions {
-		display: flex;
-		flex-wrap: wrap;
-		gap: var(--space-1-3);
-		padding: var(--space-1-5) var(--space) var(--space-1-2) var(--space-3);
 	}
 
 	/* ---------------------------------------------------------------------------------------------------------------

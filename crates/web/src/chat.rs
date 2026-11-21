@@ -955,6 +955,63 @@ fn glide_to_end(node: NodeRef) {
     }
 }
 
+/// How near its top, in heights of its own, a conversation loads the messages before the first shown: far enough
+/// ahead that they are there before the person reaches them.
+const OLDER_AHEAD_SCREENS: i32 = 2;
+
+/// Loads older messages in the background as the person scrolls up towards them, and at once while those shown leave
+/// little to scroll up through, with no button to press. What was in view stays in place as they come in above it (as
+/// far from the list's end as it was), whether or not the browser keeps it there itself. Returns what the list calls as
+/// it scrolls.
+fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
+    let element = move || list.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok());
+    // How far from its end the list stood when the page was asked for, and the first message shown then.
+    let held = create_signal(None::<(i32, Id)>);
+    let ahead = move || {
+        if !store.more_before.get_untracked() || store.loading_older.get_untracked() {
+            return;
+        }
+        let (Some(element), Some(first)) = (element(), store.messages.with_untracked(|m| m.first().map(|m| m.id))) else {
+            return;
+        };
+        if element.scroll_top() < element.client_height() * OLDER_AHEAD_SCREENS {
+            held.set(Some((element.scroll_height() - element.scroll_top(), first)));
+            store.load_older();
+        }
+    };
+    create_effect(move || {
+        let first = store.messages.with(|m| m.first().map(|m| m.id));
+        let Some((from_end, first_before)) = held.get_untracked() else { return };
+        if first.is_some_and(|f| f < first_before) {
+            held.set(None);
+            // Once the rows above are in the page (their effects ran with this change), before it is painted.
+            if let Some(element) = element() {
+                spawn_local(async move {
+                    element.set_scroll_top(element.scroll_height() - from_end);
+                });
+            }
+        }
+    });
+    create_effect(move || {
+        store.current.track();
+        held.set(None);
+    });
+    // Once a page is shown, at the opening as after one loaded: another, if the list still stands near its top.
+    create_effect(move || {
+        store.messages.with(Vec::len);
+        store.more_before.track();
+        store.loading_older.track();
+        let alive = create_signal(());
+        Timeout::new(200, move || {
+            if alive.is_alive() {
+                ahead();
+            }
+        })
+        .forget();
+    });
+    ahead
+}
+
 /// Keeps the others' live drafts in a place in view as they grow, unless the person scrolled up to read.
 fn follow_drafts(store: Store, channel_id: Id, thread_root: Option<Id>, list: NodeRef) {
     let size = create_selector(move || {
@@ -1309,12 +1366,14 @@ pub fn Conversation() -> View {
 
     // Keep the newest message in view as messages arrive, unless the person scrolled up to read; one's own message
     // just sent always glides into view, right above the emptied message box.
-    let last_count = create_signal(0usize);
+    // Older messages loaded above leave it where it stands: only a new last message counts.
+    let last_seen = create_signal((0usize, None::<Id>));
     create_effect(move || {
-        let count = store.messages.with(Vec::len);
-        let grew_at_end = count > last_count.get_untracked();
-        let opened = last_count.get_untracked() == 0;
-        last_count.set(count);
+        let (count, last) = store.messages.with(|m| (m.len(), m.last().map(|m| m.id)));
+        let (count_before, last_before) = last_seen.get_untracked();
+        let grew_at_end = count > count_before && last != last_before;
+        let opened = count_before == 0;
+        last_seen.set((count, last));
         let mine = store.messages.with(|m| m.last().is_some_and(|m| m.author_id == store.me_id()));
         if opened {
             scroll_to_end(list);
@@ -1326,7 +1385,7 @@ pub fn Conversation() -> View {
     });
     create_effect(move || {
         store.current.track();
-        last_count.set(0);
+        last_seen.set((0, None));
     });
 
     // Rebuilt only when another conversation opens, never when the space changes (someone joins, a channel is
@@ -1428,6 +1487,7 @@ fn conversation_body(
     let drafts_view = crate::drafts::live_bubbles(store, channel_id, None);
     follow_drafts(store, channel_id, None, list);
     hold_bottom(list);
+    let older_ahead = load_older_ahead(store, list);
     // Back from the files or the code, the conversation opens at its latest message, as it does at first.
     let mounted = create_signal(());
     on_mount(move || {
@@ -1445,19 +1505,9 @@ fn conversation_body(
             r#ref=list,
             class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
+            on:scroll=move |_| older_ahead(),
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
-                (if store.more_before.get() {
-                    view! {
-                        div(class="flex justify-center py-1") {
-                            button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| store.load_older()) {
-                                (tr("Load older messages"))
-                            }
-                        }
-                    }
-                } else {
-                    view! {}
-                })
                 (if laid_out.with(Vec::is_empty) {
                     let hint = hint.clone();
                     view! {

@@ -26,7 +26,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Device, Id, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, ToolUse, WritingTo,
+    Channel, ChannelKind, Device, Id, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, ToolUse, WritingTo,
 };
 
 use crate::{AppState, db::Db};
@@ -60,12 +60,14 @@ impl From<Device> for OpenOn {
     }
 }
 
-/// The other party of a direct conversation, and whether it is an agent: what decides the words for someone writing
-/// there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// The other party of a direct conversation, and whether it is an agent (and the writer one too: agents between
+/// themselves): what decides the words for someone writing there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Party {
     pub id: Id,
     pub agent: bool,
+    /// Both the writer and this party are agents.
+    pub agents: bool,
 }
 
 /// Where something a person does goes on, as the tracker needs it: who hears of it (the conversation's members), and
@@ -82,15 +84,17 @@ impl From<Arc<[Id]>> for Audience {
     }
 }
 
-/// In a direct conversation between `writer` and one other party, that party (and whether it is an agent); in the
-/// writer's notes to self, the writer. None in a channel, or for someone not in it.
+/// In a direct conversation between `writer` and one other party, that party (whether it is an agent, and whether the
+/// writer is one too); in the writer's notes to self, the writer. None in a channel, or for someone not in it.
 pub async fn other_party(db: &Db, channel: &Channel, writer: Id) -> Option<Party> {
     if own_notes(channel, writer) {
-        return Some(Party { id: writer, agent: false });
+        return Some(Party { id: writer, ..Party::default() });
     }
     let other = other_member(channel, writer)?;
-    let agent = crate::auth::user_by_id(db, other).await.ok().flatten()?.is_agent;
-    Some(Party { id: other, agent })
+    let is_agent = async |id| crate::auth::user_by_id(db, id).await.ok().flatten().map(|user| user.is_agent);
+    let agent = is_agent(other).await?;
+    let agents = agent && is_agent(writer).await.unwrap_or(false);
+    Some(Party { id: other, agent, agents })
 }
 
 /// Whether `channel` is `writer`'s notes to self: a direct conversation with no one else in it.
@@ -124,32 +128,35 @@ struct Doing {
 pub struct Status {
     /// The status, without `writing_to`.
     pub shown: PartyStatus,
-    /// While writing is what shows, the other party of each direct conversation they write in (in order, once each).
+    /// The other party of each direct conversation they do what shows in (write, record, attach; in order, once each).
     with: Vec<Party>,
 }
 
 impl Status {
-    /// The status as `viewer` sees it: while the party writes, to whom, in `viewer`'s terms, and never where.
+    /// The status as `viewer` sees it: while the party writes, records or attaches a file, for whom, in `viewer`'s
+    /// terms, and never where.
     pub fn seen_by(&self, viewer: Id) -> PartyStatus {
         let mut status = self.shown.clone();
-        if status.activity == Some(Activity::Typing) {
+        if status.activity.is_some() {
             status.writing_to = Some(writing_to(&self.with, viewer, self.shown.user_id));
         }
         status
     }
 }
 
-/// To whom `writer` writes, for `viewer`, from the other party of each direct conversation they write in: to the
-/// viewer, else to an agent (not the viewer) or to themselves (their notes: grinding too, for anyone else), else to
-/// others (a person who is not the viewer, or a channel). Where they write in several places, the first of these wins.
+/// For whom `writer` writes (records, attaches a file), for `viewer`, from the other party of each direct conversation
+/// they do it in: the viewer, else an agent (not the viewer) or themselves (their notes: grinding too, for anyone else),
+/// else, for an agent writing, another agent (huddling, `agents`), else others (a person who is not the viewer); in no
+/// direct conversation, a channel. Where they do it in several places, the first of these wins.
 pub fn writing_to(with: &[Party], viewer: Id, writer: Id) -> WritingTo {
     let each = with.iter().map(|party| match party {
         Party { id, .. } if *id == viewer => WritingTo::You,
+        Party { agents: true, .. } => WritingTo::Agents,
         Party { agent: true, .. } => WritingTo::Agent,
         Party { id, .. } if *id == writer => WritingTo::Agent,
         Party { .. } => WritingTo::Others,
     });
-    each.max().unwrap_or(WritingTo::Others)
+    each.max().unwrap_or(WritingTo::Channel)
 }
 
 /// What changed, for the server to tell (and to store).
@@ -498,10 +505,10 @@ impl Tracker {
             }
         }
         on.sort();
-        // While writing shows, with whom they write in direct conversations.
+        // With whom they do what shows (write, record, attach) in direct conversations.
         let mut with: Vec<Party> = Vec::new();
-        if activity == Some(Activity::Typing) {
-            let writing = self.doing.iter().filter(|(a, _)| a.user_id == user && a.activity == Activity::Typing);
+        if let Some(shown) = activity {
+            let writing = self.doing.iter().filter(|(a, _)| a.user_id == user && a.activity == shown);
             with = writing.filter_map(|(_, doing)| doing.with).collect();
             with.sort_unstable();
             with.dedup();
@@ -757,6 +764,8 @@ pub async fn start(state: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    use polybius_protocol::Activity;
+
     use super::*;
 
     const CY: Id = 1;
@@ -1239,11 +1248,16 @@ mod tests {
     }
 
     fn person(id: Id) -> Party {
-        Party { id, agent: false }
+        Party { id, ..Party::default() }
     }
 
     fn agent(id: Id) -> Party {
-        Party { id, agent: true }
+        Party { id, agent: true, agents: false }
+    }
+
+    /// An agent, written to by another agent.
+    fn fellow(id: Id) -> Party {
+        Party { id, agent: true, agents: true }
     }
 
     #[test]
@@ -1253,7 +1267,7 @@ mod tests {
         assert_eq!(writing_to(&[person(ADA)], BO, CY), WritingTo::Others);
         assert_eq!(writing_to(&[agent(AGENT)], ADA, CY), WritingTo::Agent);
         // In a channel (no other party).
-        assert_eq!(writing_to(&[], ADA, CY), WritingTo::Others);
+        assert_eq!(writing_to(&[], ADA, CY), WritingTo::Channel);
         // An agent looking, written to.
         assert_eq!(writing_to(&[agent(AGENT)], AGENT, CY), WritingTo::You);
         assert_eq!(writing_to(&[person(ADA)], AGENT, CY), WritingTo::Others);
@@ -1268,6 +1282,10 @@ mod tests {
         assert_eq!(writing_to(&[person(CY)], ADA, CY), WritingTo::Agent);
         assert_eq!(writing_to(&[person(CY)], AGENT, CY), WritingTo::Agent);
         assert_eq!(writing_to(&[person(CY)], CY, CY), WritingTo::You);
+        // An agent writing to another agent: huddling for everyone else, written to for that agent.
+        assert_eq!(writing_to(&[fellow(ROBOT)], ADA, AGENT), WritingTo::Agents);
+        assert_eq!(writing_to(&[fellow(ROBOT)], ROBOT, AGENT), WritingTo::You);
+        assert_eq!(writing_to(&[person(ADA), fellow(ROBOT)], ADA, AGENT), WritingTo::You);
     }
 
     fn conversation(kind: &str, members: &[Id]) -> Channel {
@@ -1320,27 +1338,40 @@ mod tests {
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
 
-        // In a channel only: to others, for all.
+        // In a channel only: a channel, for all.
         writes(&mut tracker, CY, 10, None, false);
         writes(&mut tracker, CY, 11, None, false);
         let changes = writes(&mut tracker, CY, 12, None, true);
         for viewer in [ADA, AGENT, BO] {
-            assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Others));
+            assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Channel));
         }
-        // Recording somewhere shows before writing, which then says nothing of to whom.
+        // Recording somewhere shows before writing, and says for whom it records, not to whom he writes: here, in a
+        // channel.
         writes(&mut tracker, CY, 10, Some(person(ADA)), true);
         let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 13) };
         tracker.activity(recording, true, members(), 1_000);
         assert_eq!(tracker.status(CY, ADA, 1_000).activity, Some(Activity::Recording));
-        assert_eq!(words(&tracker, CY, ADA), None);
+        assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::Channel));
+        // Recording for an agent, or attaching a file for it: for an agent, as writing to it.
+        tracker.activity(recording, false, members(), 1_000);
+        let for_agent = Audience { members: Arc::from(vec![CY, AGENT]), with: Some(agent(AGENT)) };
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 11) };
+        tracker.activity(recording, true, for_agent.clone(), 1_000);
+        assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
+        assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
+        tracker.activity(recording, false, for_agent.clone(), 1_000);
+        let attaching = PlaceActivity { activity: Activity::Attaching, ..typing(CY, 11) };
+        tracker.activity(attaching, true, for_agent, 1_000);
+        assert_eq!(tracker.status(CY, BO, 1_000).activity, Some(Activity::Attaching));
+        assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
     }
 
     #[test]
     fn an_agent_writes_through_its_draft_like_anyone() {
         let mut tracker = Tracker::default();
-        // To another agent: grinding for people, written to for that agent.
-        writes(&mut tracker, AGENT, 20, Some(agent(ROBOT)), true);
-        assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::Agent));
+        // To another agent: huddling for people, written to for that agent.
+        writes(&mut tracker, AGENT, 20, Some(fellow(ROBOT)), true);
+        assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::Agents));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::You));
         // To Cy instead: written to for him, to others for Ada and the other agent.
         writes(&mut tracker, AGENT, 20, None, false);
