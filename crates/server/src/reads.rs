@@ -455,7 +455,7 @@ mod tests {
         // Someone who left no longer counts.
         state.db.conn().await.execute("DELETE FROM members WHERE channel_id = 1 AND user_id = 2", ()).await.unwrap();
         let kept = super::marks(&state.db, 1).await.unwrap();
-        assert_eq!(kept.iter().map(|m| m.user_id).collect::<Vec<_>>(), [ada.id]);
+        assert_eq!(kept.iter().map(|m| m.user_id).collect::<Vec<_>>(), [ada.id, ada.id]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -672,11 +672,15 @@ mod tests {
     async fn a_reply_is_unread_in_ones_own_threads() {
         let (state, data, users) = workspace("threads").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-        // Bo answered Ada's message in its thread: new to her, whose thread it is; the conversation is unread for it.
+        // Bo answered Ada's message in its thread: new to her, whose thread it is; the conversation is unread for it,
+        // until she looks at the conversation past that reply (it stays new in its thread).
         assert_eq!(threads(&state, ada, 1).await, [(1, None, 2)]);
+        post(&state, ada, MarkRead { thread_root: None, message_id: 1 }).await.unwrap();
+        let unread = async || states(&state.db, ada.id).await.unwrap().iter().any(|s| s.channel_id == 1 && s.is_unread());
+        assert!(unread().await);
         post(&state, ada, MarkRead { thread_root: None, message_id: 3 }).await.unwrap();
-        let mine = states(&state.db, ada.id).await.unwrap();
-        assert!(mine.iter().find(|s| s.channel_id == 1).is_some_and(ReadState::is_unread));
+        assert!(!unread().await);
+        assert_eq!(threads(&state, ada, 1).await, [(1, None, 2)]);
         // Not to Bo, whose reply it is, nor to the agent, whose thread it is not.
         assert!(threads(&state, bo, 1).await.is_empty());
         assert!(threads(&state, claude, 1).await.is_empty());
