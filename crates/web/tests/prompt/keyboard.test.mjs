@@ -142,9 +142,10 @@ test("Shift and delete sit above the sections' keys, in the corners of a bottom 
 			const third = rows[3]
 			assert.equal(third[0].kind, "shift", `${layout} ${layer}`)
 			assert.equal(third.at(-1).kind, "backspace", `${layout} ${layer}`)
-			assert.equal(kinds(rows[4]), "layer char space return layer", `${layout} ${layer}`)
+			assert.equal(kinds(rows[4]), "layer char char space return layer", `${layout} ${layer}`)
 			assert.equal(rows[4][0].to, "symbols")
-			assert.equal(rows[4][4].to, "emoji")
+			assert.deepEqual([rows[4][1].char, rows[4][2].char], [",", "."], `${layout} ${layer}: a comma beside the full stop`)
+			assert.equal(rows[4][5].to, "emoji")
 			// Every character's key is the same size.
 			for (const row of rows) for (const key of row.filter((k) => k.kind === "char")) assert.equal(key.w - (key.lead || 0) - (key.trail || 0), 1)
 		}
