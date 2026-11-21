@@ -30,11 +30,17 @@ fn forget_invite() {
     }
 }
 
+/// How a field's words start: a name's with capitals, the rest as typed.
+fn capitals(autocomplete: &str) -> &'static str {
+    if autocomplete == "name" { "words" } else { "off" }
+}
+
+/// A field, typed with Polybius's own keyboard on a phone (`data-own-keyboard`, `public/prompt/keyboard.js`).
 fn field(label: &'static str, kind: &'static str, value: Signal<String>, autocomplete: &'static str) -> View {
     view! {
         label(class="block") {
             span(class="label") { (label) }
-            input(class="field", r#type=kind, autocomplete=autocomplete, autocapitalize="off", bind:value=value)
+            input(class="field", r#type=kind, autocomplete=autocomplete, autocapitalize=capitals(autocomplete), data-own-keyboard="", bind:value=value)
         }
     }
 }
@@ -50,7 +56,15 @@ fn field_or(
     view! {
         label(class="block") {
             span(class="label") { (label) }
-            input(class="field", r#type=kind, autocomplete=autocomplete, autocapitalize="off", placeholder=placeholder, bind:value=value)
+            input(
+                class="field",
+                r#type=kind,
+                autocomplete=autocomplete,
+                autocapitalize=capitals(autocomplete),
+                placeholder=placeholder,
+                data-own-keyboard="",
+                bind:value=value,
+            )
         }
     }
 }
@@ -269,7 +283,8 @@ pub fn Welcome() -> View {
     };
 
     view! {
-        div(class="app-root flex overflow-y-auto p-[var(--space)]") {
+        // (Room under the form for Polybius's own keyboard on a phone, keyboard.css.)
+        div(class="app-root flex overflow-y-auto p-[var(--space)]", data-keyboard-room="") {
             // Centred by its own margins, so a form taller than the screen (a small phone, the keyboard up) scrolls
             // from its top rather than losing it above the screen.
             form(class="glass pane spawn m-auto w-full max-w-sm space-y-2 p-2 sm:p-3", on:submit=submit) {

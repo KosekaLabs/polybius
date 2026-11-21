@@ -278,6 +278,27 @@
 	background-color: var(--hover);
 }
 
+/* A page whose fields type with the keyboard (`data-keyboard-room`: the sign-up and sign-in pages) leaves room for it
+   under its content as it rises, at its pace, so that every field can scroll above it, and a field scrolled into view
+   stops above it. */
+[data-keyboard-room] {
+	transition: padding-bottom var(--keyboard-slide, 0.28s) var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+:root.own-keyboard [data-keyboard-room] {
+	scroll-padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
+}
+
+:root.own-keyboard-up [data-keyboard-room] {
+	padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
+}
+
+@media (prefers-reduced-motion: reduce) {
+	[data-keyboard-room] {
+		transition: none;
+	}
+}
+
 /* An empty place at the end of the emoji's strip (an odd count). */
 .pkb-key[data-kind="blank"] .pkb-face {
 	visibility: hidden;

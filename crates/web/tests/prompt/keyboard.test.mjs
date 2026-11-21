@@ -347,6 +347,16 @@ function phone() {
 		},
 		URL,
 		Promise,
+		Event: class {
+			constructor(type, init = {}) {
+				Object.assign(this, init, {type})
+			}
+		},
+		KeyboardEvent: class {
+			constructor(type, init = {}) {
+				Object.assign(this, init, {type})
+			}
+		},
 		console,
 	})
 	vm.runInContext(source, context, {filename: file})
@@ -891,6 +901,109 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 		fakeDocument.elementFromPoint = () => null
 		hooks.blur = () => {}
 	}
+})
+
+// A field of a page that asks for the keyboard (an input, as the sign-up page's), with its caret.
+function field({type = "text", capitals = "off"} = {}) {
+	const input = new FakeElement("input")
+	input.type = type
+	input.value = ""
+	input.selectionStart = 0
+	input.selectionEnd = 0
+	input.readOnly = false
+	input.disabled = false
+	input.setAttribute("data-own-keyboard", "")
+	input.setAttribute("autocapitalize", capitals)
+	const heard = []
+	input.dispatchEvent = (event) => {
+		heard.push(event.type)
+		return true
+	}
+	input.setRangeText = (text, start, end) => {
+		input.value = input.value.slice(0, start) + text + input.value.slice(end)
+		input.selectionStart = input.selectionEnd = start + text.length
+	}
+	input.setSelectionRange = (start, end) => {
+		input.selectionStart = start
+		input.selectionEnd = end
+	}
+	const sent = []
+	input.form = {requestSubmit: () => sent.push(true)}
+	input.blur = () => {
+		if (fakeDocument.activeElement === input) fakeDocument.activeElement = null
+		fakeDocument.dispatch("focusout", {target: input})
+	}
+	input.focus = () => {
+		fakeDocument.activeElement = input
+		fakeDocument.dispatch("focusin", {target: input})
+	}
+	return {input, heard, sent}
+}
+
+test("a page's field that asks for it types with it: no capital by itself where it starts none, new line sends its form", () => {
+	const {input, heard, sent} = field()
+	fakeDocument.activeElement = input
+	fakeDocument.dispatch("focusout", {target: editor})
+	fakeDocument.dispatch("focusin", {target: input})
+	flush()
+	assert.equal(input.getAttribute("inputmode"), "none", "the system's keyboard asked for none")
+	assert.equal(panel.hidden, false, "the keyboard is up")
+	assert.equal(keys.dataset.layer, "letters")
+	assert.equal(keys.querySelector('.pkb-key[data-kind="shift"]').dataset.state, "off", "a username starts with no capital")
+	for (const letter of "ada") tap(letter)
+	tap("Space")
+	tap("Space")
+	assert.equal(input.value, "ada  ", "no sentence's end from two spaces")
+	tap("Delete")
+	tap("Delete")
+	assert.equal(input.value, "ada")
+	assert.equal(heard.filter((type) => type === "input").length, 7, "the page told of each change")
+	tap("New line")
+	assert.ok(heard.includes("keydown"), "Enter pressed, for the page to take")
+	assert.equal(sent.length, 1, "its form sent")
+	// A name's field starts with a capital.
+	const name = field({capitals: "words"})
+	name.input.focus()
+	flush()
+	assert.equal(keys.querySelector('.pkb-key[data-kind="shift"]').dataset.state, "once")
+	tap("B")
+	tap("o")
+	assert.equal(name.input.value, "Bo")
+	// The box again: it types there.
+	fakeDocument.activeElement = editor
+	fakeDocument.dispatch("focusout", {target: name.input})
+	keyboard.show(hooks)
+	flush()
+	const before = state.text
+	tap(keyOf("x") ? "x" : "X")
+	assert.equal(state.text.toLowerCase(), `${before}x`.toLowerCase())
+	assert.equal(name.input.value, "Bo")
+	tap("Delete")
+})
+
+test("a field's delete takes a whole emoji, and a field with no caret of its own is written whole", () => {
+	const {input} = field()
+	input.focus()
+	flush()
+	input.value = "hi 👍🏽"
+	input.selectionStart = input.selectionEnd = input.value.length
+	tap("Delete")
+	assert.equal(input.value, "hi ")
+	// An address field keeps no caret (the browser refuses it): what is typed goes at its end.
+	const address = field({type: "email"})
+	address.input.setRangeText = () => {
+		throw new Error("InvalidStateError")
+	}
+	address.input.selectionStart = address.input.selectionEnd = null
+	address.input.focus()
+	flush()
+	tap("a")
+	tap("b")
+	assert.equal(address.input.value, "ab")
+	fakeDocument.activeElement = editor
+	fakeDocument.dispatch("focusout", {target: address.input})
+	keyboard.show(hooks)
+	flush()
 })
 
 test("it goes when the box loses the focus, and gives the app its room back", () => {
