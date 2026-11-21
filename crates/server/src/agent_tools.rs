@@ -60,6 +60,7 @@ mod history;
 mod lookups;
 mod sessions;
 mod terminal_read;
+mod voice;
 
 #[cfg(test)]
 pub use browsing::TOOLS as BROWSER_TOOLS;
@@ -472,7 +473,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          `session` how long your session has left and how many subagents run, `sessions` your other sessions under way \
          and their subagents (`tell` sends a message into one, waking it if idle), `unmerged` your work not on a main \
          branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
-         message, and when, and `requests` your requests and what became of them (approved, denied or still \
+         message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
+         looks cut short), and `requests` your requests and what became of them (approved, denied or still \
          waiting).{terminal}"
     )
 }
@@ -578,6 +580,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
+        "transcribe" => voice::transcribe(state, caller, arguments).await,
         "job" => crate::agent_jobs::job(state, caller, calls, arguments).await,
         "jobs" => crate::agent_jobs::jobs(state, caller, arguments).await,
         "watch" => crate::agent_jobs::watch(state, caller, calls, arguments).await,
@@ -1685,6 +1688,24 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "transcribe",
+            "description": "A message's voice recordings transcribed again by the server's model, in the language you \
+                name (`fr`), else in the one the model hears, saying which: a recording taken for another language is \
+                translated or cut short (a transcript far too short for its length), and this gives what was said. \
+                Each with the transcript the message keeps; the message is not changed (its sender corrects their own). \
+                Only a message the person you work for can see too; a few seconds of the server's processor per \
+                recording.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "integer", "description": "The message's id." },
+                    "language": { "type": "string", "description": "Its language, as Whisper names it (`en`, `fr`, \
+                        `nl`…), if you know it; else the model's guess." },
+                },
+                "required": ["message"],
+            },
+        },
+        {
             "name": "requests",
             "description": "Your requests and what became of them, newest first: what you asked to do as you worked (a \
                 command, a file, a plan…), your proposals for the workspace's AGENTS.md, your reads of a terminal, and \
@@ -2014,6 +2035,7 @@ pub(crate) mod tests {
                 "commits",
                 "notices",
                 "edits",
+                "transcribe",
                 "requests",
                 "time",
                 "location",
@@ -2042,12 +2064,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[44..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[45..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[47..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[48..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -2066,9 +2088,9 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][46]["inputSchema"]["required"], json!(["command"]));
-        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["command", "for"]));
-        assert_eq!(listed["tools"][29]["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(with["tools"][47]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(listed["tools"][28]["inputSchema"]["required"], json!(["command", "for"]));
+        assert_eq!(listed["tools"][30]["inputSchema"]["required"], json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to", "path"]));
@@ -2076,6 +2098,7 @@ pub(crate) mod tests {
         assert_eq!(listed["tools"][4]["inputSchema"]["required"], json!(["to", "text"]));
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["text"]));
+        assert_eq!(listed["tools"][24]["inputSchema"]["required"], json!(["message"]));
         let (name, config) = server_with(false, Offered::Workspace);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
