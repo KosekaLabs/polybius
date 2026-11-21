@@ -50,6 +50,8 @@ const DAILY: i64 = 24 * 60 * 60 * 1000;
 /// (said only while backups still go there: a folder chosen since makes it moot).
 static RUNNING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 static PROBLEM: LazyLock<Mutex<Option<(PathBuf, String)>>> = LazyLock::new(|| Mutex::new(None));
+/// Whether the day's backups fail, since the last that worked: the admins are told once of a run of failures.
+static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a backup says of itself (`backup.json` in it).
 #[derive(Serialize, Deserialize)]
@@ -325,6 +327,9 @@ pub async fn make(state: &AppState, folder: &FsPath) -> ApiResult<Backup> {
     let made = make_now(state, folder).await;
     *PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
         made.as_ref().err().map(|e| (folder.to_owned(), format!("{e}")));
+    if made.is_ok() {
+        FAILING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     made
 }
 
@@ -338,8 +343,25 @@ async fn if_due(state: &AppState) -> bool {
     }
     if let Err(e) = make(state, &folder).await {
         tracing::error!("The day's backup could not be made: {e:?}");
+        if !FAILING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            alert_admins(state, e).await;
+        }
     }
     true
+}
+
+/// Tells the admins' devices that the day's backup failed, and why (once a run of failures: on the first).
+async fn alert_admins(state: &AppState, problem: ApiError) {
+    let Ok(admins) = crate::access::admins(&state.db).await else { return };
+    let people = admins.iter().filter(|a| !a.is_agent).map(|a| a.id).collect();
+    let problem = problem.words();
+    crate::push::alert(state, people, move |language| {
+        serde_json::json!({
+            "title": words("The day's backup failed").render(language),
+            "body": problem.render(language),
+            "tag": "backup",
+        })
+    });
 }
 
 /// Makes the backup; what it wrote goes if it fails.

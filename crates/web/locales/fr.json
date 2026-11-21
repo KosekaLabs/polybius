@@ -100,6 +100,7 @@
 	"Accept edits": "Accepter les modifications",
 	"Add a provider": "Ajouter un fournisseur",
 	"Add it to the repository with write access: on GitHub, Settings, Deploy keys, Add deploy key, Allow write access.": "Ajoutez-la au dépôt avec l’accès en écriture : sur GitHub, Settings, Deploy keys, Add deploy key, Allow write access.",
+	"The day's backup failed": "La sauvegarde du jour a échoué",
 	"add or change the model providers every workspace shares": "ajouter ou modifier les fournisseurs de modèles que partagent tous les espaces de travail",
 	"add or change the workspace's model providers": "ajouter ou modifier les fournisseurs de modèles de l’espace de travail",
 	"Adding…": "Ajout…",
