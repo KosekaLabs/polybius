@@ -224,6 +224,12 @@ class Page {
 		await this.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
 	}
 
+	// The mouse moved over the middle of the element `selector`, pressing nothing (a message shows its tools so).
+	async hover(selector) {
+		const box = await this.still(selector)
+		await this.send("Input.dispatchMouseEvent", {type: "mouseMoved", x: box.x, y: box.y})
+	}
+
 	// The middle of the element `selector`, on the page.
 	async middle(selector) {
 		return this.until(
@@ -369,6 +375,58 @@ async function steps(page) {
 				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hello from the browser test")`,
 			"the message in the conversation"
 		)
+	})
+
+	// (The message whose words are `words` in the conversation, not in a thread, tagged `name`.)
+	const message = (words, name) =>
+		page.until(
+			`(() => { const m = [...document.querySelectorAll(".msg")].filter((m) => !m.closest(".thread-pane"))
+				.find((m) => m.querySelector(".message-body")?.textContent.trim() === ${JSON.stringify(words)});
+				if (!m) return null; m.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
+			`the message "${words}"`
+		)
+
+	await test(page, "a message is edited, and says it was", async () => {
+		await message("Hello from the browser test", "hello")
+		await page.hover('[data-e2e="hello"] .message-body')
+		await page.click('[data-e2e="hello"] button[aria-label="Edit"]')
+		await page.until(`!!document.querySelector('[data-e2e="hello"] .pbx-editor')`, "the message's own box")
+		await page.click('[data-e2e="hello"] .pbx-editor')
+		// (Its words chosen whole, and written over.)
+		await page.eval(`(() => { const e = document.querySelector('[data-e2e="hello"] .pbx-editor'); e.focus();
+			const range = document.createRange(); range.selectNodeContents(e); const s = getSelection(); s.removeAllRanges(); s.addRange(range) })()`)
+		await page.send("Input.insertText", {text: "Hello, edited in the browser test"})
+		await page.until(`document.querySelector('[data-e2e="hello"] .pbx-editor').textContent.includes("edited in the browser")`, "the new words in its box")
+		await page.key("Enter", "Enter", 13)
+		await page.until(
+			`(() => { const m = document.querySelector('[data-e2e="hello"]'); return m && !m.querySelector(".pbx") &&
+				m.querySelector(".message-body")?.textContent.trim() === "Hello, edited in the browser test" && !!m.querySelector(".msg-edited") })()`,
+			"the message with its new words, marked edited"
+		)
+		// Kept on the server.
+		await page.until(
+			`fetch("/api/channels/${channelId}/messages").then((r) => r.ok ? r.text() : "").then((t) => t.includes("Hello, edited in the browser test"))`,
+			"the edit kept on the server"
+		)
+	})
+
+	await test(page, "a thread is opened on a message, and a reply sent in it", async () => {
+		await message("Hello, edited in the browser test", "root")
+		await page.hover('[data-e2e="root"] .message-body')
+		await page.click('[data-e2e="root"] button[aria-label="Reply in a thread"]')
+		await page.until(`!!document.querySelector(".thread-pane .pbx-editor")`, "the thread, with its box")
+		await page.click(".thread-pane .pbx-editor")
+		await page.send("Input.insertText", {text: "A reply in the thread"})
+		await page.until(`document.querySelector(".thread-pane .pbx-editor").textContent.includes("A reply")`, "the words in the thread's box")
+		await page.key("Enter", "Enter", 13)
+		await page.until(
+			`[...document.querySelectorAll(".thread-pane .message-body")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "A reply in the thread")`,
+			"the reply in the thread"
+		)
+		// The conversation counts it under its message, and the thread closes.
+		await page.until(`/1 reply/.test(document.querySelector('[data-e2e="root"] .thread-count')?.textContent || "")`, "\"1 reply\" under the message")
+		await page.click('.thread-pane button[aria-label="Close the thread"]')
+		await page.until(`!document.querySelector(".thread-pane")`, "the thread closed")
 	})
 
 	await test(page, "the record button records a voice message, and stops it", async () => {
