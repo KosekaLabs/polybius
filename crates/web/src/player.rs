@@ -645,7 +645,7 @@ impl Player {
     }
 
     /// Stops the voice message `attachment` if the player holds it, keeping no place: it is gone.
-    fn let_go(self, attachment: Id) {
+    pub fn let_go(self, attachment: Id) {
         if !self.holds_untracked(attachment) {
             return;
         }
