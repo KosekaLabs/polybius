@@ -1,9 +1,9 @@
 //! How voice messages are transcribed, in the settings (the admins): the speech-to-text model the server runs (Whisper:
-//! off, tiny, base or small), with what it stands at (downloading, on the disk, in memory) and the last problem; and the
-//! graphics card: whether it may be used, the file whose presence keeps it off the card, and where the last voice
-//! message was transcribed. Saved at once; while a model downloads, its progress is read again every two seconds.
+//! off, tiny, base or small), with what it stands at (downloading, on the disk, in memory) and the last problem; and where
+//! voice messages are transcribed (a graphics card or the processor, as the server's command line set it) and where the
+//! last one was. Saved at once; while a model downloads, its progress is read again every two seconds.
 
-use polybius_protocol::{CardUse, SpeechModel, Transcription, TranscriptionCard};
+use polybius_protocol::{CardMode, CardUse, SpeechModel, Transcription, TranscriptionCard};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -57,7 +57,7 @@ fn card_words(card: &TranscriptionCard) -> String {
         None => tr("No voice message has been transcribed since the server started.").to_owned(),
         Some(CardUse::Card) => tr("The last voice message was transcribed on the graphics card.").to_owned(),
         Some(CardUse::Off) => {
-            tr("The last voice message was transcribed on the processor: the graphics card is off.").to_owned()
+            tr("The last voice message was transcribed on the processor, as the server chose.").to_owned()
         }
         Some(CardUse::Busy) => {
             tr("The last voice message was transcribed on the processor: the busy file was there.").to_owned()
@@ -121,79 +121,27 @@ pub fn transcription_card(store: Store) -> View {
             }
         });
     };
-    // The graphics card's choices, saved as they change (the model sent as it is).
-    let set_card = move |change: &dyn Fn(&mut TranscriptionCard)| {
-        let Some(before) = info.get_clone_untracked() else { return };
-        let Some(mut card) = before.card.clone() else { return };
-        change(&mut card);
-        if before.card.as_ref() == Some(&card) {
-            return;
-        }
-        info.set(Some(Transcription { card: Some(card.clone()), ..before.clone() }));
-        let form = Transcription { model: before.model, card: Some(card), ..Transcription::default() };
-        spawn_local(async move {
-            match api::put::<Transcription>("/api/transcription", &form).await {
-                Ok(got) if info.is_alive() => info.set(Some(got)),
-                Ok(_) => {}
-                Err(e) => {
-                    store.fail(e);
-                    if info.is_alive() {
-                        info.set(Some(before));
-                    }
-                }
-            }
-        });
-    };
-    let busy_file = create_signal(String::new());
-    create_effect(move || {
-        if let Some(file) = info.with(|i| i.as_ref().and_then(|i| i.card.as_ref()).map(|c| c.busy_file.clone())) {
-            busy_file.set(file);
-        }
-    });
-    let save_busy_file = move || {
-        let file = busy_file.get_clone_untracked().trim().to_owned();
-        set_card(&|card| card.busy_file.clone_from(&file));
-    };
+    // Where voice messages go, as the server's command line set it: said, not chosen here.
     let card_rows = move || {
         let Some(card) = info.with(|i| i.as_ref().and_then(|i| i.card.clone())) else { return view! {} };
-        if !card.built {
-            return view! { p(class="text-sm text-muted") { (card_words(&card)) } };
-        }
-        let switch = crate::ui::switch(
-            move || info.with(|i| i.as_ref().and_then(|i| i.card.as_ref()).is_some_and(|c| c.on)),
-            move |on| set_card(&|card| card.on = on),
-            tr("Use the graphics card"),
-        );
-        view! {
-            ul(class="divide-y divide-border") {
-                li(class="setting-row py-1/2") {
-                    span {
-                        span(class="block") { (tr("Use the graphics card")) }
-                        span(class="block text-xs text-faint") {
-                            (tr("Many times faster. Each voice message takes it only while it is transcribed, and only when the model leaves 1.2 GB free beside it; else the processor does."))
-                        }
-                    }
-                    (switch)
-                }
-                li(class="py-1/2 space-y-1/2") {
-                    span {
-                        span(class="block") { (tr("Busy file")) }
-                        span(class="block text-xs text-faint") {
-                            (tr("A path on the server: while this file is there, voice messages stay off the graphics card (a training's marker, say). If it names a process (a line `pid` and its number), it counts only while that process runs."))
-                        }
-                    }
-                    input(
-                        class="field font-mono text-sm",
-                        aria-label=tr("Busy file"),
-                        placeholder=tr("None"),
-                        autocapitalize="off",
-                        autocomplete="off",
-                        bind:value=busy_file,
-                        on:change=move |_| save_busy_file(),
-                    )
-                }
+        let mode = if !card.built {
+            tr("The processor only: this Polybius was built without CUDA.")
+        } else {
+            match card.mode {
+                CardMode::Auto => tr("A graphics card when one has room for the model, else the processor."),
+                CardMode::Card => tr("A graphics card, whatever its room."),
+                CardMode::Processor => tr("The processor."),
             }
-            p(class="text-sm text-muted") { (card_words(&card)) }
+        };
+        let busy =
+            if card.busy_file.is_empty() { String::new() } else { trf("Not while {path} is there.", &[("path", &card.busy_file)]) };
+        let last = if card.built { card_words(&card) } else { String::new() };
+        view! {
+            div(class="space-y-1/2 text-sm text-muted") {
+                p { (tr("Where voice messages are transcribed:")) " " (mode) " " (busy) }
+                p { (last) }
+                p(class="hint") { (tr("Set on the server: polybius transcription device auto|card|processor.")) }
+            }
         }
     };
     let options = SpeechModel::ALL.into_iter().map(|m| (m, model_name(m).to_owned())).collect::<Vec<_>>();

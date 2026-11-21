@@ -51,6 +51,11 @@ Commands:
   backups keep N               Sets how many backups are kept.
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
                                set aside in the workspace's folder first.
+  transcription                Says where voice messages are transcribed (a graphics card or the processor), the
+                               server's cards and their free memory, and the busy file.
+  transcription device MODE    auto (the default: a card when one has room, else the processor), card or processor.
+  transcription busy-file PATH|none
+                               While PATH is there (a training's marker, say), voice messages stay off the cards.
   builds                       Lists the build folders Polybius cleans (the agent's and the updates'), what they
                                hold, and the last clean.
   builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's
@@ -763,6 +768,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::r
         }
         ("layout", ["undo"]) => Err("Stop the server first (`systemctl --user stop polybius`), then undo the move.".into()),
         ("layout", ["cleanup"]) => crate::layout::migrate::cleanup(&state.layout),
+        ("transcription", rest) => crate::transcribe::command(state, rest).await,
         ("builds", []) => crate::builds::described(state).await.map_err(said),
         ("builds", ["clean"]) => {
             crate::builds::clean(state, true, false).await.map(|r| crate::builds::report_in_words(&r)).map_err(|r| r.said())

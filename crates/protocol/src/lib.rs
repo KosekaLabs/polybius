@@ -828,26 +828,51 @@ pub struct Transcription {
     pub problem: Option<String>,
     #[serde(default)]
     pub command: bool,
-    /// The graphics card: what the admins chose for it (taken when given), and where the last voice message was
-    /// transcribed. None in a `PUT` that only chooses the model.
+    /// The graphics cards: what the command line chose, and where the last voice message was transcribed. Not taken
+    /// from a `PUT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<TranscriptionCard>,
 }
 
-/// Transcription on the server's graphics card (`Transcription::card`): whether this server's Polybius can (built
-/// with CUDA, the `cuda` feature), whether the admins let it (`on`), the file whose presence keeps it off the card
-/// (`busy_file`: a path on the server, such as a training's marker; empty for none), and where the last voice message
-/// was transcribed. Only `on` and `busy_file` are taken.
+/// Transcription on the server's graphics cards (`Transcription::card`), as the server's command line set it (`polybius
+/// transcription`): whether this server's Polybius can (built with CUDA, the `cuda` feature), where voice messages go
+/// (`mode`), the file whose presence keeps them off the cards (`busy_file`: a path on the server, empty for none), and
+/// where the last one was transcribed. Read only: nothing of it is taken from a `PUT`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptionCard {
     #[serde(default)]
     pub built: bool,
     #[serde(default)]
-    pub on: bool,
+    pub mode: CardMode,
     #[serde(default)]
     pub busy_file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<CardUse>,
+}
+
+/// Where voice messages are transcribed: on a graphics card when one has room (`auto`, the default), on a card
+/// whatever its room, or on the processor alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardMode {
+    #[default]
+    Auto,
+    Card,
+    Processor,
+}
+
+impl CardMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            CardMode::Auto => "auto",
+            CardMode::Card => "card",
+            CardMode::Processor => "processor",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [CardMode::Auto, CardMode::Card, CardMode::Processor].into_iter().find(|m| m.name() == name.trim())
+    }
 }
 
 /// Where a voice message was transcribed: on the card, or on the processor, and why not on the card.
@@ -855,7 +880,7 @@ pub struct TranscriptionCard {
 #[serde(rename_all = "snake_case", tag = "on")]
 pub enum CardUse {
     Card,
-    /// The admins turned the card off, or this Polybius was built without CUDA.
+    /// The command line chose the processor, or this Polybius was built without CUDA.
     Off,
     /// The busy file was there (a training timing itself, say).
     Busy,

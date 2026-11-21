@@ -25,7 +25,7 @@ use candle_transformers::models::whisper::{self as m, Config};
 use polybius_protocol::{SpeechModel, Transcription, access::Act};
 
 mod card;
-pub use card::worker;
+pub use card::{command, worker};
 
 use crate::{
     AppState,
@@ -234,8 +234,8 @@ fn let_go() {
 /// What the admins see: the model chosen, those downloaded, the one in memory, a download, the last problem.
 async fn overview(state: &AppState) -> Transcription {
     let (models, model) = (state.layout.models(), chosen(state).await);
-    let (on, busy_file) = card::chosen(state).await;
-    let card = polybius_protocol::TranscriptionCard { built: card::BUILT, on, busy_file, last: card::last() };
+    let (mode, busy_file) = card::chosen(state).await;
+    let card = polybius_protocol::TranscriptionCard { built: card::BUILT, mode, busy_file, last: card::last() };
     let status = status();
     Transcription {
         model,
@@ -263,9 +263,6 @@ pub async fn edit(
 ) -> ApiResult<Json<Transcription>> {
     crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
     set_setting(&state.accounts, SETTING, Some(form.model.name())).await?;
-    if let Some(card) = &form.card {
-        card::choose(&state, card.on, &card.busy_file).await?;
-    }
     tracing::info!("{} chose the speech-to-text model {}", me.username, form.model.name());
     status().problem = None;
     let_go_unless(form.model);
