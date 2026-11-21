@@ -2120,9 +2120,11 @@ function suggestNow() {
 		pill.setAttribute("data-new", "")
 	})
 	box.el.setAttribute("data-shown", "")
-	// The ghost: the rest of the best word, after the caret, where nothing follows it on its line.
+	// The ghost: the rest of the best word, after the caret, where nothing follows it on its line; none where the word
+	// changes what was typed ("cest" for "c’est": the pills alone show it).
 	const best = found.words[0]
-	const ghost = !after || /^\s/u.test(after) ? best.slice(found.typed.length) : ""
+	const follows = suggester.fold(best.slice(0, found.typed.length)) === suggester.fold(found.typed)
+	const ghost = follows && (!after || /^\s/u.test(after)) ? best.slice(found.typed.length) : ""
 	hooks.ghost?.(found.typed ? ghost : (/\s$/u.test(before) || !before ? best : ""))
 }
 
