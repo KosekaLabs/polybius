@@ -156,6 +156,20 @@ async fn ensure(models: &Path, model: SpeechModel) -> Result<PathBuf, String> {
 /// The transcript of the recording at `path`, by the model the admins chose (downloaded and loaded as needed). Empty
 /// when it hears no speech.
 pub async fn transcript(state: &AppState, path: &Path) -> Result<String, String> {
+    transcript_in(state, path, None).await.map(|heard| heard.text)
+}
+
+/// A recording's transcript, and the language it was heard in (`fr`), when the model said.
+#[derive(Debug)]
+pub struct Heard {
+    pub text: String,
+    pub language: Option<String>,
+}
+
+/// `transcript`, in the language `language` (`fr`, as Whisper names it) if given, rather than the one the model takes
+/// it to be: one taken for another is translated, or cut short, rather than written down.
+pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>) -> Result<Heard, String> {
+    let language = language.map(str::to_owned);
     let model = chosen(state).await;
     if model == SpeechModel::Off {
         return Err("transcription is off".into());
@@ -173,7 +187,11 @@ pub async fn transcript(state: &AppState, path: &Path) -> Result<String, String>
             status().loaded = Some(model);
         }
         let engine = engine.as_mut().ok_or("no model")?;
-        let mut run = || engine.transcribe(&audio).map_err(|e| e.to_string());
+        let forced = match language.as_deref() {
+            Some(code) => Some(engine.language(code)?),
+            None => None,
+        };
+        let mut run = || engine.transcribe(&audio, forced).map_err(|e| e.to_string());
         match POOL.as_ref() {
             Some(pool) => pool.install(run),
             None => run(),
@@ -438,6 +456,12 @@ impl Tokens {
         self.special.get(name).copied().ok_or_else(|| format!("the tokenizer has no {name}"))
     }
 
+    /// A language's code (`fr`) by its token (`<|fr|>`).
+    fn code(&self, id: u32) -> Option<String> {
+        let name = self.special.iter().find(|(_, i)| **i == id)?.0;
+        Some(name.strip_prefix("<|")?.strip_suffix("|>")?.to_owned())
+    }
+
     /// The languages' tokens (`<|en|>`, `<|fr|>`…), between the start and the task tokens.
     fn languages(&self, start: u32, task: u32) -> Vec<u32> {
         // (Only `<|xx|>` and `<|xxx|>`: `<|translate|>` sits there too.)
@@ -513,8 +537,20 @@ impl Engine {
         })
     }
 
-    /// The text of a recording (mono, 16 kHz), window by window.
-    fn transcribe(&mut self, audio: &[f32]) -> candle_core::Result<String> {
+    /// A language's token, by its code (`fr`).
+    fn language(&self, code: &str) -> Result<u32, String> {
+        let code = code.trim().to_ascii_lowercase();
+        let known = code.len() >= 2 && code.len() <= 3 && code.chars().all(|c| c.is_ascii_lowercase());
+        known
+            .then(|| self.tokens.id(&format!("<|{code}|>")).ok())
+            .flatten()
+            .filter(|id| self.languages.contains(id))
+            .ok_or_else(|| format!("Whisper knows no language `{code}`: name it as Whisper does (`en`, `fr`, `nl`…)"))
+    }
+
+    /// The text of a recording (mono, 16 kHz), window by window, in `forced` if given (a language's token), and the
+    /// language its first window was heard in.
+    fn transcribe(&mut self, audio: &[f32], forced: Option<u32>) -> candle_core::Result<Heard> {
         let device = Device::Cpu;
         let mels = self.config.num_mel_bins;
         let mel = m::audio::pcm_to_mel(&self.config, audio, &self.filters);
@@ -523,22 +559,25 @@ impl Engine {
         // (Only the recording's own frames: the padding `pcm_to_mel` adds after them is silence.)
         let heard = audio.len().div_ceil(m::HOP_LENGTH).min(frames);
         let mut text = Vec::new();
+        let mut language = None;
         let mut seek = 0;
         while seek < heard {
             let len = (frames - seek).min(m::N_FRAMES);
             let window = mel.narrow(2, seek, len)?;
             let window = if len < m::N_FRAMES { window.pad_with_zeros(2, 0, m::N_FRAMES - len)? } else { window };
-            let words = self.window(&window)?;
+            let (words, said_in) = self.window(&window, forced)?;
             if !words.is_empty() {
                 text.push(words);
+                language = language.or(said_in);
             }
             seek += m::N_FRAMES;
         }
-        Ok(text.join(" "))
+        Ok(Heard { text: text.join(" "), language: language.and_then(|id| self.tokens.code(id)) })
     }
 
-    /// The text of one 30-second window's mel spectrogram, or nothing if it holds no speech.
-    fn window(&mut self, mel: &Tensor) -> candle_core::Result<String> {
+    /// The text of one 30-second window's mel spectrogram, or nothing if it holds no speech, in `forced` if given (a
+    /// language's token), else the language the model hears there, with that language.
+    fn window(&mut self, mel: &Tensor, forced: Option<u32>) -> candle_core::Result<(String, Option<u32>)> {
         let device = Device::Cpu;
         let features = self.whisper.encoder.forward(mel, true)?;
         // The language: the likeliest after the start; and how likely no speech is there.
@@ -547,12 +586,17 @@ impl Engine {
         if let Some(no_speech) = self.no_speech {
             let likely = candle_nn::ops::softmax(&logits, D::Minus1)?.i(no_speech as usize)?.to_scalar::<f32>()?;
             if f64::from(likely) > NO_SPEECH {
-                return Ok(String::new());
+                return Ok((String::new(), None));
             }
         }
-        let ids = Tensor::new(self.languages.as_slice(), &device)?;
-        let best = logits.index_select(&ids, 0)?.argmax(D::Minus1)?.to_scalar::<u32>()?;
-        let language = self.languages.get(best as usize).copied().unwrap_or(self.languages[0]);
+        let language = match forced {
+            Some(language) => language,
+            None => {
+                let ids = Tensor::new(self.languages.as_slice(), &device)?;
+                let best = logits.index_select(&ids, 0)?.argmax(D::Minus1)?.to_scalar::<u32>()?;
+                self.languages.get(best as usize).copied().unwrap_or(self.languages[0])
+            }
+        };
         let mut sequence = vec![self.start, language, self.transcribe, self.no_timestamps];
         let prompt = sequence.len();
         for step in 0..MOST_TOKENS {
@@ -570,7 +614,7 @@ impl Engine {
                 break;
             }
         }
-        Ok(self.tokens.text(&sequence[prompt..]).trim().to_owned())
+        Ok((self.tokens.text(&sequence[prompt..]).trim().to_owned(), Some(language)))
     }
 }
 
@@ -700,7 +744,13 @@ mod tests {
         let dir = PathBuf::from(std::env::var("POLYBIUS_WHISPER_TEST").expect("POLYBIUS_WHISPER_TEST"));
         let mut engine = Engine::load(SpeechModel::Base, &dir).unwrap();
         let audio = decode(&dir.join("sample.wav")).unwrap();
-        let text = engine.transcribe(&audio).unwrap();
+        let heard = engine.transcribe(&audio, None).unwrap();
+        let text = heard.text;
+        // Said in the language it was heard in, the same as when that language is given.
+        let language = heard.language.expect("a language");
+        let forced = engine.transcribe(&audio, Some(engine.language(&language).unwrap())).unwrap();
+        assert_eq!((forced.text.as_str(), forced.language.as_deref()), (text.as_str(), Some(language.as_str())));
+        assert!(engine.language("xx").is_err() && engine.language("<|en|>").is_err() && engine.language("transcribe").is_err());
         let expected = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
         // (Word for word; models differ in their commas.)
         let words = |text: &str| -> Vec<String> {
