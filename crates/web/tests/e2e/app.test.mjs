@@ -7,7 +7,8 @@
 //
 // It needs the server built (`cargo build -p polybius-server`) and the web client (`trunk build` in `crates/web`), and
 // a headless Chrome: `POLYBIUS_BROWSER` names one, else Chrome for Testing's headless shell is downloaded once into
-// `target/e2e-browser`. `POLYBIUS_SERVER` and `POLYBIUS_WEB` name another server program or client.
+// `target/e2e-browser`. `POLYBIUS_SERVER` and `POLYBIUS_WEB` name another server program or client, `POLYBIUS_E2E_OUT`
+// where a failure's picture goes (`target`). An update runs it on the version it installs (`deploy::try_in_browser`).
 // No dependency: Node 22 or later (its own WebSocket and fetch).
 
 import assert from "node:assert/strict"
@@ -26,6 +27,9 @@ const STEP_MS = 20_000
 
 let checks = 0
 let failures = 0
+let picture = ""
+// Whether the run could not even begin (no server, no browser): it ends with 2 then, a failed step with 1.
+let unready = false
 const cleanups = []
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
@@ -201,7 +205,7 @@ async function test(page, name, body) {
 		console.error(`  the page said:\n    ${String(words).trim().split("\n").filter(Boolean).slice(0, 30).join("\n    ")}`)
 		const shot = await page.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
 		if (shot) {
-			const file = join(repo, "target/e2e-failure.png")
+			const file = join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure.png")
 			writeFileSync(file, Buffer.from(shot.data, "base64"))
 			console.error(`  its picture: ${file}`)
 		}
@@ -215,6 +219,12 @@ async function main() {
 		if (!existsSync(path)) throw new Error(`build ${what} first: ${path} is missing`)
 	}
 	const data = mkdtempSync(join(tmpdir(), "polybius-e2e-"))
+	// A picture to attach: one red pixel.
+	picture = join(data, "red.png")
+	writeFileSync(
+		picture,
+		Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
+	)
 	cleanups.push(() => rmSync(data, {recursive: true, force: true}))
 	const port = await freePort()
 	// (`localhost`, not an address: a passkey's domain is a name, never an address.)
@@ -307,12 +317,42 @@ async function steps(page) {
 		await page.click(".pbx-rec:not([hidden]), .pbx-record")
 		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message in the box")
 	})
+
+	// (Outside the message box: what the conversation shows.)
+	const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => !e.closest(".pbx"))`
+
+	await test(page, "the voice message is sent, and plays", async () => {
+		await page.click(".pbx-editor")
+		await page.key("Enter", "Enter", 13)
+		await page.until(`${shown(".voice-chip[data-voice]")}.length === 1`, "the voice message in the conversation", 30_000)
+		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+		await page.eval(`${shown(".voice-chip[data-voice]")}[0].setAttribute("data-e2e", "voice")`)
+		await page.click('[data-e2e="voice"] .voice-chip-play')
+		await page.until(`!!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to play")
+		await page.click('[data-e2e="voice"] .voice-chip-play')
+		await page.until(`!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to pause")
+	})
+
+	await test(page, "a picture is attached, and sent with words", async () => {
+		const {root} = await page.send("DOM.getDocument", {depth: 0})
+		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})
+		assert.ok(nodeId, "the file picker is there")
+		await page.send("DOM.setFileInputFiles", {nodeId, files: [picture]})
+		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip")`, "the picture in the box")
+		await page.click(".pbx-editor")
+		await page.send("Input.insertText", {text: "A picture"})
+		// (Sent once it is uploaded: the box says so before.)
+		await page.until(`(() => { const chip = document.querySelector(".pbx-editor .pbx-chip"); return chip && !chip.hasAttribute("data-pending") })()`, "the upload")
+		await page.key("Enter", "Enter", 13)
+		await page.until(`${shown(".file-chip[data-image]")}.length === 1`, "the picture in the conversation", 30_000)
+	})
 }
 
 try {
 	await main()
 } catch (error) {
 	failures++
+	if (!checks && !stopped) unready = true
 	console.error(`FAIL ${error.stack || error.message}`)
 } finally {
 	for (const cleanup of cleanups.reverse()) {
@@ -322,4 +362,4 @@ try {
 	}
 }
 console.log(`${checks} passed, ${failures} failed`)
-process.exit(failures ? 1 : 0)
+process.exit(unready ? 2 : failures ? 1 : 0)

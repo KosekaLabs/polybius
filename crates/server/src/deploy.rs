@@ -674,6 +674,10 @@ async fn run(
     step(commit, words("Testing the agents"), started_at);
     let tested = self_test(&binary).await?;
     note(&log, &tested);
+    // The interface, used as a person would in a real browser: a version that crashes there is never installed.
+    step(commit, words("Trying the interface in a browser"), started_at);
+    let tried = try_in_browser(&state.layout, &ready.build, &binary, &site).await?;
+    note(&log, &tried);
     let version = named(Some(&target.followed), commit);
     tell_agents(&format!(
         "The update to {version} finished building at {}, and the new version answers: Polybius installs it and \
@@ -855,6 +859,49 @@ async fn try_binary(binary: &Path) -> Result<String, String> {
         return Err(format!("the new binary does not work ({})", if said.is_empty() { printed } else { said }));
     }
     Ok(printed)
+}
+
+/// Runs the new version's test of the whole app in a real browser (`crates/web/tests/e2e/app.test.mjs`, contained:
+/// see `work::browser_test`): what it said, or why it failed. Without the test (an older version), Node or a headless
+/// browser on the server, or if the test cannot begin there (exit 2), it says so and the update goes on: only a step
+/// that ran and failed stops it.
+async fn try_in_browser(layout: &Layout, build: &Path, binary: &Path, site: &Path) -> Result<String, String> {
+    let test = build.join("crates/web/tests/e2e/app.test.mjs");
+    if !test.is_file() {
+        return Ok("The interface was not tried in a browser: this version has no browser test.".into());
+    }
+    let Some(node) = crate::work::node_folder(home().as_deref()) else {
+        return Ok("The interface was not tried in a browser: the server has no Node (POLYBIUS_NODE).".into());
+    };
+    let chrome = match crate::browser::program(layout).await {
+        Ok(chrome) => chrome,
+        Err(e) => return Ok(format!("The interface was not tried in a browser: there is no headless browser ({e}).")),
+    };
+    let mut command = match crate::work::browser_test(&node, &chrome, &test, binary, site) {
+        Ok(command) => command,
+        Err(e) => return Ok(format!("The interface was not tried in a browser ({e}).")),
+    };
+    let output = match tokio::time::timeout(Duration::from_secs(300), command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("the new version's browser test did not run ({e})")),
+        Err(_) => return Err("the new version's browser test did not end in time".into()),
+    };
+    let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    // (2: it could not begin, its server or browser not started there: the server's own matter, not the version's.)
+    if output.status.code() == Some(2) {
+        let why: String = said.lines().find(|l| l.starts_with("FAIL")).unwrap_or("no word of why").chars().take(400).collect();
+        return Ok(format!("The interface could not be tried in a browser on this server: {why}"));
+    }
+    if output.status.success() {
+        let total = said.lines().rfind(|l| l.contains(" passed, ")).unwrap_or("it passed").trim();
+        return Ok(format!("The interface works in a browser: {total}."));
+    }
+    // What failed, and the first words of why.
+    let failed: Vec<&str> =
+        said.lines().filter(|l| l.starts_with("FAIL") || l.starts_with("  Error") || l.starts_with("  Assertion")).collect();
+    let problem = if failed.is_empty() { said.trim().to_owned() } else { failed.join(" ") };
+    let problem: String = problem.chars().take(600).collect();
+    Err(format!("the new version's interface fails in a browser ({problem})"))
 }
 
 /// Runs the new binary's agents' self-test (`polybius self-test`, see `selftest`): what it said, or why it failed.
