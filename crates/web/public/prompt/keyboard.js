@@ -12,8 +12,8 @@
 //
 // One layout per language (QWERTY for English, AZERTY for French: the interface's language, unless the settings choose
 // one), under a row of digits that is always there. Three sections, the letters, the symbols and the emoji, share the
-// bottom row, whose five keys never move: the key to the symbols in the bottom-left corner, tab, the space bar in the
-// middle, new line, and the key to the emoji in the bottom-right corner; each leads back where it came from at a second
+// bottom row, whose six keys never move: the key to the symbols in the bottom-left corner, a comma and a full stop (in
+// tab's place, in the "suggestions" preview), the space bar in the middle, new line, and the key to the emoji in the bottom-right corner; each leads back where it came from at a second
 // tap. Right above the symbols' key, Shift; right above the emoji's, delete. Every character's key is the same size.
 //
 // In the symbols and the emoji, the two rows under the digits are a strip that a finger slides sideways, both rows
@@ -26,7 +26,13 @@
 // A key shows what it types above the finger; held, a letter offers its accents, a symbol its kin, an emoji its skin
 // tones. Shift, twice quickly for capitals; the delete key repeats while held, then by words; two spaces end a
 // sentence; held and slid, the space bar moves the caret. A sentence starts with a capital. New line breaks the line
-// and tab writes a tab (either chooses in the list of parties an @ opened, as Enter and Tab do). It suggests nothing.
+// and tab writes a tab (either chooses in the list of parties an @ opened, as Enter and Tab do).
+//
+// In the message box it suggests words (the "suggestions" preview; suggest.js chooses them, on this device): the best
+// end of the word being written shows as a ghost after the caret, in the text, and three pills of glass float above
+// the box, the best in the middle; once a word is done, the words likely to come next. Nothing goes in by itself: a
+// tapped pill puts its word in place of what was typed of it, with a space after. What is sent from the box teaches
+// it this person's words (kept on this device).
 // Swiped down, it follows the finger and goes (or comes back up, let go early); a tap outside it and the box puts it
 // away too. It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
 // Swiped down from the bar, the keyboard follows the finger and goes past a distance, else springs back; swiped up, a
@@ -49,6 +55,7 @@
 const STYLESHEET = new URL("keyboard.css", import.meta.url).href
 const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 const EMOJI_DATA = new URL("emoji.js", import.meta.url).href
+const SUGGEST = new URL("suggest.js", import.meta.url).href
 
 // Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed; and what it
 // typed in the symbols and the emoji (this file writes it).
@@ -137,7 +144,7 @@ const ACCENTS = {
 	qwerty: {e: "éèêë", a: "áàâäãå", c: "ç", u: "úùûü", o: "óòôöõ", i: "íìîï", n: "ñ", s: "ß", y: "ý"},
 }
 const KIN = {
-	".": "…",
+	".": ",?!;:…",
 	"-": "–—",
 	"'": "’‘",
 	"’": "'‘",
@@ -270,8 +277,11 @@ function rowsOf(layout, layer, favourites = null) {
 		[{kind: "shift", w: 1.5}, ...third, {kind: "backspace", w: 1.5}],
 		[
 			{kind: "layer", to: "symbols", w: 1.5},
-			{kind: "tab", w: 1.5},
-			{kind: "space", w: 4},
+			// (In the "suggestions" preview, a comma and a full stop in tab's place, as Quentin asked; the full stop held,
+			// the rest of punctuation.)
+			char(","),
+			char("."),
+			{kind: "space", w: 3.5},
 			{kind: "return", w: 1.5},
 			{kind: "layer", to: "emoji", w: 1.5},
 		],
@@ -956,6 +966,7 @@ function onKeyDown(event) {
 			}
 			break
 		case "backspace":
+			pickedSpace = false
 			shown.backspace(false)
 			press.done = true
 			press.deleted = 1
@@ -1066,6 +1077,7 @@ function onKeyUp(event) {
 			if (!press.sliding) pressSpace()
 			break
 		case "return":
+			pickedSpace = false
 			shown.enter()
 			afterEdit()
 			break
@@ -1154,6 +1166,7 @@ function onKeyClick(event) {
 			commit(null, key.char)
 			break
 		case "backspace":
+			pickedSpace = false
 			shown.backspace(false)
 			afterEdit()
 			break
@@ -1164,6 +1177,7 @@ function onKeyClick(event) {
 			pressSpace()
 			break
 		case "return":
+			pickedSpace = false
 			shown.enter()
 			afterEdit()
 			break
@@ -1195,7 +1209,11 @@ function commit(press, value) {
 	// (What is typed in the symbols and the emoji counts towards their most used, the digits aside.)
 	if (state.layer !== "letters" && !DIGITS.includes(value)) noteUsed(state.layer, value)
 	const upper = isUpper() && value === value.toLowerCase()
-	shown.insert(upper ? value.toUpperCase() : value)
+	// (Punctuation right after a suggestion's space takes that space's place: "mot. ", never "mot .".)
+	if (pickedSpace && /^[.,;:!?…)]$/u.test(value) && /\s$/u.test(shown.text().before)) {
+		shown.replace(1, 0, /^[)]$/u.test(value) ? value : value + " ")
+	} else shown.insert(upper ? value.toUpperCase() : value)
+	pickedSpace = false
 	if (state.shift === "once") {
 		state.shift = "off"
 		state.autoShift = false
@@ -1220,6 +1238,7 @@ function pressShift() {
 // A space, or, right after another one following a word, the end of a sentence; among the symbols, back to the
 // letters.
 function pressSpace() {
+	pickedSpace = false
 	const now = Date.now()
 	const {before, code} = shown.text()
 	if (!code && now - lastSpace < DOUBLE_SPACE_MS && endsSentence(before)) {
@@ -1246,6 +1265,7 @@ function startRepeat(press) {
 	repeatTimer = setTimeout(function again() {
 		if (!shown || press.done !== true || !presses.has(press.id)) return
 		const byWord = press.deleted >= REPEAT_WORDS_AFTER
+		pickedSpace = false
 		shown.backspace(byWord)
 		press.deleted++
 		buzz()
@@ -1526,6 +1546,7 @@ function afterEdit() {
 
 function refresh() {
 	if (!shown || !parts) return
+	suggestNow()
 	const {before, code} = shown.text()
 	// A capital to start a sentence (never in code), unless Shift was set by hand.
 	if (state.shift === "lock") return
@@ -1643,6 +1664,7 @@ function hide(hooks, now = false) {
 	if (shown !== hooks) return
 	const go = () => {
 		if (shown !== hooks || (!now && document.activeElement === hooks.editor)) return
+		clearSuggestions(hooks)
 		shown = null
 		for (const press of presses.values()) release(press)
 		presses.clear()
@@ -1997,7 +2019,141 @@ window.addEventListener(CHANGED, () => {
 
 // The box's text changed by itself (a message sent, a draft put back): Shift follows, at the next frame.
 function changed(hooks) {
+	// (A message sent: its words are learned, for the suggestions.)
+	const was = lastText.get(hooks)
+	const {before, after} = hooks.text()
+	if (was && !before && !after) suggester?.learn(was)
+	lastText.set(hooks, before + after)
 	if (shown === hooks) afterEdit()
+}
+
+// ---- Suggestions ---------------------------------------------------------------------------------------------------
+
+const lastText = new WeakMap() // a box → its text as last seen (to learn a message once it is sent)
+let suggested = null // {hooks, typed, words, el, pills}
+let pickedSpace = false // the last thing typed was a suggestion and the space after it
+let suggester = null // suggest.js, once loaded (it loads with the keyboard's first use in the box)
+let suggesterAsked = false
+
+function loadSuggester() {
+	if (suggesterAsked) return
+	suggesterAsked = true
+	import(SUGGEST)
+		.then((module) => {
+			suggester = module
+			afterEdit()
+		})
+		.catch(() => {})
+}
+
+// The language to suggest in before the message says: the layout's (AZERTY, French), else the interface's.
+function suggestLanguage() {
+	if (state.layout === "azerty") return "fr"
+	return /^fr/i.test(window.polybiusLanguage || document.documentElement.lang || "") ? "fr" : "en"
+}
+
+// The pills above the box: three, made once per box, inside it (they rise and fall with it).
+function pillsFor(hooks) {
+	if (suggested?.hooks === hooks && suggested.el.isConnected) return suggested
+	if (suggested) suggested.el.remove()
+	const el = element("div", "pkb-suggest")
+	el.setAttribute("role", "toolbar")
+	el.setAttribute("aria-label", tr("Suggestions"))
+	const pills = [0, 1, 2].map(() => {
+		const pill = element("button", "pkb-suggest-pill")
+		pill.type = "button"
+		pill.tabIndex = -1
+		el.append(pill)
+		return pill
+	})
+	// (Nothing here takes the focus from the box; a pill acts as the finger leaves it, as a key does.)
+	for (const type of ["pointerdown", "mousedown", "touchstart"]) {
+		el.addEventListener(type, (event) => {
+			if (event.cancelable) event.preventDefault()
+			event.stopPropagation()
+			if (type === "pointerdown") event.target.closest?.(".pkb-suggest-pill")?.setAttribute("data-pressed", "")
+		}, {passive: false})
+	}
+	const lift = (event) => {
+		const pill = event.target.closest?.(".pkb-suggest-pill")
+		for (const each of pills) each.removeAttribute("data-pressed")
+		if (!pill || event.type === "pointercancel") return
+		event.stopPropagation()
+		pickSuggestion(pill.dataset.word)
+	}
+	el.addEventListener("pointerup", lift)
+	el.addEventListener("pointercancel", lift)
+	// (A screen reader's tap: its click, with no finger before it.)
+	el.addEventListener("click", (event) => {
+		if (event.detail !== 0) return
+		const pill = event.target.closest?.(".pkb-suggest-pill")
+		if (pill) pickSuggestion(pill.dataset.word)
+	})
+	hooks.root.append(el)
+	suggested = {hooks, typed: "", words: [], el, pills}
+	return suggested
+}
+
+// What to suggest now, from the text around the caret: the pills and the ghost.
+function suggestNow() {
+	const hooks = shown
+	if (!hooks || hooks.field) return
+	const {before, after, code} = hooks.text()
+	lastText.set(hooks, before + after)
+	if (!suggester) return loadSuggester()
+	const found = code || inInlineCode(before) || state.layer === "emoji" ? null : suggester.suggestionsFor(before, after, suggestLanguage(), afterEdit, state.layout)
+	if (!found) return clearSuggestions(hooks)
+	const box = pillsFor(hooks)
+	box.typed = found.typed
+	box.words = found.words
+	// The best in the middle, the second on the left, the third on the right.
+	const order = [found.words[1], found.words[0], found.words[2]]
+	box.pills.forEach((pill, index) => {
+		const word = order[index]
+		pill.hidden = !word
+		pill.toggleAttribute("data-best", index === 1)
+		if (!word || pill.dataset.word === word) return
+		pill.dataset.word = word
+		pill.textContent = word
+		pill.setAttribute("aria-label", word)
+		// (A new word comes in with a small rise.)
+		pill.removeAttribute("data-new")
+		void pill.offsetWidth
+		pill.setAttribute("data-new", "")
+	})
+	box.el.setAttribute("data-shown", "")
+	// The ghost: the rest of the best word, after the caret, where nothing follows it on its line; none where the word
+	// changes what was typed ("cest" for "c’est": the pills alone show it).
+	const best = found.words[0]
+	const follows = suggester.fold(best.slice(0, found.typed.length)) === suggester.fold(found.typed)
+	const ghost = follows && (!after || /^\s/u.test(after)) ? best.slice(found.typed.length) : ""
+	hooks.ghost?.(found.typed ? ghost : (/\s$/u.test(before) || !before ? best : ""))
+}
+
+function clearSuggestions(hooks) {
+	hooks?.ghost?.("")
+	if (suggested && (!hooks || suggested.hooks === hooks)) suggested.el.removeAttribute("data-shown")
+}
+
+// A pill tapped: its word in place of what was typed of it, and a space after (none after an elided "c'", nor where a
+// space follows already, which the caret then steps over).
+function pickSuggestion(word) {
+	const hooks = shown
+	if (!hooks || !word || !suggested || suggested.hooks !== hooks) return
+	const {after} = hooks.text()
+	const elided = /['’]$/u.test(word)
+	const spaced = /^ /u.test(after)
+	hooks.replace(suggested.typed.length, 0, elided || spaced ? word : word + " ")
+	pickedSpace = !elided
+	if (spaced && !elided) hooks.move(1)
+	if (settings.haptics) buzz()
+	lastSpace = 0
+	if (state.shift === "once" && state.autoShift) {
+		state.shift = "off"
+		state.autoShift = false
+		drawShift()
+	}
+	afterEdit()
 }
 
 window.polybiusKeyboard = {wanted, show, hide, changed}

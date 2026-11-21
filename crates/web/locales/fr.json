@@ -2222,5 +2222,6 @@
 	"The processor.": "Le processeur.",
 	"Not while {path} is there.": "Pas tant que {path} est là.",
 	"Where voice messages are transcribed:": "Où les messages vocaux sont transcrits :",
-	"Set on the server: polybius transcription device auto|card|processor.": "Se règle sur le serveur : polybius transcription device auto|card|processor."
+	"Set on the server: polybius transcription device auto|card|processor.": "Se règle sur le serveur : polybius transcription device auto|card|processor.",
+	"Suggestions": "Suggestions"
 }
