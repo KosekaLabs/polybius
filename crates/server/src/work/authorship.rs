@@ -655,7 +655,15 @@ pub(super) async fn hold(
     let again = ids.iter().all(|id| waiting.contains(id) || denied.contains(id));
     let refused = again && ids.iter().any(|id| denied.contains(id));
     let why = if refused { DENIED } else { HELD };
-    let side = side_branch(state, repo, copy, me, identity, tip, why, ids).await?;
+    // The same tip held again (a lane brought in at every session's end, say) stays on the branch that holds it already,
+    // rather than on a new one each time.
+    let holding = if again { holding_branch(state, repo, &cards, tip).await } else { None };
+    let side = match holding {
+        Some(branch) => {
+            unmerged::Unmerged { channel: copy.channel.id, branch, why: why.to_owned(), files: ids, place: copy.place }
+        }
+        None => side_branch(state, repo, copy, me, identity, tip, why, ids).await?,
+    };
     // Who asked: the people the work was for (a session's, all of them), else whom its copy names.
     let mut askers = Vec::new();
     for id in &copy.askers {
@@ -798,6 +806,17 @@ pub(super) async fn hold(
         Err(e) => tracing::error!("The card of the agent's held commits on {branch} could not be posted: {e}"),
     }
     Ok(landed)
+}
+
+/// The branch of a card of the channel (`cards`, waiting or denied) that is at `tip` still, if one is.
+async fn holding_branch(state: &AppState, repo: &FsPath, cards: &[(Id, String, Held)], tip: &str) -> Option<String> {
+    let refs = state.git.refs(repo).await.ok()?;
+    cards
+        .iter()
+        .filter(|(_, decided, held)| (decided == "pending" || decided == "denied") && held.tip == tip)
+        .map(|(_, _, held)| &held.branch)
+        .find(|branch| refs.get(&format!("refs/heads/{branch}")).is_some_and(|(_, at)| at == tip))
+        .cloned()
 }
 
 /// Where a held commits' card goes: where the work was asked, else the channel itself.
