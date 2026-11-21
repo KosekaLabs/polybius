@@ -2176,7 +2176,7 @@ pub async fn work(
                 (prompt(&place, resuming, &edited, &conversation, &ask), seen)
             }
         };
-        let prompt = crate::speaking::with_note(noted && resuming, &prompt);
+        let prompt = if resuming { crate::speaking::with_note(&noted, &prompt) } else { prompt };
         // Its context is measured (see `rollover`): a notice that came in its last run goes first; a fresh session after
         // a rollover is given the handoff first.
         crate::rollover::begin(state, job.seat(), &id, model).await;
@@ -2446,6 +2446,8 @@ struct Brought {
     tip: Option<String>,
     /// It went onto a branch of its own.
     branched: bool,
+    /// What was left uncommitted was committed for it first.
+    swept: bool,
 }
 
 /// `bring_in`, with what was left uncommitted too (`leftovers`), or only the commits (while the agent still works
@@ -2461,7 +2463,8 @@ async fn bring_in_as(
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
     let identity = Identity::of(me, &state.public_origin);
     let asked_by = asker.map_or_else(|| SOMEONE_EARLIER.to_owned(), |a| a.display_name.clone());
-    if leftovers && !copy_git(state, &copy.path, None, &["status", "--porcelain"], &[]).await?.is_empty() {
+    let swept = leftovers && !copy_git(state, &copy.path, None, &["status", "--porcelain"], &[]).await?.is_empty();
+    if swept {
         let message = format!("chore: what {} left uncommitted\n\nAsked-by: {asked_by}\n", me.display_name);
         // By whoever the work was for, as the agent's own commits there are, the agent the committer.
         let by = identity.making(copy.author.as_ref().unwrap_or(&identity));
@@ -2472,10 +2475,10 @@ async fn bring_in_as(
     let head = if designs::on_a_design(state, copy).await { format!("refs/heads/{main}") } else { "HEAD".to_owned() };
     let tip = copy_git(state, &copy.path, None, &["rev-parse", &head], &[]).await?;
     if !is_object_id(&tip) {
-        return Ok(Brought { said: None, tip: None, branched: false });
+        return Ok(Brought { said: None, tip: None, branched: false, swept });
     }
     if tip == base {
-        return Ok(Brought { said: None, tip: Some(tip), branched: false });
+        return Ok(Brought { said: None, tip: Some(tip), branched: false, swept });
     }
     // Nothing new either when the main branch has it already (it came in earlier, from the same copy, perhaps signed:
     // then the copy is brought level with it).
@@ -2488,7 +2491,7 @@ async fn bring_in_as(
     };
     if came_in == base || on_main {
         signed::level(state, copy, &repo, &tip, &came_in, leftovers).await;
-        return Ok(Brought { said: None, tip: Some(came_in), branched: false });
+        return Ok(Brought { said: None, tip: Some(came_in), branched: false, swept });
     }
     // The commits leave the container as a bundle (written there, a link in its place never followed), so the
     // repository never reads the copy's own files, which the agent controls.
@@ -2551,6 +2554,7 @@ async fn bring_in_as(
         said: Some(landed.said),
         tip: landed.onto_main.then_some(landed.tip),
         branched: !landed.onto_main,
+        swept,
     })
 }
 
@@ -4683,18 +4687,18 @@ pub(crate) mod tests {
         let at = crate::jobs::Seat::new((94_001, Some(3)), 7);
         // With its tools: nothing posted, and its next input is told; nothing is sent now.
         assert_eq!(to_post(true, at, Ok("Here is the logo.".into())), Ok(String::new()));
-        assert!(crate::speaking::take(at));
+        assert!(crate::speaking::take(at).any());
         // Quiet, or nothing: nothing posted, nothing to tell.
         for said in ["quiet", ""] {
             assert_eq!(to_post(true, at, Ok(said.into())), Ok(String::new()));
-            assert!(!crate::speaking::take(at));
+            assert!(!crate::speaking::take(at).any());
         }
         // A failure stays one (Polybius says it, in its own words), and tells it nothing.
         assert_eq!(to_post(true, at, Err("it broke".into())), Err("it broke".into()));
-        assert!(!crate::speaking::take(at));
+        assert!(!crate::speaking::take(at).any());
         // Without its tools, its final text is its answer.
         assert_eq!(to_post(false, at, Ok("Here.".into())), Ok("Here.".into()));
-        assert!(!crate::speaking::take(at));
+        assert!(!crate::speaking::take(at).any());
     }
 
     #[test]
