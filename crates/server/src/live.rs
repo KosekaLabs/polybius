@@ -483,12 +483,18 @@ mod tests {
             assert!(!text.contains("channel") && !text.contains(&format!(":{ADA},")), "{text}");
         }
 
-        // He moves to a channel: Ada hears it changed; Bo, for whom nothing did, hears nothing.
+        // He moves to a channel: both hear it changed, to a channel.
         cy_writes(&live, 11, None, true);
         cy_writes(&live, 10, None, false);
         let moved = sent(&mut heard);
-        assert_eq!(words(&read(&mut ada, &moved)), [Some(WritingTo::Others)]);
-        assert!(read(&mut bo, &moved).is_empty());
+        assert_eq!(words(&read(&mut ada, &moved)), [Some(WritingTo::Channel)]);
+        assert_eq!(words(&read(&mut bo, &moved)), [Some(WritingTo::Channel)]);
+
+        // And to Bo: Ada, for whom it is still another person than her, hears it changed; and so does Bo, written to.
+        cy_writes(&live, 12, Some(Party { id: BO, agent: false }), true);
+        let to_bo = sent(&mut heard);
+        assert_eq!(words(&read(&mut ada, &to_bo)), [Some(WritingTo::Others)]);
+        assert_eq!(words(&read(&mut bo, &to_bo)), [Some(WritingTo::You)]);
 
         // He stops: both hear it.
         cy_writes(&live, 11, None, false);

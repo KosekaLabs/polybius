@@ -209,32 +209,26 @@ pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     }
 }
 
-/// What someone writing is doing, in a word, by to whom they write: to the one looking, to an agent, or anything else
-/// (an older server does not say: writing).
-fn writing(to: Option<WritingTo>) -> &'static str {
+/// What someone writing, recording or attaching a file is doing, in a word, by for whom: what it is, only for the one
+/// looking (or from an older server, which does not say); else grinding for an agent, chatting for another person,
+/// channeling in a channel, whatever it is.
+fn writing(activity: Activity, to: Option<WritingTo>) -> &'static str {
     match to {
-        Some(WritingTo::You) | None => tr("Writing…"),
+        Some(WritingTo::You) | None => doing(activity),
         Some(WritingTo::Agent) => tr("Grinding…"),
         Some(WritingTo::Others) => tr("Chatting…"),
+        Some(WritingTo::Channel) => tr("Channeling…"),
     }
 }
 
-/// What a party is doing now, wherever it happens (never where), in a word or two: a person or an agent writing a draft
-/// (by to whom, `Writing…`), recording or attaching a file, else what an agent's own turn is doing. None while they do
+/// What a party is doing now, wherever it happens (never where), in a word or two: a person or an agent writing a draft,
+/// recording or attaching a file (by for whom, `Writing…`, `Grinding…`), else what an agent's own turn is doing. None while they do
 /// none of these.
 pub fn doing_words(status: Option<&PartyStatus>) -> Option<String> {
     if let Some(status) = status
         && let Some(activity) = status.activity
     {
-        // For an agent, whatever they do (write, record, attach): grinding.
-        return Some(
-            match (activity, status.writing_to) {
-                (Activity::Typing, to) => writing(to),
-                (_, Some(WritingTo::Agent)) => tr("Grinding…"),
-                (activity, _) => doing(activity),
-            }
-            .to_owned(),
-        );
+        return Some(writing(activity, status.writing_to).to_owned());
     }
     agent_state(status).map(str::to_owned)
 }
@@ -841,14 +835,17 @@ mod tests {
         assert_eq!(line(&drafting), "Grinding…");
         // An older server says nothing of to whom: writing.
         assert_eq!(line(&writes(None)), "Writing…");
-        // Recording and attaching say so, but for an agent: grinding, as writing to it.
-        let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::Others)) };
+        // Recording and attaching the same: what it is only for the one it is for; else for whom, whatever it is.
+        let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::You)) };
         assert_eq!(line(&recording), "Recording…");
-        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::You), ..recording.clone() }), "Recording…");
         assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Agent), ..recording.clone() }), "Grinding…");
-        let attaching = PartyStatus { activity: Some(Activity::Attaching), ..writes(Some(WritingTo::Agent)) };
-        assert_eq!(line(&attaching), "Grinding…");
-        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Others), ..attaching }), "Attaching a file…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Others), ..recording.clone() }), "Chatting…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..recording.clone() }), "Channeling…");
+        let attaching = PartyStatus { activity: Some(Activity::Attaching), ..writes(Some(WritingTo::You)) };
+        assert_eq!(line(&attaching), "Attaching a file…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Agent), ..attaching.clone() }), "Grinding…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Channel), ..attaching }), "Channeling…");
+        assert_eq!(line(&writes(Some(WritingTo::Channel))), "Channeling…");
     }
 
     #[test]

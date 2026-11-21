@@ -140,9 +140,10 @@ impl Status {
     }
 }
 
-/// To whom `writer` writes, for `viewer`, from the other party of each direct conversation they write in: to the
-/// viewer, else to an agent (not the viewer) or to themselves (their notes: grinding too, for anyone else), else to
-/// others (a person who is not the viewer, or a channel). Where they write in several places, the first of these wins.
+/// For whom `writer` writes (records, attaches a file), for `viewer`, from the other party of each direct conversation
+/// they do it in: the viewer, else an agent (not the viewer) or themselves (their notes: grinding too, for anyone else),
+/// else others (a person who is not the viewer); in no direct conversation, a channel. Where they do it in several
+/// places, the first of these wins.
 pub fn writing_to(with: &[Party], viewer: Id, writer: Id) -> WritingTo {
     let each = with.iter().map(|party| match party {
         Party { id, .. } if *id == viewer => WritingTo::You,
@@ -150,7 +151,7 @@ pub fn writing_to(with: &[Party], viewer: Id, writer: Id) -> WritingTo {
         Party { id, .. } if *id == writer => WritingTo::Agent,
         Party { .. } => WritingTo::Others,
     });
-    each.max().unwrap_or(WritingTo::Others)
+    each.max().unwrap_or(WritingTo::Channel)
 }
 
 /// What changed, for the server to tell (and to store).
@@ -1256,7 +1257,7 @@ mod tests {
         assert_eq!(writing_to(&[person(ADA)], BO, CY), WritingTo::Others);
         assert_eq!(writing_to(&[agent(AGENT)], ADA, CY), WritingTo::Agent);
         // In a channel (no other party).
-        assert_eq!(writing_to(&[], ADA, CY), WritingTo::Others);
+        assert_eq!(writing_to(&[], ADA, CY), WritingTo::Channel);
         // An agent looking, written to.
         assert_eq!(writing_to(&[agent(AGENT)], AGENT, CY), WritingTo::You);
         assert_eq!(writing_to(&[person(ADA)], AGENT, CY), WritingTo::Others);

@@ -447,12 +447,13 @@ pub enum Activity {
     Recording,
 }
 
-/// To whom someone writes, as the one looking may know it: to them, in their direct conversation (`you`); to an agent,
-/// in a direct conversation with it (`agent`); or anywhere else (`others`): to another person, or in a channel. Where
-/// they write several at once, `you` comes first, then `agent`.
+/// For whom someone writes, records or attaches a file, as the one looking may know it: them, in their direct
+/// conversation (`you`); an agent, in a direct conversation with it (`agent`); another person, in a direct conversation
+/// with them (`others`); or a channel (`channel`). Where they do it in several places at once, the first of these wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WritingTo {
+    Channel,
     Others,
     Agent,
     You,
