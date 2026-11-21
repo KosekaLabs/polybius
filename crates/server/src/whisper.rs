@@ -8,6 +8,9 @@ use candle_core::{D, DType, Device, IndexOp, Module, Result, Tensor};
 use candle_nn::{Conv1d, Conv1dConfig, Embedding, LayerNorm, Linear, VarBuilder};
 use candle_transformers::models::whisper::Config;
 
+/// How many of the encoder's heads attend at once.
+const HEADS_AT_ONCE: usize = 4;
+
 /// One attention of a layer: its projections, its heads, and in the decoder what it keeps of the tokens before (its
 /// own attention) or of the audio (its attention to the encoder's output).
 struct Attention {
@@ -37,9 +40,26 @@ impl Attention {
         x.reshape((batch, positions, self.heads, state / self.heads))?.transpose(1, 2)
     }
 
-    /// Attention over all of `x` (the encoder's).
+    /// Attention over all of `x` (the encoder's), a few heads at a time (`HEADS_AT_ONCE`): a window's 1,500 positions
+    /// give each head 1,500 × 1,500 weights, and all twenty of large v3's at once would take more of the card's memory
+    /// than the rest of a window's work.
     fn over(&self, x: &Tensor) -> Result<Tensor> {
-        self.attend(&self.query.forward(x)?, &self.key.forward(x)?, &self.value.forward(x)?, None)
+        let (_, _, state) = x.dims3()?;
+        #[allow(clippy::cast_precision_loss)]
+        let scale = ((state / self.heads) as f64).powf(-0.25);
+        let query = (self.split(&self.query.forward(x)?)? * scale)?;
+        let key = (self.split(&self.key.forward(x)?)?.transpose(2, 3)? * scale)?;
+        let value = self.split(&self.value.forward(x)?)?;
+        let mut heard = Vec::new();
+        let mut first = 0;
+        while first < self.heads {
+            let count = HEADS_AT_ONCE.min(self.heads - first);
+            let (query, key) = (query.narrow(1, first, count)?.contiguous()?, key.narrow(1, first, count)?.contiguous()?);
+            let weights = candle_nn::ops::softmax_last_dim(&query.matmul(&key)?)?;
+            heard.push(weights.matmul(&value.narrow(1, first, count)?.contiguous()?)?);
+            first += count;
+        }
+        self.out.forward(&Tensor::cat(&heard, 1)?.transpose(1, 2)?.flatten_from(2)?)
     }
 
     /// The decoder's attention to its own tokens: the new ones (`x`) after those kept, as `mask` lets them see.

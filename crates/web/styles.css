@@ -3242,6 +3242,14 @@
 		line-height: 1.55;
 	}
 
+	/* A code block scrolls its long lines sideways in its own place, but a swipe up or down on it scrolls what holds
+	   it (a proposal's diff in its card, the conversation): held there by `contain`, it scrolled nothing at all. */
+	.message-body pre,
+	.note-body pre {
+		overscroll-behavior-x: contain;
+		overscroll-behavior-y: auto;
+	}
+
 	.message-body pre code,
 	.note-body pre code {
 		padding: 0;

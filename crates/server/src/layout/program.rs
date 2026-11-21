@@ -19,8 +19,16 @@ pub const FOLDER: &str = ".polybius";
 /// The data folder's name in the home folder, once installed.
 pub const DATA: &str = "polybius";
 
-/// The home folder of the user Polybius runs as, if it has one.
+/// The home folder of the user Polybius runs as, if it has one. Run as root (`sudo polybius admin grant`), the one
+/// holding the program's folder (`~/.polybius`), not root's.
 pub fn user_home() -> Option<PathBuf> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if !cfg!(test)
+        && unsafe { libc::geteuid() } == 0
+        && let Some(home) = home_given().and_then(|folder| folder.parent().map(Path::to_path_buf))
+    {
+        return Some(home);
+    }
     std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 

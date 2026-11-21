@@ -1,7 +1,7 @@
 //! Voice messages: their transcripts, and where each person stopped in each.
 //!
-//! The transcript runs on our own machine, so no recording leaves it: Whisper, run in Rust on the processor
-//! (`transcribe`), with the model an admin chose; or, when the server names one (`POLYBIUS_TRANSCRIBE`), a command that
+//! The transcript runs on our own machine, so no recording leaves it: Whisper large v3 turbo, run in Rust on the
+//! server's graphics card (`transcribe`), while an admin keeps transcription on; or, when the server names one (`POLYBIUS_TRANSCRIBE`), a command that
 //! receives the file's path as its last argument and prints the transcript, so any local speech-to-text tool can plug
 //! in. With transcription off, voice messages arrive without a transcript, and their senders can write one.
 //!
@@ -27,7 +27,7 @@ use crate::{
 const LONGEST_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Transcribes the voice message `id` in the background: by the server's command if it names one, else by the model
-/// an admin chose (`transcribe`), unless transcription is off. `live`: its uploader and the key of its recording, sent
+/// on the graphics card (`transcribe`, waiting for it there if need be), unless transcription is off. `live`: its uploader and the key of its recording, sent
 /// live as it was made, whose parts were transcribed then (only what is left after them is transcribed now).
 pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
     tokio::spawn(async move {
