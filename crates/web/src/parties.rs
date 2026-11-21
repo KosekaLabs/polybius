@@ -224,12 +224,17 @@ fn writing(to: Option<WritingTo>) -> &'static str {
 /// none of these.
 pub fn doing_words(status: Option<&PartyStatus>) -> Option<String> {
     if let Some(status) = status
-        && status.activity == Some(Activity::Typing)
+        && let Some(activity) = status.activity
     {
-        return Some(writing(status.writing_to).to_owned());
-    }
-    if let Some(activity) = status.and_then(|s| s.activity) {
-        return Some(doing(activity).to_owned());
+        // For an agent, whatever they do (write, record, attach): grinding.
+        return Some(
+            match (activity, status.writing_to) {
+                (Activity::Typing, to) => writing(to),
+                (_, Some(WritingTo::Agent)) => tr("Grinding…"),
+                (activity, _) => doing(activity),
+            }
+            .to_owned(),
+        );
     }
     agent_state(status).map(str::to_owned)
 }
@@ -538,12 +543,11 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         };
         format!("row-pill side-row{state}")
     };
-    let picture =
-        ring_frame(view! {
-            (face(store, user_id, "h-9 w-9 text-xs"))
-            (crate::player::stop_veil(move || direct.get()))
-            (crate::attachments::recording_mark(move || direct.get()))
-        });
+    let picture = ring_frame(view! {
+        (face(store, user_id, "h-9 w-9 text-xs"))
+        (crate::player::stop_veil(move || direct.get()))
+        (crate::attachments::recording_mark(move || direct.get()))
+    });
     // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
     let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
     let lines = party_lines(store, user_id, now, Lines::Entry);
@@ -837,9 +841,14 @@ mod tests {
         assert_eq!(line(&drafting), "Grinding…");
         // An older server says nothing of to whom: writing.
         assert_eq!(line(&writes(None)), "Writing…");
-        // Recording and attaching stay as they are, whatever is said of writing.
+        // Recording and attaching say so, but for an agent: grinding, as writing to it.
         let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::Others)) };
         assert_eq!(line(&recording), "Recording…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::You), ..recording.clone() }), "Recording…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Agent), ..recording.clone() }), "Grinding…");
+        let attaching = PartyStatus { activity: Some(Activity::Attaching), ..writes(Some(WritingTo::Agent)) };
+        assert_eq!(line(&attaching), "Grinding…");
+        assert_eq!(line(&PartyStatus { writing_to: Some(WritingTo::Others), ..attaching }), "Attaching a file…");
     }
 
     #[test]

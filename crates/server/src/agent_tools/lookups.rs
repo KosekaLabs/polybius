@@ -223,8 +223,16 @@ fn doing(status: &polybius_protocol::PartyStatus) -> Option<String> {
             Some(WritingTo::Agent) => "writing to an agent",
             _ => "writing",
         },
-        (Some(Activity::Recording), _) => "recording a voice message",
-        (Some(Activity::Attaching), _) => "attaching a file",
+        (Some(Activity::Recording), _) => match status.writing_to {
+            Some(WritingTo::You) => "recording a voice message for you",
+            Some(WritingTo::Agent) => "recording a voice message for an agent",
+            _ => "recording a voice message",
+        },
+        (Some(Activity::Attaching), _) => match status.writing_to {
+            Some(WritingTo::You) => "attaching a file for you",
+            Some(WritingTo::Agent) => "attaching a file for an agent",
+            _ => "attaching a file",
+        },
         // (The kind of tool an agent uses, in a word: `reading`, `executing`…)
         (None, Some(tool)) => tool.as_str(),
         (None, None) if status.tools => "working",

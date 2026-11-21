@@ -124,15 +124,16 @@ struct Doing {
 pub struct Status {
     /// The status, without `writing_to`.
     pub shown: PartyStatus,
-    /// While writing is what shows, the other party of each direct conversation they write in (in order, once each).
+    /// The other party of each direct conversation they do what shows in (write, record, attach; in order, once each).
     with: Vec<Party>,
 }
 
 impl Status {
-    /// The status as `viewer` sees it: while the party writes, to whom, in `viewer`'s terms, and never where.
+    /// The status as `viewer` sees it: while the party writes, records or attaches a file, for whom, in `viewer`'s
+    /// terms, and never where.
     pub fn seen_by(&self, viewer: Id) -> PartyStatus {
         let mut status = self.shown.clone();
-        if status.activity == Some(Activity::Typing) {
+        if status.activity.is_some() {
             status.writing_to = Some(writing_to(&self.with, viewer, self.shown.user_id));
         }
         status
@@ -498,10 +499,10 @@ impl Tracker {
             }
         }
         on.sort();
-        // While writing shows, with whom they write in direct conversations.
+        // With whom they do what shows (write, record, attach) in direct conversations.
         let mut with: Vec<Party> = Vec::new();
-        if activity == Some(Activity::Typing) {
-            let writing = self.doing.iter().filter(|(a, _)| a.user_id == user && a.activity == Activity::Typing);
+        if let Some(shown) = activity {
+            let writing = self.doing.iter().filter(|(a, _)| a.user_id == user && a.activity == shown);
             with = writing.filter_map(|(_, doing)| doing.with).collect();
             with.sort_unstable();
             with.dedup();
@@ -1327,12 +1328,25 @@ mod tests {
         for viewer in [ADA, AGENT, BO] {
             assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Others));
         }
-        // Recording somewhere shows before writing, which then says nothing of to whom.
+        // Recording somewhere shows before writing, and says for whom it records, not to whom he writes: here, in a
+        // channel, for others.
         writes(&mut tracker, CY, 10, Some(person(ADA)), true);
         let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 13) };
         tracker.activity(recording, true, members(), 1_000);
         assert_eq!(tracker.status(CY, ADA, 1_000).activity, Some(Activity::Recording));
-        assert_eq!(words(&tracker, CY, ADA), None);
+        assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::Others));
+        // Recording for an agent, or attaching a file for it: for an agent, as writing to it.
+        tracker.activity(recording, false, members(), 1_000);
+        let for_agent = Audience { members: Arc::from(vec![CY, AGENT]), with: Some(agent(AGENT)) };
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 11) };
+        tracker.activity(recording, true, for_agent.clone(), 1_000);
+        assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
+        assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
+        tracker.activity(recording, false, for_agent.clone(), 1_000);
+        let attaching = PlaceActivity { activity: Activity::Attaching, ..typing(CY, 11) };
+        tracker.activity(attaching, true, for_agent, 1_000);
+        assert_eq!(tracker.status(CY, BO, 1_000).activity, Some(Activity::Attaching));
+        assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
     }
 
     #[test]
