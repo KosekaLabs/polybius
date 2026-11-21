@@ -500,10 +500,15 @@ function build() {
 }
 
 // The keyboard lies in the app's own layer (`.app-root`, the box's), above its panes, the sidebar and its veil (whose
-// sidebar stops above it), under the dialogs (keyboard.css); the body only without one.
+// sidebar stops above it), under the dialogs (keyboard.css); the body only without one. Typing into a field of a
+// dialog, it lies over the dialogs (`data-raised`), which rise above it.
+const DIALOGS = '.dialog-frame, [role="dialog"]'
 function home(hooks) {
 	const root = hooks?.root?.closest?.(".app-root") ?? document.body
 	if (panel.parentNode !== root) root.append(parts.pull, panel)
+	const raised = Boolean(hooks?.field && hooks.editor.closest?.(DIALOGS))
+	panel.toggleAttribute("data-raised", raised)
+	parts.pull.toggleAttribute("data-raised", raised)
 }
 
 // Made ahead, as soon as this device asks for the keyboard: its stylesheet and its pane, so the first tap in the box
@@ -1594,6 +1599,7 @@ function slideTo(up) {
 		remeasure()
 		if (up) return
 		panel.hidden = true
+		makeRoom(null)
 		root.classList.remove("own-keyboard")
 		root.style.removeProperty("--own-keyboard")
 	}, slideMs() + 40)
@@ -1610,6 +1616,7 @@ function show(hooks) {
 		if (shown !== hooks) return
 		if (!panel) build()
 		home(hooks)
+		if (!hooks.field) makeRoom(null)
 		panel.setAttribute("aria-label", tr("Keyboard"))
 		parts.bar.setAttribute("aria-label", tr("Send"))
 		const layout = layoutFor(settings.layout, window.polybiusLanguage || document.documentElement.lang)
@@ -1741,25 +1748,43 @@ function onResize() {
 	setInset(room)
 }
 
-// ---- Fields: a page's own inputs that ask for it ---------------------------------------------------------------------
+// ---- Fields: every field of text in the app ------------------------------------------------------------------------
 //
-// Besides the message box, a field marked `data-own-keyboard` (an input of text, or a text area: the sign-up and sign-in
-// pages' fields) types with this keyboard on a phone, never with the system's: it asks the browser for none
+// Besides the message box, every field of text of the page (an input of text, a search, an address, a number, a
+// password, or a text area) types with this keyboard on a phone, never with the system's: it asks the browser for none
 // (`inputmode="none"`, set as it comes into the page, so that the system's never shows even for a moment), and the
-// keyboard comes as it takes the focus and goes as it loses it. It types into the field as a person would (the browser's
-// `input` event follows each change, so the page sees it); new line presses Enter (the field's form is sent, unless the
-// page took the key), tab goes to the next such field, and the bar above the keyboard sends the field's form. A field
-// whose words start no sentence (`autocapitalize="off"`, an address, a password) gets no capital by itself and no ". "
-// from two spaces. The page leaves room for the keyboard under its fields (`data-keyboard-room`, keyboard.css), and the
-// field stays in view above it.
+// keyboard comes as it takes the focus and goes as it loses it (or leaves the page). Only a terminal's field
+// (`.xterm`, which reads keys of its own) and one marked `data-system-keyboard` keep the system's. It types into the
+// field as a person would (the browser's `input` event follows each change, so the page sees it); new line presses
+// Enter (the field's form is sent, unless the page took the key), tab goes to the next field, and the bar above the
+// keyboard sends the field's form. A field whose words start no sentence (`autocapitalize="off"`, an input unless it
+// says otherwise, an address, a password) gets no capital by itself and no ". " from two spaces.
+//
+// The page makes room for the keyboard: a dialog rises above it (keyboard.css), the keyboard then lying over the
+// dialog's veil (`data-raised`); elsewhere the field's scroller leaves room under its content (`data-keyboard-room`, on
+// the sign-up page for good, else while the keyboard serves the field), and the field stays in view above it.
 
-const FIELDS = "input[data-own-keyboard], textarea[data-own-keyboard]"
+const FIELDS = [
+	"input:not([type])",
+	'input[type="text"]',
+	'input[type="search"]',
+	'input[type="email"]',
+	'input[type="url"]',
+	'input[type="tel"]',
+	'input[type="password"]',
+	'input[type="number"]',
+	"textarea",
+].join(", ")
+const KEPT = '.xterm, [data-system-keyboard]'
 const SET_MODE = "data-pkb-inputmode" // (the field's own `inputmode`, while the keyboard's stands in its place)
 const fieldHooks = new WeakMap()
 let fieldWatch = null
 
 // Whether `node` is a field this keyboard types into now.
-const ownField = (node) => Boolean(node?.matches?.(FIELDS)) && !node.readOnly && !node.disabled && wanted()
+const ownField = (node) => askable(node) && !node.readOnly && !node.disabled && wanted()
+
+// Whether `node` is a field of text that asks for this keyboard (whether or not it can be typed into now).
+const askable = (node) => Boolean(node?.matches?.(FIELDS)) && !node.closest?.(KEPT)
 
 // Every field that asks for it asks the browser for no keyboard of its own while this device asks for this one (and
 // those that come later, as they come); else they have the system's again.
@@ -1767,6 +1792,7 @@ function applyFields() {
 	if (typeof document.querySelectorAll !== "function") return
 	const on = wanted()
 	const mark = (field) => {
+		if (!askable(field)) return
 		if (!field.hasAttribute(SET_MODE)) field.setAttribute(SET_MODE, field.getAttribute("inputmode") ?? "")
 		field.setAttribute("inputmode", "none")
 	}
@@ -1774,6 +1800,8 @@ function applyFields() {
 		for (const field of document.querySelectorAll(FIELDS)) mark(field)
 		if (!fieldWatch && typeof MutationObserver === "function" && document.body) {
 			fieldWatch = new MutationObserver((records) => {
+				// (The field typed into left the page, its dialog closed: the keyboard goes with it.)
+				if (shown?.field && !shown.editor.isConnected) hide(shown, true)
 				for (const record of records) {
 					for (const node of record.addedNodes) {
 						if (node.nodeType !== 1) continue
@@ -1852,6 +1880,7 @@ function hooksOf(field) {
 	hooks = {
 		root: field,
 		editor: field,
+		field: true,
 		text() {
 			const [start, end] = span()
 			return {before: field.value.slice(0, start), after: field.value.slice(end), code: !capitalizes(field)}
@@ -1915,9 +1944,32 @@ function onFieldFocus(event) {
 		field.setAttribute("inputmode", "none")
 	}
 	show(hooksOf(field))
+	makeRoom(field)
 	setTimeout(() => {
 		if (shown?.editor === field && typeof field.scrollIntoView === "function") field.scrollIntoView({block: "nearest", behavior: "smooth"})
 	}, slideMs() + 60)
+}
+
+// The scroller the keyboard gave room under its content, while it serves a field there.
+let roomed = null
+
+// Room under the scroller holding `field` (`null`: none any more), unless a dialog holds it (the dialog rises instead)
+// or the page keeps room there for good.
+function makeRoom(field) {
+	let scroller = null
+	if (field && !field.closest?.(DIALOGS) && typeof getComputedStyle === "function") {
+		for (let node = field.parentElement; node && node !== document.body; node = node.parentElement) {
+			if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) {
+				scroller = node
+				break
+			}
+		}
+	}
+	if (scroller?.hasAttribute("data-keyboard-room") && scroller.getAttribute("data-keyboard-room") !== "auto") scroller = null
+	if (scroller === roomed) return
+	if (roomed) roomed.removeAttribute("data-keyboard-room")
+	roomed = scroller
+	if (roomed) roomed.setAttribute("data-keyboard-room", "auto")
 }
 
 function onFieldBlur(event) {

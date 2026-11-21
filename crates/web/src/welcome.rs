@@ -35,12 +35,11 @@ fn capitals(autocomplete: &str) -> &'static str {
     if autocomplete == "name" { "words" } else { "off" }
 }
 
-/// A field, typed with Polybius's own keyboard on a phone (`data-own-keyboard`, `public/prompt/keyboard.js`).
 fn field(label: &'static str, kind: &'static str, value: Signal<String>, autocomplete: &'static str) -> View {
     view! {
         label(class="block") {
             span(class="label") { (label) }
-            input(class="field", r#type=kind, autocomplete=autocomplete, autocapitalize=capitals(autocomplete), data-own-keyboard="", bind:value=value)
+            input(class="field", r#type=kind, autocomplete=autocomplete, autocapitalize=capitals(autocomplete), bind:value=value)
         }
     }
 }
@@ -62,7 +61,6 @@ fn field_or(
                 autocomplete=autocomplete,
                 autocapitalize=capitals(autocomplete),
                 placeholder=placeholder,
-                data-own-keyboard="",
                 bind:value=value,
             )
         }
