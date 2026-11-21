@@ -328,6 +328,7 @@ fn workspace_tool(tool: &str) -> ToolUse {
         "draft" | "attach" | "send" | "post" | "tell" => ToolUse::Writing,
         tool if crate::memory::tools::TOOLS.contains(&tool) => ToolUse::Remembering,
         "update" | "server_run" | "job" => ToolUse::Executing,
+        "search" => ToolUse::Searching,
         tool if tool.starts_with("browser_") => ToolUse::Browsing,
         "rollover" | "watch" => ToolUse::Working,
         // (The rest look something up: who is here, a conversation, the drafts, a party's rights, its sessions, a
@@ -483,6 +484,7 @@ mod tests {
         }
         assert_eq!((workspace("update"), workspace("server_run")), (ToolUse::Executing, ToolUse::Executing));
         assert_eq!((workspace("job"), workspace("watch")), (ToolUse::Executing, ToolUse::Working));
+        assert_eq!(workspace("search"), ToolUse::Searching);
         for tool in crate::agent_tools::BROWSER_TOOLS {
             assert_eq!(workspace(tool), ToolUse::Browsing, "{tool}");
         }
