@@ -474,3 +474,109 @@
 		transition-duration: 0.01ms !important;
 	}
 }
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * The suggestions ("suggestions" preview, keyboard.js): three pills of glass floating just above the message box (in
+ * it, so they rise and fall with it), over the conversation, the best in the middle, a little larger and in the
+ * accent. A new word comes in with a small rise; they fade as the keyboard goes, and give way to the list of parties
+ * an @ opens.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+.pkb-suggest {
+	position: absolute;
+	z-index: 4;
+	left: 50%;
+	bottom: calc(100% + var(--space, 10px) * 0.8);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: calc(var(--space, 10px) * 0.6);
+	width: max-content;
+	max-width: calc(100vw - var(--space, 10px) * 2);
+	transform: translate(-50%, 6px) scale(0.97);
+	opacity: 0;
+	pointer-events: none;
+	transition:
+		opacity 0.18s ease,
+		transform 0.26s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.pkb-suggest[data-shown] {
+	transform: translate(-50%, 0) scale(1);
+	opacity: 1;
+	pointer-events: auto;
+}
+
+.pbx:has(.pbx-mentions:not([hidden])) .pkb-suggest {
+	opacity: 0;
+	pointer-events: none;
+}
+
+.pkb-suggest-pill {
+	min-width: 0;
+	max-width: 34vw;
+	height: 34px;
+	padding: 0 14px;
+	overflow: hidden;
+	border: 0;
+	border-radius: 999px;
+	background-color: var(--glass);
+	background-image: var(--glass-sheen);
+	-webkit-backdrop-filter: var(--blur);
+	backdrop-filter: var(--blur);
+	box-shadow:
+		0 0 0 1px var(--glass-edge),
+		var(--glass-shadow);
+	color: rgb(var(--text));
+	font: 500 15px/34px var(--font-sans, system-ui, sans-serif);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	-webkit-tap-highlight-color: transparent;
+	touch-action: none;
+	transition:
+		transform 0.12s ease,
+		background-color 0.12s ease;
+}
+
+.pkb-suggest-pill[hidden] {
+	display: none;
+}
+
+.pkb-suggest-pill[data-best] {
+	height: 38px;
+	padding: 0 18px;
+	font-size: 16px;
+	font-weight: 600;
+	line-height: 38px;
+	color: rgb(var(--accent));
+	box-shadow:
+		0 0 0 1px color-mix(in srgb, rgb(var(--accent)) 45%, var(--glass-edge)),
+		var(--glass-shadow);
+}
+
+.pkb-suggest-pill[data-pressed] {
+	transform: scale(0.94);
+	background-color: color-mix(in srgb, rgb(var(--accent)) 14%, var(--glass));
+}
+
+.pkb-suggest-pill[data-new] {
+	animation: pkb-suggest-in 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes pkb-suggest-in {
+	from {
+		opacity: 0.35;
+		transform: translateY(5px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.pkb-suggest,
+	.pkb-suggest-pill {
+		transition: none;
+	}
+
+	.pkb-suggest-pill[data-new] {
+		animation: none;
+	}
+}

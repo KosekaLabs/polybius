@@ -167,8 +167,8 @@ mod tests {
         assert!(ISLAND.contains(&format!("const DEFAULTS = {{layout: \"{}\", haptics: {}}}", d.layout.id(), d.haptics)));
         // The only keyboard in the message box, on a phone.
         assert!(ISLAND.contains("const wanted = () => onPhone()\n"));
-        // Nothing suggested: no words asked of the conversation or of the server.
-        assert!(!ISLAND.contains("suggestions") && !ISLAND.contains("corpus"));
+        // (The "suggestions" preview suggests words, chosen on this device by suggest.js: nothing asked of the server.)
+        assert!(ISLAND.contains(r#"new URL("suggest.js", import.meta.url)"#) && !ISLAND.contains("/api/"));
     }
 
     #[test]
