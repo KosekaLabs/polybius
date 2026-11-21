@@ -251,7 +251,7 @@ pub(crate) fn note(log: &Path, line: &str) {
 }
 
 /// The last lines of an update's log, without the terminal's colour codes.
-fn tail(log: &Path) -> String {
+pub(crate) fn tail(log: &Path) -> String {
     let text = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.trim().is_empty()).collect();
     let first = lines.len().saturating_sub(TAIL);

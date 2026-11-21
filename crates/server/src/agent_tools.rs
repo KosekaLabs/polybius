@@ -886,7 +886,13 @@ async fn version(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let asker = as_now(state, &caller.asker).await?;
     if crate::updates::may_update(&agent) || crate::updates::may_update(&asker) {
         crate::updates::check_if_stale(state).await;
-        return Ok(json!({ "version": crate::updates::described(state).await.map_err(failed)? }));
+        // (With how the last update went, step by step, as its log ends: the server's own file, which the agent
+        // cannot read.)
+        let log = crate::deploy::tail(&state.layout.update_log());
+        return Ok(json!({
+            "version": crate::updates::described(state).await.map_err(failed)?,
+            "last_update_log": (!log.is_empty()).then_some(log),
+        }));
     }
     let running = crate::updates::overview(state).await.map_err(failed)?.running;
     Ok(json!({
@@ -1376,8 +1382,9 @@ fn workspace_listing() -> Value {
             "name": "version",
             "description": "Which version of Polybius runs now, and what it follows; for those who may update (you or \
                 the person you work for, as with `update`), also what of its source is not in it yet (what the next \
-                update would bring, commit by commit), an update's step while one is under way, and why the last one \
-                failed, if it did. To know whether a change is live yet.",
+                update would bring, commit by commit), an update's step while one is under way, why the last one \
+                failed, if it did, and how its log ends (each step it took, the tests it ran). To know whether a \
+                change is live yet.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
