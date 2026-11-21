@@ -765,149 +765,41 @@ pub const MIN_IDLE_ROLLOVER: u64 = 100_000;
 pub const MAX_IDLE_ROLLOVER: u64 = 1_000_000;
 pub const DEFAULT_IDLE_ROLLOVER: u64 = 250_000;
 
-/// The speech-to-text model that transcribes voice messages on the server (Whisper, its multilingual sizes), or none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SpeechModel {
-    Off,
-    Tiny,
-    #[default]
-    Base,
-    Small,
-    Medium,
-    /// Large v3 Turbo: large v3's listening with a lighter writing, the most accurate (French included).
-    Turbo,
-}
-
-impl SpeechModel {
-    pub const ALL: [SpeechModel; 6] =
-        [SpeechModel::Off, SpeechModel::Tiny, SpeechModel::Base, SpeechModel::Small, SpeechModel::Medium, SpeechModel::Turbo];
-
-    /// Its name, as kept and as its files are named (`base`).
-    pub fn name(self) -> &'static str {
-        match self {
-            SpeechModel::Off => "off",
-            SpeechModel::Tiny => "tiny",
-            SpeechModel::Base => "base",
-            SpeechModel::Small => "small",
-            SpeechModel::Medium => "medium",
-            SpeechModel::Turbo => "large-v3-turbo",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.name() == name.trim())
-    }
-
-    /// About how large its files are, in bytes (to say before it is downloaded).
-    pub fn size(self) -> u64 {
-        match self {
-            SpeechModel::Off => 0,
-            SpeechModel::Tiny => 151_000_000,
-            SpeechModel::Base => 290_000_000,
-            SpeechModel::Small => 967_000_000,
-            SpeechModel::Medium => 3_056_000_000,
-            SpeechModel::Turbo => 1_618_000_000,
-        }
-    }
-}
-
-/// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): the model chosen (only `model`
-/// is taken), those on the server's disk, the one in memory, a download under way (bytes so far, of how many), the last
-/// problem, and whether a command of the server's (`POLYBIUS_TRANSCRIBE`) transcribes instead.
+/// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
+/// only field a `PUT` takes), where that stands now, and the busy file the server's command line named (a path on the
+/// server, empty for none). One model only, Whisper large v3 turbo, on a graphics card only.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transcription {
-    pub model: SpeechModel,
+    pub on: bool,
     #[serde(default)]
-    pub downloaded: Vec<SpeechModel>,
-    #[serde(default)]
-    pub loaded: Option<SpeechModel>,
-    #[serde(default)]
-    pub downloading: Option<(SpeechModel, u64, u64)>,
-    #[serde(default)]
-    pub problem: Option<String>,
-    #[serde(default)]
-    pub command: bool,
-    /// The graphics cards: what the command line chose, and where the last voice message was transcribed. Not taken
-    /// from a `PUT`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub card: Option<TranscriptionCard>,
-}
-
-/// Transcription on the server's graphics cards (`Transcription::card`), as the server's command line set it (`polybius
-/// transcription`): whether this server's Polybius can (built with CUDA, the `cuda` feature), where voice messages go
-/// (`mode`), the file whose presence keeps them off the cards (`busy_file`: a path on the server, empty for none), and
-/// where the last one was transcribed, and whether the model is on a card now (or why not). Read only: nothing of it is taken from a `PUT`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TranscriptionCard {
-    #[serde(default)]
-    pub built: bool,
-    #[serde(default)]
-    pub mode: CardMode,
+    pub stands: Standing,
     #[serde(default)]
     pub busy_file: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last: Option<CardUse>,
-    /// The model on a card now, waiting for voice messages, if it is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_card: Option<CardHeld>,
-    /// Why the model last left a card, or cannot go on one now (`card 0 had only 300 MiB free`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub let_go: Option<String>,
 }
 
-/// The speech-to-text model on a graphics card: which card (its number), and which model.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CardHeld {
-    pub card: u32,
-    pub model: SpeechModel,
-}
-
-/// Where voice messages are transcribed: on a graphics card when one has room (`auto`, the default), on a card
-/// whatever its room, or on the processor alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CardMode {
+/// Where transcription stands (`Transcription::stands`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "is")]
+pub enum Standing {
+    /// Turned off: voice messages arrive without a transcript.
     #[default]
-    Auto,
-    Card,
-    Processor,
-}
-
-impl CardMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            CardMode::Auto => "auto",
-            CardMode::Card => "card",
-            CardMode::Processor => "processor",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        [CardMode::Auto, CardMode::Card, CardMode::Processor].into_iter().find(|m| m.name() == name.trim())
-    }
-}
-
-/// Where a voice message was transcribed: on the card, or on the processor, and why not on the card.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "on")]
-pub enum CardUse {
-    Card,
-    /// The command line chose the processor, or this Polybius was built without CUDA.
     Off,
-    /// The busy file was there (a training timing itself, say).
-    Busy,
-    /// The card had too little memory free (MiB free, MiB needed).
-    Memory {
-        free: u64,
-        need: u64,
-    },
-    /// No card answered (`nvidia-smi`).
+    /// A command of the server's (`POLYBIUS_TRANSCRIBE`) transcribes instead.
+    Command,
+    /// This Polybius was built without CUDA: it cannot run the model.
+    NotBuilt,
+    /// The model's files are downloading (bytes so far, of how many).
+    Downloading { done: u64, total: u64 },
+    /// No graphics card answered.
     NoCard,
-    /// The card was tried and failed (what it said): the processor took over.
-    Failed {
-        problem: String,
-    },
+    /// The model is loading onto a card (its number).
+    Loading { card: u32 },
+    /// The model is on a card (its number), holding this many MiB of its memory, ready.
+    Ready { card: u32, held: u64 },
+    /// The busy file is there: the model stays off the card, and voice messages wait.
+    Busy,
+    /// The card failed (what it said); it is tried again shortly.
+    Failed { problem: String },
 }
 
 /// Where a person is, for their time (`PUT /api/me/whereabouts`): the time zone their device is set to (its IANA
@@ -1885,19 +1777,6 @@ pub struct MonitorHolder {
     pub user_id: Id,
     #[serde(default)]
     pub granted_by: Option<Id>,
-}
-
-/// What `PUT /api/admins/{user_id}` takes (an admin): whether that person is an admin, and the one deciding confirming
-/// it is them: with one of their passkeys, or their password typed again.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminGrant {
-    pub admin: bool,
-    /// The password of the one deciding, if their account still has one.
-    #[serde(default)]
-    pub password: String,
-    /// Else one of their passkeys, signing a confirmation (`POST /api/me/passkeys/confirm` began it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub passkey: Option<PasskeyAnswer>,
 }
 
 /// What `PUT /api/parties/{user_id}/head` takes (a head): whether that person is a head of the workspace.

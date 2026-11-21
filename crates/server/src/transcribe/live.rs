@@ -5,9 +5,9 @@
 //! half second there (between two words, not in one), in the language heard in the first part. When the voice message
 //! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined.
 //!
-//! Only while the model is on a graphics card (`card`): on the processor a part takes about as long as its speech, and
-//! would hold two of its cores all through a recording, so a voice message there is transcribed whole once sent, as
-//! before. A part that fails, a piece missing, or anything else amiss: the voice message is transcribed whole.
+//! Only while the model is on the graphics card now (`card`): a part is not kept waiting for it, while the whole
+//! voice message, once sent, is. A part that fails, a piece missing, or anything else amiss: the voice message is
+//! transcribed whole.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -123,7 +123,7 @@ pub async fn piece(
         return Err(ApiError::BadRequest("A piece of a recording is a second of it.".into()));
     }
     // (Nothing to do when voice messages are not transcribed here, or by a command.)
-    if super::by_command() || super::chosen(&state).await == polybius_protocol::SpeechModel::Off {
+    if super::by_command() || !super::on(&state).await {
         return Ok(StatusCode::NO_CONTENT);
     }
     let dir = folder(&state);

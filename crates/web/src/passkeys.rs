@@ -1,6 +1,5 @@
 //! Passkeys, the way into Polybius (the server's `passkeys.rs`): signing in with one, making one (at sign-up, with a
-//! recovery link, or another for one's account), confirming it is oneself with one (an admin made), and the card in
-//! the settings that lists one's passkeys. The browser's side is `public/ui/passkey.js` (WebAuthn, with JSON text).
+//! recovery link, or another for one's account), and the card in the settings that lists one's passkeys. The browser's side is `public/ui/passkey.js` (WebAuthn, with JSON text).
 
 use polybius_protocol::{Passkey, PasskeyAnswer, PasskeyStart, User};
 use sycamore::prelude::*;
@@ -112,12 +111,6 @@ pub async fn add() -> ApiResult<Vec<Passkey>> {
     let started = api::post::<PasskeyStart>("/api/me/passkeys/start", &()).await?;
     let answer = make(started).await?;
     api::post::<Vec<Passkey>>("/api/me/passkeys/finish", &answer).await
-}
-
-/// One of one's passkeys, confirming it is oneself (an admin made, say).
-pub async fn confirm() -> ApiResult<PasskeyAnswer> {
-    let started = api::post::<PasskeyStart>("/api/me/passkeys/confirm", &()).await?;
-    sign(started).await
 }
 
 /// The day a moment fell on, inside a sentence: `today`, `yesterday`, or `Monday 9 November`.

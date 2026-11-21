@@ -1,12 +1,12 @@
-//! Voice messages transcribed on the server itself, so no recording leaves it: Whisper (OpenAI's speech-to-text model,
-//! open weights under the MIT licence), run in Rust (candle, through `whisper`) on the processor, on two threads, one
-//! recording at a time.
+//! Voice messages transcribed on the server itself, so no recording leaves it: Whisper large v3 turbo (OpenAI's
+//! speech-to-text model, open weights under the MIT licence), run in Rust (candle, through `whisper`) on the server's
+//! graphics card, in 16-bit numbers. One model, in one place: no smaller one, and never the processor.
 //!
-//! - **The model** is an admin's choice (Settings → Transcription): off, tiny, base (the default), small, medium or
-//!   large v3 turbo, each the multilingual one (large v3's hears 128 mel bands, the others 80). Its files (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded once from its
-//!   page on Hugging Face into the installation's `models/whisper-<size>/` (at once when it is chosen, else when a
-//!   voice message first needs it), and the model is kept in memory once loaded, for the next recording, until
-//!   none has come for a quarter of an hour (`IDLE`).
+//! - **One switch** (Settings → Transcription, the admins; or `polybius transcription on|off`). On, the rest is
+//!   automatic: the model's files (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded once from its
+//!   page on Hugging Face into the installation's `models/whisper-large-v3-turbo/`, and it is loaded onto the card
+//!   with the most memory free, where it stays (`card`). Off, it leaves the card, and voice messages arrive without a
+//!   transcript; their senders can write one. When the card fails, they arrive without one too.
 //! - **A recording** is decoded (WebM or Ogg with Opus: a computer's or an Android phone's; MP4 with AAC: an iPhone's;
 //!   WAV), made mono at 16 kHz, cut into 30-second windows, and each window is transcribed greedily in the language
 //!   Whisper hears in it; a window it hears no speech in gives nothing.
@@ -22,11 +22,11 @@ use axum::{Json, extract::State};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::whisper::{self as m, Config};
-use polybius_protocol::{SpeechModel, Transcription, access::Act};
+use polybius_protocol::{Standing, Transcription, access::Act};
 
 mod card;
 pub mod live;
-pub use card::{command, worker};
+pub use card::worker;
 
 use crate::{
     AppState,
@@ -35,97 +35,102 @@ use crate::{
     error::ApiResult,
 };
 
-/// Where each model's files are downloaded from (`{size}` replaced).
-const SOURCE: &str = "https://huggingface.co/openai/whisper-{size}/resolve/main/";
-/// The files of a model, as its page names them.
+/// The model, as its files are named.
+const NAME: &str = "large-v3-turbo";
+/// The model, as it is said.
+pub const MODEL: &str = "Whisper large-v3-turbo";
+/// Where its files are downloaded from.
+const SOURCE: &str = "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/main/";
+/// Its files, as its page names them.
 const FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
-/// The installation's setting that keeps the model chosen.
-const SETTING: &str = "transcription_model";
-/// The model's threads: two of the server's processor, which stays shared.
-const THREADS: usize = 2;
+/// About how large its files are, in bytes (to say while they download).
+const SIZE: u64 = 1_618_000_000;
+/// The installation's setting that keeps the switch (`on` or `off`).
+const SETTING: &str = "transcription";
+/// The setting that kept the model chosen, before there was only one: `off` there means off.
+const OLD_SETTING: &str = "transcription_model";
 /// The most tokens a 30-second window gives (Whisper's text context is 448: half for the text, as its own code does).
 const MOST_TOKENS: usize = 224;
 /// Past this likelihood of no speech in a window, it gives nothing (Whisper's own threshold).
 const NO_SPEECH: f64 = m::NO_SPEECH_THRESHOLD;
 
-/// How long a model stays in memory with no recording to transcribe: the larger ones hold gigabytes of the server's
-/// shared memory, so an idle one is let go of, and loaded again with the next voice message.
-const IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// The download under way (bytes so far, of how many), and the last one's problem.
+static DOWNLOAD: Mutex<(Option<(u64, u64)>, Option<String>)> = Mutex::new((None, None));
 
-/// Each recording transcribed counts here: a model is let go of only if none came during its `IDLE`.
-static USES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// What the admins see of it besides the model chosen: the model in memory, a download under way, the last problem.
-#[derive(Default)]
-struct Status {
-    loaded: Option<SpeechModel>,
-    downloading: Option<(SpeechModel, u64, u64)>,
-    problem: Option<String>,
+fn download() -> std::sync::MutexGuard<'static, (Option<(u64, u64)>, Option<String>)> {
+    DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(Mutex::default);
-
-fn status() -> std::sync::MutexGuard<'static, Status> {
-    STATUS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The model in memory, once loaded: one recording at a time goes through it.
-static ENGINE: LazyLock<Mutex<Option<Engine>>> = LazyLock::new(Mutex::default);
 
 /// One download at a time.
 static DOWNLOADING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
-
-/// The model's own threads.
-static POOL: LazyLock<Option<rayon::ThreadPool>> =
-    LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(THREADS).thread_name(|i| format!("whisper-{i}")).build().ok());
 
 /// Whether a command of the server's transcribes instead (`voice`).
 pub fn by_command() -> bool {
     std::env::var("POLYBIUS_TRANSCRIBE").is_ok_and(|c| !c.trim().is_empty())
 }
 
-/// Starts what transcription keeps running: the guard of the model on a graphics card, and the live recordings' care.
+/// Starts what transcription keeps running: the model on the card, and the live recordings' care. The other models'
+/// files, from when there were several, are removed.
 pub fn start(state: &AppState) {
+    tidy(&state.layout.models());
     card::start(state);
     live::start(state);
 }
 
-/// The model the admins chose (base when none did).
-pub async fn chosen(state: &AppState) -> SpeechModel {
-    let kept = setting(&state.accounts, SETTING).await.ok().flatten();
-    kept.as_deref().and_then(SpeechModel::from_name).unwrap_or_default()
+/// Removes the folders of the models no longer used (`whisper-base/`…) from `models`.
+fn tidy(models: &Path) {
+    let Ok(entries) = std::fs::read_dir(models) else { return };
+    let ours = format!("whisper-{NAME}");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("whisper-") && name != ours && entry.path().is_dir() {
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => tracing::info!("Removed the speech-to-text model {name}, no longer used"),
+                Err(e) => tracing::warn!("Could not remove {}: {e}", entry.path().display()),
+            }
+        }
+    }
 }
 
-/// Whether voice messages are transcribed at all (by a command, or by the model chosen).
+/// Whether the switch is on (on unless an admin turned it off, or chose no model before there was only one).
+pub async fn switched_on(state: &AppState) -> bool {
+    match setting(&state.accounts, SETTING).await.ok().flatten() {
+        Some(kept) => kept == "on",
+        None => setting(&state.accounts, OLD_SETTING).await.ok().flatten().is_none_or(|old| old != "off"),
+    }
+}
+
+/// Whether voice messages are transcribed at all: by a command, or by the model, switched on in a Polybius built to
+/// run it.
 pub async fn on(state: &AppState) -> bool {
-    by_command() || chosen(state).await != SpeechModel::Off
+    by_command() || (card::BUILT && switched_on(state).await)
 }
 
-/// The folder of a model's files.
-fn folder(models: &Path, model: SpeechModel) -> PathBuf {
-    models.join(format!("whisper-{}", model.name()))
+/// The folder of the model's files.
+fn folder(models: &Path) -> PathBuf {
+    models.join(format!("whisper-{NAME}"))
 }
 
-/// Whether a model's files are all on the disk.
-fn downloaded(models: &Path, model: SpeechModel) -> bool {
-    model != SpeechModel::Off && FILES.iter().all(|f| folder(models, model).join(f).is_file())
+/// Whether the model's files are all on the disk.
+fn downloaded(models: &Path) -> bool {
+    FILES.iter().all(|f| folder(models).join(f).is_file())
 }
 
-/// Downloads a model's files if they are not on the disk yet (each to a `.part` first, then renamed). Answers its folder.
-async fn ensure(models: &Path, model: SpeechModel) -> Result<PathBuf, String> {
-    let dir = folder(models, model);
-    if downloaded(models, model) {
+/// Downloads the model's files if they are not on the disk yet (each to a `.part` first, then renamed). Answers its
+/// folder.
+async fn ensure(models: &Path) -> Result<PathBuf, String> {
+    let dir = folder(models);
+    if downloaded(models) {
         return Ok(dir);
     }
     let _one = DOWNLOADING.lock().await;
-    if downloaded(models, model) {
+    if downloaded(models) {
         return Ok(dir);
     }
     tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("Could not make {}: {e}", dir.display()))?;
     let client = reqwest::Client::new();
-    let total = model.size();
     let mut so_far = 0_u64;
-    status().downloading = Some((model, 0, total));
+    *download() = (Some((0, SIZE)), None);
     let result = async {
         for name in FILES {
             let path = dir.join(name);
@@ -133,14 +138,14 @@ async fn ensure(models: &Path, model: SpeechModel) -> Result<PathBuf, String> {
                 so_far += tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
                 continue;
             }
-            let url = format!("{}{name}", SOURCE.replace("{size}", model.name()));
+            let url = format!("{SOURCE}{name}");
             let mut response = client.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
             let part = dir.join(format!("{name}.part"));
             let mut file = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
             while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
                 tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| e.to_string())?;
                 so_far += chunk.len() as u64;
-                status().downloading = Some((model, so_far, total.max(so_far)));
+                download().0 = Some((so_far, SIZE.max(so_far)));
             }
             tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| e.to_string())?;
             drop(file);
@@ -149,23 +154,34 @@ async fn ensure(models: &Path, model: SpeechModel) -> Result<PathBuf, String> {
         Ok::<(), String>(())
     }
     .await;
-    status().downloading = None;
+    download().0 = None;
     match result {
         Ok(()) => {
-            tracing::info!("The speech-to-text model {} is downloaded", model.name());
+            tracing::info!("The speech-to-text model {NAME} is downloaded");
             Ok(dir)
         }
         Err(e) => {
-            let problem = format!("The model {} could not be downloaded: {e}", model.name());
+            let problem = format!("the model could not be downloaded: {e}");
             tracing::warn!("{problem}");
-            status().problem = Some(problem.clone());
+            download().1 = Some(problem.clone());
+            card::download_failed();
             Err(problem)
         }
     }
 }
 
-/// The transcript of the recording at `path`, by the model the admins chose (downloaded and loaded as needed). Empty
-/// when it hears no speech.
+/// Downloads the model in the background, unless a download is under way.
+fn download_soon(models: PathBuf) {
+    if DOWNLOADING.try_lock().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = ensure(&models).await;
+    });
+}
+
+/// The transcript of the recording at `path`, by the model on the card (waiting for it there, if it is loading or the
+/// busy file keeps it off). Empty when it hears no speech.
 pub async fn transcript(state: &AppState, path: &Path) -> Result<String, String> {
     transcript_in(state, path, None).await.map(|heard| heard.text)
 }
@@ -182,95 +198,43 @@ pub struct Heard {
 pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>) -> Result<Heard, String> {
     let ask =
         card::Ask { audio: path.to_string_lossy().into_owned(), language: language.map(str::to_owned), ..card::Ask::default() };
-    part(state, ask, false).await.and_then(|heard| heard.ok_or_else(|| "not on the graphics card".into()))
+    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not on the graphics card".into()))
 }
 
-/// The transcript of what `ask` names (a part of a recording), on the graphics card if the model is there, else (unless
-/// `card_only`: none then) on the processor.
-async fn part(state: &AppState, ask: card::Ask, card_only: bool) -> Result<Option<Heard>, String> {
-    let model = chosen(state).await;
-    if model == SpeechModel::Off {
+/// The transcript of what `ask` names (a part of a recording), by the model on the card: if it is not there now, none,
+/// unless `wait`, which waits for it (`card::WAIT` at most).
+async fn part(state: &AppState, ask: card::Ask, wait: bool) -> Result<Option<Heard>, String> {
+    if !on(state).await {
         return Err("transcription is off".into());
     }
-    let dir = ensure(&state.layout.models(), model).await?;
-    // (On the graphics card when it may go there, else on the processor.)
-    if let Some(heard) = card::transcribe(state, model, &dir, &ask, !card_only).await {
-        return Ok(Some(heard));
-    }
-    if card_only {
-        return Ok(None);
-    }
-    let card::Ask { audio: path, from, to, language } = ask;
-    let done = tokio::task::spawn_blocking(move || {
-        let audio = decode(Path::new(&path))?;
-        let audio = between(&audio, from, to);
-        let mut engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
-        if engine.as_ref().is_none_or(|e| e.model != model) {
-            *engine = None;
-            status().loaded = None;
-            *engine = Some(
-                Engine::load(model, &dir, Device::Cpu)
-                    .map_err(|e| format!("The model {} could not be loaded: {e}", model.name()))?,
-            );
-            status().loaded = Some(model);
-        }
-        let engine = engine.as_mut().ok_or("no model")?;
-        let forced = match language.as_deref() {
-            Some(code) => Some(engine.language(code)?),
-            None => None,
-        };
-        let mut run = || engine.transcribe(audio, forced).map_err(|e| e.to_string());
-        match POOL.as_ref() {
-            Some(pool) => pool.install(run),
-            None => run(),
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Err(problem) = &done {
-        status().problem = Some(problem.clone());
-    }
-    let this = USES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    tokio::spawn(async move {
-        tokio::time::sleep(IDLE).await;
-        if USES.load(std::sync::atomic::Ordering::SeqCst) == this {
-            let_go();
-        }
-    });
-    done.map(Some)
+    card::transcribe(state, &ask, wait).await
 }
 
-/// Lets go of the model in memory, unless a recording is going through it (it stays: its own idle time comes after).
-fn let_go() {
-    if let Ok(mut engine) = ENGINE.try_lock()
-        && engine.take().is_some()
+/// Where transcription stands now.
+async fn standing(state: &AppState) -> Standing {
+    if by_command() {
+        return Standing::Command;
+    }
+    if !switched_on(state).await {
+        return Standing::Off;
+    }
+    if !card::BUILT {
+        return Standing::NotBuilt;
+    }
+    if let Some((done, total)) = download().0 {
+        return Standing::Downloading { done, total };
+    }
+    if !downloaded(&state.layout.models())
+        && let Some(problem) = download().1.clone()
     {
-        status().loaded = None;
+        return Standing::Failed { problem };
     }
+    card::standing(state).await
 }
 
-/// What the admins see: the model chosen, those downloaded, the one in memory, a download, the last problem.
+/// What the admins see.
 async fn overview(state: &AppState) -> Transcription {
-    let (models, model) = (state.layout.models(), chosen(state).await);
-    let (mode, busy_file) = card::chosen(state).await;
-    let card = polybius_protocol::TranscriptionCard {
-        built: card::BUILT,
-        mode,
-        busy_file,
-        last: card::last(),
-        on_card: card::on_card(),
-        let_go: card::let_go_why(),
-    };
-    let status = status();
-    Transcription {
-        model,
-        downloaded: SpeechModel::ALL.into_iter().filter(|m| downloaded(&models, *m)).collect(),
-        loaded: status.loaded,
-        downloading: status.downloading,
-        problem: status.problem.clone(),
-        command: by_command(),
-        card: Some(card),
-    }
+    Transcription { on: switched_on(state).await, stands: standing(state).await, busy_file: card::busy_file(state).await }
 }
 
 /// `GET /api/transcription`: how voice messages are transcribed (the admins).
@@ -279,34 +243,72 @@ pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     Ok(Json(overview(&state).await))
 }
 
-/// `PUT /api/transcription`: an admin chooses the model (or off). The one chosen is downloaded at once, in the
-/// background; one in memory that is no longer chosen is let go.
+/// `PUT /api/transcription`: an admin turns transcription on or off. On, the model is downloaded and put on the card
+/// at once, in the background; off, it leaves the card.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<Transcription>,
 ) -> ApiResult<Json<Transcription>> {
     crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
-    set_setting(&state.accounts, SETTING, Some(form.model.name())).await?;
-    tracing::info!("{} chose the speech-to-text model {}", me.username, form.model.name());
-    status().problem = None;
-    let_go_unless(form.model);
-    if form.model != SpeechModel::Off {
-        let models = state.layout.models();
-        tokio::spawn(async move {
-            let _ = ensure(&models, form.model).await;
-        });
-    }
+    switch(&state, form.on).await?;
+    tracing::info!("{} turned transcription {}", me.username, if form.on { "on" } else { "off" });
     Ok(Json(overview(&state).await))
 }
 
-/// Lets the model in memory go unless it is `model` (unless it is at work: the next recording loads the right one).
-fn let_go_unless(model: SpeechModel) {
-    if let Ok(mut engine) = ENGINE.try_lock()
-        && engine.as_ref().is_some_and(|e| e.model != model)
-    {
-        *engine = None;
-        status().loaded = None;
+/// Turns transcription on or off, and has the card follow at once.
+async fn switch(state: &AppState, on: bool) -> ApiResult<()> {
+    set_setting(&state.accounts, SETTING, Some(if on { "on" } else { "off" })).await?;
+    download().1 = None;
+    let state = state.clone();
+    tokio::spawn(async move { card::follow(&state).await });
+    Ok(())
+}
+
+/// `polybius transcription …`: says how voice messages are transcribed, or changes it.
+pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String> {
+    let said = |e: crate::error::ApiError| e.to_string();
+    match words {
+        [] => {
+            let switch = if switched_on(state).await { "on" } else { "off" };
+            let busy = card::busy_file(state).await;
+            let busy = if busy.is_empty() { "none".to_owned() } else { busy };
+            Ok(format!(
+                "Transcription: {switch} (Whisper {NAME}, on a graphics card).\nNow: {}\nCards: {}.\nBusy file: {busy}.\nChange \
+                 them with `polybius transcription on|off` and `polybius transcription busy-file PATH|none`.",
+                in_words(&standing(state).await),
+                card::cards_in_words().await,
+            ))
+        }
+        [word @ ("on" | "off")] => {
+            switch(state, *word == "on").await.map_err(said)?;
+            Ok(if *word == "on" {
+                "Transcription is on: the model is downloaded if need be, and loaded onto the graphics card with the most \
+                 memory free."
+            } else {
+                "Transcription is off: the model leaves the graphics card, and voice messages arrive without a transcript."
+            }
+            .into())
+        }
+        ["busy-file", path] => card::set_busy_file(state, path).await,
+        _ => Err("Usage: polybius transcription [on|off | busy-file PATH|none]".into()),
+    }
+}
+
+/// Where transcription stands, in words (for the command line).
+fn in_words(standing: &Standing) -> String {
+    match standing {
+        Standing::Off => "off: voice messages arrive without a transcript.".into(),
+        Standing::Command => "a command of the server's transcribes voice messages (POLYBIUS_TRANSCRIBE).".into(),
+        Standing::NotBuilt => "this Polybius was built without CUDA: it cannot run the model.".into(),
+        Standing::Downloading { done, total } => {
+            format!("downloading the model, {} of {} MB.", done / 1_000_000, total / 1_000_000)
+        }
+        Standing::NoCard => "no graphics card answered.".into(),
+        Standing::Loading { card } => format!("loading onto graphics card {card}."),
+        Standing::Ready { card, held } => format!("ready on graphics card {card}, holding {held} MiB of it."),
+        Standing::Busy => "the busy file is there: the model is off the card, and voice messages wait.".into(),
+        Standing::Failed { problem } => format!("{problem} (tried again shortly)."),
     }
 }
 
@@ -536,7 +538,6 @@ impl Tokens {
 
 /// A model loaded, with what it needs to transcribe.
 struct Engine {
-    model: SpeechModel,
     /// Where it runs: the processor, or a graphics card (`gpu`).
     device: Device,
     /// Its numbers: 32-bit on the processor, 16-bit on a card (half the memory, many times faster there).
@@ -558,7 +559,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn load(model: SpeechModel, dir: &Path, device: Device) -> Result<Self, String> {
+    fn load(dir: &Path, device: Device) -> Result<Self, String> {
         let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
         let config: Config = serde_json::from_slice(&read("config.json")?).map_err(|e| e.to_string())?;
         let tokens = Tokens::parse(&String::from_utf8_lossy(&read("tokenizer.json")?))?;
@@ -580,7 +581,6 @@ impl Engine {
         }
         let suppress = Tensor::new(suppress.as_slice(), &device).map_err(|e| e.to_string())?;
         Ok(Self {
-            model,
             device,
             dtype,
             languages: tokens.languages(start, transcribe),
@@ -675,6 +675,21 @@ impl Engine {
             logits = self.decoder.next(&[next], &features)?;
         }
         Ok((self.tokens.text(&sequence[prompt..]).trim().to_owned(), Some(language)))
+    }
+
+    /// Works through the most a window can ask of its device: a whole window heard, and the longest text written after
+    /// it (whatever its tokens), so that all a voice message will ever need of it is taken once, now.
+    fn warm_up(&mut self) -> candle_core::Result<()> {
+        let mel = Tensor::zeros((1, self.config.num_mel_bins, m::N_FRAMES), self.dtype, &self.device)?;
+        let features = self.encoder.forward(&mel)?;
+        self.decoder.start();
+        let language = self.languages.first().copied().unwrap_or(self.start);
+        let mut logits = self.decoder.next(&[self.start, language, self.transcribe, self.no_timestamps], &features)?;
+        for _ in 0..MOST_TOKENS {
+            crate::whisper::likeliest(&logits.broadcast_add(&self.suppress)?)?;
+            logits = self.decoder.next(&[self.end], &features)?;
+        }
+        Ok(())
     }
 }
 
@@ -785,15 +800,19 @@ mod tests {
     }
 
     #[test]
-    fn the_models_are_named_and_kept_by_name() {
-        for model in SpeechModel::ALL {
-            assert_eq!(SpeechModel::from_name(model.name()), Some(model));
+    fn the_model_is_kept_in_its_folder_and_the_others_removed() {
+        let models = std::env::temp_dir().join(format!("polybius-models-{}", std::process::id()));
+        assert_eq!(folder(&models), models.join("whisper-large-v3-turbo"));
+        assert!(!downloaded(&models));
+        for name in ["whisper-base", "whisper-large-v3-turbo", "whisper-small", "browser"] {
+            std::fs::create_dir_all(models.join(name)).unwrap();
         }
-        assert_eq!(SpeechModel::default(), SpeechModel::Base);
-        let models = Path::new("/nowhere/models");
-        assert_eq!(folder(models, SpeechModel::Small), Path::new("/nowhere/models/whisper-small"));
-        assert!(!downloaded(models, SpeechModel::Base));
-        assert!(!downloaded(models, SpeechModel::Off));
+        tidy(&models);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&models).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["browser", "whisper-large-v3-turbo"]);
+        std::fs::remove_dir_all(&models).unwrap();
     }
 
     /// A recording transcribed for real, when a model's files are at hand (`POLYBIUS_WHISPER_TEST`: the folder of a
@@ -802,7 +821,7 @@ mod tests {
     #[ignore = "needs a model's files"]
     fn a_recording_is_transcribed() {
         let dir = PathBuf::from(std::env::var("POLYBIUS_WHISPER_TEST").expect("POLYBIUS_WHISPER_TEST"));
-        let mut engine = Engine::load(SpeechModel::Base, &dir, Device::Cpu).unwrap();
+        let mut engine = Engine::load(&dir, Device::Cpu).unwrap();
         let audio = decode(&dir.join("sample.wav")).unwrap();
         let heard = engine.transcribe(&audio, None).unwrap();
         let text = heard.text;

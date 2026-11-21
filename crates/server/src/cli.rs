@@ -23,8 +23,9 @@ Commands:
                                into the workspace.
   admin                        Lists the admins: those with access to the server from the web app (its terminal,
                                updates, backups, address). There is always one at least.
-  admin grant USERNAME         Makes a person an admin.
-  admin revoke USERNAME        Takes that back (never from the last admin).
+  admin grant USERNAME         Makes a person an admin: as root only (`sudo polybius admin grant USERNAME`), never
+                               from the web app.
+  admin revoke USERNAME        Takes that back (never from the last admin), as root too.
   workspaces                   Lists the server's workspaces: each one's short name, name, heads and people.
   workspace create SLUG NAME   Makes a workspace (the new folders only): SLUG is its short name in addresses (2 to
                                32 lowercase letters, digits and hyphens), NAME the name people see. The first
@@ -51,11 +52,13 @@ Commands:
   backups keep N               Sets how many backups are kept.
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
                                set aside in the workspace's folder first.
-  transcription                Says where voice messages are transcribed (a graphics card or the processor), the
-                               server's cards and their free memory, and the busy file.
-  transcription device MODE    auto (the default: a card when one has room, else the processor), card or processor.
+  transcription                Says whether voice messages are transcribed (Whisper large v3 turbo, on a graphics
+                               card), where that stands, the server's cards and their free memory, and the busy file.
+  transcription on|off         Turns transcription on (the model downloaded if need be, and loaded onto the card with
+                               the most memory free) or off (it leaves the card).
   transcription busy-file PATH|none
-                               While PATH is there (a training's marker, say), voice messages stay off the cards.
+                               While PATH is there (a training's marker, say), the model stays off the card, and voice
+                               messages wait for it.
   builds                       Lists the build folders Polybius cleans (the agent's and the updates'), what they
                                hold, and the last clean.
   builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's
@@ -243,7 +246,27 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             if let Some(slug) = named {
                 words.push(format!("--workspace={slug}"));
             }
-            let answer = match ask_server(&layout, &words).await? {
+            // Making an admin, or unmaking one, takes root on the server (`sudo`): the server is asked as root, then
+            // the command line goes on as the data folder's owner, so nothing it writes belongs to root.
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let root = unsafe { libc::geteuid() } == 0;
+            if !root
+                && words.first().is_some_and(|w| w == "admin")
+                && let Some(verb) = words.get(1).filter(|v| *v == "grant" || *v == "revoke")
+            {
+                bail!("Making an admin, or unmaking one, takes root on the server: sudo polybius admin {verb} USERNAME");
+            }
+            let asked = if root {
+                let stream = tokio::net::UnixStream::connect(layout.command_socket()).await.ok();
+                become_owner(&layout)?;
+                match stream {
+                    Some(stream) => Some(ask_on(stream, &words).await?),
+                    None => None,
+                }
+            } else {
+                ask_server(&layout, &words).await?
+            };
+            let answer = match asked {
                 Some(answer) => answer,
                 // (Moving the folders, or putting them back, works on the folders themselves, the workspace closed.)
                 None if matches!(words.as_slice(), [command, verb] if command == "layout" && (verb == "migrate" || verb == "undo")) =>
@@ -257,7 +280,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                         Err(text) => Answer { ok: false, text },
                     }
                 }
-                None => run_directly(&layout, &words).await?,
+                None => run_directly(&layout, &words, root).await?,
             };
             if answer.ok {
                 println!("{}", answer.text.trim_end());
@@ -284,18 +307,41 @@ fn confirmed_delete(named: &str) -> Result<bool> {
 
 /// Asks the running server to do the command; none if no server is running on the workspace.
 async fn ask_server(layout: &Layout, words: &[String]) -> Result<Option<Answer>> {
-    let Ok(mut stream) = tokio::net::UnixStream::connect(layout.command_socket()).await else { return Ok(None) };
+    let Ok(stream) = tokio::net::UnixStream::connect(layout.command_socket()).await else { return Ok(None) };
+    ask_on(stream, words).await.map(Some)
+}
+
+/// Asks the server, through `stream` (its socket), to do the command.
+async fn ask_on(mut stream: tokio::net::UnixStream, words: &[String]) -> Result<Answer> {
     let mut request = serde_json::to_vec(words).context("Could not write the command.")?;
     request.push(b'\n');
     stream.write_all(&request).await.context("Could not reach the server.")?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).await.context("The server did not answer.")?;
-    let answer = serde_json::from_str(&line).context("The server's answer could not be read.")?;
-    Ok(Some(answer))
+    serde_json::from_str(&line).context("The server's answer could not be read.")
 }
 
-/// Does the command on the workspace itself (no server running), holding its lock.
-async fn run_directly(layout: &Layout, words: &[String]) -> Result<Answer> {
+/// Run as root: goes on as the owner of the data folder (its user and group, and none other), as the server runs.
+fn become_owner(layout: &Layout) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = layout.root();
+    let owner = std::fs::metadata(&root).context(format!("Could not find {}.", root.display()))?;
+    let (uid, gid) = (owner.uid(), owner.gid());
+    if uid == 0 {
+        bail!("{} belongs to root: Polybius runs as another user, who should own it.", root.display());
+    }
+    // SAFETY: plain calls that change this process's own user and groups, with no pointer but the empty list's.
+    let done = unsafe { libc::setgroups(0, std::ptr::null()) == 0 && libc::setgid(gid) == 0 && libc::setuid(uid) == 0 };
+    // SAFETY: as above.
+    if !done || unsafe { libc::geteuid() } != uid {
+        bail!("Could not become the owner of {}: {}", root.display(), std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Does the command on the workspace itself (no server running), holding its lock; `root`: the command line was run
+/// as root (and now runs as the data folder's owner).
+async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<Answer> {
     if !layout.database().is_file() {
         bail!("There is no workspace in {} (start the server once to make it, or give --data).", layout.root().display());
     }
@@ -303,7 +349,7 @@ async fn run_directly(layout: &Layout, words: &[String]) -> Result<Answer> {
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
     crate::workspaces::open_others(&state.install, &state.layout).await;
-    Ok(match execute(&state, words, false).await {
+    Ok(match execute_as(&state, words, false, root).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
     })
@@ -331,12 +377,13 @@ pub fn listen(state: AppState) {
             let Ok((stream, _)) = listener.accept().await else { continue };
             // SAFETY: geteuid has no preconditions and cannot fail.
             let me = unsafe { libc::geteuid() };
-            if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
+            // (The server's own user, or root: `sudo polybius admin grant`.)
+            let Some(uid) = stream.peer_cred().map(|c| c.uid()).ok().filter(|uid| *uid == me || *uid == 0) else {
                 continue;
-            }
+            };
             let state = state.clone();
             tokio::spawn(async move {
-                if let Err(e) = answer(state, stream).await {
+                if let Err(e) = answer(state, stream, uid == 0).await {
                     tracing::warn!("A command from the command line failed: {e}");
                 }
             });
@@ -344,14 +391,15 @@ pub fn listen(state: AppState) {
     });
 }
 
-/// Reads one command from the socket, does it (to its end, even if the command line goes) and answers.
-async fn answer(state: AppState, stream: tokio::net::UnixStream) -> std::io::Result<()> {
+/// Reads one command from the socket, does it (to its end, even if the command line goes) and answers; `root`: it
+/// came from root.
+async fn answer(state: AppState, stream: tokio::net::UnixStream, root: bool) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
     BufReader::new(reader.take(64 * 1024)).read_line(&mut line).await?;
     let answer = match serde_json::from_str::<Vec<String>>(&line) {
         Ok(words) => {
-            let done = tokio::spawn(async move { execute(&state, &words, true).await }).await;
+            let done = tokio::spawn(async move { execute_as(&state, &words, true, root).await }).await;
             match done {
                 Ok(Ok(text)) => Answer { ok: true, text },
                 Ok(Err(text)) => Answer { ok: false, text },
@@ -503,12 +551,17 @@ fn workspace_for(state: &AppState, words: &[String]) -> std::result::Result<(App
 /// Does a command (not `serve`, `help` or `restore`), through the server (`serving`) or on the workspace directly, in
 /// the workspace it is for (see `workspace_for`).
 async fn execute(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
-    let (state, words) = workspace_for(state, words)?;
-    execute_in(&state, &words, serving).await
+    execute_as(state, words, serving, false).await
 }
 
-/// `execute`, in the workspace `state`.
-async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
+/// `execute`, `root` if the command line was run as root (which making an admin takes).
+async fn execute_as(state: &AppState, words: &[String], serving: bool, root: bool) -> std::result::Result<String, String> {
+    let (state, words) = workspace_for(state, words)?;
+    execute_in(&state, &words, serving, root).await
+}
+
+/// `execute_as`, in the workspace `state`.
+async fn execute_in(state: &AppState, words: &[String], serving: bool, root: bool) -> std::result::Result<String, String> {
     if words.first().is_some_and(|w| w == "agent") {
         return agent_command(state, &words[1..]).await;
     }
@@ -561,15 +614,20 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::r
             })
         }
         ("admin", [verb @ ("grant" | "revoke"), username]) => {
+            if !root {
+                return Err(format!(
+                    "Making an admin, or unmaking one, takes root on the server: sudo polybius admin {verb} {username}"
+                ));
+            }
             let person = crate::access::person_named(state, username).await.map_err(said)?;
             let on = *verb == "grant";
             crate::access::set_admin(state, &person, on, None).await.map_err(said)?;
             let now = if on { "is an admin now" } else { "is no longer an admin" };
             Ok(format!("{} (@{}) {now}.", person.display_name, person.username))
         }
-        ("admin", ["transfer", _]) => Err("There may be several admins now: make the new one with `polybius admin grant \
-                                           USERNAME`, then `polybius admin revoke USERNAME` for the one before, if you \
-                                           want."
+        ("admin", ["transfer", _]) => Err("There may be several admins now: make the new one with `sudo polybius admin \
+                                           grant USERNAME`, then `sudo polybius admin revoke USERNAME` for the one \
+                                           before, if you want."
             .into()),
         ("workspace", []) => {
             let heads = crate::access::heads(&state.db).await.map_err(said)?;
@@ -1083,7 +1141,7 @@ async fn agent_sign_in(layout: &Layout, words: &[String]) -> Result<()> {
             let asked = vec!["agent".to_owned(), "folder".to_owned(), "--agent".to_owned(), handle];
             let answer = match ask_server(&layout, &asked).await? {
                 Some(answer) => answer,
-                None => run_directly(&layout, &asked).await?,
+                None => run_directly(&layout, &asked, false).await?,
             };
             if !answer.ok {
                 bail!("{}", answer.text.trim_end());
