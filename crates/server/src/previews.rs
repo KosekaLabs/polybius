@@ -3,8 +3,8 @@
 //!
 //! A preview is a branch `design/<name>` of the source Polybius updates from (see `updates`). Someone who may update
 //! builds it (Settings → Previews): its web client alone is built, as an update builds it (in a folder of its own beside
-//! the updates' build folder, sharing their Cargo target, at the lowest priority, one build at a time, never during an
-//! update), and kept in the program's `previews/<name>/`. The server stays the same: a preview is only another client
+//! the updates' build folder, with a Cargo target of its own, at the lowest priority, one build at a time, never during
+//! an update), and kept in the program's `previews/<name>/`. The server stays the same: a preview is only another client
 //! of it, so a branch that changes the server too cannot be tried this way.
 //!
 //! Anyone opens one at `/preview/<name>`: a cookie (`polybius-preview`, this device's only) then says which preview it
@@ -337,8 +337,9 @@ async fn build(state: &AppState, name: &str, commit: &str, by: &str) -> Result<(
     deploy::finish(fetch, deploy::SOURCE_TIME, "git fetch").await?;
     deploy::git(state, &folder, &["checkout", "--quiet", "--force", "--detach", commit], &log).await?;
     deploy::git(state, &folder, &["clean", "-ffdq"], &log).await?;
-    // Built as an update builds its web client, in the updates' own Cargo target (what they built already is not built
-    // again; Cargo keeps two builds from meeting there), without a commit of its own.
+    // Built as an update builds its web client, without a commit of its own, but in the previews' own Cargo target:
+    // in the updates' one, Cargo took this checkout's crates for theirs, and judged them by their files' times, so a
+    // crate the branch left as it was (the protocol) came from the last update, newer, and the build failed.
     let _no_clean = crate::builds::hold().await;
     let web = folder.join("crates/web");
     let dist = web.join("dist-preview");
@@ -346,7 +347,7 @@ async fn build(state: &AppState, name: &str, commit: &str, by: &str) -> Result<(
     let args = ["trunk", "build", "--release", "--dist", "dist-preview"];
     deploy::note(&log, &format!("\n$ {}", args.join(" ")));
     let mut command = deploy::build_command(&path, &web, &args);
-    command.env("CARGO_TARGET_DIR", deploy::target_of(&updates));
+    command.env("CARGO_TARGET_DIR", folder.join("target"));
     deploy::logged(&mut command, &log)?;
     deploy::finish(command, deploy::BUILD_TIME, "trunk").await?;
     let page = std::fs::read_to_string(dist.join("index.html")).map_err(|_| "the build has no index.html".to_owned())?;
