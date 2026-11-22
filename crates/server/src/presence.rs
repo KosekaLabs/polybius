@@ -15,7 +15,8 @@
 //! `drafts.rs`, and lapses four seconds after the last change, an agent's as its person's: see `agent_tools::drafting`).
 //! An agent is thinking while a turn of its runs anywhere, and while a tool use of its own is under way in it, everyone
 //! sees which kind (reading, executing a command…: `ToolUse`); its subagents at work are counted (never its background
-//! commands). Everyone sees each party's status, never where they are. Of
+//! commands). Between its turns, a job of its running in the background (`agent_jobs`) keeps it online, and shows what
+//! it does: building, or running. Everyone sees each party's status, never where they are. Of
 //! someone writing, each one looking learns only to whom, in their own terms: to them, in their direct conversation;
 //! to an agent, in a direct conversation with it; or to others (`writing_to`).
 
@@ -194,12 +195,14 @@ pub struct Back {
 }
 
 /// What an agent is doing: whether a turn of its runs, while a tool use of its own is under way in one the kind of the
-/// latest begun, and how many of its subagents run (as `subagents` counts them for its limit).
+/// latest begun, how many of its subagents run (as `subagents` counts them for its limit), and while jobs of its run in
+/// the background, what they do (`agent_jobs::background`: building, or running).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AtWork {
     pub thinking: bool,
     pub tool: Option<ToolUse>,
     pub tasks: u32,
+    pub jobs: Option<ToolUse>,
 }
 
 /// Who is here and what they are doing, kept in memory (`Live` holds it).
@@ -426,12 +429,17 @@ impl Tracker {
     /// is at rest: not connected). Its turn running, until it ends, is when it is active; an agent first seen with only
     /// its subagents at work had a turn just before (which started them).
     pub fn agents(&mut self, at_work: HashMap<Id, AtWork>, now: Timestamp) -> Changes {
-        let at_work: HashMap<Id, AtWork> = at_work.into_iter().filter(|(_, work)| work.thinking || work.tasks > 0).collect();
-        // A turn that ran and no longer does (its agent left at work through its subagents, or not at all) ended now.
+        let at_work: HashMap<Id, AtWork> =
+            at_work.into_iter().filter(|(_, work)| work.thinking || work.tasks > 0 || work.jobs.is_some()).collect();
+        // A turn that ran and no longer does (its agent left at work through its subagents, or not at all) ended now; so
+        // did the last of its jobs that ran.
         let ended: Vec<Id> = self
             .agents
             .iter()
-            .filter(|(agent, before)| before.thinking && !at_work.get(agent).is_some_and(|work| work.thinking))
+            .filter(|(agent, before)| {
+                let now = at_work.get(agent).copied().unwrap_or_default();
+                (before.thinking && !now.thinking) || (before.jobs.is_some() && now.jobs.is_none())
+            })
             .map(|(agent, _)| *agent)
             .collect();
         for agent in ended {
@@ -439,7 +447,7 @@ impl Tracker {
         }
         for (agent, work) in &at_work {
             self.agent_ids.insert(*agent);
-            if work.thinking || !self.agents.contains_key(agent) {
+            if work.thinking || work.jobs.is_some() || !self.agents.contains_key(agent) {
                 self.turned.insert(*agent, now);
             }
         }
@@ -483,8 +491,8 @@ impl Tracker {
         // or within five minutes of when they last used a page or a turn of theirs last ran.
         let used_at = self.connections.values().filter(|c| c.user == user).map(|c| c.used_at).max();
         let last_active = used_at.max(self.turned.get(&user).copied());
-        let connected = used_at.is_some() || work.thinking || work.tasks > 0 || activity.is_some();
-        let busy = work.thinking || activity.is_some();
+        let connected = used_at.is_some() || work.thinking || work.tasks > 0 || work.jobs.is_some() || activity.is_some();
+        let busy = work.thinking || work.jobs.is_some() || activity.is_some();
         let presence = match last_active {
             _ if !connected => Presence::Offline,
             _ if busy => Presence::Online,
@@ -523,7 +531,8 @@ impl Tracker {
             writing_to: None,
             thinking: work.thinking,
             tools: work.thinking && work.tool.is_some(),
-            tool: work.tool.filter(|_| work.thinking),
+            // (Between its turns, what its jobs in the background do.)
+            tool: if work.thinking { work.tool } else { work.jobs },
             subagents: work.tasks,
             on,
             ready: presence == Presence::Offline && self.ready.contains(&user),
@@ -614,7 +623,11 @@ fn agents_at_work() -> HashMap<Id, AtWork> {
     let jobs = crate::jobs::snapshot()
         .into_iter()
         .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting));
-    at_work_among(crate::resident::activity(), jobs, crate::jobs::using_tools())
+    let mut agents = at_work_among(crate::resident::activity(), jobs, crate::jobs::using_tools());
+    for (agent, doing) in crate::agent_jobs::background() {
+        agents.entry(agent).or_default().jobs = Some(doing);
+    }
+    agents
 }
 
 /// `agents_at_work`, from what each live session is doing (`resident::activity`), the pieces of work under way (each
@@ -978,7 +991,7 @@ mod tests {
         // Closing it, offline: none.
         assert!(tracker.disconnect(1, 1).statuses[0].shown.on.is_empty());
         // An agent at work is on no device.
-        let changes = tracker.agents(HashMap::from([(AGENT, AtWork { thinking: true, tool: None, tasks: 0 })]), 2);
+        let changes = tracker.agents(HashMap::from([(AGENT, AtWork { thinking: true, ..AtWork::default() })]), 2);
         assert!(changes.statuses[0].shown.on.is_empty());
     }
 
@@ -1076,7 +1089,7 @@ mod tests {
     #[test]
     fn agents_at_work_are_told() {
         let mut tracker = Tracker::default();
-        let at_work = |thinking, tool, tasks| HashMap::from([(AGENT, AtWork { thinking, tool, tasks })]);
+        let at_work = |thinking, tool, tasks| HashMap::from([(AGENT, AtWork { thinking, tool, tasks, jobs: None })]);
         let changes = tracker.agents(at_work(true, None, 0), 0);
         assert!(changes.statuses[0].shown.thinking);
         assert!(!changes.statuses[0].shown.tools);
@@ -1114,7 +1127,7 @@ mod tests {
     }
 
     fn at_work(thinking: bool, tasks: u32) -> HashMap<Id, AtWork> {
-        HashMap::from([(AGENT, AtWork { thinking, tool: None, tasks })])
+        HashMap::from([(AGENT, AtWork { thinking, tool: None, tasks, jobs: None })])
     }
 
     #[test]
@@ -1178,6 +1191,27 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_with_a_job_in_the_background_is_online_and_says_what_it_does() {
+        let mut tracker = Tracker::default();
+        tracker.agents(at_work(true, 0), 1_000);
+        // Its turn ends while a job of its builds: online, building, however long it takes.
+        let building = HashMap::from([(AGENT, AtWork { jobs: Some(ToolUse::Building), ..AtWork::default() })]);
+        let ended = tracker.agents(building.clone(), 2_000);
+        let shown = &ended.statuses[0].shown;
+        assert_eq!((shown.presence, shown.thinking, shown.tool), (Presence::Online, false, Some(ToolUse::Building)));
+        tracker.agents(building, 2_000 + 2 * IDLE_AFTER);
+        assert_eq!(tracker.status(AGENT, 1, 2_000 + 2 * IDLE_AFTER).presence, Presence::Online);
+        // A turn of its running meanwhile shows its own doing.
+        let both = HashMap::from([(AGENT, AtWork { thinking: true, jobs: Some(ToolUse::Running), ..AtWork::default() })]);
+        tracker.agents(both, 3_000 + 2 * IDLE_AFTER);
+        assert_eq!(tracker.status(AGENT, 1, 3_000 + 2 * IDLE_AFTER).tool, None);
+        // The job ends with the turn: offline, last online then.
+        let gone = tracker.agents(HashMap::new(), 4_000 + 2 * IDLE_AFTER);
+        assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
+        assert_eq!(gone.statuses[0].shown.last_online, Some(4_000 + 2 * IDLE_AFTER));
+    }
+
+    #[test]
     fn an_agent_first_seen_with_only_subagents_had_a_turn_then() {
         // (A turn shorter than the second between two looks is missed; the subagents it started are not.)
         let mut tracker = Tracker::default();
@@ -1217,7 +1251,7 @@ mod tests {
     fn an_agents_writing_lapses_and_its_step_shows_again() {
         let mut tracker = Tracker::default();
         let lasts = crate::drafts::TYPING_LASTS;
-        let reading = HashMap::from([(AGENT, AtWork { thinking: true, tool: Some(ToolUse::Reading), tasks: 0 })]);
+        let reading = HashMap::from([(AGENT, AtWork { thinking: true, tool: Some(ToolUse::Reading), ..AtWork::default() })]);
         tracker.agents(reading, 1_000);
         // Its draft changed, twice: writing shows first, as long after the last change as a person's.
         tracker.activity_for(typing(AGENT, 7), true, members(), 2_000, lasts);
