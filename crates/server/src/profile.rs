@@ -1,4 +1,4 @@
-//! One's own account: the name shown, the username, the password, the profile picture and the GitHub account linked.
+//! One's own account: the name shown, the username, the profile picture and the GitHub account linked.
 //! Polybius never asks for an email address. A profile picture is kept on disk under the data folder's `avatars/`,
 //! named by its owner's id; the account records its version (when it was set), so its address changes with it and
 //! browsers may cache it for good.
@@ -16,11 +16,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use polybius_protocol::words::words;
-use polybius_protocol::{ChangePassword, EditProfile, Event, Id, LinkGithub, User};
+use polybius_protocol::{EditProfile, Event, Id, LinkGithub, User};
 
 use crate::{
     AppState,
-    auth::{CurrentUser, MAX_PASSWORD, clean_username, hash_password, user_by_id, verify_password},
+    auth::{CurrentUser, clean_username, user_by_id},
     db::now,
     error::{ApiError, ApiResult, to_completion},
     files::{SANDBOX, TempFile, store_body, temporary_name},
@@ -128,36 +128,6 @@ pub async fn edit(
             crate::db::set_setting(&state.accounts, &language_key(me.id), kept).await?;
         }
         Ok(Json(updated(&state, me.id).await?))
-    })
-    .await
-}
-
-/// `POST /api/me/password`: changes the password, given the current one. Every other session of the account is
-/// closed (a password changed because it leaked should lock out whoever used it).
-pub async fn change_password(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    headers: axum::http::HeaderMap,
-    Json(form): Json<ChangePassword>,
-) -> ApiResult<StatusCode> {
-    to_completion(async move {
-        if !(10..=MAX_PASSWORD).contains(&form.new.chars().count()) {
-            return Err(ApiError::BadRequest("A password is 10 to 1,000 characters.".into()));
-        }
-        if form.current.chars().count() > MAX_PASSWORD {
-            return Err(ApiError::Forbidden("The current password is wrong.".into()));
-        }
-        let hash = crate::accounts::password_hash(&state.accounts, me.id).await?;
-        if !verify_password(form.current, hash).await {
-            return Err(ApiError::Forbidden("The current password is wrong.".into()));
-        }
-        let new_hash = hash_password(form.new).await?;
-        let session = crate::auth::session_hash(&headers).unwrap_or_default();
-        let change = crate::accounts::Change { password_hash: Some(&new_hash), ..Default::default() };
-        crate::accounts::change(&state.accounts, me.id, change).await?;
-        let conn = state.accounts.conn().await;
-        conn.execute("DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2", (me.id, session.as_str())).await?;
-        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }

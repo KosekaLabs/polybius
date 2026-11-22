@@ -4,9 +4,8 @@
 //! how roles and powers change, and what always holds: a workspace keeps one head at least, each channel one lead at
 //! least, each lead in it; the server keeps one admin at least.
 //!
-//! The powers are rows of `grants`: `admin` (access to the server: granted from its command line, or in the app by an
-//! admin who types their password again, the other admins told) and `update` (granted by an admin). Watching the server
-//! is an admin's alone. An agent is never an admin.
+//! The powers are rows of `grants`: `admin` (access to the server: granted from its command line, the admins told) and
+//! `update` (granted by an admin). Watching the server is an admin's alone. An agent is never an admin.
 
 use std::collections::HashSet;
 
@@ -239,14 +238,12 @@ pub async fn person_named(state: &AppState, username: &str) -> ApiResult<User> {
     let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 0", username.as_str()).await?;
     let is_agent = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", username.as_str()).await?.is_some();
     match found {
-        Some((user, _)) => Ok(user),
+        Some(user) => Ok(user),
         None if is_agent => {
             Err(ApiError::BadRequest(words("@{username} is an agent: only a person can be that.").with("username", username)))
         }
         None => match crate::accounts::person_by_username(&state.accounts, &username).await? {
-            Some((id, _)) => {
-                crate::accounts::user(&state.accounts, Some(state.workspace.id), id).await?.ok_or(ApiError::Internal)
-            }
+            Some(id) => crate::accounts::user(&state.accounts, Some(state.workspace.id), id).await?.ok_or(ApiError::Internal),
             None => Err(ApiError::NotFound(words("No one on this server is called @{username}.").with("username", username))),
         },
     }

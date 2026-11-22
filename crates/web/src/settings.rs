@@ -1,5 +1,5 @@
 //! The settings: one's profile (picture, name, username, GitHub account), how the commits made for one are made
-//! (`commits.rs`), password, the appearance on this device (theme, mode, top of the screen), the keyboard on a phone
+//! (`commits.rs`), passkeys, the appearance on this device (theme, mode, top of the screen), the keyboard on a phone
 //! (`keyboard.rs`), one's devices (`devices.rs`), the workspace (for its heads: its name, invites, its agents and people,
 //! its archived channels, the agent), and signing out. The server's own settings (Polybius's updates, who is an admin,
 //! its backups, its build folders, its address…) are made here too (`server_section`) but shown in the Server view, for
@@ -1437,7 +1437,7 @@ pub fn Settings() -> View {
     let keyboard = crate::keyboard::keyboard_card();
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
-    let password_card = crate::passkeys::passkeys_card(store);
+    let passkeys_card = crate::passkeys::passkeys_card(store);
     let shown = |on: bool, card: &dyn Fn() -> View| {
         if on {
             card()
@@ -1489,7 +1489,7 @@ pub fn Settings() -> View {
                     (keyboard)
                     (devices)
                     (notifications)
-                    (password_card)
+                    (passkeys_card)
                     (space)
                     section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
                         div {

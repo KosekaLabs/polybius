@@ -857,7 +857,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
         }
         ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
-            let (party, _) = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
+            let party = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
                 .await
                 .map_err(said)?
                 .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;

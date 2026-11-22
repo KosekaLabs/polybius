@@ -168,9 +168,6 @@ pub fn passkeys_card(store: Store) -> View {
         div(class="space-y-1") {
             (move || match keys.get_clone() {
                 None => view! { p(class="hint") { (tr("Loading…")) } },
-                Some(list) if list.is_empty() => view! {
-                    p(class="text-sm") { (tr("Your account has no passkey yet: make one now. Once it is made, your password goes, and you sign in with the passkey.")) }
-                },
                 Some(list) => {
                     let last = list.len() == 1;
                     list.into_iter()
@@ -210,84 +207,4 @@ pub fn passkeys_card(store: Store) -> View {
         }
     };
     crate::settings::card(tr("Passkeys"), tr("How you sign in: with your face, your fingerprint or your device's code."), content)
-}
-
-/// Over the workspace, for an account from before passkeys (signed in with its password): it makes its passkey now,
-/// and its password goes. Where this browser cannot make one (a plain-HTTP address), it says where to, and lets the
-/// person go on meanwhile.
-#[component]
-pub fn MakePasskey() -> View {
-    let store = use_context::<Store>();
-    let needed = create_signal(false);
-    let busy = create_signal(false);
-    let problem = create_signal(None::<String>);
-    spawn_local(async move {
-        if let Ok(list) = api::get::<Vec<Passkey>>("/api/me/passkeys").await
-            && list.is_empty()
-            && needed.is_alive()
-        {
-            needed.set(true);
-        }
-    });
-    let can = supported();
-    let make_one = move |_| {
-        if busy.get() {
-            return;
-        }
-        busy.set(true);
-        problem.set(None);
-        spawn_local(async move {
-            let result = add().await;
-            if !busy.is_alive() {
-                return;
-            }
-            busy.set(false);
-            match result {
-                Ok(_) => {
-                    needed.set(false);
-                    store.notice.set(Some(tr("Your passkey is made, and your password is gone. You sign in with the passkey from now on.").into()));
-                }
-                Err(e) => problem.set(Some(e.message)),
-            }
-        });
-    };
-    view! {
-        (move || if needed.get() {
-            view! {
-                div(class="fixed inset-0 z-[90] grid place-items-center overflow-y-auto bg-[rgb(0_0_0/0.25)] p-[var(--space)] backdrop-blur-md", role="dialog", aria-modal="true") {
-                    div(class="glass pane spawn w-full max-w-sm space-y-2 p-2 sm:p-3") {
-                        span(class="glass-chip grid h-12 w-12 place-items-center rounded-full") { (crate::ui::icon("key", "h-6 w-6")) }
-                        h2(class="text-2xl font-semibold tracking-tight") { (tr("Make your passkey")) }
-                        p(class="text-sm text-muted") {
-                            (tr("Polybius now signs in with passkeys only: your face, your fingerprint or your device's code, and nothing to remember. Once yours is made, your password goes."))
-                        }
-                        (match problem.get_clone() {
-                            Some(text) => view! { p(class="rounded bg-[var(--record-soft)] px-2 py-1 text-sm text-record") { (text) } },
-                            None => view! {},
-                        })
-                        (if can {
-                            view! {
-                                button(r#type="button", class="btn btn-primary h-11 w-full", disabled=move || busy.get(), on:click=make_one) {
-                                    (crate::ui::icon("key", "h-[18px] w-[18px]")) (if busy.get() { tr("One moment…") } else { tr("Make my passkey") })
-                                }
-                                // (Should it fail here, the person is not locked out of their workspace meanwhile.)
-                                (if problem.with(Option::is_some) {
-                                    view! { button(r#type="button", class="btn w-full", on:click=move |_| needed.set(false)) { (tr("Not now")) } }
-                                } else {
-                                    view! {}
-                                })
-                            }
-                        } else {
-                            view! {
-                                p(class="text-sm") { (tr("This page cannot make one: open Polybius at its HTTPS address to make it.")) }
-                                button(r#type="button", class="btn w-full", on:click=move |_| needed.set(false)) { (tr("Not now")) }
-                            }
-                        })
-                    }
-                }
-            }
-        } else {
-            view! {}
-        })
-    }
 }

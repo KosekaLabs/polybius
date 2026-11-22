@@ -937,13 +937,6 @@ pub struct PartyChannels {
     pub channels: Vec<ChannelName>,
 }
 
-/// What `POST /api/me/password` takes.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChangePassword {
-    pub current: String,
-    pub new: String,
-}
-
 /// The space everyone here belongs to: its name, its icon and what its heads chose for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
@@ -975,14 +968,6 @@ pub struct EditSpace {
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_reads_own_channels: Option<bool>,
-}
-
-/// What `POST /api/session` takes to sign in with a password: only an account that has no passkey yet, which then
-/// makes one (Polybius signs in with passkeys, and the password goes once there is one).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SignIn {
-    pub username: String,
-    pub password: String,
 }
 
 /// A passkey ceremony begun (`POST /api/passkeys/.../start`): its id, to give back with the answer, and the options for
@@ -1038,14 +1023,13 @@ pub struct RecoveryInfo {
 }
 
 /// What `POST /api/users` takes to create an account with an invite: the account, and how the commits made for the
-/// person are made (see `CommitSettings`), with the language of their interface if they chose one. A client from
-/// before these were asked sends only the first four: the rest take their defaults then.
+/// person are made (see `CommitSettings`), with the language of their interface if they chose one. What is not said
+/// takes its default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignUp {
     pub invite: String,
     pub username: String,
     pub display_name: String,
-    pub password: String,
     /// The name on the commits made for the person (empty: the name shown, as `CommitSettings::suggested_name`).
     #[serde(default)]
     pub commit_name: String,
