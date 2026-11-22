@@ -1030,7 +1030,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
             recorder.start(store, key, move |blob, ms, _send, pieces| {
                 let doc = Rc::clone(&doc);
                 spawn_local(async move {
-                    match api::upload(&blob, voice_name(&blob.type_()), Some(ms)).await {
+                    match api::upload(&blob, voice_name(&blob.type_()), Some(ms), Some(&pieces.live_key())).await {
                         Ok(voice) => {
                             doc.files.borrow_mut().push(voice.id);
                             doc.keep();
@@ -1060,7 +1060,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                     let Some(file) = files.get(index) else { continue };
                     let doc = Rc::clone(&doc);
                     spawn_local(async move {
-                        match api::upload(&file, &file.name(), None).await {
+                        match api::upload(&file, &file.name(), None, None).await {
                             Ok(added) => {
                                 doc.files.borrow_mut().push(added.id);
                                 doc.keep();

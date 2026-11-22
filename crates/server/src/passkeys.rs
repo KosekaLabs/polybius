@@ -51,8 +51,6 @@ const MAX_NAME: usize = 64;
 enum Purpose {
     /// Signing in: whoever answers with one of their passkeys.
     SignIn,
-    /// Confirming it is them (an admin made, say): one of `user`'s passkeys.
-    Confirm { user: Id },
     /// Making the passkey of an account the sign-up makes (its username, and the handle given to the device).
     SignUp { username: String, handle: String },
     /// Adding a passkey to `user`'s account (signed in, or with a recovery link: `recovery`, its token's hash).
@@ -520,27 +518,6 @@ pub async fn sign_in_finish(
     }
     let cookie = crate::auth::open_session(&state.accounts, user.id, state.secure_cookies).await?;
     Ok((jar.add(cookie), Json(user)))
-}
-
-/// Whether `answer` is one of `user`'s passkeys signing a confirming ceremony (an admin made, say).
-pub async fn confirmed(state: &AppState, user: Id, answer: &PasskeyAnswer) -> ApiResult<bool> {
-    let pending = take(&answer.ceremony)?;
-    if !matches!(pending.purpose, Purpose::Confirm { user: u } if u == user) {
-        return Ok(false);
-    }
-    Ok(check_signed(state, &answer.credential, &pending).await.is_ok_and(|signer| signer == user))
-}
-
-/// `POST /api/me/passkeys/confirm`: begins a confirmation with one of one's own passkeys.
-pub async fn confirm_start(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    headers: HeaderMap,
-) -> ApiResult<Json<PasskeyStart>> {
-    let (ids, _) = passkeys_of(&state, me.id).await?;
-    let (_, pending) = challenge_for(&state, &headers, Purpose::Confirm { user: me.id })?;
-    let options = request_options(&pending, &ids);
-    Ok(Json(PasskeyStart { ceremony: keep(pending)?, options }))
 }
 
 // ---- Signing up ------------------------------------------------------------------------------------------------------
@@ -1047,37 +1024,6 @@ mod tests {
         assert!(!recovery_info(State(state.clone()), Path(link.token.clone())).await.unwrap().0.valid);
         let again = recover_start(State(state.clone()), HeaderMap::new(), Json(Recover { token: link.token, answer: None })).await;
         assert!(again.is_err());
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn an_admin_is_made_with_a_passkey_confirming_it_is_them() {
-        let (state, data) = workspace("confirm").await;
-        let mut ada_phone = Device::new(4);
-        let ada = signed_up(&state, "ada", &ada_phone).await;
-        let mut bo_phone = Device::new(5);
-        let bo = signed_up(&state, "bo", &bo_phone).await;
-        let standing = crate::access::standing(&state.db, &ada).await.unwrap();
-        let access = || crate::access::Access { me: ada.clone(), standing };
-        let started = confirm_start(State(state.clone()), CurrentUser(ada.clone()), HeaderMap::new()).await.unwrap().0;
-        // Someone else's passkey confirms nothing.
-        let wrong = bo_phone.sign(&started.options, &state.public_origin, Device::present());
-        let form = polybius_protocol::AdminGrant {
-            admin: true,
-            password: String::new(),
-            passkey: Some(PasskeyAnswer { ceremony: started.ceremony, credential: wrong, name: String::new() }),
-        };
-        assert!(crate::access::edit_admin(State(state.clone()), access(), Path(bo.id), Json(form)).await.is_err());
-        let started = confirm_start(State(state.clone()), CurrentUser(ada.clone()), HeaderMap::new()).await.unwrap().0;
-        let right = ada_phone.sign(&started.options, &state.public_origin, Device::present());
-        let form = polybius_protocol::AdminGrant {
-            admin: true,
-            password: String::new(),
-            passkey: Some(PasskeyAnswer { ceremony: started.ceremony, credential: right, name: String::new() }),
-        };
-        let admins = crate::access::edit_admin(State(state.clone()), access(), Path(bo.id), Json(form)).await.unwrap().0;
-        assert!(admins.contains(&bo.id));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

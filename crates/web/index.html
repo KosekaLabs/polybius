@@ -31,8 +31,10 @@
 		     the theme's --bg as soon as the styles are in (the script after them), then by appearance.rs. -->
 		<meta name="theme-color" content="#fafafa" />
 		<link rel="manifest" href="/manifest.webmanifest" />
-		<link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
-		<link rel="apple-touch-icon" href="/icons/icon-180.png" />
+		<!-- (`?v=` names the logo's drawing: browsers keep a favicon apart from everything else, by its address, so a new
+		     logo takes a new one.) -->
+		<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg?v=14" />
+		<link rel="apple-touch-icon" href="/icons/icon-180.png?v=13" />
 		<title>Polybius</title>
 		<!-- The theme is set before the first paint: the one chosen on this device, else the house style following the
 		     system. -->
@@ -188,6 +190,7 @@
 		<script type="module" src="/ui/keep.js"></script>
 		<script type="module" src="/ui/passkey.js"></script>
 		<script type="module" src="/ui/reorder.js"></script>
+		<script type="module" src="/ui/scroll.js"></script>
 		<script type="module" src="/audio/voice.js"></script>
 		<script type="module" src="/prompt/keyboard.js"></script>
 		<script type="module" src="/prompt/prompt.js"></script>
@@ -273,7 +276,7 @@
 						var(--glass-shadow, 0 8px 24px rgb(0 0 0 / 0.12));
 				"
 			>
-				<img src="/icons/icon.svg" alt="" width="28" height="28" />
+				<img class="polybius-mark" src="/icons/mark.svg" alt="" width="28" height="28" />
 			</span>
 		</div>
 		<style>

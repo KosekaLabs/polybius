@@ -36,19 +36,15 @@
 		overscroll-behavior: none;
 	}
 
-	/* Scrolling stays in its element: at the edge of anything that scrolls (a list, a pane, a menu,
-	   a code block, a table), the gesture stops there and never carries on into what is around it or beside it. It
-	   takes only where an element scrolls, on the axis it scrolls along: anything else lets the gesture pass. */
-	body * {
-		overscroll-behavior: contain;
+	/* Scrolling stays in what actually scrolls (ui/scroll.js): an element that scrolls, with more than it shows along an
+	   axis, is marked so as the pointer or a finger comes over it, and holds the gesture at its edge along that axis,
+	   never carrying it on into what is around it. Anything else (an empty field, a choice of a few, what only clips)
+	   lets the gesture pass to what scrolls around it, as if it were not there. */
+	body [data-scroll-held~="x"] {
+		overscroll-behavior-x: contain;
 	}
-
-	/* What only clips (overflow hidden) is a scroll container too, which a finger never scrolls; but Chromium (Chrome,
-	   Brave, Android's browsers) holds the gesture at it all the same when it is marked `contain`, so a swipe that
-	   starts on it scrolled nothing (a note's card, in its grid; an open note's text, as tall as its text). Those let
-	   the gesture pass to what scrolls around them. */
-	body :where(.overflow-hidden, .truncate, .note-card, .note-card *, .note-sheet, .note-sheet *) {
-		overscroll-behavior: auto;
+	body [data-scroll-held~="y"] {
+		overscroll-behavior-y: contain;
 	}
 
 	/* The page never zooms (index.html): a double tap or a pinch only scrolls, whatever is under the finger (an element
@@ -228,6 +224,11 @@
 			0 0 0 1px var(--glass-edge),
 			var(--glass-light),
 			var(--glass-lift);
+	}
+
+	/* Polybius's mark (black, transparent) in the app's own places: white in a dark mode. */
+	:root[data-mode="dark"] .polybius-mark {
+		filter: invert(1);
 	}
 
 	/* A pane whose content passes under its own bars: its glass is a layer behind the content (::before) rather than
@@ -539,16 +540,15 @@
 
 	}
 
-	/* The server's button ends the sidebar header's line, centred on the axis of the controls below it. */
-	.pane-head > .server-button,
-	.pane-head > .server-link-only {
+	/* The search button ends the sidebar header's line, centred on the axis of the controls below it. */
+	.pane-head > .search-button {
 		margin-left: auto;
 		margin-right: calc(var(--side-axis) - 1.125rem);
 	}
 
 	/* (On a phone, at least 44 pixels across, as every target of the sidebar.) */
 	@media (max-width: 767px) {
-		.pane-head > .server-button {
+		.pane-head > .search-button {
 			width: 2.75rem;
 			height: 2.75rem;
 			margin-right: calc(var(--side-axis) - 1.375rem);
@@ -1186,7 +1186,6 @@
 		   thirds may round to, so a page's scroll goes on over it rather than stopping there. */
 		overflow-x: auto;
 		overflow-y: hidden;
-		overscroll-behavior-x: contain;
 		padding: var(--space-1-3);
 		border-radius: 9999px;
 		background-color: var(--hover);
@@ -3135,7 +3134,6 @@
 	.voice-said-scroll {
 		max-height: 14rem;
 		overflow-y: auto;
-		overscroll-behavior: contain;
 		padding: var(--said-head) calc(var(--said-inset, var(--space-1-2)) + var(--space-1-2)) var(--said-ramp);
 		scroll-padding-top: var(--said-head);
 	}
@@ -3400,7 +3398,6 @@
 		margin-right: calc(-1 * var(--table-bleed));
 		padding-right: var(--table-bleed);
 		overflow-x: auto;
-		overscroll-behavior-x: contain;
 		border-collapse: separate;
 		border-spacing: 0;
 		font-size: 0.875rem;
@@ -3659,7 +3656,6 @@
 		position: fixed;
 		z-index: 90;
 		overflow-y: auto;
-		overscroll-behavior: contain;
 		padding: var(--space-1-2);
 		/* (Concentric with the pills inside it.) */
 		border-radius: calc(18px + var(--space-1-2));
@@ -4709,6 +4705,15 @@
 		border-radius: var(--radius);
 	}
 
+	/* Among the notes, where an entry dragged would go: a line above or below the row it is over. */
+	.row-pill.drop-before {
+		box-shadow: inset 0 2px 0 rgb(var(--accent));
+	}
+
+	.row-pill.drop-after {
+		box-shadow: inset 0 -2px 0 rgb(var(--accent));
+	}
+
 	.folder-chevron {
 		display: inline-flex;
 		flex-shrink: 0;
@@ -5071,7 +5076,6 @@
 		padding: calc(var(--details-top) + var(--bar-ramp)) var(--space) var(--space);
 		scroll-padding-top: calc(var(--details-top) + var(--bar-ramp));
 		overflow-y: auto;
-		overscroll-behavior: contain;
 		container: stats / inline-size;
 	}
 
@@ -5296,30 +5300,76 @@
 		color: rgb(var(--record));
 	}
 
-	/* The server button of the sidebar's header, and the dot on its corner: whether the page's connection to the server
-	 * is up (green), down and coming back (red, breathing), or not open yet (grey). Those without the view have the dot
-	 * alone, in the button's place. */
-	.server-button {
-		position: relative;
-	}
-
-	.server-button[aria-current="page"] {
+	/* The server button, in one's own element, left of the gear (accented while its view shows). */
+	.server-button[aria-pressed="true"],
+	.search-button[aria-pressed="true"] {
 		color: rgb(var(--accent));
 	}
 
-	.link-dot {
-		position: absolute;
-		top: 0.375rem;
-		right: 0.375rem;
-		width: 0.5rem;
-		height: 0.5rem;
+	.side-action.server-button {
+		right: calc(var(--side-axis) - 1.125rem + 2.25rem + var(--space-1-3));
+	}
+
+	.side-row.has-action.has-two {
+		padding-right: calc(4.5rem + var(--space-1-3) + var(--space));
+	}
+
+	@media (max-width: 767px) {
+		.side-action.server-button {
+			right: calc(var(--side-axis) - 1.375rem + 2.75rem);
+		}
+
+		.side-row.has-action.has-two {
+			padding-right: calc(5.5rem + var(--space-1-2));
+		}
+	}
+
+	/* Where the page's connection to the server stands, under the workspace's name, for everyone: a light (green while
+	 * connected, amber and breathing while connecting or reconnecting, red while the device has no network) and a word
+	 * or two. A light that is not a dot on a button: a dot means something new, in Polybius. */
+	.link-status {
+		display: flex;
+		min-width: 0;
+		align-items: center;
+		gap: var(--space-1-3);
+		color: rgb(var(--muted));
+		font-size: 0.75rem;
+		font-weight: 450;
+		line-height: 1.2;
+	}
+
+	.link-light {
+		flex: none;
+		width: 0.4375rem;
+		height: 0.4375rem;
 		border-radius: 9999px;
 		background-color: var(--ready);
 		box-shadow: 0 0 0 2px color-mix(in srgb, var(--ready) 22%, transparent);
-		pointer-events: none;
 		transition:
 			background-color var(--mid) var(--ease),
 			box-shadow var(--mid) var(--ease);
+	}
+
+	.link-light.waiting {
+		--link-wait: #d59a35;
+		background-color: var(--link-wait);
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--link-wait) 24%, transparent);
+		animation: blink 2s ease-in-out infinite;
+	}
+
+	.link-light.down {
+		background-color: rgb(var(--record));
+		box-shadow: 0 0 0 2px rgb(var(--record) / 0.22);
+	}
+
+	/* (The Server view's own "Reconnecting…" line, and a browser tab's.) */
+	.link-dot {
+		width: 0.5rem;
+		height: 0.5rem;
+		flex: none;
+		border-radius: 9999px;
+		background-color: var(--ready);
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--ready) 22%, transparent);
 	}
 
 	.link-dot.down {
@@ -5328,23 +5378,138 @@
 		animation: blink 2s ease-in-out infinite;
 	}
 
-	.link-dot.waiting {
-		background-color: rgb(var(--faint));
-		box-shadow: none;
+	@media (prefers-reduced-motion: reduce) {
+		.link-light.waiting,
+		.link-dot.down {
+			animation: none;
+		}
 	}
 
-	.link-dot.static,
-	.server-link-only > .link-dot {
-		position: static;
-		flex: none;
+	/* The Server view's settings (the server's cards, settings.rs), over its resources, which stay alive under them. */
+	.server-settings-layer {
+		position: absolute;
+		inset: 0;
+		visibility: hidden;
+		opacity: 0;
 	}
 
-	.server-link-only {
+	.server-view.settings .server-settings-layer {
+		visibility: visible;
+		opacity: 1;
+	}
+
+	.server-view.settings .server-body {
+		visibility: hidden;
+	}
+
+	/* Search (search.rs): its filters at the header's end, its results in sections, each a row as wide as a message's,
+	 * the words found marked in the accent; its field where the message box is, the same bubble without its buttons. */
+	.search-filters {
+		display: flex;
+		min-width: 0;
+		flex: 0 1 auto;
+		justify-content: flex-end;
+	}
+
+	.search-section {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1-2);
+	}
+
+	.search-row {
+		display: flex;
+		width: 100%;
+		align-items: flex-start;
+		gap: var(--space);
+		padding: var(--space-1-2) var(--space);
+		border-radius: calc(var(--radius) - var(--space-1-2));
+		color: rgb(var(--muted));
+		text-align: left;
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	.search-row:hover,
+	.search-row:focus-visible {
+		background-color: var(--hover);
+	}
+
+	.search-glyph {
 		display: grid;
 		flex: none;
+		width: 2rem;
+		height: 2rem;
 		place-items: center;
-		width: 2.25rem;
-		height: 2.25rem;
+		border-radius: 9999px;
+		background-color: var(--hover);
+		color: rgb(var(--muted));
+	}
+
+	.search-meta {
+		display: flex;
+		min-width: 0;
+		flex-wrap: wrap;
+		align-items: baseline;
+		column-gap: var(--space-1-2);
+		color: rgb(var(--faint));
+		font-size: 0.75rem;
+		line-height: 1.4;
+	}
+
+	.search-text {
+		display: block;
+		overflow-wrap: anywhere;
+		color: rgb(var(--text));
+		font-size: 0.875rem;
+		line-height: 1.45;
+	}
+
+	.search-mark {
+		border-radius: 0.25rem;
+		background-color: color-mix(in srgb, rgb(var(--accent)) 18%, transparent);
+		color: inherit;
+		font-weight: 600;
+	}
+
+	.search-empty {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: var(--space-1-2);
+		padding: var(--space-3) var(--space);
+		color: rgb(var(--faint));
+		font-size: 0.875rem;
+		text-align: center;
+	}
+
+	/* The field: the message box's bubble and line, without its buttons. */
+	.search-field {
+		display: block;
+		width: 100%;
+		min-height: var(--prompt-line);
+		padding: 0 var(--space);
+		border: 0;
+		background: transparent;
+		color: rgb(var(--text));
+		font: inherit;
+		font-size: 1rem;
+		line-height: var(--prompt-line);
+		outline: none;
+		appearance: none;
+	}
+
+	.search-field::placeholder {
+		color: rgb(var(--faint));
+	}
+
+	.search-field::-webkit-search-cancel-button {
+		display: none;
+	}
+
+	/* A message opened from Search: lit a moment where it stands. */
+	.msg-found {
+		background-color: color-mix(in srgb, rgb(var(--accent)) 14%, transparent);
+		transition: background-color 1.2s var(--ease);
 	}
 
 	/* The terminals' tabs, above the one in front. Everything in the pane keeps one gap from its edges and from each
@@ -5372,7 +5537,6 @@
 		gap: var(--space-1-2);
 		padding: var(--term-gap);
 		overflow-x: auto;
-		overscroll-behavior-x: contain;
 		scroll-timeline: --terminal-tabs x;
 	}
 
@@ -5384,10 +5548,11 @@
 
 	/* A round glass button, as a code block's Copy and Run are: the circle is the button, as tall as a tab, so it sits as
 	   far from the pane's right edge as from its top (the tabs' inset, --term-gap), and the tabs scroll under it,
-	   blurred through its glass. */
+	   blurred through its glass. (A sticky box keeps to its scroller's padding already: `right: 0` is that inset; a
+	   gap more put it twice as far from the right edge as from the top.) */
 	.terminal-new {
 		position: sticky;
-		right: var(--term-gap);
+		right: 0;
 		display: grid;
 		flex: none;
 		place-items: center;

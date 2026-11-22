@@ -50,6 +50,7 @@ mod memory;
 mod message_edits;
 mod mirror;
 mod monitor;
+mod notes_order;
 mod notices;
 mod order;
 mod parties;
@@ -68,6 +69,7 @@ mod resident;
 mod rollover;
 mod running;
 mod screentime;
+mod search;
 mod secrets;
 mod selftest;
 mod server_read;
@@ -281,7 +283,6 @@ fn api() -> Router<AppState> {
         .route("/me/passkeys", get(passkeys::list))
         .route("/me/passkeys/start", post(passkeys::add_start))
         .route("/me/passkeys/finish", post(passkeys::add_finish))
-        .route("/me/passkeys/confirm", post(passkeys::confirm_start))
         .route("/me/passkeys/{id}", delete(passkeys::remove))
         .route("/users/{id}/avatar", get(profile::avatar))
         .route("/me", patch(profile::edit))
@@ -305,7 +306,6 @@ fn api() -> Router<AppState> {
         .route("/parties/{id}", patch(parties::edit))
         .route("/parties/{id}/head", put(access::edit_head))
         .route("/admins", get(access::list_admins))
-        .route("/admins/{id}", put(access::edit_admin))
         .route("/parties/{id}/profile", get(profiles::profile))
         .route("/parties/{id}/time", get(profiles::time))
         .route("/parties/{id}/devices", get(devices::list))
@@ -349,6 +349,7 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/mirror/publish", post(mirror::publish_by_hand))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
+        .route("/search", get(search::search))
         .route("/channels/{id}/repository/tree", get(repos::tree))
         .route("/channels/{id}/repository/blob", get(repos::blob))
         .route(
@@ -427,6 +428,11 @@ fn api() -> Router<AppState> {
         .route("/messages/{id}/thread", get(chat::thread))
         .route("/messages/{id}/edits", get(message_edits::versions))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
+        .route(
+            "/voice/live/{key}/{seq}",
+            put(transcribe::live::piece).layer(DefaultBodyLimit::max(transcribe::live::MOST_PIECE)),
+        )
+        .route("/voice/live/{key}", delete(transcribe::live::discard))
         .route("/files/{id}", get(files::serve))
         .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))
@@ -624,6 +630,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     builds::start(&state);
     monitor::start(&state);
     terminal::start(&state);
+    transcribe::start(&state);
     // The gateway the agents' harnesses reach their model providers through, on the loopback (see `gateway`).
     if let Err(e) = gateway::start().await {
         tracing::error!("Agents cannot work through OpenCode: {e}");

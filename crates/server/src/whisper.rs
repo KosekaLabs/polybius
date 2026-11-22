@@ -8,6 +8,9 @@ use candle_core::{D, DType, Device, IndexOp, Module, Result, Tensor};
 use candle_nn::{Conv1d, Conv1dConfig, Embedding, LayerNorm, Linear, VarBuilder};
 use candle_transformers::models::whisper::Config;
 
+/// How many of the encoder's heads attend at once.
+const HEADS_AT_ONCE: usize = 4;
+
 /// One attention of a layer: its projections, its heads, and in the decoder what it keeps of the tokens before (its
 /// own attention) or of the audio (its attention to the encoder's output).
 struct Attention {
@@ -37,9 +40,26 @@ impl Attention {
         x.reshape((batch, positions, self.heads, state / self.heads))?.transpose(1, 2)
     }
 
-    /// Attention over all of `x` (the encoder's).
+    /// Attention over all of `x` (the encoder's), a few heads at a time (`HEADS_AT_ONCE`): a window's 1,500 positions
+    /// give each head 1,500 × 1,500 weights, and all twenty of large v3's at once would take more of the card's memory
+    /// than the rest of a window's work.
     fn over(&self, x: &Tensor) -> Result<Tensor> {
-        self.attend(&self.query.forward(x)?, &self.key.forward(x)?, &self.value.forward(x)?, None)
+        let (_, _, state) = x.dims3()?;
+        #[allow(clippy::cast_precision_loss)]
+        let scale = ((state / self.heads) as f64).powf(-0.25);
+        let query = (self.split(&self.query.forward(x)?)? * scale)?;
+        let key = (self.split(&self.key.forward(x)?)?.transpose(2, 3)? * scale)?;
+        let value = self.split(&self.value.forward(x)?)?;
+        let mut heard = Vec::new();
+        let mut first = 0;
+        while first < self.heads {
+            let count = HEADS_AT_ONCE.min(self.heads - first);
+            let (query, key) = (query.narrow(1, first, count)?.contiguous()?, key.narrow(1, first, count)?.contiguous()?);
+            let weights = candle_nn::ops::softmax_last_dim(&query.matmul(&key)?)?;
+            heard.push(weights.matmul(&value.narrow(1, first, count)?.contiguous()?)?);
+            first += count;
+        }
+        self.out.forward(&Tensor::cat(&heard, 1)?.transpose(1, 2)?.flatten_from(2)?)
     }
 
     /// The decoder's attention to its own tokens: the new ones (`x`) after those kept, as `mask` lets them see.
@@ -124,8 +144,8 @@ fn convolution(inputs: usize, outputs: usize, stride: usize, vb: VarBuilder) -> 
     Ok(Conv1d::new(vb.get((outputs, inputs, 3), "weight")?, Some(vb.get(outputs, "bias")?), config))
 }
 
-/// The encoder's positions: Whisper's sinusoids.
-fn sinusoids(length: usize, channels: usize, device: &Device) -> Result<Tensor> {
+/// The encoder's positions: Whisper's sinusoids, in the model's numbers (`dtype`).
+fn sinusoids(length: usize, channels: usize, device: &Device, dtype: DType) -> Result<Tensor> {
     #[allow(clippy::cast_precision_loss)]
     let step = 10_000_f32.ln() / (channels / 2 - 1) as f32;
     #[allow(clippy::cast_precision_loss)]
@@ -135,7 +155,7 @@ fn sinusoids(length: usize, channels: usize, device: &Device) -> Result<Tensor> 
     let at = Tensor::arange(0, length as u32, device)?.to_dtype(DType::F32)?.unsqueeze(1)?;
     let shape = (length, channels / 2);
     let scaled = (at.broadcast_as(shape)? * inverse.broadcast_as(shape)?)?;
-    Tensor::cat(&[scaled.sin()?, scaled.cos()?], 1)
+    Tensor::cat(&[scaled.sin()?, scaled.cos()?], 1)?.to_dtype(dtype)
 }
 
 impl Encoder {
@@ -151,7 +171,7 @@ impl Encoder {
         Ok(Self {
             first: convolution(config.num_mel_bins, state, 1, vb.pp("conv1"))?,
             second: convolution(state, state, 2, vb.pp("conv2"))?,
-            positions: sinusoids(config.max_source_positions, state, vb.device())?,
+            positions: sinusoids(config.max_source_positions, state, vb.device(), vb.dtype())?,
             layers,
             norm: norm(state, vb.pp("layer_norm"))?,
         })
@@ -238,7 +258,7 @@ impl Decoder {
             let mask: Vec<f32> = (0..count)
                 .flat_map(|i| (0..before + count).map(move |j| if j > before + i { f32::NEG_INFINITY } else { 0.0 }))
                 .collect();
-            Some(Tensor::from_vec(mask, (count, before + count), device)?)
+            Some(Tensor::from_vec(mask, (count, before + count), device)?.to_dtype(audio.dtype())?)
         } else {
             None
         };

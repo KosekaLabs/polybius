@@ -414,7 +414,7 @@ async fn upload_retrying(
     let mut delay = 1_000;
     let mut tries = 0;
     loop {
-        let result = api::upload(blob, &upload.name, upload.voice_ms).await;
+        let result = api::upload(blob, &upload.name, upload.voice_ms, None).await;
         tries += 1;
         match result {
             Err(e) if matches!(e.status, 0 | 502 | 503 | 504) && (tries < 3 || !store.online.get_untracked()) => {
@@ -938,7 +938,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     tr("The message could not be sent. It waits in the message box: send it again.")
                 };
                 let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
-                match api::upload(&blob, voice_name(&blob.type_()), Some(ms)).await {
+                match api::upload(&blob, voice_name(&blob.type_()), Some(ms), Some(&pieces.live_key())).await {
                     Ok(voice) => {
                         // (Where it was recording in the text, there it goes.)
                         let body = written.with_voice(&voice).marked();

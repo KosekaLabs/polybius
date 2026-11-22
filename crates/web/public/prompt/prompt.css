@@ -17,6 +17,13 @@
 	initial-value: 6px;
 }
 
+/* The text's size, for the pictures' height: a whole number of its lines. */
+@property --pbx-em {
+	syntax: "<length>";
+	inherits: true;
+	initial-value: 16px;
+}
+
 .pbx {
 	/* The host's tokens, with fallbacks. */
 	--pbx-s: var(--space, 10px);
@@ -131,7 +138,6 @@
 		calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + var(--pbx-s));
 	overflow-x: hidden;
 	overflow-y: auto;
-	overscroll-behavior: contain;
 	scrollbar-width: none;
 	outline: none;
 	color: var(--pbx-prompt-text);
@@ -151,25 +157,10 @@
 		"clig" 0;
 }
 
-/* Its text fades at its top and bottom edges only while it scrolls (`data-overflows`, prompt.js): WebKit leaves parts
-   of a masked text it is editing unpainted (words gone, a sentence cut, until the next keystroke paints them), so a
-   text that fits takes no mask at all. */
-.pbx[data-overflows] .pbx-editor {
-	-webkit-mask-image: linear-gradient(
-		to bottom,
-		transparent var(--pbx-scroll-clear),
-		#000 var(--pbx-scroll-edge),
-		#000 calc(100% - var(--pbx-scroll-edge)),
-		transparent calc(100% - var(--pbx-scroll-clear))
-	);
-	mask-image: linear-gradient(
-		to bottom,
-		transparent var(--pbx-scroll-clear),
-		#000 var(--pbx-scroll-edge),
-		#000 calc(100% - var(--pbx-scroll-edge)),
-		transparent calc(100% - var(--pbx-scroll-clear))
-	);
-}
+/* Its text is never masked or faded: at an edge with more text beyond it (`data-more-above`, `data-more-below`), it
+   passes under a gradient blur, the one under the app's header and at the sidebar's ends (the bands, below), over a
+   line and a little more (`--pbx-fade-depth`, prompt.js). (A mask also made WebKit leave parts of a text it was editing
+   unpainted.) */
 
 .pbx .pbx-editor:focus,
 .pbx .pbx-editor:focus-visible {
@@ -400,17 +391,19 @@
 	line-height: 0;
 }
 
-/* A picture, as a miniature standing in the line like a picture in a document: taller than a line (the line grows to
- * it), as tall on every picture (`--pbx-shot`, less on a phone's narrow box), and as wide as its own shape makes it:
- * never cut. Only a picture wider than three times its height is shown whole, smaller, within that width. Its name
- * shows in its preview. */
+/* A picture, as a miniature standing in the line like a picture in a document: as tall on every picture
+ * (`--pbx-shot`), with its margins exactly a whole number of the text's lines (four, three on a phone's narrow box), so
+ * the text beside it and under it keeps to its lines; and as wide as its own shape makes it: never cut. Only a picture
+ * wider than three times its height is shown whole, smaller, within that width. Its name shows in its preview. (The
+ * text's line is 1.5 of its size, `--pbx-em`; the margins, 0.45 of it.) */
 .pbx {
-	--pbx-shot: 96px;
+	--pbx-em: 1em;
+	--pbx-shot: calc(var(--pbx-em) * (1.5 * 4 - 0.45));
 }
 
 @media (max-width: 640px) {
 	.pbx {
-		--pbx-shot: 72px;
+		--pbx-shot: calc(var(--pbx-em) * (1.5 * 3 - 0.45));
 	}
 }
 
@@ -419,7 +412,7 @@
 .pbx-chip.pbx-shot {
 	float: left;
 	height: var(--pbx-shot);
-	margin: 0.15em 0.6em 0.3em 0;
+	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
 	padding: 0;
 	border-radius: 0.7em;
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
@@ -958,7 +951,8 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The blurred bands over the edges of the text once it scrolls.
+ * The bands over the edges of the text, where it goes on beyond them: a blur growing towards the edge (paintRamp, the
+ * same stacked layers as blur.js's), never a fade.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx-band {
@@ -966,8 +960,15 @@
 	z-index: 2;
 	left: var(--pbx-band-x);
 	right: var(--pbx-band-x);
-	height: var(--pbx-scroll-blur);
+	height: var(--pbx-fade-depth, var(--pbx-scroll-blur));
 	pointer-events: none;
+	/* (Hidden rather than faded: an opacity on the band would leave its layers' blurs nothing to see.) */
+	visibility: hidden;
+}
+
+.pbx[data-more-above] .pbx-band-top,
+.pbx[data-more-below] .pbx-band-bottom {
+	visibility: visible;
 }
 
 .pbx-band-top {
@@ -1231,7 +1232,6 @@
 		min(360px, calc(var(--app-height, 100dvh) - var(--composer-height, 90px) - var(--header-height, 64px) - var(--pbx-s)))
 	);
 	overflow-y: auto;
-	overscroll-behavior: contain;
 	scrollbar-width: none;
 }
 
@@ -1394,8 +1394,12 @@
 	--pbx-end: calc(var(--pbx-inset) + 32px + var(--pbx-s));
 }
 
-.pbx[data-look="bubble"] .pbx-glass,
-.pbx[data-look="bubble"] .pbx-band {
+.pbx[data-look="bubble"] .pbx-glass {
+	display: none;
+}
+
+/* On the bubble, the bands blur its text alone, with no tint of glass over it: a tint would show as a mist. */
+.pbx[data-look="bubble"] .pbx-ramp-tint {
 	display: none;
 }
 

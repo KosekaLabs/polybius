@@ -471,6 +471,8 @@ async fn send_once(
             Err(Undelivered::Paused) => return Ok(Sent::Paused),
             Err(Undelivered::Refused(problem)) => {
                 tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.place.0);
+                // (Someone waits: it shows at work meanwhile, and rolling over it ends with its turn.)
+                resident::awaited(at);
             }
             Err(Undelivered::Idle) => {}
         }
@@ -2029,6 +2031,9 @@ impl Task {
         let answer = match (&stopped, working) {
             (Some((who, step)), _) => Some(crate::ended::stopped(who, name, step)),
             (None, true) if restarting => Some(crate::ended::cut_short(name)),
+            // (Rolled over with no one's request left unanswered, only Polybius's notes or its own background tasks
+            // coming in: the next session goes on from its handoff, and nothing was cut off.)
+            (None, true) if rolled.is_some() && answered.requests.is_empty() => None,
             (None, true) if carries_on => Some(crate::ended::session_ended_carries_on(name)),
             (None, true) if ended && sent_here => Some(crate::ended::session_ended_after_answering(name)),
             (None, true) => Some(match why {

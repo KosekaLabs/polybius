@@ -651,9 +651,15 @@ mod tests {
     #[test]
     fn the_default_notes_are_left_out_at_any_depth() {
         let notes = patterns(&polybius_protocol::mirror::DEFAULT_EXCLUDE);
-        for path in
-            ["Base.md", "Log.md", "sub/Blueprint.md", "Development/plan.md", "a/Development/b/c.txt", "Scratchpad.excalidraw"]
-        {
+        for path in [
+            "Base.md",
+            "Log.md",
+            "sub/Blueprint.md",
+            "Development/plan.md",
+            "a/Development/b/c.txt",
+            "Scratchpad.excalidraw",
+            ".polybius/Requests.md",
+        ] {
             assert!(notes.file(path), "{path}");
         }
         for path in ["README.md", "src/Base.rs", "Development.md", "docs/Logbook.md", "excalidraw.js"] {

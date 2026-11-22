@@ -403,6 +403,7 @@ pub fn App() -> View {
         let place = match store.screen.get() {
             Screen::Settings => Some(tr("Settings").to_owned()),
             Screen::Server => Some(tr("Server").to_owned()),
+            Screen::Search => Some(tr("Search").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
         tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
@@ -438,6 +439,12 @@ pub fn App() -> View {
     // on it: in the page from the start and kept there, as the conversation is, so its terminals go on while another
     // view shows. Whoever no longer has it is taken back to the conversation.
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
+    let search_made = create_signal(false);
+    create_effect(move || {
+        if screen.get() == Screen::Search && !search_made.get_untracked() {
+            search_made.set(true);
+        }
+    });
     create_effect(move || {
         if !server_view.get() && store.phase.get() == Phase::Ready && untrack(|| store.screen.get() == Screen::Server) {
             store.screen.set(Screen::Chat);
@@ -477,7 +484,7 @@ pub fn App() -> View {
             Phase::Loading => view! {
                 div(class="app-root grid place-items-center") {
                     div(class="flex flex-col items-center gap-1 text-sm text-faint") {
-                        span(class="glass grid h-14 w-14 place-items-center rounded-full") { img(src="/icons/icon.svg", alt="", class="h-7 w-7") }
+                        span(class="glass grid h-14 w-14 place-items-center rounded-full") { img(src="/icons/mark.svg", alt="", class="polybius-mark h-7 w-7") }
                         (tr("Connecting…"))
                     }
                 }
@@ -513,6 +520,10 @@ pub fn App() -> View {
                         }
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Server), "inert"=move || crate::ui::inert(screen.get() != Screen::Server)) {
                             (move || if server_view.get() { untrack(|| view! { crate::server::ServerView() }) } else { view! {} })
+                        }
+                        // Search, made the first time it opens, and kept (what was typed stays) as the others are.
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Search), "inert"=move || crate::ui::inert(screen.get() != Screen::Search)) {
+                            (move || if search_made.get() { untrack(|| view! { crate::search::SearchView() }) } else { view! {} })
                         }
                         // ("barre-icones" preview: the channels and the parties, in a rail at the right edge.)
                         crate::rail::Rail()

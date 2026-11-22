@@ -16,9 +16,9 @@ use crate::{Id, Timestamp};
 /// The branches published unless a head chooses others: `dev` and the version branches (`v1`, `v2`…).
 pub const DEFAULT_BRANCHES: [&str; 2] = ["dev", "v[0-9]*"];
 
-/// What is left out unless a head chooses otherwise: the team's notes (a project's base, blueprint and log, the
-/// `Development` folder) and whiteboards.
-pub const DEFAULT_EXCLUDE: [&str; 5] = ["Base.md", "Blueprint.md", "Log.md", "Development/", "*.excalidraw"];
+/// What is left out unless a head chooses otherwise: the team's notes (the notes' folder, `.polybius`; and, where a
+/// project keeps them elsewhere, its base, blueprint and log, the `Development` folder) and whiteboards.
+pub const DEFAULT_EXCLUDE: [&str; 6] = [".polybius/", "Base.md", "Blueprint.md", "Log.md", "Development/", "*.excalidraw"];
 
 /// A file at the top of a branch that marks more of it as internal, one pattern per line (`#` starts a comment): what
 /// it names is left out of what is published, from the commit that names it on, and the file itself is never published.

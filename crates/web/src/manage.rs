@@ -2,7 +2,7 @@
 //! their work under way, which a head stops there) and the people (who they are, their role, the channels they are in
 //! and lead, and their rights); and the admins' card of who is an admin. One is in no list: one's profile is one's own
 //! card. Each control shows only to whoever may use it, by the rules the server checks every change with (`access`):
-//! the heads make heads, grant the lead and set the agents; the admins grant update and admin; watching the server is
+//! the heads make heads, grant the lead and set the agents; the admins grant update (root on the server alone makes an admin); watching the server is
 //! granted by an admin, or passed on by a head an admin let watch it.
 //!
 //! Stop is here, and only here: each agent's stops all its work under way at once, in every conversation (its turns,
@@ -12,7 +12,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    AdminGrant, AgentWork, Channel, ChannelName, EditParty, Event, HeadGrant, Id, NewAgent, PartyChannels, RemoveAgent,
+    AgentWork, Channel, ChannelName, EditParty, Event, HeadGrant, Id, NewAgent, PartyChannels, RemoveAgent,
     RenameAgent, Role, StoppedWork, User, access::Act,
 };
 use sycamore::prelude::*;
@@ -578,10 +578,9 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             first.set(Some(setup.first));
         }
     });
-    // (Each right shows only to whoever may grant it: updating and the server's folders and cards, an admin; watching
-    // the server, an admin or a head passing it on.)
-    let (may_grant_update, may_grant_monitor, may_give_server) =
-        untrack(|| (store.may(Act::GrantUpdate), store.may(Act::GrantMonitor), store.may(Act::GiveAgentServerAccess)));
+    // (Each right shows only to whoever may grant it: updating, an admin; watching the server, an admin or a head
+    // passing it on. What it reaches of the server is in the server's part of the settings: `agents_server_card`.)
+    let (may_grant_update, may_grant_monitor) = untrack(|| (store.may(Act::GrantUpdate), store.may(Act::GrantMonitor)));
     let updates = if may_grant_update {
         right(
             tr("May update"),
@@ -635,67 +634,10 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::context_window::idle_stepper(store, id),
     );
-    let gpu = if may_give_server {
-        right(
-            tr("Graphics cards"),
-            tr(
-                "Lets its commands run on the server's graphics cards (CUDA, Vulkan, wgpu). They are shared with whatever else runs on the server.",
-            ),
-            crate::agent_access::gpu_switch(store, id),
-        )
-    } else {
-        view! {}
-    };
-    // Reading the server and the terminals, and for whom, with its latest reads below (an admin's to grant).
-    let reading = may_give_server.then(|| crate::server_read::ServerRead::follow(store, id));
-    let reading_rights = match reading {
-        Some(read) => view! {
-            (right(
-                tr("Read the server"),
-                tr("Lists folders, reads text files and runs programs that only read, on the whole server beyond its container, as the server's user. Never a file of secrets, and secret-looking values are hidden. For an admin's requests."),
-                read.read_switch(),
-            ))
-            (right(
-                tr("Read terminals without asking"),
-                tr("Its terminal tool then reads an admin's terminal at once, with no card, secret-looking values hidden. For an admin's requests."),
-                read.terminals_switch(),
-            ))
-            (if read.anyone_matters() {
-                right(
-                    tr("Anyone may ask it to read the server"),
-                    tr("Lets it read the server and the terminals for anyone's requests, not only an admin's."),
-                    read.anyone_switch(),
-                )
-            } else {
-                view! {}
-            })
-        },
-        None => view! {},
-    };
-    let reads = match reading {
-        Some(read) => view! {
-            div {
-                span(class="label") { (tr("Server reads")) }
-                (read.calls())
-            }
-        },
-        None => view! {},
-    };
     let wake_ups = crate::wakeups::section(store, id);
     let usage = crate::usage::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
-    let folders = if may_give_server {
-        let section = crate::agent_access::folders_section(store, id);
-        view! {
-            div {
-                span(class="label") { (tr("Server folders")) }
-                (section)
-            }
-        }
-    } else {
-        view! {}
-    };
     view! {
         li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
             div(class="flex items-center gap-2") {
@@ -757,7 +699,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (foreground) (session) (context) (idle) (gpu) (reading_rights) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (foreground) (session) (context) (idle) }
             }
             div {
                 span(class="label") { (tr("Wake-ups")) }
@@ -771,8 +713,6 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                 span(class="label") { (tr("Memory")) }
                 (memory)
             }
-            (folders)
-            (reads)
             div {
                 span(class="label mb-0") { (tr("Setup")) }
                 (crate::settings::agent_setup(store, id))
@@ -780,6 +720,88 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             (if first.get() == Some(false) { remove_agent(store, id) } else { view! {} })
         }
     }
+}
+
+/// What each agent reaches of the server (the admins only, in the server's part of the settings): its graphics cards,
+/// reading the server and the terminals (with its latest reads), and the server's folders in its container.
+pub fn agents_server_card(store: Store) -> View {
+    let me = store.me_id();
+    let agents = create_selector(move || store.users.with(|all| listed(all, me, Role::Agent)));
+    let row = move |id: Id| {
+        let gpu = right(
+            tr("Graphics cards"),
+            tr(
+                "Lets its commands run on the server's graphics cards (CUDA, Vulkan, wgpu). They are shared with whatever else runs on the server.",
+            ),
+            crate::agent_access::gpu_switch(store, id),
+        );
+        // Reading the server and the terminals, and for whom, with its latest reads below (an admin's to grant).
+        let read = crate::server_read::ServerRead::follow(store, id);
+        let reading_rights = view! {
+            (right(
+                tr("Read the server"),
+                tr("Lists folders, reads text files and runs programs that only read, on the whole server beyond its container, as the server's user. Never a file of secrets, and secret-looking values are hidden. For an admin's requests."),
+                read.read_switch(),
+            ))
+            (right(
+                tr("Read terminals without asking"),
+                tr("Its terminal tool then reads an admin's terminal at once, with no card, secret-looking values hidden. For an admin's requests."),
+                read.terminals_switch(),
+            ))
+            (if read.anyone_matters() {
+                right(
+                    tr("Anyone may ask it to read the server"),
+                    tr("Lets it read the server and the terminals for anyone's requests, not only an admin's."),
+                    read.anyone_switch(),
+                )
+            } else {
+                view! {}
+            })
+        };
+        let reads = view! {
+            div {
+                span(class="label") { (tr("Server reads")) }
+                (read.calls())
+            }
+        };
+        let section = crate::agent_access::folders_section(store, id);
+        let folders = view! {
+            div {
+                span(class="label") { (tr("Server folders")) }
+                (section)
+            }
+        };
+        let (name, handle) = store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default();
+        view! {
+            li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
+                span(class="flex min-w-0 items-center gap-1") {
+                    (avatar(store, id, "h-8 w-8 text-[11px]"))
+                    span(class="min-w-0 leading-tight") {
+                        span(class="block truncate font-medium") { (name) }
+                        span(class="block truncate text-xs text-faint") { (handle) }
+                    }
+                }
+                ul(class="divide-y divide-border text-sm") { (gpu) (reading_rights) }
+                (folders)
+                (reads)
+            }
+        }
+    };
+    let content = view! {
+        (if agents.with(Vec::is_empty) {
+            view! { p(class="hint") { (tr("No agent is in the workspace.")) } }
+        } else {
+            view! {}
+        })
+        ul(class="divide-y divide-border") {
+            Keyed(list=agents, view=row, key=|id| *id)
+        }
+    };
+    card(
+        tr("Agents' server access"),
+        tr("Only the admins see this: what each agent reaches of the server beyond its container, from its next piece of work."),
+        content,
+    )
 }
 
 /// The people (the heads only): each one's picture, name, handle and role (with Make head, or Remove head), the channels
@@ -1048,71 +1070,14 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
     }
 }
 
-/// Makes someone an admin, or no longer, the one deciding confirming it is them with one of their passkeys (the
-/// admins).
-fn set_admin(store: Store, id: Id, admin: bool, done: impl Fn() + 'static) {
-    spawn_local(async move {
-        let confirmed = match crate::passkeys::confirm().await {
-            Ok(answer) => answer,
-            Err(e) => {
-                store.fail(e);
-                done();
-                return;
-            }
-        };
-        let grant = AdminGrant { admin, password: String::new(), passkey: Some(confirmed) };
-        match api::put::<Vec<Id>>(&format!("/api/admins/{id}"), &grant).await {
-            Ok(ids) => {
-                store.admins.set(ids);
-                done();
-            }
-            Err(e) => store.fail(e),
-        }
-    });
-}
-
-/// Who is an admin (the admins only): access to the server itself, no role and no badge. Each admin, and Make an admin
-/// for the people who are not; a change asks the one making it for their passkey, and the other admins are told. The
-/// server's command line does the same.
+/// Who is an admin (the admins only): access to the server itself, no role and no badge. Only root on the server
+/// makes one, or unmakes one (`sudo polybius admin grant|revoke USERNAME`), never the web app.
 pub fn admins_card(store: Store) -> View {
     let me = store.me_id();
     let admins = create_selector(move || store.admins.get_clone());
-    let others = create_selector(move || {
-        let admins = store.admins.get_clone();
-        store.users.with(|all| all.iter().filter(|u| !u.is_agent && !admins.contains(&u.id)).map(|u| u.id).collect::<Vec<_>>())
-    });
-    // The change waiting for the passkey: whom, and whether they become an admin.
-    let asking = create_signal(None::<(Id, bool)>);
-    let busy = create_signal(false);
-    let confirm = move |e: web_sys::SubmitEvent| {
-        e.prevent_default();
-        let Some((id, admin)) = asking.get_untracked() else { return };
-        busy.set(true);
-        set_admin(store, id, admin, move || {
-            if asking.is_alive() {
-                asking.set(None);
-                busy.set(false);
-            }
-        });
-    };
-    let row = move |id: Id, admin: bool| {
+    let row = move |id: Id| {
         let (name, handle) = store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default();
-        let name_shown = if id == me { trf("{name} (you)", &[("name", &name)]) } else { name.clone() };
-        let action = if admin && admins.with(Vec::len) <= 1 {
-            view! {}
-        } else {
-            let (word, label) = if admin {
-                (tr("Remove"), trf("{name} is an admin: no longer", &[("name", &name)]))
-            } else {
-                (tr("Make an admin"), trf("Make {name} an admin", &[("name", &name)]))
-            };
-            let title = label.clone();
-            view! {
-                button(r#type="button", class="btn btn-small btn-glass shrink-0", title=title, aria-label=label, on:click=move |_| {
-                    asking.set(Some((id, !admin)));
-                }) { (word) }
-            }
-        };
+        let name_shown = if id == me { trf("{name} (you)", &[("name", &name)]) } else { name };
         view! {
             li(class="setting-row py-1/2") {
                 span(class="flex min-w-0 items-center gap-1") {
@@ -1122,61 +1087,21 @@ pub fn admins_card(store: Store) -> View {
                         span(class="block truncate text-xs text-faint") { (handle) }
                     }
                 }
-                (action)
             }
         }
-    };
-    let question = move || {
-        asking.get().map(|(id, admin)| {
-            let name = store.user(id).map(|u| u.display_name).unwrap_or_default();
-            if admin {
-                trf("Make {name} an admin?", &[("name", &name)])
-            } else {
-                trf("{name} will no longer be an admin.", &[("name", &name)])
-            }
-        })
     };
     let content = view! {
-        div {
-            span(class="label") { (tr("Admins")) }
-            ul(class="divide-y divide-border text-sm") {
-                Keyed(list=admins, view=move |id| row(id, true), key=|id| *id)
-            }
+        ul(class="divide-y divide-border text-sm") {
+            Keyed(list=admins, view=row, key=|id| *id)
         }
-        (if others.with(Vec::is_empty) {
-            view! {}
-        } else {
-            view! {
-                div {
-                    span(class="label") { (tr("Everyone else")) }
-                    ul(class="divide-y divide-border text-sm") {
-                        Keyed(list=others, view=move |id| row(id, false), key=|id| *id)
-                    }
-                }
-            }
-        })
-        (match question() {
-            Some(question) => view! {
-                form(class="space-y-1 rounded bg-[var(--hover)] p-1", on:submit=confirm) {
-                    p(class="text-sm") { (question) " " (tr("The other admins are told.")) }
-                    div(class="flex justify-end gap-1") {
-                        button(r#type="button", class="btn", on:click=move |_| asking.set(None)) { (tr("Cancel")) }
-                        button(r#type="submit", class="btn btn-primary", disabled=move || busy.get()) {
-                            (crate::ui::icon("key", "h-[18px] w-[18px]")) (tr("Confirm with my passkey"))
-                        }
-                    }
-                }
-            },
-            None => view! {},
-        })
         p(class="hint") {
             (with_code(
-                tr("On the server, whoever holds it does the same: {list} lists the admins, {grant} makes one, and {revoke} \
-                    takes it back. There is always one at least."),
+                tr("Only root on the server makes an admin, or takes it back: {grant}, {revoke}; {list} lists them. There is \
+                    always one at least."),
                 &[
+                    ("grant", "sudo polybius admin grant USERNAME".to_owned()),
+                    ("revoke", "sudo polybius admin revoke USERNAME".to_owned()),
                     ("list", "polybius admin".to_owned()),
-                    ("grant", "polybius admin grant USERNAME".to_owned()),
-                    ("revoke", "polybius admin revoke USERNAME".to_owned()),
                 ],
             ))
         }

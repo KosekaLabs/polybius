@@ -232,7 +232,7 @@ mod tests {
         let words = |automatic| choices(automatic).into_iter().map(|c| c.label).collect::<Vec<String>>();
         assert_eq!(words(0), ["Automatic", "Chosen"]);
         assert_eq!(words(1_000_000), ["Automatic (1M)", "Chosen"]);
-        assert_eq!(choices(0)[0].value, false);
+        assert!(!choices(0)[0].value);
     }
 
     #[test]

@@ -103,15 +103,23 @@ pub fn switcher(store: Store) -> View {
                         (crate::ui::workspace_icon(store, "h-9 w-9", "h-5 w-5"))
                         (if unread_elsewhere.get() { view! { span(class="workspace-dot", aria-hidden="true") } } else { view! {} })
                     }
-                    span(class="min-w-0 truncate text-lg font-semibold leading-tight tracking-tight") { (name.get_clone()) }
-                    span(class="workspace-chevron") { (icon("alt-arrow-down", "h-3.5 w-3.5")) }
+                    span(class="flex min-w-0 flex-col") {
+                        span(class="flex min-w-0 items-center gap-1/2") {
+                            span(class="min-w-0 truncate text-lg font-semibold leading-tight tracking-tight") { (name.get_clone()) }
+                            span(class="workspace-chevron") { (icon("alt-arrow-down", "h-3.5 w-3.5")) }
+                        }
+                        (crate::server::status_line(store))
+                    }
                 }
             }
         } else {
             view! {
                 div(class="flex min-w-0 flex-1 items-center gap-1 pl-1/2") {
                     (crate::ui::workspace_icon(store, "h-9 w-9", "h-5 w-5"))
-                    h2(class="min-w-0 flex-1 truncate text-lg font-semibold leading-tight tracking-tight") { (name.get_clone()) }
+                    div(class="flex min-w-0 flex-1 flex-col") {
+                        h2(class="min-w-0 truncate text-lg font-semibold leading-tight tracking-tight") { (name.get_clone()) }
+                        (crate::server::status_line(store))
+                    }
                 }
             }
         })

@@ -28,10 +28,9 @@ pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Va
         return Err("This server transcribes by a command of its own: Polybius cannot run it again.".into());
     }
     if !crate::transcribe::on(state).await {
-        return Err("Transcription is off on this server (Settings → Transcription).".into());
+        return Err("Transcription is off on this server (Server → Settings → Transcription).".into());
     }
-    // (The model the admins chose, which hears them: Settings → Transcription.)
-    let model = format!("Whisper {}", crate::transcribe::chosen(state).await.name());
+    let model = crate::transcribe::MODEL;
     let mut heard = Vec::new();
     for voice in voices {
         let path = crate::files::file_path(&state.layout.files(), voice.id);
@@ -92,7 +91,7 @@ mod tests {
             .await
             .unwrap();
         // With transcription off, it says so.
-        crate::db::set_setting(&state.accounts, "transcription_model", Some("off")).await.unwrap();
+        crate::db::set_setting(&state.accounts, "transcription", Some("off")).await.unwrap();
         let off = again(json!({ "message": 1, "language": "fr" })).await.unwrap_err();
         assert!(off.contains("Transcription is off"), "{off}");
         drop(state);

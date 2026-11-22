@@ -14,9 +14,10 @@
 //!   own. It is a directive, and the agent chooses when to roll over within the margin.
 //! - **Rolling over.** `rollover` (or the safety net) ends the session once its turn ends: it takes no new messages
 //!   meanwhile, its subagents still running have the session's overtime to finish (they live in its process, and end
-//!   with it), and the place's kept session is forgotten. The next input there starts a fresh session, seeded with the
-//!   memory's core (written for every session) and the handoff (`seed`); or at once, when the agent said work is in
-//!   progress (`go_on`), as a piece of work of its own that carries it on.
+//!   with it) unless a message waits for it to close (then it closes as soon as its turn ends), and the place's kept
+//!   session is forgotten. Its agent shows "Regrouping…" meanwhile, and at work while a message waits. The next input
+//!   there starts a fresh session, seeded with the memory's core (written for every session) and the handoff (`seed`);
+//!   or at once, when the agent said work is in progress (`go_on`), as a piece of work of its own that carries it on.
 //! - **Idle, past its agent's mark** (each turn reads the whole context again, so a long one costs on every message):
 //!   once the context passes the mark a head set for the agent (`idle_setting`, 100,000 to 1,000,000 tokens by
 //!   thousands, 250,000 until set; or the notice, if that comes first),
