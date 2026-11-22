@@ -31,9 +31,6 @@ const DEFAULT_WEB: &str = "crates/web/dist";
 pub const RECORD: &str = "layout.json";
 /// The version `RECORD` gives the layout.
 const VERSION: u32 = 2;
-/// The database a data folder kept at its top before workspaces had folders of their own: never opened (see
-/// `Layout::found_in`).
-const FORMER_DATABASE: &str = "polybius.db";
 /// A workspace's folder name when nothing names it (a new workspace with no `POLYBIUS_WORKSPACE_NAME`).
 const DEFAULT_WORKSPACE: &str = "main";
 /// The agent's folder name when nothing names it (its username's default, see `agents::USERNAME`).
@@ -163,7 +160,7 @@ impl Layout {
 
     /// The layout of the workspace in the folder given, else in `POLYBIUS_DATA`, else in the default data folder
     /// (`~/polybius` once installed, `./data` otherwise: see `program::default_data`), as found there (`found_in`).
-    pub fn from_folder(given: Option<PathBuf>) -> Result<Self, String> {
+    pub fn from_folder(given: Option<PathBuf>) -> Self {
         let named = std::env::var("POLYBIUS_DATA").ok().filter(|d| !d.trim().is_empty()).map(PathBuf::from);
         Self::found_in(given.or(named).unwrap_or_else(program::default_data))
     }
@@ -176,26 +173,15 @@ impl Layout {
     ///   `POLYBIUS_AGENT_USERNAME`).
     ///
     /// In the last two, the program's folder is the one given (`program::home_given`), else `.polybius` in the data
-    /// folder (a development checkout). A data folder with a database at its top (`polybius.db`, as workspaces were
-    /// once kept, or a folder of that name left in its place), no `layout.json` and no `workspaces/` is refused:
-    /// nothing reads it any more, and no workspace is made beside it.
-    pub fn found_in(data: impl Into<PathBuf>) -> Result<Self, String> {
+    /// folder (a development checkout).
+    pub fn found_in(data: impl Into<PathBuf>) -> Self {
         Self::found_with(data.into(), program::home_given())
     }
 
     /// `found_in`, with the program's folder given (if any).
-    pub fn found_with(data: PathBuf, home: Option<PathBuf>) -> Result<Self, String> {
+    pub fn found_with(data: PathBuf, home: Option<PathBuf>) -> Self {
         if let Some(recorded) = read_record(&data) {
-            return Ok(Self::from_record(data, &recorded));
-        }
-        if data.join(FORMER_DATABASE).exists() && !data.join("workspaces").is_dir() {
-            return Err(format!(
-                "{} holds a database at its top ({FORMER_DATABASE}) and no {RECORD}: a workspace as Polybius once kept it, \
-                 which this version does not read. Polybius does not start on it, nor make a new workspace beside it: \
-                 name the data folder that holds `workspaces/` (--data, or POLYBIUS_DATA), or an empty one to restore a \
-                 backup into (`polybius restore`).",
-                data.display()
-            ));
+            return Self::from_record(data, &recorded);
         }
         let home = home.unwrap_or_else(|| data.join(program::FOLDER));
         let only = |folder: PathBuf| -> Option<String> {
@@ -210,9 +196,9 @@ impl Layout {
         };
         if let Some(workspace) = only(data.join("workspaces")) {
             let agent = only(data.join("workspaces").join(&workspace).join("agents")).unwrap_or_else(default_agent);
-            return Ok(Self::new(home, data, &workspace, &agent));
+            return Self::new(home, data, &workspace, &agent);
         }
-        Ok(Self::new(home, data, &default_workspace(), &default_agent()))
+        Self::new(home, data, &default_workspace(), &default_agent())
     }
 
     /// The same layout with its folders made absolute and their links resolved where they are there, so the paths
@@ -1034,43 +1020,26 @@ pub(crate) mod tests {
         let home = Some(root.join("home"));
         // A new data folder: its program in the folder given, its workspace and agent named as new ones are.
         let new = root.join("new");
-        let found = Layout::found_with(new.clone(), home.clone()).unwrap();
+        let found = Layout::found_with(new.clone(), home.clone());
         assert_eq!((found.home(), found.data()), (root.join("home").as_path(), new.as_path()));
         assert_eq!((found.workspace(), found.first_agent()), (default_workspace().as_str(), default_agent().as_str()));
         // One with something else in it (its lock, say): a new one all the same.
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join(".lock"), b"").unwrap();
-        assert_eq!(Layout::found_with(other.clone(), home.clone()).unwrap().data(), other.as_path());
+        assert_eq!(Layout::found_with(other.clone(), home.clone()).data(), other.as_path());
         // Recorded: as it says (its program's folder recorded, not the one given).
         let recorded = root.join("recorded");
         let layout = Layout::new(root.join("elsewhere"), &recorded, "atlas", "claude");
         std::fs::create_dir_all(&recorded).unwrap();
         write_record(&recorded, &layout.record()).unwrap();
-        assert_eq!(Layout::found_with(recorded.clone(), home.clone()), Ok(layout));
+        assert_eq!(Layout::found_with(recorded.clone(), home.clone()), layout);
         // A data folder with its workspace and no record (restored, say): its one workspace and agent.
         let restored = root.join("restored");
         std::fs::create_dir_all(restored.join("workspaces/atlas/agents/ada")).unwrap();
-        assert_eq!(
-            Layout::found_with(restored.clone(), home.clone()),
-            Ok(Layout::new(root.join("home"), &restored, "atlas", "ada"))
-        );
+        assert_eq!(Layout::found_with(restored.clone(), home), Layout::new(root.join("home"), &restored, "atlas", "ada"));
         // No program's folder given: `.polybius` in the data folder.
-        assert_eq!(Layout::found_with(new.clone(), None).unwrap().home(), new.join(".polybius").as_path());
-        // A database at its top, as a workspace was once kept, and no record: refused, and nothing made there.
-        let former = root.join("former");
-        std::fs::create_dir_all(&former).unwrap();
-        std::fs::write(former.join("polybius.db"), b"").unwrap();
-        let refused = Layout::found_with(former.clone(), home.clone()).unwrap_err();
-        assert!(refused.contains("polybius.db") && refused.contains("does not read"), "{refused}");
-        assert_eq!(std::fs::read_dir(&former).unwrap().count(), 1);
-        // (So is a folder of that name where no workspace is.)
-        std::fs::remove_file(former.join("polybius.db")).unwrap();
-        std::fs::create_dir_all(former.join("polybius.db")).unwrap();
-        assert!(Layout::found_with(former.clone(), home.clone()).is_err());
-        // (A folder of that name beside a record is nothing to it.)
-        std::fs::create_dir_all(recorded.join("polybius.db")).unwrap();
-        assert!(Layout::found_with(recorded.clone(), home).is_ok());
+        assert_eq!(Layout::found_with(new.clone(), None).home(), new.join(".polybius").as_path());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

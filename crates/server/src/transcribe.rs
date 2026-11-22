@@ -47,8 +47,6 @@ const FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
 const SIZE: u64 = 1_618_000_000;
 /// The installation's setting that keeps the switch (`on` or `off`).
 const SETTING: &str = "transcription";
-/// The setting that kept the model chosen, before there was only one: `off` there means off.
-const OLD_SETTING: &str = "transcription_model";
 /// The most tokens a 30-second window gives (Whisper's text context is 448: half for the text, as its own code does).
 const MOST_TOKENS: usize = 224;
 /// Past this likelihood of no speech in a window, it gives nothing (Whisper's own threshold).
@@ -95,12 +93,9 @@ fn tidy(models: &Path) {
     }
 }
 
-/// Whether the switch is on (on unless an admin turned it off, or chose no model before there was only one).
+/// Whether the switch is on (on unless an admin turned it off).
 pub async fn switched_on(state: &AppState) -> bool {
-    match setting(&state.accounts, SETTING).await.ok().flatten() {
-        Some(kept) => kept == "on",
-        None => setting(&state.accounts, OLD_SETTING).await.ok().flatten().is_none_or(|old| old != "off"),
-    }
+    setting(&state.accounts, SETTING).await.ok().flatten().is_none_or(|kept| kept == "on")
 }
 
 /// Whether voice messages are transcribed at all: by a command, or by the model, switched on in a Polybius built to

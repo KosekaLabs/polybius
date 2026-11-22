@@ -819,7 +819,7 @@ impl Source {
 }
 
 /// Puts a backup back in place of the workspace's data (`polybius restore`, the server stopped): the database, the
-/// repositories, the channels' data folders, the attachments, the pictures, the old project folders, the instructions
+/// repositories, the channels' data folders, the attachments, the pictures, the instructions
 /// and their history, the agents' homes, the keys and the environment file (anything else in a backup is left out;
 /// and anything else in the workspace stays as it is, the agent's copies and sessions with it). What the backup has is
 /// first copied whole beside what it replaces (`.restoring-{moment}/` in the workspace's folder, and in the program's
@@ -1023,7 +1023,7 @@ mod tests {
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("backup.json"), b"{}").unwrap();
-        std::fs::write(other.join("polybius.db"), b"elsewhere").unwrap();
+        std::fs::write(other.join("workspace.db"), b"elsewhere").unwrap();
         let refused = restore(&layout, &other).await.unwrap_err().to_string();
         assert!(refused.contains("nothing was restored"), "{refused}");
         assert_eq!(std::fs::read(layout.database()).unwrap(), b"then");
