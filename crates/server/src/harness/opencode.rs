@@ -726,7 +726,7 @@ mod tests {
         let seat = crate::jobs::Seat::new(place, users[3].id);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let command = fake(&launch, tools.socket());
-        resident::spawn(seat, users[0].id, command, code.protocol(true), layout.clone(), sender, resident::LIMITS).unwrap();
+        resident::spawn(seat, users[0].id, command, code.protocol(true), sender, resident::LIMITS).unwrap();
         resident::send(seat, "Clean the build").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
@@ -757,7 +757,6 @@ mod tests {
             users[0].id,
             fake(&launch, tools.socket()),
             code.protocol(true),
-            layout.clone(),
             sender,
             resident::LIMITS,
         )
@@ -834,7 +833,7 @@ mod tests {
         let job = crate::jobs::Job::unseen(&state, (2, None), users[3].id, users[0].id);
         let answers = crate::harness::Answers { state: state.clone(), agent: users[3].id, place: (2, None), desk: None };
         let run =
-            crate::jobs::follow(child, Kind::OpenCode, code.protocol(false), "Once", Some(answers), &job, &layout, None).await;
+            crate::jobs::follow(child, Kind::OpenCode, code.protocol(false), "Once", Some(answers), &job, None).await;
         assert!(run.began);
         // Nobody to ask (bypass): its request was refused.
         let answer = run.answer("an hour").unwrap();

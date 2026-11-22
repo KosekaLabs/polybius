@@ -39,7 +39,6 @@ use tokio::{
 use crate::{
     harness::{HarnessEvent, OwnTools, Protocol},
     jobs::{Seat, step},
-    layout::Layout,
 };
 
 /// How long a session lives and waits.
@@ -546,7 +545,6 @@ pub async fn adopt(
     seat: Seat,
     asker: Id,
     protocol: Box<dyn Protocol>,
-    layout: Layout,
     events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
@@ -556,7 +554,7 @@ pub async fn adopt(
     let now = Instant::now();
     state.spawned = now.checked_sub(age).unwrap_or(now);
     state.last = now;
-    attach(seat, asker, protocol, layout, events, limits, socket, state, true).await
+    attach(seat, asker, protocol, events, limits, socket, state, true).await
 }
 
 /// Whom a place's live session works for now.
@@ -621,7 +619,6 @@ pub fn spawn(
     asker: Id,
     mut command: Command,
     protocol: Box<dyn Protocol>,
-    layout: Layout,
     events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
@@ -655,7 +652,7 @@ pub fn spawn(
     }
     live().insert(seat, session.clone());
     let output = Output::Pipe { child: Box::new(child), lines: BufReader::new(stdout).lines() };
-    tokio::spawn(run(seat, output, session, layout, events, false));
+    tokio::spawn(run(seat, output, session, events, false));
     Ok(())
 }
 
@@ -692,13 +689,11 @@ fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol
 
 /// Spawns a session as `spawn` does, but kept apart from the server by a keeper listening on `socket` (see `keeper`):
 /// it lives on through the server's restarts.
-#[allow(clippy::too_many_arguments)]
 pub async fn spawn_kept(
     seat: Seat,
     asker: Id,
     command: &Command,
     protocol: Box<dyn Protocol>,
-    layout: Layout,
     events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
@@ -707,7 +702,7 @@ pub async fn spawn_kept(
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
     }
     crate::keeper::launch(command, socket).await.map_err(std::io::Error::other)?;
-    attach(seat, asker, protocol, layout, events, limits, socket, State::new(Instant::now()), false).await
+    attach(seat, asker, protocol, events, limits, socket, State::new(Instant::now()), false).await
 }
 
 /// Takes a session its keeper holds (on `socket`), as `spawn_kept` leaves it or as a restart found it (`adopted`: its
@@ -717,7 +712,6 @@ pub(crate) async fn attach(
     seat: Seat,
     asker: Id,
     protocol: Box<dyn Protocol>,
-    layout: Layout,
     events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
@@ -741,7 +735,7 @@ pub(crate) async fn attach(
         live.insert(seat, session.clone());
     }
     let output = Output::Kept { link, input, ended: false };
-    tokio::spawn(run(seat, output, session, layout, events, adopted));
+    tokio::spawn(run(seat, output, session, events, adopted));
     Ok(())
 }
 
@@ -751,13 +745,12 @@ pub fn spawn_with(
     seat: Seat,
     asker: Id,
     command: Command,
-    layout: Layout,
     events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
     use crate::harness::Harness;
     let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
-    spawn(seat, asker, command, protocol, layout, events, limits)
+    spawn(seat, asker, command, protocol, events, limits)
 }
 
 /// Sends a message to a place's session, as its harness reads one. A session about to close (idle too long, stuck,
@@ -1088,7 +1081,7 @@ pub fn due(state: &State, now: Instant, limits: &Limits) -> Option<Due> {
 
 /// What a harness's events mean to a session: each one at most one happening (a tool use, its own or a subagent's,
 /// in words).
-pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> {
+pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
     events
         .into_iter()
         // (Its background tasks' list is the ledger's: `subagents::took`.)
@@ -1096,7 +1089,7 @@ pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> 
         .map(|event| match event {
             HarnessEvent::Began => Happening::Turn,
             HarnessEvent::Taken => Happening::Taken,
-            HarnessEvent::Tool { kind, .. } => Happening::Step(step(&kind, layout)),
+            HarnessEvent::Tool { kind, .. } => Happening::Step(step(&kind)),
             HarnessEvent::Background { running } => Happening::Background { running },
             HarnessEvent::Usage { context } => Happening::Context { tokens: context },
             HarnessEvent::Window { tokens } => Happening::Window { tokens },
@@ -1114,10 +1107,10 @@ pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> 
 
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
 /// shows it alive.
-fn take(session: &Session, seat: Seat, line: &str, layout: &Layout, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
+fn take(session: &Session, seat: Seat, line: &str, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
     session.state().last = Instant::now();
     let said = session.protocol().read(line);
-    take_events(session, seat, said, layout, events);
+    take_events(session, seat, said, events);
 }
 
 /// Takes what a session's harness said (read from its output, or of its protocol's own making): its state follows, and
@@ -1126,14 +1119,13 @@ fn take_events(
     session: &Session,
     seat: Seat,
     said: Vec<HarnessEvent>,
-    layout: &Layout,
     events: &mpsc::UnboundedSender<(Seat, Happening)>,
 ) {
     for event in &said {
         crate::subagents::took(seat, event);
         session.tools().took(event);
     }
-    for happening in happenings(said, layout) {
+    for happening in happenings(said) {
         // (A turn starts and ends with none of its tool uses under way, whatever was missed.)
         if matches!(happening, Happening::Turn | Happening::Result { .. }) {
             session.tools().clear();
@@ -1179,7 +1171,6 @@ async fn run(
     seat: Seat,
     mut output: Output,
     session: Arc<Session>,
-    layout: Layout,
     events: mpsc::UnboundedSender<(Seat, Happening)>,
     adopted: bool,
 ) {
@@ -1201,7 +1192,7 @@ async fn run(
             () = session.release.notified(), if session.kept => Some(Why::Released),
             line = output.next(&session) => {
                 let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
-                take(&session, seat, &line, &layout, &events);
+                take(&session, seat, &line, &events);
                 output.took(seq).await;
                 // (What comes of it for its input: an answer to its request, its handshake's next step, the messages it
                 // held until its turn ended.)
@@ -1215,7 +1206,7 @@ async fn run(
             }
             () = session.noted.notified() => {
                 let noted = session.protocol().noted();
-                take_events(&session, seat, noted, &layout, &events);
+                take_events(&session, seat, noted, &events);
                 None
             }
             () = session.check.notified() => look(&session, seat, &events),
@@ -1261,7 +1252,7 @@ async fn run(
     }
     let draining = async {
         while let Some((seq, line)) = output.next(&session).await {
-            take(&session, seat, &line, &layout, &events);
+            take(&session, seat, &line, &events);
             output.took(seq).await;
         }
     };
@@ -1300,8 +1291,8 @@ pub(crate) mod tests {
     use serde_json::Value;
 
     /// What a line of Claude Code's means to a session (read through its driver, see `harness::claude_code`).
-    fn parse(line: &str, layout: &Layout) -> Vec<Happening> {
-        happenings(crate::harness::claude_code::tests::read(line), layout)
+    fn parse(line: &str) -> Vec<Happening> {
+        happenings(crate::harness::claude_code::tests::read(line))
     }
 
     /// How many of its own tool uses a line of Claude Code's begins and ends (none for a line that holds neither).
@@ -1317,10 +1308,6 @@ pub(crate) mod tests {
         String::from_utf8(code.protocol(true).input(text)).unwrap().trim_end_matches('\n').to_owned()
     }
 
-    pub(crate) fn data() -> Layout {
-        Layout::legacy("/srv/polybius")
-    }
-
     pub(crate) fn state(place: Seat) -> Option<State> {
         find(place).map(|session| *session.state())
     }
@@ -1328,48 +1315,48 @@ pub(crate) mod tests {
     #[test]
     fn events_in_words() {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me look."},
-            {"type":"tool_use","name":"Read","input":{"file_path":"/srv/polybius/agent/work/x/src/a.rs"}},
+            {"type":"tool_use","name":"Read","input":{"file_path":"/workspace/x/src/a.rs"}},
             {"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#
             .replace('\n', "");
-        let got = parse(&line, &data());
+        let got = parse(&line);
         assert_eq!(got.len(), 2);
         assert!(matches!(&got[0], Happening::Step(s) if s.starts_with("Reading")));
         assert!(matches!(&got[1], Happening::Step(_)));
 
         assert_eq!(
-            parse(r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#, &data()),
+            parse(r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#),
             vec![Happening::Result { text: "Done.".into(), is_error: false }]
         );
         assert_eq!(
-            parse(r#"{"type":"result","is_error":true,"result":"Failed."}"#, &data()),
+            parse(r#"{"type":"result","is_error":true,"result":"Failed."}"#),
             vec![Happening::Result { text: "Failed.".into(), is_error: true }]
         );
         assert_eq!(
-            parse(r#"{"type":"result","is_error":true,"errors":["one","two"]}"#, &data()),
+            parse(r#"{"type":"result","is_error":true,"errors":["one","two"]}"#),
             vec![Happening::Result { text: "one; two".into(), is_error: true }]
         );
         // (Shapes as Claude Code gives them.)
         let notification = r#"{"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed", "summary": "Background command completed (exit code 0)"}"#;
-        assert_eq!(parse(notification, &data()), vec![Happening::Other]);
+        assert_eq!(parse(notification), vec![Happening::Other]);
         let echo = r#"{"type": "user", "message": {"role": "user", "content": "Say hello."}, "parent_tool_use_id": null, "isReplay": true}"#;
-        assert_eq!(parse(echo, &data()), vec![Happening::Taken]);
+        assert_eq!(parse(echo), vec![Happening::Taken]);
         let news = r#"{"type": "user", "message": {"role": "user", "content": "<task-notification>"}, "parent_tool_use_id": null, "isReplay": true, "origin": {"kind": "task-notification", "producer": "session-task"}}"#;
-        assert_eq!(parse(news, &data()), vec![Happening::Other]);
+        assert_eq!(parse(news), vec![Happening::Other]);
         let output = r#"{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}, "parent_tool_use_id": null}"#;
-        assert_eq!(parse(output, &data()), vec![Happening::Other]);
+        assert_eq!(parse(output), vec![Happening::Other]);
         let running = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1", "run_id": "r1", "task_type": "local_bash", "description": "Sleep 8 seconds"}]}"#;
-        assert_eq!(parse(running, &data()), vec![Happening::Background { running: true }]);
+        assert_eq!(parse(running), vec![Happening::Background { running: true }]);
         let none = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": []}"#;
-        assert_eq!(parse(none, &data()), vec![Happening::Background { running: false }]);
+        assert_eq!(parse(none), vec![Happening::Background { running: false }]);
         let started = r#"{"type": "system", "subtype": "task_started", "task_id": "b1", "is_backgrounded": true}"#;
-        assert_eq!(parse(started, &data()), vec![Happening::Other]);
+        assert_eq!(parse(started), vec![Happening::Other]);
         let updated = r#"{"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "completed"}}"#;
-        assert_eq!(parse(updated, &data()), vec![Happening::Other]);
+        assert_eq!(parse(updated), vec![Happening::Other]);
         let thinking =
             r#"{"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50, "estimated_tokens_delta": 50}"#;
-        assert_eq!(parse(thinking, &data()), vec![Happening::Other]);
-        assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#, &data()), vec![Happening::Turn]);
-        assert_eq!(parse("not an event", &data()), Vec::new());
+        assert_eq!(parse(thinking), vec![Happening::Other]);
+        assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#), vec![Happening::Turn]);
+        assert_eq!(parse("not an event"), Vec::new());
     }
 
     #[test]
@@ -1400,7 +1387,7 @@ pub(crate) mod tests {
         let mut state = State { pending: sent, ..State::new(now) };
         let mut seen = Vec::new();
         for line in lines {
-            for happening in parse(line, &data()) {
+            for happening in parse(line) {
                 apply(&mut state, &happening, now);
             }
             seen.push((state.pending, state.running, state.background));
@@ -1677,7 +1664,7 @@ pub(crate) mod tests {
             warm_for: Duration::from_millis(2500),
             ..QUICK
         };
-        spawn_with(place, 7, fake_claude("warm"), data(), sender, limits).unwrap();
+        spawn_with(place, 7, fake_claude("warm"), sender, limits).unwrap();
         send(place, "hold").await.unwrap();
         while next(&mut events).await != (Happening::Result { text: "Started it.".into(), is_error: false }) {}
         // Its task runs: pinged once its last request is old enough, it answers quiet, never shown at work.
@@ -1724,7 +1711,7 @@ pub(crate) mod tests {
         let keeper = tokio::spawn(crate::keeper::serve(listener, child));
         use crate::harness::Harness;
         let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
-        attach(place, 7, protocol, data(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        attach(place, 7, protocol, sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_live(place));
         send(place, "hello").await.unwrap();
         assert!(began(place).await);
@@ -1757,7 +1744,7 @@ pub(crate) mod tests {
         let keeper = tokio::spawn(crate::keeper::serve(listener, command.spawn().unwrap()));
         use crate::harness::Harness;
         let protocol = || crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
-        attach(place, 7, protocol(), data(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        attach(place, 7, protocol(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_kept(place));
         // It starts a task in the background, answers, and is let go while the task runs.
         send(place, "go on in the background").await.unwrap();
@@ -1774,7 +1761,7 @@ pub(crate) mod tests {
         // Meanwhile its task ends and it says so to no one: its keeper keeps it.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let (sender, mut events) = mpsc::unbounded_channel();
-        adopt(place, 7, protocol(), data(), sender, QUICK, &socket, kept, age).await.unwrap();
+        adopt(place, 7, protocol(), sender, QUICK, &socket, kept, age).await.unwrap();
         assert!(is_live(place) && is_kept(place));
         assert!(state(place).unwrap().began);
         // What it said while no server was there comes now, and it goes on: idle, it closes.
@@ -1796,10 +1783,10 @@ pub(crate) mod tests {
     async fn a_session_answers_works_in_the_background_and_closes_when_idle() {
         let place = Seat::new((9001, Some(1)), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("idle"), data(), sender, QUICK).unwrap();
+        spawn_with(place, 7, fake_claude("idle"), sender, QUICK).unwrap();
         assert!(is_live(place));
         assert_eq!(asker(place), Some(7));
-        assert!(spawn_with(place, 7, fake_claude("idle"), data(), mpsc::unbounded_channel().0, QUICK).is_err());
+        assert!(spawn_with(place, 7, fake_claude("idle"), mpsc::unbounded_channel().0, QUICK).is_err());
 
         send(place, "hello").await.unwrap();
         assert!(began(place).await);
@@ -1838,7 +1825,7 @@ pub(crate) mod tests {
     async fn a_notice_goes_only_into_a_turn_and_a_rollover_closes_once_it_ends() {
         let place = Seat::new((9013, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
+        spawn_with(place, 7, fake_claude("roll"), sender, QUICK).unwrap();
         // With no turn under way, what may only go into one is refused: it begins none.
         assert_eq!(slip(place, "A notice.").await, Err(Refused::NoTurn));
         send(place, "fill").await.unwrap();
@@ -1872,7 +1859,7 @@ pub(crate) mod tests {
         // One with nothing to do closes at once.
         let idle = Seat::new((9014, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(idle, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
+        spawn_with(idle, 7, fake_claude("roll"), sender, QUICK).unwrap();
         send(idle, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert!(roll(idle));
@@ -1885,7 +1872,7 @@ pub(crate) mod tests {
     async fn a_session_stops_or_ends_on_its_own() {
         let place = Seat::new((9002, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("stop"), data(), sender, QUICK).unwrap();
+        spawn_with(place, 7, fake_claude("stop"), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
@@ -1906,7 +1893,7 @@ pub(crate) mod tests {
 
         let place = Seat::new((9002, Some(2)), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("exit"), data(), sender, QUICK).unwrap();
+        spawn_with(place, 7, fake_claude("exit"), sender, QUICK).unwrap();
         send(place, "exit").await.unwrap();
         loop {
             if let Happening::Closed { why } = next(&mut events).await {
@@ -1925,8 +1912,8 @@ pub(crate) mod tests {
         let (one, other) = (Seat::new((9015, Some(2)), 7), Seat::new((9015, Some(2)), 8));
         let (sender, mut events) = mpsc::unbounded_channel();
         let patient = Limits { idle: Duration::from_secs(30), ..QUICK };
-        spawn_with(one, 1, fake_claude("two-agents"), data(), sender.clone(), patient).unwrap();
-        spawn_with(other, 2, fake_claude("two-agents-other"), data(), sender, patient).unwrap();
+        spawn_with(one, 1, fake_claude("two-agents"), sender.clone(), patient).unwrap();
+        spawn_with(other, 2, fake_claude("two-agents-other"), sender, patient).unwrap();
         assert!(is_live(one) && is_live(other));
         assert_eq!((asker(one), asker(other)), (Some(1), Some(2)));
         assert_eq!(live_seats().iter().filter(|seat| seat.place == one.place).count(), 2);
@@ -1955,7 +1942,7 @@ pub(crate) mod tests {
         let place = Seat::new((9003, None), 7);
         let (sender, _events) = mpsc::unbounded_channel();
         let limits = Limits { last_call: Duration::from_secs(60), ..QUICK };
-        spawn_with(place, 7, fake_claude("last-call"), data(), sender, limits).unwrap();
+        spawn_with(place, 7, fake_claude("last-call"), sender, limits).unwrap();
         assert_eq!(send(place, "hello").await, Err(Refused::Ending));
         assert_eq!(send(Seat::new((9003, Some(404)), 7), "hello").await, Err(Refused::Gone));
         // (Nor another agent's seat in the same place.)
@@ -1970,7 +1957,7 @@ pub(crate) mod tests {
     async fn a_retiring_session_answers_then_closes() {
         let place = Seat::new((9004, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("retire"), data(), sender, QUICK).unwrap();
+        spawn_with(place, 7, fake_claude("retire"), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         let retiring = tokio::spawn(retire(place));
@@ -1996,7 +1983,7 @@ pub(crate) mod tests {
     async fn a_renewing_session_takes_messages_until_it_is_idle() {
         let place = Seat::new((9016, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("renew"), data(), sender, QUICK).unwrap();
+        spawn_with(place, 7, fake_claude("renew"), sender, QUICK).unwrap();
         // Taken back from another version while its background task runs: it renews itself once idle, and meanwhile
         // still takes messages (its background tasks may run for hours).
         send(place, "hold it in the background").await.unwrap();
@@ -2031,7 +2018,7 @@ pub(crate) mod tests {
         // It never reads its input, so a long message fills the pipe and its write hangs.
         let mut deaf = Command::new("sleep");
         deaf.arg("30");
-        spawn_with(place, 7, deaf, data(), sender, QUICK).unwrap();
+        spawn_with(place, 7, deaf, sender, QUICK).unwrap();
         let long = "x".repeat(1 << 20);
         let writing = tokio::spawn(async move { send(place, &long).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2047,7 +2034,7 @@ pub(crate) mod tests {
         // It reaches its limit while its background task runs: its input is closed, and its answer still read.
         let limits =
             Limits { limit: Some(Duration::from_millis(500)), last_call: Duration::ZERO, overtime: Duration::ZERO, ..QUICK };
-        spawn_with(place, 7, fake_claude("limit"), data(), sender, limits).unwrap();
+        spawn_with(place, 7, fake_claude("limit"), sender, limits).unwrap();
         send(place, "go on in the background").await.unwrap();
         let mut seen = Vec::new();
         loop {
@@ -2084,7 +2071,7 @@ pub(crate) mod tests {
             ..QUICK
         };
         let spawned = Instant::now();
-        spawn_with(place, 7, fake_claude("overtime"), data(), sender, limits).unwrap();
+        spawn_with(place, 7, fake_claude("overtime"), sender, limits).unwrap();
         // It leaves a task running: at work, and told nothing yet.
         send(place, "hold it").await.unwrap();
         // Near its limit: told to round things up, with when it comes; it takes no more messages.
@@ -2118,7 +2105,7 @@ pub(crate) mod tests {
             overtime: Duration::from_secs(20),
             ..QUICK
         };
-        spawn_with(place, 7, fake_claude("finish"), data(), sender, limits).unwrap();
+        spawn_with(place, 7, fake_claude("finish"), sender, limits).unwrap();
         send(place, "hold it").await.unwrap();
         assert!(matches!(limit_news(&mut events).await.0, Happening::Nearing { .. }));
         let (reached, at) = limit_news(&mut events).await;
@@ -2145,7 +2132,7 @@ pub(crate) mod tests {
         let place = Seat::new((9012, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits { idle: Duration::from_secs(5), last_call: Duration::from_millis(800), ..QUICK };
-        spawn_with(place, 7, fake_claude("changed"), data(), sender, limits).unwrap();
+        spawn_with(place, 7, fake_claude("changed"), sender, limits).unwrap();
         send(place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Lowered below its age, it is not cut off: it has its time to round things up, from now.
@@ -2195,7 +2182,7 @@ pub(crate) mod tests {
     async fn a_subagent_finishing_in_the_background_leaves_nothing_at_work() {
         let place = Seat::new((9007, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("subagent"), data(), sender, WATCHFUL).unwrap();
+        spawn_with(place, 7, fake_claude("subagent"), sender, WATCHFUL).unwrap();
         send(place, "ask a subagent").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Its steps come while no turn runs: only its task keeps the session at work.
@@ -2223,7 +2210,7 @@ pub(crate) mod tests {
     async fn a_message_sent_as_a_background_task_ends() {
         let place = Seat::new((9008, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("race"), data(), sender, WATCHFUL).unwrap();
+        spawn_with(place, 7, fake_claude("race"), sender, WATCHFUL).unwrap();
         send(place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // The message's turn, then the one it begins by itself for the task.
@@ -2238,7 +2225,7 @@ pub(crate) mod tests {
     async fn a_message_and_news_during_a_turn_go_into_it() {
         let place = Seat::new((9009, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("fold"), data(), sender, WATCHFUL).unwrap();
+        spawn_with(place, 7, fake_claude("fold"), sender, WATCHFUL).unwrap();
         send(place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         send(place, "slow down").await.unwrap();

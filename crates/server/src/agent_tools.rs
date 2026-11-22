@@ -2332,7 +2332,7 @@ pub(crate) mod tests {
     async fn the_agent_updates_when_it_is_let() {
         use crate::resident::{
             Happening,
-            tests::{QUICK, data as data_root, fake_claude, folder, next},
+            tests::{QUICK, fake_claude, folder, next},
         };
         let _one = crate::deploy::tests::one_update_at_a_time().await;
         let (state, data, users) = workspace("update").await;
@@ -2372,7 +2372,7 @@ pub(crate) mod tests {
         // Not while its own background tasks run (the restart would wait for them): it is told to wait, or to say so.
         let place = crate::jobs::Seat::new((9301, None), ada.agent.id);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        crate::resident::spawn_with(place, users[0].id, fake_claude("update"), data_root(), sender, QUICK).unwrap();
+        crate::resident::spawn_with(place, users[0].id, fake_claude("update"), sender, QUICK).unwrap();
         crate::resident::send(place, "hold it").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Background { running: true }) {}
         let busy = Caller { place: Some(place.place), ..ada.clone() };

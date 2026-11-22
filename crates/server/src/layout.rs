@@ -759,15 +759,6 @@ impl Layout {
         self.proposals().join(crate::work::INSTRUCTIONS)
     }
 
-    /// The shared inbox earlier versions gave the agent in its folder, emptied at the start (see `inbox::empty`): only
-    /// the legacy layout's first agent had one; each place has its own now.
-    pub fn agent_inbox(&self) -> Option<PathBuf> {
-        match self {
-            Self::Legacy { data, other: None } => Some(data.join("agent").join("inbox")),
-            _ => None,
-        }
-    }
-
     /// Where the commits of a copy leave its container, as the bundle numbered `n`.
     pub fn outgoing(&self, n: u64) -> PathBuf {
         match self {
@@ -1247,7 +1238,6 @@ pub(crate) mod tests {
             (layout.agent_tmp(), at("agent/tmp")),
             (layout.proposals(), at("agent/proposals")),
             (layout.proposal(), at("agent/proposals/AGENTS.md")),
-            (layout.agent_inbox().unwrap(), at("agent/inbox")),
             (layout.outgoing(3), at("agent/outgoing-3.bundle")),
             (layout.copies(), at("agent/work")),
             (layout.copy("notes"), at("agent/work/notes")),
@@ -1359,7 +1349,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(path, expected);
         }
-        assert_eq!(layout.agent_inbox(), None);
         assert_eq!(layout.copies_of_channel(&design, "notes"), vec![w("channels/design/copies")]);
         assert_eq!(
             layout.chore_folders(&w("channels/design/copies/claude")),
@@ -1416,7 +1405,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(path, expected);
         }
-        assert_eq!(aria.agent_inbox(), None);
         assert_eq!(
             aria.agent_folders(),
             vec![

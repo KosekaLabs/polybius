@@ -1385,7 +1385,7 @@ fn contained(
         bind("--ro-bind", rustup);
     }
     drop(bind);
-    // Its view: the workspace, its home, the build slot, the server folders the admin mounted, the old paths' links.
+    // Its view: the workspace, its home, the build slot, the server folders the admin mounted.
     command.args(view.args());
     // What the harness adds over it (OpenCode's configuration and data, over the agent's home).
     for bind in &harness.mounts {
@@ -1554,8 +1554,7 @@ pub(crate) fn asking(who: &str, me: &User, notified: Option<Id>, again: bool, un
 }
 
 /// What the agent is told to do about `message`, `asker`'s, in `place` (`again`: a restart cut its work on it short;
-/// `notified`: a notice told it of the message): once, where things are in its container now (see `view::notice`),
-/// then what `asking` says, then its branches not on the main branch yet (see `unmerged::told`), then its drafts not
+/// `notified`: a notice told it of the message): what `asking` says, then its branches not on the main branch yet (see `unmerged::told`), then its drafts not
 /// sent yet.
 pub(crate) async fn ask_for(
     state: &AppState,
@@ -1571,10 +1570,9 @@ pub(crate) async fn ask_for(
     let unmerged = unmerged::told(state, me, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
     let running = crate::bash_gate::still_running(crate::jobs::Seat::new(place, me.id));
-    let first = view::notice(state, &me.username).await;
     let who = crate::notices::writer(state, asker, message).await;
     let ask = asking(&who, me, notified.then_some(message.id), again, None);
-    [first, Some(ask), unmerged, unsent, Some(subagents), running].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    [Some(ask), unmerged, unsent, Some(subagents), running].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 /// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then
@@ -1857,21 +1855,18 @@ async fn set_up_with(
     let given = data_channels(state, me, asker).await.unwrap_or_default();
     let data_folders = crate::channel_data::mounts(&state.layout, &given);
     let sessions = place_sessions(&state.layout, job.place())?;
-    let view = view::View::of(
-        &view::Given {
-            layout: &state.layout,
-            agent: &me.username,
-            copies: &copies,
-            archived: &archived,
-            data: &data_folders,
-            mounts: &mounts,
-            masks: &masks,
-            sessions: &sessions,
-            place: job.place(),
-            resident,
-        },
-        view::old_paths(state).await,
-    );
+    let view = view::View::of(&view::Given {
+        layout: &state.layout,
+        agent: &me.username,
+        copies: &copies,
+        archived: &archived,
+        data: &data_folders,
+        mounts: &mounts,
+        masks: &masks,
+        sessions: &sessions,
+        place: job.place(),
+        resident,
+    });
     // Its memory, when it is Polybius's: the core for this place and whom it works for, read only where Claude Code
     // reads its memory, its own files set aside shown empty (see `memory::session`).
     let memory = crate::memory::session::for_session(state, me, asker, channel, job.place()).await;
@@ -2133,9 +2128,8 @@ pub async fn work(
         // instruction, or what Polybius tells it.
         let ask = match asked {
             Asked::Standing(standing) | Asked::Told(standing) => {
-                let first = view::notice(state, &me.username).await.map(|notice| format!("{notice}\n\n")).unwrap_or_default();
                 let running = crate::bash_gate::still_running(job.seat()).map(|r| format!("\n\n{r}")).unwrap_or_default();
-                format!("{first}{standing}\n\n{}{running}", crate::subagents::told(state, me.id).await)
+                format!("{standing}\n\n{}{running}", crate::subagents::told(state, me.id).await)
             }
             Asked::Message | Asked::Again => {
                 ask_for(state, &asker, me, job.place(), message, matches!(asked, Asked::Again), notice.is_some()).await
@@ -2232,7 +2226,7 @@ pub async fn work(
             desk: desk.map(crate::approvals::Desk::asking),
         };
         let followed = tokio::select! {
-            run = crate::jobs::follow(child, harness.kind(), protocol, &prompt, Some(answers), job, &state.layout, limit) => Some(run),
+            run = crate::jobs::follow(child, harness.kind(), protocol, &prompt, Some(answers), job, limit) => Some(run),
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };
@@ -2254,7 +2248,6 @@ pub async fn work(
         // what it has read. Pieces of work take turns, so nothing else changes it meanwhile.
         if run.began {
             crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
-            view::noticed(state).await;
         }
         // Failed for want of room, as its harness said: every next run of this session would too (Claude Code's
         // compaction is off). It rolls over, and runs again at once in a fresh one, given the handoff (once).
@@ -4199,7 +4192,7 @@ pub(crate) mod tests {
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let claude = FsPath::new("/opt/claude/versions/1/claude");
         let bwrap = FsPath::new("/usr/bin/bwrap");
-        let plain = plain_view(layout, &[], &[], false);
+        let plain = plain_view(layout, &[], &[]);
         let command = contained(bwrap, claude, &plain, &identity, &[], None, None, (1, None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
@@ -4251,7 +4244,7 @@ pub(crate) mod tests {
             (channel(7, "engine"), Mount { path: runs.clone(), writable: true, only_for: None }),
             (channel(8, "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
         ];
-        let shown = plain_view(layout, &[], &folders, false);
+        let shown = plain_view(layout, &[], &folders);
         let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, None, (1, None), true));
         let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
         assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), "/workspace/7.data"]), "{with:?}");
@@ -4263,7 +4256,7 @@ pub(crate) mod tests {
     fn claude_code_is_launched_as_it_was() {
         use crate::harness::{Harness, SessionSpec};
         let layout = &Layout::legacy("/srv/workspace");
-        let plain = plain_view(layout, &[], &[], false);
+        let plain = plain_view(layout, &[], &[]);
         let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
         let folder = layout.session((1, None));
         let spec = |resident: bool, resuming: bool| SessionSpec {
@@ -4339,12 +4332,12 @@ pub(crate) mod tests {
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with nothing given (for other
     /// modules' tests).
     pub(crate) fn bare_view(layout: &Layout) -> view::View {
-        plain_view(layout, &[], &[], false)
+        plain_view(layout, &[], &[])
     }
 
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data
-    /// folders `data`, and the old paths' links or not.
-    fn plain_view(layout: &Layout, copies: &[Copy], data: &[(Channel, Mount)], old_paths: bool) -> view::View {
+    /// folders `data`.
+    fn plain_view(layout: &Layout, copies: &[Copy], data: &[(Channel, Mount)]) -> view::View {
         let sessions = layout.session((1, None));
         let given = view::Given {
             layout,
@@ -4358,7 +4351,7 @@ pub(crate) mod tests {
             place: (1, None),
             resident: false,
         };
-        view::View::of(&given, old_paths)
+        view::View::of(&given)
     }
 
     #[tokio::test]
@@ -4409,12 +4402,12 @@ pub(crate) mod tests {
             place: None,
             own: None,
         };
-        let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[], true);
+        let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[]);
         std::fs::write(work.join(&other).join("b.md"), "b").unwrap();
         std::fs::write(work.join(&mine).join("a2.md"), "a").unwrap();
         let folders = shown.folders(&state.layout);
         assert!(folders.attachable(&format!("/workspace/{other}/b.md")).is_err());
-        assert!(folders.attachable(&work.join(&other).join("b.md").to_string_lossy()).is_err(), "nor by its old path");
+        assert!(folders.attachable(&work.join(&other).join("b.md").to_string_lossy()).is_err(), "nor by its path on the server");
         assert_eq!(folders.attachable(&format!("/workspace/{mine}/a2.md")), Ok(work.join(&mine).join("a2.md")));
         for hidden in [work.join(&other), work.join(format!("{other}-kept-17"))] {
             assert_eq!(shown.shown(&hidden), None, "{}", hidden.display());
@@ -4517,7 +4510,7 @@ pub(crate) mod tests {
             name: "Claude".into(),
         };
         let own = Identity::of(&me, "https://host.example");
-        let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[], true);
+        let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[]);
         let told = |mode: &str| {
             instructions(
                 &agent,
@@ -4603,7 +4596,7 @@ pub(crate) mod tests {
             name: "Claude".into(),
         };
         let own = Identity::of(&me, "https://host.example");
-        let shown = plain_view(&state.layout, &[], &[], true);
+        let shown = plain_view(&state.layout, &[], &[]);
         let told = |tools: Option<String>| {
             let place = "a direct conversation with you";
             instructions(&agent, "", place, &asker, &own, None, &[], &shown, "", "bypass", None, tools, None)
@@ -4651,7 +4644,7 @@ pub(crate) mod tests {
             name: "Claude".into(),
         };
         let own = Identity::of(&me, "https://host.example");
-        let shown = plain_view(&state.layout, &[], &[], true);
+        let shown = plain_view(&state.layout, &[], &[]);
         let tools = crate::agent_tools::told(&asker, Some("`to` @ada"));
         let told = instructions(
             &agent,
@@ -4820,7 +4813,7 @@ pub(crate) mod tests {
 
     use crate::resident::{
         self, Happening,
-        tests::{QUICK, data, fake_claude, folder, next},
+        tests::{QUICK, fake_claude, folder, next},
     };
     use tokio::sync::mpsc;
 
@@ -4843,7 +4836,7 @@ pub(crate) mod tests {
         let _one = one_restart_at_a_time().await;
         let (busy, other) = (crate::jobs::Seat::new((9101, None), 7), crate::jobs::Seat::new((9104, None), 7));
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(busy, 7, fake_claude("safe-point"), data(), sender, QUICK).unwrap();
+        resident::spawn_with(busy, 7, fake_claude("safe-point"), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
         resident::send(busy, "go on in the background").await.unwrap();
@@ -4861,7 +4854,7 @@ pub(crate) mod tests {
         assert!(!paused());
         drop(starting().expect("a request is let in while the restart waits"));
         let (sender, mut other_events) = mpsc::unbounded_channel();
-        resident::spawn_with(other, 7, fake_claude("safe-point-other"), data(), sender, QUICK).unwrap();
+        resident::spawn_with(other, 7, fake_claude("safe-point-other"), sender, QUICK).unwrap();
         resident::send(other, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut other_events).await {
@@ -4911,11 +4904,11 @@ pub(crate) mod tests {
         let (sender, mut held_events) = mpsc::unbounded_channel();
         // (It would close on its own once idle, before the end of the wait, with the quick limits.)
         let patient = resident::Limits { idle: Duration::from_secs(30), ..QUICK };
-        resident::spawn_with(held, 7, fake_claude("cap"), data(), sender, patient).unwrap();
+        resident::spawn_with(held, 7, fake_claude("cap"), sender, patient).unwrap();
         let (sender, mut deaf_events) = mpsc::unbounded_channel();
         let mut never_reads = tokio::process::Command::new("sleep");
         never_reads.arg("30");
-        resident::spawn_with(deaf, 7, never_reads, data(), sender, QUICK).unwrap();
+        resident::spawn_with(deaf, 7, never_reads, sender, QUICK).unwrap();
         resident::send(held, "hold it").await.unwrap();
         resident::send(deaf, "hello").await.unwrap();
         loop {

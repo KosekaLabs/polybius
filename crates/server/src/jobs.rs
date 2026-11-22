@@ -31,7 +31,6 @@ use crate::{
     auth::CurrentUser,
     error::{ApiError, ApiResult},
     harness::{HarnessEvent, OwnTools, Protocol, ToolKind},
-    layout::Layout,
 };
 
 /// Where the agent is asked: the conversation, and the thread in it (none for a direct conversation's own flow).
@@ -564,9 +563,7 @@ impl Run {
 /// it open until its turn ends, for what its protocol writes back (the handshake's steps, the answers to its requests,
 /// decided through `answers`: refused without them); any other has its input closed once what it is asked is written.
 /// It is killed if someone stops `job` (a duplex harness is first told to cancel its turn, and given a moment), or after
-/// `timeout` (if any). `layout` says where the agent's container showed the workspace before its view (see
-/// `work::view`): the paths shown leave out its working folder, and that.
-#[allow(clippy::too_many_arguments)]
+/// `timeout` (if any).
 pub async fn follow(
     mut child: tokio::process::Child,
     harness: crate::harness::Kind,
@@ -574,7 +571,6 @@ pub async fn follow(
     input: &str,
     answers: Option<crate::harness::Answers>,
     job: &Job,
-    layout: &Layout,
     timeout: Option<Duration>,
 ) -> Run {
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
@@ -632,7 +628,7 @@ pub async fn follow(
                     // Each step, its own or a subagent's; its own tool uses are kept until their results come.
                     HarnessEvent::Tool { ref kind, .. } => {
                         job.tools(&event);
-                        job.step(&step(kind, layout));
+                        job.step(&step(kind));
                     }
                     HarnessEvent::ToolDone { .. } => job.tools(&event),
                     // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
@@ -739,13 +735,13 @@ fn shortened(text: &str) -> String {
 }
 
 /// A path as people read it: from the agent's working folder (`polybius/crates/…`), see `work::view::short_path`.
-fn short_path(path: &str, layout: &Layout) -> String {
-    crate::work::view::short_path(path, layout)
+fn short_path(path: &str) -> String {
+    crate::work::view::short_path(path)
 }
 
 /// A command as people read it: its first line, without the folder it starts in or its `nice`, its paths from the
 /// agent's working folder (see `work::view::short_command`).
-fn short_command(command: &str, layout: &Layout) -> String {
+fn short_command(command: &str) -> String {
     let mut text = command.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     loop {
         if let Some(rest) = text.strip_prefix("cd ").and_then(|r| r.split_once("&&").map(|(_, rest)| rest.trim_start())) {
@@ -759,18 +755,18 @@ fn short_command(command: &str, layout: &Layout) -> String {
             break;
         }
     }
-    crate::work::view::short_command(text, layout)
+    crate::work::view::short_command(text)
 }
 
 /// What a tool use is, in words, whatever harness made it: "Reading crates/server/src/work.rs", "Running cargo test".
-pub fn step(kind: &ToolKind, layout: &Layout) -> String {
+pub fn step(kind: &ToolKind) -> String {
     let or = |given: &str, otherwise: &str| if given.is_empty() { otherwise.to_owned() } else { given.to_owned() };
-    let path = |path: &str| or(&short_path(path, layout), "a file");
+    let path = |path: &str| or(&short_path(path), "a file");
     match kind {
         ToolKind::Read { path: file } => format!("Reading {}", path(file)),
         ToolKind::Edit { path: file } => format!("Editing {}", path(file)),
         ToolKind::Write { path: file } => format!("Writing {}", path(file)),
-        ToolKind::Shell { command } => format!("Running {}", or(&short_command(command, layout), "a command")),
+        ToolKind::Shell { command } => format!("Running {}", or(&short_command(command), "a command")),
         ToolKind::Search { pattern } => format!("Searching for {}", or(pattern, "something")),
         ToolKind::Find { pattern } => format!("Looking for {}", or(pattern, "files")),
         ToolKind::Fetch { url } => format!("Reading {}", or(url, "a page")),
@@ -794,8 +790,8 @@ mod tests {
     use serde_json::{Value, json};
 
     /// A tool use of Claude Code's, in words (its steps are read through its driver, see `harness::claude_code`).
-    fn step(tool: &str, input: &Value, layout: &Layout) -> String {
-        super::step(&crate::harness::claude_code::tool(tool, input), layout)
+    fn step(tool: &str, input: &Value) -> String {
+        super::step(&crate::harness::claude_code::tool(tool, input))
     }
 
     /// How many of the agent's own tool uses an event of Claude Code's begins and ends, as its driver reads it.
@@ -818,30 +814,25 @@ mod tests {
 
     #[test]
     fn steps_in_words() {
-        let data = &Layout::legacy("/srv/space");
-        let read = step("Read", &json!({ "file_path": "/workspace/polybius/crates/server/src/work.rs" }), data);
-        assert_eq!(read, "Reading polybius/crates/server/src/work.rs");
-        // (By the path its container showed before, too.)
-        let read = step("Read", &json!({ "file_path": "/srv/space/agent/work/polybius/crates/server/src/work.rs" }), data);
+        let read = step("Read", &json!({ "file_path": "/workspace/polybius/crates/server/src/work.rs" }));
         assert_eq!(read, "Reading polybius/crates/server/src/work.rs");
         let run =
-            step("Bash", &json!({ "command": "nice -n 19 cargo test --manifest-path /workspace/polybius/Cargo.toml" }), data);
+            step("Bash", &json!({ "command": "nice -n 19 cargo test --manifest-path /workspace/polybius/Cargo.toml" }));
         assert_eq!(run, "Running cargo test --manifest-path polybius/Cargo.toml");
-        let run = step("Bash", &json!({ "command": "cd /srv/space/agent/work/polybius && nice -n 19 cargo test -q" }), data);
+        let run = step("Bash", &json!({ "command": "cd /workspace/polybius && nice -n 19 cargo test -q" }));
         assert_eq!(run, "Running cargo test -q");
-        assert_eq!(step("Bash", &json!({ "command": "git status\ngit log" }), data), "Running git status");
-        assert_eq!(step("Grep", &json!({ "pattern": "TURN" }), data), "Searching for TURN");
-        assert_eq!(step("Edit", &json!({}), data), "Editing a file");
+        assert_eq!(step("Bash", &json!({ "command": "git status\ngit log" })), "Running git status");
+        assert_eq!(step("Grep", &json!({ "pattern": "TURN" })), "Searching for TURN");
+        assert_eq!(step("Edit", &json!({})), "Editing a file");
         let todos = json!({ "todos": [{ "status": "completed", "activeForm": "Reading" }, { "status": "in_progress", "activeForm": "Running the tests" }] });
-        assert_eq!(step("TodoWrite", &todos, data), "Running the tests");
-        assert_eq!(step("mcp__x__y", &json!({}), data), "Using mcp__x__y");
+        assert_eq!(step("TodoWrite", &todos), "Running the tests");
+        assert_eq!(step("mcp__x__y", &json!({})), "Using mcp__x__y");
         assert_eq!(shortened(&"a".repeat(300)).chars().count(), STEP_LENGTH);
     }
 
     #[test]
     fn tool_kinds_in_words() {
-        let data = &Layout::legacy("/srv/space");
-        let words = |kind: ToolKind| super::step(&kind, data);
+        let words = |kind: ToolKind| super::step(&kind);
         let path = || "/workspace/polybius/Cargo.toml".to_owned();
         assert_eq!(words(ToolKind::Read { path: path() }), "Reading polybius/Cargo.toml");
         assert_eq!(words(ToolKind::Edit { path: path() }), "Editing polybius/Cargo.toml");
