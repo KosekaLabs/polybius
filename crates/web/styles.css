@@ -6861,6 +6861,29 @@
 		transition-duration: 0.3s;
 	}
 
+	/* On a phone, the sidebar takes the whole screen, edge to edge, with no pane of its own: no glass, no outline, no
+	   shadow. It slides in over the conversation as before, over the veil alone, whose blur and tint (.sidebar-veil)
+	   come in with it, as under the conversation's header. */
+	@media (max-width: 767px) {
+		.sidebar-pane {
+			left: 0;
+			width: 100%;
+			border-radius: 0;
+		}
+
+		.sidebar-pane.glass.layered {
+			box-shadow: none;
+		}
+
+		.sidebar-pane.glass.layered::before {
+			display: none;
+		}
+
+		.sidebar-pane.closed {
+			transform: translateX(-100%);
+		}
+	}
+
 	/* The sidebar's notes: a badge where a channel's picture was. */
 	.side-note-badge {
 		display: grid;
