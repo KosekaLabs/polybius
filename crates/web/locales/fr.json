@@ -1467,7 +1467,6 @@
 	"This repository has commits now: open it again to start from them.": "Ce dépôt a maintenant des commits : rouvrez-le pour partir d’eux.",
 	"This request does not exist.": "Cette demande n’existe pas.",
 	"This server has no admin to ask.": "Ce serveur n’a aucun administrateur à qui demander.",
-	"This server keeps its workspace in the legacy layout, which holds one workspace: move it to the new folders first (`polybius layout migrate`).": "Ce serveur garde son espace de travail dans l’ancienne organisation, qui n’en contient qu’un : déplacez-le d’abord vers les nouveaux dossiers (`polybius layout migrate`).",
 	"This terminal is not open.": "Ce terminal n’est pas ouvert.",
 	"This thread does not exist.": "Ce fil n’existe pas.",
 	"This token cannot be right: paste it again.": "Ce jeton ne peut pas être bon : collez-le de nouveau.",

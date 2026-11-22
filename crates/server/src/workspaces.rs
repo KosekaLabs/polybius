@@ -9,7 +9,7 @@
 //! settings) reads the accounts whichever workspace's router answers.
 //!
 //! Each workspace's ids are its own range (see `accounts::ID_SPAN`), so a channel's number alone tells its workspace
-//! (`Installation::of_channel`), and a request in one workspace never finds anything of another: everything it reads is
+//! (`accounts::workspace_of_id`), and a request in one workspace never finds anything of another: everything it reads is
 //! in its own database, and only its parties are there (anyone else gets `404`).
 
 use polybius_protocol::words::words;
@@ -103,11 +103,6 @@ impl Installation {
 
     fn router_by_id(&self, id: Id) -> Option<Router> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| s.router)
-    }
-
-    /// The workspace a channel (or a message, a file: anything numbered in a workspace) belongs to, by its number.
-    pub fn of_channel(&self, id: Id) -> Option<AppState> {
-        self.by_id(accounts::workspace_of_id(id))
     }
 
     /// Writes a party's account into the copy of every workspace served that they are in, and tells each that they

@@ -141,17 +141,6 @@ pub struct AppState {
     pub install: std::sync::Arc<workspaces::Installation>,
 }
 
-impl AppState {
-    /// The state of the workspace that numbered `id` (a channel, a message, a file: see `accounts::ID_SPAN`), if the
-    /// installation serves it; else this one.
-    pub fn in_workspace_of(&self, id: polybius_protocol::Id) -> AppState {
-        match self.install.of_channel(id) {
-            Some(state) => state,
-            None => self.clone(),
-        }
-    }
-}
-
 /// Removes the temporary files an interrupted run left in the project folders (hidden `.*.part` files).
 fn remove_leftovers(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -563,8 +552,6 @@ pub async fn open_in(
         tracing::error!("Could not tell where the channels' repositories are: {e:?}");
     }
     git.clear_leftovers();
-    // What earlier versions noted of the agent's copies by their paths, named by their channels.
-    work::settle_asked_for(&db).await;
     let state = AppState {
         db,
         layout,

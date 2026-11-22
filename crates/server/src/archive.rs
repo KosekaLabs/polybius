@@ -738,7 +738,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-archive-migration-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("polybius.db").to_string_lossy().into_owned();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
         {
             let db = Db::open_before(&path, 27).await.unwrap();
             db.conn()

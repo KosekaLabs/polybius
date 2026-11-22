@@ -1115,12 +1115,7 @@ fn take(session: &Session, seat: Seat, line: &str, events: &mpsc::UnboundedSende
 
 /// Takes what a session's harness said (read from its output, or of its protocol's own making): its state follows, and
 /// what it means goes to `events`.
-fn take_events(
-    session: &Session,
-    seat: Seat,
-    said: Vec<HarnessEvent>,
-    events: &mpsc::UnboundedSender<(Seat, Happening)>,
-) {
+fn take_events(session: &Session, seat: Seat, said: Vec<HarnessEvent>, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
     for event in &said {
         crate::subagents::took(seat, event);
         session.tools().took(event);

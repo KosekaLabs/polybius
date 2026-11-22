@@ -1879,14 +1879,14 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_admin_decides_a_proposal() {
-        use crate::work::INSTRUCTIONS;
         let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
-        std::fs::create_dir_all(&data).unwrap();
-        let file = data.join(INSTRUCTIONS);
+        let layout = crate::layout::Layout::within(&data);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let file = layout.instructions();
         std::fs::write(&file, "Be kind.\n").unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
+        let state = crate::open_workspace(layout).await.unwrap();
         state
             .db
             .conn()

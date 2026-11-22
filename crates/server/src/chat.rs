@@ -1097,33 +1097,6 @@ pub async fn insert_record(db: &Db, channel_id: Id, author_id: Id, body: &str, p
     Ok(conn.last_insert_rowid())
 }
 
-/// Writes a notice in a conversation as `author_id`, as earlier versions wrote how an update went (as whoever updated),
-/// not yet told to anyone: a record among the messages, as a push is, its words kept for each reader's language and its
-/// English as its body. Nothing writes one any more but the tests (an earlier version's notice, changed in place).
-#[cfg(test)]
-pub async fn insert_notice(db: &Db, channel_id: Id, author_id: Id, notice: &Notice) -> ApiResult<Id> {
-    let body: String = notice.english().chars().take(MAX_BODY).collect();
-    let record = notice_record(false, notice);
-    let conn = db.conn().await;
-    conn.execute(
-        "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
-        (channel_id, author_id, body.as_str(), now(), record.as_str()),
-    )
-    .await?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// Changes what a notice written by `insert_notice` says, in place (`retell` tells it).
-pub async fn change_notice(db: &Db, message_id: Id, notice: &Notice) -> ApiResult<()> {
-    let body: String = notice.english().chars().take(MAX_BODY).collect();
-    let record = notice_record(false, notice);
-    db.conn()
-        .await
-        .execute("UPDATE messages SET body = ?1, push = ?2 WHERE id = ?3", (body.as_str(), record.as_str(), message_id))
-        .await?;
-    Ok(())
-}
-
 /// Tells the conversation's members about a message just written.
 pub async fn announce(state: &AppState, channel: &Channel, message_id: Id) -> ApiResult<Message> {
     let message = message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
@@ -1937,7 +1910,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-display-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("polybius.db").to_string_lossy().into_owned();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
         {
             let db = Db::open_before(&path, 23).await.unwrap();
             db.conn()

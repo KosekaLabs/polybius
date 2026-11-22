@@ -996,6 +996,7 @@ mod tests {
     fn only_cargo_target_folders_of_polybius_are_cleaned() {
         let data = folder("layout");
         let layout = Layout::within(&data);
+        layout.establish().unwrap();
         let now = now();
         let old = now - 60 * DAY;
         let (notes, site, plain) = (channel(1, "notes"), channel(2, "site"), channel(3, "plain"));
@@ -1049,6 +1050,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let data = folder("slot");
         let layout = Layout::within(&data);
+        layout.establish().unwrap();
         let old = now() - 60 * DAY;
         let cache = layout.cache_of(&channel(1, "notes"));
         target(&cache, old, old, old, old);
