@@ -150,41 +150,10 @@
 		"clig" 0;
 }
 
-/* Its text fades away at its top and bottom edges, over a line and a little more (`--pbx-fade-depth`, prompt.js), under
-   a blur that grows towards the edge (the bands), at an edge with more text beyond it only (`data-more-above`,
-   `data-more-below`): where the text simply begins or ends, nothing fades. Only while it scrolls (`data-overflows`):
-   WebKit leaves parts of a masked text it is editing unpainted (words gone, a sentence cut, until the next keystroke
-   paints them), so a text that fits takes no mask at all. (At an edge with nothing beyond, the fade is 0 deep: the
-   transparent stop and the opaque one meet at the edge, which shows nothing of it.) */
-.pbx {
-	--pbx-fade-top: 0px;
-	--pbx-fade-bottom: 0px;
-}
-
-.pbx[data-more-above] {
-	--pbx-fade-top: var(--pbx-fade-depth, 30px);
-}
-
-.pbx[data-more-below] {
-	--pbx-fade-bottom: var(--pbx-fade-depth, 30px);
-}
-
-.pbx[data-overflows] .pbx-editor {
-	-webkit-mask-image: linear-gradient(
-		to bottom,
-		transparent 0,
-		#000 var(--pbx-fade-top),
-		#000 calc(100% - var(--pbx-fade-bottom)),
-		transparent 100%
-	);
-	mask-image: linear-gradient(
-		to bottom,
-		transparent 0,
-		#000 var(--pbx-fade-top),
-		#000 calc(100% - var(--pbx-fade-bottom)),
-		transparent 100%
-	);
-}
+/* Its text is never masked or faded: at an edge with more text beyond it (`data-more-above`, `data-more-below`), it
+   passes under a gradient blur, the one under the app's header and at the sidebar's ends (the bands, below), over a
+   line and a little more (`--pbx-fade-depth`, prompt.js). (A mask also made WebKit leave parts of a text it was editing
+   unpainted.) */
 
 .pbx .pbx-editor:focus,
 .pbx .pbx-editor:focus-visible {
@@ -973,7 +942,8 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The blurred bands over the edges of the text once it scrolls.
+ * The bands over the edges of the text, where it goes on beyond them: a blur growing towards the edge (paintRamp, the
+ * same stacked layers as blur.js's), never a fade.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx-band {
@@ -1415,8 +1385,12 @@
 	--pbx-end: calc(var(--pbx-inset) + 32px + var(--pbx-s));
 }
 
-.pbx[data-look="bubble"] .pbx-glass,
-.pbx[data-look="bubble"] .pbx-band {
+.pbx[data-look="bubble"] .pbx-glass {
+	display: none;
+}
+
+/* On the bubble, the bands blur its text alone, with no tint of glass over it: a tint would show as a mist. */
+.pbx[data-look="bubble"] .pbx-ramp-tint {
 	display: none;
 }
 
