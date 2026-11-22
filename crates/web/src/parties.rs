@@ -681,8 +681,9 @@ pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
             doing.into_iter().filter_map(|(id, activity)| store.user(id).map(|u| (u.display_name, activity))).collect();
         describe(&named)
     });
+    // (Over the message box's blur past its top edge, which would blur it: `prompt.css`, `.pbx-band`.)
     view! {
-        div(aria-live="polite") {
+        div(class="relative z-[3]", aria-live="polite") {
             (match words.get_clone() {
                 Some(text) => view! {
                     div(class="spawn mb-1/2 flex items-center gap-1/2 pl-2 text-xs text-muted") {
