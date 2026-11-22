@@ -846,6 +846,37 @@
 		}
 	}
 
+	/* What went wrong in a place (composer.rs, `fault_bar`): a pill of glass over the message box, in the record colour,
+	   with its time and a close button. Never a message. */
+	.fault-bar {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		padding: var(--space-1-3) var(--space-1-3) var(--space-1-3) var(--space);
+		border-radius: 1.25rem;
+		background-color: color-mix(in srgb, rgb(var(--record)) 12%, rgb(var(--surface)));
+		background-image: var(--glass-sheen);
+		box-shadow:
+			inset 0 0 0 1px rgb(var(--record) / 0.35),
+			var(--glass-lift);
+		color: rgb(var(--text));
+		font-size: 0.8125rem;
+		line-height: 1.35;
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+	}
+
+	.fault-bar > .icon:first-child {
+		color: rgb(var(--record));
+	}
+
+	.fault-time {
+		flex: none;
+		color: rgb(var(--faint));
+		font-size: 0.75rem;
+		font-variant-numeric: tabular-nums;
+	}
+
 	/* The composer: its box's buttons centred on the foot axis (themes.css), level with the centre of one's own
 	   picture at the sidebar's bottom, in a conversation and in a thread, on a phone too (over its home indicator, or
 	   above a bar of buttons, and with the keyboard up). The box grows upwards from there, its buttons staying on that

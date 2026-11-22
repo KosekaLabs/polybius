@@ -584,7 +584,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let updates = if may_grant_update {
         right(
             tr("May update"),
-            tr("Updates and rolls back Polybius, only for someone who may update too."),
+            tr("Updates and rolls back Polybius, only when someone with a terminal on the server asks it."),
             update_switch(store, id),
         )
     } else {
@@ -1021,7 +1021,9 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
         None => view! {},
     };
     let updates = if may_grant_update {
-        right(tr("May update"), tr("Updates and rolls back Polybius."), update_switch(store, id))
+        // (A person updates only from a terminal on the server: what this lets them is build the previews of design
+        // branches, `previews.rs`.)
+        right(tr("May build previews"), tr("Builds and removes the previews of design branches."), update_switch(store, id))
     } else {
         view! {}
     };

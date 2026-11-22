@@ -76,7 +76,8 @@ pub(crate) fn update_switch(store: Store, id: Id) -> View {
     crate::ui::switch(move || on.get(), move |may| grant(store, id, may), move || label.get_clone())
 }
 
-/// Who else may update (the admins only): each party but the admins, who always may, with its switch.
+/// Which agents may update (the admins only), each with its switch. People update only from a terminal on the server
+/// (`polybius update apply`), never from the app (Amon, 2026-11-22).
 fn updaters(store: Store) -> View {
     // (Rebuilt only when what the list shows changes: not when someone's picture, bio or right does, which the
     // switches follow by themselves.)
@@ -84,7 +85,7 @@ fn updaters(store: Store) -> View {
         let admins = store.admins.get_clone();
         store.users.with(|all| {
             all.iter()
-                .filter(|u| !admins.contains(&u.id))
+                .filter(|u| u.is_agent && !admins.contains(&u.id))
                 .map(|u| (u.id, u.display_name.clone(), u.username.clone(), u.is_agent))
                 .collect::<Vec<_>>()
         })
@@ -92,7 +93,7 @@ fn updaters(store: Store) -> View {
     let rows = move || {
         let parties = parties.get_clone();
         if parties.is_empty() {
-            return view! { p(class="hint") { (tr("No one else is in the workspace yet.")) } };
+            return view! { p(class="hint") { (tr("No agent is in the workspace yet.")) } };
         }
         let rows = parties
             .into_iter()
@@ -117,9 +118,9 @@ fn updaters(store: Store) -> View {
     };
     view! {
         div(class="space-y-1/2") {
-            span(class="label mb-0") { (tr("Who may update")) }
+            span(class="label mb-0") { (tr("Agents that may update")) }
             (rows)
-            p(class="hint") { (tr("You always may. Those you let update and roll back here too. The agent, when you let it, updates only for someone who may update.")) }
+            p(class="hint") { (tr("An agent you let updates only when someone with a terminal on the server asks it.")) }
         }
     }
 }
@@ -465,21 +466,8 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
-    // The buttons, or how to get an update where Polybius cannot install it itself.
-    let can_update = move || {
-        info.with(|i| {
-            i.as_ref().is_some_and(|i| {
-                i.target.is_some() && (i.available || i.running.commit.is_none()) && i.problem.is_none() && i.managed.is_none()
-            })
-        })
-    };
-    let cannot_roll_back = move || busy() || info.with(|i| i.as_ref().is_none_or(|i| !i.can_roll_back));
-    let back_to = move || {
-        info.with(|i| match i.as_ref().and_then(|i| i.previous.as_deref()) {
-            Some(previous) => trf("Roll back to {commit}", &[("commit", &short(previous))]),
-            None => tr("Roll back").to_owned(),
-        })
-    };
+    // How to update: from a terminal on the server only, never a button (Amon, 2026-11-22); or how to get an update
+    // where Polybius cannot install it itself.
     let actions = move || {
         let Some(u) = info.get_clone() else { return view! {} };
         if let Some(managed) = u.managed {
@@ -490,18 +478,13 @@ pub fn updates_card(store: Store) -> View {
             None => view! {},
         };
         view! {
-            div(class="flex flex-wrap items-center gap-1/2") {
-                button(r#type="button", class="btn btn-primary", disabled=move || busy() || !can_update(), on:click=move |_| act("/api/updates")) {
-                    (icon("download-minimalistic", "h-[18px] w-[18px]"))
-                    (tr("Update"))
-                }
-                button(r#type="button", class="btn btn-glass", disabled=cannot_roll_back, on:click=move |_| act("/api/updates/rollback")) {
-                    (icon("undo-left", "h-[18px] w-[18px]"))
-                    (back_to)
-                }
-            }
             (problem)
-            p(class="hint") { (tr("Updating builds the new version on the server, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds. Rolling back puts the version before back the same way.")) }
+            div(class="hint space-y-1/3") {
+                p { (tr("Polybius is updated only from a terminal on the server, in the Server view:")) }
+                p { code(class="font-mono") { "polybius update apply" } " · " (tr("updates it")) }
+                p { code(class="font-mono") { "polybius rollback" } " · " (tr("puts the version before back")) }
+                p { (tr("Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.")) }
+            }
         }
     };
 

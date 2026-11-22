@@ -15,8 +15,9 @@
 //! shows in the Updates section, never in a conversation (no message speaks for whoever started it). When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
 //! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
 //!
-//! Who updates: the admins, and the parties an admin lets (`may_update`, members or agents); the agent only for someone
-//! who may update too. Only an admin changes the source, and decides who may (see `access`).
+//! Who updates: people only from a terminal on the server (`polybius update apply`, `polybius rollback`: no button in
+//! the app, Amon 2026-11-22); an agent an admin lets (`may_update`), only when someone with a terminal on the server
+//! asks it (`agent_tools::update`). Only an admin changes the source, and decides which agents may (see `access`).
 //!
 //! A workspace that deployed itself from one of its channels before (as Polybius once did) goes on as it did: at the
 //! first start without a source, that channel's repository (`deploy_channel`, else the channel named polybius, once it
@@ -999,32 +1000,12 @@ pub async fn check_now(State(state): State<AppState>, CurrentUser(me): CurrentUs
     Ok(Json(overview(&state).await?))
 }
 
-/// `POST /api/updates`: updates Polybius to what it follows (those who may update); it goes on in the background.
-pub async fn update_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&state, &me).await?;
-    to_completion(async move {
-        apply(&state, &me, None).await?;
-        Ok(Json(overview(&state).await?))
-    })
-    .await
-}
-
 /// Rolls back to the version before, by `who`, unless updates are managed outside Polybius here.
 pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
     deploy::roll_back(state, who).await
-}
-
-/// `POST /api/updates/rollback`: puts the version before back (those who may update); it goes on in the background.
-pub async fn rollback(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&state, &me).await?;
-    to_completion(async move {
-        roll_back(&state, &me).await?;
-        Ok(Json(overview(&state).await?))
-    })
-    .await
 }
 
 #[cfg(test)]
@@ -1327,13 +1308,13 @@ mod tests {
         for who in [ada, bo] {
             assert!(view(State(state.clone()), as_now(&state, who).await).await.is_ok());
             assert!(check_now(State(state.clone()), as_now(&state, who).await).await.is_ok());
-            let updated = update_now(State(state.clone()), as_now(&state, who).await).await;
+            let updated = apply(&state, &as_now(&state, who).await.0, None).await;
             assert!(
                 matches!(&updated, Err(ApiError::BadRequest(said)) if said.english().starts_with("The source could not be reached")),
                 "{:?}",
                 updated.err()
             );
-            let rolled = rollback(State(state.clone()), as_now(&state, who).await).await;
+            let rolled = roll_back(&state, &as_now(&state, who).await.0).await;
             assert!(matches!(rolled, Err(ApiError::BadRequest(_))));
             let follows = EditUpdates { follows: Some("dev".into()), ..EditUpdates::default() };
             let Json(chosen) = edit_as(who, follows).await.unwrap();
@@ -1349,13 +1330,10 @@ mod tests {
         // Cy (not let): nothing.
         assert!(forbidden(&view(State(state.clone()), as_now(&state, cy).await).await));
         assert!(forbidden(&check_now(State(state.clone()), as_now(&state, cy).await).await));
-        assert!(forbidden(&update_now(State(state.clone()), as_now(&state, cy).await).await));
-        assert!(forbidden(&rollback(State(state.clone()), as_now(&state, cy).await).await));
         assert!(forbidden(&edit_as(cy, EditUpdates { follows: Some("v1".into()), ..EditUpdates::default() }).await));
         // Who may update is said in the updates' words.
         assert!(described(&state).await.unwrap().contains("The admins update, and so may @bo."));
         grant(&state, bo.id, false, None).await.unwrap();
-        assert!(forbidden(&update_now(State(state.clone()), as_now(&state, bo).await).await));
         assert!(described(&state).await.unwrap().contains("Only the admins update"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

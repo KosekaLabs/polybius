@@ -1,6 +1,7 @@
-//! How large an agent's context window is, in its row of the Agents card (the heads only): automatic (what Claude Code
-//! says for its model, else what the model's name says), or chosen: any number of thousands of tokens from 100K to 1M,
-//! typed, or 50K less or more a press away (said shortly, `i18n::compact`). Saved at once. The server rolls the
+//! How large an agent's context window is, in its row of the Agents card (the heads only): always a number, any number
+//! of thousands of tokens from 100K to 1M, typed, or 50K less or more a press away (said shortly, `i18n::compact`);
+//! never "automatic" (Amon, 2026-11-22). An agent whose window was left automatic shows what that meant (what Claude
+//! Code says for its model, else the largest), and it is saved so, chosen. Saved at once. The server rolls the
 //! agent's sessions over before the window is full, and applies a change at once.
 //!
 //! Beside it, where its sessions roll over once idle (`idle_stepper`): any number of thousands of tokens from 100K to
@@ -16,19 +17,9 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     i18n::{compact, tr, trf},
-    menu::{Choice, Look, menu},
     store::Store,
     ui::icon,
 };
-
-/// The menu's choices: automatic (what it means now, once known), or a window chosen.
-fn choices(automatic: u64) -> Vec<Choice<bool>> {
-    let automatic = match automatic {
-        0 => tr("Automatic").to_owned(),
-        tokens => trf("Automatic ({tokens})", &[("tokens", &compact(tokens))]),
-    };
-    vec![Choice::new(false, automatic), Choice::new(true, tr("Chosen"))]
-}
 
 /// A window within what may be set, from any number of tokens.
 fn within(tokens: u64) -> u64 {
@@ -58,10 +49,11 @@ fn in_thousands(tokens: u64) -> String {
     (tokens / 1_000).to_string()
 }
 
-/// The agent `agent`'s context window: the menu, and the window chosen beside it.
+/// The agent `agent`'s context window: its thousands of tokens, a step less or more beside them.
 pub fn window_menu(store: Store, agent: Id) -> View {
     let window = create_signal(None::<Option<u64>>);
     let automatic = create_signal(0_u64);
+    let choose_automatic = create_signal(false);
     // What the field shows: the window chosen, or what is being typed until it is saved.
     let typed = create_signal(String::new());
     let path = move || format!("/api/agents/{agent}/context-window");
@@ -71,6 +63,10 @@ pub fn window_menu(store: Store, agent: Id) -> View {
                 window.set(Some(got.tokens));
                 automatic.set(got.automatic);
                 typed.set(got.tokens.map(in_thousands).unwrap_or_default());
+                // (Left automatic: what that means now becomes its window, chosen.)
+                if got.tokens.is_none() {
+                    choose_automatic.set(true);
+                }
             }
             Ok(_) => {}
             Err(e) => store.fail(e),
@@ -106,18 +102,15 @@ pub fn window_menu(store: Store, agent: Id) -> View {
             }
         });
     };
-    // Choosing starts from what automatic means now (the largest window, while it is not known).
-    let pick = move |chosen: bool| match chosen {
-        false => set(None),
-        true if window.get_untracked().flatten().is_none() => {
+    create_effect(move || {
+        if choose_automatic.get() {
             let from = match automatic.get_untracked() {
                 0 => MAX_CONTEXT_WINDOW,
                 tokens => tokens,
             };
             set(Some(within(from)));
         }
-        true => {}
-    };
+    });
     let chosen = move || window.get().flatten();
     let step = move |up: bool| {
         if let Some(tokens) = window.get_untracked().flatten() {
@@ -129,16 +122,14 @@ pub fn window_menu(store: Store, agent: Id) -> View {
         Some(tokens) => set(Some(tokens)),
         None => typed.set(window.get_untracked().flatten().map(in_thousands).unwrap_or_default()),
     };
-    // (The menu is built again only when what automatic means is known, never as the choice changes.)
     view! {
         div(class="flex shrink-0 flex-wrap items-center justify-end gap-1") {
-            (move || {
-                let look = Look { name: tr("Context window"), icon: Some("brain"), placeholder: "…", class: "" };
-                menu(choices(automatic.get()), move || window.get().map(|w| w.is_some()), pick, look)
-            })
             (move || if chosen().is_some() {
                 view! {
                     div(class="flex items-center gap-1/2", role="group", aria-label=tr("Context window, in thousands of tokens")) {
+                        span(class="mr-1/2 inline-flex items-center gap-1/3 text-sm text-muted", title=tr("Context window")) {
+                            (icon("brain", "h-4 w-4"))
+                        }
                         button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("50K less"), title=tr("50K less"), disabled=move || chosen().is_none_or(|t| t <= MIN_CONTEXT_WINDOW), on:click=move |_| step(false)) {
                             (icon("minus-circle", "h-4 w-4"))
                         }
@@ -226,14 +217,6 @@ pub fn idle_stepper(store: Store, agent: Id) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_menu_says_automatic_or_chosen() {
-        let words = |automatic| choices(automatic).into_iter().map(|c| c.label).collect::<Vec<String>>();
-        assert_eq!(words(0), ["Automatic", "Chosen"]);
-        assert_eq!(words(1_000_000), ["Automatic (1M)", "Chosen"]);
-        assert!(!choices(0)[0].value);
-    }
 
     #[test]
     fn any_window_from_100k_to_1m_may_be_typed() {

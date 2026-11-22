@@ -391,6 +391,9 @@ pub struct Store {
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
     /// follows the one under way.
     pub updates_started: Signal<u32>,
+    /// What went wrong in the places one is in, each shown as a bar at the bottom of its place (`composer::fault_bar`)
+    /// until closed or its agent answers there again: never a message.
+    pub faults: Signal<Vec<polybius_protocol::Fault>>,
     /// The message whose actions a long press shows on a touch screen (one at a time): its id, and whether it is the
     /// one in the thread pane (a thread's first message is in the conversation too).
     pub held: Signal<Option<(Id, bool)>>,
@@ -483,6 +486,7 @@ impl Store {
             shared_drafts: create_signal(Vec::new()),
             server_version: create_signal(None),
             update_available: create_signal(false),
+            faults: create_signal(Vec::new()),
             updates_started: create_signal(0),
             held: create_signal(None),
             reads: create_signal(Vec::new()),
@@ -612,6 +616,7 @@ impl Store {
                     Ok(workspace) => {
                         self.notice.set(None);
                         self.take(workspace, true);
+                        self.load_faults();
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
                         // An invite opened while signed in: an offer to join its workspace; and the other workspaces'
@@ -734,6 +739,25 @@ impl Store {
         if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
             self.jobs.set(jobs);
         }
+        self.load_faults();
+    }
+
+    /// The error bars showing in the places one is in, as the server has them now.
+    fn load_faults(self) {
+        spawn_local(async move {
+            if let Ok(faults) = api::get::<Vec<polybius_protocol::Fault>>("/api/faults").await {
+                self.faults.set(faults);
+            }
+        });
+    }
+
+    /// A place's error bar closed, for everyone there.
+    pub fn close_fault(self, (channel_id, thread_root): DraftKey) {
+        self.faults.update(|f| f.retain(|f| (f.channel_id, f.thread_root) != (channel_id, thread_root)));
+        spawn_local(async move {
+            let thread = thread_root.map(|t| format!("?thread={t}")).unwrap_or_default();
+            let _ = api::delete::<()>(&format!("/api/faults/{channel_id}{thread}")).await;
+        });
     }
 
     /// Fetches the latest messages of the conversation open and merges them with what is shown. If more were missed
@@ -930,6 +954,15 @@ impl Store {
         }
         match event {
             Event::MessagePosted { message, root } => {
+                // Its agent answering in a place takes the place's error bar away.
+                let place = (message.channel_id, message.thread_root);
+                if !message.by_polybius
+                    && self.faults.with_untracked(|f| {
+                        f.iter().any(|f| (f.channel_id, f.thread_root) == place && f.agent_id == message.author_id)
+                    })
+                {
+                    self.faults.update(|f| f.retain(|f| (f.channel_id, f.thread_root) != place));
+                }
                 let here = self.current.get_untracked() == Some(message.channel_id);
                 // A comment on a line: the pull request shown places its comments again.
                 if message.anchor.is_some() && here {
@@ -1086,6 +1119,13 @@ impl Store {
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
             Event::UpdateAvailable { available } => self.update_available.set(available),
+            Event::Fault(fault) => self.faults.update(|f| {
+                f.retain(|o| (o.channel_id, o.thread_root) != (fault.channel_id, fault.thread_root));
+                f.push(fault);
+            }),
+            Event::FaultCleared { channel_id, thread_root } => {
+                self.faults.update(|f| f.retain(|o| (o.channel_id, o.thread_root) != (channel_id, thread_root)));
+            }
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);

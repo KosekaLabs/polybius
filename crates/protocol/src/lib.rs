@@ -1794,6 +1794,23 @@ pub struct Thread {
     pub replies: Vec<Message>,
 }
 
+/// Something that went wrong in a place (a conversation, or a thread in it), as Polybius says it: how an agent's work
+/// there failed. Never a message: a bar at the bottom of the place, until it is closed or the agent answers there
+/// again; kept too in the workspace's error log, one file a day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fault {
+    pub channel_id: Id,
+    pub thread_root: Option<Id>,
+    /// The agent whose work it was.
+    pub agent_id: Id,
+    /// When, in milliseconds since the Unix epoch.
+    pub at: i64,
+    /// What went wrong, in English (for the agents, and clients that do not know the words).
+    pub text: String,
+    /// The same, in Polybius's words (said in each reader's language).
+    pub notice: words::Notice,
+}
+
 /// What the server pushes through the WebSocket (`GET /api/live`) as things happen.
 // An event lives only while it is sent or applied: its size does not matter, and boxing its messages would only cost.
 #[allow(clippy::large_enum_variant)]
@@ -1865,6 +1882,13 @@ pub enum Event {
     Read(ReadMark),
     /// A channel was archived, brought back or deleted, so the list of archived channels changed (sent to the heads).
     ArchivedChanged,
+    /// Something went wrong in a place (sent to its members): its bar shows.
+    Fault(Fault),
+    /// A place's fault is gone (closed, or the agent answered there again): its bar goes.
+    FaultCleared {
+        channel_id: Id,
+        thread_root: Option<Id>,
+    },
     /// Whether an update of Polybius, or a newer version of it, is out (sent to those who may update, when a check
     /// finds it changed).
     UpdateAvailable {

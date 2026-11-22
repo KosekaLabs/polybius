@@ -1343,7 +1343,7 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-pub(crate) const SERVER_ACTS: [Act; 11] = [
+pub(crate) const SERVER_ACTS: [Act; 12] = [
     Act::Update,
     Act::CreateWorkspace,
     Act::ManageProviders,
@@ -1355,6 +1355,7 @@ pub(crate) const SERVER_ACTS: [Act; 11] = [
     Act::SetTranscription,
     Act::SetAddress,
     Act::GiveAgentServerAccess,
+    Act::UseTerminal,
 ];
 
 /// The server's part of the settings, its title over the cards one may use (`powers`: whether one may do each of
@@ -1380,6 +1381,7 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),
         shown(may(Act::SetAddress), &|| address_card(store)),
         shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
+        shown(may(Act::UseTerminal), &|| crate::error_log::error_log_card(store)),
     ];
     view! { (cards) }
 }

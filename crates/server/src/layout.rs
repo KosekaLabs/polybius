@@ -639,6 +639,14 @@ impl Layout {
         }
     }
 
+    /// The workspace's error log, one Markdown file a day (`2026-11-22.md`, see `faults`).
+    pub fn error_logs(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data, .. } => data.join("logs").join("errors"),
+            Self::V2 { root, .. } => root.join("logs").join("errors"),
+        }
+    }
+
     /// The last update's log.
     pub fn update_log(&self) -> PathBuf {
         match self {

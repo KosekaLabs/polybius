@@ -36,6 +36,7 @@ use crate::{
     attachments::Recorder,
     i18n::{tr, trf},
     store::{Draft, DraftFile, DraftKey, Store, Upload},
+    ui::icon,
 };
 
 /// Where a file sits in the text.
@@ -1180,6 +1181,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // What the others are doing here, when their drafts do not show.
     let here = crate::parties::here(store, channel_id, thread_root);
+    // What went wrong here, if anything: a bar over the box, never a message.
+    let fault = fault_bar(store, key);
 
     // No picture, name or role: one knows who is writing.
 
@@ -1189,6 +1192,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             data-size-var="--composer-height",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
+                (fault)
                 (here)
                 div(class="draft-bubble px-1 pt-1") {
                     // (A voice message being recorded shows in the message box, where the caret was: its time and
@@ -1201,6 +1205,38 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 }
             }
         }
+    }
+}
+
+/// What went wrong in the place `key` (an agent's work that failed there, said by Polybius: `faults` on the server), as
+/// a bar over its message box with its time, until it is closed (for everyone there) or the agent answers there again.
+/// (Over the box's blur past its top edge, as the line saying who is writing.)
+fn fault_bar(store: Store, key: DraftKey) -> View {
+    let fault = create_selector(move || {
+        store.faults.with(|f| f.iter().find(|f| (f.channel_id, f.thread_root) == key).cloned())
+    });
+    view! {
+        (match fault.get_clone() {
+            Some(fault) => {
+                let said = crate::i18n::notice(&fault.notice);
+                let at = crate::time::clock(fault.at);
+                view! {
+                    div(class="fault-bar spawn relative z-[3] mb-1/2", role="alert") {
+                        (icon("danger-triangle", "h-4 w-4 shrink-0"))
+                        span(class="min-w-0 flex-1") { (said) }
+                        span(class="fault-time") { (at) }
+                        button(
+                            r#type="button",
+                            class="btn btn-icon btn-small fault-close",
+                            aria-label=tr("Close"),
+                            title=tr("Close"),
+                            on:click=move |_| store.close_fault(key),
+                        ) { (icon("close-circle", "h-4 w-4")) }
+                    }
+                }
+            }
+            None => view! {},
+        })
     }
 }
 
