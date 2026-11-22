@@ -83,9 +83,6 @@ Commands:
                                an agent's work, each person's with their own key, the agent's own with its key.
   keys show USERNAME           Prints one person's or agent's public signing key (to add to GitHub as a signing
                                key), made first if they sign and have none yet.
-  monitor allow USERNAME       Lets a member, or an agent, watch the server's resources in the web app (an admin
-                               always may).
-  monitor deny USERNAME        Takes that back.
   memory                       Says where each agent's memory comes from (Polybius's, or its own file), and how
                                much it keeps.
   memory import --agent USERNAME [--file PATH] [--dry-run]
@@ -746,20 +743,6 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             }
             Ok(format!("Wrote {path}: the repository of {channel}, its branches and tags."))
         }
-        ("monitor", [verb @ ("allow" | "deny"), username]) => {
-            let name = username.trim_start_matches('@').to_lowercase();
-            let (party, _) = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
-                .await
-                .map_err(said)?
-                .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;
-            let on = *verb == "allow";
-            let (party, _) = crate::monitor::grant(state, None, party.id, on).await.map_err(said)?;
-            Ok(if on {
-                format!("{} (@{}) may watch the server now.", party.display_name, party.username)
-            } else {
-                format!("{} (@{}) may no longer watch the server.", party.display_name, party.username)
-            })
-        }
         ("import", [channel, path]) => {
             // (Checked before a channel is made for it.)
             if !Path::new(path).exists() {
@@ -1281,18 +1264,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn who_may_watch_the_server_from_the_command_line() {
+    async fn no_one_is_let_watch_the_server_from_the_command_line() {
         let (state, data, users) = crate::deploy::tests::people("cli-monitor").await;
         let run = |said: &[&str]| {
             let (state, words) = (state.clone(), said.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
             async move { execute(&state, &words, false).await }
         };
-        assert_eq!(run(&["monitor", "allow", "@Bo"]).await.unwrap(), "Bo (@bo) may watch the server now.");
-        assert!(crate::monitor::may_monitor(&state.db, &users[1]).await);
-        assert_eq!(run(&["monitor", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer watch the server.");
+        // Watching the server is an admin's alone: no one is let watch it any more.
+        assert!(run(&["monitor", "allow", "bo"]).await.is_err());
         assert!(!crate::monitor::may_monitor(&state.db, &users[1]).await);
-        assert_eq!(run(&["monitor", "allow", "ada"]).await.unwrap_err(), "An admin always may watch the server.");
-        assert_eq!(run(&["monitor", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
         assert!(run(&["monitor"]).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

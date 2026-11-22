@@ -5,9 +5,9 @@
 //! least, each lead in it; the server keeps one admin at least.
 //!
 //! The powers are rows of `grants`: `admin` (access to the server: granted from its command line, or in the app by an
-//! admin who types their password again, the other admins told), `update` (granted by an admin), `monitor` (granted by
-//! an admin) and `monitor_passed` (passed on by a head who holds `monitor`, or is an admin: it lapses when that head no
-//! longer may pass it on). An agent is never an admin.
+//! admin who types their password again, the other admins told) and `update` (granted by an admin). Watching the server
+//! is an admin's alone: the grants to watch it that were once made (`monitor`, `monitor_passed`) are dropped at start.
+//! An agent is never an admin.
 
 use std::collections::HashSet;
 
@@ -17,7 +17,7 @@ use axum::{
     http::request::Parts,
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Event, HeadGrant, Id, MonitorHolder, Powers, Role, User,
+    Channel, ChannelKind, Event, HeadGrant, Id, Powers, Role, User,
     access::{self, Act, Standing},
     words::{Notice, words},
 };
@@ -32,8 +32,11 @@ use crate::{
 /// The grants' names, as kept.
 pub const ADMIN: &str = "admin";
 pub const UPDATE: &str = "update";
-pub const MONITOR: &str = "monitor";
-pub const MONITOR_PASSED: &str = "monitor_passed";
+/// The grants to watch the server once made (to anyone, and passed on by a head), dropped at start: watching it is an
+/// admin's alone.
+const FORMER: &[&str] = &["monitor", "monitor_passed"];
+/// Where a workspace kept who it let watch the server, before grants were kept (dropped at start too).
+const FORMER_WATCHERS_KEY: &str = "monitor_parties";
 
 /// A grant, as kept: to whom, what, and who made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,23 +73,11 @@ impl Parties {
     }
 }
 
-/// The powers `user` holds, from the grants and who is who. A passed-on watch stands while whoever passed it on still
-/// may; an agent is never an admin.
+/// The powers `user` holds, from the grants and who is who: an agent is never an admin.
 pub fn powers_from(grants: &[Grant], parties: &Parties, user: Id) -> Powers {
-    let has = |user: Id, power: &str| grants.iter().any(|g| g.user_id == user && g.power == power);
-    let admin = |user: Id| !parties.agents.contains(&user) && has(user, ADMIN);
-    let passes =
-        |user: Id| parties.heads.contains(&user) && !parties.agents.contains(&user) && (admin(user) || has(user, MONITOR));
-    let passed = grants
-        .iter()
-        .any(|g| g.user_id == user && g.power == MONITOR_PASSED && g.granted_by.is_some_and(|by| by != user && passes(by)));
-    let is_admin = admin(user);
-    Powers {
-        admin: is_admin,
-        may_update: is_admin || has(user, UPDATE),
-        may_monitor: is_admin || has(user, MONITOR) || passed,
-        delegates_monitor: passes(user),
-    }
+    let has = |power: &str| grants.iter().any(|g| g.user_id == user && g.power == power);
+    let admin = !parties.agents.contains(&user) && has(ADMIN);
+    Powers { admin, may_update: admin || has(UPDATE) }
 }
 
 /// The powers `user` holds now.
@@ -178,9 +169,8 @@ pub async fn holders(db: &Db, power: &str) -> ApiResult<Vec<User>> {
         .filter(|u| {
             let powers = powers_from(&grants, &parties, u.id);
             match power {
-                ADMIN => powers.admin,
                 UPDATE => powers.may_update,
-                _ => powers.may_monitor,
+                _ => powers.admin,
             }
         })
         .collect())
@@ -201,34 +191,8 @@ pub async fn first_head(db: &Db) -> ApiResult<Option<User>> {
     Ok(heads(db).await?.into_iter().next())
 }
 
-/// Who holds a grant to watch the server, and who made it: the admins' grants, and those passed on that still stand
-/// (never the admins, who always may).
-pub async fn monitor_holders(db: &Db) -> ApiResult<Vec<MonitorHolder>> {
-    let grants = grants(db).await?;
-    let parties = Parties::of(&all_users(db).await?);
-    let mut holders: Vec<MonitorHolder> = Vec::new();
-    for grant in &grants {
-        if !matches!(grant.power.as_str(), MONITOR | MONITOR_PASSED) || holders.iter().any(|h| h.user_id == grant.user_id) {
-            continue;
-        }
-        let powers = powers_from(&grants, &parties, grant.user_id);
-        if powers.admin || !powers.may_monitor {
-            continue;
-        }
-        // An admin's grant shows before one passed on.
-        let made = grants
-            .iter()
-            .find(|g| g.user_id == grant.user_id && g.power == MONITOR)
-            .or_else(|| grants.iter().find(|g| g.user_id == grant.user_id && g.power == MONITOR_PASSED))
-            .and_then(|g| g.granted_by);
-        holders.push(MonitorHolder { user_id: grant.user_id, granted_by: made });
-    }
-    Ok(holders)
-}
-
 /// Gives `user_id` the grant `power`, made by `by` (none: from the server's command line), or takes it back. A power
-/// over the server is the installation's (kept in its accounts, then copied into every workspace); passing watching on
-/// is the workspace's own.
+/// over the server is the installation's (kept in its accounts, then copied into every workspace).
 pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by: Option<Id>) -> ApiResult<()> {
     let server = crate::accounts::SERVER_POWERS.contains(&power);
     {
@@ -251,7 +215,7 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
 }
 
 /// Tells each party of every workspace whose powers may have changed what they hold now (`Event::PowersChanged`, to them
-/// alone), and those who may grant watching the server who holds it (the powers over the server reach every workspace).
+/// alone): the powers over the server reach every workspace.
 pub async fn tell_powers(state: &AppState) {
     for workspace in state.install.all() {
         tell_powers_in(&workspace).await;
@@ -268,9 +232,6 @@ async fn tell_powers_in(state: &AppState) {
     let parties = Parties::of(&users);
     for user in &users {
         state.live.send(Some(vec![user.id]), Event::PowersChanged(powers_from(&grants, &parties, user.id)));
-    }
-    if let Ok(holders) = monitor_holders(&state.db).await {
-        state.live.send_all(Event::MonitorHolders(holders));
     }
 }
 
@@ -494,7 +455,7 @@ async fn change_lead(state: AppState, access: Access, id: Id, user_id: Id, on: b
 
 /// Brings the workspace to what always holds, at each start: a head if it has people but none (its first admin, else
 /// its first person), and a lead in each channel left without one (its creator if they are in it, else the person in
-/// it longest); and the watchers granted before grants were kept become grants, by its first admin.
+/// it longest); and the grants to watch the server once made are dropped (watching it is an admin's alone).
 pub async fn settle(state: &AppState) -> ApiResult<()> {
     let db = &state.db;
     let users = all_users(db).await?;
@@ -523,21 +484,13 @@ pub async fn settle(state: &AppState) -> ApiResult<()> {
             .await?;
         tracing::info!("The channel {} had no lead: party {lead} leads it now.", channel.id);
     }
-    if let Some(kept) = crate::db::setting(db, crate::monitor::GRANTS_KEY).await? {
-        let known: HashSet<Id> = users.iter().map(|u| u.id).collect();
-        for id in kept.split(',').filter_map(|s| s.trim().parse::<Id>().ok()).filter(|id| known.contains(id)) {
-            state
-                .accounts
-                .conn()
-                .await
-                .execute(
-                    "INSERT OR IGNORE INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, 'monitor', ?2, ?3)",
-                    (id, first_admin, now()),
-                )
-                .await?;
+    if crate::db::setting(db, FORMER_WATCHERS_KEY).await?.is_some() {
+        crate::db::set_setting(db, FORMER_WATCHERS_KEY, None).await?;
+    }
+    for kept in [&state.accounts, db] {
+        for power in FORMER {
+            kept.conn().await.execute("DELETE FROM grants WHERE power = ?1", [*power]).await?;
         }
-        crate::accounts::mirror_grants(&state.accounts, db).await?;
-        crate::db::set_setting(db, crate::monitor::GRANTS_KEY, None).await?;
     }
     Ok(())
 }
@@ -551,33 +504,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_passed_on_watch_lapses_with_whoever_passed_it() {
-        // 1 an admin and a head, 2 a head watching by an admin's grant, 3 a member, 4 an agent, 5 a member.
-        let parties = Parties { heads: [1, 2].into(), agents: [4].into() };
-        let mut grants = vec![
+    fn an_agent_is_never_an_admin_and_watching_is_no_power() {
+        // 1 an admin, 2 a member who may update, 3 a member once let watch the server, 4 an agent marked an admin.
+        let parties = Parties { heads: [1].into(), agents: [4].into() };
+        let grants = vec![
             grant(1, ADMIN, None),
-            grant(2, MONITOR, Some(1)),
-            grant(3, MONITOR_PASSED, Some(2)),
-            grant(4, MONITOR_PASSED, Some(1)),
+            grant(2, UPDATE, Some(1)),
+            grant(3, "monitor", Some(1)),
+            grant(3, "monitor_passed", Some(1)),
             grant(4, ADMIN, None),
-            grant(5, MONITOR_PASSED, Some(3)),
         ];
-        let powers = |grants: &[Grant], parties: &Parties, id| powers_from(grants, parties, id);
-        assert_eq!(
-            powers(&grants, &parties, 1),
-            Powers { admin: true, may_update: true, may_monitor: true, delegates_monitor: true }
-        );
-        assert_eq!(powers(&grants, &parties, 2), Powers { may_monitor: true, delegates_monitor: true, ..Powers::default() });
-        assert!(powers(&grants, &parties, 3).may_monitor && !powers(&grants, &parties, 3).delegates_monitor);
-        // An agent is never an admin; one level only: what a member passes on counts for nothing.
-        assert_eq!(powers(&grants, &parties, 4), Powers { may_monitor: true, ..Powers::default() });
-        assert!(!powers(&grants, &parties, 5).may_monitor);
-        // The head no longer a head: what they passed on lapses (what an admin granted them stays).
-        let demoted = Parties { heads: [1].into(), agents: [4].into() };
-        assert!(!powers(&grants, &demoted, 3).may_monitor && powers(&grants, &demoted, 2).may_monitor);
-        // Their own grant taken back: the same.
-        grants.retain(|g| !(g.user_id == 2 && g.power == MONITOR));
-        assert!(!powers(&grants, &parties, 3).may_monitor);
+        let powers = |id| powers_from(&grants, &parties, id);
+        assert_eq!(powers(1), Powers { admin: true, may_update: true });
+        assert_eq!(powers(2), Powers { may_update: true, ..Powers::default() });
+        assert_eq!(powers(3), Powers::default());
+        assert_eq!(powers(4), Powers::default());
     }
 
     #[tokio::test]
@@ -617,12 +558,13 @@ pub(crate) mod tests {
         let grants = grants(&db).await.unwrap();
         let parties = Parties::of(&users);
         let powers = |id| powers_from(&grants, &parties, id);
-        assert_eq!(powers(1), Powers { admin: true, may_update: true, may_monitor: true, delegates_monitor: true });
+        assert_eq!(powers(1), Powers { admin: true, may_update: true });
         assert_eq!(powers(2), Powers { may_update: true, ..Powers::default() });
-        assert_eq!(powers(3), Powers { may_monitor: true, ..Powers::default() });
-        assert_eq!(powers(4), Powers { may_update: true, may_monitor: true, ..Powers::default() });
-        assert!(grants.iter().filter(|g| g.power == MONITOR).all(|g| g.granted_by == Some(1)));
-        assert_eq!(crate::db::setting(&db, crate::monitor::GRANTS_KEY).await.unwrap(), None);
+        assert_eq!(powers(3), Powers::default());
+        assert_eq!(powers(4), Powers { may_update: true, ..Powers::default() });
+        // The watchers it kept are let go: watching the server is an admin's alone.
+        assert!(grants.iter().all(|g| !FORMER.contains(&g.power.as_str())));
+        assert_eq!(crate::db::setting(&db, FORMER_WATCHERS_KEY).await.unwrap(), None);
         // The admin leads every channel, back in those they had left; who managed one leads it too.
         let channel = |id| {
             let db = db.clone();
