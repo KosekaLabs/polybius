@@ -71,6 +71,9 @@
 	--pbx-tools: calc(64px + var(--pbx-s) / 2);
 
 	position: relative;
+	/* (Its own block: the text's margins, which take back what its padding adds past the edges while it scrolls, never
+	   collapse through the box's.) */
+	display: flow-root;
 	box-sizing: border-box;
 	color: var(--pbx-text);
 	font-family: inherit;
@@ -923,8 +926,9 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The bands just outside the box, above and below it: a blur growing from nothing at the box's edge (paintRamp, the
- * same stacked layers as blur.js's), never a fade and never a tint. Always there, as the header's, over the text that
+ * The bands just outside the box, above and below it: a blur growing from nothing at the box's edge to its full
+ * strength where the text ends, then waning again (paintRamp, the same stacked layers as blur.js's), never a fade and
+ * never a tint. Always there, as the header's, over the text that
  * goes on past the edge and over what passes behind; on the bubble, only while its text scrolls (it stands among
  * messages, which it would blur for nothing).
  * ---------------------------------------------------------------------------------------------------------------- */
@@ -934,7 +938,8 @@
 	z-index: 2;
 	left: 0;
 	right: 0;
-	height: var(--pbx-fade-depth, var(--pbx-scroll-blur));
+	/* As deep again as the text reaches past the edge: the blur wanes again beyond the text's end (paintRamp). */
+	height: calc(2 * var(--pbx-fade-depth, var(--pbx-scroll-blur)));
 	pointer-events: none;
 }
 
