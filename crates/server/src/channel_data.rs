@@ -62,15 +62,15 @@ fn folder_name(slug: &str) -> Option<&str> {
     fits.then_some(slug)
 }
 
-/// A channel's own directory in the workspace laid out in one data folder, `data` (see `Layout::channel`):
-/// `channels/<slug>/` there, meant to hold everything about it outside the database. None for a direct conversation. (A
-/// slug that could not name a folder, from before slugs were made from names, gives the channel's number instead.)
-pub fn channel_folder(data: &FsPath, channel: &Channel) -> Option<PathBuf> {
+/// A channel's own directory in the workspace whose folder is `root` (see `Layout::channel`): `channels/<slug>/` there,
+/// which holds everything about it outside the database. None for a direct conversation. (A slug that could not name
+/// a folder, from before slugs were made from names, gives the channel's number instead.)
+pub fn channel_folder(root: &FsPath, channel: &Channel) -> Option<PathBuf> {
     if channel.kind != ChannelKind::Channel {
         return None;
     }
     let name = folder_name(&channel.name).map_or_else(|| channel.id.to_string(), str::to_owned);
-    Some(data.join(CHANNELS).join(name))
+    Some(root.join(CHANNELS).join(name))
 }
 
 /// Makes a channel's data folder, if it is not there yet (every folder from the workspace's down made real: see
@@ -436,19 +436,20 @@ mod tests {
     #[tokio::test]
     async fn each_channel_has_its_own_folder_and_its_data_in_it() {
         let (state, data, _) = crate::agent_tools::tests::workspace("channel-data").await;
+        let root = state.layout.root().to_owned();
         let channels = crate::chat::all_channels(&state.db).await.unwrap();
         let general = channels.iter().find(|c| c.name == "general").unwrap().clone();
-        assert_eq!(channel_folder(&data, &general), Some(data.join("channels/general")));
-        assert_eq!(state.layout.channel_data(&general), Some(data.join("channels/general/data")));
+        assert_eq!(channel_folder(&root, &general), Some(root.join("channels/general")));
+        assert_eq!(state.layout.channel_data(&general), Some(root.join("channels/general/data")));
         let direct = crate::chat::channel_by_id(&state.db, 4).await.unwrap().unwrap();
         assert_eq!(state.layout.channel_data(&direct), None, "a direct conversation has none");
         let odd = Channel { name: "../up".into(), ..general.clone() };
-        assert_eq!(channel_folder(&data, &odd), Some(data.join("channels").join(general.id.to_string())));
+        assert_eq!(channel_folder(&root, &odd), Some(root.join("channels").join(general.id.to_string())));
         // Made when first used, as a real folder: a link left in the way is taken away, never followed.
-        std::fs::create_dir_all(data.join("channels")).unwrap();
-        std::os::unix::fs::symlink(std::env::temp_dir(), data.join("channels/general")).unwrap();
-        assert_eq!(ready(&state.layout, &general), Ok(data.join("channels/general/data")));
-        assert!(std::fs::symlink_metadata(data.join("channels/general")).unwrap().is_dir());
+        std::fs::create_dir_all(root.join("channels")).unwrap();
+        std::os::unix::fs::symlink(std::env::temp_dir(), root.join("channels/general")).unwrap();
+        assert_eq!(ready(&state.layout, &general), Ok(root.join("channels/general/data")));
+        assert!(std::fs::symlink_metadata(root.join("channels/general")).unwrap().is_dir());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -456,6 +457,7 @@ mod tests {
     #[tokio::test]
     async fn the_container_gets_the_data_of_the_agents_channels() {
         let (state, data, users) = crate::agent_tools::tests::workspace("data-mounts").await;
+        let root = state.layout.root().to_owned();
         let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
         let given = |asker: &User| {
             let (state, agent, asker) = (state.clone(), agent.clone(), asker.clone());
@@ -472,11 +474,11 @@ mod tests {
         assert_eq!(given(ada).await, given(bo).await);
         let mounted = mounts(&state.layout, &given(ada).await);
         for (channel, mount) in &mounted {
-            assert_eq!(mount.path, data.join("channels").join(&channel.name).join("data"));
+            assert_eq!(mount.path, root.join("channels").join(&channel.name).join("data"));
             assert!(mount.path.is_dir());
         }
         assert_eq!(shown(mounted), [("general".into(), true), ("team".into(), true)]);
-        std::fs::create_dir_all(data.join("channels/design/data")).unwrap();
+        std::fs::create_dir_all(root.join("channels/design/data")).unwrap();
         let mounted = mounts(&state.layout, &given(bo).await);
         assert_eq!(shown(mounted), [("design".into(), false), ("general".into(), true), ("team".into(), true)]);
         // It is told which it writes to, and for whom.
@@ -545,7 +547,8 @@ mod tests {
         let none = get(bo).await.unwrap().0;
         assert!(!none.exists && none.size == 0 && none.path.is_empty());
         assert!(list_at(bo, "").await.unwrap().0.entries.is_empty());
-        let folder = filled(&data);
+        let root = state.layout.root().to_owned();
+        let folder = filled(&root);
         // Its people only; where it is, for the admin only.
         assert!(matches!(get(cy).await, Err(ApiError::NotFound(_))));
         assert!(matches!(list_at(cy, "").await, Err(ApiError::NotFound(_))));
@@ -580,8 +583,8 @@ mod tests {
         crate::archive::archive(&state, ada, general.id).await.unwrap();
         assert!(folder.is_dir());
         crate::archive::delete(&state, ada, general.id).await.unwrap();
-        assert!(!data.join("channels/general").exists());
-        assert!(data.join("outside/secret").exists(), "nothing was followed");
+        assert!(!root.join("channels/general").exists());
+        assert!(root.join("outside/secret").exists(), "nothing was followed");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

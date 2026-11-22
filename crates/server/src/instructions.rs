@@ -431,8 +431,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let layout = Layout::within(&data);
+        std::fs::create_dir_all(layout.root()).unwrap();
         let history = || layout.instructions_history();
-        let file = data.join(INSTRUCTIONS);
+        let file = layout.instructions();
         // No file yet: it is made, and there is nothing to keep.
         write(&layout, None, "one\n", 1_000).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
@@ -499,7 +500,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let layout = Layout::within(&data);
-        let file = data.join(INSTRUCTIONS);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let file = layout.instructions();
         let read = || std::fs::read_to_string(&file).unwrap();
         assert_eq!(apply(&layout, None, "one\ntwo\nthree\n", 1_000), Ok(Applied::Made));
         assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\n2\nthree\n", 2_000), Ok(Applied::Written));
@@ -527,20 +529,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let layout = Layout::within(&data);
-        let file = data.join(INSTRUCTIONS);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let file = layout.instructions();
         // Nothing to finish: nothing changes.
         std::fs::write(&file, "the old text, long\n").unwrap();
         let inode = std::fs::metadata(&file).unwrap().ino();
         recover(&layout);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "the old text, long\n");
         // Stopped while writing over the old: the new text, whole beside it, is written, in the same file.
-        std::fs::write(data.join(pending_name()), "new\n").unwrap();
-        std::fs::write(data.join(format!(".{INSTRUCTIONS}.1784000000000.tmp")), "ne").unwrap();
+        std::fs::write(layout.root().join(pending_name()), "new\n").unwrap();
+        std::fs::write(layout.root().join(format!(".{INSTRUCTIONS}.1784000000000.tmp")), "ne").unwrap();
         std::fs::OpenOptions::new().write(true).open(&file).unwrap().write_all(b"ne").unwrap();
         recover(&layout);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
         assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
-        let left: Vec<_> = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let left: Vec<_> = std::fs::read_dir(layout.root()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, [std::ffi::OsString::from(INSTRUCTIONS)]);
         // And with no file at all, nothing happens.
         std::fs::remove_file(&file).unwrap();

@@ -480,7 +480,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        (Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap(), folder)
+        (Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap(), folder)
     }
 
     async fn add(db: &Db, username: &str, admin: bool, agent: bool) -> turso::Result<u64> {

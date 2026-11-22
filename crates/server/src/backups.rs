@@ -1231,7 +1231,11 @@ mod tests {
         }
         use std::os::unix::fs::MetadataExt;
         let inode = |path: &FsPath| std::fs::metadata(path).unwrap().ino();
-        assert_eq!(inode(&ws.join("channels/general/data/runs/loss.log")), inode(&earlier_log), "linked to the earlier backup's");
+        assert_eq!(
+            inode(&ws.join("channels/general/data/runs/loss.log")),
+            inode(&earlier_log),
+            "linked to the earlier backup's"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }

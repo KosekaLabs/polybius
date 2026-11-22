@@ -1353,8 +1353,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
             own: kept.own.then_some(at.place),
         });
     }
-    // Its tools and its approvals, opened again where its container reaches them: beside its keeper's socket (a session
-    // kept by a version before seats had its folder named after its place alone).
+    // Its tools and its approvals, opened again where its container reaches them: beside its keeper's socket.
     let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at), Path::to_path_buf);
     let tools = match &record.tools {
         Some(kept) => {

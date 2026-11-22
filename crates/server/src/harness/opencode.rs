@@ -752,15 +752,8 @@ mod tests {
         let code = OpenCode::new(PathBuf::from("/opt/opencode/bin/opencode"), setup(&state.accounts));
         let launch = code.launch(&spec(true, "polybius-session-1")).unwrap();
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        resident::spawn(
-            seat,
-            users[0].id,
-            fake(&launch, tools.socket()),
-            code.protocol(true),
-            sender,
-            resident::LIMITS,
-        )
-        .unwrap();
+        resident::spawn(seat, users[0].id, fake(&launch, tools.socket()), code.protocol(true), sender, resident::LIMITS)
+            .unwrap();
         resident::send(seat, "Again").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
@@ -832,8 +825,7 @@ mod tests {
         let child = command.spawn().unwrap();
         let job = crate::jobs::Job::unseen(&state, (2, None), users[3].id, users[0].id);
         let answers = crate::harness::Answers { state: state.clone(), agent: users[3].id, place: (2, None), desk: None };
-        let run =
-            crate::jobs::follow(child, Kind::OpenCode, code.protocol(false), "Once", Some(answers), &job, None).await;
+        let run = crate::jobs::follow(child, Kind::OpenCode, code.protocol(false), "Once", Some(answers), &job, None).await;
         assert!(run.began);
         // Nobody to ask (bypass): its request was refused.
         let answer = run.answer("an hour").unwrap();

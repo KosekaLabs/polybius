@@ -435,7 +435,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("polybius-connected-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = Db::open(dir.join("polybius.db").to_str().unwrap()).await.unwrap();
+        let db = Db::open(dir.join("workspace.db").to_str().unwrap()).await.unwrap();
         (db, dir)
     }
 

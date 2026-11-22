@@ -1980,12 +1980,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A fresh workspace in a folder of its own (`prepare`: done to its folder first), with its admin, Ada.
-    async fn workspace(name: &str, prepare: impl FnOnce(&FsPath)) -> (AppState, User) {
+    /// A fresh workspace in a folder of its own, with its admin, Ada.
+    async fn workspace(name: &str) -> (AppState, User) {
         let data = std::env::temp_dir().join(format!("polybius-branches-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        prepare(&data);
         let state = crate::open_workspace(crate::layout::Layout::within(data)).await.unwrap();
         state
             .db
@@ -2045,7 +2044,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_workspace_starts_its_repositories_on_main_and_an_older_one_keeps_dev() {
-        let (state, _) = workspace("new", |_| {}).await;
+        let (state, _) = workspace("new").await;
         assert_eq!(default_branch(&state.db).await, "main");
         let id = channel(&state, "design").await;
         // (Its first commit, the default .gitignore, on main.)
@@ -2059,26 +2058,21 @@ mod tests {
         std::fs::remove_dir_all(state.layout.root()).unwrap();
 
         // A workspace from before the setting, whose repositories are on dev, keeps dev for its new ones.
-        let (state, _) = workspace("older", |data| {
-            let repo = crate::layout::Layout::within(data).repository(1, "design");
-            std::fs::create_dir_all(&repo).unwrap();
-            git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
-        })
-        .await;
+        let (state, _) = workspace("older").await;
+        let design = channel(&state, "design").await;
+        git_in(&state.git.path_of(design), &["symbolic-ref", "HEAD", "refs/heads/dev"], &[]);
+        crate::db::set_setting(&state.db, DEFAULT_BRANCH, None).await.unwrap();
+        settle_default_branch(&state).await;
         assert_eq!(crate::db::setting(&state.db, DEFAULT_BRANCH).await.unwrap().as_deref(), Some("dev"));
-        let id = channel(&state, "design").await;
+        let id = channel(&state, "engine").await;
         assert_eq!(head_and_branches(&state.git.path_of(id)).0, "dev");
         std::fs::remove_dir_all(state.layout.root()).unwrap();
     }
 
     #[tokio::test]
     async fn an_import_keeps_the_projects_own_main_branch() {
-        let (state, ada) = workspace("import", |data| {
-            let repo = crate::layout::Layout::within(data).repository(1, "design");
-            std::fs::create_dir_all(&repo).unwrap();
-            git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
-        })
-        .await;
+        let (state, ada) = workspace("import").await;
+        crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some("dev")).await.unwrap();
         let one = project("one", &["feature"]);
         // Into an empty repository (on dev, this workspace's default): the project's main stays main, HEAD with it.
         let empty = channel(&state, "empty").await;

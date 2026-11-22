@@ -2037,11 +2037,11 @@ mod tests {
         let aria = make(&state, ada, &form(" Aria ", "@Aria"), backend()).await.unwrap();
         assert_eq!((aria.username.as_str(), aria.display_name.as_str(), aria.is_agent), ("aria", "Aria", true));
         assert_eq!(all(&state).await.iter().map(|a| a.id).collect::<Vec<_>>(), [claude.id, aria.id]);
-        // The first agent keeps its folders where they were; the new one has its own, beside them.
+        // The first agent keeps its folders; the new one has its own, beside them.
         assert!(is_first(&state.db, claude.id).await && !is_first(&state.db, aria.id).await);
         let (mine, hers) = (state_for(&state, claude.id).await.layout, state_for(&state, aria.id).await.layout);
         assert_eq!(mine, state.layout);
-        assert_eq!(hers.agent_home(), data.join("agents/aria/home"));
+        assert_eq!(hers.agent_home(), state.layout.root().join("agents/aria/home"));
         assert_ne!(mine.claude_config(), hers.claude_config());
         assert_ne!(mine.session((1, None)), hers.session((1, None)));
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
@@ -2090,7 +2090,7 @@ mod tests {
         // Its handle changes (its things stay, by its id); the first agent's is the configuration's.
         let renamed = rename(&state, ada, &aria, &polybius_protocol::RenameAgent { username: "ari".into() }).await.unwrap();
         assert_eq!(renamed.username, "ari");
-        assert_eq!(state_for(&state, aria.id).await.layout.agent_home(), data.join("agents/aria/home"));
+        assert_eq!(state_for(&state, aria.id).await.layout.agent_home(), state.layout.root().join("agents/aria/home"));
         let first = rename(&state, ada, claude, &polybius_protocol::RenameAgent { username: "cl".into() }).await;
         assert!(matches!(first, Err(ApiError::BadRequest(_))));
         // Removed, its memory kept: no longer a party, its handle free again, its row kept for its messages.

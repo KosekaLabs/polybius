@@ -91,10 +91,9 @@ pub fn folder_slug(name: &str) -> Option<String> {
     (!slug.is_empty()).then_some(slug)
 }
 
-/// A new workspace's folder name: its name's (`POLYBIUS_WORKSPACE_NAME`, or `POLYBIUS_SPACE_NAME`), else `main`.
+/// A new workspace's folder name: its name's (`POLYBIUS_WORKSPACE_NAME`), else `main`.
 fn default_workspace() -> String {
     std::env::var("POLYBIUS_WORKSPACE_NAME")
-        .or_else(|_| std::env::var("POLYBIUS_SPACE_NAME"))
         .ok()
         .and_then(|name| folder_slug(&name))
         .unwrap_or_else(|| DEFAULT_WORKSPACE.to_owned())
@@ -219,7 +218,8 @@ impl Layout {
     /// The same layout with its folders made absolute and their links resolved where they are there, so the paths
     /// handed to other programs (the transcription command, the agent's container) work wherever they run.
     pub fn resolved(&self) -> std::io::Result<Self> {
-        Ok(Self::new(absolute(&self.home)?, absolute(&self.data)?, &self.workspace, &self.agent).for_agent(self.other.as_deref()))
+        Ok(Self::new(absolute(&self.home)?, absolute(&self.data)?, &self.workspace, &self.agent)
+            .for_agent(self.other.as_deref()))
     }
 
     /// The data folder, which `--data` names (`~/polybius`).
@@ -460,11 +460,6 @@ impl Layout {
         self.home.join("update.json")
     }
 
-    /// Where an earlier version kept the update's record (read when the new one is not there yet).
-    pub fn earlier_update_record(&self) -> PathBuf {
-        self.home.join("deploy.json")
-    }
-
     /// The workspace's log, one Markdown file a day (`2026-11-22.md`, see `logbook`).
     pub fn logs(&self) -> PathBuf {
         self.root.join(crate::logbook::FOLDER)
@@ -483,11 +478,6 @@ impl Layout {
     /// The log of the last preview built.
     pub fn preview_log(&self) -> PathBuf {
         self.home.join("logs").join("preview.log")
-    }
-
-    /// Where an earlier version kept the update's log.
-    pub fn earlier_update_log(&self) -> PathBuf {
-        self.home.join("logs").join("deploy.log")
     }
 
     /// Where an update copies the database before it installs, when backups go nowhere.
@@ -725,7 +715,7 @@ impl Layout {
     /// A resident session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace tools',
     /// its approvals' and its keeper's, at fixed names, so the server back from a restart opens them again where the
     /// session reaches them. Named after its seat, `session-<agent>-<channel>-<thread, or 0>` (each agent's session in a
-    /// place apart; those kept before were `session-<channel>-<thread, or 0>`, see `keeper::seat_named`).
+    /// place apart; see `keeper::seat_named`).
     pub fn session_sockets(&self, seat: Seat) -> PathBuf {
         self.request_sockets().join(format!("session-{}-{}", seat.agent, place_name(seat.place)))
     }
@@ -895,9 +885,7 @@ pub(crate) mod tests {
             (layout.environment(), h("env")),
             (layout.command_socket(), h("run/polybius.sock")),
             (layout.update_record(), h("update.json")),
-            (layout.earlier_update_record(), h("deploy.json")),
             (layout.update_log(), h("logs/update.log")),
-            (layout.earlier_update_log(), h("logs/deploy.log")),
             (layout.database_copies(), w("backups")),
             (layout.terminals(), h("terminals")),
             (layout.models(), h("models")),
@@ -1094,7 +1082,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&former).unwrap();
         std::fs::write(former.join("polybius.db"), b"").unwrap();
         let refused = Layout::found_with(former.clone(), home.clone()).unwrap_err();
-        assert!(refused.contains("polybius.db") && refused.contains("does not read it"), "{refused}");
+        assert!(refused.contains("polybius.db") && refused.contains("does not read"), "{refused}");
         assert_eq!(std::fs::read_dir(&former).unwrap().count(), 1);
         // (A folder of that name beside a record is nothing to it.)
         std::fs::create_dir_all(recorded.join("polybius.db")).unwrap();

@@ -816,8 +816,7 @@ mod tests {
     fn steps_in_words() {
         let read = step("Read", &json!({ "file_path": "/workspace/polybius/crates/server/src/work.rs" }));
         assert_eq!(read, "Reading polybius/crates/server/src/work.rs");
-        let run =
-            step("Bash", &json!({ "command": "nice -n 19 cargo test --manifest-path /workspace/polybius/Cargo.toml" }));
+        let run = step("Bash", &json!({ "command": "nice -n 19 cargo test --manifest-path /workspace/polybius/Cargo.toml" }));
         assert_eq!(run, "Running cargo test --manifest-path polybius/Cargo.toml");
         let run = step("Bash", &json!({ "command": "cd /workspace/polybius && nice -n 19 cargo test -q" }));
         assert_eq!(run, "Running cargo test -q");
@@ -1008,7 +1007,7 @@ mod tests {
     async fn what_a_session_read_never_goes_back() {
         let folder = std::env::temp_dir().join(format!("polybius-keep-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let db = crate::db::Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
+        let db = crate::db::Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
         let place = (3, Some(4));
         keep(&db, place, 7, "one", 10, 100).await;
         keep(&db, place, 7, "one", 8, 90).await;

@@ -526,7 +526,9 @@ pub(crate) mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-roles-migration-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("polybius.db").to_string_lossy().into_owned();
+        let layout = crate::layout::Layout::within(&folder);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let path = layout.database().to_string_lossy().into_owned();
         {
             // One admin (Ada), Bo who may deploy and manages #design (which Ada left), Cy who made #plans (no manager),
             // an archived channel, a direct conversation, and the watchers kept in a setting.
@@ -550,7 +552,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         // (Opened as the server opens it: migrated, adopted into the installation's accounts, settled.)
-        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
+        let state = crate::open_workspace(layout).await.unwrap();
         let db = state.db.clone();
         let users = all_users(&db).await.unwrap();
         let roles: Vec<Role> = users.iter().map(|u| u.role).collect();

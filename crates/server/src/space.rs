@@ -20,8 +20,7 @@ use crate::{
 /// The setting that holds the version of the workspace's icon.
 const ICON_SETTING: &str = "space_icon";
 
-/// The workspace's name until an admin sets one, unless `POLYBIUS_WORKSPACE_NAME` (or, as it was first called,
-/// `POLYBIUS_SPACE_NAME`) says otherwise.
+/// The workspace's name until an admin sets one, unless `POLYBIUS_WORKSPACE_NAME` says otherwise.
 const DEFAULT_NAME: &str = "Polybius";
 
 /// A name: trimmed, 1 to `max` characters, no control characters.
@@ -38,7 +37,6 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     let name = match setting(db, "space_name").await? {
         Some(name) => name,
         None => std::env::var("POLYBIUS_WORKSPACE_NAME")
-            .or_else(|_| std::env::var("POLYBIUS_SPACE_NAME"))
             .ok()
             .and_then(|n| clean_name(&n, 64, words("A workspace's name")).ok())
             .unwrap_or_else(|| DEFAULT_NAME.to_owned()),
@@ -205,7 +203,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-fonts-unused-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let db = Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
+        let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
         {
             let conn = db.conn().await;
             conn.execute(

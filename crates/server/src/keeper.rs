@@ -610,13 +610,9 @@ pub async fn end_left(sockets: &Path) -> usize {
     for entry in entries.flatten() {
         let socket = entry.path().join(SOCKET);
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some((agent, place)) = name.strip_prefix("session-").and_then(seat_named) else { continue };
-        // (A session the server took back is its own again: the agent's there, or, in a folder named before seats, any.)
-        let live = match agent {
-            Some(agent) => crate::resident::is_live(crate::jobs::Seat::new(place, agent)),
-            None => crate::resident::live_seats().iter().any(|seat| seat.place == place),
-        };
-        if !socket.exists() || live {
+        let Some(seat) = name.strip_prefix("session-").and_then(seat_named) else { continue };
+        // (A session the server took back is its own again.)
+        if !socket.exists() || crate::resident::is_live(seat) {
             continue;
         }
         if end_at(&socket).await {
@@ -663,14 +659,11 @@ fn keeps_for(cmdline: &[u8], sockets: &Path) -> bool {
 }
 
 /// The seat a session's folder of sockets is named after (`<agent>-<channel>-<thread or 0>`, see
-/// `Layout::session_sockets`): its agent and its place; no agent in a folder named before seats (`<channel>-<thread or
-/// 0>`).
-fn seat_named(name: &str) -> Option<(Option<polybius_protocol::Id>, crate::jobs::Place)> {
+/// `Layout::session_sockets`).
+fn seat_named(name: &str) -> Option<crate::jobs::Seat> {
     let numbers: Vec<polybius_protocol::Id> = name.split('-').map(str::parse).collect::<Result<_, _>>().ok()?;
-    let place = |channel: polybius_protocol::Id, thread: polybius_protocol::Id| (channel, (thread != 0).then_some(thread));
     match numbers[..] {
-        [agent, channel, thread] => Some((Some(agent), place(channel, thread))),
-        [channel, thread] => Some((None, place(channel, thread))),
+        [agent, channel, thread] => Some(crate::jobs::Seat::new((channel, (thread != 0).then_some(thread)), agent)),
         _ => None,
     }
 }
@@ -695,17 +688,16 @@ mod tests {
 
     #[test]
     fn a_folder_of_sockets_names_its_seat() {
-        assert_eq!(seat_named("7-120-0"), Some((Some(7), (120, None))));
-        assert_eq!(seat_named("7-120-45"), Some((Some(7), (120, Some(45)))));
-        // (Named before seats: the place alone.)
-        assert_eq!(seat_named("120-45"), Some((None, (120, Some(45)))));
-        for other in ["", "120", "a-120-0", "1-2-3-4", "7-120-"] {
+        use crate::jobs::Seat;
+        assert_eq!(seat_named("7-120-0"), Some(Seat::new((120, None), 7)));
+        assert_eq!(seat_named("7-120-45"), Some(Seat::new((120, Some(45)), 7)));
+        for other in ["", "120", "120-45", "a-120-0", "1-2-3-4", "7-120-"] {
             assert_eq!(seat_named(other), None, "{other:?}");
         }
         let layout = crate::layout::Layout::within("/data");
-        let sockets = layout.session_sockets(crate::jobs::Seat::new((120, Some(45)), 7));
+        let sockets = layout.session_sockets(Seat::new((120, Some(45)), 7));
         let name = sockets.file_name().unwrap().to_str().unwrap();
-        assert_eq!(seat_named(name.strip_prefix("session-").unwrap()), Some((Some(7), (120, Some(45)))));
+        assert_eq!(seat_named(name.strip_prefix("session-").unwrap()), Some(Seat::new((120, Some(45)), 7)));
     }
 
     /// A keeper for `script` (a shell's), in this process, on a socket in `folder`.

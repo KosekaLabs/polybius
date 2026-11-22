@@ -1279,56 +1279,6 @@ async fn asked_for_earlier(state: &AppState, copy: &Copy) -> Option<User> {
     crate::auth::user_by_id(&state.db, id).await.ok().flatten()
 }
 
-/// Names by their channel (see `asked_for_key`), at the start, what earlier versions noted by a copy's path in the
-/// legacy data folder: `agent_copy_for:agent/work/<copy>` and `agent_copy_for:agent-sessions-work/<channel>-<thread>/<copy>`
-/// (a copy named after its channel's repository, or its number, or the channel). What names no channel goes.
-pub async fn settle_asked_for(db: &crate::db::Db) {
-    let settled = async {
-        let conn = db.conn().await;
-        let mut found = Vec::new();
-        let mut rows = conn.query("SELECT key, value FROM settings WHERE key LIKE 'agent_copy_for:%/%'", ()).await?;
-        while let Some(row) = rows.next().await? {
-            found.push((row.get::<String>(0)?, row.get::<String>(1)?));
-        }
-        drop(rows);
-        // (A copy is named after its channel's repository; else, should it have none, after the channel itself.)
-        let mut channels = std::collections::HashMap::new();
-        let mut rows = conn.query("SELECT channel_id, name FROM repositories WHERE name IS NOT NULL", ()).await?;
-        while let Some(row) = rows.next().await? {
-            channels.insert(row.get::<String>(1)?, row.get::<Id>(0)?);
-        }
-        drop(rows);
-        let mut rows = conn.query("SELECT id, name FROM channels WHERE kind = 'channel'", ()).await?;
-        while let Some(row) = rows.next().await? {
-            channels.entry(row.get::<String>(1)?).or_insert(row.get::<Id>(0)?);
-        }
-        drop(rows);
-        for (key, value) in found {
-            let path = key.strip_prefix(ASKED_FOR).unwrap_or_default();
-            let parts: Vec<&str> = path.split('/').collect();
-            let (place, name) = match parts.as_slice() {
-                ["agent", "work", name] => (None, *name),
-                ["agent-sessions-work", place, name] => (Some(*place), *name),
-                _ => (None, ""),
-            };
-            let channel = channels.get(name).copied().or_else(|| name.parse::<Id>().ok());
-            if let Some(channel) = channel {
-                let new = match place {
-                    None => format!("{ASKED_FOR}{channel}"),
-                    Some(place) => format!("{ASKED_FOR}{channel}@{place}"),
-                };
-                conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)", (new.as_str(), value.as_str()))
-                    .await?;
-            }
-            conn.execute("DELETE FROM settings WHERE key = ?1", [key.as_str()]).await?;
-        }
-        Ok::<_, crate::error::ApiError>(())
-    };
-    if let Err(e) = settled.await {
-        tracing::warn!("Could not name by their channels for whom the agent's copies work: {e:?}");
-    }
-}
-
 /// Whom the agent's commits are by, for work `asker` asked (`standing`: on its own schedule, in the admin's name):
 /// whoever asked, unless no person did (a scheduled wake-up, or the agent itself).
 fn author_for<'a>(asker: &'a User, me: &User, standing: bool) -> Option<&'a User> {
@@ -4092,24 +4042,6 @@ pub(crate) mod tests {
         (copy.author, copy.asked_for) = (None, None);
         note_asked_for(&state, &copy).await;
         assert!(asked_for_earlier(&state, &copy).await.is_none());
-        // What an earlier version noted by the copy's path is named by its channel at the start.
-        for (key, value) in [
-            ("agent_copy_for:agent/work/noted", "2"),
-            ("agent_copy_for:agent-sessions-work/4-9/noted", "2"),
-            ("agent_copy_for:agent/work/gone", "2"),
-        ] {
-            crate::db::set_setting(&state.db, key, Some(value)).await.unwrap();
-        }
-        settle_asked_for(&state.db).await;
-        assert_eq!(asked_for_earlier(&state, &copy).await.map(|u| u.id), Some(bo.id));
-        let setting = |key: String| {
-            let db = state.db.clone();
-            async move { crate::db::setting(&db, &key).await.unwrap() }
-        };
-        assert_eq!(setting(format!("agent_copy_for:{id}@4-9")).await.as_deref(), Some("2"));
-        for gone in ["agent_copy_for:agent/work/noted", "agent_copy_for:agent/work/gone"] {
-            assert_eq!(setting(gone.to_owned()).await, None);
-        }
         drop((state, repo));
         let _ = std::fs::remove_dir_all(&data);
     }

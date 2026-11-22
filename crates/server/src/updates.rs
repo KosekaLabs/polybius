@@ -1259,7 +1259,7 @@ mod tests {
         let (state, data, users) = people("updates-earlier").await;
         let polybius = crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
         std::fs::create_dir_all(state.git.path_of(polybius.id)).unwrap();
-        std::fs::write(data.join("deploy.log"), "Deploying…\n").unwrap();
+        std::fs::write(state.layout.update_log(), "Updating…\n").unwrap();
         establish(&state).await.unwrap();
         let repo = std::path::absolute(state.git.path_of(polybius.id)).unwrap();
         assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());

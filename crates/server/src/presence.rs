@@ -1443,7 +1443,7 @@ mod tests {
     async fn last_online_is_stored() {
         let folder = std::env::temp_dir().join(format!("polybius-presence-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let db = Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
+        let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
         {
             let conn = db.conn().await;
             conn.execute(

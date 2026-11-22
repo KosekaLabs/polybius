@@ -193,8 +193,13 @@ impl View {
         let layout = given.layout;
         let home = home(layout, given.agent);
         let config = config(layout, &home);
-        let mut view =
-            View { home: home.clone(), config: config.clone(), binds: Vec::new(), masks: given.masks.to_vec(), own: Vec::new() };
+        let mut view = View {
+            home: home.clone(),
+            config: config.clone(),
+            binds: Vec::new(),
+            masks: given.masks.to_vec(),
+            own: Vec::new(),
+        };
         // Each bound, with whether it is its own (attachable).
         let add = |view: &mut View, bind: Bind, own: bool| {
             if own {
@@ -502,10 +507,7 @@ mod tests {
             ("/workspace/engine.data/runs/1.log", at("channels/engine/data/runs/1.log")),
             ("/home/claude/notes.md", at("agents/claude/home/notes.md")),
             ("/home/claude/.claude/CLAUDE.md", at("agents/claude/home/.claude/CLAUDE.md")),
-            (
-                "/home/claude/.claude/projects/-workspace/a.jsonl",
-                at("agents/claude/sessions/4-9/projects/-workspace/a.jsonl"),
-            ),
+            ("/home/claude/.claude/projects/-workspace/a.jsonl", at("agents/claude/sessions/4-9/projects/-workspace/a.jsonl")),
             ("/home/claude/tmp/plot.png", at("agents/claude/home/tmp/plot.png")),
             ("/home/claude/inbox/3/a.png", at("agents/claude/inbox/4-9/3/a.png")),
             ("/run/polybius/build.lock", program("run/build.lock")),
