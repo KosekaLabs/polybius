@@ -247,9 +247,6 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
                 "DELETE FROM members WHERE channel_id = ?1".into(),
                 "DELETE FROM former_members WHERE channel_id = ?1".into(),
                 "DELETE FROM repositories WHERE channel_id = ?1".into(),
-                "DELETE FROM settings WHERE key IN ('agent_schedule_look_' || ?1, 'agent_schedule_thread_' || ?1)
-                    OR (key IN ('home_channel', 'deploy_channel') AND value = CAST(?1 AS TEXT))"
-                    .into(),
                 "DELETE FROM channels WHERE id = ?1".into(),
             ] {
                 conn.execute(&statement, [id]).await?;
@@ -651,8 +648,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        crate::db::set_setting(&state.db, "home_channel", Some(&id.to_string())).await.unwrap();
-        crate::db::set_setting(&state.db, &format!("agent_schedule_thread_{id}"), Some("1")).await.unwrap();
         // The agents' copies of it, and the agent's inbox and sessions there, beside those of the other channel.
         let root = state.layout.root().to_owned();
         let copy = |inside: &str| root.join(inside);
@@ -691,8 +686,6 @@ mod tests {
             assert_eq!(count(&state, table, id).await, 0, "{table}");
         }
         assert!(!state.git.path_of(id).exists());
-        assert_eq!(crate::db::setting(&state.db, "home_channel").await.unwrap(), None);
-        assert_eq!(crate::db::setting(&state.db, &format!("agent_schedule_thread_{id}")).await.unwrap(), None);
         for folder in &gone {
             assert!(!copy(folder).exists(), "{folder}");
         }

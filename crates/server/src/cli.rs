@@ -189,10 +189,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         }
         _ => {}
     }
-    let layout = match Layout::from_folder(data) {
-        Ok(layout) => layout,
-        Err(problem) => bail!("{problem}"),
-    };
+    let layout = Layout::from_folder(data);
     match words.first().map(String::as_str) {
         None | Some("serve") => crate::serve(layout).await,
         Some("restore") => restore(&layout, &words[1..]).await,
@@ -1166,20 +1163,14 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let backup = if given.contains('/') {
         PathBuf::from(given)
     } else {
-        // The backups' folder is the installation's setting (in its accounts; before them, the workspace's: read, then
-        // the database closed before it is replaced), else POLYBIUS_BACKUPS: a database too broken to open is often why
-        // one restores.
+        // The backups' folder is the installation's setting (in its accounts: read, then the database closed before it
+        // is replaced), else POLYBIUS_BACKUPS: a database too broken to open is often why one restores.
         let mut chosen = None;
         if layout.accounts().is_file()
             && let Ok(accounts) =
                 crate::db::Db::open_with(&layout.accounts().to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await
         {
             chosen = backups::folder_in(&accounts).await.ok().flatten();
-        }
-        if chosen.is_none()
-            && let Ok(db) = crate::db::Db::open(&layout.database().to_string_lossy()).await
-        {
-            chosen = backups::folder_in(&db).await.ok().flatten();
         }
         let folder = chosen.or_else(|| {
             let given = std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty())?;
