@@ -52,10 +52,10 @@ fn pulled_down(from: (f64, f64), to: (f64, f64)) -> bool {
     dy > SWIPE_PX && dy > UPRIGHT * dx.abs()
 }
 
-/// Whether a finger put down at height `y` on `el` starts a swipe that opens the search: in the message box's zone while
-/// the box is empty, above its send bar (or above the box's bottom while the bar is away), never on the bar, under it
-/// (where a swipe up sends, prompt.css) nor on the keyboard. (A box with words in it is being written in: a finger
-/// drawn up there moves through them, and never takes them away behind the search.)
+/// Whether a finger put down at height `y` on `el` starts a swipe that opens the search: in the message box's zone
+/// while the box is empty and no keyboard is up, above its send bar (or above the box's bottom while the bar is away),
+/// never on the bar, under it (where a swipe up sends, prompt.css) nor on the keyboard. (A box with words in it is
+/// being written in: a finger drawn up there moves through them, and never takes them away behind the search.)
 fn opens_search(el: &web_sys::Element, y: f64) -> bool {
     let within = |selector: &str| el.closest(selector).ok().flatten();
     let Some(zone) = within(".composer-zone") else { return false };
@@ -68,7 +68,10 @@ fn opens_search(el: &web_sys::Element, y: f64) -> bool {
         .flatten()
         .and_then(|editor| editor.text_content())
         .is_some_and(|text| !text.trim().is_empty());
-    if written {
+    // (Nor while a keyboard is up: the phone's, as the box has the focus, or Polybius's own.)
+    let typing = zone.query_selector(".pbx[data-focus]").ok().flatten().is_some()
+        || el.owner_document().and_then(|d| d.document_element()).is_some_and(|r| r.class_list().contains("own-keyboard-up"));
+    if written || typing {
         return false;
     }
     let edge_of = |selector: &str, edge: fn(&web_sys::DomRect) -> f64| {
