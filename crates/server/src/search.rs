@@ -7,7 +7,7 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use polybius_protocol::{Channel, FoundCommit, FoundFile, Id, RepositoryKind, SearchResults};
+use polybius_protocol::{Channel, FoundCommit, FoundFile, Id, SearchResults};
 use serde::Deserialize;
 
 use crate::{
@@ -62,7 +62,7 @@ pub async fn search(
     if state.git.available().is_ok() {
         let hosted: Vec<&Channel> = places
             .iter()
-            .filter(|c| c.repository.as_ref().is_some_and(|r| r.kind == RepositoryKind::Hosted))
+            .filter(|c| c.repository.is_some())
             .collect();
         let mut listed = Vec::new();
         for channel in hosted {

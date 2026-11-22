@@ -8,8 +8,6 @@
 // serves (an update shows at once, and the "Polybius was updated" pill's Reload is a plain reload); only when the
 // network fails is the last page used. Each page that comes in says which build files are current: the copies of
 // others are let go. Nothing else is kept (the API, the scripts that change in place, uploads).
-// (Named anew when what it kept must go: the first worker kept the app's own marks for ever, under names that do not
-// change, so a new logo never showed.)
 const CACHE = "polybius-app-2"
 const BUILT = /-[0-9a-f]{8,16}(_bg)?\.(js|wasm|css)$/
 const KEPT = /^\/(fonts|icons\/solar)\//
@@ -18,15 +16,7 @@ const KEPT = /^\/(fonts|icons\/solar)\//
 const FRESH = /^\/icons\/[^/]+$/
 
 self.addEventListener("install", () => self.skipWaiting())
-self.addEventListener("activate", (event) =>
-	event.waitUntil(
-		(async () => {
-			// (The caches of earlier versions of this worker, if any had another name.)
-			for (const name of await caches.keys()) if (name !== CACHE) await caches.delete(name)
-			await self.clients.claim()
-		})()
-	)
-)
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()))
 
 self.addEventListener("fetch", (event) => {
 	const request = event.request

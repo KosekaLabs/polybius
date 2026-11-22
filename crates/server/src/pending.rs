@@ -25,7 +25,7 @@ pub struct Pending {
     pub message: Id,
     pub place: Place,
     pub asker: Id,
-    /// The agent's account (0, from a version rolled back to: the workspace's first agent).
+    /// The agent's account.
     pub agent: Id,
     pub at: i64,
 }
@@ -56,13 +56,12 @@ pub async fn accept(db: &Db, message: Id, place: Place, asker: Id, agent: Id) {
     }
 }
 
-/// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped). (One kept by a version rolled
-/// back to, for no agent, goes too.)
+/// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped).
 pub async fn answered(db: &Db, agent: Id, messages: &[Id]) {
     let conn = db.conn().await;
     for message in messages {
         let forgotten =
-            conn.execute("DELETE FROM agent_pending WHERE message_id = ?1 AND agent_id IN (?2, 0)", (*message, agent)).await;
+            conn.execute("DELETE FROM agent_pending WHERE message_id = ?1 AND agent_id = ?2", (*message, agent)).await;
         if let Err(e) = forgotten {
             tracing::error!("Could not forget the request of message {message} to the agent: {e}");
         }

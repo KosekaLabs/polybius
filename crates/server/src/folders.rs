@@ -49,8 +49,6 @@ const MAX_TEXT: usize = 50 * 1024 * 1024;
 const QUIET: Duration = Duration::from_secs(30);
 /// The hidden file that keeps a folder with nothing else in it.
 const KEEP: &str = ".keep";
-/// The ref that says a conversation's old folder was brought into its repository (so it never comes in twice).
-const BROUGHT_IN: &str = "refs/polybius/folder";
 
 #[derive(Deserialize)]
 pub struct PathQuery {
@@ -589,7 +587,7 @@ pub async fn save_note(
         }
         match (&current, &form.base_version) {
             (None, _) => return Err(ApiError::NotFound(words("{path} does not exist (any more).").with("path", path))),
-            // A save says which version it changes (a page from before versions sends none).
+            // A save says which version it changes: one that says none is refused.
             (Some(_), None) => {
                 return Err(ApiError::Conflict(
                     "This file changed since you opened it: reload it to see its latest version.".into(),
@@ -925,24 +923,7 @@ pub async fn set_icon(
     .await
 }
 
-/// The files of the project folders made before every conversation was a repository (`folders/{id}/`), brought into
-/// the conversation's repository, once, as one commit on its main branch, by Polybius; the folder is then set aside in
-/// `folders/.migrated/`. One conversation's trouble is told in the log and leaves its folder for the next start.
-pub async fn bring_in_folders(state: &AppState) {
-    if state.git.available().is_err() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(state.layout.folders()) else { return };
-    let ids: Vec<Id> =
-        entries.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
-    for id in ids {
-        if let Err(e) = bring_in(state, id).await {
-            tracing::error!("The folder of conversation {id} could not be brought into its repository: {e:?}");
-        }
-    }
-}
-
-/// A file's path in the old folder, as the repository may hold it: each name made valid (characters some systems
+/// A file's path in a folder brought in, as the repository may hold it: each name made valid (characters some systems
 /// refuse, and spaces at its ends, replaced; a leading dot kept out); none if a name cannot be made so.
 fn repository_path(relative: &str) -> Option<String> {
     let names: Option<Vec<String>> = relative
@@ -957,75 +938,7 @@ fn repository_path(relative: &str) -> Option<String> {
     names.map(|n| n.join("/")).filter(|p| p.len() <= 500)
 }
 
-async fn bring_in(state: &AppState, id: Id) -> ApiResult<()> {
-    let folder = state.layout.folders().join(id.to_string());
-    if crate::chat::channel_by_id(&state.db, id).await?.is_none() {
-        return Ok(());
-    }
-    crate::repos::establish(state, id).await?;
-    let repo = state.git.path_of(id);
-    let _lock = locked(state, id).await?;
-    let done = state.git.run(&repo, &["rev-parse", "--verify", "--quiet", BROUGHT_IN], None, 1024).await?;
-    if !done.ok {
-        let (files, folders) = tokio::task::spawn_blocking({
-            let folder = folder.clone();
-            move || walk_folder(&folder, true)
-        })
-        .await
-        .map_err(|_| ApiError::Internal)?
-        .map_err(|e| internal("read a project folder", &e))?;
-        let (branch, tip) = main_branch(&state.git, &repo).await?;
-        let tracked: HashSet<String> = items(&state.git, &repo, tip.as_deref()).await?.into_keys().collect();
-        // A path the repository has (or a file where one of its folders would be, or the reverse): the whole folder
-        // comes in under a folder of its own, beside what is there.
-        let clash = files.iter().map(|(p, _)| p).chain(&folders).any(|path| {
-            tracked.contains(path)
-                || folders_of(path).any(|f| tracked.contains(f))
-                || tracked.iter().any(|t| t.starts_with(&format!("{path}/")))
-        });
-        let place = |path: &str| {
-            if clash { format!("From the folder/{path}") } else { path.to_owned() }
-        };
-        let empty = state.git.write_blob(&repo, Vec::new()).await?;
-        let mut added_paths = Vec::new();
-        let mut objects = Vec::new();
-        for (path, full) in &files {
-            objects.push(state.git.write_blob_from(&repo, full).await?);
-            added_paths.push(place(path));
-        }
-        for path in &folders {
-            objects.push(empty.clone());
-            added_paths.push(place(&format!("{path}/{KEEP}")));
-        }
-        let added: Vec<(String, String, &String)> =
-            objects.into_iter().zip(&added_paths).map(|(object, path)| ("100644".to_owned(), object, path)).collect();
-        let host = state.public_origin.split_once("://").map_or(state.public_origin.as_str(), |(_, rest)| rest);
-        let host = host.split([':', '/']).next().filter(|h| !h.is_empty()).unwrap_or("polybius");
-        let identity = Identity { name: "Polybius".into(), address: format!("polybius@{host}") };
-        let message = "Bring in the conversation's folder";
-        let commit = make_commit(&state.git, &repo, tip.as_deref(), &[], &added, message, &identity).await?;
-        // The branch and the mark that it is done move together, or not at all.
-        if let Some(commit) = commit {
-            // (No branch yet: git's zero id, as long as its others, says it must not exist.)
-            let old = tip.clone().unwrap_or_else(|| "0".repeat(commit.len()));
-            let transaction = format!("start\nupdate {branch} {commit} {old}\ncreate {BROUGHT_IN} {commit}\nprepare\ncommit\n");
-            let moved = state
-                .git
-                .run_as(&repo, &["update-ref", "--stdin"], Some(transaction.into_bytes()), 1024, Some(&identity))
-                .await?;
-            if !moved.ok {
-                tracing::error!("git update-ref failed: {}", moved.stderr);
-                return Err(ApiError::Internal);
-            }
-        }
-        tracing::info!("The folder of conversation {id} is now in its repository ({} files).", files.len());
-    }
-    let aside = state.layout.folders().join(".migrated");
-    std::fs::create_dir_all(&aside).map_err(|e| internal("make the folder of migrated folders", &e))?;
-    std::fs::rename(&folder, aside.join(id.to_string())).map_err(|e| internal("set a migrated folder aside", &e))
-}
-
-/// The files of an old folder (each path in the repository, and where the file is) and its folders holding nothing.
+/// The files of a folder (each path in the repository, and where the file is) and its folders holding nothing.
 type Walked = (Vec<(String, PathBuf)>, Vec<String>);
 
 /// The files of a folder on the server (`polybius import` of a project that is not a git repository; hidden ones left
@@ -1035,7 +948,7 @@ pub async fn bring_in_files(state: &AppState, id: Id, folder: &FsPath, who: &Use
     let repo = state.git.path_of(id);
     let (files, folders) = tokio::task::spawn_blocking({
         let folder = folder.to_path_buf();
-        move || walk_folder(&folder, false)
+        move || walk_folder(&folder)
     })
     .await
     .map_err(|_| ApiError::Internal)?
@@ -1086,13 +999,12 @@ pub async fn bring_in_files(state: &AppState, id: Id, folder: &FsPath, who: &Use
     Ok(files.len())
 }
 
-/// Every file under a folder, with its path made fit for the repository, and the folders holding nothing; links are not
-/// followed, and what cannot come in is told in the log (it stays in the folder set aside).
-fn walk_folder(root: &FsPath, hidden: bool) -> std::io::Result<Walked> {
+/// Every file under a folder (hidden ones left out), with its path made fit for the repository, and the folders holding
+/// nothing; links are not followed, and what cannot come in is told in the log.
+fn walk_folder(root: &FsPath) -> std::io::Result<Walked> {
     fn visit(
         root: &FsPath,
         dir: &FsPath,
-        hidden: bool,
         files: &mut Vec<(String, PathBuf)>,
         folders: &mut Vec<String>,
     ) -> std::io::Result<()> {
@@ -1101,7 +1013,7 @@ fn walk_folder(root: &FsPath, hidden: bool) -> std::io::Result<Walked> {
             let path = child.path();
             let name = child.file_name().to_string_lossy().into_owned();
             let kind = std::fs::symlink_metadata(&path)?.file_type();
-            if name.ends_with(".part") || (!hidden && name.starts_with('.')) {
+            if name.ends_with(".part") || name.starts_with('.') {
                 continue;
             }
             let relative = path.strip_prefix(root).unwrap_or(&path);
@@ -1110,7 +1022,7 @@ fn walk_folder(root: &FsPath, hidden: bool) -> std::io::Result<Walked> {
                 tracing::warn!("Not brought in (a link): {}", path.display());
             } else if kind.is_dir() {
                 held += 1;
-                visit(root, &path, hidden, files, folders)?;
+                visit(root, &path, files, folders)?;
             } else if kind.is_file() {
                 match repository_path(&slashed) {
                     Some(fit) => {
@@ -1131,7 +1043,7 @@ fn walk_folder(root: &FsPath, hidden: bool) -> std::io::Result<Walked> {
         Ok(())
     }
     let (mut files, mut folders) = (Vec::new(), Vec::new());
-    visit(root, root, hidden, &mut files, &mut folders)?;
+    visit(root, root, &mut files, &mut folders)?;
     files.sort();
     files.dedup_by(|a, b| a.0 == b.0);
     folders.sort();

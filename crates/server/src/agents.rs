@@ -441,13 +441,10 @@ async fn setup_of(state: &AppState, agent: &User) -> ApiResult<Json<AgentSetup>>
     setup(state, agent).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
 
-/// The agent `id` (or the workspace's first agent, for the routes from before several agents: `id` none), for a head.
-async fn for_head(state: &AppState, me: &User, id: Option<Id>) -> ApiResult<User> {
+/// The agent `id`, for a head.
+async fn for_head(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
-    match id {
-        Some(id) => agent_by_id(state, id).await,
-        None => first(state).await.ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into())),
-    }
+    agent_by_id(state, id).await
 }
 
 /// The agent's Claude Code program, for signing it in and out (an admin: its account is the server's), with the
@@ -461,61 +458,16 @@ async fn claude_bin(state: &AppState, me: &User, agent: &User) -> ApiResult<(Str
     }
 }
 
-/// The agent a sign-in route names: `id`, or the workspace's first agent (`id` none).
-async fn signing(state: &AppState, id: Option<Id>) -> ApiResult<User> {
-    match id {
-        Some(id) => agent_by_id(state, id).await,
-        None => first(state).await.ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into())),
-    }
-}
-
-/// Starts signing the agent in to its own Claude account; answers Claude's page.
-async fn start_sign_in(state: &AppState, me: &User, id: Option<Id>) -> ApiResult<Json<AgentSignIn>> {
-    let agent = signing(state, id).await?;
-    let (bin, own) = claude_bin(state, me, &agent).await?;
-    let url = crate::work::start_sign_in(&bin, &own.layout, &agent).await.map_err(|e| ApiError::Conflict(e.into()))?;
-    Ok(Json(AgentSignIn { url }))
-}
-
-/// Finishes it with the code from Claude's page.
-async fn finish_sign_in(state: &AppState, me: &User, id: Option<Id>, code: &str) -> ApiResult<Json<AgentSetup>> {
-    let agent = signing(state, id).await?;
-    let (bin, own) = claude_bin(state, me, &agent).await?;
-    crate::work::finish_sign_in(&bin, &own.layout, &agent, code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
-    tracing::info!("{} signed {} in to Claude", me.username, agent.username);
-    setup_of(state, &agent).await
-}
-
-/// Signs the agent out of its Claude account.
-async fn sign_agent_out(state: &AppState, me: &User, id: Option<Id>) -> ApiResult<Json<AgentSetup>> {
-    let agent = signing(state, id).await?;
-    let (bin, own) = claude_bin(state, me, &agent).await?;
-    crate::work::sign_out(&bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
-    tracing::info!("{} signed {} out of Claude", me.username, agent.username);
-    setup_of(state, &agent).await
-}
-
-/// `POST /api/agent/sign-in`: starts signing the workspace's first agent in to Claude; answers Claude's page.
-pub async fn sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSignIn>> {
-    start_sign_in(&state, &me, None).await
-}
-
 /// `POST /api/agents/{id}/sign-in`: starts signing an agent in to its own Claude account; answers Claude's page.
 pub async fn sign_in_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSignIn>> {
-    start_sign_in(&state, &me, Some(id)).await
-}
-
-/// `POST /api/agent/sign-in/code`: finishes it with the code from Claude's page.
-pub async fn sign_in_code(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Json(form): Json<AgentCode>,
-) -> ApiResult<Json<AgentSetup>> {
-    finish_sign_in(&state, &me, None, &form.code).await
+    let agent = agent_by_id(&state, id).await?;
+    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    let url = crate::work::start_sign_in(&bin, &own.layout, &agent).await.map_err(|e| ApiError::Conflict(e.into()))?;
+    Ok(Json(AgentSignIn { url }))
 }
 
 /// `POST /api/agents/{id}/sign-in/code`: finishes an agent's sign-in with the code from Claude's page.
@@ -525,15 +477,11 @@ pub async fn sign_in_agent_code(
     Path(id): Path<Id>,
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
-    finish_sign_in(&state, &me, Some(id), &form.code).await
-}
-
-/// `DELETE /api/agent/sign-in`: gives up a sign-in under way.
-pub async fn cancel_sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<()> {
-    let agent = signing(&state, None).await?;
-    claude_bin(&state, &me, &agent).await?;
-    crate::work::cancel_sign_in(agent.id).await;
-    Ok(())
+    let agent = agent_by_id(&state, id).await?;
+    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    crate::work::finish_sign_in(&bin, &own.layout, &agent, &form.code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
+    tracing::info!("{} signed {} in to Claude", me.username, agent.username);
+    setup_of(&state, &agent).await
 }
 
 /// `DELETE /api/agents/{id}/sign-in`: gives up an agent's sign-in under way.
@@ -542,15 +490,10 @@ pub async fn cancel_agent_sign_in(
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<()> {
-    let agent = signing(&state, Some(id)).await?;
+    let agent = agent_by_id(&state, id).await?;
     claude_bin(&state, &me, &agent).await?;
     crate::work::cancel_sign_in(agent.id).await;
     Ok(())
-}
-
-/// `POST /api/agent/sign-out`: signs the workspace's first agent out of Claude.
-pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
-    sign_agent_out(&state, &me, None).await
 }
 
 /// `POST /api/agents/{id}/sign-out`: signs an agent out of its Claude account.
@@ -559,7 +502,11 @@ pub async fn sign_out_agent(
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
-    sign_agent_out(&state, &me, Some(id)).await
+    let agent = agent_by_id(&state, id).await?;
+    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    crate::work::sign_out(&bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
+    tracing::info!("{} signed {} out of Claude", me.username, agent.username);
+    setup_of(&state, &agent).await
 }
 
 /// Sets the agent `agent`'s model, effort and permission mode, each if given (empty: back to the default), in its
@@ -692,41 +639,25 @@ async fn edit_agent(state: &AppState, agent: &User, form: &EditAgent) -> ApiResu
     setup_of(state, agent).await
 }
 
-/// `GET /api/agent`: the workspace's first agent, as a head sees it.
-pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, None).await?;
-    setup_of(&state, &agent).await
-}
-
 /// `GET /api/agents/{id}/setup`: an agent, as a head sees it.
 pub async fn view_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, Some(id)).await?;
+    let agent = for_head(&state, &me, id).await?;
     setup_of(&state, &agent).await
 }
 
-/// `PUT /api/agent`: a head chooses the workspace's first agent's harness, its model, how hard it thinks, what it may
-/// do on its own and who approves what it asks.
-pub async fn edit(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Json(form): Json<EditAgent>,
-) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, None).await?;
-    edit_agent(&state, &agent, &form).await
-}
-
-/// `PUT /api/agents/{id}/setup`: the same, for any agent.
+/// `PUT /api/agents/{id}/setup`: a head chooses an agent's harness, its model, how hard it thinks, what it may do on
+/// its own and who approves what it asks.
 pub async fn edit_setup(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, Some(id)).await?;
+    let agent = for_head(&state, &me, id).await?;
     edit_agent(&state, &agent, &form).await
 }
 
@@ -814,9 +745,9 @@ pub(crate) async fn make(
         // (Its folder first: the agent is never seen without it, as if it were the first agent.)
         crate::db::set_setting(&state.db, &folder_key(id), Some(&folder)).await?;
         crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await?;
-        // Its own choices from the start, never the workspace's settings from before (those are the first agent's), each
-        // filled in, so it can be talked to at once: through Claude, the model and effort the server's configuration
-        // names, else the first model and the default effort; the default permission mode.
+        // Its own choices from the start, each filled in, so it can be talked to at once: through Claude, the model and
+        // effort the server's configuration names, else the first model and the default effort; the default
+        // permission mode.
         let claude = matches!(backend, Backend::ClaudeCode { .. }) && harness.is_none_or(|k| k == Kind::ClaudeCode);
         let (model, effort) = backend.chosen();
         let choice = crate::harness::setting::Choice {
@@ -1282,11 +1213,7 @@ async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bo
         tracing::warn!("No agent to run again the request of message {}: it stays kept", pending.message);
         return;
     }
-    // (Kept by a version rolled back to, for no agent: the workspace's first agent's.)
-    let agent = match pending.agent {
-        0 => first(&state).await,
-        id => agent_by_id(&state, id).await.ok(),
-    };
+    let agent = agent_by_id(&state, pending.agent).await.ok();
     let Some((config, agent)) = (match agent {
         Some(agent) => config_of(&state.db, &agent).await.map(|config| (config, agent)),
         None => None,
@@ -2047,8 +1974,8 @@ mod tests {
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         assert_ne!(mine.copy_of(&general, None), hers.copy_of(&general, None));
         assert_eq!(mine.build_lock(), hers.build_lock(), "one build slot for all");
-        // Its own choices from the start, not the first agent's from before, each filled in so it works at once.
-        crate::db::set_setting(&state.db, "agent_model", Some("claude-fable-5-2")).await.unwrap();
+        // Its own choices from the start, not the first agent's, each filled in so it works at once.
+        crate::harness::setting::change(&state.db, "claude", |c| c.model = Some("claude-fable-5-2".into())).await.unwrap();
         let hers = crate::harness::setting::of(&state.db, Some(aria.id)).await;
         assert_eq!(
             (hers.model.as_deref(), hers.effort.as_deref(), hers.permissions.as_deref()),

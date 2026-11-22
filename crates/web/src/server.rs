@@ -27,10 +27,8 @@ use crate::{
     ui::{Segment, icon, segmented},
 };
 
-/// The stats' height on a computer, as last dragged (kept on this device), and the keys of the docked panels' heights
-/// the view replaced (forgotten).
+/// The stats' height on a computer, as last dragged (kept on this device).
 const STATS_KEY: &str = "polybius-server-stats";
-const OLD_KEYS: [&str; 2] = ["polybius-terminal-height", "polybius-monitor-height"];
 /// The room the terminals always keep below the stats, in pixels, and how far an arrow key moves the line.
 const TERMINAL_ROOM: f64 = 160.0;
 const STEP: f64 = 40.0;
@@ -428,12 +426,10 @@ pub fn ServerView() -> View {
         })
     };
     let state = create_selector(move || link(store));
-    let height = create_signal(storage().and_then(|s| {
-        for key in OLD_KEYS {
-            let _ = s.remove_item(key);
-        }
-        s.get_item(STATS_KEY).ok().flatten()?.parse::<f64>().ok().filter(|h| h.is_finite() && *h >= 0.0)
-    }));
+    let height = create_signal(
+        storage()
+            .and_then(|s| s.get_item(STATS_KEY).ok().flatten()?.parse::<f64>().ok().filter(|h| h.is_finite() && *h >= 0.0)),
+    );
     let class = move || {
         let layout = match (watching.get(), terminal.get()) {
             (true, true) => "both",

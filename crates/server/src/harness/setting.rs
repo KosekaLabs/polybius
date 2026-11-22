@@ -1,9 +1,8 @@
 //! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through, its model's provider
 //! (none: the harness's own sign-in, the Claude account Claude Code is signed in with), the model, the effort, and what
 //! it may do on its own (its permission mode). Kept for each agent in the workspace's settings (`agent_harness_<id>`,
-//! as JSON). Until a head changes one, the workspace's settings from before, for its one agent (`agent_model`,
-//! `agent_effort`, `agent_permissions`), are its values: nothing changes for an agent set up before. Only Claude Code
-//! can be chosen yet; OpenCode is coming (see `opencode`).
+//! as JSON); until a head chooses, the defaults. Only Claude Code can be chosen yet; OpenCode is coming (see
+//! `opencode`).
 
 use polybius_protocol::Id;
 use serde::{Deserialize, Serialize};
@@ -50,30 +49,13 @@ fn key(agent: Id) -> String {
     format!("agent_harness_{agent}")
 }
 
-/// The settings from before, for the workspace's one agent: its values until its own are kept.
-async fn before(db: &crate::db::Db) -> Choice {
-    let setting = |key: &'static str| async move { crate::db::setting(db, key).await.ok().flatten() };
-    Choice {
-        harness: None,
-        provider: None,
-        model: setting("agent_model").await,
-        effort: setting("agent_effort").await,
-        permissions: setting("agent_permissions").await,
-    }
-    .tidy()
-}
-
-/// The agent `agent`'s harness and how it runs (the settings from before, until its own are kept; those if it has no
-/// account yet).
+/// The agent `agent`'s harness and how it runs (the defaults, until its own are kept, or if it has no account yet).
 pub async fn of(db: &crate::db::Db, agent: Option<Id>) -> Choice {
     let kept = match agent {
         Some(agent) => crate::db::setting(db, &key(agent)).await.ok().flatten(),
         None => None,
     };
-    match kept.and_then(|json| serde_json::from_str::<Choice>(&json).ok()) {
-        Some(choice) => choice.tidy(),
-        None => before(db).await,
-    }
+    kept.and_then(|json| serde_json::from_str::<Choice>(&json).ok()).map(Choice::tidy).unwrap_or_default()
 }
 
 /// The account of the agent with the handle `username`, if it has joined the workspace.
@@ -87,7 +69,7 @@ pub async fn of_agent(db: &crate::db::Db, username: &str) -> Choice {
     of(db, agent_id(db, username).await).await
 }
 
-/// Keeps the agent `agent`'s harness and how it runs (from then on, the settings from before no longer count for it).
+/// Keeps the agent `agent`'s harness and how it runs.
 pub async fn keep(db: &crate::db::Db, agent: Id, choice: Choice) -> crate::error::ApiResult<()> {
     let json = serde_json::to_string(&choice.tidy()).map_err(|_| crate::error::ApiError::Internal)?;
     crate::db::set_setting(db, &key(agent), Some(&json)).await
@@ -109,7 +91,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn an_agent_keeps_the_settings_from_before_until_it_has_its_own() {
+    async fn an_agent_has_the_defaults_until_it_has_its_own() {
         let (state, data, users) = crate::agent_tools::tests::workspace("harness-setting").await;
         let db = &state.db;
         let claude = &users[3];
@@ -117,26 +99,23 @@ mod tests {
         // Nothing kept: the defaults.
         assert_eq!(of(db, Some(claude.id)).await, Choice::default());
         assert_eq!(of(db, Some(claude.id)).await.kind(), Kind::ClaudeCode);
-        // The workspace's settings from before are its values.
-        crate::db::set_setting(db, "agent_model", Some("claude-fable-5-2")).await.unwrap();
-        crate::db::set_setting(db, "agent_effort", Some(" high ")).await.unwrap();
-        crate::db::set_setting(db, "agent_permissions", Some("auto")).await.unwrap();
-        crate::db::set_setting(db, "agent_approvals", Some("heads")).await.unwrap();
-        let before = Choice {
+        assert_eq!(of_agent(db, "claude").await, Choice::default());
+        // An agent with no account yet, too.
+        assert_eq!(of(db, None).await, Choice::default());
+        // Its own, as kept (each field trimmed).
+        let chosen = Choice {
             model: Some("claude-fable-5-2".into()),
-            effort: Some("high".into()),
+            effort: Some(" high ".into()),
             permissions: Some("auto".into()),
             ..Choice::default()
         };
-        assert_eq!(of(db, Some(claude.id)).await, before);
-        assert_eq!(of_agent(db, "claude").await, before);
-        // An agent with no account yet, too.
-        assert_eq!(of(db, None).await, before);
-        // A change keeps its own, from what it was: the settings from before no longer count for it.
+        keep(db, claude.id, chosen.clone()).await.unwrap();
+        let kept = Choice { effort: Some("high".into()), ..chosen };
+        assert_eq!(of(db, Some(claude.id)).await, kept);
+        // A change keeps the rest as it was.
         change(db, "claude", |choice| choice.model = Some("claude-opus-5-5".into())).await.unwrap();
-        crate::db::set_setting(db, "agent_effort", Some("low")).await.unwrap();
         let own = of(db, Some(claude.id)).await;
-        assert_eq!(own, Choice { model: Some("claude-opus-5-5".into()), ..before.clone() });
+        assert_eq!(own, Choice { model: Some("claude-opus-5-5".into()), ..kept.clone() });
         let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
         assert_eq!(kept, r#"{"model":"claude-opus-5-5","effort":"high","permissions":"auto"}"#);
         // Back to a default: empty.

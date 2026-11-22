@@ -385,7 +385,7 @@ pub fn short_command(command: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use polybius_protocol::{ChannelKind, Repository, RepositoryKind};
+    use polybius_protocol::{ChannelKind, Repository};
 
     use super::*;
 
@@ -395,7 +395,7 @@ mod tests {
         }))
         .unwrap();
         channel.kind = ChannelKind::Channel;
-        channel.repository = Some(Repository { kind: RepositoryKind::Hosted, name: slug.into(), remote: None });
+        channel.repository = Some(Repository { name: slug.into() });
         channel
     }
 

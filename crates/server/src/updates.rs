@@ -18,10 +18,6 @@
 //! Who updates: people only from a terminal on the server (`polybius update apply`, `polybius rollback`: no button in
 //! the app, 2026-11-22); an agent an admin lets (`may_update`), only when someone with a terminal on the server
 //! asks it (`agent_tools::update`). Only an admin changes the source, and decides which agents may (see `access`).
-//!
-//! A workspace that deployed itself from one of its channels before (as Polybius once did) goes on as it did: at the
-//! first start without a source, that channel's repository (`deploy_channel`, else the channel named polybius, once it
-//! was deployed from) becomes the source, and its branch (`deploy_branch`, else `dev`) what is followed.
 
 use polybius_protocol::words::words;
 use std::{
@@ -39,7 +35,7 @@ use axum::{
     extract::{Path as UrlPath, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
+    EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
     User,
     access::{self, Act, Standing},
 };
@@ -290,62 +286,10 @@ pub async fn follows(state: &AppState) -> ApiResult<Follow> {
     Ok(setting(&state.accounts, FOLLOWS).await?.and_then(|f| Follow::parse(&f)).unwrap_or_else(default_follow))
 }
 
-/// The channel this workspace deployed itself from before, if it did: the one chosen then, else the channel named
-/// polybius, if Polybius was ever deployed here.
-async fn deployed_from(state: &AppState) -> ApiResult<Option<Channel>> {
-    if let Some(id) = setting(&state.accounts, "deploy_channel").await?.and_then(|id| id.parse::<Id>().ok())
-        && let Some(channel) = crate::chat::channel_by_id(&state.db, id).await?
-        && channel.kind == ChannelKind::Channel
-    {
-        return Ok(Some(channel));
-    }
-    if !deploy::ever_updated(&state.layout) && deploy::COMMIT.is_none() {
-        return Ok(None);
-    }
-    let id: Option<Id> = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT id FROM channels WHERE kind = 'channel' AND name = 'polybius' COLLATE NOCASE ORDER BY id LIMIT 1",
-                (),
-            )
-            .await?;
-        match rows.next().await? {
-            Some(row) => Some(row.get(0)?),
-            None => None,
-        }
-    };
-    match id {
-        Some(id) => crate::chat::channel_by_id(&state.db, id).await,
-        None => Ok(None),
-    }
-}
-
-/// Sets the source the first time, kept from then on: the repository of the channel this workspace deployed itself from
-/// before (with what it deployed from it followed), else `POLYBIUS_UPDATE_SOURCE`, else
-/// the project's own repository.
+/// Sets the source the first time, kept from then on: `POLYBIUS_UPDATE_SOURCE`, else the project's own repository.
 pub async fn establish(state: &AppState) -> ApiResult<()> {
     if setting(&state.accounts, SOURCE).await?.is_some_and(|s| !s.is_empty()) {
         return Ok(());
-    }
-    if let Some(channel) = deployed_from(state).await? {
-        let repo = state.git.path_of(channel.id);
-        let repo = std::path::absolute(&repo).unwrap_or(repo);
-        if repo.is_dir() {
-            let branch = setting(&state.accounts, "deploy_branch").await?.and_then(|b| Follow::parse(&b));
-            let follow = branch.unwrap_or_else(|| Follow::Branch("dev".into()));
-            set_setting(&state.accounts, SOURCE, Some(&repo.to_string_lossy())).await?;
-            set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
-            set_setting(&state.accounts, "deploy_channel", None).await?;
-            set_setting(&state.accounts, "deploy_branch", None).await?;
-            tracing::info!(
-                "Polybius follows {} of the repository of #{} ({}), as it deployed itself from it before",
-                follow.name(),
-                channel.name,
-                repo.display()
-            );
-            return Ok(());
-        }
     }
     let given = std::env::var("POLYBIUS_UPDATE_SOURCE").ok().filter(|s| !s.trim().is_empty());
     let first = match given.as_deref().map(checked_source) {
@@ -1253,39 +1197,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_workspace_that_deployed_from_a_channel_follows_it() {
-        // Deployed from the channel named polybius before (its log says so): it follows that channel's repository, on
-        // dev.
-        let (state, data, users) = people("updates-earlier").await;
-        let polybius = crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
-        std::fs::create_dir_all(state.git.path_of(polybius.id)).unwrap();
-        std::fs::write(state.layout.update_log(), "Updating…\n").unwrap();
-        establish(&state).await.unwrap();
-        let repo = std::path::absolute(state.git.path_of(polybius.id)).unwrap();
-        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
-        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
-        // Kept from then on.
-        set_setting(&state.accounts, "deploy_channel", Some("99")).await.unwrap();
-        establish(&state).await.unwrap();
-        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-        // Another channel chosen then, with its branch: it follows those.
-        let (state, data, users) = people("updates-chosen").await;
-        crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
-        let tools = crate::chat::make_channel(&state, &users[0], "tools", "", None, Vec::new()).await.unwrap();
-        std::fs::create_dir_all(state.git.path_of(tools.id)).unwrap();
-        set_setting(&state.accounts, "deploy_channel", Some(&tools.id.to_string())).await.unwrap();
-        set_setting(&state.accounts, "deploy_branch", Some("main")).await.unwrap();
-        let repo = std::path::absolute(state.git.path_of(tools.id)).unwrap();
-        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
-        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("main".into()));
-        assert_eq!(setting(&state.accounts, "deploy_channel").await.unwrap(), None);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-        // Never deployed (a channel named polybius is just a channel): the project's own repository, v1.
-        let (state, data, users) = people("updates-new").await;
-        crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
+    async fn a_new_installation_follows_the_projects_own_repository() {
+        let (state, data, _) = people("updates-new").await;
         assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
         drop(state);

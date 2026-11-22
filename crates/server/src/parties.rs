@@ -35,7 +35,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
                     name: c.shown_name().to_owned(),
                     icon: c.icon.clone(),
                     picture: c.picture,
-                    manages: access::leads(c, user.id),
+                    leads: access::leads(c, user.id),
                 })
                 .collect(),
         })

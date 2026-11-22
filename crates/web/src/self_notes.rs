@@ -458,13 +458,10 @@ struct Backup {
     id: Option<Id>,
     title: String,
     text: String,
-    #[serde(default)]
     files: Vec<Id>,
     /// Files of the note to delete from it.
-    #[serde(default)]
     removed: Vec<Id>,
     /// When the note last changed on the server as it was being written (none for a new note).
-    #[serde(default)]
     base: Option<Timestamp>,
 }
 
@@ -1169,7 +1166,7 @@ mod tests {
         assert_eq!(parse_note("# Groceries"), (Some("Groceries".into()), String::new()));
         assert_eq!(parse_note("  # Indented #\nText"), (Some("Indented".into()), "Text".into()));
         assert_eq!(parse_note("# C# notes"), (Some("C# notes".into()), String::new()));
-        // Notes from before have none: their text is all of them.
+        // A note without a title: its text is all of it.
         assert_eq!(parse_note("Milk\nEggs"), (None, "Milk\nEggs".into()));
         assert_eq!(parse_note("## Smaller\nText"), (None, "## Smaller\nText".into()));
         assert_eq!(parse_note("#hashtag"), (None, "#hashtag".into()));
@@ -1277,11 +1274,10 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_from_before_reads_with_its_defaults() {
-        let old: Backup = serde_json::from_str(r#"{"id":null,"title":"T","text":"x"}"#).unwrap();
+    fn a_backup_reads_back_as_it_was_kept() {
         let empty =
             Backup { id: None, title: "T".into(), text: "x".into(), files: Vec::new(), removed: Vec::new(), base: None };
-        assert_eq!(old, empty);
+        assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&empty).unwrap()).unwrap(), empty);
         let kept =
             Backup { id: Some(4), title: String::new(), text: "y".into(), files: vec![7], removed: vec![3], base: Some(99) };
         assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);

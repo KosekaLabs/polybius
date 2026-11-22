@@ -4,12 +4,10 @@
 //! conversation with that head, which only the two of them see. The agent says something only through its tools;
 //! nothing else is posted, but where its changes went.
 //!
-//! They are kept in the settings (`agent_wake_{agent}`). At the first start with none kept, they come from the per-channel
-//! looks of the releases before (`agent_looks_{agent}`: on if any channel was looked in on, as often as the most frequent),
-//! else from `POLYBIUS_AGENT_WAKE` (minutes, or `on` for every hour), else from the older `POLYBIUS_AGENT_SCHEDULE`
-//! (entries `CHANNEL:MINUTES`: on if any, as often as the most frequent), and from then on the settings rule. A change
-//! applies at once. When each wake-up starts is kept too, so the rhythm goes on across restarts and changes: the next one
-//! comes one interval after the last one started, or soon when that is past.
+//! They are kept in the settings (`agent_wake_{agent}`). At the first start with none kept, the first agent's come from
+//! `POLYBIUS_AGENT_WAKE` (minutes, or `on` for every hour), and from then on the settings rule. A change applies at
+//! once. When each wake-up starts is kept too, so the rhythm goes on across restarts and changes: the next one comes one
+//! interval after the last one started, or soon when that is past.
 
 use polybius_protocol::words::words;
 use std::{
@@ -52,60 +50,25 @@ impl Default for Plan {
     }
 }
 
-/// The per-channel looks of the releases before, as the settings kept them (`agent_looks_{agent}`).
-#[derive(Debug, Deserialize)]
-struct OldPlan {
-    on: bool,
-    looks: Vec<OldLook>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OldLook {
-    channel: Id,
-    minutes: i64,
-}
-
-/// How often a bare entry of the older `POLYBIUS_AGENT_SCHEDULE` looked in on its channel (every 30 minutes).
-const SCHEDULE_MINUTES: i64 = 30;
-
 fn sensible(minutes: i64) -> bool {
     (MIN_WAKE_MINUTES..=MAX_WAKE_MINUTES).contains(&minutes)
 }
 
 impl Plan {
-    /// The wake-ups the per-channel looks of before become: on if any channel was looked in on, as often as the most
-    /// frequent of them.
-    fn from_looks(old: &OldPlan) -> Self {
-        let minutes = old.looks.iter().map(|l| l.minutes).filter(|m| sensible(*m)).min();
-        Self { on: old.on && minutes.is_some(), minutes: minutes.unwrap_or(DEFAULT_WAKE_MINUTES), by: None }
-    }
-
-    /// The wake-ups the environment sets: `POLYBIUS_AGENT_WAKE` (`wake`: minutes, `on` for the usual interval, `off`),
-    /// else `POLYBIUS_AGENT_SCHEDULE` (`schedule`: entries `CHANNEL:MINUTES`, or `CHANNEL` for every 30 minutes,
-    /// separated by commas; the channels no longer matter), on if it names any, as often as the most frequent. None
-    /// when neither says anything usable.
-    fn from_env(wake: Option<&str>, schedule: Option<&str>) -> Option<Self> {
-        if let Some(wake) = wake.map(str::trim) {
-            match wake.to_ascii_lowercase().as_str() {
-                "" | "on" | "yes" | "true" => return Some(Self { on: true, ..Self::default() }),
-                "off" | "no" | "false" | "0" => return Some(Self::default()),
-                number => match number.parse::<i64>() {
-                    Ok(minutes) if sensible(minutes) => return Some(Self { on: true, minutes, by: None }),
-                    _ => tracing::warn!("POLYBIUS_AGENT_WAKE needs from 5 minutes to a week (10080), or on or off"),
-                },
-            }
+    /// The wake-ups the environment sets: `POLYBIUS_AGENT_WAKE` (`wake`: minutes, `on` for the usual interval, `off`).
+    /// None when it says nothing usable.
+    fn from_env(wake: Option<&str>) -> Option<Self> {
+        match wake?.trim().to_ascii_lowercase().as_str() {
+            "" | "on" | "yes" | "true" => Some(Self { on: true, ..Self::default() }),
+            "off" | "no" | "false" | "0" => Some(Self::default()),
+            number => match number.parse::<i64>() {
+                Ok(minutes) if sensible(minutes) => Some(Self { on: true, minutes, by: None }),
+                _ => {
+                    tracing::warn!("POLYBIUS_AGENT_WAKE needs from 5 minutes to a week (10080), or on or off");
+                    None
+                }
+            },
         }
-        let schedule = schedule?;
-        let minutes = schedule
-            .split(',')
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-            .filter_map(|entry| match entry.split_once(':') {
-                Some((_, minutes)) => minutes.trim().parse::<i64>().ok().filter(|m| sensible(*m)),
-                None => Some(SCHEDULE_MINUTES),
-            })
-            .min()?;
-        Some(Self { on: true, minutes, by: None })
     }
 }
 
@@ -150,42 +113,21 @@ async fn works(state: &AppState, agent: Id) -> bool {
     crate::agents::configured_in(&state.db).await.is_some() && crate::agents::agent_by_id(state, agent).await.is_ok()
 }
 
-/// Gives the agent's wake-ups their first value when none is kept yet: from the per-channel looks of before (whose
-/// settings go, the latest look's time kept as the last wake-up's), else from the environment (the workspace's first
+/// Gives the agent's wake-ups their first value when none is kept yet: from the environment (the workspace's first
 /// agent only: the environment is the configuration's, for the agent it sets up), else off. From then on the settings
 /// rule.
 async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
     if let Some(plan) = stored(state, agent).await? {
         return Ok(plan);
     }
-    let old_key = format!("agent_looks_{agent}");
-    let old = crate::db::setting(&state.db, &old_key).await?.and_then(|json| serde_json::from_str::<OldPlan>(&json).ok());
-    let plan = if let Some(old) = old {
-        let plan = Plan::from_looks(&old);
-        let mut latest = None;
-        for look in &old.looks {
-            let look_key = format!("agent_schedule_look_{}", look.channel);
-            let at = crate::db::setting(&state.db, &look_key).await?.and_then(|at| at.parse::<i64>().ok());
-            latest = latest.max(at);
-            crate::db::set_setting(&state.db, &look_key, None).await?;
+    let first = crate::agents::is_first(&state.db, agent).await;
+    let wake = std::env::var("POLYBIUS_AGENT_WAKE").ok().filter(|_| first);
+    let plan = match Plan::from_env(wake.as_deref()) {
+        Some(plan) => {
+            tracing::info!("The agent's wake-ups start from the environment; the settings set them from now on");
+            plan
         }
-        if let Some(at) = latest {
-            crate::db::set_setting(&state.db, &last_key(agent), Some(&at.to_string())).await?;
-        }
-        crate::db::set_setting(&state.db, &old_key, None).await?;
-        tracing::info!("The agent's looks at channels become wake-ups: on {}, every {} minutes", plan.on, plan.minutes);
-        plan
-    } else {
-        let first = crate::agents::is_first(&state.db, agent).await;
-        let wake = std::env::var("POLYBIUS_AGENT_WAKE").ok().filter(|_| first);
-        let schedule = std::env::var("POLYBIUS_AGENT_SCHEDULE").ok().filter(|_| first);
-        match Plan::from_env(wake.as_deref(), schedule.as_deref()) {
-            Some(plan) => {
-                tracing::info!("The agent's wake-ups start from the environment; the settings set them from now on");
-                plan
-            }
-            None => Plan::default(),
-        }
+        None => Plan::default(),
     };
     store(state, agent, &plan).await?;
     Ok(plan)
@@ -275,7 +217,7 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     for cut in crate::under_way::take(&state.db, agent.id, kept_on).await {
         carried = true;
         // (A request kept there runs again by itself, and carries the work on.)
-        if pending.iter().any(|p| p.place == cut.place && (p.agent == agent.id || p.agent == 0)) {
+        if pending.iter().any(|p| p.place == cut.place && p.agent == agent.id) {
             continue;
         }
         let words = carry_on_words(&at, &said, &cut);
@@ -594,36 +536,15 @@ mod tests {
     }
 
     #[test]
-    fn the_looks_at_channels_become_one_wake_up() {
-        let old = |on, looks: &[(Id, i64)]| OldPlan {
-            on,
-            looks: looks.iter().map(|&(channel, minutes)| OldLook { channel, minutes }).collect(),
-        };
-        // On if any channel was looked in on, as often as the most frequent.
-        assert_eq!(Plan::from_looks(&old(true, &[(3, 60), (4, 15), (5, 120)])), Plan { on: true, minutes: 15, by: None });
-        // Off stays off, the interval kept.
-        assert_eq!(Plan::from_looks(&old(false, &[(3, 60)])), Plan { on: false, minutes: 60, by: None });
-        // On with no channel: off.
-        assert_eq!(Plan::from_looks(&old(true, &[])), Plan::default());
-        // A senseless interval is not taken.
-        assert_eq!(Plan::from_looks(&old(true, &[(3, 2), (4, 45)])).minutes, 45);
-    }
-
-    #[test]
     fn the_environment_gives_the_first_wake_ups() {
         let on = |minutes| Some(Plan { on: true, minutes, by: None });
-        assert_eq!(Plan::from_env(Some("45"), None), on(45));
-        assert_eq!(Plan::from_env(Some("on"), None), on(DEFAULT_WAKE_MINUTES));
-        assert_eq!(Plan::from_env(Some(""), None), on(DEFAULT_WAKE_MINUTES));
-        assert_eq!(Plan::from_env(Some("off"), Some("design:15")), Some(Plan::default()));
-        // The older per-channel variable: as often as its most frequent entry, the channels aside.
-        assert_eq!(Plan::from_env(None, Some("design:60, #engine:120, bad:2, engine")), on(30));
-        assert_eq!(Plan::from_env(None, Some("design:60, #engine:120")), on(60));
-        // A senseless value falls back to the older variable, then to nothing.
-        assert_eq!(Plan::from_env(Some("2"), Some("design:90")), on(90));
-        assert_eq!(Plan::from_env(Some("2"), None), None);
-        assert_eq!(Plan::from_env(None, Some("x:1")), None);
-        assert_eq!(Plan::from_env(None, None), None);
+        assert_eq!(Plan::from_env(Some("45")), on(45));
+        assert_eq!(Plan::from_env(Some("on")), on(DEFAULT_WAKE_MINUTES));
+        assert_eq!(Plan::from_env(Some("")), on(DEFAULT_WAKE_MINUTES));
+        assert_eq!(Plan::from_env(Some("off")), Some(Plan::default()));
+        // A senseless value sets nothing.
+        assert_eq!(Plan::from_env(Some("2")), None);
+        assert_eq!(Plan::from_env(None), None);
     }
 
     #[test]
@@ -711,32 +632,6 @@ mod tests {
         crate::agents::remove(&state, ada, &aria, false).await.unwrap();
         let gone = view(State(state.clone()), me(), Path(aria.id)).await;
         assert!(matches!(gone, Err(ApiError::NotFound(_))), "{gone:?}");
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn the_looks_kept_before_are_taken_over_once() {
-        let (state, data, users) = crate::deploy::tests::people("wakeups-old").await;
-        let claude = &users[3];
-        let set = |key: String, value: &str| {
-            let state = state.clone();
-            let value = value.to_owned();
-            async move { crate::db::set_setting(&state.db, &key, Some(&value)).await.unwrap() }
-        };
-        set(
-            format!("agent_looks_{}", claude.id),
-            r#"{"on":true,"looks":[{"channel":7,"minutes":60},{"channel":8,"minutes":20}]}"#,
-        )
-        .await;
-        set("agent_schedule_look_7".into(), "1000").await;
-        set("agent_schedule_look_8".into(), "5000").await;
-        assert_eq!(seed(&state, claude.id).await.unwrap(), Plan { on: true, minutes: 20, by: None });
-        // The latest look is the last wake-up; the old settings are gone.
-        assert_eq!(last_wake(&state, claude.id).await, Some(5000));
-        for key in [format!("agent_looks_{}", claude.id), "agent_schedule_look_7".into(), "agent_schedule_look_8".into()] {
-            assert_eq!(crate::db::setting(&state.db, &key).await.unwrap(), None);
-        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -5,9 +5,9 @@
 //!
 //! The program is in its own folder, `~/.polybius/` (`bin/`, `web/`, `env`, `keys/`, `logs/`, `build/`, `run/`,
 //! `terminals/`: see `program`), and the data in another, `~/polybius/`, each workspace in `workspaces/<workspace>/`
-//! there: its `workspace.db`, `AGENTS.md`, `instructions-history/`, `files/`, `avatars/`, `folders/`, `.removed/`, each
-//! agent's folder in `agents/<agent>/` (`home/`, `sessions/`, `inbox/`, `outgoing/`, `claude-settings.json`) and each
-//! channel's in `channels/<slug>/` (`repository.git`, `data/`, `copies/<agent>`, its resident sessions' own
+//! there: its `workspace.db`, `AGENTS.md`, `instructions-history/`, `files/`, `avatars/`, each agent's folder in
+//! `agents/<agent>/` (`home/`, `sessions/`, `inbox/`, `outgoing/`, `claude-settings.json`) and each channel's in
+//! `channels/<slug>/` (`repository.git`, `data/`, `copies/<agent>`, its resident sessions' own
 //! `copies/<agent>@<channel>-<thread>`, their build cache `copies/<agent>@cache`). The data folder's `layout.json` says
 //! which workspace and which program's folder are its own (see `Recorded`).
 //!
@@ -62,8 +62,7 @@ pub struct Layout {
 }
 
 /// What a data folder says of itself (`layout.json` in it), written once its workspace's database is there (so a data
-/// folder that says so and has no database is never given an empty one: see `guard`). Anything else an earlier
-/// `layout.json` holds is left unread.
+/// folder that says so and has no database is never given an empty one: see `guard`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recorded {
     /// The layout's version (2).
@@ -371,20 +370,9 @@ impl Layout {
         self.data.join(crate::accounts::FILE)
     }
 
-    /// Where the conversations' project folders from before every channel was a repository are kept, each named by its
-    /// channel's id (brought into their repositories at the start, then set aside in `.migrated/`).
-    pub fn folders(&self) -> PathBuf {
-        self.root.join("folders")
-    }
-
     /// Where the channel `id` (its slug `slug`) has its hosted repository: `channels/<slug>/repository.git`.
     pub fn repository(&self, id: Id, slug: &str) -> PathBuf {
         self.channels().join(channel_folder_name(id, slug)).join("repository.git")
-    }
-
-    /// Where repositories that are no longer a channel's are set aside, for an admin of the server to find.
-    pub fn removed(&self) -> PathBuf {
-        self.root.join(".removed")
     }
 
     /// The folder of the channels' own directories (each holds its channel's repository).
@@ -871,10 +859,8 @@ pub(crate) mod tests {
             (layout.database_index(), w("workspace.db-shm")),
             (layout.files(), w("files")),
             (layout.avatars(), w("avatars")),
-            (layout.folders(), w("folders")),
             (layout.repository(7, "design"), w("channels/design/repository.git")),
             (layout.repository(7, ""), w("channels/7/repository.git")),
-            (layout.removed(), w(".removed")),
             (layout.channels(), w("channels")),
             (layout.channel(&design).unwrap(), w("channels/design")),
             (layout.channel_data(&design).unwrap(), w("channels/design/data")),
@@ -1061,13 +1047,6 @@ pub(crate) mod tests {
         let layout = Layout::new(root.join("elsewhere"), &recorded, "atlas", "claude");
         std::fs::create_dir_all(&recorded).unwrap();
         write_record(&recorded, &layout.record()).unwrap();
-        assert_eq!(Layout::found_with(recorded.clone(), home.clone()), Ok(layout.clone()));
-        // A record that says where its workspace moved from, as an earlier version wrote it: read all the same.
-        let earlier = serde_json::json!({
-            "version": 2, "home": root.join("elsewhere"), "workspace": "atlas", "agent": "claude",
-            "moved_from": "/home/ada/polybius-data", "moved_at": 1_794_000_000_000_i64,
-        });
-        std::fs::write(recorded.join(RECORD), serde_json::to_vec_pretty(&earlier).unwrap()).unwrap();
         assert_eq!(Layout::found_with(recorded.clone(), home.clone()), Ok(layout));
         // A data folder with its workspace and no record (restored, say): its one workspace and agent.
         let restored = root.join("restored");

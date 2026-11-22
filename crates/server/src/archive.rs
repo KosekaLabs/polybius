@@ -261,8 +261,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         drop(conn);
         forget_in_access(&state.db, id).await;
         crate::agent_access::forget_channel(state, id).await;
-        // Its repository, with the drafts and icons kept beside it in its folder; its picture; a folder from before
-        // repositories, if one is left.
+        // Its repository, with the drafts and icons kept beside it in its folder; its picture.
         let repository = state.git.path_of(id);
         if repository.exists()
             && let Err(e) = tokio::fs::remove_dir_all(&repository).await
@@ -270,7 +269,6 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
             tracing::error!("The repository of the deleted channel {id} could not be removed: {e}");
         }
         let _ = tokio::fs::remove_file(crate::chat::picture_path(state, id)).await;
-        let _ = tokio::fs::remove_dir_all(state.layout.folders().join(id.to_string())).await;
         channel
     };
     crate::order::take_out(&state.db, id).await;

@@ -8,8 +8,8 @@ use std::{
 };
 
 use polybius_protocol::{
-    ChangeKind, CommitDetail, CommitPage, CommitSummary, FileChange, Id, ImportRepository, Push, RefUpdate, Repository,
-    RepositoryKind, RepositoryView, Tree, TreeEntry, TreeEntryKind,
+    ChangeKind, CommitDetail, CommitPage, CommitSummary, FileChange, Id, ImportRepository, Push, RefUpdate, RepositoryView,
+    Tree, TreeEntry, TreeEntryKind,
 };
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
@@ -220,7 +220,7 @@ pub(crate) fn hosts_code(store: Store) -> bool {
         .get_untracked()
         .and_then(|id| store.channel(id))
         .and_then(|c| c.repository)
-        .is_some_and(|r| r.kind == RepositoryKind::Hosted)
+        .is_some()
 }
 
 /// Follows a link clicked in a repository's document: one to a file or a folder of the repository opens it here,
@@ -249,7 +249,6 @@ fn follow(store: Store, e: web_sys::MouseEvent) {
 #[derive(Clone, Debug, PartialEq)]
 enum Shape {
     None,
-    Linked(Repository),
     Loading,
     Failed(String),
     Empty,
@@ -289,7 +288,7 @@ pub fn repository(store: Store) -> View {
         store.code_version.track();
         // The Files pane's commits too (notes saved, files uploaded), once their saves have paused.
         files_settled.track();
-        let hosted = repository.with(|r| r.as_ref().is_some_and(|r| r.kind == RepositoryKind::Hosted));
+        let hosted = repository.with(Option::is_some);
         if !hosted {
             return;
         }
@@ -307,7 +306,6 @@ pub fn repository(store: Store) -> View {
     });
     let shape = create_selector(move || match repository.get_clone() {
         None => Shape::None,
-        Some(r) if r.kind == RepositoryKind::Linked => Shape::Linked(r),
         Some(_) => info.with(|i| match i {
             Load::Loading => Shape::Loading,
             Load::Failed(m) => Shape::Failed(m.clone()),
@@ -317,7 +315,6 @@ pub fn repository(store: Store) -> View {
     });
     let body = move || match shape.get_clone() {
         Shape::None => notice(tr("No repository yet"), tr("It is being made: open the channel again in a moment.")),
-        Shape::Linked(repository) => untrack(|| linked(repository)),
         Shape::Loading => view! { p(class="m-auto p-3 text-sm text-faint") { (tr("Opening the repository…")) } },
         Shape::Failed(message) => notice(tr("The repository could not be opened"), &message),
         Shape::Empty => untrack(|| empty(store, channel, info)),
@@ -340,25 +337,6 @@ fn notice(title: &'static str, text: &str) -> View {
         div(class="m-auto max-w-sm space-y-1/3 p-3 text-center") {
             p(class="text-base font-semibold tracking-tight") { (title) }
             p(class="text-sm text-muted") { (text) }
-        }
-    }
-}
-
-fn linked(repository: Repository) -> View {
-    let remote = repository.remote.clone().unwrap_or_default();
-    let name = repository.name;
-    view! {
-        div(class="m-auto max-w-md space-y-2 p-3 text-center") {
-            span(class="channel-badge mx-auto h-14 w-14") { (icon("code-square", "h-7 w-7")) }
-            div(class="space-y-1/3") {
-                p(class="text-lg font-semibold tracking-tight") { (name) }
-                p(class="text-sm text-muted") {
-                    (tr("This channel's code is on GitHub, where it stays. Reading its files and commits here comes with signing in with GitHub."))
-                }
-            }
-            a(class="btn btn-primary mx-auto w-fit", href=remote, target="_blank", rel="noopener noreferrer") {
-                (icon("square-share-line", "h-[18px] w-[18px]")) (tr("Open on GitHub"))
-            }
         }
     }
 }

@@ -1179,9 +1179,8 @@ mod tests {
         let refused = view(State(state.clone()), CurrentUser(bo.clone())).await;
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
         assert!(view(State(state.clone()), CurrentUser(ada.clone())).await.is_ok());
-        // Not even a head, nor someone an old grant once let.
+        // Not even a head.
         state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [bo.id]).await.unwrap();
-        crate::access::set_grant(&state, bo.id, "monitor", true, Some(ada.id)).await.unwrap();
         assert!(!may_monitor(&state.db, bo).await);
         assert!(matches!(view(State(state.clone()), CurrentUser(bo.clone())).await, Err(ApiError::Forbidden(_))));
         drop(state);

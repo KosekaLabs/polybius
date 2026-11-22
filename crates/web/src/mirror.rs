@@ -6,7 +6,7 @@
 //! first publication to a repository is an admin's, confirmed with the number of commits it pushes.
 
 use polybius_protocol::{
-    ChannelKind, Id, RepositoryKind,
+    ChannelKind, Id,
     access::Act,
     mirror::{
         AddressRewrite, EXEMPT_FILE, EditMirror, Finding, FindingKind, GITHUB, Mirror, MirrorPlan, MirrorSettings,
@@ -651,7 +651,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
 pub fn settings_row(store: Store, channel: Id) -> View {
     let hosted = untrack(|| {
         store.channel(channel).is_some_and(|c| {
-            c.kind == ChannelKind::Channel && c.repository.as_ref().is_some_and(|r| r.kind == RepositoryKind::Hosted)
+            c.kind == ChannelKind::Channel && c.repository.is_some()
         })
     });
     let may = untrack(|| store.may(Act::SetMirror) || store.may(Act::AllowMirror));

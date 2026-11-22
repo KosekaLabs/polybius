@@ -38,7 +38,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Id, RepositoryKind,
+    Channel, ChannelKind, Id,
     access::{self, Act, Standing},
     mirror::{
         AddressRewrite, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, Finding, FindingKind,
@@ -330,7 +330,7 @@ async fn hosted(state: &AppState, id: Id) -> ApiResult<Channel> {
         .await?
         .filter(|c| c.kind == ChannelKind::Channel)
         .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into()))?;
-    if !channel.repository.as_ref().is_some_and(|r| r.kind == RepositoryKind::Hosted) {
+    if channel.repository.is_none() {
         return Err(ApiError::NotFound("This channel has no repository hosted here.".into()));
     }
     Ok(channel)

@@ -857,7 +857,7 @@ fn set_lead(store: Store, places: Signal<Option<Vec<PartyChannels>>>, party: Id,
                     places.update(|all| {
                         let theirs = all.iter_mut().flatten().filter(|p| p.party == party).flat_map(|p| p.channels.iter_mut());
                         for listed in theirs.filter(|c| c.id == channel) {
-                            listed.manages = leads;
+                            listed.leads = leads;
                         }
                     });
                 }
@@ -921,7 +921,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                     None => icon(channel.icon.clone().unwrap_or_else(|| "linear/hashtag".into()), "h-3.5 w-3.5 shrink-0"),
                 };
                 let name = channel.name.clone();
-                let leads = channel.manages;
+                let leads = channel.leads;
                 let channel_id = channel.id;
                 let crown = {
                     let label = if leads {

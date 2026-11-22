@@ -492,15 +492,10 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
             }
         }
     }
-    // Each repository under its lock (nothing commits to it meanwhile); those set aside as they are.
-    let hosted = state.git.repositories().into_iter().map(|(id, path)| (Some(id), path));
-    let removed = Some(state.git.removed()).filter(|r| r.is_dir()).map(|r| (None, r));
-    for (id, from) in hosted.chain(removed) {
-        let lock = id.map(|id| state.git.push_lock(id));
-        let _held = match &lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
+    // Each repository under its lock (nothing commits to it meanwhile).
+    for (id, from) in state.git.repositories() {
+        let lock = state.git.push_lock(id);
+        let _held = lock.lock().await;
         let placed = in_backup(&layout, &from);
         let to = target.join(&placed);
         let last = in_last(last.as_deref(), &placed).filter(|l| l.is_dir());
@@ -514,13 +509,13 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
         copied.size += part.size;
         copied.new += part.new;
     }
-    // The files no one changes in place (attachments, pictures, the folders brought in, the instructions' history), the
-    // channels' data folders, the keys, the files of their own, and the agent's home.
+    // The files no one changes in place (attachments, pictures, the instructions' history), the channels' data folders,
+    // the keys, the files of their own, and the agent's home.
     let (target_folder, last_folder) = (target.clone(), last.clone());
     let rest = tokio::task::spawn_blocking(move || {
         let mut copied = Copied::default();
         let last = last_folder.as_deref();
-        let mut shared = vec![layout.files(), layout.avatars(), layout.folders(), layout.instructions_history()];
+        let mut shared = vec![layout.files(), layout.avatars(), layout.instructions_history()];
         if installation {
             shared.push(layout.people_avatars());
         }
@@ -861,13 +856,11 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         (None, layout.database_index()),
         (Some(source.workspace.join("files")), layout.files()),
         (Some(source.workspace.join("avatars")), layout.avatars()),
-        (Some(source.workspace.join("folders")), layout.folders()),
         (Some(source.workspace.join("instructions-history")), layout.instructions_history()),
         (Some(source.workspace.join(crate::work::INSTRUCTIONS)), layout.instructions()),
         (Some(first_home.clone()), layout.agent_home()),
         (Some(source.program.join(crate::layout::program::ENV)), layout.environment()),
         (Some(source.program.join("keys")), layout.keys()),
-        (Some(source.workspace.join(".removed")), layout.removed()),
     ];
     // Each other agent's home, in its own folder.
     for (name, home) in source.other_agent_homes(&first_home) {

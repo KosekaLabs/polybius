@@ -4295,12 +4295,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_agent_is_given_only_the_askers_channels_when_the_admin_says_so() {
         let (state, data) = landing_workspace("reading").await;
-        // A new workspace keeps the agent to the asker's channels; one from before the setting reads them all.
+        // A workspace keeps the agent to the asker's channels, until its heads say otherwise.
         assert!(crate::space::agent_reads_own(&state.db).await);
-        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, None).await.unwrap();
-        crate::space::settle_agent_reading(&state.db).await;
-        assert!(!crate::space::agent_reads_own(&state.db).await);
-        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("1")).await.unwrap();
         let (ours, ..) = channel_with(&state, "ours", &[("a.md", "a\n")]).await;
         let (theirs, ..) = channel_with(&state, "theirs", &[("b.md", "b\n")]).await;
         state

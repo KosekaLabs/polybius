@@ -19,7 +19,6 @@
 //! The heading says when, what kind, who, and (in the workspace's log, or for a thread) where; the text follows.
 
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -32,7 +31,7 @@ use crate::AppState;
 
 /// What an entry is about: what Polybius writes, and what people and agents write (`note`).
 pub mod kind {
-    /// What a person or an agent wrote in the log (the `log` tool), and what came from a project's former `Log.md`.
+    /// What a person or an agent wrote in the log (the `log` tool).
     pub const NOTE: &str = "note";
     /// A piece of an agent's work beginning or ending, for whom and how it went.
     pub const WORK: &str = "work";
@@ -322,170 +321,6 @@ fn day_of(at: i64) -> String {
     crate::db::utc(at).chars().take(10).collect()
 }
 
-/// Imports a channel's former `.polybius/Log.md` into its log, once: each of its dated sections (`## 2026-11-10 —
-/// What happened`, or `## 2026-11-01 00:17 UTC — …`) becomes an entry of kind `note` on its day, at its time if the
-/// heading says it, else when git says its heading was written (if that was the same day; else in the file's order,
-/// from midnight). From the main branch's file, or, once it is gone from it, from its last version. A marker in the
-/// log's folder (`.imported`) says it was done.
-pub async fn import_former_log(state: &AppState, channel: &Channel) {
-    let book = Book::Channel(channel.clone());
-    let Some(folder) = book.folder(state) else { return };
-    let marker = folder.join(".imported");
-    if tokio::fs::try_exists(&marker).await.unwrap_or(true) {
-        return;
-    }
-    let repo = state.git.path_of(channel.id);
-    if !repo.exists() {
-        return;
-    }
-    let Some(rev) = former_log_version(state, &repo).await else {
-        // Nothing to bring: noted all the same, so that it is not looked for again.
-        let _ = tokio::fs::create_dir_all(&folder).await;
-        let _ = tokio::fs::write(&marker, "No .polybius/Log.md to import.\n").await;
-        return;
-    };
-    let shown = state.git.run(&repo, &["show", &format!("{rev}:{FORMER}")], None, 64 << 20).await;
-    let blamed = state.git.run(&repo, &["blame", "--porcelain", &rev, "--", FORMER], None, 256 << 20).await;
-    let (Ok(shown), Ok(blamed)) = (shown, blamed) else { return };
-    if !shown.ok {
-        return;
-    }
-    let written = if blamed.ok { blame(&blamed.text()) } else { HashMap::new() };
-    let sections = sections(&shown.text(), &written);
-    let entries: Vec<(String, i64, String)> = sections
-        .into_iter()
-        .map(|s| {
-            let entry = Entry::new(kind::NOTE, &s.who, s.text);
-            let entry = Entry { at: s.at, ..entry };
-            (entry.heading(&book), entry.at, entry.text)
-        })
-        .collect();
-    let count = entries.len();
-    if let Err(e) = append(&folder, &book.title(), &entries).await {
-        tracing::warn!("Could not import #{}'s Log.md into its log: {e}", channel.name);
-        return;
-    }
-    let note = format!("{count} entries imported from {FORMER} at {rev}, {} UTC.\n", crate::db::utc(crate::db::now()));
-    let _ = tokio::fs::write(&marker, note).await;
-    tracing::info!("#{}'s Log.md: {count} entries brought into its log.", channel.name);
-}
-
-/// Where a project kept its log before the logs: in its repository, appended to.
-const FORMER: &str = ".polybius/Log.md";
-
-/// The commit whose `.polybius/Log.md` to import: the main branch's, or the last one before it was deleted from it.
-async fn former_log_version(state: &AppState, repo: &Path) -> Option<String> {
-    let here = state.git.run(repo, &["cat-file", "-e", &format!("HEAD:{FORMER}")], None, 1024).await.ok()?;
-    if here.ok {
-        let head = state.git.run(repo, &["rev-parse", "HEAD"], None, 1024).await.ok()?;
-        return Some(head.text().trim().to_owned()).filter(|h| !h.is_empty());
-    }
-    let gone =
-        state.git.run(repo, &["log", "-1", "--format=%H", "--diff-filter=D", "HEAD", "--", FORMER], None, 4096).await.ok()?;
-    let deleted = gone.text().trim().to_owned();
-    (!deleted.is_empty()).then(|| format!("{deleted}^"))
-}
-
-/// From `git blame --porcelain`: for each line (from 1), who wrote it and when (milliseconds).
-fn blame(porcelain: &str) -> HashMap<usize, (String, i64)> {
-    let mut commits: HashMap<String, (String, i64)> = HashMap::new();
-    let mut lines = HashMap::new();
-    let (mut current, mut line_no) = (String::new(), 0usize);
-    for line in porcelain.lines() {
-        if line.starts_with('\t') {
-            if let Some(found) = commits.get(&current) {
-                lines.insert(line_no, found.clone());
-            }
-            continue;
-        }
-        let mut fields = line.split(' ');
-        let first = fields.next().unwrap_or_default();
-        if first.len() >= 40 && first.chars().all(|c| c.is_ascii_hexdigit()) {
-            current = first.to_owned();
-            line_no = fields.nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
-            commits.entry(current.clone()).or_default();
-        } else if let Some(name) = line.strip_prefix("author ") {
-            commits.entry(current.clone()).or_default().0 = name.to_owned();
-        } else if let Some(time) = line.strip_prefix("author-time ") {
-            commits.entry(current.clone()).or_default().1 = time.trim().parse::<i64>().unwrap_or(0) * 1000;
-        }
-    }
-    lines
-}
-
-/// One dated section of a former `Log.md`.
-#[derive(Debug, PartialEq)]
-struct Section {
-    at: i64,
-    who: String,
-    text: String,
-}
-
-/// The dated sections of a former `Log.md` (`written`: who wrote each line, and when).
-fn sections(text: &str, written: &HashMap<usize, (String, i64)>) -> Vec<Section> {
-    let mut found: Vec<Section> = Vec::new();
-    let mut bodies: Vec<String> = Vec::new();
-    let mut last_at = i64::MIN;
-    for (index, line) in text.lines().enumerate() {
-        if let Some((day, clock, title)) = dated(line) {
-            let midnight = crate::db::parse_utc(day).unwrap_or(0);
-            let author = written.get(&(index + 1));
-            let at = match clock {
-                Some(seconds) => midnight + seconds * 1000,
-                None => match author {
-                    Some((_, when)) if day_of(*when) == day => *when,
-                    _ => midnight,
-                },
-            };
-            // In the file's order within a day: never before the section above it on the same day.
-            let at = if day_of(last_at.max(0)) == day && at <= last_at { last_at + 1000 } else { at };
-            last_at = at;
-            let who = author.map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Log.md".into());
-            // (Its title for now; its body, trimmed, follows once read.)
-            found.push(Section { at, who, text: title.to_owned() });
-            bodies.push(String::new());
-        } else if let Some(body) = bodies.last_mut() {
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-    for (section, body) in found.iter_mut().zip(bodies) {
-        let body = body.trim();
-        section.text = match (section.text.is_empty(), body.is_empty()) {
-            (true, _) => body.to_owned(),
-            (false, true) => format!("**{}**", section.text),
-            (false, false) => format!("**{}**\n\n{body}", section.text),
-        };
-    }
-    found
-}
-
-/// A dated heading of a former `Log.md`: its day, its time if given (seconds into the day), and its title.
-fn dated(line: &str) -> Option<(&str, Option<i64>, &str)> {
-    let rest = line.strip_prefix("## ")?.trim();
-    let day = rest.get(..10).filter(|d| valid_day(d))?;
-    let mut rest = rest[10..].trim_start();
-    let mut clock = None;
-    if let Some(time) = rest.get(..5).filter(|t| t.as_bytes()[2] == b':') {
-        let (h, m) = time.split_once(':')?;
-        if let (Ok(h), Ok(m)) = (h.parse::<i64>(), m.parse::<i64>()) {
-            clock = Some(h * 3600 + m * 60);
-            rest = rest[5..].trim_start();
-            rest = rest.strip_prefix("UTC").unwrap_or(rest).trim_start();
-        }
-    }
-    let title = rest.trim_start_matches(['—', '–', '-', ':', '·']).trim();
-    Some((day, clock, title))
-}
-
-/// Brings every channel's former `Log.md` into its log, once (at the server's start).
-pub async fn import_all(state: &AppState) {
-    let Ok(channels) = crate::chat::all_channels(&state.db).await else { return };
-    for channel in channels.iter().filter(|c| c.kind != ChannelKind::Direct) {
-        import_former_log(state, channel).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,31 +341,5 @@ mod tests {
         // Written back, a line that looks like a heading stays text.
         assert_eq!(body("a\n## 01:02:03 UTC · x · y"), "a\n\\## 01:02:03 UTC · x · y");
         assert!(valid_day("2026-11-22") && !valid_day("2026-11-2") && !valid_day("../secret.md"));
-    }
-
-    #[test]
-    fn a_former_log_becomes_dated_entries() {
-        let text = "---\ntitle: Log\n---\n\n# Log\n\nNewest last.\n\n## 2026-11-10 — The project is founded\n\n- It \
-                    began.\n\n## 2026-11-10 — Phase 2\n\nMore.\n\n## 2026-11-12 09:30 UTC — Timed\n\nAt its time.\n";
-        let founded = crate::db::parse_utc("2026-11-10 14:00").unwrap();
-        let written = HashMap::from([(9, ("Ada".to_owned(), founded)), (13, ("Bo".to_owned(), founded))]);
-        let found = sections(text, &written);
-        assert_eq!(found.len(), 3);
-        assert_eq!((found[0].at, found[0].who.as_str()), (founded, "Ada"));
-        assert_eq!(found[0].text, "**The project is founded**\n\n- It began.");
-        assert_eq!(found[1].at, founded + 1000, "after the one above it, the same day");
-        assert_eq!(found[2].at, crate::db::parse_utc("2026-11-12 09:30").unwrap());
-        assert_eq!(found[2].who, "Log.md");
-        assert_eq!(dated("## 2026-11-01 00:17 UTC — Loop tick"), Some(("2026-11-01", Some(17 * 60), "Loop tick")));
-        assert_eq!(dated("## Not a day"), None);
-    }
-
-    #[test]
-    fn blame_says_who_wrote_each_line() {
-        let porcelain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1 1 2\nauthor Ada\nauthor-time 1700000000\n\tline one\n\
-                         aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2 2\n\tline two\n";
-        let lines = blame(porcelain);
-        assert_eq!(lines[&1], ("Ada".to_owned(), 1_700_000_000_000));
-        assert_eq!(lines[&2], ("Ada".to_owned(), 1_700_000_000_000));
     }
 }

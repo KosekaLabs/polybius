@@ -106,7 +106,6 @@ pub type Timestamp = i64;
 
 /// A member of the workspace, as everyone else sees them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "UserWire", from = "UserWire")]
 pub struct User {
     pub id: Id,
     /// The handle used in mentions, lowercase, unique in the workspace.
@@ -116,87 +115,31 @@ pub struct User {
     /// Their role in the workspace: a head, a member or an agent (`access::workspace_role` reads it). A channel's
     /// leads are the channel's to say (`Channel::leads`). Powers are no role: each person is told their own
     /// (`Workspace::powers`).
+    #[serde(default)]
     pub role: Role,
     /// An agent (Claude), not a person: it answers when mentioned, and in direct messages.
+    #[serde(default)]
     pub is_agent: bool,
     /// The version of their profile picture (shown from `GET /api/users/{id}/avatar?v={version}`), or none.
+    #[serde(default)]
     pub avatar: Option<i64>,
     /// Whether they may update Polybius (and roll it back): an admin always, anyone else once an admin lets them.
+    #[serde(default)]
     pub may_update: bool,
     /// The GitHub account they linked, by its login, if they did: their commits, and those made at their request,
     /// show as theirs there.
+    #[serde(default)]
     pub github_login: Option<String>,
     /// That account's number on GitHub, which the address of their commits carries.
+    #[serde(default)]
     pub github_id: Option<i64>,
     /// A few words about them, shown on their profile (empty for none).
+    #[serde(default)]
     pub bio: String,
     /// An agent a head removed from the workspace: no longer a party (not listed, not mentioned, never asked), kept only
     /// so its messages still show who wrote them.
-    pub removed: bool,
-}
-
-/// `User` as it is sent and read. It also says `is_admin`, for the pages of the release before roles, which cannot read
-/// a party without it (a head shows to them as their admin; they are told to reload); it is never read back.
-#[derive(Serialize, Deserialize)]
-struct UserWire {
-    id: Id,
-    username: String,
-    display_name: String,
-    #[serde(default)]
-    role: Role,
-    #[serde(default, skip_deserializing)]
-    is_admin: bool,
-    #[serde(default)]
-    is_agent: bool,
-    #[serde(default)]
-    avatar: Option<i64>,
-    #[serde(default, alias = "may_deploy")]
-    may_update: bool,
-    #[serde(default)]
-    github_login: Option<String>,
-    #[serde(default)]
-    github_id: Option<i64>,
-    #[serde(default)]
-    bio: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    removed: bool,
-}
-
-impl From<User> for UserWire {
-    fn from(u: User) -> Self {
-        UserWire {
-            is_admin: u.role == Role::Head && !u.is_agent,
-            id: u.id,
-            username: u.username,
-            display_name: u.display_name,
-            role: u.role,
-            is_agent: u.is_agent,
-            avatar: u.avatar,
-            may_update: u.may_update,
-            github_login: u.github_login,
-            github_id: u.github_id,
-            bio: u.bio,
-            removed: u.removed,
-        }
-    }
-}
-
-impl From<UserWire> for User {
-    fn from(u: UserWire) -> Self {
-        User {
-            id: u.id,
-            username: u.username,
-            display_name: u.display_name,
-            role: u.role,
-            is_agent: u.is_agent,
-            avatar: u.avatar,
-            may_update: u.may_update,
-            github_login: u.github_login,
-            github_id: u.github_id,
-            bio: u.bio,
-            removed: u.removed,
-        }
-    }
+    pub removed: bool,
 }
 
 /// What `GET /api/session` answers: who is signed in (as the workspace asked knows them), the powers they hold, and the
@@ -270,8 +213,6 @@ pub fn clean_workspace_slug(raw: &str) -> Result<String, &'static str> {
 #[serde(rename_all = "lowercase")]
 pub enum Presence {
     Online,
-    /// (Called `away` by older servers.)
-    #[serde(alias = "away")]
     Idle,
     #[default]
     Offline,
@@ -279,13 +220,12 @@ pub enum Presence {
 
 /// The kind of a device: a phone (a tablet counts as one), a laptop or a desktop computer, in the order they show. A
 /// page guesses its kind as it connects (a computer is taken for a laptop: a browser cannot tell the two apart), and its
-/// person may set it in the settings; an older page says `computer`, taken for a laptop too.
+/// person may set it in the settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
     Phone,
     #[default]
-    #[serde(alias = "computer")]
     Laptop,
     Desktop,
 }
@@ -303,7 +243,7 @@ impl Device {
         }
     }
 
-    /// The kind a client says it is on: a laptop, unless it says `phone` or `desktop` (an older page says `computer`).
+    /// The kind a client says it is on: a laptop, unless it says `phone` or `desktop`.
     pub fn named(name: Option<&str>) -> Self {
         match name {
             Some("phone") => Device::Phone,
@@ -323,7 +263,7 @@ impl Device {
 }
 
 /// The device a message was sent from, as it was known then: its kind and its name. None for an agent's, and for
-/// messages from before it was kept or from a page too old to say.
+/// messages from before it was kept or from a page that named none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentFrom {
     pub kind: Device,
@@ -334,7 +274,7 @@ pub struct SentFrom {
 /// The header a page names its device in (its browser's id for it, see the server's `devices`), on every request.
 pub const DEVICE_HEADER: &str = "x-polybius-device";
 
-/// A device a person is on, as their status tells it: its kind and its name (empty for a page too old to say).
+/// A device a person is on, as their status tells it: its kind and its name (empty for a page that named none).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OnDevice {
     pub kind: Device,
@@ -520,24 +460,20 @@ pub struct PartyStatus {
     pub presence: Presence,
     /// The last time they were online, once they have been: when they were last active, by one rule for all (a
     /// person's last use of Polybius before they left; an agent's last turn ending, or the last thing it wrote or
-    /// recorded lapsing, whichever came later). (Called `last_seen` by older servers.)
-    #[serde(default, alias = "last_seen")]
+    /// recorded lapsing, whichever came later).
+    #[serde(default)]
     pub last_online: Option<Timestamp>,
     /// While they are idle, when they were last active: how long they have been idle counts from it.
     #[serde(default)]
     pub last_active: Option<Timestamp>,
     #[serde(default)]
     pub activity: Option<Activity>,
-    /// While they write, record or attach a file, for whom, in the terms of the one this status is sent to (none from
-    /// an older server, or while recording or attaching from one older still).
+    /// While they write, record or attach a file, for whom, in the terms of the one this status is sent to.
     #[serde(default)]
     pub writing_to: Option<WritingTo>,
     #[serde(default)]
     pub thinking: bool,
-    /// Whether a tool use of its own is under way in its turn (kept for older clients: `tool` says which kind).
-    #[serde(default)]
-    pub tools: bool,
-    /// While a tool use of its own is under way in its turn, the kind of the latest begun (none from an older server).
+    /// While a tool use of its own is under way in its turn, the kind of the latest begun.
     #[serde(default)]
     pub tool: Option<ToolUse>,
     #[serde(default)]
@@ -964,16 +900,12 @@ pub struct TimeConnected {
     pub step: i64,
     /// The start of each bucket of the period with time in it, and how many seconds.
     pub buckets: Vec<(Timestamp, u32)>,
-    /// The seconds of the period spent on a phone, a laptop and a desktop (none for an agent). Time recorded before
-    /// devices had three kinds, on a "computer", counts as a laptop's.
+    /// The seconds of the period spent on a phone, a laptop and a desktop (none for an agent).
     pub phone: u64,
     #[serde(default)]
     pub laptop: u64,
     #[serde(default)]
     pub desktop: u64,
-    /// A laptop's and a desktop's together (for pages from before the three kinds).
-    #[serde(default)]
-    pub computer: u64,
 }
 
 /// What a client says over its live connection when the conversation its page shows changes (`{"viewing": 12}`, or
@@ -984,8 +916,7 @@ pub struct ViewingSignal {
     pub viewing: Option<Id>,
 }
 
-/// A channel as a list names it: its id, its name and its icon, and whether the party it is listed for leads it
-/// (`manages`, its name from before leads).
+/// A channel as a list names it: its id, its name and its icon, and whether the party it is listed for leads it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelName {
     pub id: Id,
@@ -995,7 +926,7 @@ pub struct ChannelName {
     #[serde(default)]
     pub picture: Option<i64>,
     #[serde(default)]
-    pub manages: bool,
+    pub leads: bool,
 }
 
 /// The channels a party is in (not the direct conversations), as the heads see them in the settings
@@ -1271,7 +1202,7 @@ pub struct Channel {
     pub repository: Option<Repository>,
     /// Its leads, who run it (its name, icon, topic and picture, who is in it, who leads it with them, archiving it,
     /// what is written in it): always one at least, each in it. The workspace's heads may do all of that too.
-    #[serde(default, alias = "managers")]
+    #[serde(default)]
     pub leads: Vec<Id>,
     /// The version of its picture (shown from `GET /api/channels/{id}/picture?v={version}`), if one was uploaded: it
     /// shows in place of its icon.
@@ -1317,7 +1248,6 @@ pub fn channel_display_name(raw: &str) -> Result<String, &'static str> {
 /// invited into it from the start.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewChannel {
-    #[serde(alias = "name")]
     pub display_name: String,
     pub topic: String,
     #[serde(default)]
@@ -1330,7 +1260,6 @@ pub struct NewChannel {
 /// takes the place of the picture). The slug never changes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditChannel {
-    #[serde(alias = "name")]
     pub display_name: Option<String>,
     pub topic: Option<String>,
     pub icon: Option<String>,
@@ -2053,35 +1982,12 @@ pub struct PushEndpoint {
     pub endpoint: String,
 }
 
-/// Where a channel's repository lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RepositoryKind {
-    /// On the server that runs Polybius: cloned, pulled and pushed at `/git/{name}.git` with a Polybius account.
-    Hosted,
-    /// On GitHub, where it stays: the channel points to it.
-    Linked,
-}
-
-/// A channel's repository.
+/// A channel's repository, on the server that runs Polybius: cloned, pulled and pushed at `/git/{name}.git` with a
+/// Polybius account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repository {
-    pub kind: RepositoryKind,
-    /// A hosted repository's name, unique in the space (its address is `/git/{name}.git`); a linked one's
-    /// `owner/name` on GitHub.
+    /// Its name, unique in the space (its address is `/git/{name}.git`).
     pub name: String,
-    /// A linked repository's address on GitHub.
-    pub remote: Option<String>,
-}
-
-/// What `POST /api/channels/{id}/repository` takes: a hosted repository's name, or a linked one's address on GitHub.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NewRepository {
-    pub kind: RepositoryKind,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub remote: Option<String>,
 }
 
 /// A branch or a tag, and the commit it points to.
@@ -2854,7 +2760,7 @@ pub struct UpdateGrant {
 }
 
 /// What `PUT /api/updates` takes, each only if given: the source (the admins only; empty: the default), what is followed
-/// (empty: the default). (Updates are announced in no conversation: an earlier version's choice of one is ignored.)
+/// (empty: the default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditUpdates {
     #[serde(default)]
