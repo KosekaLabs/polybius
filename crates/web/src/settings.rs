@@ -3,7 +3,7 @@
 //! (`keyboard.rs`), one's devices (`devices.rs`), the workspace (for its heads: its name, invites, its agents and people,
 //! its archived channels, the agent), and signing out. The server's own settings (Polybius's updates, who is an admin,
 //! its backups, its build folders, its address…) are made here too (`server_section`) but shown in the Server view, for
-//! whoever may change them (Amon, 2026-11-22).
+//! whoever may change them.
 //! Each card shows to whoever may use it, by the rules the server checks (`access`). Polybius never asks for an email
 //! address, only the address on one's commits, which it suggests.
 
