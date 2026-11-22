@@ -747,9 +747,15 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
     Ok(())
 }
 
-/// Starts an update to what is followed, by `who` (for `asker`, when the agent updates): asks the source for its
-/// commit now, then builds it in the background. Answers the commit. Who may update is checked before.
-pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiResult<String> {
+/// Starts an update to what is followed, by `who` (for `asker`, when the agent updates, from its session at `from`,
+/// woken there if it fails): asks the source for its commit now, then builds it in the background. Answers the commit.
+/// Who may update is checked before.
+pub async fn apply(
+    state: &AppState,
+    who: &User,
+    asker: Option<&User>,
+    from: Option<crate::jobs::Seat>,
+) -> ApiResult<String> {
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
@@ -769,7 +775,7 @@ pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiRes
         ));
     }
     let target = Target { source, reference: follow.reference(), followed: follow.name(), commit };
-    deploy::start(state, who, asker, target).await
+    deploy::start(state, who, asker, target, from).await
 }
 
 /// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
@@ -793,24 +799,44 @@ pub fn take_after_turn(seat: crate::jobs::Seat) -> Option<(User, User)> {
 }
 
 /// Starts the update asked for once the turn at `seat` ended (its changes now in), unless the turn failed or was
-/// stopped: then it is dropped, and the session is told so with its next input.
+/// stopped: then it is dropped. When it does not start, the session is woken to hear why (`wake_seat`), which this
+/// answers too.
 pub async fn start_after_turn(state: &AppState, seat: crate::jobs::Seat, failed: bool) -> Option<String> {
     let (agent, asker) = take_after_turn(seat)?;
-    if failed {
-        let said = "The update you asked for once your turn ended did not start: the turn failed or was stopped. Call \
-                    `update` again if it is still wanted.";
-        return Some(said.to_owned());
-    }
-    match apply(state, &agent, Some(&asker)).await {
-        Ok(commit) => {
-            tracing::info!("The agent updates Polybius to {commit} once its turn ended, for {}", asker.username);
-            None
+    let said = if failed {
+        "The update you asked for once your turn ended did not start: the turn failed or was stopped. Call `update` \
+         again if it is still wanted."
+            .to_owned()
+    } else {
+        match apply(state, &agent, Some(&asker), Some(seat)).await {
+            Ok(commit) => {
+                tracing::info!("The agent updates Polybius to {commit} once its turn ended, for {}", asker.username);
+                return None;
+            }
+            Err(problem) => {
+                tracing::warn!("The update the agent asked for once its turn ended could not start: {problem}");
+                format!("The update you asked for once your turn ended could not start: {problem}")
+            }
         }
-        Err(problem) => {
-            tracing::warn!("The update the agent asked for once its turn ended could not start: {problem}");
-            Some(format!("The update you asked for once your turn ended could not start: {problem}"))
+    };
+    wake_seat(state, agent, asker, seat, format!("A note from Polybius: {said}"));
+    Some(said)
+}
+
+/// Wakes the agent `agent`'s session at `seat` (for `asker`) to tell it `said` of an update it asked for, which it
+/// ended its turn waiting for: into its turn, else waking it, else in a session that starts there. (Spawned, its future
+/// boxed: it reaches the sessions, which reach the updates.)
+pub(crate) fn wake_seat(state: &AppState, agent: User, asker: User, seat: crate::jobs::Seat, said: String) {
+    let state = state.clone();
+    let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+        let (channel_id, thread) = seat.place;
+        let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await else { return };
+        match crate::agent_tools::wake(&state, &agent, &asker, &channel, thread, said, "note", None).await {
+            Ok(how) => tracing::info!("{} is told of its update: {how}", agent.username),
+            Err(why) => tracing::warn!("{} could not be told of its update: {why}", agent.username),
         }
-    }
+    });
+    tokio::spawn(task);
 }
 
 /// The updates in words, for the command line.
@@ -1308,7 +1334,7 @@ mod tests {
         for who in [ada, bo] {
             assert!(view(State(state.clone()), as_now(&state, who).await).await.is_ok());
             assert!(check_now(State(state.clone()), as_now(&state, who).await).await.is_ok());
-            let updated = apply(&state, &as_now(&state, who).await.0, None).await;
+            let updated = apply(&state, &as_now(&state, who).await.0, None, None).await;
             assert!(
                 matches!(&updated, Err(ApiError::BadRequest(said)) if said.english().starts_with("The source could not be reached")),
                 "{:?}",

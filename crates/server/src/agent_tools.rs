@@ -894,8 +894,9 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
                      cannot start, your next input here says why; once Polybius is back, it wakes you to carry on.",
         }));
     }
-    let commit =
-        crate::updates::apply(state, &agent, Some(&asker)).await.map_err(|e| format!("The update could not start: {e}"))?;
+    let commit = crate::updates::apply(state, &agent, Some(&asker), caller.seat())
+        .await
+        .map_err(|e| format!("The update could not start: {e}"))?;
     tracing::info!("The agent updates Polybius to {commit}, for {}", asker.username);
     Ok(json!({
         "updating_to": commit.chars().take(7).collect::<String>(),

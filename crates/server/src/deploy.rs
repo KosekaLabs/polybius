@@ -592,9 +592,15 @@ fn asked_by(done: Words, asker: Option<&User>) -> Words {
     }
 }
 
-/// Starts an update to `target`, by `who` (for `asker`, when the agent updates): answers the commit it brings, and goes
-/// on in the background. Who may update is checked before.
-pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: Target) -> ApiResult<String> {
+/// Starts an update to `target`, by `who` (for `asker`, when the agent updates, from its session at `from`): answers the
+/// commit it brings, and goes on in the background. Who may update is checked before.
+pub async fn start(
+    state: &AppState,
+    who: &User,
+    asker: Option<&User>,
+    target: Target,
+    from: Option<crate::jobs::Seat>,
+) -> ApiResult<String> {
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("An update is under way already.".into()));
     };
@@ -616,6 +622,7 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
         time_now()
     ))
     .await;
+    let asking = asker.cloned();
     let (state, who, asker, answer) = (state.clone(), who.clone(), asker.map(|a| a.id), commit.clone());
     tokio::spawn(async move {
         let _running = running;
@@ -634,9 +641,25 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
                 .with("version", &version)
                 .with("problem", crate::ended::perhaps_ours(&problem));
             tell(&state, notice, failed).await;
+            // The agent that asked for it waits for the restart, which never comes: it is woken where it asked.
+            if let (Some(seat), Some(asker)) = (from, asking) {
+                let said = failed_words(&time_now(), &version, &problem, &tail(&log));
+                crate::updates::wake_seat(&state, who.clone(), asker, seat, said);
+            }
         }
     });
     Ok(answer)
+}
+
+/// What the agent that asked for an update is told when it failed (`at`, `version`, `problem`, the log's end `log`).
+fn failed_words(at: &str, version: &str, problem: &str, log: &str) -> String {
+    let log = log.trim();
+    let log = if log.is_empty() { String::new() } else { format!("\n\nHow its log ends:\n```\n{log}\n```") };
+    format!(
+        "A note from Polybius: the update you asked for, to {version}, failed at {at}: {problem}. Polybius did not \
+         restart and runs as before (`version` says more). Fix what failed and update again, or tell the person you \
+         work for why not.{log}"
+    )
 }
 
 /// Builds, tries, backs up, installs and restarts. Answers only if something failed (what is installed is then as it

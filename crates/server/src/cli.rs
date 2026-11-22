@@ -842,7 +842,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 return Err("The server is not running: an update installs into it and restarts it, so start it first.".into());
             }
             let who = first_admin(state).await?;
-            let commit = crate::updates::apply(state, &who, None).await.map_err(said)?;
+            let commit = crate::updates::apply(state, &who, None, None).await.map_err(said)?;
             let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!(
                 "Updating to {}: it builds on the server, then Polybius restarts into it. `polybius update` follows it.",
