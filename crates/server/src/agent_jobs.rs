@@ -917,6 +917,43 @@ pub fn running_jobs(agent: Id) -> Vec<(i64, String, Place, i64)> {
         .collect()
 }
 
+/// What each agent's jobs running now are doing, for its status between its turns (`presence`): building when one of
+/// them builds, checks or tests something (`builds`), else running.
+pub fn background() -> HashMap<Id, polybius_protocol::ToolUse> {
+    use polybius_protocol::ToolUse;
+    let mut doing: HashMap<Id, ToolUse> = HashMap::new();
+    for live in live().values() {
+        let Spec::Job(spec) = &live.standing.spec else { continue };
+        let kind = if builds(&spec.command) { ToolUse::Building } else { ToolUse::Running };
+        let shown = doing.entry(live.standing.agent).or_insert(kind);
+        if kind == ToolUse::Building {
+            *shown = kind;
+        }
+    }
+    doing
+}
+
+/// Whether a command builds, checks or tests something: a build tool's own name, or a package manager's or a compiler
+/// driver's build, check or test, anywhere in it (after `nice`, `cd …;`, `&&` and the like).
+pub fn builds(command: &str) -> bool {
+    const TOOLS: [&str; 16] = [
+        "trunk", "make", "cmake", "ninja", "meson", "rustc", "gcc", "g++", "clang", "clang++", "nvcc", "tsc", "webpack",
+        "bazel", "obuild", "wasm-pack",
+    ];
+    const DRIVERS: [&str; 11] = ["cargo", "npm", "pnpm", "yarn", "bun", "go", "docker", "vite", "gradle", "mvn", "dotnet"];
+    const VERBS: [&str; 10] = ["build", "check", "clippy", "test", "nextest", "bench", "doc", "install", "ci", "compile"];
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '"' | '\''))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.rsplit('/').next().unwrap_or(w))
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        TOOLS.contains(word)
+            || (DRIVERS.contains(word)
+                && words[i + 1..].iter().take(3).any(|next| VERBS.contains(next) || next.starts_with("build")))
+    })
+}
+
 /// A head (`who`) stops `agent`'s job `id`: its end is told to the agent quietly, as when it stops one itself. Whether
 /// it ran.
 pub async fn stop_job(agent: Id, id: i64, who: &str) -> bool {
@@ -995,6 +1032,23 @@ pub fn start(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_that_builds_shows_building() {
+        for command in [
+            "cd /workspace/polybius && CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p polybius-server 2>&1 | tail",
+            "nice -n 19 cargo clippy --all-targets",
+            "trunk build --release",
+            "/usr/bin/make -j2",
+            "npm run build",
+            "bash ~/tmp/check.sh; go test ./...",
+        ] {
+            assert!(builds(command), "{command}");
+        }
+        for command in ["python3 train.py --steps 1000", "sleep 600", "npm run dev", "echo cargo", "ls build"] {
+            assert!(!builds(command), "{command}");
+        }
+    }
 
     fn jail(root: &Path) -> Jail {
         Jail {

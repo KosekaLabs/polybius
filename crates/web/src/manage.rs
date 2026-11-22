@@ -578,23 +578,14 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             first.set(Some(setup.first));
         }
     });
-    // (Each right shows only to whoever may grant it: updating, an admin; watching the server, an admin or a head
-    // passing it on. What it reaches of the server is in the server's part of the settings: `agents_server_card`.)
-    let (may_grant_update, may_grant_monitor) = untrack(|| (store.may(Act::GrantUpdate), store.may(Act::GrantMonitor)));
+    // (Updating shows only to whoever may grant it, an admin. What it reaches of the server is in the server's part of
+    // the settings: `agents_server_card`.)
+    let may_grant_update = untrack(|| store.may(Act::GrantUpdate));
     let updates = if may_grant_update {
         right(
             tr("May update"),
             tr("Updates and rolls back Polybius, only for someone who may update too."),
             update_switch(store, id),
-        )
-    } else {
-        view! {}
-    };
-    let monitors = if may_grant_monitor {
-        right(
-            tr("May monitor the server"),
-            tr("Lets it watch the server's resources. It has no tool for that yet."),
-            crate::monitor::monitor_control(store, id),
         )
     } else {
         view! {}
@@ -699,7 +690,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (foreground) (session) (context) (idle) }
+                ul(class="divide-y divide-border text-sm") { (updates) (subagents) (foreground) (session) (context) (idle) }
             }
             div {
                 span(class="label") { (tr("Wake-ups")) }
@@ -969,8 +960,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             .collect::<Vec<_>>();
         view! { ul(class="flex flex-wrap gap-1/2") { (chips) } }
     };
-    let (may_make_head, may_grant_update, may_grant_monitor) =
-        untrack(|| (store.may(Act::MakeHead), store.may(Act::GrantUpdate), store.may(Act::GrantMonitor)));
+    let (may_make_head, may_grant_update) = untrack(|| (store.may(Act::MakeHead), store.may(Act::GrantUpdate)));
     let head_button = move || {
         if !may_make_head {
             return view! {};
@@ -1035,15 +1025,6 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
     } else {
         view! {}
     };
-    let monitors = if may_grant_monitor {
-        right(
-            tr("May monitor the server"),
-            tr("Sees the server's resources live: its processors, memory, disks, network and processes."),
-            crate::monitor::monitor_control(store, id),
-        )
-    } else {
-        view! {}
-    };
     view! {
         li(class="space-y-1 py-2 first:pt-0 last:pb-0") {
             div(class="flex items-center gap-1") {
@@ -1065,7 +1046,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                 span(class="label") { (count) }
                 (chips)
             }
-            ul(class="divide-y divide-border text-sm") { (updates) (monitors) }
+            ul(class="divide-y divide-border text-sm") { (updates) }
         }
     }
 }
