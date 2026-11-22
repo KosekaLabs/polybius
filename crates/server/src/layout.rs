@@ -178,7 +178,8 @@ impl Layout {
     ///
     /// In the last two, the program's folder is the one given (`program::home_given`), else `.polybius` in the data
     /// folder (a development checkout). A data folder with a database at its top (`polybius.db`, as workspaces were
-    /// once kept) and no `layout.json` is refused: nothing reads it any more, and no workspace is made beside it.
+    /// once kept, or a folder of that name left in its place), no `layout.json` and no `workspaces/` is refused:
+    /// nothing reads it any more, and no workspace is made beside it.
     pub fn found_in(data: impl Into<PathBuf>) -> Result<Self, String> {
         Self::found_with(data.into(), program::home_given())
     }
@@ -188,7 +189,7 @@ impl Layout {
         if let Some(recorded) = read_record(&data) {
             return Ok(Self::from_record(data, &recorded));
         }
-        if data.join(FORMER_DATABASE).is_file() {
+        if data.join(FORMER_DATABASE).exists() && !data.join("workspaces").is_dir() {
             return Err(format!(
                 "{} holds a database at its top ({FORMER_DATABASE}) and no {RECORD}: a workspace as Polybius once kept it, \
                  which this version does not read. Polybius does not start on it, nor make a new workspace beside it: \
@@ -1084,6 +1085,10 @@ pub(crate) mod tests {
         let refused = Layout::found_with(former.clone(), home.clone()).unwrap_err();
         assert!(refused.contains("polybius.db") && refused.contains("does not read"), "{refused}");
         assert_eq!(std::fs::read_dir(&former).unwrap().count(), 1);
+        // (So is a folder of that name where no workspace is.)
+        std::fs::remove_file(former.join("polybius.db")).unwrap();
+        std::fs::create_dir_all(former.join("polybius.db")).unwrap();
+        assert!(Layout::found_with(former.clone(), home.clone()).is_err());
         // (A folder of that name beside a record is nothing to it.)
         std::fs::create_dir_all(recorded.join("polybius.db")).unwrap();
         assert!(Layout::found_with(recorded.clone(), home).is_ok());

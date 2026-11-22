@@ -1,6 +1,6 @@
 //! The command line. `polybius` runs the server; its commands work on the workspace: through the running server (a
-//! socket in the workspace's folder that only the server's own user can open), or on the workspace directly when the
-//! server is stopped, holding the workspace's lock so the two never meet.
+//! socket in the program folder's `run/` that only the server's own user can open), or on the workspace directly when
+//! the server is stopped, holding the workspace's lock so the two never meet.
 
 use std::path::{Path, PathBuf};
 
@@ -168,27 +168,33 @@ pub fn serves(args: &[String]) -> bool {
 /// Runs what the arguments say.
 pub async fn run(args: Vec<String>) -> Result<()> {
     let (data, words) = parse(&args)?;
+    // (These three read no data folder: they answer whatever it holds.)
+    match words.first().map(String::as_str) {
+        Some("help" | "--help" | "-h") => {
+            print!("{HELP}");
+            return Ok(());
+        }
+        Some("version" | "--version" | "-V") => {
+            println!("{}", crate::deploy::version());
+            return Ok(());
+        }
+        Some("self-test") => {
+            return match crate::selftest::run(|line| println!("{line}")).await {
+                Ok(()) => {
+                    println!("The agents' self-test passed.");
+                    Ok(())
+                }
+                Err(problem) => bail!("The agents' self-test failed: {problem}"),
+            };
+        }
+        _ => {}
+    }
     let layout = match Layout::from_folder(data) {
         Ok(layout) => layout,
         Err(problem) => bail!("{problem}"),
     };
     match words.first().map(String::as_str) {
         None | Some("serve") => crate::serve(layout).await,
-        Some("help" | "--help" | "-h") => {
-            print!("{HELP}");
-            Ok(())
-        }
-        Some("version" | "--version" | "-V") => {
-            println!("{}", crate::deploy::version());
-            Ok(())
-        }
-        Some("self-test") => match crate::selftest::run(|line| println!("{line}")).await {
-            Ok(()) => {
-                println!("The agents' self-test passed.");
-                Ok(())
-            }
-            Err(problem) => bail!("The agents' self-test failed: {problem}"),
-        },
         Some("restore") => restore(&layout, &words[1..]).await,
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
