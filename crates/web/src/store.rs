@@ -21,12 +21,6 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 
 const LAST_CHANNEL_KEY: &str = "polybius-channel";
-/// Where a page once kept the latest message it had seen in each conversation, when what was unread was the device's:
-/// cleared as the page loads.
-const OLD_SEEN_KEY: &str = "polybius-seen";
-/// Where a page once kept whether the sidebar was retracted on a computer, when it could be: cleared as the page
-/// loads (it always stays now).
-const OLD_RETRACTED_KEY: &str = "polybius-sidebar-retracted";
 
 thread_local! {
     /// How many of the admin's changes to the channels' order are on their way to the server.
@@ -681,10 +675,6 @@ impl Store {
             s.keep_only(&joined);
             s.take(&workspace.read_states);
         });
-        if let Some(s) = storage() {
-            let _ = s.remove_item(OLD_SEEN_KEY);
-            let _ = s.remove_item(OLD_RETRACTED_KEY);
-        }
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);
             return;

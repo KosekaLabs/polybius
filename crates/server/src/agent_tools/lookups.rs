@@ -232,7 +232,6 @@ fn doing(status: &polybius_protocol::PartyStatus) -> Option<String> {
         (Some(Activity::Attaching), _) => "attaching a file",
         // (The kind of tool an agent uses, in a word: `reading`, `executing`…)
         (None, Some(tool)) => tool.as_str(),
-        (None, None) if status.tools => "working",
         (None, None) if status.thinking => "thinking",
         (None, None) => return None,
     };
@@ -431,7 +430,7 @@ async fn commits_shown(state: &AppState, user: &User, theirs: &[&Channel], now: 
     let hosted: Vec<&Channel> = theirs
         .iter()
         .copied()
-        .filter(|c| c.repository.as_ref().is_some_and(|r| r.kind == polybius_protocol::RepositoryKind::Hosted))
+        .filter(|c| c.repository.is_some())
         .collect();
     let address = crate::signing::choices(state, user).await.identity.address;
     let whom = crate::contributions::Whom::of(user, &state.public_origin).with_address(&address);
@@ -479,7 +478,7 @@ async fn time_shown(state: &AppState, user: &User, now: i64) -> Result<Value, St
         let mut shown = json!({ "total": span(total * 1000) });
         if !user.is_agent {
             shown["phone"] = json!(span(ms(told.phone)));
-            shown["computer"] = json!(span(ms(told.computer)));
+            shown["computer"] = json!(span(ms(told.laptop + told.desktop)));
         }
         shown
     };

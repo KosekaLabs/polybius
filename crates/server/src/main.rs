@@ -141,20 +141,6 @@ pub struct AppState {
     pub install: std::sync::Arc<workspaces::Installation>,
 }
 
-/// Removes the temporary files an interrupted run left in the project folders (hidden `.*.part` files).
-fn remove_leftovers(dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
-            remove_leftovers(&path);
-        } else if name.starts_with('.') && name.ends_with(".part") {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
 /// The origin (`scheme://host[:port]`) of a URL.
 fn origin_of(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
@@ -323,8 +309,6 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/members", post(chat::invite_member))
         .route("/channels/{id}/members/{user_id}", delete(chat::remove_member))
         .route("/channels/{id}/leads/{user_id}", put(access::grant_lead).delete(access::revoke_lead))
-        // (Where the release before let someone manage a channel: its pages still ask there.)
-        .route("/channels/{id}/managers/{user_id}", put(access::grant_lead).delete(access::revoke_lead))
         .route(
             "/channels/{id}/picture",
             get(chat::picture)
@@ -364,13 +348,9 @@ fn api() -> Router<AppState> {
         .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/previews", get(previews::view))
         .route("/previews/{name}", post(previews::build_now).delete(previews::remove))
-        .route("/agent", get(agents::view).put(agents::edit))
         .route("/providers", get(providers::list).post(providers::create))
         .route("/providers/{id}", put(providers::edit).delete(providers::remove))
         .route("/providers/{id}/models", get(providers::models))
-        .route("/agent/sign-in", post(agents::sign_in).delete(agents::cancel_sign_in))
-        .route("/agent/sign-in/code", post(agents::sign_in_code))
-        .route("/agent/sign-out", post(agents::sign_out))
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
@@ -474,7 +454,7 @@ pub fn lock_workspace(layout: &Layout) -> Result<WorkspaceLock> {
 }
 
 /// Opens the workspace laid out as `layout` says: its folders made, its database migrated, the installation's accounts
-/// opened beside it (the workspace adopted into them at their first start: see `accounts`), git found. What the server
+/// opened beside it (the workspace their first, at their first start: see `accounts`), git found. What the server
 /// and the command line share; the caller holds the workspace's lock.
 pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     let (layout, db) = open_database(layout).await?;
@@ -493,8 +473,8 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
     if let Err(problem) = crate::layout::guard(&layout) {
         mabe::bail!("{problem}");
     }
-    let (files, folders, avatars, people) = (layout.files(), layout.folders(), layout.avatars(), layout.people_avatars());
-    for dir in [&files, &folders, &avatars, &people] {
+    let (files, avatars, people) = (layout.files(), layout.avatars(), layout.people_avatars());
+    for dir in [&files, &avatars, &people] {
         std::fs::create_dir_all(dir).context(format!("Could not create the data folder {}.", dir.display()))?;
     }
     // The data folder ignores itself, so a workspace's data can never be committed by mistake when it lives inside a
@@ -513,7 +493,6 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
             }
         }
     }
-    remove_leftovers(&folders);
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
     crate::layout::note_established(&layout).context("Could not note the workspace in the data folder.")?;
@@ -567,24 +546,14 @@ pub async fn open_in(
     };
     // What always holds of roles and powers: a head, a lead in each channel.
     access::settle(&state).await.context("Could not settle the workspace's roles.")?;
-    // The branch new repositories start on, what the agent reads and from when messages are unread, at the first start
-    // with none (before any repository is made), then every channel is a repository: those made before are made so,
-    // and their folders brought in.
-    repos::settle_default_branch(&state).await;
-    space::settle_agent_reading(&state.db).await;
-    reads::settle_unread_since(&state.db).await;
+    // Every channel has its repository on disk.
     repos::establish_all(&state).await.context("Could not make the channels' repositories.")?;
-    folders::bring_in_folders(&state).await;
     // Drafts the server left when it stopped are committed now.
     folders::flush_all_drafts(&state).await;
-    // The workspace's log says Polybius started; the channels' former `Log.md` come into their logs, once.
+    // The workspace's log says Polybius started.
     let version = deploy::COMMIT.map_or_else(|| "a build of its own".to_owned(), |c| c.chars().take(8).collect());
     let started = logbook::Entry::new(logbook::kind::SERVER, "Polybius", format!("Started ({version})."));
     logbook::write_workspace(&state, started).await;
-    {
-        let state = state.clone();
-        tokio::spawn(async move { logbook::import_all(&state).await });
-    }
     install.register(state.clone());
     Ok(state)
 }

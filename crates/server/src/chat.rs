@@ -150,7 +150,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             icon: row.get(6)?,
             has_folder: row.get(7)?,
             created_by: row.get(8)?,
-            repository: crate::repos::repository_from(row.get(9)?, row.get(10)?, row.get(11)?),
+            repository: crate::repos::repository_from(row.get(10)?),
             leads: ids(leads),
             picture: row.get(14)?,
             archived_at: row.get(15)?,
@@ -1859,7 +1859,7 @@ mod tests {
         let (sent, _) = post_as_from(&state, channel.id, ada, form("From my phone."), Some(phone.clone())).await.unwrap();
         assert_eq!(sent.sent_from.as_ref(), Some(&phone));
         assert_eq!(message_by_id(&state.db, sent.id).await.unwrap().unwrap().sent_from, Some(phone));
-        // None known (an agent's, a page too old to say).
+        // None known (an agent's, a page that names none).
         let (plain, _) = post_as(&state, channel.id, bo, form("Hi.")).await.unwrap();
         assert_eq!(plain.sent_from, None);
         // A browser's id the person never connected with names no device.

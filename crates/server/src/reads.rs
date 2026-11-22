@@ -24,16 +24,15 @@ use crate::{
     AppState,
     auth::CurrentUser,
     chat::{accessible_channel, audience},
-    db::{Db, now, set_setting, setting},
+    db::{Db, now, setting},
     error::{ApiError, ApiResult},
 };
 
 /// The setting that says from when messages are new to a person in a conversation where they have no mark yet (a
-/// time, in milliseconds): set at the first start that keeps what is unread on the server.
+/// time, in milliseconds; without it, from the beginning).
 const UNREAD_SINCE: &str = "unread_since";
-/// The setting that says from when a thread's replies are new to a person (a time, in milliseconds): set at the first
-/// start that counts them, so the replies people saw before (with no mark kept in their threads) do not all turn
-/// unread at once.
+/// The setting that says from when a thread's replies are new to a person with no mark in it (a time, in
+/// milliseconds; without it, from the beginning).
 const UNREAD_THREADS_SINCE: &str = "unread_threads_since";
 
 /// `user_id` has read `channel` (the thread `thread_root` in it, if given) up to `message_id`: their mark moves there
@@ -166,33 +165,6 @@ pub async fn marks(db: &Db, channel_id: Id) -> ApiResult<Vec<ReadMark>> {
         });
     }
     Ok(marks)
-}
-
-/// Sets from when messages are new to people who have no mark in a conversation, at the first start with none: from
-/// the beginning in a new workspace (no one has an account yet); from now in one from before, where people read before
-/// their marks were kept, so what they read then does not all turn unread at once.
-pub async fn settle_unread_since(db: &Db) {
-    for key in [UNREAD_SINCE, UNREAD_THREADS_SINCE] {
-        settle_since(db, key).await;
-    }
-}
-
-/// Sets one of the settings saying from when messages are new, at the first start with none.
-async fn settle_since(db: &Db, key: &str) {
-    if !matches!(setting(db, key).await, Ok(None)) {
-        return;
-    }
-    let existing = match crate::auth::all_users(db).await {
-        Ok(users) => !users.is_empty(),
-        Err(e) => {
-            tracing::error!("Could not tell whether the workspace is new: {e:?}");
-            return;
-        }
-    };
-    let since = if existing { now() } else { 0 };
-    if let Err(e) = set_setting(db, key, Some(&since.to_string())).await {
-        tracing::error!("Could not keep from when messages are unread ({key}): {e:?}");
-    }
 }
 
 /// From when messages are new to a person, by the setting `key` (the beginning, if it was never set).
@@ -356,6 +328,7 @@ mod tests {
     use polybius_protocol::NewMessage;
 
     use super::*;
+    use crate::db::set_setting;
 
     /// A workspace of its own: Ada (the admin), Bo and Cy, and the agent; #general (Ada, Bo, the agent) with a
     /// message of Ada's, Bo's reply in its thread, and a message of Bo's; #design (Cy alone) with a message of Cy's.
@@ -721,28 +694,11 @@ mod tests {
         assert_eq!(threads(&state, ada, 9).await, [(root, None, more)]);
         assert!(threads(&state, cy, 9).await.is_empty());
 
-        // Replies from before the server counted threads are not new.
+        // Replies from before the time threads count from are not new.
         let later = (now() + 60_000).to_string();
         set_setting(&state.db, UNREAD_THREADS_SINCE, Some(&later)).await.unwrap();
         assert!(threads(&state, ada, 9).await.is_empty());
         assert!(threads(&state, ada, 1).await.is_empty());
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn unread_counts_from_the_start_in_a_new_workspace_and_from_now_in_an_older_one() {
-        let (state, data, _) = workspace("since").await;
-        // (The workspace was opened before it had anyone: from the beginning.)
-        assert_eq!(since_setting(&state.db, UNREAD_SINCE).await, 0);
-        // Set once, it stays.
-        settle_unread_since(&state.db).await;
-        assert_eq!(since_setting(&state.db, UNREAD_SINCE).await, 0);
-        // A workspace from before, with people in it: from now.
-        set_setting(&state.db, UNREAD_SINCE, None).await.unwrap();
-        let before = now();
-        settle_unread_since(&state.db).await;
-        assert!(since_setting(&state.db, UNREAD_SINCE).await >= before);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

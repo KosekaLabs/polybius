@@ -78,8 +78,7 @@ pub(in crate::work) struct Record {
     /// Its subagents, as the ledger had them (see `subagents::snapshot`).
     pub subagents: Value,
     /// It was to roll over (see `rollover`), and whether a fresh session then carries the work on at once: the server
-    /// back from the restart rolls it over all the same. (None for a record kept before.)
-    #[serde(default)]
+    /// back from the restart rolls it over all the same.
     pub rolling: Option<bool>,
 }
 
@@ -89,8 +88,7 @@ pub(in crate::work) struct KeptTools {
     pub folders: crate::agent_tools::Folders,
     pub reads_server: bool,
     pub memory: bool,
-    /// What runs its jobs (see `agent_jobs`; none for a session kept before jobs).
-    #[serde(default)]
+    /// What runs its jobs (see `agent_jobs`), if anything does.
     pub jail: Option<crate::agent_jobs::Jail>,
 }
 

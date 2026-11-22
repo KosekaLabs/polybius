@@ -150,10 +150,6 @@ mod tests {
         assert_eq!(Prefs::parse(Some("[1, 2]")), Prefs::default());
         let partly = Prefs::parse(Some(r#"{"layout": "dvorak", "haptics": 3}"#));
         assert_eq!(partly, Prefs::default());
-        // (What earlier versions kept, its suggestions and whether it was on, is passed over: it always is, on a phone.)
-        let earlier = Prefs::parse(Some(r#"{"on": false, "suggestions": "smart", "layout": "azerty"}"#));
-        assert_eq!(earlier, Prefs { layout: Layout::Azerty, ..Prefs::default() });
-        assert!(!Prefs::default().kept().contains("suggest") && !Prefs::default().kept().contains("\"on\""));
     }
 
     #[test]

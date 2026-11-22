@@ -507,17 +507,11 @@ mod tests {
     }
 
     #[test]
-    fn a_party_still_says_is_admin_to_the_pages_before_roles() {
+    fn a_party_says_its_role_and_a_session_its_powers() {
         let sent = serde_json::to_value(party(1, Role::Head)).unwrap();
-        assert_eq!((sent["role"].as_str(), sent["is_admin"].as_bool()), (Some("head"), Some(true)));
-        assert_eq!(serde_json::to_value(party(2, Role::Member)).unwrap()["is_admin"], false);
-        // Read back, it counts for nothing; a party from before roles reads as a member.
-        let read: User =
-            serde_json::from_value(serde_json::json!({ "id": 3, "username": "u3", "display_name": "U3", "is_admin": true }))
-                .unwrap();
-        assert_eq!(read.role, Role::Member);
+        assert_eq!(sent["role"].as_str(), Some("head"));
         assert_eq!(serde_json::from_value::<User>(sent).unwrap(), party(1, Role::Head));
-        // And a session says who it is and its powers side by side.
+        // A session says who it is and its powers side by side.
         let session = crate::Session {
             me: party(1, Role::Head),
             powers: Powers { admin: true, ..Powers::default() },

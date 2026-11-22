@@ -3,10 +3,9 @@
 //! agent) and its own router (the API as one workspace has always had it, its handlers unchanged).
 //!
 //! A request names its workspace in its path, `/api/w/<slug>/…`, and goes to that workspace's router (see `app`).
-//! One that names none (`/api/…`, as every page before several workspaces asked) goes to the first workspace of the
-//! person signed in, else to the installation's first: the pages of the release before, and the links in
-//! notifications, keep working. What belongs to the installation (signing in, one's account, devices, the server's
-//! settings) reads the accounts whichever workspace's router answers.
+//! One that names none (`/api/…`: a page that does not know its workspace yet, a link in a notification) goes to the
+//! first workspace of the person signed in, else to the installation's first. What belongs to the installation (signing
+//! in, one's account, devices, the server's settings) reads the accounts whichever workspace's router answers.
 //!
 //! Each workspace's ids are its own range (see `accounts::ID_SPAN`), so a channel's number alone tells its workspace
 //! (`accounts::workspace_of_id`), and a request in one workspace never finds anything of another: everything it reads is
@@ -499,7 +498,8 @@ pub(crate) mod tests {
         let users = crate::auth::all_users(&first.db).await.unwrap();
         let (ada, bo) = (users[0].clone(), users[1].clone());
         let second = create(&install, Some(&ada), "second", "Second").await.unwrap();
-        // Cy signs up with an invite to the second workspace (through the first's router, as an old page would).
+        // Cy signs up with an invite to the second workspace (through the first's router, as a page that names no
+        // workspace does).
         let invite = crate::auth::create_invite(&second, Some(ada.id)).await.unwrap();
         let mut form = polybius_protocol::SignUp {
             invite: invite.token,

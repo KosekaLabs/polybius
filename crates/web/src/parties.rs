@@ -200,21 +200,20 @@ fn tool_words(tool: ToolUse) -> &'static str {
 }
 
 /// What an agent is doing, in a word, as it goes on (`Thinking…`): while a tool use of its own is under way, its kind
-/// (`Reading…`, `Executing…`; an older server says only that one is: working), else thinking while a turn of its
+/// (`Reading…`, `Executing…`), else thinking while a turn of its
 /// runs; between its turns, a job of its in the background (`Building…`, `Running…`). None while it rests, or while
 /// only its subagents work (their count shows apart).
 pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     let status = status?;
     match status.tool {
         Some(tool) => Some(tool_words(tool)),
-        None if status.tools => Some(tr("Working…")),
         None if status.thinking => Some(tr("Thinking…")),
         None => None,
     }
 }
 
 /// What someone writing, recording or attaching a file is doing, in a word, by for whom: what it is, only for the one
-/// looking (or from an older server, which does not say); else grinding for an agent, huddling for an agent with
+/// looking (or when it is not said for whom); else grinding for an agent, huddling for an agent with
 /// another, chatting for another person, collaborating in a channel, whatever it is.
 fn writing(activity: Activity, to: Option<WritingTo>) -> &'static str {
     match to {
@@ -279,7 +278,7 @@ pub fn kind_words(kind: Device, count: usize) -> String {
 }
 
 /// The devices a person is on, by kind in the order they show (a phone, a laptop, a desktop), each kind with the names
-/// of its devices (empty for a page too old to name its own).
+/// of its devices (empty for a page that names none).
 pub fn device_groups(on: &[OnDevice]) -> Vec<(Device, Vec<String>)> {
     Device::ALL
         .into_iter()
@@ -757,7 +756,7 @@ mod tests {
         // Idle starts at five minutes, whatever a clock behind the server's makes of it.
         assert_eq!(idle_words(now, Some(before(now, 4.0))), "Idle for 5 min");
         assert_eq!(idle_words(now, Some(before(now, -1.0))), "Idle for 5 min");
-        // An older server does not say since when.
+        // Since when is not always known.
         assert_eq!(idle_words(now, None), "Idle");
     }
 
@@ -839,7 +838,7 @@ mod tests {
         // An agent writing through its draft, the same, before its state.
         let drafting = PartyStatus { thinking: true, ..writes(Some(WritingTo::Agent)) };
         assert_eq!(line(&drafting), "Grinding…");
-        // An older server says nothing of to whom: writing.
+        // Not said for whom: writing.
         assert_eq!(line(&writes(None)), "Writing…");
         // Recording and attaching the same: what it is only for the one it is for; else for whom, whatever it is.
         let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::You)) };
@@ -869,7 +868,7 @@ mod tests {
         assert_eq!(line(&recording), "Recording…");
         let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::default() };
         assert_eq!(line(&thinking), "Thinking…");
-        let tools = PartyStatus { tools: true, tool: Some(ToolUse::Executing), ..thinking.clone() };
+        let tools = PartyStatus { tool: Some(ToolUse::Executing), ..thinking.clone() };
         assert_eq!(line(&tools), "Executing…");
         for status in [writes(Some(WritingTo::You)), recording, thinking, tools] {
             assert_eq!(line(&status), line_under_name(Some(&status), now, 0));
@@ -921,7 +920,7 @@ mod tests {
             device_tag_words(Device::Laptop, &names(&["Mac", "Windows PC", "Linux PC"])),
             "3 laptops: Mac, Windows PC, Linux PC"
         );
-        // Pages too old to name their device are only counted.
+        // Pages that name no device are only counted.
         assert_eq!(device_tag_words(Device::Desktop, &names(&[""])), "Desktop");
         assert_eq!(device_tag_words(Device::Laptop, &names(&["", "Mac"])), "2 laptops: Mac");
     }
@@ -931,7 +930,7 @@ mod tests {
         let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
         assert_eq!(agent_state(Some(&thinking)), Some("Thinking…"));
         // A tool use of its own under way: its kind, in a word.
-        let using = |tool| PartyStatus { thinking: true, tools: true, tool: Some(tool), ..PartyStatus::default() };
+        let using = |tool| PartyStatus { thinking: true, tool: Some(tool), ..PartyStatus::default() };
         let words = [
             (ToolUse::Reading, "Reading…"),
             (ToolUse::Editing, "Editing…"),
@@ -951,9 +950,6 @@ mod tests {
             assert_eq!(agent_state(Some(&using(tool))), Some(said));
             assert_eq!(doing_words(Some(&using(tool))).as_deref(), Some(said));
         }
-        // An older server says only that one is under way: working.
-        let tools = PartyStatus { thinking: true, tools: true, ..PartyStatus::default() };
-        assert_eq!(agent_state(Some(&tools)), Some("Working…"));
         // Its draft changing comes first, said by to whom it writes.
         let drafting =
             PartyStatus { activity: Some(Activity::Typing), writing_to: Some(WritingTo::Others), ..using(ToolUse::Reading) };

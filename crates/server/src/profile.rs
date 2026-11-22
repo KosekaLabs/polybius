@@ -317,7 +317,6 @@ pub async fn drop_avatar(state: AppState, id: Id) -> ApiResult<Json<User>> {
         crate::accounts::change(&state.accounts, id, crate::accounts::Change { avatar: Some(None), ..Default::default() })
             .await?;
         let _ = tokio::fs::remove_file(avatar_path(&state, id)).await;
-        let _ = tokio::fs::remove_file(state.layout.avatars().join(id.to_string())).await;
         Ok(Json(updated(&state, id).await?))
     })
     .await
@@ -338,10 +337,7 @@ pub async fn remove_avatar(State(state): State<AppState>, CurrentUser(me): Curre
 pub async fn avatar(State(state): State<AppState>, CurrentUser(_): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
     let not_found = || ApiError::NotFound("This person has no profile picture.".into());
     user_by_id(&state.db, id).await?.and_then(|u| u.avatar).ok_or_else(not_found)?;
-    // (Kept in the installation's pictures; one set before, in the workspace's own.)
-    let path = avatar_path(&state, id);
-    let path = if path.exists() { path } else { state.layout.avatars().join(id.to_string()) };
-    picture_response(&path, not_found).await
+    picture_response(&avatar_path(&state, id), not_found).await
 }
 
 #[cfg(test)]

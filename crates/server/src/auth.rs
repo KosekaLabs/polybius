@@ -596,7 +596,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         let invite = create_invite(&state, None).await.unwrap();
-        // A client from before these were asked: the defaults (signed, the agents committing in one's name).
+        // A client that says none of these: the defaults (signed, the agents committing in one's name).
         let mut older: SignUp = serde_json::from_value(serde_json::json!({
             "invite": invite.token, "username": "ada", "display_name": "Ada", "password": "",
         }))

@@ -208,11 +208,6 @@ fn write_record(layout: &Layout, record: &Record) -> std::io::Result<()> {
     std::fs::rename(&part, &path)
 }
 
-/// Whether this workspace was ever updated (deployed, as it was called) by Polybius: it kept a log or a record of it.
-pub(crate) fn ever_updated(layout: &Layout) -> bool {
-    [layout.update_log(), layout.update_record()].iter().any(|path| path.is_file())
-}
-
 /// The last thing said about an update or a rollback, if anything was.
 pub(crate) fn last_notice(layout: &Layout) -> Option<UpdateNotice> {
     read_record(layout).last
