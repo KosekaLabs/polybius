@@ -69,8 +69,6 @@
 	--pbx-inset: calc((var(--pbx-line) - 32px) / 2);
 	/* The attach and record buttons side by side, until the box has measured them. */
 	--pbx-tools: calc(64px + var(--pbx-s) / 2);
-	/* The scroll bands keep clear of the corners. */
-	--pbx-band-x: min(var(--pbx-r), calc(var(--pbx-line) / 2));
 
 	position: relative;
 	box-sizing: border-box;
@@ -157,10 +155,16 @@
 		"clig" 0;
 }
 
-/* Its text is never masked or faded: at an edge with more text beyond it (`data-more-above`, `data-more-below`), it
-   passes under a gradient blur, the one under the app's header and at the sidebar's ends (the bands, below), over a
-   line and a little more (`--pbx-fade-depth`, prompt.js). (A mask also made WebKit leave parts of a text it was editing
-   unpainted.) */
+/* Its text is never masked or faded, and stays sharp up to the box's edge. While it scrolls (`data-overflows`), the
+   text reaches past the edge, out of the box, by `--pbx-fade-depth` (prompt.js): it goes on there under a gradient
+   blur, the one under the app's header and at the sidebar's ends (the bands, below), growing from nothing at the edge
+   until the text is gone. (A mask also made WebKit leave parts of a text it was editing unpainted.) The text's
+   place on screen stays where it was: the margin takes back what the padding adds. */
+.pbx[data-overflows] .pbx-editor {
+	max-height: calc(var(--pbx-max) + 2 * var(--pbx-fade-depth, 0px));
+	margin-block: calc(-1 * var(--pbx-fade-depth, 0px));
+	padding-block: calc(var(--pbx-s) + var(--pbx-fade-depth, 0px));
+}
 
 .pbx .pbx-editor:focus,
 .pbx .pbx-editor:focus-visible {
@@ -919,45 +923,38 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The bands over the edges of the text, where it goes on beyond them: a blur growing towards the edge (paintRamp, the
- * same stacked layers as blur.js's), never a fade.
+ * The bands just outside the box, above and below it: a blur growing from nothing at the box's edge (paintRamp, the
+ * same stacked layers as blur.js's), never a fade and never a tint. Always there, as the header's, over the text that
+ * goes on past the edge and over what passes behind; on the bubble, only while its text scrolls (it stands among
+ * messages, which it would blur for nothing).
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx-band {
 	position: absolute;
 	z-index: 2;
-	left: var(--pbx-band-x);
-	right: var(--pbx-band-x);
+	left: 0;
+	right: 0;
 	height: var(--pbx-fade-depth, var(--pbx-scroll-blur));
 	pointer-events: none;
-	/* (Hidden rather than faded: an opacity on the band would leave its layers' blurs nothing to see.) */
+}
+
+/* (Hidden rather than faded: an opacity on the band would leave its layers' blurs nothing to see.) */
+.pbx[data-look="bubble"]:not([data-overflows]) .pbx-band {
 	visibility: hidden;
 }
 
-/* (Inherited, never `visible`: the box's view may be kept hidden, and a band made visible would show over the next.) */
-.pbx[data-more-above] .pbx-band-top,
-.pbx[data-more-below] .pbx-band-bottom {
-	visibility: inherit;
-}
-
 .pbx-band-top {
-	top: 1px;
+	bottom: 100%;
 }
 
 .pbx-band-bottom {
-	bottom: 1px;
+	top: 100%;
 }
 
 .pbx-ramp {
 	position: absolute;
 	inset: 0;
 	pointer-events: none;
-}
-
-.pbx-ramp-tint {
-	background-color: var(--pbx-tint);
-	-webkit-backdrop-filter: saturate(var(--pbx-saturate));
-	backdrop-filter: saturate(var(--pbx-saturate));
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
@@ -1367,13 +1364,12 @@
 	display: none;
 }
 
-/* On the bubble, the bands blur its text alone, with no tint of glass over it: a tint would show as a mist. */
-.pbx[data-look="bubble"] .pbx-ramp-tint {
-	display: none;
-}
-
 .pbx[data-look="bubble"] .pbx-editor {
 	padding: var(--pbx-pad) var(--pbx-end) var(--pbx-pad) var(--pbx-start);
+}
+
+.pbx[data-look="bubble"][data-overflows] .pbx-editor {
+	padding-block: calc(var(--pbx-pad) + var(--pbx-fade-depth, 0px));
 }
 
 .pbx[data-look="bubble"] .pbx-placeholder {
