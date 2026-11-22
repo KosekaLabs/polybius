@@ -131,7 +131,6 @@
 		calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + var(--pbx-s));
 	overflow-x: hidden;
 	overflow-y: auto;
-	overscroll-behavior: contain;
 	scrollbar-width: none;
 	outline: none;
 	color: var(--pbx-prompt-text);
@@ -1254,7 +1253,6 @@
 		min(360px, calc(var(--app-height, 100dvh) - var(--composer-height, 90px) - var(--header-height, 64px) - var(--pbx-s)))
 	);
 	overflow-y: auto;
-	overscroll-behavior: contain;
 	scrollbar-width: none;
 }
 
