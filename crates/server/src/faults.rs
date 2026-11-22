@@ -85,6 +85,7 @@ pub async fn report(state: &AppState, channel: &Channel, agent: &User, thread_ro
 }
 
 /// The fault showing in a place (a channel, or a thread in it), if any.
+#[cfg(test)]
 pub fn showing_at(state: &AppState, (channel_id, thread_root): (Id, Option<Id>)) -> Option<Fault> {
     faults().get(&(state.layout.root().to_path_buf(), channel_id, thread_root)).cloned()
 }

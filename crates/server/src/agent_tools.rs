@@ -2194,8 +2194,8 @@ pub(crate) mod tests {
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["text"]));
         assert_eq!(listed["tools"][24]["inputSchema"]["required"], json!(["message"]));
-        assert_eq!(listed["tools"][25]["inputSchema"]["required"], json!(["message", "text"]));
-        assert_eq!(listed["tools"][26]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(listed["tools"][26]["inputSchema"]["required"], json!(["message", "text"]));
+        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["message"]));
         let (name, config) = server_with(false, Offered::Workspace);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
