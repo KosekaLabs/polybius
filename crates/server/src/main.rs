@@ -432,7 +432,7 @@ fn api() -> Router<AppState> {
             "/voice/live/{key}/{seq}",
             put(transcribe::live::piece).layer(DefaultBodyLimit::max(transcribe::live::MOST_PIECE)),
         )
-        .route("/voice/live/{key}", delete(transcribe::live::discard))
+        .route("/voice/live/{key}", get(transcribe::live::heard).delete(transcribe::live::discard))
         .route("/files/{id}", get(files::serve))
         .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))

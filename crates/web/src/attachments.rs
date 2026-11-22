@@ -1079,6 +1079,19 @@ impl Recorder {
     pub fn elapsed_text(&self) -> String {
         clock_text(self.elapsed.get())
     }
+
+    /// The key the recording under way in `place` sends its pieces under (`/api/voice/live/{key}`), if one is.
+    pub fn live_key_in(&self, place: DraftKey) -> Option<String> {
+        if self.place.get() != Some(place) {
+            return None;
+        }
+        self.session.with(|s| s.as_ref().map(|r| r.id.to_string()))
+    }
+
+    /// `live_key_in`, not tracked.
+    pub fn live_key_in_untracked(&self, place: DraftKey) -> Option<String> {
+        untrack(|| self.live_key_in(place))
+    }
 }
 
 /// Over a sidebar entry's picture, a red dot while the page's recorder records in its conversation (`channel`, or a

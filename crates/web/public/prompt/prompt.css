@@ -572,8 +572,7 @@
 
 .pbx-voice-play,
 .pbx-voice-speed,
-.pbx-voice-text,
-.pbx-rec-discard {
+.pbx-voice-text {
 	display: grid;
 	flex: none;
 	place-items: center;
@@ -611,8 +610,7 @@
 	mask-image: url("../icons/solar/bold/pause.svg");
 }
 
-.pbx-voice-play:active,
-.pbx-rec-discard:active {
+.pbx-voice-play:active {
 	transform: scale(0.92);
 }
 
@@ -625,8 +623,7 @@
 }
 
 /* Round, as wide as tall. (The transcript's leans into the speed's own room, so the gap between them stays.) */
-.pbx-voice-text,
-.pbx-rec-discard {
+.pbx-voice-text {
 	width: 2.15em;
 	color: var(--pbx-muted);
 }
@@ -635,8 +632,7 @@
 	margin-left: -0.125em;
 }
 
-.pbx-voice-text .pbx-icon,
-.pbx-rec-discard .pbx-icon {
+.pbx-voice-text .pbx-icon {
 	width: 1.25em;
 	height: 1.25em;
 }
@@ -648,8 +644,7 @@
 
 @media (hover: hover) {
 	.pbx-voice-speed:hover,
-	.pbx-voice-text:hover,
-	.pbx-rec-discard:hover {
+	.pbx-voice-text:hover {
 		background-color: var(--pbx-hover);
 		color: var(--pbx-text);
 	}
@@ -699,9 +694,10 @@
 	transform: scaleY(1.15);
 }
 
-/* The voice message being recorded, where it goes in the text, laid out as it will be: on its left, where play will
- * be, a red pill with a dot where play's glyph will be and its time so far where what is left will be; then its sound
- * bars moving, and throw it away. Stopped, it waits for its voice message, still. */
+/* The voice message being recorded, where it goes in the text: the same element as the voice message it will be, as
+ * wide, in the record colour. Where play will be, a red pill with a white dot blinking where play's glyph will be and
+ * its time so far where what is left will be; then its 28 bars, moving, each at its own pace; the speed's room, empty;
+ * and its transcript's button. Stopped, it waits for its voice message, still. */
 .pbx-chip.pbx-rec-chip {
 	background-color: rgb(var(--pbx-record-rgb) / 0.1);
 }
@@ -736,49 +732,24 @@
 	background-color: currentColor;
 }
 
-.pbx-rec-chip .pbx-rec-bars {
-	margin-right: calc(var(--voice-gap) - 0.35em);
+.pbx-rec-clock .pbx-rec-time {
+	color: inherit;
+	font-weight: 500;
 }
 
 .pbx-rec-bars {
-	display: inline-flex;
-	align-items: center;
-	gap: 2.5px;
-	height: 1.3em;
 	color: rgb(var(--pbx-record-rgb));
+	cursor: default;
 }
 
-.pbx-rec-bars > span {
-	width: 3px;
-	height: 100%;
-	border-radius: 9999px;
-	background-color: currentColor;
+.pbx-rec-bars .pbx-voice-line > span {
+	transform-origin: center;
 	animation: pbx-rec-bar 0.9s var(--pbx-ease-soft) infinite alternate;
-}
-
-.pbx-rec-bars > span:nth-child(1) {
-	animation-delay: -0.45s;
-}
-
-.pbx-rec-bars > span:nth-child(2) {
-	animation-delay: -0.15s;
-}
-
-.pbx-rec-bars > span:nth-child(3) {
-	animation-delay: -0.6s;
-}
-
-.pbx-rec-bars > span:nth-child(4) {
-	animation-delay: -0.3s;
-}
-
-.pbx-rec-bars > span:nth-child(5) {
-	animation-delay: -0.75s;
 }
 
 @keyframes pbx-rec-bar {
 	0% {
-		transform: scaleY(0.25);
+		transform: scaleY(0.3);
 	}
 
 	100% {
@@ -786,24 +757,20 @@
 	}
 }
 
-.pbx-rec-clock .pbx-rec-time {
-	color: inherit;
-	font-weight: 500;
+/* (The speed's room: there, as wide, unseen.) */
+.pbx-rec-speed {
+	visibility: hidden;
+	pointer-events: none;
 }
 
 .pbx-rec-chip[data-finishing] .pbx-rec-dot,
-.pbx-rec-chip[data-finishing] .pbx-rec-bars > span {
+.pbx-rec-chip[data-finishing] .pbx-rec-bars .pbx-voice-line > span {
 	animation: none;
 	opacity: 0.45;
 }
 
-.pbx-rec-chip[data-finishing] .pbx-rec-discard {
-	opacity: 0.4;
-	pointer-events: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
-	.pbx-rec-bars > span {
+	.pbx-rec-bars .pbx-voice-line > span {
 		animation: none;
 	}
 }
