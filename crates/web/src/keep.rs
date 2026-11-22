@@ -407,7 +407,7 @@ mod tests {
     }
 
     fn uploading(key: &str) -> DraftFile {
-        DraftFile::Uploading(Upload { key: key.into(), name: "big.pdf".into(), mime: "".into(), size: 9, voice_ms: None })
+        DraftFile::Uploading(Upload { key: key.into(), name: "big.pdf".into(), mime: "".into(), size: 9, voice_ms: None, live: None })
     }
 
     fn backup(text: &str, files: Vec<DraftFile>, at: f64, told: bool) -> Backup {

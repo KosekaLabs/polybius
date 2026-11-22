@@ -917,7 +917,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                         }
                         // Kept, to become a note of its own once it is in.
                         Err(_) => {
-                            crate::composer::keep_clip(store, key, blob, ms);
+                            crate::composer::keep_clip(store, key, blob, ms, Some(pieces.live_key()));
                             store
                                 .notice
                                 .set(Some(tr("The voice note could not be added. It was kept as a note of its own.").into()));
