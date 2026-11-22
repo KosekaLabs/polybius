@@ -1925,14 +1925,10 @@ impl Task {
         drop(held);
         self.offer().await;
         // An update it asked for once its turn ended starts now, from what just came in (see `updates::after_turn`);
-        // if it cannot, the session hears why with its next input.
+        // if it cannot, the session is woken to hear why.
         if crate::updates::after_turn_pending(self.at) {
             let (state, at) = (self.state.clone(), self.at);
-            tokio::spawn(async move {
-                if let Some(said) = crate::updates::start_after_turn(&state, at, is_error || stopped).await {
-                    keep_waiting(at, vec![said]);
-                }
-            });
+            tokio::spawn(async move { crate::updates::start_after_turn(&state, at, is_error || stopped).await });
         }
         // A turn that failed for want of room (its harness said so, or it failed with its context near full) would fail
         // again in this session, Claude Code's compaction being off: it rolls over, and the next input starts a fresh
