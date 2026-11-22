@@ -17,7 +17,7 @@ use axum::{
     http::request::Parts,
 };
 use polybius_protocol::{
-    AdminGrant, Channel, ChannelKind, Event, HeadGrant, Id, MonitorHolder, Powers, Role, User,
+    Channel, ChannelKind, Event, HeadGrant, Id, MonitorHolder, Powers, Role, User,
     access::{self, Act, Standing},
     words::{Notice, words},
 };
@@ -334,46 +334,6 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
 pub async fn list_admins(State(state): State<AppState>, access: Access) -> ApiResult<Json<Vec<Id>>> {
     access.require(Act::GrantAdmin)?;
     Ok(Json(admins(&state.db).await?.iter().map(|a| a.id).collect()))
-}
-
-/// `PUT /api/admins/{user_id}`: an admin makes someone an admin, or no longer, typing their own password again; the
-/// other admins are told, in their conversation with the agent. Answers the admins now.
-pub async fn edit_admin(
-    State(state): State<AppState>,
-    access: Access,
-    Path(user_id): Path<Id>,
-    Json(form): Json<AdminGrant>,
-) -> ApiResult<Json<Vec<Id>>> {
-    access.require(Act::GrantAdmin)?;
-    to_completion(async move {
-        if let Some(answer) = &form.passkey {
-            if !crate::passkeys::confirmed(&state, access.me.id, answer).await? {
-                return Err(ApiError::Forbidden("This passkey was not accepted. Try again.".into()));
-            }
-        } else {
-            if form.password.chars().count() > crate::auth::MAX_PASSWORD {
-                return Err(ApiError::Forbidden("That password is wrong.".into()));
-            }
-            let hash = crate::accounts::password_hash(&state.accounts, access.me.id).await?;
-            if !crate::auth::verify_password(form.password, hash).await {
-                return Err(ApiError::Forbidden("That password is wrong.".into()));
-            }
-        }
-        let user = user_by_id(&state.db, user_id)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("This person is not in the workspace.".into()))?;
-        let admins = set_admin(&state, &user, form.admin, Some(access.me.id)).await?;
-        let said = if form.admin {
-            words("{who} made {whom} an admin of this server.")
-        } else {
-            words("{who} took admin of this server from {whom}.")
-        };
-        let said = said.with("who", &access.me.display_name).with("whom", &user.display_name).into();
-        let others: Vec<Id> = admins.iter().map(|a| a.id).chain([user.id]).filter(|id| *id != access.me.id).collect();
-        tell_people(&state, &others, &said).await;
-        Ok(Json(admins.iter().map(|a| a.id).collect()))
-    })
-    .await
 }
 
 /// Tells some people something of Polybius's own, each in their conversation with the workspace's agent (if it has
@@ -734,9 +694,7 @@ pub(crate) mod tests {
     async fn heads_and_admins_only_through_their_endpoints() {
         let (state, data, users) = crate::deploy::tests::people("access-endpoints").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        let hash = crate::auth::hash_password("correct horse battery".into()).await.unwrap();
-        state.accounts.conn().await.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (hash, ada.id)).await.unwrap();
-        // A member makes no one a head, sees no admins and makes no one an admin.
+        // A member makes no one a head, and sees no admins.
         let head = |by: User, id: Id, on: bool| {
             let state = state.clone();
             async move {
@@ -744,22 +702,11 @@ pub(crate) mod tests {
                 edit_head(State(state.clone()), access, Path(id), Json(HeadGrant { head: on })).await.map(|j| j.0)
             }
         };
-        let admin = |by: User, id: Id, password: &str| {
-            let (state, password) = (state.clone(), password.to_owned());
-            async move {
-                let access = as_access(&state, &by).await;
-                let form = Json(AdminGrant { admin: true, password, passkey: None });
-                edit_admin(State(state.clone()), access, Path(id), form).await.map(|j| j.0)
-            }
-        };
         assert!(matches!(head(bo.clone(), bo.id, true).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(list_admins(State(state.clone()), as_access(&state, bo).await).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(admin(bo.clone(), bo.id, "correct horse battery").await, Err(ApiError::Forbidden(_))));
-        // A head makes a head; an admin makes an admin, with their password typed again.
+        // A head makes a head; an admin is made only from the server's command line, as root.
         assert_eq!(head(ada.clone(), bo.id, true).await.unwrap().role, Role::Head);
-        assert!(matches!(admin(bo.clone(), cy.id, "correct horse battery").await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(admin(ada.clone(), cy.id, "wrong horse battery").await, Err(ApiError::Forbidden(_))));
-        assert_eq!(admin(ada.clone(), cy.id, "correct horse battery").await.unwrap(), [ada.id, cy.id]);
+        set_admin(&state, cy, true, None).await.unwrap();
         assert_eq!(list_admins(State(state.clone()), as_access(&state, cy).await).await.unwrap().0, [ada.id, cy.id]);
         // (A head is no admin, an admin no head: Cy, an admin, makes no head.)
         assert!(matches!(head(cy.clone(), cy.id, true).await, Err(ApiError::Forbidden(_))));

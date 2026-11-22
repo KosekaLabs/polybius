@@ -45,7 +45,7 @@ use crate::{
 
 /// The log format every list of commits is read in: id, author, time (seconds), first line; fields and records apart
 /// by characters a commit's first line never holds.
-const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%cn%x1f%ae%x1f%ce%x1f%s%x1e";
+pub(crate) const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%cn%x1f%ae%x1f%ce%x1f%s%x1e";
 /// How long a browsing command may run.
 const COMMAND_TIME: Duration = Duration::from_secs(30);
 /// The largest file shown or downloaded from the browser.
@@ -703,7 +703,7 @@ pub struct Listed {
 
 /// Commits printed with `LOG_FORMAT`. A commit's committer is named only when not its author (another name or
 /// address).
-fn parse_commits(text: &str) -> Vec<Listed> {
+pub(crate) fn parse_commits(text: &str) -> Vec<Listed> {
     text.split('\x1e')
         .filter_map(|record| {
             let mut fields = record.trim_start_matches('\n').split('\x1f');

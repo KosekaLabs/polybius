@@ -725,6 +725,25 @@ await test("said stopped and recording again in the same moment, the recording s
 	b.box.destroy()
 })
 
+await test("a recording whose chip is deleted is thrown away: it stops, and undo never brings it back", () => {
+	const b = mountVoice(linux, "hello", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:02"})
+	assert.ok(b.editor.querySelector(".pbx-rec-chip"))
+	// Backspace after it takes it, as any chip.
+	b.editor.dispatch("beforeinput", {inputType: "deleteContentBackward", isComposing: false, getTargetRanges: () => []})
+	b.flush()
+	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
+	assert.equal(b.named("onDiscard").length, 1, "the recording is thrown away")
+	// Undone, the text comes back without it.
+	b.editor.dispatch("keydown", {key: "z", ctrlKey: true, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	b.flush()
+	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
+	assert.equal(b.named("onDiscard").length, 1)
+	b.box.setRecording({state: "idle", label: ""})
+	b.box.destroy()
+})
+
 await test("stopped for real, then recording again later: the new recording is another one", async () => {
 	const b = mountVoice(linux, "hello", [])
 	b.place(5)

@@ -31,7 +31,7 @@
 //! | `backups.rs` | `SetBackups` | admins |
 //! | `builds.rs` | `CleanBuilds` | admins |
 //! | `address.rs` | `SetAddress` | admins |
-//! | `access.rs` admins list, grant, revoke; `cli.rs` `admin` | `GrantAdmin` | admins (the command line: the server's holder) |
+//! | `access.rs` admins list; `cli.rs` `admin` | `GrantAdmin` | admins (making or unmaking one: root on the server alone, `sudo polybius admin grant`) |
 //! | `agent_access.rs` folders and graphics card | `GiveAgentServerAccess` | admins |
 //! | `server_read.rs` reading the server: the right and its calls (each read is for an admin, unless an admin lets anyone) | `GiveAgentServerAccess` | admins |
 //! | `agents.rs` `claude_bin`, sign-in, sign-out | `SignInAgent` | admins |
@@ -255,7 +255,7 @@ impl Act {
             SetBackups => words("see and set the backups"),
             CleanBuilds => words("see and clean the build folders"),
             SetAddress => words("change Polybius's address"),
-            GrantAdmin => words("see and change who is an admin"),
+            GrantAdmin => words("see who is an admin"),
             GiveAgentServerAccess => words("give an agent folders or the graphics card of the server"),
             SignInAgent => words("sign an agent in or out"),
             SeeServerPaths => words("see where things are on the server"),

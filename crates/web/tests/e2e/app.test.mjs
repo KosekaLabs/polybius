@@ -744,7 +744,7 @@ async function steps(page) {
 		)
 
 	await test(page, "a note is made, written and kept", async () => {
-		await mark("button, [role=tab], [role=radio]", "Files", "files")
+		await mark("button, [role=tab], [role=radio]", "Repo", "files")
 		await page.click('[data-e2e="files"]')
 		// (The note's name is asked with the browser's own prompt: answered here. A click while the panes still cross-fade
 		// meets the fade's picture of the page, not the button: tried again once if it asked nothing.)
@@ -764,7 +764,7 @@ async function steps(page) {
 		await page.until(`[...document.querySelectorAll(".note-body p")].some((p) => p.textContent.includes("Written in the browser test."))`, "the note shown with its words")
 		// Kept on the server.
 		const kept = await page.until(
-			`(async () => { const note = await fetch("/api/channels/${channelId}/note?path=Plan.md");
+			`(async () => { const note = await fetch("/api/channels/${channelId}/note?path=.polybius/Plan.md");
 				if (!note.ok) return null;
 				const said = await note.json();
 				return said.content && said.content.includes("Written in the browser test.") ? said.content : null })()`,
@@ -777,7 +777,7 @@ async function steps(page) {
 	})
 
 	await test(page, "a canvas is made, and a rectangle drawn on it is kept", async () => {
-		await mark("button, [role=tab], [role=radio]", "Files", "files-again")
+		await mark("button, [role=tab], [role=radio]", "Repo", "files-again")
 		await page.click('[data-e2e="files-again"]')
 		await page.eval(`window.prompt = () => { window.e2eAskedCanvas = true; return "Sketch" }`)
 		for (let tries = 0; tries < 2; tries++) {
@@ -793,7 +793,7 @@ async function steps(page) {
 		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "r", code: "KeyR", windowsVirtualKeyCode: 82})
 		await page.drag({x: board.x - 80, y: board.y - 60}, {x: board.x + 80, y: board.y + 60})
 		await page.until(
-			`(async () => { const r = await fetch("/api/channels/${channelId}/note?path=Sketch.excalidraw"); if (!r.ok) return false;
+			`(async () => { const r = await fetch("/api/channels/${channelId}/note?path=.polybius/Sketch.excalidraw"); if (!r.ok) return false;
 				const {content} = await r.json(); try { return JSON.parse(content).elements.some((e) => e.type === "rectangle" && !e.isDeleted) } catch { return false } })()`,
 			"the rectangle kept on the server",
 			30_000

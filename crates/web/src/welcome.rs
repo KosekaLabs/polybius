@@ -287,7 +287,7 @@ pub fn Welcome() -> View {
             // from its top rather than losing it above the screen.
             form(class="glass pane spawn m-auto w-full max-w-sm space-y-2 p-2 sm:p-3", on:submit=submit) {
                 div(class="space-y-1") {
-                    span(class="glass-chip grid h-12 w-12 place-items-center rounded-full") { img(src="/icons/icon.svg", alt="", class="h-6 w-6") }
+                    span(class="glass-chip grid h-12 w-12 place-items-center rounded-full") { img(src="/icons/mark.svg", alt="", class="polybius-mark h-6 w-6") }
                     h1(class="text-2xl font-semibold tracking-tight") {
                         (match step.get() {
                             Step::SignUp => tr("Join the workspace"),

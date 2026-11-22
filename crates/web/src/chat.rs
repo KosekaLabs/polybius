@@ -295,11 +295,12 @@ pub fn Sidebar() -> View {
         div(class="pane-bar top pane-head flex items-center gap-1 px-1 pb-1", data-size-var="--bar-top") {
             // The workspace's picture and name, its title, centred on its picture, cut short when long: the switcher of
             // one's workspaces when there are others (see `workspaces`).
+            // Under its name, where the page's connection to the server stands (`server::status_line`).
             (crate::workspaces::switcher(store))
-            // The server (its view, for whoever may watch it or has terminals on it), with whether the page's connection
-            // to it is up, at the end of the line. (Nothing puts the sidebar away: on a computer it always stays; on a
-            // phone a swipe, or a tap on the conversation beside it, does.)
-            (crate::server::header_button(store))
+            // Search, at the end of the line: the whole workspace, in a view of the main area (`search.rs`). (Nothing
+            // puts the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the conversation
+            // beside it, does.)
+            (crate::search::header_button(store))
         }
         // ("barre-icones" preview: one's notes to self here; the channels and the parties in the rail, `rail.rs`.)
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
@@ -314,7 +315,12 @@ pub fn Sidebar() -> View {
                 (crate::player::stop_over_picture(store, move || notes.get()))
                 button(
                     r#type="button",
-                    class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
+                    class=move || match (notes_open(), crate::server::has_view(store)) {
+                        (true, true) => "row-pill side-row has-action has-two active",
+                        (true, false) => "row-pill side-row has-action active",
+                        (false, true) => "row-pill side-row has-action has-two",
+                        (false, false) => "row-pill side-row has-action",
+                    },
                     title=tr("Your notes to self"),
                     aria-current=move || if notes_open() { "page" } else { "false" },
                     on:click=move |_| crate::parties::open_direct(store, me),
@@ -342,21 +348,18 @@ pub fn Sidebar() -> View {
                         })
                     }
                 }
-                // (With a quiet mark while an update of Polybius is out, for those who may update.)
+                // The server's view, left of the gear, for whoever has it (with a quiet mark while an update of Polybius
+                // is out, for those who may update: the updates are among its settings).
+                (crate::server::foot_button(store))
                 button(
                     r#type="button",
                     class="btn btn-icon side-action settings-button",
-                    aria-label=move || if store.update_available.get() { tr("Settings: update available") } else { tr("Settings") },
-                    title=move || if store.update_available.get() { tr("Settings: update available") } else { tr("Settings") },
+                    aria-label=tr("Settings"),
+                    title=tr("Settings"),
                     aria-pressed=move || (store.screen.get() == Screen::Settings).to_string(),
                     on:click=open_settings,
                 ) {
                     (icon("settings-minimalistic", "h-5 w-5"))
-                    (if store.update_available.get() {
-                        view! { span(class="dot update-mark", aria-hidden="true") }
-                    } else {
-                        view! {}
-                    })
                 }
             }
         }
@@ -718,7 +721,7 @@ fn message_view(
     let lead = if with_header && polybius_speaks {
         view! {
             span(class="grid h-9 w-9 flex-none place-items-center rounded-full glass-chip", title="Polybius") {
-                img(src="/icons/icon.svg", alt="", class="h-4 w-4")
+                img(src="/icons/mark.svg", alt="", class="polybius-mark h-4 w-4")
             }
         }
     } else if with_header {
@@ -761,6 +764,7 @@ fn message_view(
         div(
             class=class,
             tabindex="-1",
+            data-message=id.to_string(),
             on:pointerdown=on_press,
             on:pointermove=on_move,
             on:pointerup=on_lift,
@@ -1157,10 +1161,10 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
     }
     let mut panes = vec![(Pane::Chat, "chat-round-line", tr("Chat"))];
     if has_folder {
-        panes.push((Pane::Folder, "folder-with-files", tr("Files")));
+        panes.push((Pane::Folder, "folder-with-files", tr("Repo")));
     }
     if has_code && !has_folder {
-        panes.push((Pane::Folder, "folder-with-files", tr("Files")));
+        panes.push((Pane::Folder, "folder-with-files", tr("Repo")));
     }
     let segments = panes
         .into_iter()

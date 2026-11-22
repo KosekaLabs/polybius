@@ -1428,7 +1428,7 @@ function mount(host, options) {
 	let drawsCaret = false // Polybius's own keyboard types here: the box draws its caret on a touch screen too
 	let ghostText = "" // the suggested rest of the word, shown after the caret (keyboard.js)
 	let ghostFont = "" // the text's font, read once for the ghost
-	let scrollEdge = null // how far from the text's faded edges the caret is kept (--pbx-scroll-edge, read once)
+	let scrollEdge = null // how far from the text's blurred edges the caret is kept (--pbx-fade-depth, read once)
 
 	const bandStates = [
 		{band: bandTop, direction: "to top", layers: [], tint: null, reach: -1},
@@ -1562,6 +1562,14 @@ function mount(host, options) {
 	}
 
 	function emit() {
+		// A voice message recording whose chip left the text (deleted, cut, however) is thrown away: it stops, for good.
+		if (recordingFile && !recordingFile.finishing && recordingState !== "idle" && !model.files.includes(recordingFile)) {
+			const file = recordingFile
+			recordingFile = null
+			clearTimeout(finishTimer)
+			file.thrownAway = true
+			notify("onDiscard")
+		}
 		notify("onChange", getContent())
 	}
 
@@ -1597,10 +1605,26 @@ function mount(host, options) {
 
 	function restore(entry, range) {
 		lastKind = null
-		model = {text: entry.text, files: entry.files.slice()}
+		model = withoutThrownAway({text: entry.text, files: entry.files.slice()})
 		remembered = range
 		render(true, range)
 		emit()
+	}
+
+	// A step of the history without the voice messages thrown away while they recorded: undone, they never come back.
+	function withoutThrownAway(step) {
+		if (!step.files.some((file) => file && file.thrownAway)) return step
+		let text = ""
+		const files = []
+		for (let i = 0, seen = -1; i < step.text.length; i++) {
+			if (step.text[i] === OBJECT) {
+				const file = step.files[++seen]
+				if (file && file.thrownAway) continue
+				files.push(file)
+			}
+			text += step.text[i]
+		}
+		return {text, files}
 	}
 
 	function undo() {
@@ -2259,7 +2283,15 @@ function mount(host, options) {
 			const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.from === from)
 			if (item) {
 				const box = item.node.getBoundingClientRect()
-				const margin = parseFloat(getComputedStyle(item.node).marginLeft) || 0
+				const style = getComputedStyle(item.node)
+				// After a picture (standing at the left of its line, the text beside it): where what is typed next goes,
+				// right of it, on its first line, not halfway down its side.
+				if (previous === OBJECT && style.float === "left") {
+					const x = box.right + (parseFloat(style.marginRight) || 0)
+					const lineTop = box.top - (parseFloat(style.marginTop) || 0)
+					return {x, top: lineTop + lineHeight() / 2 - tall / 2, height: tall}
+				}
+				const margin = parseFloat(style.marginLeft) || 0
 				const x = previous === OBJECT ? box.right + margin / 2 : box.left - margin / 2
 				return {x, top: box.top + box.height / 2 - tall / 2, height: tall}
 			}
@@ -2316,17 +2348,26 @@ function mount(host, options) {
 		return start
 	}
 
-	// Whether the text is longer than the box shows, so that it scrolls (its edges fade only then: prompt.css).
+	// Whether the text is longer than the box shows, so that it scrolls (its edges blur only then: prompt.css).
 	function markOverflow() {
 		root.toggleAttribute("data-overflows", editor.scrollHeight > editor.clientHeight + 1)
+		markEdges()
 	}
 
-	// Scrolls the text just enough that the caret is in full view, clear of the faded edges. Whether it scrolled.
+	// Whether there is text beyond the top, or the bottom, of what the box shows: the text passes under a gradient blur
+	// at that edge only, over about a line (prompt.css), never where it simply begins or ends.
+	function markEdges() {
+		const beyond = editor.scrollHeight > editor.clientHeight + 1
+		root.toggleAttribute("data-more-above", beyond && editor.scrollTop > 1)
+		root.toggleAttribute("data-more-below", beyond && editor.scrollTop + editor.clientHeight < editor.scrollHeight - 1)
+	}
+
+	// Scrolls the text just enough that the caret is in full view, clear of the blurred edges. Whether it scrolled.
 	function keepInView(spot) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
 		const view = editor.getBoundingClientRect()
 		// (Read once: a style read at every frame of typing made the browser work out the page's styles again.)
-		if (scrollEdge === null) scrollEdge = cssNumber(getComputedStyle(root), "--pbx-scroll-edge", 10)
+		if (scrollEdge === null) scrollEdge = cssNumber(getComputedStyle(root), "--pbx-fade-depth", 10)
 		const edge = scrollEdge
 		let delta = 0
 		if (spot.top < view.top + edge) delta = spot.top - (view.top + edge)
@@ -2522,6 +2563,12 @@ function mount(host, options) {
 		const value = `${left}px`
 		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
 		const flat = editor.clientHeight === 0
+		// How deep the blur over the text's edges reaches: a line and a little more, at the box's own size.
+		const depth = `${Math.round((parseFloat(getComputedStyle(editor).lineHeight) || 24) * 1.25)}px`
+		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
+			root.style.setProperty("--pbx-fade-depth", depth)
+			scrollEdge = null
+		}
 		const style = getComputedStyle(root)
 		for (const state of bandStates) {
 			state.band.hidden = flat
@@ -3235,6 +3282,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "scroll", () => {
+		markEdges()
 		hidePreview()
 		scheduleCaret(false)
 	})
@@ -3254,7 +3302,7 @@ function mount(host, options) {
 		}
 		markSelectedChips()
 		scheduleCaret(true)
-		// The system's caret (a phone's own keyboard), moved to the box's edge, is brought clear of its faded edges, as
+		// The system's caret (a phone's own keyboard), moved to the box's edge, is brought clear of its blurred edges, as
 		// the drawn one is: under them it went out of sight.
 		if (isTouch() && !drawsCaret && focused() && !composing && !lifting && selectionInEditor()?.isCollapsed) revealCaret()
 		updateMentions(false)

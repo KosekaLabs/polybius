@@ -1,8 +1,9 @@
-//! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admins and those
-//! an admin lets update), how the commits made for one are made (`commits.rs`), password, the appearance on this device
-//! (theme, mode, top of the screen), the keyboard on a phone (`keyboard.rs`), one's devices (`devices.rs`), the
-//! workspace (for its heads: its name, invites, its agents and people, its archived channels, the agent), the server
-//! (for its admins: who is an admin, its backups, its build folders (`builds.rs`) and its address), and signing out.
+//! The settings: one's profile (picture, name, username, GitHub account), how the commits made for one are made
+//! (`commits.rs`), password, the appearance on this device (theme, mode, top of the screen), the keyboard on a phone
+//! (`keyboard.rs`), one's devices (`devices.rs`), the workspace (for its heads: its name, invites, its agents and people,
+//! its archived channels, the agent), and signing out. The server's own settings (Polybius's updates, who is an admin,
+//! its backups, its build folders, its address…) are made here too (`server_section`) but shown in the Server view, for
+//! whoever may change them (Amon, 2026-11-22).
 //! Each card shows to whoever may use it, by the rules the server checks (`access`). Polybius never asks for an email
 //! address, only the address on one's commits, which it suggests.
 
@@ -1341,6 +1342,53 @@ fn address_card(store: Store) -> View {
     card(tr("Address"), "", content)
 }
 
+/// What the server's part of the settings is for: whoever may do one of them sees it.
+pub(crate) const SERVER_ACTS: [Act; 11] = [
+    Act::Update,
+    Act::CreateWorkspace,
+    Act::ManageProviders,
+    Act::ShareProviders,
+    Act::GrantAdmin,
+    Act::SetBackups,
+    Act::CleanBuilds,
+    Act::SetAgentConduct,
+    Act::SetTranscription,
+    Act::SetAddress,
+    Act::GiveAgentServerAccess,
+];
+
+/// The server's part of the settings, its title over the cards one may use (`powers`: whether one may do each of
+/// `SERVER_ACTS`); nothing if none.
+pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
+    let may = |act: Act| SERVER_ACTS.iter().position(|a| *a == act).is_some_and(|i| powers.get(i) == Some(&true));
+    if !powers.iter().any(|on| *on) {
+        return view! {};
+    }
+    let shown = |on: bool, card: &dyn Fn() -> View| if on { card() } else { view! {} };
+    let updates = shown(may(Act::Update), &|| {
+        let card = crate::updates::updates_card(store);
+        view! { div(id=crate::updates::UPDATES, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (card) } }
+    });
+    let cards = vec![
+        updates,
+        shown(may(Act::CreateWorkspace), &|| crate::workspaces::workspaces_card(store)),
+        shown(may(Act::ManageProviders) || may(Act::ShareProviders), &|| crate::providers::providers_card(store)),
+        shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)),
+        shown(may(Act::SetBackups), &|| backups_card(store)),
+        shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)),
+        shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)),
+        shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),
+        shown(may(Act::SetAddress), &|| address_card(store)),
+        shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
+    ];
+    view! { (cards) }
+}
+
+/// Whether the person may do something in the server's settings (shown in the Server view, `server.rs`).
+pub(crate) fn has_server_settings(store: Store) -> bool {
+    SERVER_ACTS.iter().any(|act| store.may(*act))
+}
+
 #[component]
 pub fn Settings() -> View {
     let store = use_context::<Store>();
@@ -1380,14 +1428,6 @@ pub fn Settings() -> View {
     // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
     // changed (the profile, the space), losing what is being typed in it.
     let may = move |act| store.may_untracked(act);
-    // (Those an admin lets update see the updates too, without the server's other settings: high up, right under one's
-    // profile.)
-    let updates = if may(Act::Update) {
-        let card = crate::updates::updates_card(store);
-        view! { div(id=crate::updates::UPDATES, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (card) } }
-    } else {
-        view! {}
-    };
     let profile_card = profile(store);
     let commits = crate::commits::commits_card(store);
     let appearance = appearance_card();
@@ -1396,7 +1436,6 @@ pub fn Settings() -> View {
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
     let password_card = crate::passkeys::passkeys_card(store);
-    // The workspace's, for its heads; the server's, for its admins.
     let shown = |on: bool, card: &dyn Fn() -> View| {
         if on {
             card()
@@ -1404,42 +1443,19 @@ pub fn Settings() -> View {
             view! {}
         }
     };
-    // Grouped: the workspace's (its heads'), then the installation's (its admins'); a channel's own are in its dialog.
-    let group = |title: &'static str, acts: &[Act]| {
-        if acts.iter().any(|act| may(*act)) {
-            view! { h2(class="settings-group") { (title) } }
-        } else {
-            view! {}
-        }
+    // One's own settings, then the workspace's by one's role (its heads'). The server's are in the Server view; a
+    // channel's own settings are in its dialog.
+    let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SeeParties, Act::SeeArchived].iter().any(|act| may(*act)) {
+        view! { h2(class="settings-group") { (tr("Workspace")) } }
+    } else {
+        view! {}
     };
-    let workspace_title = group(tr("Workspace"), &[Act::EditWorkspace, Act::ManageAgent, Act::SeeParties, Act::SeeArchived]);
-    let installation_title = group(
-        tr("Installation"),
-        &[
-            Act::GrantAdmin,
-            Act::SetBackups,
-            Act::CleanBuilds,
-            Act::SetAgentConduct,
-            Act::SetTranscription,
-            Act::SetAddress,
-            Act::CreateWorkspace,
-        ],
-    );
     let space = view! {
         (workspace_title)
         (shown(may(Act::EditWorkspace), &|| space_card(store)))
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
         (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
-        (installation_title)
-        (shown(may(Act::CreateWorkspace), &|| crate::workspaces::workspaces_card(store)))
-        (shown(may(Act::ManageProviders) || may(Act::ShareProviders), &|| crate::providers::providers_card(store)))
-        (shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)))
-        (shown(may(Act::SetBackups), &|| backups_card(store)))
-        (shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)))
-        (shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)))
-        (shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)))
-        (shown(may(Act::SetAddress), &|| address_card(store)))
     };
     // One's handle, as it reads in a message: kept current when the username changes.
     let handle = move || store.me.with(|m| m.as_ref().map(|u| format!("@{}", u.username)).unwrap_or_default());
@@ -1463,8 +1479,8 @@ pub fn Settings() -> View {
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
+                    h2(class="settings-group") { (tr("Your settings")) }
                     (profile_card)
-                    (updates)
                     (commits)
                     (appearance)
                     (previews)
