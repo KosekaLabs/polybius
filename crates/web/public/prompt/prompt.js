@@ -1422,7 +1422,7 @@ function mount(host, options) {
 	let clickY = null // after a click: the line nearest to it
 	let breath = "a"
 	let drawsCaret = false // Polybius's own keyboard types here: the box draws its caret on a touch screen too
-	let scrollEdge = null // how far from the text's faded edges the caret is kept (--pbx-scroll-edge, read once)
+	let scrollEdge = null // how far from the text's blurred edges the caret is kept (--pbx-fade-depth, read once)
 
 	const bandStates = [
 		{band: bandTop, direction: "to top", layers: [], tint: null, reach: -1},
@@ -2333,21 +2333,21 @@ function mount(host, options) {
 		return start
 	}
 
-	// Whether the text is longer than the box shows, so that it scrolls (its edges fade only then: prompt.css).
+	// Whether the text is longer than the box shows, so that it scrolls (its edges blur only then: prompt.css).
 	function markOverflow() {
 		root.toggleAttribute("data-overflows", editor.scrollHeight > editor.clientHeight + 1)
 		markEdges()
 	}
 
-	// Whether there is text beyond the top, or the bottom, of what the box shows: the text fades and blurs away at that
-	// edge only, over about a line (prompt.css), never where it simply begins or ends.
+	// Whether there is text beyond the top, or the bottom, of what the box shows: the text passes under a gradient blur
+	// at that edge only, over about a line (prompt.css), never where it simply begins or ends.
 	function markEdges() {
 		const beyond = editor.scrollHeight > editor.clientHeight + 1
 		root.toggleAttribute("data-more-above", beyond && editor.scrollTop > 1)
 		root.toggleAttribute("data-more-below", beyond && editor.scrollTop + editor.clientHeight < editor.scrollHeight - 1)
 	}
 
-	// Scrolls the text just enough that the caret is in full view, clear of the faded edges. Whether it scrolled.
+	// Scrolls the text just enough that the caret is in full view, clear of the blurred edges. Whether it scrolled.
 	function keepInView(spot) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
 		const view = editor.getBoundingClientRect()
@@ -2522,7 +2522,7 @@ function mount(host, options) {
 		const value = `${left}px`
 		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
 		const flat = editor.clientHeight === 0
-		// How deep the text's edges fade and blur: a line and a little more, at the box's own size.
+		// How deep the blur over the text's edges reaches: a line and a little more, at the box's own size.
 		const depth = `${Math.round((parseFloat(getComputedStyle(editor).lineHeight) || 24) * 1.25)}px`
 		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
 			root.style.setProperty("--pbx-fade-depth", depth)
@@ -3261,7 +3261,7 @@ function mount(host, options) {
 		}
 		markSelectedChips()
 		scheduleCaret(true)
-		// The system's caret (a phone's own keyboard), moved to the box's edge, is brought clear of its faded edges, as
+		// The system's caret (a phone's own keyboard), moved to the box's edge, is brought clear of its blurred edges, as
 		// the drawn one is: under them it went out of sight.
 		if (isTouch() && !drawsCaret && focused() && !composing && !lifting && selectionInEditor()?.isCollapsed) revealCaret()
 		updateMentions(false)
