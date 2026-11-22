@@ -567,6 +567,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "send" => drafting::send(state, caller, calls, arguments).await,
         "update" => update(state, caller, arguments).await,
         "version" => version(state, caller).await,
+        "errors" => errors(state, caller, arguments).await,
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
@@ -857,7 +858,8 @@ async fn as_now(state: &AppState, user: &User) -> Result<User, String> {
         .ok_or_else(|| format!("{} is no longer in the workspace.", user.display_name))
 }
 
-/// `update`: updates Polybius to what it follows in its update source, if an admin lets the agent update, and its
+/// `update`: updates Polybius to what it follows in its update source, if an admin lets the agent update, for someone
+/// with a terminal on the server (people update only from there), and its
 /// session has no background task running (the restart would wait for it). Whether someone who asks for it may have it
 /// is the agent's to check (`may`). It starts in the background and answers at once; the restart waits for the agent's
 /// work to end, which the answer says.
@@ -865,6 +867,13 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
     let (agent, asker) = (as_now(state, &caller.agent).await?, caller.asker.clone());
     if !crate::updates::may_update(&agent) {
         return Err("You may not update Polybius: no admin has let you (Server → Settings → Updates).".into());
+    }
+    // (People update only from a terminal on the server: an agent updates only for someone who has one.)
+    if crate::access::require_of(&state.db, &asker, access::Act::UseTerminal).await.is_err() {
+        return Err(format!(
+            "Not for {}: Polybius is updated only for someone with a terminal on the server (the Server view).",
+            asker.display_name
+        ));
     }
     if caller.seat().is_some_and(crate::resident::in_background) {
         return Err(format!(
@@ -894,6 +903,37 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
                  handoff current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
                  that it is live and carry on your work.",
     }))
+}
+
+/// `errors`: a day's error log (`faults`), its last lines, about the places the person the agent works for is in
+/// (all of them, for someone with a terminal on the server), and the days it has.
+async fn errors(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
+    let asker = &caller.asker;
+    let all = crate::access::require_of(&state.db, asker, access::Act::UseTerminal).await.is_ok();
+    let (day, lines) = crate::faults::lines(state, args.get("day").and_then(Value::as_str), |_| true).await.map_err(failed)?;
+    let mut seen: std::collections::HashMap<Id, bool> = std::collections::HashMap::new();
+    let mut kept = Vec::new();
+    for line in lines {
+        let visible = match crate::faults::place_of(&line) {
+            _ if all => true,
+            None => false,
+            Some(id) => match seen.get(&id) {
+                Some(v) => *v,
+                None => {
+                    let v = crate::chat::accessible_channel(&state.db, id, asker).await.is_ok();
+                    seen.insert(id, v);
+                    v
+                }
+            },
+        };
+        if visible {
+            kept.push(line);
+        }
+    }
+    let last = args.get("last").and_then(Value::as_u64).map_or(50, |n| n.clamp(1, 500));
+    let skip = kept.len().saturating_sub(usize::try_from(last).unwrap_or(50));
+    let days: Vec<String> = crate::faults::days(state).await.into_iter().take(30).collect();
+    Ok(json!({ "day": day, "lines": kept[skip..], "of": kept.len(), "days": days }))
 }
 
 /// Which version of Polybius runs: with what is not in it yet and how updates go, for an agent that may update or
@@ -1481,8 +1521,8 @@ fn workspace_listing() -> Value {
         {
             "name": "update",
             "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
-                tag, as set in Server → Settings → Updates), then restarts into the new version. Only when you may update and so \
-                may the person you work for (an admin, or someone an admin lets), and not while your own subagents or \
+                tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
+                and the person you work for has a terminal on the server (people update only from there), and not while your own subagents or \
                 background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
                 or check on it): once it is back, Polybius wakes you to carry on. Its notice says how it goes. With \
@@ -1504,6 +1544,21 @@ fn workspace_listing() -> Value {
                 failed, if it did, and how its log ends (each step it took, the tests it ran). To know whether a \
                 change is live yet.",
             "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "errors",
+            "description": "The workspace's error log: what went wrong, timestamped, one file a day (UTC): an agent's \
+                work that failed, a session that reached its limit or got stuck, changes that could not come in. \
+                Each line says when, where (the place's channel id), whose work and what. Only the places the person \
+                you work for is in, unless they have a terminal on the server. To understand what happened.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "day": { "type": "string", "description": "Which day, `2026-11-22` (today's if not given)." },
+                    "last": { "type": "integer", "description": "Only its last so many lines (50 if not given, at \
+                        most 500)." },
+                },
+            },
         },
         {
             "name": "seen",
@@ -2059,6 +2114,7 @@ pub(crate) mod tests {
                 "terminal",
                 "update",
                 "version",
+                "errors",
                 "seen",
                 "downloads",
                 "presence",
@@ -2097,9 +2153,9 @@ pub(crate) mod tests {
                 "browser_share"
             ]
         );
-        assert_eq!(listed["tools"][23]["inputSchema"]["required"], json!(["message"]));
-        assert_eq!(listed["tools"][14]["inputSchema"]["required"], json!(["party"]));
+        assert_eq!(listed["tools"][24]["inputSchema"]["required"], json!(["message"]));
         assert_eq!(listed["tools"][15]["inputSchema"]["required"], json!(["party"]));
+        assert_eq!(listed["tools"][16]["inputSchema"]["required"], json!(["party"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -2180,12 +2236,12 @@ pub(crate) mod tests {
         // (Let, the agent sees it all, whoever it works for.)
         let let_now = call(&state, &bo, &calls, "version", &json!({})).await.unwrap();
         assert!(let_now["version"].is_string(), "{let_now}");
-        // Let, it updates whoever asks: whether they may have it is its own to check (`may`), as it is autonomous. It
-        // starts (and stops here at the source, which is not there).
-        for who in [&ada, &bo] {
-            let started = update(who).await;
-            assert!(started.starts_with(stops_at_the_source), "{started}");
-        }
+        // Let, it updates for someone with a terminal on the server (here the admin): it starts (and stops here at the
+        // source, which is not there). For anyone else, never: people update only from a terminal.
+        let started = update(&ada).await;
+        assert!(started.starts_with(stops_at_the_source), "{started}");
+        let refused = update(&bo).await;
+        assert!(refused.starts_with("Not for "), "{refused}");
         let got = call(&state, &bo, &calls, "parties", &json!({})).await.unwrap();
         let may: Vec<bool> = got["parties"].as_array().unwrap().iter().map(|p| p["may_update"].as_bool().unwrap()).collect();
         assert_eq!(may, [true, false, false, true]);

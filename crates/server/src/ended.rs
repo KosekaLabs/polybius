@@ -1,7 +1,8 @@
 //! How a piece of the agent's work ends in its place: the agent's own answer, posted as the agent's (only when it has no
 //! tools to speak through: one that has them sends what it says itself, and its final text reaches no one, see
-//! `speaking`), then what Polybius itself has to say, posted as a notice of Polybius's own (see `chat::post_notice`): that the work was stopped, failed,
-//! or was cut short by a restart or by the session's limit, and where its changes went. Polybius never speaks as the
+//! `speaking`), then what Polybius itself has to say: what went wrong as the place's error bar and in the error log
+//! (`faults`), never a message; in a channel, the rest (that the work was stopped or cut short by a restart, and where
+//! its changes went) as a notice of Polybius's own (see `chat::post_notice`); in a direct conversation, nothing else. Polybius never speaks as the
 //! agent: what it says, it says in its own name, of the agent in the third person ("Claude's session reached its
 //! 3-hour limit…"), and the agents read it as Polybius's too.
 
@@ -75,6 +76,11 @@ pub async fn post(
     ending: Ending,
 ) {
     let notice = ending.notice_in(channel.kind);
+    // (Work that ended well, or only stopped, takes the place's error bar away: the agent answered there again.)
+    let failed = ending.ended.as_ref().is_some_and(|w| !crate::faults::split(&w.clone().into()).0.is_empty());
+    if !failed {
+        crate::faults::clear(state, channel, thread_root, Some(agent.id));
+    }
     if let Some(answer) = ending.answer {
         crate::agents::post_answer(state, channel, agent, thread_root, anchor, answer).await;
     }
@@ -83,9 +89,18 @@ pub async fn post(
     }
 }
 
-/// Posts a notice of Polybius's own about `agent` in a place.
+/// Says a notice of Polybius's own about `agent` in a place. What in it went wrong is never a message: it shows as the
+/// place's error bar, and goes to the error log (`faults`). In a direct conversation nothing else is said; in a channel,
+/// the rest (where the changes went, say) is posted, as a notice.
 pub async fn notice(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, notice: &Notice) {
-    if let Err(e) = crate::chat::post_notice(state, channel.id, agent, thread_root, notice).await {
+    let (wrong, rest) = crate::faults::split(notice);
+    if !wrong.is_empty() {
+        crate::faults::report(state, channel, agent, thread_root, &wrong).await;
+    }
+    if channel.kind == ChannelKind::Direct || rest.is_empty() {
+        return;
+    }
+    if let Err(e) = crate::chat::post_notice(state, channel.id, agent, thread_root, &rest).await {
         tracing::error!("Could not post Polybius's notice about the agent: {e}");
     }
 }
@@ -216,6 +231,7 @@ mod tests {
             )
         );
         // A direct conversation hears how it ended, but not where the changes went: the channel they land in is told.
+        // (Said there only if it went wrong, and then as its error bar: `notice`, `faults`.)
         assert_eq!(
             ended.notice_in(ChannelKind::Direct).map(|n| n.english()).as_deref(),
             Some("Ada stopped Claude before it finished. Its last step: Running cargo test.")

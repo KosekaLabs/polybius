@@ -32,6 +32,7 @@ mod drafts;
 mod edits;
 mod ended;
 mod error;
+mod faults;
 mod files;
 mod folders;
 mod gateway;
@@ -367,9 +368,8 @@ fn api() -> Router<AppState> {
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/conduct", get(conduct::view).put(conduct::edit).delete(conduct::reset_to_default))
         .route("/address", get(address::view).put(address::edit))
-        .route("/updates", get(updates::view).put(updates::edit).post(updates::update_now))
+        .route("/updates", get(updates::view).put(updates::edit))
         .route("/updates/check", post(updates::check_now))
-        .route("/updates/rollback", post(updates::rollback))
         .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/previews", get(previews::view))
         .route("/previews/{name}", post(previews::build_now).delete(previews::remove))
@@ -433,6 +433,9 @@ fn api() -> Router<AppState> {
             put(transcribe::live::piece).layer(DefaultBodyLimit::max(transcribe::live::MOST_PIECE)),
         )
         .route("/voice/live/{key}", get(transcribe::live::heard).delete(transcribe::live::discard))
+        .route("/faults", get(faults::showing))
+        .route("/faults/{id}", delete(faults::close))
+        .route("/errors", get(faults::day))
         .route("/files/{id}", get(files::serve))
         .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))
