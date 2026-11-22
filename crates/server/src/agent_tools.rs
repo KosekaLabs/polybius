@@ -2794,7 +2794,8 @@ pub(crate) mod tests {
         let (state, data, users) = workspace("logs").await;
         let calls = Calls::default();
         let channels = crate::chat::all_channels(&state.db).await.unwrap();
-        let (design, team) = (&channels[1], &channels[2]);
+        let named = |name: &str| channels.iter().find(|c| c.name == name).unwrap();
+        let (design, team) = (named("design"), named("team"));
         let write = |kind: &str, text: &str, channel: &Channel| {
             crate::logbook::write_workspace(&state, crate::logbook::Entry::new(kind, "Claude", text).in_place(channel, None))
         };
