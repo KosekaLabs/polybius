@@ -376,7 +376,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 18] = [
+    const INSTALLATION: [Act; 17] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
