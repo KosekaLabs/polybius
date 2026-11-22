@@ -4,7 +4,7 @@
 //! goes), and once 14 seconds are there past what is transcribed, transcribes the next 8 to 12, cut at the quietest
 //! half second there (between two words, not in one), in the language heard in the first part: so the transcript
 //! follows the voice a quarter of a minute behind at most, and what is left to transcribe once it is sent is short,
-//! however long the voice message (Amon, 2026-11-22). What is heard so far is told to whoever asks
+//! however long the voice message (2026-11-22). What is heard so far is told to whoever asks
 //! (`GET /api/voice/live/{key}`: the transcript as it grows, for the voice message's transcript while it is recorded). When the voice message
 //! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined.
 //!

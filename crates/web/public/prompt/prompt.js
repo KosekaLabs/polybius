@@ -1802,7 +1802,7 @@ function mount(host, options) {
 	// A deletion the browser would get wrong is done here, on the text: one that touches a chip, and one from a place that
 	// is no text of the editor's own (an anchor, a place between elements), where the browser would delete only the
 	// anchor's invisible character, or nothing. A file goes only once picked (clicked or tapped, which selects it, its
-	// outline showing: `pickChip`), or within a selection (Amon, 2026-11-22): from a caret beside it, a deletion steps
+	// outline showing: `pickChip`), or within a selection: from a caret beside it, a deletion steps
 	// over it, deleting nothing, and one reaching further (a word, a line) deletes the text around it and keeps it.
 	// Whether it did it.
 	function deleteWithChips(event, type) {
@@ -2894,7 +2894,7 @@ function mount(host, options) {
 	// that moves first scrolls, and a short tap stays a tap). Lifted, the file itself goes live to where it would land,
 	// lifted from the page: the text flows around it there as the pointer moves, once a frame at most, as it will stand
 	// once let go (the same node, so a picture is not drawn again and a voice message keeps playing). No copy of it
-	// follows the pointer, and nothing stays where it was (Amon, 2026-11-22: no afterimage). Once it moved, it moves again only once
+	// follows the pointer, and nothing stays where it was (2026-11-22: no afterimage). Once it moved, it moves again only once
 	// the pointer has gone `MOVE_SLOP` pixels further, so the text laid out anew under a still pointer never sends it back
 	// and forth. Let go, it stays there, as one step to undo, and only then is the change said. Escape (or a pointer the
 	// browser takes back) puts it back where it was. A voice message's bars are pressed to seek, never to move it; a

@@ -77,7 +77,7 @@ pub(crate) fn update_switch(store: Store, id: Id) -> View {
 }
 
 /// Which agents may update (the admins only), each with its switch. People update only from a terminal on the server
-/// (`polybius update apply`), never from the app (Amon, 2026-11-22).
+/// (`polybius update apply`), never from the app (2026-11-22).
 fn updaters(store: Store) -> View {
     // (Rebuilt only when what the list shows changes: not when someone's picture, bio or right does, which the
     // switches follow by themselves.)
@@ -466,7 +466,7 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
-    // How to update: from a terminal on the server only, never a button (Amon, 2026-11-22); or how to get an update
+    // How to update: from a terminal on the server only, never a button (2026-11-22); or how to get an update
     // where Polybius cannot install it itself.
     let actions = move || {
         let Some(u) = info.get_clone() else { return view! {} };

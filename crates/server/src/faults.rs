@@ -1,4 +1,4 @@
-//! What goes wrong in the workspace, kept apart from its conversations (Amon, 2026-11-22). Polybius never posts a
+//! What goes wrong in the workspace, kept apart from its conversations (2026-11-22). Polybius never posts a
 //! failure as a message: how an agent's work in a place failed (it could not answer, its session reached its limit or
 //! got stuck, its changes could not come in) shows as a bar at the bottom of that place (`Fault`, to its members) until
 //! someone closes it or the agent answers there again; and every one is written, timestamped, to the workspace's error
@@ -54,7 +54,8 @@ pub fn split(notice: &Notice) -> (Notice, Notice) {
     (wrong, rest)
 }
 
-type Place = (Id, Option<Id>);
+/// A place in a workspace (its folder: one server may hold several, as the tests do), a channel and a thread in it.
+type Place = (std::path::PathBuf, Id, Option<Id>);
 
 /// The fault showing in each place, until it is closed or the agent answers there again. (Kept in memory: a restart
 /// clears the bars, never the log.)
@@ -79,15 +80,20 @@ pub async fn report(state: &AppState, channel: &Channel, agent: &User, thread_ro
         notice: notice.clone(),
     };
     log(state, &fault, channel, agent).await;
-    faults().insert((channel.id, thread_root), fault.clone());
+    faults().insert((state.layout.root().to_path_buf(), channel.id, thread_root), fault.clone());
     state.live.send(crate::chat::audience(channel), Event::Fault(fault));
+}
+
+/// The fault showing in a place (a channel, or a thread in it), if any.
+pub fn showing_at(state: &AppState, (channel_id, thread_root): (Id, Option<Id>)) -> Option<Fault> {
+    faults().get(&(state.layout.root().to_path_buf(), channel_id, thread_root)).cloned()
 }
 
 /// The place's fault is gone: closed, or `agent` answered there again (none: whoever's it was).
 pub fn clear(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Option<Id>) {
     let gone = {
         let mut faults = faults();
-        let place = (channel.id, thread_root);
+        let place = (state.layout.root().to_path_buf(), channel.id, thread_root);
         match faults.get(&place) {
             Some(fault) if agent.is_none_or(|a| a == fault.agent_id) => faults.remove(&place).is_some(),
             _ => false,
@@ -171,7 +177,8 @@ pub fn place_of(line: &str) -> Option<Id> {
 
 /// `GET /api/faults`: the bars showing in the places one is in.
 pub async fn showing(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<Fault>>> {
-    let all: Vec<Fault> = faults().values().cloned().collect();
+    let root = state.layout.root().to_path_buf();
+    let all: Vec<Fault> = faults().iter().filter(|(place, _)| place.0 == root).map(|(_, f)| f.clone()).collect();
     let mut shown = Vec::new();
     for fault in all {
         if crate::chat::accessible_channel(&state.db, fault.channel_id, &me).await.is_ok() {

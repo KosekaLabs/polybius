@@ -76,11 +76,6 @@ pub async fn post(
     ending: Ending,
 ) {
     let notice = ending.notice_in(channel.kind);
-    // (Work that ended well, or only stopped, takes the place's error bar away: the agent answered there again.)
-    let failed = ending.ended.as_ref().is_some_and(|w| !crate::faults::split(&w.clone().into()).0.is_empty());
-    if !failed {
-        crate::faults::clear(state, channel, thread_root, Some(agent.id));
-    }
     if let Some(answer) = ending.answer {
         crate::agents::post_answer(state, channel, agent, thread_root, anchor, answer).await;
     }

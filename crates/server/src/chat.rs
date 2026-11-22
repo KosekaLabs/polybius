@@ -1021,6 +1021,10 @@ async fn post_anchored_from(
     crate::reads::wrote(state, me, &channel, thread_root, message.id).await;
     // The draft it was written in is gone, for everyone: it is this message now.
     crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
+    // An agent writing in a place answered there again: the error bar its work left there goes (see `faults`).
+    if me.is_agent {
+        crate::faults::clear(state, &channel, thread_root, Some(me.id));
+    }
     crate::push::notify(state, &channel, &message, me);
     Ok((message, channel))
 }

@@ -16,7 +16,7 @@
 //! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
 //!
 //! Who updates: people only from a terminal on the server (`polybius update apply`, `polybius rollback`: no button in
-//! the app, Amon 2026-11-22); an agent an admin lets (`may_update`), only when someone with a terminal on the server
+//! the app, 2026-11-22); an agent an admin lets (`may_update`), only when someone with a terminal on the server
 //! asks it (`agent_tools::update`). Only an admin changes the source, and decides which agents may (see `access`).
 //!
 //! A workspace that deployed itself from one of its channels before (as Polybius once did) goes on as it did: at the

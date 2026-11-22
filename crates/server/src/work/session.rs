@@ -2529,9 +2529,10 @@ mod tests {
         assert!(!crate::speaking::take(place).any());
         task.answered(None, "it broke".into(), true, false).await;
         assert!(!crate::speaking::take(place).any());
-        let said = posted().await;
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
+        // (Said as the place's error bar, never as a message: see `faults`.)
+        assert!(posted().await.is_empty());
+        let fault = crate::faults::showing_at(&state, place.place).expect("its error bar");
+        assert!(fault.text.contains("could not do it just now"), "{fault:?}");
         // Without its tools, its final text is its answer, posted as its own.
         let mut without = task_for(&state, agent, ada, &direct, place, false);
         without.answered(None, "Here it is.".into(), false, false).await;
@@ -2616,23 +2617,21 @@ mod tests {
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
         let place = Seat::new((direct.id, None), agent.id);
-        let last = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().pop().unwrap();
-        // At work, it ends on its own (nothing asked it to stop): Polybius says so, and that it carries on in a new
-        // session (started from the agent's own work, which needs it able to work: not here).
+        let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
+        let fault = || crate::faults::showing_at(&state, place.place).map(|f| f.text).unwrap_or_default();
+        // At work, it ends on its own (nothing asked it to stop): it carries on in a new session (started from the
+        // agent's own work, which needs it able to work: not here). In a direct conversation that is not said.
         task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
-        let said = last().await;
-        assert!(said.by_polybius, "{said:?}");
-        assert!(
-            said.body.contains("Claude's session ended on its own while at work: Claude carries on in a new session"),
-            "{said:?}"
-        );
-        // Again within the half hour: its harness keeps stopping, so it is not carried on again, only said.
+        assert!(posted().await.is_empty());
+        // Again within the half hour: its harness keeps stopping, so it is not carried on again, and that it ended
+        // shows as the place's error bar.
         task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
-        assert!(last().await.body.contains("Claude's session ended before it could answer"));
+        assert!(fault().contains("Claude's session ended before it could answer"), "{}", fault());
         // Closed for a reason of Polybius's (stuck, here): never carried on.
         CARRIED_ON.lock().unwrap().clear();
         task_for(&state, agent, ada, &direct, place, true).closed(Some(Why::Silent), None).await;
-        assert!(last().await.body.contains("taken as stuck"));
+        assert!(fault().contains("taken as stuck"), "{}", fault());
+        assert!(posted().await.is_empty(), "never a message");
         assert!(carry_on_once(place), "nothing was carried on there meanwhile");
         CARRIED_ON.lock().unwrap().clear();
         drop(state);
@@ -2733,8 +2732,8 @@ mod tests {
         crate::rollover::begin(&state, place, "s2", Some("claude-opus-5-5")).await;
         asked(&task, 4001);
         task.answered(None, "Prompt is too long".into(), true, false).await;
-        let said = posted().await;
-        assert!(said.len() == 1 && said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
+        let fault = crate::faults::showing_at(&state, (direct.id, place.place.1)).expect("its error bar");
+        assert!(posted().await.is_empty() && fault.text.contains("could not do it just now"), "{fault:?}");
         assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced), "it rolls over all the same");
         // A turn that failed otherwise with its context near full rolls over too (and is said, as any failure).
         crate::rollover::begin(&state, place, "s3", Some("claude-opus-5-5")).await;
