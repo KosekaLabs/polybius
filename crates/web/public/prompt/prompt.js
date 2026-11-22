@@ -1234,6 +1234,11 @@ function setPrefixed(node, property, value) {
 	node.style.setProperty(property, value)
 }
 
+// A band past one of the box's edges, `reach` px deep up to where the text ends there, and as much again beyond: the
+// blur grows from nothing at the box's edge to its full strength where the text ends (`direction`: away from the
+// box), then wanes to nothing again over the rest, so that what passes behind the band (a conversation's messages) is
+// never cut by a line where a blur stops, and the text's own end is blurred away. Stacked layers as blur.js's: each
+// masked to come in over its own stretch, and to go out again over the same stretch mirrored.
 function paintRamp(band, state, direction, reach, style) {
 	if (reach === state.reach) return
 	state.reach = reach
@@ -1246,30 +1251,27 @@ function paintRamp(band, state, direction, reach, style) {
 		const from = reached / slope
 		if (from >= reach - 0.01) break
 		const target = Math.min(reached + step, cap)
-		plan.push({radius: Math.sqrt(target * target - reached * reached), from, to: target / slope})
+		plan.push({radius: Math.sqrt(target * target - reached * reached), from, to: Math.min(target / slope, reach)})
 		reached = target
-	}
-	if (!state.tint) {
-		state.tint = element("div", "pbx-ramp pbx-ramp-tint")
-		band.append(state.tint)
 	}
 	while (state.layers.length < plan.length) {
 		const layer = element("div", "pbx-ramp")
-		band.insertBefore(layer, state.tint)
+		band.append(layer)
 		state.layers.push(layer)
 	}
+	const far = 2 * reach
 	state.layers.forEach((layer, index) => {
 		const part = plan[index]
 		layer.style.display = part ? "" : "none"
 		if (!part) return
 		setPrefixed(layer, "backdrop-filter", `blur(${part.radius.toFixed(3)}px)`)
+		const at = (px) => `${px.toFixed(2)}px`
 		setPrefixed(
 			layer,
 			"mask-image",
-			`linear-gradient(${direction}, transparent ${part.from.toFixed(2)}px, #000 ${part.to.toFixed(2)}px)`
+			`linear-gradient(${direction}, transparent ${at(part.from)}, #000 ${at(part.to)}, #000 ${at(far - part.to)}, transparent ${at(far - part.from)})`
 		)
 	})
-	setPrefixed(state.tint, "mask-image", `linear-gradient(${direction}, transparent 0px, #000 ${(cap / slope).toFixed(2)}px)`)
 }
 
 // ====================================================================================================================
@@ -1419,11 +1421,14 @@ function mount(host, options) {
 	let clickY = null // after a click: the line nearest to it
 	let breath = "a"
 	let drawsCaret = false // Polybius's own keyboard types here: the box draws its caret on a touch screen too
-	let scrollEdge = null // how far from the text's blurred edges the caret is kept (--pbx-fade-depth, read once)
+	let scrollEdge = null // how far inside the editor's edges the caret is kept (its padding, read once)
+	let depthPx = 0 // how far the text goes on past the box's edges while it scrolls (--pbx-fade-depth)
+	// How far the text reaches past the box's edges now: past it, it is under the bands' blur.
+	const reach = () => (root.hasAttribute("data-overflows") ? depthPx : 0)
 
 	const bandStates = [
-		{band: bandTop, direction: "to top", layers: [], tint: null, reach: -1},
-		{band: bandBottom, direction: "to bottom", layers: [], tint: null, reach: -1},
+		{band: bandTop, direction: "to top", layers: [], reach: -1},
+		{band: bandBottom, direction: "to bottom", layers: [], reach: -1},
 	]
 
 	const cleanups = []
@@ -2387,26 +2392,22 @@ function mount(host, options) {
 		return start
 	}
 
-	// Whether the text is longer than the box shows, so that it scrolls (its edges blur only then: prompt.css).
+	// Whether the text is longer than the box shows, so that it scrolls: it then goes on past the box's edges, under
+	// the bands' blur (prompt.css).
 	function markOverflow() {
-		root.toggleAttribute("data-overflows", editor.scrollHeight > editor.clientHeight + 1)
-		markEdges()
+		const overflows = editor.scrollHeight > editor.clientHeight + 1
+		if (overflows !== root.hasAttribute("data-overflows")) scrollEdge = null
+		root.toggleAttribute("data-overflows", overflows)
 	}
 
-	// Whether there is text beyond the top, or the bottom, of what the box shows: the text passes under a gradient blur
-	// at that edge only, over about a line (prompt.css), never where it simply begins or ends.
-	function markEdges() {
-		const beyond = editor.scrollHeight > editor.clientHeight + 1
-		root.toggleAttribute("data-more-above", beyond && editor.scrollTop > 1)
-		root.toggleAttribute("data-more-below", beyond && editor.scrollTop + editor.clientHeight < editor.scrollHeight - 1)
-	}
-
-	// Scrolls the text just enough that the caret is in full view, clear of the blurred edges. Whether it scrolled.
+	// Scrolls the text just enough that the caret is in full view, inside the box, clear of the blur past its edges by
+	// the text's own inset (the editor's padding, which reaches past the box by as much as the blur). Whether it
+	// scrolled.
 	function keepInView(spot) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
 		const view = editor.getBoundingClientRect()
 		// (Read once: a style read at every frame of typing made the browser work out the page's styles again.)
-		if (scrollEdge === null) scrollEdge = cssNumber(getComputedStyle(root), "--pbx-fade-depth", 10)
+		if (scrollEdge === null) scrollEdge = parseFloat(getComputedStyle(editor).paddingTop) || 10
 		const edge = scrollEdge
 		let delta = 0
 		if (spot.top < view.top + edge) delta = spot.top - (view.top + edge)
@@ -2427,7 +2428,9 @@ function mount(host, options) {
 		let spot = caretSpot(state, offset)
 		if (follow && keepInView(spot)) spot = caretSpot(state, offset)
 		const view = editor.getBoundingClientRect()
-		if (spot.top < view.top - 1 || spot.top + spot.height > view.bottom + 1) return hideCaret()
+		// (Within the box's own edges, not the text's: past them, the text is under the bands' blur.)
+		const past = reach()
+		if (spot.top < view.top + past - 1 || spot.top + spot.height > view.bottom - past + 1) return hideCaret()
 		const box = root.getBoundingClientRect()
 		// Never past the text's own sides: a space where a line wraps hangs past the right one (and a browser may
 		// measure it there), and the caret after it went out of the box, out of sight.
@@ -2576,16 +2579,22 @@ function mount(host, options) {
 		const value = `${left}px`
 		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
 		const flat = editor.clientHeight === 0
-		// How deep the blur over the text's edges reaches: a line and a little more, at the box's own size.
-		const depth = `${Math.round((parseFloat(getComputedStyle(editor).lineHeight) || 24) * 1.25)}px`
+		// (Its size changed: whether its text scrolls may have too, its stylesheet just in, say.)
+		markOverflow()
+		const style = getComputedStyle(root)
+		// How far the text goes on past the box's edges, under the bands' blur: a line and a half, and never less than
+		// the blur needs to grow to its full strength, so that the text is gone where it ends.
+		const full = cssNumber(style, "--blur-radius", 8) / Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
+		const line = parseFloat(getComputedStyle(editor).lineHeight) || 24
+		depthPx = Math.max(Math.round(line * 1.5), Math.ceil(full) + 4)
+		const depth = `${depthPx}px`
 		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
 			root.style.setProperty("--pbx-fade-depth", depth)
 			scrollEdge = null
 		}
-		const style = getComputedStyle(root)
 		for (const state of bandStates) {
 			state.band.hidden = flat
-			if (!flat) paintRamp(state.band, state, state.direction, state.band.offsetHeight, style)
+			if (!flat) paintRamp(state.band, state, state.direction, depthPx, style)
 		}
 		placeCaret(false)
 		placeMentions()
@@ -2911,8 +2920,9 @@ function mount(host, options) {
 		}
 		const box = editor.getBoundingClientRect()
 		if (box.height > 0) {
-			if (y < box.top + MOVE_EDGE) editor.scrollTop -= 8
-			else if (y > box.bottom - MOVE_EDGE) editor.scrollTop += 8
+			const past = reach()
+			if (y < box.top + past + MOVE_EDGE) editor.scrollTop -= 8
+			else if (y > box.bottom - past - MOVE_EDGE) editor.scrollTop += 8
 		}
 		// Where it would go, once a frame: what the pointer passes over between two is not looked at.
 		if (!move.frame) {
@@ -3263,7 +3273,6 @@ function mount(host, options) {
 	})
 
 	listen(editor, "scroll", () => {
-		markEdges()
 		hidePreview()
 		scheduleCaret(false)
 	})
