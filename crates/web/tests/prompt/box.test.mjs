@@ -345,7 +345,7 @@ await test("an @ typed beside a chip lists the parties", () => {
 	b.place(1)
 	b.type("@")
 	b.type("c")
-	const list = b.editor.parentNode.querySelector(".pbx-mentions")
+	const list = b.editor.closest(".pbx").querySelector(".pbx-mentions")
 	assert.equal(list.hidden, false)
 	b.key("Enter")
 	assert.equal(b.content(), "@F@claude ")
@@ -356,7 +356,7 @@ await test("a chip has no ×; a tap picks it and shows its preview, and a second
 	b.place(1)
 	const chip = b.editor.querySelector(".pbx-chip")
 	assert.equal(chip.querySelector(".pbx-chip-x"), null)
-	const preview = b.editor.parentNode.querySelector(".pbx-preview")
+	const preview = b.editor.closest(".pbx").querySelector(".pbx-preview")
 	const tap = () => {
 		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
 		return b.editor.dispatch("touchend", {target: chip, touches: []})

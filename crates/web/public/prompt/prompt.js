@@ -1258,8 +1258,8 @@ function setPrefixed(node, property, value) {
 
 // A band past one of the box's edges, `reach` px deep up to where the text ends there, and as much again beyond: the
 // blur grows from nothing at the box's edge to its full strength where the text ends (`direction`: away from the
-// box), then wanes to nothing again over the rest, so that what passes behind the band (a conversation's messages) is
-// never cut by a line where a blur stops, and the text's own end is blurred away. Stacked layers as blur.js's: each
+// box), then wanes to nothing again over the rest, so that the text's own end is blurred away and no line shows where
+// the blur stops. The band only ever blurs the box's text (it is in the text's layer, `.pbx-layer`). Stacked layers as blur.js's: each
 // masked to come in over its own stretch, and to go out again over the same stretch mirrored.
 function paintRamp(band, state, direction, reach, style) {
 	if (reach === state.reach) return
@@ -1384,13 +1384,13 @@ function mount(host, options) {
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
+	// The text and what is drawn over it, apart from the glass (prompt.css's `.pbx-layer`): the bands' blur takes in the
+	// box's own text only, never the conversation passing behind.
+	const layer = element("div", "pbx-layer")
+	layer.append(editor, placeholder, bandTop, bandBottom, caret)
 	root.append(
 		glass,
-		editor,
-		placeholder,
-		bandTop,
-		bandBottom,
-		caret,
+		layer,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,

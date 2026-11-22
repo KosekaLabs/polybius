@@ -127,6 +127,18 @@
  * The text.
  * ---------------------------------------------------------------------------------------------------------------- */
 
+/* The text and what is drawn over it (the placeholder, the bands, the caret), in a layer of their own above the glass,
+   as large as the box (so they stand where they would in the box itself). Its `filter` (which changes nothing drawn)
+   makes it a backdrop root: the bands' blur takes in what the layer holds, the box's own text, and never the
+   conversation passing behind the box, which its own gradient blur and the glass already treat. It is its own block
+   too, as the box is, for the text's margins. */
+.pbx-layer {
+	position: relative;
+	z-index: 1;
+	display: flow-root;
+	filter: blur(0);
+}
+
 .pbx .pbx-editor {
 	position: relative;
 	z-index: 1;
@@ -897,9 +909,9 @@
 /* ------------------------------------------------------------------------------------------------------------------
  * The bands just outside the box, above and below it: a blur growing from nothing at the box's edge to its full
  * strength where the text ends, then waning again (paintRamp, the same stacked layers as blur.js's), never a fade and
- * never a tint. Always there, as the header's, over the text that
- * goes on past the edge and over what passes behind; on the bubble, only while its text scrolls (it stands among
- * messages, which it would blur for nothing).
+ * never a tint. Always there, as the header's, over the text that goes on past the edge, and over it alone: they are in
+ * the text's layer (`.pbx-layer`), whose backdrop holds nothing of the conversation passing behind. On the bubble, only
+ * while its text scrolls.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx-band {
