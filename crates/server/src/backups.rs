@@ -733,10 +733,6 @@ pub async fn set(state: &AppState, folder: Option<&str>, keep: Option<i64>) -> A
             let folder = check_folder(state, raw).await?;
             set_setting(&state.accounts, "backup_folder", Some(&folder.to_string_lossy())).await?;
         }
-        // (Chosen in the new layout: the folder holding `polybius-backup/`, nothing to settle.)
-        if state.layout.is_v2() {
-            set_setting(&state.accounts, crate::layout::migrate::BACKUPS_SETTLED, Some("2")).await?;
-        }
     }
     if let Some(keep) = keep {
         set_setting(&state.accounts, "backup_keep", Some(&keep.to_string())).await?;

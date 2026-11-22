@@ -16,8 +16,7 @@
 //!
 //! One update at a time. Its log is `update.log` (in the program folder's `logs/`, or the legacy data folder); what a
 //! restart is for, the commit of the version kept for a rollback, and the last notice, are in `update.json` (in the
-//! program's folder, or the legacy data folder). The restart that moves the folders to the new layout goes the same
-//! way (see `layout::migrate`).
+//! program's folder, or the legacy data folder).
 //!
 //! A restart (an update's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`).
 //! The wait holds only the restart, never the conversations: what is asked of the agent meanwhile is answered as
@@ -172,8 +171,6 @@ enum Why {
     Rollback,
     /// A version just installed did not start, and the one before was put back.
     Recovery,
-    /// The folders move to the new layout (see `layout::migrate`).
-    Moved,
 }
 
 /// A restart: what it is for, the commit it brings and what that followed, by whom, the notice to change once it is
@@ -1260,51 +1257,6 @@ fn replace_process(layout: &Layout) -> std::io::Error {
     std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec()
 }
 
-/// Restarts the server for its next start to move its folders to the new layout (see `layout::migrate`): once the
-/// agent is at a safe point, `due` asks for the move, and the process is replaced as for an update (one notice says so
-/// where updates are announced, changed by the server once the folders moved, or why they did not). Answers why not, if
-/// it could not (it does not come back otherwise).
-pub(crate) async fn restart_to_move(state: &AppState, by: Id, due: impl FnOnce() -> Result<(), String>) -> String {
-    let Ok(running) = RUNNING.clone().try_lock_owned() else { return "an update is under way".into() };
-    let doing = words("Moving Polybius's folders to their new places");
-    let notice = announce(state, &words("{doing}…").with("doing", doing.clone()));
-    let moving = words("Moving the folders");
-    set_phase(UpdateState::Running {
-        commit: COMMIT.map(str::to_owned),
-        step: moving.english(),
-        started_at: now(),
-        said: Some(moving),
-    });
-    let before = read_record(&state.layout);
-    let record = Record {
-        previous: before.previous.clone(),
-        restart: Some(Restart {
-            why: Why::Moved,
-            commit: COMMIT.map(str::to_owned),
-            followed: FOLLOWED.map(str::to_owned),
-            failed: None,
-            channel: None,
-            by,
-            starts: 0,
-            asked_by: None,
-            notice: notice.map(|n| n.message),
-        }),
-        last: before.last.clone(),
-    };
-    let swap = || {
-        due()?;
-        write_record(&state.layout, &record).map_err(|e| format!("what the restart is for could not be written ({e})"))
-    };
-    let problem = restart(state, notice, doing, "Moving Polybius's folders", swap).await;
-    let _ = write_record(&state.layout, &Record { last: read_record(&state.layout).last, ..before });
-    set_phase(UpdateState::Failed { commit: None, problem: problem.clone(), log: String::new(), at: now() });
-    let failed =
-        words("Polybius's folders could not be moved: {problem}.").with("problem", crate::ended::perhaps_ours(&problem));
-    tell(state, notice, failed).await;
-    drop(running);
-    problem
-}
-
 /// Whether there is a version kept beside the running one, to roll back to.
 pub(crate) fn can_roll_back(layout: &Layout) -> bool {
     layout.program().is_some_and(|exe| beside(&exe, ".old").is_file())
@@ -1460,7 +1412,6 @@ fn outcome(restart: &Restart) -> Words {
             Some(commit) => words("Rolled back to {commit}").with("commit", short(commit)),
             None => words("Rolled back to the version before"),
         },
-        Why::Moved => words("Moved Polybius's folders to their new places"),
         Why::Recovery => {
             let failed = match restart.failed.as_deref() {
                 Some(c) => words("The update to {version}").with("version", named(followed, c)),
@@ -1512,19 +1463,7 @@ pub fn started(state: &AppState) {
     if let Err(e) = write_record(&state.layout, &record) {
         tracing::warn!("Could not note that the restart is done: {e}");
     }
-    let body = match restart.why {
-        // (Where they are now; or, a move that failed and was undone, why, the server serving from the old folders.)
-        Why::Moved if state.layout.is_v2() => words("{moved}: the data in {data}, the program in {program}")
-            .with("moved", outcome(&restart))
-            .with("data", state.layout.data().display().to_string())
-            .with("program", state.layout.home().unwrap_or(state.layout.data()).display().to_string()),
-        Why::Moved => {
-            let failed = std::fs::read_to_string(state.layout.data().join(crate::layout::migrate::FAILED)).unwrap_or_default();
-            words("Polybius's folders were not moved ({problem}); it serves from the old ones")
-                .with("problem", crate::ended::perhaps_ours(failed.trim().trim_end_matches('.')))
-        }
-        _ => outcome(&restart),
-    };
+    let body = outcome(&restart);
     tracing::info!("{body}");
     if restart.why == Why::Update {
         // (What the update's build left behind is cleaned at the next quiet moment.)

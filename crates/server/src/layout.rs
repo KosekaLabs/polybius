@@ -16,12 +16,9 @@
 //!   `copies/<agent>`, its resident sessions' own `copies/<agent>@<channel>-<thread>`, their build cache
 //!   `copies/<agent>@cache`). The data folder's `layout.json` says so (see `Recorded`).
 //!
-//! Which one a data folder has is found from what is in it (`Layout::found_in`); a workspace in the legacy layout is
-//! moved to the new one by `migrate`, once its new version has served on the old folders.
+//! Which one a data folder has is found from what is in it (`Layout::found_in`).
 
-pub mod migrate;
 pub mod program;
-pub mod systemd;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -37,8 +34,6 @@ pub const DEFAULT_DATA: &str = "data";
 const DEFAULT_WEB: &str = "crates/web/dist";
 /// The file in a data folder in the new layout that says so (see `Recorded`).
 pub const RECORD: &str = "layout.json";
-/// The file an old data folder keeps once its workspace moved: the new data folder's path.
-pub const MOVED: &str = "MOVED";
 /// The version of the layout `RECORD` names.
 const VERSION: u32 = 2;
 /// A workspace's folder name when nothing names it (a new workspace with no `POLYBIUS_WORKSPACE_NAME`).
@@ -141,11 +136,6 @@ pub fn default_agent() -> String {
         .unwrap_or_else(|| DEFAULT_AGENT.to_owned())
 }
 
-/// Whether `POLYBIUS_LAYOUT=legacy` holds the workspace in the legacy layout (no move, and a new one laid out so).
-pub fn held() -> bool {
-    std::env::var("POLYBIUS_LAYOUT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("legacy"))
-}
-
 /// Whether a path is a folder with nothing in it, or nothing at all.
 pub fn empty_or_absent(path: &Path) -> bool {
     match std::fs::read_dir(path) {
@@ -215,34 +205,21 @@ impl Layout {
     }
 
     /// The layout of the workspace in the data folder `data`, from what is in it:
-    /// - a move under way (its journal there, or the mark naming the folder it moves from): that folder's legacy layout;
     /// - a `layout.json`: the new layout it records;
-    /// - a `MOVED` file (an old data folder whose workspace moved): the layout of the folder it names;
     /// - a database at its top (`polybius.db`): the legacy layout;
     /// - a `workspaces/` folder (restored from a backup, say, without its `layout.json`): the new layout, with its one
     ///   workspace and its one agent;
-    /// - nothing at all (a new workspace): the new layout, unless `POLYBIUS_LAYOUT=legacy` holds the legacy one, with the
-    ///   program's folder given (`program::home_given`), else `.polybius` in the data folder (a development checkout);
+    /// - nothing at all (a new workspace): the new layout, with the program's folder given (`program::home_given`),
+    ///   else `.polybius` in the data folder (a development checkout);
     /// - anything else: the legacy layout.
     pub fn found_in(data: impl Into<PathBuf>) -> Self {
-        Self::found_with(data.into(), program::home_given(), true)
+        Self::found_with(data.into(), program::home_given())
     }
 
-    /// `found_in`, with the program's folder given (if any), following a `MOVED` file if `follow`.
-    pub fn found_with(data: PathBuf, home: Option<PathBuf>, follow: bool) -> Self {
-        // (A move under way: the legacy layout of the folder it moves from, where its journal is, to go on with it.)
-        if data.join(migrate::JOURNAL).exists() {
-            return Self::legacy(data);
-        }
-        if let Some(from) = std::fs::read_to_string(data.join(migrate::UNDER_WAY)).ok().map(|f| PathBuf::from(f.trim())) {
-            return Self::legacy(from);
-        }
+    /// `found_in`, with the program's folder given (if any).
+    pub fn found_with(data: PathBuf, home: Option<PathBuf>) -> Self {
         if let Some(recorded) = read_record(&data) {
             return Self::from_record(data, &recorded);
-        }
-        if follow && let Some(moved) = read_moved(&data) {
-            tracing::info!("The workspace in {} moved to {}.", data.display(), moved.display());
-            return Self::found_with(moved, home, false);
         }
         if data.join("polybius.db").is_file() {
             return Self::legacy(data);
@@ -264,7 +241,7 @@ impl Layout {
                 return Self::v2(home(), data, &workspace, &agent, None);
             }
         }
-        if empty_or_absent(&data) && !held() {
+        if empty_or_absent(&data) {
             return Self::v2(home(), data, &default_workspace(), &default_agent(), None);
         }
         Self::legacy(data)
@@ -1160,11 +1137,19 @@ pub fn write_record(data: &Path, recorded: &Recorded) -> std::io::Result<()> {
     std::fs::rename(&part, data.join(RECORD))
 }
 
-/// The folder an old data folder's `MOVED` names, if it has one.
-pub fn read_moved(data: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(data.join(MOVED)).ok()?;
-    let path = text.lines().find(|line| line.starts_with('/'))?.trim();
-    Some(PathBuf::from(path))
+/// The layout in words, for `polybius layout`: where the workspace's data and the program are.
+pub fn described(layout: &Layout) -> String {
+    match layout {
+        Layout::Legacy { data, .. } => {
+            format!("The workspace is in the legacy layout: everything in {} (its program where it was installed).", data.display())
+        }
+        Layout::V2 { home, data, root, .. } => format!(
+            "The workspace's data is in {} (the workspace in {}).\nIts program, keys, settings and logs are in {}.",
+            data.display(),
+            root.display(),
+            home.display()
+        ),
+    }
 }
 
 /// Guards a workspace before it opens: a data folder whose `layout.json` says its workspace is there, but whose database
@@ -1500,7 +1485,7 @@ pub(crate) mod tests {
         let home = Some(root.join("home"));
         // A new data folder: the new layout, its program in the folder given.
         let new = root.join("new");
-        match Layout::found_with(new.clone(), home.clone(), true) {
+        match Layout::found_with(new.clone(), home.clone()) {
             Layout::V2 { home: found, data, agent, .. } => {
                 assert_eq!((found, data), (root.join("home"), new.clone()));
                 assert_eq!(agent, default_agent());
@@ -1511,29 +1496,26 @@ pub(crate) mod tests {
         let old = root.join("old");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("polybius.db"), b"").unwrap();
-        assert_eq!(Layout::found_with(old.clone(), home.clone(), true), Layout::legacy(&old));
+        assert_eq!(Layout::found_with(old.clone(), home.clone()), Layout::legacy(&old));
         // Something else: legacy too.
         let other = root.join("other");
         std::fs::create_dir_all(other.join("files")).unwrap();
-        assert_eq!(Layout::found_with(other.clone(), home.clone(), true), Layout::legacy(&other));
+        assert_eq!(Layout::found_with(other.clone(), home.clone()), Layout::legacy(&other));
         // Recorded: as it says (its program's folder recorded, not the one given).
         let recorded = root.join("recorded");
         let layout = Layout::v2(root.join("elsewhere"), &recorded, "atlas", "claude", Some(old.clone()));
         std::fs::create_dir_all(&recorded).unwrap();
         write_record(&recorded, &layout.record().unwrap()).unwrap();
-        assert_eq!(Layout::found_with(recorded.clone(), home.clone(), true), layout);
-        // Moved: the folder it names (once).
-        std::fs::write(old.join(MOVED), format!("Moved to:\n{}\n", recorded.display())).unwrap();
-        assert_eq!(Layout::found_with(old.clone(), home.clone(), true), layout);
+        assert_eq!(Layout::found_with(recorded.clone(), home.clone()), layout);
         // A data folder with its workspace and no record (restored, say): its one workspace and agent.
         let restored = root.join("restored");
         std::fs::create_dir_all(restored.join("workspaces/atlas/agents/ada")).unwrap();
         assert_eq!(
-            Layout::found_with(restored.clone(), home.clone(), true),
+            Layout::found_with(restored.clone(), home.clone()),
             Layout::v2(root.join("home"), &restored, "atlas", "ada", None)
         );
         // No program's folder given: `.polybius` in the data folder.
-        assert_eq!(Layout::found_with(new.clone(), None, true).home(), Some(new.join(".polybius").as_path()));
+        assert_eq!(Layout::found_with(new.clone(), None).home(), Some(new.join(".polybius").as_path()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
