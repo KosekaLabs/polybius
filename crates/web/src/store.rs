@@ -316,6 +316,9 @@ pub struct Store {
     pub notice: Signal<Option<String>>,
     /// The sidebar, on a phone: shown over the conversation, or hidden.
     pub sidebar_open: Signal<bool>,
+    /// A finger sweeps through the rail (rail.rs, "barre-icones" preview): the conversations it opens on its way are
+    /// only glanced at, and stay unread until it lets go on one.
+    pub sweeping: Signal<bool>,
     /// A note to self asked for from the sidebar's list (or a new one), for the notes' pane to open once it shows.
     pub note_wanted: Signal<Option<crate::self_notes::NoteWanted>>,
     /// The conversation's messages, or its project folder.
@@ -449,6 +452,7 @@ impl Store {
             ),
             notice: create_signal(None),
             sidebar_open: create_signal(false),
+            sweeping: create_signal(false),
             note_wanted: create_signal(None),
             pane: create_signal(Pane::Chat),
             tree: create_signal(Vec::new()),
