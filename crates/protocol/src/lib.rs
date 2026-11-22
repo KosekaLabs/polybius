@@ -2884,7 +2884,8 @@ pub struct HarnessChoice {
     pub ready: bool,
 }
 
-/// What `GET /api/agent` answers (heads only): the agent, what it answers through, the harness it works through and
+/// What `GET /api/agents/{id}/setup` answers (heads only): the agent, what it answers through, the harness it works
+/// through and
 /// the harnesses (none when it does not work in the workspace), the model it uses and how hard it thinks (its effort:
 /// none means the backend's own default), the choices for both (no models: any model the backend knows, written out),
 /// what it may do on its own as it works (its permission mode, and the modes: none when it does not work in the
@@ -2953,14 +2954,14 @@ pub struct RemoveAgent {
     pub erase_memory: bool,
 }
 
-/// What `POST /api/agent/sign-in` answers: Claude's page where an admin signs the agent in, and gets the code to give
-/// back.
+/// What `POST /api/agents/{id}/sign-in` answers: Claude's page where an admin signs the agent in, and gets the code to
+/// give back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSignIn {
     pub url: String,
 }
 
-/// What `POST /api/agent/sign-in/code` takes: the code Claude's page gave.
+/// What `POST /api/agents/{id}/sign-in/code` takes: the code Claude's page gave.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentCode {
     pub code: String,
@@ -3050,8 +3051,8 @@ pub struct StoppedWork {
     pub places: u32,
 }
 
-/// What `PUT /api/agent` takes: the harness, the model, the effort, the permission mode and who approves its requests,
-/// each only if given (an empty one: back to the default).
+/// What `PUT /api/agents/{id}/setup` takes: the harness, the model, the effort, the permission mode and who approves its
+/// requests, each only if given (an empty one: back to the default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditAgent {
     #[serde(default)]
