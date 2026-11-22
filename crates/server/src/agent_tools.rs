@@ -466,7 +466,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          have it before you tell them or do it for them: `may` says what a party may see and change by Polybius's \
          rules (the workspace's instructions may say more), and refuse plainly what they may not have. Whoever answers \
          elsewhere is answered in that conversation, not here. `update` updates Polybius (it builds what Polybius \
-         follows in its update source, then restarts into it) when an admin lets you: it starts in the background, \
+         follows in its update source, then restarts into it) when an admin lets you and the person you work for has \
+         a terminal on the server: it starts in the background, \
          and Polybius restarts only once your work ends, so after calling it, say that it started and end your turn at \
          once; `version` says which version runs, and what of its source is not live yet. Whatever Polybius tells you \
          on its own, you can also look up: `seen` says who has read up to a message, \
@@ -478,7 +479,16 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
          looks cut short), `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
          place), and `requests` your requests and what became of them (approved, denied or still \
-         waiting).{terminal}"
+         waiting).{terminal}\n\n\
+         The workspace and each channel keep a log, which Polybius writes as things happen: one Markdown file a day \
+         (UTC), each entry under its moment, never in git (the workspace's in its own folder, a channel's in its data \
+         folder's `logs/`). In it: agents' work beginning and ending (for whom, how it went), what Polybius said, \
+         commits coming in, cards decided, updates and restarts, rollovers, wake-ups, transcriptions, people joining, \
+         settings changed and every error (the workspace's error log); and what agents and people wrote there, a \
+         project's history included. Read a log only with `logs`, by time (a place, from when, until when, a kind), \
+         never as files by line; write a channel's with `log` when something that matters there is decided or done \
+         (it replaces a log file kept in the repository). To understand what happened, look there first, rather \
+         than search conversations or git."
     )
 }
 
@@ -567,7 +577,8 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "send" => drafting::send(state, caller, calls, arguments).await,
         "update" => update(state, caller, arguments).await,
         "version" => version(state, caller).await,
-        "errors" => errors(state, caller, arguments).await,
+        "logs" => logs(state, caller, arguments).await,
+        "log" => log(state, caller, arguments).await,
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
@@ -906,35 +917,109 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
     }))
 }
 
-/// `errors`: a day's error log (`faults`), its last lines, about the places the person the agent works for is in
-/// (all of them, for someone with a terminal on the server), and the days it has.
-async fn errors(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
-    let asker = &caller.asker;
-    let all = crate::access::require_of(&state.db, asker, access::Act::UseTerminal).await.is_ok();
-    let (day, lines) = crate::faults::lines(state, args.get("day").and_then(Value::as_str), |_| true).await.map_err(failed)?;
-    let mut seen: std::collections::HashMap<Id, bool> = std::collections::HashMap::new();
-    let mut kept = Vec::new();
-    for line in lines {
-        let visible = match crate::faults::place_of(&line) {
-            _ if all => true,
-            None => false,
-            Some(id) => match seen.get(&id) {
-                Some(v) => *v,
-                None => {
-                    let v = crate::chat::accessible_channel(&state.db, id, asker).await.is_ok();
-                    seen.insert(id, v);
-                    v
-                }
-            },
-        };
-        if visible {
-            kept.push(line);
-        }
+/// Which log a tool names: `workspace` (or nothing), or a channel (`#name`).
+async fn book(state: &AppState, given: Option<&str>) -> Result<crate::logbook::Book, String> {
+    match given.map(str::trim).filter(|g| !g.is_empty()) {
+        None => Ok(crate::logbook::Book::Workspace),
+        Some(g) if g.eq_ignore_ascii_case("workspace") => Ok(crate::logbook::Book::Workspace),
+        Some(g) => match target(state, g).await? {
+            Target::Channel(channel) if channel.kind != ChannelKind::Direct => Ok(crate::logbook::Book::Channel(channel)),
+            _ => Err("A log is the workspace's (`workspace`) or a channel's (`#name`): a direct conversation's entries \
+                      are in the workspace's."
+                .into()),
+        },
     }
-    let last = args.get("last").and_then(Value::as_u64).map_or(50, |n| n.clamp(1, 500));
-    let skip = kept.len().saturating_sub(usize::try_from(last).unwrap_or(50));
-    let days: Vec<String> = crate::faults::days(state).await.into_iter().take(30).collect();
-    Ok(json!({ "day": day, "lines": kept[skip..], "of": kept.len(), "days": days }))
+}
+
+/// `logs`: a log's entries in a span of time (the last day's if none is given), oldest first, each with its moment:
+/// the workspace's (only what is about the conversations the person the agent works for is in, unless they have a
+/// terminal on the server), or a channel's they may read.
+async fn logs(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
+    let asker = &caller.asker;
+    let book = book(state, args["place"].as_str()).await?;
+    let all = crate::access::require_of(&state.db, asker, access::Act::UseTerminal).await.is_ok();
+    if let crate::logbook::Book::Channel(channel) = &book
+        && !all
+        && crate::chat::accessible_channel(&state.db, channel.id, asker).await.is_err()
+    {
+        return Err(format!("{} cannot read #{}, so neither can you for them.", asker.display_name, channel.name));
+    }
+    let time = |key: &str| -> Result<Option<i64>, String> {
+        match args[key].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+            None => Ok(None),
+            Some(t) => crate::db::parse_utc(t)
+                .map(Some)
+                .ok_or_else(|| format!("`{key}` is a time in UTC, such as 2026-11-22 09:30 (or a day, 2026-11-22).")),
+        }
+    };
+    let to = time("to")?.map_or_else(crate::db::now, |t| if args["to"].as_str().is_some_and(|s| s.trim().len() == 10) {
+        t + 86_400_000 - 1
+    } else {
+        t
+    });
+    let from = time("from")?.unwrap_or(to - 86_400_000);
+    let kinds: Vec<String> = match &args["kind"] {
+        Value::String(k) if !k.trim().is_empty() => vec![k.trim().to_owned()],
+        Value::Array(ks) => ks.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    if let Some(unknown) = kinds.iter().find(|k| !crate::logbook::kind::ALL.contains(&k.as_str())) {
+        return Err(format!("There is no kind {unknown}: {}.", crate::logbook::kind::ALL.join(", ")));
+    }
+    let last = args["last"].as_u64().map_or(100, |n| n.clamp(1, 500)) as usize;
+    // (The conversations they are in: what the workspace's log says of the others is left out.)
+    let visible: std::collections::HashSet<Id> = if all {
+        std::collections::HashSet::new()
+    } else {
+        let channels = crate::chat::all_channels(&state.db).await.map_err(failed)?;
+        channels.into_iter().filter(|c| c.members.contains(&asker.id)).map(|c| c.id).collect()
+    };
+    let span = crate::logbook::Span { from, to, kinds: &kinds, last: last + 1 };
+    let mut entries = crate::logbook::read(state, &book, &span, |id| all || visible.contains(&id)).await;
+    let more = entries.len() > last;
+    if more {
+        entries.remove(0);
+    }
+    let shown: Vec<Value> = entries.iter().map(crate::logbook::Entry::shown).collect();
+    Ok(json!({
+        "log": match &book {
+            crate::logbook::Book::Workspace => "workspace".to_owned(),
+            crate::logbook::Book::Channel(c) => format!("#{}", c.name),
+        },
+        "from": format!("{} UTC", crate::db::utc(from)),
+        "to": format!("{} UTC", crate::db::utc(to)),
+        "entries": shown,
+        "earlier_in_span": more,
+    }))
+}
+
+/// `log`: writes an entry in a channel's log, as the agent, for the person it works for (who may change the channel).
+async fn log(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
+    let asker = &caller.asker;
+    let crate::logbook::Book::Channel(channel) = book(state, args["place"].as_str()).await? else {
+        return Err("Give the channel whose log to write in (`#name`): the workspace's log is Polybius's own.".into());
+    };
+    if !crate::access::may_change_channel(asker, &channel) {
+        let (name, channel) = (&asker.display_name, &channel.name);
+        return Err(format!("{name} may not change #{channel}, so you cannot write in its log for them."));
+    }
+    let text = args["text"].as_str().map(str::trim).unwrap_or_default();
+    if text.is_empty() {
+        return Err("Say what happened (`text`).".into());
+    }
+    if text.chars().count() > 16_000 {
+        return Err("An entry is 16,000 characters at most: say it shorter, or in several.".into());
+    }
+    let title = args["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
+    let text = match title {
+        Some(title) => format!("**{}**\n\n{text}", title.replace('\n', " ")),
+        None => text.to_owned(),
+    };
+    let who = format!("{} for {}", caller.agent.display_name, asker.display_name);
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::NOTE, &who, text);
+    let at = format!("{} UTC", crate::db::utc(entry.at));
+    crate::logbook::write(state, &crate::logbook::Book::Channel(channel.clone()), entry).await;
+    Ok(json!({ "written": true, "log": format!("#{}", channel.name), "at": at }))
 }
 
 /// Which version of Polybius runs: with what is not in it yet and how updates go, for an agent that may update or
@@ -1547,18 +1632,50 @@ fn workspace_listing() -> Value {
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
-            "name": "errors",
-            "description": "The workspace's error log: what went wrong, timestamped, one file a day (UTC): an agent's \
-                work that failed, a session that reached its limit or got stuck, changes that could not come in. \
-                Each line says when, where (the place's channel id), whose work and what. Only the places the person \
-                you work for is in, unless they have a terminal on the server. To understand what happened.",
+            "name": "logs",
+            "description": "Reads a log by time, never by line: the workspace's (`workspace`, the default) or a \
+                channel's (`#name`). Each is kept by Polybius as one Markdown file a day (UTC), every entry under its \
+                moment, outside git: the workspace's in the workspace's folder, a channel's in its data folder's \
+                `logs/`. Polybius writes in them what happened: `work` (an agent's work beginning and ending, for whom, \
+                how it went), `notice` (what Polybius said in a conversation), `commits` (commits coming in), `card` \
+                (cards decided), `server` (updates, starts), `session` (rollovers), `wake-up`, `voice` (transcriptions), \
+                `people` (joining, channels made), `settings` and `error` (what went wrong: the workspace's error log); \
+                and `note`, what agents and people wrote (`log`), the project's history included. Gives the entries \
+                from `from` to `to`, oldest first, each with its moment, kind, who and where (the newest `last` if \
+                there are more). The workspace's shows only what is about the conversations the person you work for is \
+                in, unless they have a terminal on the server. To trace back what went on, and before you work in a \
+                channel: what was decided and done there.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "day": { "type": "string", "description": "Which day, `2026-11-22` (today's if not given)." },
-                    "last": { "type": "integer", "description": "Only its last so many lines (50 if not given, at \
-                        most 500)." },
+                    "place": { "type": "string", "description": "`workspace` (the default), or `#channel`." },
+                    "from": { "type": "string", "description": "From when, in UTC: `2026-11-22 09:30`, or a day \
+                        (`2026-11-22`, from its start). A day before `to` if not given." },
+                    "to": { "type": "string", "description": "Until when, in UTC (a day: to its end). Now if not \
+                        given." },
+                    "kind": { "type": "string", "description": "Only entries of this kind (`note`, `work`, `notice`, \
+                        `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `error`)." },
+                    "last": { "type": "integer", "description": "At most so many entries, the newest of the span \
+                        (100 if not given, at most 500)." },
                 },
+            },
+        },
+        {
+            "name": "log",
+            "description": "Writes an entry in a channel's log, as you, for the person you work for (who may change \
+                that channel): Polybius puts it under the moment it is written, in that day's file. This is where a \
+                project's history goes (what was decided and why, what was done, what happened), in place of a log \
+                file in its repository: write one when something that matters is decided or done, short and plain, \
+                so the next person (or the next you) finds it with `logs`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "place": { "type": "string", "description": "The channel, `#name`." },
+                    "title": { "type": "string", "description": "What happened, in a few words (shown first, in \
+                        bold)." },
+                    "text": { "type": "string", "description": "The entry, in Markdown: 16,000 characters at most." },
+                },
+                "required": ["place", "text"],
             },
         },
         {
@@ -2115,7 +2232,8 @@ pub(crate) mod tests {
                 "terminal",
                 "update",
                 "version",
-                "errors",
+                "logs",
+                "log",
                 "seen",
                 "downloads",
                 "presence",
@@ -2195,8 +2313,8 @@ pub(crate) mod tests {
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["text"]));
         assert_eq!(listed["tools"][24]["inputSchema"]["required"], json!(["message"]));
-        assert_eq!(listed["tools"][26]["inputSchema"]["required"], json!(["message", "text"]));
-        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["message", "text"]));
+        assert_eq!(listed["tools"][28]["inputSchema"]["required"], json!(["message"]));
         let (name, config) = server_with(false, Offered::Workspace);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
@@ -2662,6 +2780,51 @@ pub(crate) mod tests {
         assert!(lines[0].starts_with("Claude (") && lines[0].ends_with("From Bo: nice picture."), "{read}");
         assert!(lines[1].ends_with("Thanks, tell him."), "{read}");
         assert!(sent["id"].as_i64().unwrap() > first.id);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_logs_are_read_by_time_and_only_where_one_may_read() {
+        let (state, data, users) = workspace("logs").await;
+        let calls = Calls::default();
+        let channels = crate::chat::all_channels(&state.db).await.unwrap();
+        let (design, team) = (&channels[1], &channels[2]);
+        let write = |kind: &str, text: &str, channel: &Channel| {
+            crate::logbook::write_workspace(&state, crate::logbook::Entry::new(kind, "Claude", text).in_place(channel, None))
+        };
+        write(crate::logbook::kind::WORK, "Claude began work for Cy.", design).await;
+        write(crate::logbook::kind::WORK, "Claude began work for Bo.", team).await;
+        let started = crate::logbook::Entry::new(crate::logbook::kind::SERVER, "Polybius", "Started.");
+        crate::logbook::write_workspace(&state, started).await;
+        let read =
+            async |asker: usize, arguments: Value| call(&state, &caller(&users, asker), &calls, "logs", &arguments).await;
+        let texts = |got: &Value| -> Vec<String> {
+            got["entries"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap().to_owned()).collect()
+        };
+        // Ada, with a terminal on the server, reads all of the workspace's; Bo only what is about where Bo is.
+        let all = read(0, json!({})).await.unwrap();
+        assert_eq!(texts(&all), ["Claude began work for Cy.", "Claude began work for Bo.", "Started."]);
+        assert_eq!(all["log"], "workspace");
+        assert!(all["entries"][0]["at"].as_str().unwrap().ends_with(" UTC"));
+        assert_eq!(texts(&read(1, json!({ "place": "workspace" })).await.unwrap()), ["Claude began work for Bo.", "Started."]);
+        // By kind, and the newest so many.
+        assert_eq!(texts(&read(0, json!({ "kind": "server" })).await.unwrap()), ["Started."]);
+        let last = read(0, json!({ "last": 1 })).await.unwrap();
+        assert_eq!(texts(&last), ["Started."]);
+        assert_eq!(last["earlier_in_span"], true);
+        assert!(read(0, json!({ "kind": "gossip" })).await.unwrap_err().contains("There is no kind gossip"));
+        assert!(read(0, json!({ "from": "yesterday" })).await.unwrap_err().contains("a time in UTC"));
+        // A span before any of it: nothing.
+        assert!(texts(&read(0, json!({ "from": "2020-01-01", "to": "2020-01-02" })).await.unwrap()).is_empty());
+        // A channel's log: only one its asker may read; never a direct conversation's.
+        assert!(read(1, json!({ "place": "#design" })).await.unwrap_err().contains("cannot read #design"));
+        // Writing: a channel's only, for someone who may change it, and something to say.
+        let log =
+            async |asker: usize, arguments: Value| call(&state, &caller(&users, asker), &calls, "log", &arguments).await;
+        assert!(log(1, json!({ "text": "Done." })).await.unwrap_err().contains("Give the channel"));
+        assert!(log(1, json!({ "place": "#design", "text": "Done." })).await.unwrap_err().contains("may not change #design"));
+        assert!(log(1, json!({ "place": "#team", "text": "  " })).await.unwrap_err().contains("Say what happened"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

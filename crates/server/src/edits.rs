@@ -356,6 +356,29 @@ impl Drop for TemporaryIndex {
     }
 }
 
+/// Makes a new, empty repository's first commit on `branch`, holding `files` (path, text), as `identity`; answers it.
+pub(crate) async fn first_commit(
+    git: &Git,
+    repo: &FsPath,
+    branch: &str,
+    files: &[(&str, &str)],
+    message: &str,
+    identity: &Identity,
+) -> ApiResult<String> {
+    let edits: Vec<Edit> = files
+        .iter()
+        .map(|(path, text)| Edit::Write { path: (*path).to_owned(), content: Content::Text((*text).to_owned()), new: true })
+        .collect();
+    let commit = write_commit(git, repo, None, &edits, message, identity).await?;
+    let full = format!("refs/heads/{branch}");
+    let moved = git.run_as(repo, &["update-ref", "-m", "first commit", &full, &commit, ""], None, 1024, Some(identity)).await?;
+    if !moved.ok {
+        tracing::warn!("git update-ref failed: {}", moved.stderr);
+        return Err(ApiError::Conflict(words("{target} moved meanwhile: try again.").with("target", branch)));
+    }
+    Ok(commit)
+}
+
 /// Writes the commit of `edits` on `parent` (none: the first commit), and answers its id.
 async fn write_commit(
     git: &Git,

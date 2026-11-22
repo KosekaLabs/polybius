@@ -791,6 +791,28 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// A time a tool is given, in UTC, as the tools show them (`2026-11-16 22:51`, seconds optional): in milliseconds.
+pub fn parse_utc(given: &str) -> Option<i64> {
+    let given = given.trim().trim_end_matches("UTC").trim();
+    let (date, clock) = given.split_once([' ', 'T']).unwrap_or((given, "00:00"));
+    let mut date = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let mut clock = clock.split(':').map(str::parse::<i64>);
+    let (hour, minute) = (clock.next()?.ok()?, clock.next().unwrap_or(Ok(0)).ok()?);
+    let second = clock.next().unwrap_or(Ok(0)).ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm, as `db::utc` reads them back).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000)
+}
+
 /// A moment as people read it, in UTC: `2026-11-13 03:00:00`.
 pub fn utc(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);

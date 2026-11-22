@@ -747,28 +747,6 @@ pub(super) async fn commits(state: &AppState, arguments: &Value) -> Result<Value
     Ok(json!({ "channel": format!("#{}", channel.name), "commits": found }))
 }
 
-/// A time a tool is given, in UTC, as the tools show them (`2026-11-16 22:51`, seconds optional): in milliseconds.
-fn parse_time(given: &str) -> Option<i64> {
-    let given = given.trim().trim_end_matches("UTC").trim();
-    let (date, clock) = given.split_once([' ', 'T']).unwrap_or((given, "00:00"));
-    let mut date = date.split('-').map(str::parse::<i64>);
-    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
-    let mut clock = clock.split(':').map(str::parse::<i64>);
-    let (hour, minute) = (clock.next()?.ok()?, clock.next().unwrap_or(Ok(0)).ok()?);
-    let second = clock.next().unwrap_or(Ok(0)).ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    // Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm, as `db::utc` reads them back).
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000)
-}
-
 /// `notices`: what Polybius told the agent on its own lately (people's messages' notices, its scheduled wake-ups, what it
 /// was told for it alone, the notes of a restart or of its session's limit, and the reminders that came with them),
 /// oldest first: the newest `limit`, after a notice (`since` its number) or from a time (`since` a time, in UTC), each
@@ -782,7 +760,7 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
         Value::String(s) => match s.trim().parse::<Id>() {
             Ok(number) => (Some(number), None),
             Err(_) => {
-                (None, Some(parse_time(s).ok_or("`since` is a notice's number, or a time such as 2026-11-16 22:50 (UTC).")?))
+                (None, Some(crate::db::parse_utc(s).ok_or("`since` is a notice's number, or a time such as 2026-11-16 22:50 (UTC).")?))
             }
         },
         _ => return Err("`since` is a notice's number, or a time.".into()),
@@ -1130,12 +1108,12 @@ mod tests {
     fn times_and_spans_read_as_the_tools_write_them() {
         for at in [0, 1_794_867_060_000, 1_794_867_062_000, 951_782_400_000] {
             let written = crate::db::utc(at);
-            assert_eq!(parse_time(&written), Some(at), "{written}");
-            assert_eq!(parse_time(&format!("{} UTC", &written[..16])), Some(at - at % 60_000));
+            assert_eq!(crate::db::parse_utc(&written), Some(at), "{written}");
+            assert_eq!(crate::db::parse_utc(&format!("{} UTC", &written[..16])), Some(at - at % 60_000));
         }
-        assert_eq!(parse_time("2026-11-16"), parse_time("2026-11-16 00:00"));
-        assert_eq!(parse_time("2026-11-16T22:51"), parse_time("2026-11-16 22:51"));
-        assert!(parse_time("yesterday").is_none() && parse_time("2026-13-01 00:00").is_none());
+        assert_eq!(crate::db::parse_utc("2026-11-16"), crate::db::parse_utc("2026-11-16 00:00"));
+        assert_eq!(crate::db::parse_utc("2026-11-16T22:51"), crate::db::parse_utc("2026-11-16 22:51"));
+        assert!(crate::db::parse_utc("yesterday").is_none() && crate::db::parse_utc("2026-13-01 00:00").is_none());
         assert_eq!(span(0), "less than a minute");
         assert_eq!(span(60_000), "1 minute");
         assert_eq!(span(2 * 3_600_000 + 10 * 60_000), "2 hours 10 minutes");

@@ -1366,6 +1366,9 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
     let mut message = thread.last().cloned().ok_or("the thread is empty")?;
     message.author_id = head.id;
     let place = (channel.id, Some(root));
+    let why = if told.is_some() { "Woken" } else { "Woken on its schedule" };
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::WAKE, &agent.display_name, format!("{why}, for {}.", head.display_name));
+    crate::logbook::write_in(state, &channel, Some(root), entry).await;
     let handoff = if crate::memory::session::polybius(state, agent.id).await {
         "`remember` kind `episode`, key `handoff`"
     } else {

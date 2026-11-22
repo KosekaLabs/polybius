@@ -256,6 +256,8 @@ pub async fn edit(
     crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
     switch(&state, form.on).await?;
     tracing::info!("{} turned transcription {}", me.username, if form.on { "on" } else { "off" });
+    let text = format!("Turned transcription {}.", if form.on { "on" } else { "off" });
+    crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text)).await;
     Ok(Json(overview(&state).await))
 }
 

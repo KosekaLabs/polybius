@@ -48,6 +48,7 @@ mod keeper;
 mod languages;
 mod layout;
 mod live;
+mod logbook;
 mod memory;
 mod message_edits;
 mod mirror;
@@ -591,6 +592,14 @@ pub async fn open_in(
     folders::bring_in_folders(&state).await;
     // Drafts the server left when it stopped are committed now.
     folders::flush_all_drafts(&state).await;
+    // The workspace's log says Polybius started; the channels' former `Log.md` come into their logs, once.
+    let version = deploy::COMMIT.map_or_else(|| "a build of its own".to_owned(), |c| c.chars().take(8).collect());
+    let started = logbook::Entry::new(logbook::kind::SERVER, "Polybius", format!("Started ({version})."));
+    logbook::write_workspace(&state, started).await;
+    {
+        let state = state.clone();
+        tokio::spawn(async move { logbook::import_all(&state).await });
+    }
     install.register(state.clone());
     Ok(state)
 }
