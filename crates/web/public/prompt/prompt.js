@@ -906,7 +906,8 @@ function drawRecording(chip, face, type, file) {
 // header ("Voice message" and its length): it scrolls edge to edge of the menu, under the header and the menu's bottom
 // edge, each over a blur gradient (`data-blur`, blur.js; styled in Polybius's styles.css, `.voice-said`, as a sent
 // message's, `attachments::voice_said_html`); and, with `correct` (still in the box, its transcript made), the
-// transcript is corrected right there: typed into, kept when it loses focus or on Enter, put back on Escape.
+// transcript is corrected right there: typed into (Enter starts a new line, for paragraphs), kept when it loses focus
+// or on ⌘/Ctrl+Enter, put back on Escape.
 function drawPreview(preview, file, placed, correct) {
 	if (isVoice(file) || isRecording(file)) {
 		const box = element("div", "voice-said")
@@ -2164,12 +2165,19 @@ function mount(host, options) {
 		const file = previewedFile
 		if (!file || !mayCorrect(file)) return
 		const was = typeof file.transcript === "string" ? file.transcript.trim() : ""
-		const now = said.textContent.trim()
+		// (Its lines as they show: a field that is not plain text only makes a line of each new line's element.)
+		const now = linesOf(said).trim()
 		if (!now) said.textContent = was
 		if (!now || now === was) return
 		const corrected = copyFile(file)
 		corrected.transcript = now
 		notify("onCorrect", corrected)
+	}
+
+	// The text of a transcript being corrected, its new lines kept, however the browser made them.
+	function linesOf(said) {
+		const text = typeof said.innerText === "string" ? said.innerText : said.textContent
+		return text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ")
 	}
 
 	// What a transcript being corrected in its menu grew by (`was` the text the menu showed, the new one starting
@@ -3417,8 +3425,9 @@ function mount(host, options) {
 		const row = event.target.closest?.(".pbx-party")
 		return row && mentions.contains(row) ? Number(row.dataset.index) : -1
 	}
-	// A voice message's transcript, corrected in its menu: what is typed is kept once it loses focus (Enter, a press
-	// elsewhere), and handed to the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
+	// A voice message's transcript, corrected in its menu: Enter starts a new line (a transcript has paragraphs), and
+	// never reaches the box; what is typed is kept once it loses focus (⌘/Ctrl+Enter, a press elsewhere), and handed to
+	// the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
 	const transcriptIn = (event) => {
 		const said = event.target.closest?.(".voice-said-text[data-editable]")
 		return said && preview.contains(said) ? said : null
@@ -3431,9 +3440,13 @@ function mount(host, options) {
 			event.stopPropagation()
 			said.textContent = typeof previewedFile?.transcript === "string" ? previewedFile.transcript.trim() : ""
 			said.blur()
-		} else if (event.key === "Enter" && !event.shiftKey) {
+		} else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
 			event.preventDefault()
+			event.stopPropagation()
 			said.blur()
+		} else if (event.key === "Enter") {
+			// (The new line is the field's own; nothing around it takes Enter for sending.)
+			event.stopPropagation()
 		}
 	})
 	listen(preview, "focusout", (event) => {
