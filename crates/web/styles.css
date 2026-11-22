@@ -7139,15 +7139,16 @@
 		padding:
 			calc(var(--top-edge) + 3rem + var(--space))
 			calc(env(safe-area-inset-right, 0px) + var(--space))
-			calc(var(--keyboard-lift, 0px) + var(--safe-bottom, 0px) + var(--header-ramp) * 1.75)
+			calc(var(--keyboard-lift, 0px) + var(--safe-bottom, 0px) + var(--header-ramp))
 			calc(env(safe-area-inset-left, 0px) + var(--space));
-		scroll-padding-top: calc(var(--top-edge) + 3rem + var(--header-ramp));
-		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--header-ramp) * 1.75);
+		scroll-padding-top: calc(var(--top-edge) + 3rem + var(--space));
+		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--header-ramp));
 		animation: quick-search-in 0.42s var(--ease-out) 0.06s both;
 	}
 
-	/* The blurs (blur.js): under the field, as under a conversation's header; and over the keyboard, from a ramp above
-	   it down behind it, rising with it as the message box's does. */
+	/* The blurs (blur.js): under the field, ending where the first row begins, so that row shows clear at rest; and over
+	   the keyboard, from a short ramp just above it down behind it, rising with it as the message box's does, a touch
+	   softer than elsewhere (a steeper slope over a shorter ramp: a little less blur where the keyboard begins). */
 	.quick-search-blur {
 		position: absolute;
 		left: 0;
@@ -7158,13 +7159,16 @@
 
 	.quick-search-blur.upper {
 		top: 0;
-		height: calc(var(--top-edge) + 3rem + var(--header-ramp));
+		height: calc(var(--top-edge) + 3rem + var(--space));
+		/* (As strong under the field as before it was raised: the same blur over a shorter ramp.) */
+		--blur-slope: 0.085;
 		animation: quick-search-drop 0.42s var(--ease-out) both;
 	}
 
 	.quick-search-blur.lower {
 		bottom: calc(-1 * var(--own-keyboard, 0px));
-		height: calc(var(--safe-bottom, 0px) + var(--header-ramp) * 1.75 + var(--own-keyboard, 0px));
+		height: calc(var(--safe-bottom, 0px) + var(--header-ramp) + var(--own-keyboard, 0px));
+		--blur-slope: 0.09;
 		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
 		transition: transform var(--keyboard-slide) var(--keyboard-curve);
 	}
