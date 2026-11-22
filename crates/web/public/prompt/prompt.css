@@ -453,33 +453,14 @@
 	opacity: 0.55;
 }
 
-/* A file being moved in the text (held, then dragged): a copy of it follows the pointer (`.pbx-ghost`, moved by its
-   transform alone, every frame), while the file itself, faded, stands where it would land, the text flowing around it
-   there live. */
+/* A file being moved in the text (held, then dragged): the file itself stands where it would land, lifted from the
+   page, the text flowing around it there live; no copy of it follows the pointer. */
 .pbx-chip[data-moving] {
-	opacity: 0.35;
+	position: relative;
+	z-index: 2;
+	box-shadow: 0 8px 22px rgb(0 0 0 / 0.22);
 	cursor: grabbing;
-	transition: opacity 0.18s var(--pbx-ease);
-}
-
-.pbx-chip.pbx-ghost {
-	position: absolute;
-	z-index: 4;
-	float: none;
-	margin: 0;
-	box-shadow: 0 10px 24px rgb(0 0 0 / 0.22);
-	opacity: 0.94;
-	pointer-events: none;
-	transform-origin: center;
-	will-change: transform;
-	animation: pbx-ghost-in 0.16s var(--pbx-ease-out);
-}
-
-@keyframes pbx-ghost-in {
-	from {
-		opacity: 0;
-		box-shadow: 0 0 0 rgb(0 0 0 / 0);
-	}
+	transition: box-shadow 0.16s var(--pbx-ease);
 }
 
 .pbx-editor[data-moving] {

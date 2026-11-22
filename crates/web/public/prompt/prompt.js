@@ -2802,10 +2802,10 @@ function mount(host, options) {
 
 	// A file in the text (a picture, a voice message, any other) moves as a picture in a document does: with a mouse,
 	// pressed and dragged past `MOVE_SLOP` pixels; with a finger, held still for `MOVE_HOLD` ms, then dragged (a finger
-	// that moves first scrolls, and a short tap stays a tap). Lifted, a copy of it follows the pointer, frame by frame
-	// (by its transform alone, so it never lags behind), while the file itself, faded, goes live to where it would land:
-	// the text flows around it there as the pointer moves, once a frame at most, as it will stand once let go (the same
-	// node, so a picture is not drawn again and a voice message keeps playing). Once it moved, it moves again only once
+	// that moves first scrolls, and a short tap stays a tap). Lifted, the file itself goes live to where it would land,
+	// lifted from the page: the text flows around it there as the pointer moves, once a frame at most, as it will stand
+	// once let go (the same node, so a picture is not drawn again and a voice message keeps playing). No copy of it
+	// follows the pointer, and nothing stays where it was (Amon, 2026-11-22: no afterimage). Once it moved, it moves again only once
 	// the pointer has gone `MOVE_SLOP` pixels further, so the text laid out anew under a still pointer never sends it back
 	// and forth. Let go, it stays there, as one step to undo, and only then is the change said. Escape (or a pointer the
 	// browser takes back) puts it back where it was. A voice message's bars are pressed to seek, never to move it; a
@@ -2813,7 +2813,7 @@ function mount(host, options) {
 	const MOVE_SLOP = 6
 	const MOVE_HOLD = 350
 	const MOVE_EDGE = 28
-	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, placedAt: {x, y}, ghost, frame}
+	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, placedAt: {x, y}, frame}
 	let move = null
 	let pan = null // a finger that moved off a file before its hold: it scrolls the text, {y, top}
 	let movedAt = -Infinity // when a move ended: the click its lift brings does nothing
@@ -2827,7 +2827,7 @@ function mount(host, options) {
 
 	function beginMove(chip, pointer, x, y, byTouch) {
 		endMove(false)
-		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null, last: {x, y}, placedAt: null, ghost: null, frame: 0}
+		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null, last: {x, y}, placedAt: null, frame: 0}
 		if (byTouch) move.timer = setTimeout(liftMove, MOVE_HOLD)
 	}
 
@@ -2843,30 +2843,7 @@ function mount(host, options) {
 		hidePreview()
 		move.chip.setAttribute("data-moving", "")
 		editor.setAttribute("data-moving", "")
-		// Its copy, over where it stands, follows the pointer from there.
-		if (typeof move.chip.cloneNode === "function") {
-			const rect = move.chip.getBoundingClientRect()
-			const box = root.getBoundingClientRect()
-			const ghost = move.chip.cloneNode(true)
-			for (const name of ["data-moving", "data-previewed", "data-sel"]) ghost.removeAttribute(name)
-			ghost.classList.add("pbx-ghost")
-			ghost.setAttribute("aria-hidden", "true")
-			ghost.style.left = `${rect.left - box.left}px`
-			ghost.style.top = `${rect.top - box.top}px`
-			ghost.style.width = `${rect.width}px`
-			ghost.style.height = `${rect.height}px`
-			root.append(ghost)
-			move.ghost = ghost
-			followGhost()
-		}
 		if (move.touch) navigator.vibrate?.(8)
-	}
-
-	// The copy at the pointer: moved by its transform alone, which lays nothing out.
-	function followGhost() {
-		if (!move?.ghost) return
-		const {x, y} = move.last
-		move.ghost.style.transform = `translate(${x - move.x}px, ${y - move.y}px) scale(1.04)`
 	}
 
 	function followMove(x, y) {
@@ -2883,7 +2860,6 @@ function mount(host, options) {
 			}
 			liftMove()
 		}
-		followGhost()
 		const box = editor.getBoundingClientRect()
 		if (box.height > 0) {
 			if (y < box.top + MOVE_EDGE) editor.scrollTop -= 8
@@ -2967,7 +2943,6 @@ function mount(host, options) {
 			}
 		}
 		move = null
-		ended.ghost?.remove()
 		if (!ended.lifted) return
 		movedAt = Date.now()
 		ended.chip.removeAttribute("data-moving")
