@@ -758,9 +758,11 @@
 }
 
 /* (The speed's room: there, as wide, unseen.) */
+/* While it records, its speed shows where it will be, locked: dimmed, and no pointer takes it. */
 .pbx-rec-speed {
-	visibility: hidden;
+	opacity: 0.4;
 	pointer-events: none;
+	cursor: default;
 }
 
 .pbx-rec-chip[data-finishing] .pbx-rec-dot,
