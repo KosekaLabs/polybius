@@ -54,6 +54,10 @@ pub struct Folders {
     places: Vec<(PathBuf, PathBuf)>,
     /// What is never attached, as the container shows it: its Claude Code settings and sign-in.
     hidden: Vec<PathBuf>,
+    /// Always empty and never read: the version before this one needs it in a kept session's record, should an update
+    /// be rolled back.
+    #[serde(default)]
+    aliases: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Folders {
@@ -62,7 +66,7 @@ impl Folders {
     /// never attached, `hidden`.
     pub fn new(cwd: &Path, data: &Path, home: &Path, mut places: Vec<(PathBuf, PathBuf)>, hidden: Vec<PathBuf>) -> Folders {
         places.sort_by_key(|(shown, _)| std::cmp::Reverse(shown.components().count()));
-        Folders { cwd: cwd.to_owned(), data: data.to_owned(), home: home.to_owned(), places, hidden }
+        Folders { cwd: cwd.to_owned(), data: data.to_owned(), home: home.to_owned(), places, hidden, aliases: Vec::new() }
     }
 
     /// Where a file the agent names is, if it may attach it (for tests elsewhere).

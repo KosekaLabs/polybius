@@ -2610,8 +2610,8 @@ pub struct EditBackups {
 
 /// One of the build folders Polybius cleans (only those it builds in itself, each a Cargo target folder): its name (the
 /// copy it builds, or `updates` for the folder updates build Polybius in), whether it is the updates' one, where it is
-/// on the server (in the workspace's folder if it is there, `agent-targets/notes`, else in full), what it holds now,
-/// and when it was last built in (none if it holds nothing).
+/// on the server (in the workspace's folder if it is there, `channels/notes/copies/claude@cache`, else in full), what
+/// it holds now, and when it was last built in (none if it holds nothing).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildFolder {
     pub name: String,
