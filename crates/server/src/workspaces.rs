@@ -505,7 +505,6 @@ pub(crate) mod tests {
             invite: invite.token,
             username: "cy".into(),
             display_name: "Cy".into(),
-            password: String::new(),
             commit_name: String::new(),
             commit_email: String::new(),
             sign_commits: false,

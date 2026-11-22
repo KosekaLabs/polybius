@@ -61,7 +61,7 @@ pub async fn of(db: &crate::db::Db, agent: Option<Id>) -> Choice {
 /// The account of the agent with the handle `username`, if it has joined the workspace.
 pub async fn agent_id(db: &crate::db::Db, username: &str) -> Option<Id> {
     let found = crate::auth::user_where(db, "username = ?1 AND is_agent = 1", username).await.ok().flatten();
-    found.map(|(user, _)| user.id)
+    found.map(|user| user.id)
 }
 
 /// The harness and how it runs of the agent with the handle `username`.

@@ -459,8 +459,7 @@ async fn parties(accounts: &Db, workspace: Id, only: Option<Id>) -> ApiResult<Ve
 
 /// Writes into a workspace's database (`db`, the workspace `workspace`) its copy of its parties (all of them, or the one
 /// given) as the accounts keep them: their row in its `users`, with their role there. A party it has not seen yet is
-/// added (with no password: those are the accounts'); one it has keeps what only it keeps (when they were last here,
-/// whether they share their drafts live).
+/// added; one it has keeps what only it keeps (when they were last here, whether they share their drafts live).
 pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: Id, only: Option<Id>) -> ApiResult<()> {
     let parties = parties(accounts, workspace, only).await?;
     let conn = db.conn().await;
@@ -538,20 +537,10 @@ pub async fn mirror_grants(accounts: &Db, db: &Db) -> ApiResult<()> {
 // ---------------------------------------------------------------------------------------------------------------------
 // People and agents.
 
-/// A person's id and password's hash, by their username (agents never sign in).
-pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Option<(Id, String)>> {
+/// A person's id, by their username (an agent is no person).
+pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Option<Id>> {
     let conn = accounts.conn().await;
-    let mut rows = conn.query("SELECT id, password_hash FROM users WHERE username = ?1 AND is_agent = 0", [username]).await?;
-    Ok(match rows.next().await? {
-        Some(row) => Some((row.get(0)?, row.get(1)?)),
-        None => None,
-    })
-}
-
-/// A person's password's hash, by their id.
-pub async fn password_hash(accounts: &Db, user: Id) -> ApiResult<Option<String>> {
-    let conn = accounts.conn().await;
-    let mut rows = conn.query("SELECT password_hash FROM users WHERE id = ?1 AND is_agent = 0", [user]).await?;
+    let mut rows = conn.query("SELECT id FROM users WHERE username = ?1 AND is_agent = 0", [username]).await?;
     Ok(match rows.next().await? {
         Some(row) => Some(row.get(0)?),
         None => None,
@@ -597,7 +586,6 @@ pub struct Change<'a> {
     pub username: Option<&'a str>,
     pub display_name: Option<&'a str>,
     pub bio: Option<&'a str>,
-    pub password_hash: Option<&'a str>,
     /// Their picture's version (`Some(None)`: none).
     pub avatar: Option<Option<i64>>,
     /// Their GitHub account, its login and number (`Some(None)`: unlinked).
@@ -615,9 +603,6 @@ pub async fn change(accounts: &Db, user: Id, change: Change<'_>) -> ApiResult<()
     }
     if let Some(bio) = change.bio {
         conn.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio, user)).await?;
-    }
-    if let Some(hash) = change.password_hash {
-        conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (hash, user)).await?;
     }
     if let Some(avatar) = change.avatar {
         conn.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (avatar, user)).await?;
@@ -647,14 +632,13 @@ pub async fn add_person(
     conn: &turso::Connection,
     username: &str,
     display_name: &str,
-    password_hash: &str,
     workspace: Id,
     role: Role,
     created: i64,
 ) -> turso::Result<Id> {
     conn.execute(
-        "INSERT INTO users (username, display_name, password_hash, is_agent, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
-        (username, display_name, password_hash, created),
+        "INSERT INTO users (username, display_name, password_hash, is_agent, created_at) VALUES (?1, ?2, '', 0, ?3)",
+        (username, display_name, created),
     )
     .await?;
     let id = conn.last_insert_rowid();

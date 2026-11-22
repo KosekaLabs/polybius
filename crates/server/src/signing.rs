@@ -476,7 +476,7 @@ pub async fn set_identity(state: &AppState, username: &str, name: &str, address:
 pub async fn shown(state: &AppState, username: &str) -> Result<String, String> {
     let username = username.trim().trim_start_matches('@').to_lowercase();
     let found = crate::auth::user_where(&state.db, "username = ?1", username.as_str()).await.map_err(|e| e.to_string())?;
-    let Some((user, _)) = found else { return Err(format!("No one in the workspace is called @{username}.")) };
+    let Some(user) = found else { return Err(format!("No one in the workspace is called @{username}.")) };
     if let Some(key) = public_key(&state.layout, user.id) {
         return Ok(key);
     }

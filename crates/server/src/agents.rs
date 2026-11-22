@@ -237,7 +237,7 @@ pub async fn all(state: &AppState) -> Vec<User> {
 pub async fn first(state: &AppState) -> Option<User> {
     let config = configured()?;
     let found = user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await.ok().flatten();
-    found.map(|(user, _)| user).filter(|u| !u.removed)
+    found.filter(|u| !u.removed)
 }
 
 /// The agent `agent` as configured: where its answers come from (the server's configuration, the same for every
@@ -280,11 +280,11 @@ async fn join_space(state: &AppState) -> bool {
     };
     let username = agent.username.clone();
     match user_where(&state.db, "username = ?1", username.as_str()).await {
-        Ok(Some((user, _))) if user.is_agent && !is_first(&state.db, user.id).await => {
+        Ok(Some(user)) if user.is_agent && !is_first(&state.db, user.id).await => {
             tracing::error!("An agent made in the settings holds the handle {username}, so the configured agent cannot join");
             false
         }
-        Ok(Some((user, _))) if user.is_agent => {
+        Ok(Some(user)) if user.is_agent => {
             if user.display_name != agent.name {
                 let change = crate::accounts::Change { display_name: Some(&agent.name), ..Default::default() };
                 if crate::accounts::change(&state.accounts, user.id, change).await.is_ok() {
@@ -323,7 +323,7 @@ async fn join_space(state: &AppState) -> bool {
                         .await
                         .is_ok()
                 {
-                    if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
+                    if let Ok(Some(user)) = user_where(&state.db, "username = ?1", username.as_str()).await {
                         state.live.send_all(Event::UserJoined(user));
                     }
                     tracing::info!("{} is now @{username}", agent.name);
@@ -339,7 +339,7 @@ async fn join_space(state: &AppState) -> bool {
                 tracing::error!("Could not create the agent's account: {e}");
                 return false;
             }
-            if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
+            if let Ok(Some(user)) = user_where(&state.db, "username = ?1", username.as_str()).await {
                 state.live.send_all(Event::UserJoined(user));
             }
             tracing::info!("{} (@{username}) joined the workspace", agent.name);
@@ -684,7 +684,7 @@ async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResu
     }
     let configured = configured().is_some_and(|a| a.username == handle);
     let taken = crate::accounts::username_taken(&state.accounts, &handle, except).await?
-        || user_where(&state.db, "username = ?1", handle.as_str()).await?.is_some_and(|(u, _)| Some(u.id) != except);
+        || user_where(&state.db, "username = ?1", handle.as_str()).await?.is_some_and(|u| Some(u.id) != except);
     if handle == USERNAME || configured || taken {
         return Err(ApiError::Conflict(words("The handle {handle} is taken.").with("handle", handle)));
     }

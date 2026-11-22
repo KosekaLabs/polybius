@@ -1,9 +1,8 @@
 //! Passkeys: how people sign in to Polybius. An account is made with one (a sign-up from an invite), and signs in with
 //! any of its passkeys (`navigator.credentials.get`, the browser offering the ones it holds for this address, or a
 //! phone nearby through its QR code). Someone may add a passkey on each device (`/api/me/passkeys`) and remove one,
-//! never their last. An account from before, which signed in with a password, makes a passkey once signed in, and its
-//! password goes then. Someone who lost every passkey gets a recovery link from a head (`/api/users/{id}/recovery`):
-//! it makes a new passkey for their account, once, and ends every other session of theirs.
+//! never their last. Someone who lost every passkey gets a recovery link from a head (`/api/users/{id}/recovery`): it
+//! makes a new passkey for their account, once, and ends every other session of theirs.
 //!
 //! WebAuthn, done here (no library, no TLS stack): a ceremony begins with options holding a random challenge, kept here
 //! five minutes (`PENDING`, in memory: a restart only asks to try again); the browser's answer is checked against it
@@ -440,7 +439,7 @@ fn clean_name(name: &str) -> String {
     if name.is_empty() { "Passkey".to_owned() } else { name }
 }
 
-/// Keeps a passkey made for `user` (`handle`, as the device keeps the account): their password, if they had one, goes.
+/// Keeps a passkey made for `user` (`handle`, as the device keeps the account).
 async fn keep_made(conn: &turso::Connection, user: Id, handle: &str, made: &Made, name: &str) -> ApiResult<()> {
     conn.execute(
         "INSERT INTO passkeys (id, user_id, user_handle, public_key, alg, sign_count, name, created_at)
@@ -464,7 +463,6 @@ async fn keep_made(conn: &turso::Connection, user: Id, handle: &str, made: &Made
             e.into()
         }
     })?;
-    conn.execute("UPDATE users SET password_hash = '' WHERE id = ?1", [user]).await?;
     Ok(())
 }
 
@@ -593,7 +591,7 @@ pub async fn add_start(
     Ok(Json(PasskeyStart { ceremony: keep(pending)?, options }))
 }
 
-/// `POST /api/me/passkeys/finish`: adds the passkey the browser made. The password, if the account had one, goes.
+/// `POST /api/me/passkeys/finish`: adds the passkey the browser made.
 pub async fn add_finish(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -910,7 +908,7 @@ mod tests {
     async fn signed_up(state: &AppState, username: &str, device: &Device) -> User {
         let invite = crate::auth::create_invite(state, None).await.unwrap();
         let mut form: SignUp = serde_json::from_value(json!({
-            "invite": invite.token, "username": username, "display_name": username, "password": "",
+            "invite": invite.token, "username": username, "display_name": username,
         }))
         .unwrap();
         device::passkey_for(state, &mut form, device).await;
@@ -925,15 +923,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_account_made_with_its_passkey_signs_in_with_it_and_has_no_password() {
+    async fn an_account_made_with_its_passkey_signs_in_with_it() {
         let (state, data) = workspace("sign-in").await;
         let mut phone = Device::new(4);
         let ada = signed_up(&state, "ada", &phone).await;
         assert!(has_passkey(&state, ada.id).await.unwrap());
-        assert_eq!(crate::accounts::password_hash(&state.accounts, ada.id).await.unwrap().as_deref(), Some(""));
-        // No password opens it, an empty one least of all.
-        let form = polybius_protocol::SignIn { username: "ada".into(), password: String::new() };
-        assert!(crate::auth::sign_in(State(state.clone()), CookieJar::new(), Json(form)).await.is_err());
         assert_eq!(sign_in(&state, &mut phone).await.unwrap().id, ada.id);
         // The counter goes forward: the same count again is a copy, refused.
         phone.count = 5;
@@ -957,15 +951,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn passkeys_are_added_and_removed_but_never_the_last_and_a_password_goes_with_the_first() {
+    async fn passkeys_are_added_and_removed_but_never_the_last() {
         let (state, data) = workspace("add").await;
+        // (The account has the passkey it was made with, `Test device`.)
         let ada = signed_up(&state, "ada", &Device::new(4)).await;
-        // An account from before, with a password.
-        let hash = crate::auth::hash_password("an older password".into()).await.unwrap();
-        state.accounts.conn().await.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (hash.as_str(), ada.id)).await.unwrap();
-        state.accounts.conn().await.execute("DELETE FROM passkeys WHERE user_id = ?1", [ada.id]).await.unwrap();
-        let form = polybius_protocol::SignIn { username: "ada".into(), password: "an older password".into() };
-        assert!(crate::auth::sign_in(State(state.clone()), CookieJar::new(), Json(form.clone())).await.is_ok());
         let mut laptop = Device::new(6);
         async fn add(state: &AppState, ada: &User, device: &Device) -> (PasskeyStart, String) {
             let started = add_start(State(state.clone()), CurrentUser(ada.clone()), HeaderMap::new()).await.unwrap().0;
@@ -975,22 +964,24 @@ mod tests {
         let (started, credential) = add(&state, &ada, &laptop).await;
         let answer = PasskeyAnswer { ceremony: started.ceremony, credential, name: " Laptop\u{7} ".into() };
         let listed = add_finish(State(state.clone()), CurrentUser(ada.clone()), Json(answer)).await.unwrap().0;
-        assert_eq!(listed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Laptop"]);
-        // The password is gone.
-        assert!(crate::auth::sign_in(State(state.clone()), CookieJar::new(), Json(form)).await.is_err());
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|p| p.name == "Laptop"));
         assert_eq!(sign_in(&state, &mut laptop).await.unwrap().id, ada.id);
         // The same device twice: refused (the options name it among those to leave out, too).
         let (started, credential) = add(&state, &ada, &laptop).await;
         assert!(started.options.contains(&URL_SAFE_NO_PAD.encode(&laptop.id)));
         let answer = PasskeyAnswer { ceremony: started.ceremony, credential, name: "Again".into() };
         assert!(matches!(add_finish(State(state.clone()), CurrentUser(ada.clone()), Json(answer)).await, Err(ApiError::Conflict(_))));
-        // A second device, then the first removed; never the last.
+        // Another device, then the others removed; never the last.
         let phone = Device::new(7);
         let (started, credential) = add(&state, &ada, &phone).await;
         let answer = PasskeyAnswer { ceremony: started.ceremony, credential, name: "Phone".into() };
-        let listed = add_finish(State(state.clone()), CurrentUser(ada.clone()), Json(answer)).await.unwrap().0;
-        assert_eq!(listed.len(), 2);
-        let listed = remove(State(state.clone()), CurrentUser(ada.clone()), Path(listed[0].id.clone())).await.unwrap().0;
+        let mut listed = add_finish(State(state.clone()), CurrentUser(ada.clone()), Json(answer)).await.unwrap().0;
+        assert_eq!(listed.len(), 3);
+        for name in ["Test device", "Laptop"] {
+            let id = listed.iter().find(|p| p.name == name).unwrap().id.clone();
+            listed = remove(State(state.clone()), CurrentUser(ada.clone()), Path(id)).await.unwrap().0;
+        }
         assert_eq!(listed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Phone"]);
         let last = remove(State(state.clone()), CurrentUser(ada.clone()), Path(listed[0].id.clone())).await;
         assert!(matches!(last, Err(ApiError::Conflict(_))));
