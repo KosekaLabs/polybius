@@ -634,9 +634,10 @@
 			visibility: hidden;
 			pointer-events: none;
 			background-color: color-mix(in srgb, var(--tint) calc(var(--veil) * 100%), transparent);
-			-webkit-backdrop-filter: blur(calc(var(--blur-radius) * var(--veil)))
-				saturate(calc(1 + (var(--blur-saturate) - 1) * var(--veil)));
-			backdrop-filter: blur(calc(var(--blur-radius) * var(--veil))) saturate(calc(1 + (var(--blur-saturate) - 1) * var(--veil)));
+			-webkit-backdrop-filter: blur(calc(var(--veil-blur, var(--blur-radius)) * var(--veil)))
+				saturate(calc(1 + (var(--veil-saturate, var(--blur-saturate)) - 1) * var(--veil)));
+			backdrop-filter: blur(calc(var(--veil-blur, var(--blur-radius)) * var(--veil)))
+				saturate(calc(1 + (var(--veil-saturate, var(--blur-saturate)) - 1) * var(--veil)));
 			transition:
 				--veil var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
 				visibility 0s linear var(--settle-time, 0.42s);
@@ -7058,6 +7059,22 @@
 
 		.sidebar-pane.closed {
 			transform: translateX(-100%);
+		}
+
+		/* What lies behind melts rather than shows: a blur deep enough that no line or shape of the conversation is
+		   left, only its colours, softly; a touch more of the page's own colour over it, the most at the top and the
+		   bottom, where the sidebar's head and foot stand, so its rows seem to float over a frosted depth rather than
+		   over a blurred copy of the conversation. (Grown with --veil, as the rest of the veil.) */
+		.sidebar-veil {
+			--veil-blur: 30px;
+			--veil-saturate: 1.4;
+			background-image: linear-gradient(
+				to bottom,
+				rgb(var(--surface) / calc(0.3 * var(--veil))),
+				rgb(var(--surface) / calc(0.14 * var(--veil))) 30%,
+				rgb(var(--surface) / calc(0.14 * var(--veil))) 70%,
+				rgb(var(--surface) / calc(0.3 * var(--veil)))
+			);
 		}
 	}
 
