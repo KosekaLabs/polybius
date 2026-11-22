@@ -55,6 +55,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::{AppState, db::now, jobs::Place};
 
 mod browsing;
+mod clock;
 mod drafting;
 mod history;
 mod lookups;
@@ -829,6 +830,7 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     if text.is_empty() {
         return Err("A message cannot be empty.".into());
     }
+    clock::refused(text, "posted")?;
     let to = arguments["to"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
     let place = target(state, to).await?;
@@ -1389,7 +1391,8 @@ fn workspace_listing() -> Value {
             "description": "Posts a short message as you at once, to a party (in your direct conversation with them, \
                 opened if needed) or in a channel the person you work for is in, in a thread if given: for one-off \
                 messages; answer through `draft` and `send`. When you pass a message on, say whom it is from. At most 10 \
-                messages a minute, sent ones included. Answers the message's id.",
+                messages a minute, sent ones included. A clock time is written with its zone (`00:04 UTC`): one \
+                without is refused. Answers the message's id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1438,7 +1441,8 @@ fn workspace_listing() -> Value {
         {
             "name": "send",
             "description": "Sends your draft in a place: it becomes a message as you, with its files, recorded with \
-                whom you work for. Counts among the 10 messages a minute. Answers the message's id.",
+                whom you work for. Counts among the 10 messages a minute. A clock time is written with its zone \
+                (`00:04 UTC`): a draft with one without is refused, and stays. Answers the message's id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1714,7 +1718,8 @@ fn workspace_listing() -> Value {
             "description": "Gives a message of yours a new text, as a person corrects theirs: a slip, a wrong figure, \
                 a status that changed. It shows as edited, its history keeps what it said before, and an agent it \
                 newly mentions is asked. Its files stay: name one in the text as `read` shows it (`[attached: name]`) \
-                to keep it there, else it shows after the text. Only your own messages.",
+                to keep it there, else it shows after the text. A clock time is written with its zone (`00:04 UTC`). \
+                Only your own messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2345,6 +2350,9 @@ pub(crate) mod tests {
         assert!(design.members.contains(&users[3].id));
         // Never empty, nor to itself, nor anywhere unknown.
         assert!(call(&state, &bo, &calls, "post", &post("@cy", "  ")).await.is_err());
+        let bare = call(&state, &bo, &calls, "post", &post("@cy", "Live since 00:04.")).await.unwrap_err();
+        assert!(bare.contains("\"00:04\"") && bare.contains("00:04 UTC"), "{bare}");
+        call(&state, &bo, &calls, "post", &post("@cy", "Live since 00:04 UTC.")).await.unwrap();
         assert!(call(&state, &bo, &calls, "post", &post("@claude", "Hi")).await.is_err());
         assert!(call(&state, &bo, &calls, "post", &post("@nobody", "Hi")).await.is_err());
         assert!(call(&state, &bo, &calls, "post", &post("general", "Hi")).await.is_err());
