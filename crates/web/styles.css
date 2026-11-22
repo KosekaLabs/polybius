@@ -5402,8 +5402,10 @@
 		opacity: 0;
 	}
 
+	/* (Inherited, never `visible`: a part made visible shows even inside a view kept hidden, and the server's cards
+	   then stood over the conversation, on no background, once the Server view had been left on its settings.) */
 	.server-view.settings .server-settings-layer {
-		visibility: visible;
+		visibility: inherit;
 		opacity: 1;
 	}
 
@@ -5616,6 +5618,12 @@
 	.terminal-tabs-blur.end {
 		right: 0;
 		animation-name: tabs-to-come;
+	}
+
+	/* (Their animation makes them visible, which would show them over the next view while the Server view is kept
+	   hidden.) */
+	.view-layer.away .terminal-tabs-blur {
+		animation: none;
 	}
 
 	.terminal-tabs-blur .fog-tint {
