@@ -1,7 +1,7 @@
 //! Polybius installing an update of itself (see `updates` for where updates come from and who asks for them). The
 //! commit followed in the update source is fetched and checked out in a build folder kept between updates
-//! (`POLYBIUS_BUILD`, by default the program folder's `build/` in the new layout and `~/polybius-build` in the legacy
-//! one, so each build compiles only what changed; `CARGO_TARGET_DIR` is honoured), built with the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or
+//! (`POLYBIUS_BUILD`, by default the program folder's `build/`, and `~/polybius-build` for a development checkout, so
+//! each build compiles only what changed; `CARGO_TARGET_DIR` is honoured), built with the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or
 //! the `PATH`) at the lowest priority, its new binary tried, the database backed up, and the binary and the web client
 //! (stamped with their commit, in its `version` file) copied beside the running ones. At the restart, they are put in
 //! place of the running ones by renames, together, each keeping the one before as `.old`, and the server restarts into
@@ -14,9 +14,8 @@
 //! way; and a binary just installed that cannot start is rolled back by itself when it is started again (systemd does
 //! so).
 //!
-//! One update at a time. Its log is `update.log` (in the program folder's `logs/`, or the legacy data folder); what a
-//! restart is for, the commit of the version kept for a rollback, and the last notice, are in `update.json` (in the
-//! program's folder, or the legacy data folder).
+//! One update at a time. Its log is `update.log` (in the program folder's `logs/`); what a restart is for, the commit
+//! of the version kept for a rollback, and the last notice, are in `update.json` (in the program's folder).
 //!
 //! A restart (an update's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`).
 //! The wait holds only the restart, never the conversations: what is asked of the agent meanwhile is answered as
@@ -1534,7 +1533,7 @@ pub(crate) mod tests {
         let data = std::env::temp_dir().join(format!("polybius-deployers-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         state
             .db
             .conn()
@@ -1598,7 +1597,7 @@ pub(crate) mod tests {
         assert_eq!(commit_in("polybius 0.0.0 (commit nonsense)"), None);
         assert!(version().starts_with("polybius "));
         // (A test is not built by a deploy.)
-        assert_eq!(running(&Layout::legacy("data")), "dev");
+        assert_eq!(running(&Layout::within("data")), "dev");
         assert_eq!(short(id), "0123456");
         assert_eq!(named(Some("v1"), id), "v1 · 0123456");
         assert_eq!(named(None, id), "0123456");
@@ -1637,7 +1636,7 @@ pub(crate) mod tests {
         let data = std::env::temp_dir().join(format!("polybius-deploy-restart-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         // The running version, and a new build staged beside it.
         let (exe, web, build) = (data.join("bin/polybius"), data.join("web"), data.join("build"));
         for dir in [exe.parent().unwrap(), &web, &build.join("site")] {

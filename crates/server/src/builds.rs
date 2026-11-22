@@ -650,7 +650,8 @@ impl Drop for UnderWay {
     }
 }
 
-/// A build folder's place, as shown: in the workspace's folder if it is there (`agent-targets/notes`), else in full.
+/// A build folder's place, as shown: in the workspace's folder if it is there (`channels/notes/copies/claude@cache`),
+/// else in full.
 fn shown_path(layout: &Layout, path: &Path) -> String {
     path.strip_prefix(layout.root()).unwrap_or(path).to_string_lossy().into_owned()
 }
@@ -986,46 +987,56 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A channel named `slug`, for where the layout keeps the agent's copies of it.
+    fn channel(id: i64, slug: &str) -> polybius_protocol::Channel {
+        crate::layout::tests::channel(id, slug, polybius_protocol::ChannelKind::Channel)
+    }
+
     #[test]
     fn only_cargo_target_folders_of_polybius_are_cleaned() {
         let data = folder("layout");
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within(&data);
         let now = now();
         let old = now - 60 * DAY;
-        // The agent's cache for `notes`, the shared copy's own target, and what is not a build folder of Polybius's.
-        target(&layout.target("notes"), old, old, old, old);
-        target(&layout.copy("notes").join("target"), old, old, old, old);
-        file(&layout.copy("notes").join("README.md"), 10, old);
-        file(&layout.copy("notes").join("src/main.rs"), 10, old);
-        file(&layout.copy("site").join("target/index.html"), 10, old);
-        file(&layout.target("plain").join("notes.md"), 10, old);
+        let (notes, site, plain) = (channel(1, "notes"), channel(2, "site"), channel(3, "plain"));
+        let (cache, copy) = (layout.cache_of(&notes), layout.copy_of(&notes, None));
+        // The agent's cache for #notes, the shared copy's own target, and what is not a build folder of Polybius's.
+        target(&cache, old, old, old, old);
+        target(&copy.join("target"), old, old, old, old);
+        file(&copy.join("README.md"), 10, old);
+        file(&copy.join("src/main.rs"), 10, old);
+        file(&layout.copy_of(&site, None).join("target/index.html"), 10, old);
+        file(&layout.cache_of(&plain).join("notes.md"), 10, old);
         file(&layout.agent_home().join("target/.rustc_info.json"), 10, old);
-        std::os::unix::fs::symlink(layout.target("notes"), layout.copy("linked")).unwrap();
-        std::fs::create_dir_all(layout.copy("shown")).unwrap();
-        std::os::unix::fs::symlink(layout.target("notes"), layout.copy("shown").join("target")).unwrap();
+        // (A copy that is a link, and a copy whose target is one: never followed.)
+        let (linked, shown) = (layout.copy_of(&channel(4, "linked"), None), layout.copy_of(&channel(5, "shown"), None));
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&cache, &linked).unwrap();
+        std::fs::create_dir_all(&shown).unwrap();
+        std::os::unix::fs::symlink(&cache, shown.join("target")).unwrap();
         let found = folders(&layout);
         assert_eq!(
             found,
             [
-                Folder { name: "notes".into(), path: layout.target("notes"), updates: false },
-                Folder { name: "notes".into(), path: layout.copy("notes").join("target"), updates: false },
+                Folder { name: "notes".into(), path: cache.clone(), updates: false },
+                Folder { name: "notes".into(), path: copy.join("target"), updates: false },
             ]
         );
         let policy = Policy { now, unused: 14 * DAY, limit: 100 * GB };
         let report = clean_folders(&layout, &found, policy, true).unwrap();
         assert_eq!(report.removed.len(), 2);
         assert!(report.removed.iter().all(|r| r.removal.why == Why::FolderUnused) && report.freed == 0);
-        assert!(layout.target("notes").join("debug").is_dir(), "a dry run removes nothing");
+        assert!(cache.join("debug").is_dir(), "a dry run removes nothing");
         let report = clean_folders(&layout, &found, policy, false).unwrap();
         assert!(report.freed > 0 && !report.updates);
-        assert!(std::fs::read_dir(layout.target("notes")).unwrap().next().is_none());
-        assert!(std::fs::read_dir(layout.copy("notes").join("target")).unwrap().next().is_none());
+        assert!(std::fs::read_dir(&cache).unwrap().next().is_none());
+        assert!(std::fs::read_dir(copy.join("target")).unwrap().next().is_none());
         // What is not Polybius's build folder is as it was.
         for kept in [
-            layout.copy("notes").join("README.md"),
-            layout.copy("notes").join("src/main.rs"),
-            layout.copy("site").join("target/index.html"),
-            layout.target("plain").join("notes.md"),
+            copy.join("README.md"),
+            copy.join("src/main.rs"),
+            layout.copy_of(&site, None).join("target/index.html"),
+            layout.cache_of(&plain).join("notes.md"),
             layout.agent_home().join("target/.rustc_info.json"),
         ] {
             assert!(kept.is_file(), "{} was removed", kept.display());
@@ -1037,9 +1048,10 @@ mod tests {
     fn a_clean_waits_while_a_build_holds_the_slot() {
         use std::os::fd::AsRawFd;
         let data = folder("slot");
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within(&data);
         let old = now() - 60 * DAY;
-        target(&layout.target("notes"), old, old, old, old);
+        let cache = layout.cache_of(&channel(1, "notes"));
+        target(&cache, old, old, old, old);
         let found = folders(&layout);
         // A build holds the slot, as the build slot's `flock` does.
         std::fs::create_dir_all(layout.build_lock().parent().unwrap()).unwrap();
@@ -1048,7 +1060,7 @@ mod tests {
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
         let policy = Policy { now: now(), unused: 14 * DAY, limit: 100 * GB };
         assert_eq!(clean_folders(&layout, &found, policy, false).unwrap_err(), Refused::Building);
-        assert!(layout.target("notes").join("debug").is_dir());
+        assert!(cache.join("debug").is_dir());
         // (What would go can still be told.)
         assert_eq!(clean_folders(&layout, &found, policy, true).unwrap().removed.len(), 1);
         drop(held);
@@ -1073,7 +1085,8 @@ mod tests {
         assert!(crate::access::powers(&state.db, admin).await.unwrap().admin && agent.is_agent);
         assert!(!crate::access::powers(&state.db, member).await.unwrap().admin);
         let old = now() - 60 * DAY;
-        target(&state.layout.target("notes"), old, old, old, old);
+        let cache = state.layout.cache_of(&channel(1, "notes"));
+        target(&cache, old, old, old, old);
         for who in [member, agent] {
             assert!(matches!(view(State(state.clone()), CurrentUser(who.clone())).await, Err(ApiError::Forbidden(_))));
             let form = EditBuilds { on: Some(false), ..EditBuilds::default() };
@@ -1082,7 +1095,7 @@ mod tests {
             let cleaned = clean_now(State(state.clone()), CurrentUser(who.clone())).await;
             assert!(matches!(cleaned, Err(ApiError::Forbidden(_))));
         }
-        assert!(state.layout.target("notes").join("debug").is_dir());
+        assert!(cache.join("debug").is_dir());
         let seen = view(State(state.clone()), CurrentUser(admin.clone())).await.unwrap().0;
         assert_eq!((seen.on, seen.unused_days, seen.limit_gb), (true, 14, 20));
         assert_eq!(seen.folders.len(), 1);

@@ -5,18 +5,15 @@
 //! place is set (by `POLYBIUS_BACKUPS`, set at installation, or by an admin in the settings), and one whenever it is
 //! asked (the settings, or `polybius backup`); it keeps the last few, fourteen unless told otherwise.
 //!
-//! In the new layout (see `layout`), the folder chosen (`/var/backups`, say) holds them in `polybius-backup/`, each a
-//! mirror of the program's folder and the data folder: `.polybius/` (its `env` and `keys/`) and `polybius/` (its
-//! `layout.json` and `workspaces/<ws>/`, as there, without the agent's copies, build caches or sessions). In the legacy
-//! layout the folder chosen holds them itself, each laid out as the data folder is. A restore reads either, into either
-//! layout. In either, a build cache in a channel's data folder or the agent's home is left out: any folder that says
-//! it is one with a `CACHEDIR.TAG` (the cache directories' convention, which Cargo follows in every `target`).
+//! The folder chosen (`/var/backups`, say) holds them in `polybius-backup/`, each a mirror of the program's folder and
+//! the data folder (see `layout`): `.polybius/` (its `env` and `keys/`) and `polybius/` (its `layout.json` and
+//! `workspaces/<ws>/`, as there, without the agent's copies, build caches or sessions). A build cache in a channel's
+//! data folder or the agent's home is left out: any folder that says it is one with a `CACHEDIR.TAG` (the cache
+//! directories' convention, which Cargo follows in every `target`).
 //!
 //! Each backup is whole, yet costs only what changed: a file the last backup has, unchanged, is linked to it rather
-//! than copied (git's objects and the attachments never change, and a data folder's large files seldom do), under its
-//! name in the last backup or the name a backup of the legacy layout gave it, so the first backup after the move to the
-//! new layout costs no more. The database is copied while it is held, so the copy is one moment of it; each repository
-//! is copied under its lock. A data folder and the agent's home, which the agent writes in, are read without ever
+//! than copied (git's objects and the attachments never change, and a data folder's large files seldom do). The
+//! database is copied while it is held, so the copy is one moment of it; each repository is copied under its lock. A data folder and the agent's home, which the agent writes in, are read without ever
 //! following a link, and what in them cannot be read is left out (said in the log) rather than fail the backup. A backup
 //! is written as `{name}.partial` and renamed once complete, so a half-made one is never taken for a backup.
 
@@ -73,23 +70,26 @@ pub fn is_backup_name(name: &str) -> bool {
         && bytes.iter().enumerate().all(|(at, b)| if matches!(at, 4 | 7 | 10) { *b == b'-' } else { b.is_ascii_digit() })
 }
 
-/// The folder that holds Polybius's backups in the folder chosen for them, in the new layout.
+/// The folder that holds Polybius's backups in the folder chosen for them.
 pub const MIRROR: &str = "polybius-backup";
+/// The program's folder in a backup, and the data folder there.
+const PROGRAM: &str = ".polybius";
+const DATA: &str = "polybius";
 
 /// Where backups go (see `folder_in`).
 pub async fn folder(state: &AppState) -> ApiResult<Option<PathBuf>> {
-    folder_in(&state.accounts, &state.layout).await
+    folder_in(&state.accounts).await
 }
 
-/// Where backups go, from the database alone (for a restore, the server stopped): in the folder chosen for them (see
-/// `chosen_in`), the folder itself in the legacy layout, its `polybius-backup/` in the new one.
-pub async fn folder_in(db: &crate::db::Db, layout: &Layout) -> ApiResult<Option<PathBuf>> {
-    Ok(chosen_in(db).await?.map(|chosen| within(layout, &chosen)))
+/// Where backups go, from the database alone (for a restore, the server stopped): `polybius-backup/` in the folder
+/// chosen for them (see `chosen_in`).
+pub async fn folder_in(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
+    Ok(chosen_in(db).await?.map(|chosen| within(&chosen)))
 }
 
 /// Where the backups are in the folder chosen for them (see `folder_in`).
-pub fn within(layout: &Layout, chosen: &FsPath) -> PathBuf {
-    if layout.is_v2() { chosen.join(MIRROR) } else { chosen.to_owned() }
+pub fn within(chosen: &FsPath) -> PathBuf {
+    chosen.join(MIRROR)
 }
 
 /// The folder chosen for backups: the setting an admin chose (empty: none), else `POLYBIUS_BACKUPS`, else none.
@@ -304,21 +304,18 @@ fn agent_homes(layout: &Layout) -> Vec<PathBuf> {
     homes
 }
 
-/// Where a part of the workspace (`path`) goes in a backup: its path from the legacy data folder; in the new layout, a
-/// mirror of the program's folder (`.polybius/…`) and of the data folder (`polybius/…`).
+/// Where a part of the workspace (`path`) goes in a backup: a mirror of the program's folder (`.polybius/…`) and of the
+/// data folder (`polybius/…`).
 fn in_backup(layout: &Layout, path: &FsPath) -> PathBuf {
-    match layout.home() {
-        Some(home) if path.starts_with(home) => FsPath::new(".polybius").join(path.strip_prefix(home).unwrap_or(path)),
-        Some(_) => FsPath::new("polybius").join(path.strip_prefix(layout.data()).unwrap_or(path)),
-        None => path.strip_prefix(layout.data()).unwrap_or(path).to_owned(),
+    match path.strip_prefix(layout.home()) {
+        Ok(inside) => FsPath::new(PROGRAM).join(inside),
+        Err(_) => FsPath::new(DATA).join(path.strip_prefix(layout.data()).unwrap_or(path)),
     }
 }
 
-/// Where the last backup (if any) has a part (`placed`: its name in this backup), if it has it: by the same name, else
-/// by the name a backup of the legacy layout gave it (`legacy`).
-fn in_last(last: Option<&FsPath>, placed: &FsPath, legacy: Option<&FsPath>) -> Option<PathBuf> {
-    let last = last?;
-    std::iter::once(placed).chain(legacy).map(|name| last.join(name)).find(|path| std::fs::symlink_metadata(path).is_ok())
+/// Where the last backup (if any) has a part (`placed`: its name in this backup), if it has it.
+fn in_last(last: Option<&FsPath>, placed: &FsPath) -> Option<PathBuf> {
+    Some(last?.join(placed)).filter(|path| std::fs::symlink_metadata(path).is_ok())
 }
 
 /// Makes a backup of the workspace in `folder`, and lets the oldest go beyond what is kept.
@@ -439,9 +436,7 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
         }
     }
     let mut workspaces = vec![state.clone()];
-    if state.layout.is_v2() {
-        workspaces.extend(state.install.all().into_iter().filter(|w| w.workspace.id != state.workspace.id));
-    }
+    workspaces.extend(state.install.all().into_iter().filter(|w| w.workspace.id != state.workspace.id));
     for (n, workspace) in workspaces.iter().enumerate() {
         let part = copy_parts(workspace, &target, last.clone(), n == 0).await?;
         copied.size += part.size;
@@ -507,9 +502,8 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
             None => None,
         };
         let placed = in_backup(&layout, &from);
-        let legacy = PathBuf::from("repositories").join(id.map_or_else(|| ".removed".to_owned(), |id| format!("{id}.git")));
         let to = target.join(&placed);
-        let last = in_last(last.as_deref(), &placed, Some(legacy.as_path())).filter(|l| l.is_dir());
+        let last = in_last(last.as_deref(), &placed).filter(|l| l.is_dir());
         let part = tokio::task::spawn_blocking(move || {
             let mut copied = Copied::default();
             copy_tree(&from, &to, last.as_deref(), &mut copied).map(|()| copied)
@@ -526,15 +520,14 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
     let rest = tokio::task::spawn_blocking(move || {
         let mut copied = Copied::default();
         let last = last_folder.as_deref();
-        let legacy_name = |path: &FsPath| path.strip_prefix(layout.root()).ok().map(FsPath::to_owned);
         let mut shared = vec![layout.files(), layout.avatars(), layout.folders(), layout.instructions_history()];
-        if installation && layout.people_avatars() != layout.avatars() {
+        if installation {
             shared.push(layout.people_avatars());
         }
         for from in shared {
             if from.is_dir() {
                 let placed = in_backup(&layout, &from);
-                let last = in_last(last, &placed, legacy_name(&from).as_deref()).filter(|l| l.is_dir());
+                let last = in_last(last, &placed).filter(|l| l.is_dir());
                 copy_tree(&from, &target_folder.join(&placed), last.as_deref(), &mut copied)?;
             }
         }
@@ -547,28 +540,22 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
             let source = channels.join(entry.file_name()).join(crate::channel_data::DATA);
             let Ok(from) = crate::channel_data::open_folder(&source, &[]) else { continue };
             let placed = in_backup(&layout, &source);
-            let legacy = FsPath::new(crate::channel_data::CHANNELS).join(entry.file_name()).join(crate::channel_data::DATA);
-            let last = in_last(last, &placed, Some(legacy.as_path())).filter(|l| l.is_dir());
+            let last = in_last(last, &placed).filter(|l| l.is_dir());
             copy_data(&from, &target_folder.join(&placed), last.as_deref(), &mut copied, 0, &|_| false)?;
         }
         // Polybius's keys (the push key, the commits' signing keys), as they are: private.
         let keys = layout.keys();
         if installation && keys.is_dir() {
             let placed = in_backup(&layout, &keys);
-            let last = in_last(last, &placed, Some(FsPath::new("keys"))).filter(|l| l.is_dir());
+            let last = in_last(last, &placed).filter(|l| l.is_dir());
             copy_tree(&keys, &target_folder.join(&placed), last.as_deref(), &mut copied)?;
         }
-        let files = [
-            (layout.push_key(), "push.key"),
-            (layout.environment(), "env"),
-            (layout.instructions(), crate::work::INSTRUCTIONS),
-            (layout.data().join(crate::layout::RECORD), crate::layout::RECORD),
-        ];
-        for (from, legacy) in files {
-            // (The installation's own once, with the first workspace; each workspace's instructions with it.)
-            if from.starts_with(&keys) || (!installation && legacy != crate::work::INSTRUCTIONS) {
-                continue;
-            }
+        // (The installation's own once, with the first workspace; each workspace's instructions with it.)
+        let mut files = vec![layout.instructions()];
+        if installation {
+            files.extend([layout.environment(), layout.data().join(crate::layout::RECORD)]);
+        }
+        for from in files {
             if let Ok(meta) = std::fs::metadata(&from)
                 && meta.is_file()
             {
@@ -577,17 +564,16 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
                 if let Some(parent) = to.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let last = in_last(last, &placed, Some(FsPath::new(legacy)));
+                let last = in_last(last, &placed);
                 copy_file(&from, &to, last.as_deref(), &meta, &mut copied)?;
             }
         }
         // Each agent's home (its memory, its own files), never through a link, without its caches: the first agent's,
         // then each other's (in `agents/`).
-        for (n, home) in agent_homes(&layout).into_iter().enumerate() {
+        for home in agent_homes(&layout) {
             let Ok(from) = crate::channel_data::open_folder(&home, &[]) else { continue };
             let placed = in_backup(&layout, &home);
-            let legacy = (n == 0).then_some(FsPath::new("agent/home"));
-            let last = in_last(last, &placed, legacy).filter(|l| l.is_dir());
+            let last = in_last(last, &placed).filter(|l| l.is_dir());
             copy_data(&from, &target_folder.join(&placed), last.as_deref(), &mut copied, 0, &left_out_of_home)?;
         }
         Ok::<_, std::io::Error>(copied)
@@ -611,7 +597,7 @@ pub fn schedule(state: AppState) {
 }
 
 /// A place for backups, checked: absolute, outside the workspace's own folder, and one Polybius can write in (with its
-/// `polybius-backup/` made in it, in the new layout).
+/// `polybius-backup/` made in it).
 async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
     use std::path::Component;
     let folder = PathBuf::from(raw.trim());
@@ -646,7 +632,7 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
         let _ = tokio::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(0o700)).await;
     }
     let folder = resolved;
-    let backups = within(&state.layout, &folder);
+    let backups = within(&folder);
     if !backups.exists() {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::create_dir_all(&backups)
@@ -677,7 +663,7 @@ async fn overview(state: &AppState) -> ApiResult<Backups> {
         .as_ref()
         .filter(|(made_in, _)| folder.as_ref() == Some(made_in))
         .map(|(_, problem)| problem.clone());
-    // (The folder as chosen: the new layout's backups are in its `polybius-backup/`.)
+    // (The folder as chosen: the backups are in its `polybius-backup/`.)
     let chosen = chosen_in(&state.accounts).await?;
     Ok(Backups {
         folder: chosen.map(|f| f.to_string_lossy().into_owned()),
@@ -756,26 +742,23 @@ pub async fn backup_now(State(state): State<AppState>, CurrentUser(me): CurrentU
     .await
 }
 
-/// How a backup is laid out: as the legacy data folder (its parts at its top), or as the new layout's mirror (the
-/// workspace's in `polybius/workspaces/<ws>`, the program's in `.polybius`).
+/// Where a backup has what a restore takes: the workspace's own parts, the installation's, and the program's.
 struct Source {
-    /// Where the workspace's own parts are in it.
+    /// The workspace's folder in it (`polybius/workspaces/<ws>`).
     workspace: PathBuf,
-    /// Where the program's parts (its keys, its environment file) are in it.
+    /// The data folder in it (`polybius`): the installation's accounts, the people's pictures.
+    data: PathBuf,
+    /// The program's folder in it (`.polybius`): its keys, its environment file.
     program: PathBuf,
-    /// Whether it is the new layout's mirror.
-    mirror: bool,
 }
 
 impl Source {
-    /// The backup at `backup`, for the workspace laid out as `layout`: in a mirror of the new layout, its workspace's
-    /// folder by its name when the backup has it (a backup of several workspaces), else the first there.
-    fn of(backup: &FsPath, layout: &Layout) -> Source {
-        let workspaces = backup.join("polybius").join("workspaces");
-        let named = match layout {
-            Layout::V2 { workspace, .. } => Some(workspaces.join(workspace)).filter(|w| w.is_dir()),
-            Layout::Legacy { .. } => None,
-        };
+    /// The backup at `backup`, for the workspace laid out as `layout`: its workspace's folder by its name when the
+    /// backup has it (a backup of several workspaces), else the first there. None if it holds no workspace.
+    fn of(backup: &FsPath, layout: &Layout) -> Option<Source> {
+        let data = backup.join(DATA);
+        let workspaces = data.join("workspaces");
+        let named = Some(workspaces.join(layout.workspace())).filter(|w| w.is_dir());
         let workspace = named.or_else(|| {
             let mut found: Vec<PathBuf> = std::fs::read_dir(&workspaces)
                 .into_iter()
@@ -786,38 +769,22 @@ impl Source {
                 .collect();
             found.sort();
             found.into_iter().next()
-        });
-        match workspace {
-            Some(workspace) => Source { workspace, program: backup.join(".polybius"), mirror: true },
-            None => Source { workspace: backup.to_owned(), program: backup.to_owned(), mirror: false },
-        }
+        })?;
+        Some(Source { workspace, data, program: backup.join(PROGRAM) })
     }
 
     fn database(&self) -> PathBuf {
-        self.workspace.join(if self.mirror { "workspace.db" } else { "polybius.db" })
-    }
-
-    /// The installation's accounts in it (none in a backup made before them): beside the workspaces in a mirror of the
-    /// new layout, beside the database in the legacy one.
-    fn accounts(&self) -> PathBuf {
-        match (self.mirror, self.workspace.parent().and_then(FsPath::parent)) {
-            (true, Some(data)) => data.join(crate::accounts::FILE),
-            _ => self.workspace.join(crate::accounts::FILE),
-        }
+        self.workspace.join("workspace.db")
     }
 
     fn database_log(&self) -> PathBuf {
-        self.workspace.join(if self.mirror { "workspace.db-wal" } else { "polybius.db-wal" })
+        self.workspace.join("workspace.db-wal")
     }
 
-    /// The first agent's home in it (`first`: its folder's name in the new layout, if known): `agents/<first>/home`
-    /// (else the one agent's there), or the legacy `agent/home`.
-    fn agent_home(&self, first: Option<&str>) -> PathBuf {
-        if !self.mirror {
-            return self.workspace.join("agent").join("home");
-        }
+    /// The first agent's home in it (`first`: its folder's name): `agents/<first>/home`, else the one agent's there.
+    fn agent_home(&self, first: &str) -> PathBuf {
         let agents = self.workspace.join("agents");
-        if let Some(first) = first.filter(|f| agents.join(f).is_dir()) {
+        if agents.join(first).is_dir() {
             return agents.join(first).join("home");
         }
         let agent =
@@ -839,45 +806,16 @@ impl Source {
         found
     }
 
-    /// The repositories in it, each with how it names its channel: by its number (`repositories/<id>.git`, legacy) or by
-    /// its channel's folder (`channels/<folder>/repository.git`, mirror); and the folder of those set aside.
-    fn repositories(&self) -> (Vec<(Named, PathBuf)>, PathBuf) {
-        let listed = |folder: PathBuf| -> Vec<(String, PathBuf)> {
-            let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(folder)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-                .collect();
-            found.sort();
-            found
-        };
-        if self.mirror {
-            let found = listed(self.workspace.join(crate::channel_data::CHANNELS))
-                .into_iter()
-                .map(|(folder, path)| (Named::Folder(folder), path.join("repository.git")))
-                .filter(|(_, path)| path.is_dir())
-                .collect();
-            (found, self.workspace.join(".removed"))
-        } else {
-            let found = listed(self.workspace.join("repositories"))
-                .into_iter()
-                .filter_map(|(name, path)| Some((Named::Id(name.strip_suffix(".git")?.parse().ok()?), path)))
-                .collect();
-            (found, self.workspace.join("repositories").join(".removed"))
-        }
-    }
-
-    /// The channels' data folders in it, each by its channel's folder.
-    fn data_folders(&self) -> Vec<(String, PathBuf)> {
+    /// What each channel's folder holds of `part` in it (`repository.git`, or its data folder), by the channel's
+    /// folder.
+    fn in_channels(&self, part: &str) -> Vec<(String, PathBuf)> {
         let channels = self.workspace.join(crate::channel_data::CHANNELS);
         let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(channels)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().join(crate::channel_data::DATA)))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().join(part)))
             .filter(|(_, path)| path.is_dir())
             .collect();
         found.sort();
@@ -885,58 +823,24 @@ impl Source {
     }
 }
 
-/// How a backup names a repository's channel.
-enum Named {
-    /// By its number (a backup of the legacy layout).
-    Id(polybius_protocol::Id),
-    /// By its channel's folder (`channel_data::channel_folder`'s name: its slug, else its number).
-    Folder(String),
-}
-
-/// The channels a database names, each with its folder's name (see `layout::channel_folder_name`), read from a copy
-/// being restored (its write-ahead log brought in, then let go of: only the copy changes).
-async fn channel_folders(database: &FsPath) -> std::io::Result<Vec<(polybius_protocol::Id, String)>> {
-    let opened = crate::db::Db::open(&database.to_string_lossy()).await.map_err(|e| std::io::Error::other(e.to_string()))?;
-    let read = async {
-        let conn = opened.conn().await;
-        let mut found = Vec::new();
-        let mut rows = conn.query("SELECT id, name FROM channels WHERE kind = 'channel'", ()).await?;
-        while let Some(row) = rows.next().await? {
-            let (id, slug): (polybius_protocol::Id, String) = (row.get(0)?, row.get(1)?);
-            found.push((id, crate::layout::channel_folder_name(id, &slug)));
-        }
-        drop(rows);
-        let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
-        Ok::<_, ApiError>(found)
-    };
-    let found = read.await.map_err(|e| std::io::Error::other(e.to_string()));
-    drop(opened);
-    let mut index = database.as_os_str().to_owned();
-    index.push("-shm");
-    let _ = std::fs::remove_file(PathBuf::from(index));
-    found
-}
-
-/// Puts a backup back in place of the workspace's data (`polybius restore`, the server stopped), whichever layout the
-/// backup and the workspace have: the database, the repositories, the channels' data folders, the attachments, the
-/// pictures, the old project folders, the instructions and their history, the agent's home, the keys and the
-/// environment file (anything else in a backup is left out: an older backup's `fonts/`, from when a workspace could
-/// upload its own; and anything else in the workspace stays as it is, the agent's copies and sessions with it). What
-/// the backup has is first copied whole beside what it replaces (`.restoring-{moment}/` in the workspace's folder, and
-/// in the program's for its parts; never linked: the database changes in place), and only then swapped in, by renames:
-/// what is there now goes to `.before-restore-{moment}/` beside. Anything failing puts the workspace back as it was.
-/// Answers where the old data went (the workspace's folder's).
-///
-/// A repository's channel is named by its number in a backup of the legacy layout and by its folder in the new one's:
-/// going from one to the other, the backup's database says which is which (a repository of no channel is set aside).
+/// Puts a backup back in place of the workspace's data (`polybius restore`, the server stopped): the database, the
+/// repositories, the channels' data folders, the attachments, the pictures, the old project folders, the instructions
+/// and their history, the agents' homes, the keys and the environment file (anything else in a backup is left out;
+/// and anything else in the workspace stays as it is, the agent's copies and sessions with it). What the backup has is
+/// first copied whole beside what it replaces (`.restoring-{moment}/` in the workspace's folder, and in the program's
+/// for its parts; never linked: the database changes in place), and only then swapped in, by renames: what is there
+/// now goes to `.before-restore-{moment}/` beside. Anything failing puts the workspace back as it was. Answers where
+/// the old data went (the workspace's folder's).
 pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBuf> {
     if !backup.join("backup.json").is_file() {
         return Err(std::io::Error::other(format!("{} is not a backup of Polybius.", backup.display())));
     }
-    let source = Source::of(backup, layout);
-    if !source.database().is_file() {
-        return Err(std::io::Error::other(format!("{} has no database: nothing was restored.", backup.display())));
-    }
+    let Some(source) = Source::of(backup, layout).filter(|source| source.database().is_file()) else {
+        return Err(std::io::Error::other(format!(
+            "{} has no workspace's database (in {DATA}/workspaces/): nothing was restored.",
+            backup.display()
+        )));
+    };
     let moment = stamp(now());
     let beside = |path: &FsPath, what: &str| -> PathBuf {
         let base = layout.base_of(path);
@@ -945,16 +849,11 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     let staged = |path: &FsPath| beside(path, "restoring");
     let aside = |path: &FsPath| beside(path, "before-restore");
     let undo_staging = || {
-        for base in [Some(layout.root()), layout.home()].into_iter().flatten() {
+        for base in [layout.root(), layout.home()] {
             let _ = std::fs::remove_dir_all(base.join(format!(".restoring-{moment}")));
         }
     };
-    // (The first agent's home: in the new layout, the folder its layout names.)
-    let first_name = match layout {
-        Layout::V2 { agent, .. } => Some(agent.as_str()),
-        Layout::Legacy { .. } => None,
-    };
-    let first_home = source.agent_home(first_name);
+    let first_home = source.agent_home(layout.first_agent());
     // What comes in, each from the backup to its place (none from the backup: only what is there goes aside).
     let mut parts: Vec<(Option<PathBuf>, PathBuf)> = vec![
         (Some(source.database()), layout.database()),
@@ -968,17 +867,14 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         (Some(first_home.clone()), layout.agent_home()),
         (Some(source.program.join(crate::layout::program::ENV)), layout.environment()),
         (Some(source.program.join("keys")), layout.keys()),
+        (Some(source.workspace.join(".removed")), layout.removed()),
     ];
     // Each other agent's home, in its own folder.
     for (name, home) in source.other_agent_homes(&first_home) {
         parts.push((Some(home), layout.agents().join(name).join("home")));
     }
-    // (The push key, beside the keys in a backup of the legacy layout, in them in the new one's.)
-    let push_key = if source.mirror { source.program.join("keys").join("push.key") } else { source.program.join("push.key") };
-    parts.push((Some(push_key), layout.push_key()));
-    // The installation's accounts, with the backup's other parts (a backup from before them leaves those there as they
-    // are); and, in the new layout, the people's pictures.
-    let accounts = source.accounts();
+    // The installation's accounts, with the people's pictures (a backup without them leaves those there as they are).
+    let accounts = source.data.join(crate::accounts::FILE);
     if accounts.is_file() {
         let beside = |path: &FsPath, suffix: &str| {
             let mut name = path.as_os_str().to_owned();
@@ -988,46 +884,16 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         parts.push((None, beside(&layout.accounts(), "-shm")));
         parts.push((Some(beside(&accounts, "-wal")), beside(&layout.accounts(), "-wal")));
         parts.push((Some(accounts), layout.accounts()));
-        if source.mirror && layout.people_avatars() != layout.avatars() {
-            let people = source.workspace.parent().and_then(FsPath::parent).map(|data| data.join("avatars"));
-            parts.push((people, layout.people_avatars()));
+        parts.push((Some(source.data.join("avatars")), layout.people_avatars()));
+    }
+    // Each channel's repository and data folder, in its channel's folder.
+    for part in ["repository.git", crate::channel_data::DATA] {
+        for (folder, from) in source.in_channels(part) {
+            parts.push((Some(from), layout.channels().join(folder).join(part)));
         }
     }
-    let copied = async {
-        // The database first: going from one layout to the other, it names the repositories' channels.
-        for (from, to) in &parts[..2] {
-            if let Some(from) = from.as_ref().filter(|f| f.is_file()) {
-                let to = staged(to);
-                std::fs::create_dir_all(to.parent().unwrap_or(FsPath::new("/")))?;
-                std::fs::copy(from, &to)?;
-            }
-        }
-        let folders =
-            if source.mirror != layout.is_v2() { channel_folders(&staged(&layout.database())).await? } else { Vec::new() };
-        // The repositories and the channels' data folders: in the legacy layout, their two folders whole; in the new
-        // one, each in its channel's folder.
-        let (repositories, removed) = source.repositories();
-        let mut channel_parts: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
-        for (named, from) in repositories {
-            let to = match (named, layout.is_v2()) {
-                (Named::Id(id), false) => layout.repository(id, ""),
-                (Named::Folder(folder), true) => layout.channels().join(folder).join("repository.git"),
-                (Named::Id(id), true) => match folders.iter().find(|(known, _)| *known == id) {
-                    Some((_, folder)) => layout.channels().join(folder).join("repository.git"),
-                    None => layout.removed().join(format!("{id}.git")),
-                },
-                (Named::Folder(folder), false) => match folders.iter().find(|(_, known)| *known == folder) {
-                    Some((id, _)) => layout.repository(*id, ""),
-                    None => layout.removed().join(format!("{folder}.git")),
-                },
-            };
-            channel_parts.push((Some(from), to));
-        }
-        channel_parts.push((Some(removed), layout.removed()));
-        for (folder, from) in source.data_folders() {
-            channel_parts.push((Some(from), layout.channels().join(folder).join(crate::channel_data::DATA)));
-        }
-        for (from, to) in parts[2..].iter().chain(&channel_parts) {
+    let copied = || {
+        for (from, to) in &parts {
             let Some(from) = from else { continue };
             let Ok(kind) = std::fs::symlink_metadata(from) else { continue };
             let to = staged(to);
@@ -1038,21 +904,12 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
                 std::fs::copy(from, &to)?;
             }
         }
-        // (A push key that came in with the keys of a backup in the new layout, for the legacy one: it is beside them.)
-        if source.mirror && !layout.push_key().starts_with(layout.keys()) {
-            let _ = std::fs::remove_file(staged(&layout.keys()).join("push.key"));
-        }
-        // What is swapped: each part (one in another comes with it); in the legacy layout the repositories' and the
-        // channels' folders whole, in the new one each channel's repository and data folder there now or coming in.
+        // What is swapped: each part (one in another comes with it), and each channel's repository and data folder
+        // there now (one the backup does not have goes aside).
         let mut swapped: Vec<PathBuf> = parts.iter().map(|(_, to)| to.clone()).collect();
-        if layout.is_v2() {
-            swapped.extend(channel_parts.into_iter().map(|(_, to)| to));
-            for entry in std::fs::read_dir(layout.channels()).into_iter().flatten().flatten() {
-                swapped.push(entry.path().join("repository.git"));
-                swapped.push(entry.path().join(crate::channel_data::DATA));
-            }
-        } else {
-            swapped.extend([layout.repositories(), layout.channels()]);
+        for entry in std::fs::read_dir(layout.channels()).into_iter().flatten().flatten() {
+            swapped.push(entry.path().join("repository.git"));
+            swapped.push(entry.path().join(crate::channel_data::DATA));
         }
         swapped.sort();
         swapped.dedup();
@@ -1060,7 +917,7 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         swapped.retain(|path| !outer.iter().any(|other| other != path && path.starts_with(other)));
         Ok::<_, std::io::Error>(swapped)
     };
-    let swapped = match copied.await {
+    let swapped = match copied() {
         Ok(swapped) => swapped,
         Err(e) => {
             undo_staging();
@@ -1147,26 +1004,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn older_backups_restore_without_their_fonts() {
+    async fn a_restore_takes_only_its_parts() {
         let root = std::env::temp_dir().join(format!("polybius-restore-test-{}", now()));
         let (data, backup) = (root.join("data"), root.join("backup"));
-        for dir in [data.join("files"), data.join("fonts"), backup.join("files"), backup.join("fonts")] {
+        let layout = Layout::within(&data);
+        let (here, there) = (layout.root().to_owned(), backup.join("polybius/workspaces/main"));
+        for dir in [here.join("files"), here.join("fonts"), there.join("files"), there.join("fonts")] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(data.join("polybius.db"), b"now").unwrap();
-        std::fs::write(data.join("files/1"), b"now").unwrap();
-        std::fs::write(data.join("fonts/1"), b"left").unwrap();
+        std::fs::write(layout.database(), b"now").unwrap();
+        std::fs::write(here.join("files/1"), b"now").unwrap();
+        std::fs::write(here.join("fonts/1"), b"left").unwrap();
         std::fs::write(backup.join("backup.json"), b"{}").unwrap();
-        std::fs::write(backup.join("polybius.db"), b"then").unwrap();
-        std::fs::write(backup.join("files/1"), b"then").unwrap();
-        std::fs::write(backup.join("fonts/2"), b"uploaded").unwrap();
-        let aside = restore(&Layout::legacy(&data), &backup).await.unwrap();
-        assert_eq!(std::fs::read(data.join("polybius.db")).unwrap(), b"then");
-        assert_eq!(std::fs::read(data.join("files/1")).unwrap(), b"then");
+        std::fs::write(there.join("workspace.db"), b"then").unwrap();
+        std::fs::write(there.join("files/1"), b"then").unwrap();
+        std::fs::write(there.join("fonts/2"), b"uploaded").unwrap();
+        let aside = restore(&layout, &backup).await.unwrap();
+        assert_eq!(std::fs::read(layout.database()).unwrap(), b"then");
+        assert_eq!(std::fs::read(here.join("files/1")).unwrap(), b"then");
         assert_eq!(std::fs::read(aside.join("files/1")).unwrap(), b"now");
-        // The backup's fonts are not brought back, and the folder's own stay where they are.
-        assert!(!data.join("fonts/2").exists());
-        assert_eq!(std::fs::read(data.join("fonts/1")).unwrap(), b"left");
+        // Anything else in the backup is not brought back, and anything else in the workspace stays where it is.
+        assert!(!here.join("fonts/2").exists());
+        assert_eq!(std::fs::read(here.join("fonts/1")).unwrap(), b"left");
+        // A folder that holds no workspace as a backup keeps one is refused, and nothing changes.
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("backup.json"), b"{}").unwrap();
+        std::fs::write(other.join("polybius.db"), b"elsewhere").unwrap();
+        let refused = restore(&layout, &other).await.unwrap_err().to_string();
+        assert!(refused.contains("nothing was restored"), "{refused}");
+        assert_eq!(std::fs::read(layout.database()).unwrap(), b"then");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1198,7 +1065,7 @@ mod tests {
         let (state, data, _) = crate::agent_tools::tests::workspace("backup-data").await;
         let place = data.with_extension("backups");
         std::fs::create_dir_all(&place).unwrap();
-        let folder = data.join("channels/general/data");
+        let folder = state.layout.root().join("channels/general/data");
         std::fs::create_dir_all(folder.join("runs")).unwrap();
         std::fs::write(folder.join("runs/loss.log"), b"0.5\n").unwrap();
         std::fs::write(folder.join("model.bin"), vec![1u8; 4096]).unwrap();
@@ -1219,7 +1086,8 @@ mod tests {
         std::fs::set_permissions(folder.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = std::fs::File::open(folder.join("locked")).is_ok();
         let first = made(&state, &place).await;
-        let copy = place.join(&first.name).join("channels/general/data");
+        let mirrored = FsPath::new("polybius/workspaces/main/channels/general/data");
+        let copy = place.join(&first.name).join(mirrored);
         assert_eq!(std::fs::read(copy.join("runs/loss.log")).unwrap(), b"0.5\n");
         assert_eq!(std::fs::read(copy.join("model.bin")).unwrap().len(), 4096);
         assert!(std::fs::symlink_metadata(copy.join("builds/dev/target")).is_err(), "the build cache is left out");
@@ -1231,12 +1099,12 @@ mod tests {
         // The next backup links what did not change, and copies what did.
         std::fs::write(folder.join("runs/loss.log"), b"0.5\n0.4\n").unwrap();
         let second = made(&state, &place).await;
-        let again = place.join(&second.name).join("channels/general/data");
+        let again = place.join(&second.name).join(mirrored);
         let inode = |path: &FsPath| std::fs::metadata(path).unwrap().ino();
         assert_eq!(inode(&copy.join("model.bin")), inode(&again.join("model.bin")));
         assert_eq!(std::fs::read(again.join("runs/loss.log")).unwrap(), b"0.5\n0.4\n");
         // A restore brings the channels' data back with the rest.
-        std::fs::remove_dir_all(data.join("channels")).unwrap();
+        std::fs::remove_dir_all(state.layout.channels()).unwrap();
         restore(&state.layout, &place.join(&second.name)).await.unwrap();
         assert_eq!(std::fs::read(folder.join("model.bin")).unwrap().len(), 4096);
         drop(state);
@@ -1268,12 +1136,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A workspace in the new layout, in a folder of its own: its people and channels as `agent_tools`' tests have them
-    /// (#general, #design, #team), each channel's repository a folder with a `HEAD`.
+    /// A workspace with its program's folder beside its data folder, in a folder of its own: its people and channels as
+    /// `agent_tools`' tests have them (#general, #design, #team), each channel's repository a folder with a `HEAD`.
     async fn new_workspace(name: &str) -> (AppState, PathBuf) {
         let root = std::env::temp_dir().join(format!("polybius-backups-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let layout = Layout::v2(root.join("home"), root.join("data"), "atlas", "claude", None);
+        let layout = Layout::new(root.join("home"), root.join("data"), "atlas", "claude");
         let state = crate::open_workspace(layout).await.unwrap();
         state
             .db
@@ -1297,7 +1165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_backup_of_the_new_layout_mirrors_its_folders() {
+    async fn a_backup_mirrors_the_program_s_folder_and_the_data_folder() {
         let (state, root) = new_workspace("mirror").await;
         let layout = state.layout.clone();
         let w = layout.root().to_owned();
@@ -1322,16 +1190,17 @@ mod tests {
         std::fs::write(home.join("tmp/notes.md"), b"notes").unwrap();
         std::fs::create_dir_all(layout.session((1, None))).unwrap();
         std::fs::write(layout.session((1, None)).join("transcript"), b"chat").unwrap();
-        // An earlier backup of the legacy layout, beside: what did not change is linked to it.
+        // An earlier backup, beside: what did not change is linked to it.
         let chosen = root.join("backups");
-        let place = within(&layout, &chosen);
+        let place = within(&chosen);
         let earlier = place.join("2026-11-01-000000");
-        std::fs::create_dir_all(earlier.join("channels/general/data/runs")).unwrap();
+        let earlier_log = earlier.join("polybius/workspaces/atlas/channels/general/data/runs/loss.log");
+        std::fs::create_dir_all(earlier_log.parent().unwrap()).unwrap();
         std::fs::write(earlier.join("backup.json"), br#"{"made_at":0,"version":"0","size":0}"#).unwrap();
         let log = w.join("channels/general/data/runs/loss.log");
-        std::fs::copy(&log, earlier.join("channels/general/data/runs/loss.log")).unwrap();
+        std::fs::copy(&log, &earlier_log).unwrap();
         let modified = std::fs::metadata(&log).unwrap().modified().unwrap();
-        std::fs::File::open(earlier.join("channels/general/data/runs/loss.log")).unwrap().set_modified(modified).unwrap();
+        std::fs::File::open(&earlier_log).unwrap().set_modified(modified).unwrap();
         crate::db::set_setting(&state.accounts, "backup_folder", Some(&chosen.to_string_lossy())).await.unwrap();
         assert_eq!(folder(&state).await.unwrap(), Some(chosen.join("polybius-backup")));
         let made = made(&state, &place).await;
@@ -1357,74 +1226,56 @@ mod tests {
             ws.join("agents/claude/home/tmp/wt/target"),
             ws.join("channels/general/data/builds/dev/target"),
             ws.join("agents/claude/sessions"),
-            backup.join("repositories"),
-            backup.join("push.key"),
         ] {
             assert!(std::fs::symlink_metadata(&absent).is_err(), "{} is not in the backup", absent.display());
         }
         use std::os::unix::fs::MetadataExt;
         let inode = |path: &FsPath| std::fs::metadata(path).unwrap().ino();
-        assert_eq!(
-            inode(&ws.join("channels/general/data/runs/loss.log")),
-            inode(&earlier.join("channels/general/data/runs/loss.log")),
-            "linked to the legacy backup's"
-        );
+        assert_eq!(inode(&ws.join("channels/general/data/runs/loss.log")), inode(&earlier_log), "linked to the earlier backup's");
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
-    async fn backups_restore_across_layouts() {
-        // A backup of the legacy layout…
-        let (legacy, data, _) = crate::agent_tools::tests::workspace("restore-across").await;
+    async fn a_backup_restores_into_another_installation_s_folders() {
+        // A backup of one installation: two channels' repositories, a data folder, a signing key…
+        let (from, from_root) = new_workspace("restore-from").await;
         for id in [1, 2] {
-            std::fs::create_dir_all(data.join(format!("repositories/{id}.git"))).unwrap();
-            std::fs::write(data.join(format!("repositories/{id}.git/HEAD")), format!("legacy {id}")).unwrap();
+            std::fs::write(from.git.path_of(id).join("HEAD"), format!("backed up {id}")).unwrap();
         }
-        std::fs::create_dir_all(data.join("channels/general/data")).unwrap();
-        std::fs::write(data.join("channels/general/data/model.bin"), b"weights").unwrap();
-        std::fs::create_dir_all(data.join("keys/signing")).unwrap();
-        std::fs::write(data.join("keys/signing/1"), b"key").unwrap();
-        let place = data.with_extension("backups");
+        std::fs::remove_dir_all(from.git.path_of(3)).unwrap();
+        let w = from.layout.root().to_owned();
+        std::fs::create_dir_all(w.join("channels/general/data")).unwrap();
+        std::fs::write(w.join("channels/general/data/model.bin"), b"weights").unwrap();
+        std::fs::create_dir_all(from.layout.signing_keys()).unwrap();
+        std::fs::write(from.layout.signing_keys().join("1"), b"key").unwrap();
+        let place = within(&from_root.join("backups"));
         std::fs::create_dir_all(&place).unwrap();
-        let old = made(&legacy, &place).await;
-        let push = std::fs::read(legacy.layout.push_key()).unwrap();
-        // …restored into the new one: each repository in its channel's folder, the push key with the keys.
-        let (state, root) = new_workspace("restore-across").await;
+        let backup = made(&from, &place).await;
+        let push = std::fs::read(from.layout.push_key()).unwrap();
+        drop(from);
+        // …restored into another's: each repository in its channel's folder, the keys in the program's.
+        let (state, root) = new_workspace("restore-into").await;
         let layout = state.layout.clone();
         let w = layout.root().to_owned();
         std::fs::create_dir_all(w.join("channels/general/copies/claude")).unwrap();
         std::fs::write(w.join("channels/general/copies/claude/work.rs"), b"wip").unwrap();
+        assert_ne!(std::fs::read(layout.push_key()).unwrap(), push);
         drop(state);
-        let aside = restore(&layout, &place.join(&old.name)).await.unwrap();
-        assert_eq!(std::fs::read(w.join("channels/general/repository.git/HEAD")).unwrap(), b"legacy 1");
-        assert_eq!(std::fs::read(w.join("channels/design/repository.git/HEAD")).unwrap(), b"legacy 2");
+        let aside = restore(&layout, &place.join(&backup.name)).await.unwrap();
+        assert_eq!(std::fs::read(w.join("channels/general/repository.git/HEAD")).unwrap(), b"backed up 1");
+        assert_eq!(std::fs::read(w.join("channels/design/repository.git/HEAD")).unwrap(), b"backed up 2");
         assert!(!w.join("channels/team/repository.git").exists(), "not in the backup: set aside");
         assert!(aside.join("channels/team/repository.git/HEAD").is_file());
         assert_eq!(std::fs::read(w.join("channels/general/data/model.bin")).unwrap(), b"weights");
         assert_eq!(std::fs::read(layout.push_key()).unwrap(), push);
         assert_eq!(std::fs::read(layout.signing_keys().join("1")).unwrap(), b"key");
         assert_eq!(std::fs::read(w.join("channels/general/copies/claude/work.rs")).unwrap(), b"wip", "the copies stay");
-        assert!(layout.database().is_file());
-        // A backup of the new layout, restored into the legacy one: each repository by its channel's number again.
-        let state = crate::open_workspace(layout.clone()).await.unwrap();
-        let new_place = within(&layout, &root.join("backups"));
-        std::fs::create_dir_all(&new_place).unwrap();
-        let new = made(&state, &new_place).await;
+        assert!(layout.database().is_file() && layout.accounts().is_file());
+        // The workspace opens again on what came back.
+        let state = crate::open_workspace(layout).await.unwrap();
         drop(state);
-        drop(legacy);
-        let back = root.join("legacy-again");
-        std::fs::create_dir_all(&back).unwrap();
-        restore(&Layout::legacy(&back), &new_place.join(&new.name)).await.unwrap();
-        assert_eq!(std::fs::read(back.join("repositories/1.git/HEAD")).unwrap(), b"legacy 1");
-        assert_eq!(std::fs::read(back.join("repositories/2.git/HEAD")).unwrap(), b"legacy 2");
-        assert_eq!(std::fs::read(back.join("channels/general/data/model.bin")).unwrap(), b"weights");
-        assert_eq!(std::fs::read(back.join("push.key")).unwrap(), push);
-        assert!(!back.join("keys/push.key").exists(), "beside the keys in the legacy layout");
-        assert_eq!(std::fs::read(back.join("keys/signing/1")).unwrap(), b"key");
-        assert!(back.join("polybius.db").is_file());
-        let _ = std::fs::remove_dir_all(&data);
-        let _ = std::fs::remove_dir_all(&place);
+        let _ = std::fs::remove_dir_all(&from_root);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

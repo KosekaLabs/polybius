@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn some_folders_are_never_given() {
         let root = server("refused");
-        let (data, home) = (Layout::legacy(root.join("workspace")), root.join("home"));
+        let (data, home) = (Layout::within(root.join("workspace")), root.join("home"));
         let reserved = [root.join("srv/runs/models")];
         let check = |path: &FsPath| checked(&path.display().to_string(), &data, Some(&home), &[]);
         assert_eq!(check(&root.join("srv/runs")), Ok(root.join("srv/runs")));
@@ -631,7 +631,7 @@ mod tests {
         let root = server("env");
         let (runs, tools) = (root.join("srv/runs").display().to_string(), root.join("srv/tools").display().to_string());
         let channels = crate::chat::all_channels(&state.db).await.unwrap();
-        let canonical = Layout::legacy(std::fs::canonicalize(&data).unwrap());
+        let canonical = Layout::within(std::fs::canonicalize(&data).unwrap());
         let home = root.join("home");
         // Read only, written for the admin, written for a channel by its slug (read only when there is none); what may
         // not be given is left out.

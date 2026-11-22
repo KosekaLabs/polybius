@@ -185,7 +185,7 @@ impl Git {
             browsing: Semaphore::new(8),
             pushes: std::sync::Mutex::default(),
         };
-        let root = git.layout.repositories();
+        let root = git.layout.channels();
         if let Err(e) = std::fs::create_dir_all(&root) {
             tracing::error!("Repositories are off: could not create {}: {e}", root.display());
             return git;
@@ -247,16 +247,12 @@ impl Git {
         self.paths.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, path);
     }
 
-    /// The hosted repositories on disk, each with its channel's id: those the layout finds by their names, and those
-    /// of the channels placed (see `place`) that are there.
+    /// The hosted repositories on disk, each with its channel's id: those of the channels placed (see `place`) that
+    /// are there.
     pub fn repositories(&self) -> Vec<(Id, PathBuf)> {
-        let mut found = self.layout.repositories_on_disk();
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (id, path) in paths.iter() {
-            if !found.iter().any(|(known, _)| known == id) && path.is_dir() {
-                found.push((*id, path.clone()));
-            }
-        }
+        let mut found: Vec<(Id, PathBuf)> =
+            paths.iter().filter(|(_, path)| path.is_dir()).map(|(id, path)| (*id, path.clone())).collect();
         found.sort();
         found
     }
@@ -1990,7 +1986,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         prepare(&data);
-        let state = crate::open_workspace(crate::layout::Layout::legacy(data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(data)).await.unwrap();
         state
             .db
             .conn()
@@ -2064,7 +2060,7 @@ mod tests {
 
         // A workspace from before the setting, whose repositories are on dev, keeps dev for its new ones.
         let (state, _) = workspace("older", |data| {
-            let repo = crate::layout::Layout::legacy(data).repository(1, "design");
+            let repo = crate::layout::Layout::within(data).repository(1, "design");
             std::fs::create_dir_all(&repo).unwrap();
             git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
         })
@@ -2078,7 +2074,7 @@ mod tests {
     #[tokio::test]
     async fn an_import_keeps_the_projects_own_main_branch() {
         let (state, ada) = workspace("import", |data| {
-            let repo = crate::layout::Layout::legacy(data).repository(1, "design");
+            let repo = crate::layout::Layout::within(data).repository(1, "design");
             std::fs::create_dir_all(&repo).unwrap();
             git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
         })

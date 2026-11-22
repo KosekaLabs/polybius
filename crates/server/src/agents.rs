@@ -761,12 +761,10 @@ async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResu
 }
 
 /// A folder name for a new agent's own folders, from its handle: one no other agent of the workspace has, nor the
-/// first agent's (now, or once the workspace moves to the new layout), nor anything already there.
+/// first agent's, nor anything already there.
 async fn free_folder(state: &AppState, handle: &str) -> String {
-    let mut taken: Vec<String> = vec![USERNAME.to_owned(), crate::layout::default_agent()];
-    if let crate::layout::Layout::V2 { agent, .. } = &state.layout {
-        taken.push(agent.clone());
-    }
+    let mut taken: Vec<String> =
+        vec![USERNAME.to_owned(), crate::layout::default_agent(), state.layout.first_agent().to_owned()];
     for agent in crate::auth::all_users(&state.db).await.unwrap_or_default().iter().filter(|u| u.is_agent) {
         if let Some(folder) = folder_of(&state.db, agent.id).await {
             taken.push(folder);
@@ -2047,7 +2045,7 @@ mod tests {
         assert_ne!(mine.claude_config(), hers.claude_config());
         assert_ne!(mine.session((1, None)), hers.session((1, None)));
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        assert_ne!(mine.copy_of(&general, "general", None), hers.copy_of(&general, "general", None));
+        assert_ne!(mine.copy_of(&general, None), hers.copy_of(&general, None));
         assert_eq!(mine.build_lock(), hers.build_lock(), "one build slot for all");
         // Its own choices from the start, not the first agent's from before, each filled in so it works at once.
         crate::db::set_setting(&state.db, "agent_model", Some("claude-fable-5-2")).await.unwrap();

@@ -430,7 +430,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-instructions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within(&data);
         let history = || layout.instructions_history();
         let file = data.join(INSTRUCTIONS);
         // No file yet: it is made, and there is nothing to keep.
@@ -498,7 +498,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-instructions-apply-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within(&data);
         let file = data.join(INSTRUCTIONS);
         let read = || std::fs::read_to_string(&file).unwrap();
         assert_eq!(apply(&layout, None, "one\ntwo\nthree\n", 1_000), Ok(Applied::Made));
@@ -526,7 +526,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-instructions-cut-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within(&data);
         let file = data.join(INSTRUCTIONS);
         // Nothing to finish: nothing changes.
         std::fs::write(&file, "the old text, long\n").unwrap();

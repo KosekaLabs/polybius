@@ -1,7 +1,7 @@
 //! The agent's inbox: the files attached to the messages it reads, so it can open them (Claude Code reads images, PDFs
 //! and text). It only ever holds what the agent reads, so it gets no file of a message it does not read anyway. Each
-//! place where the agent is asked has an inbox of its own, outside the agent's folder (`agent-inbox/<channel>-<thread,
-//! or 0>` in the data folder), given read only to the work there, where its container shows it as its home's `inbox`
+//! place where the agent is asked has an inbox of its own, outside the agent's home (`inbox/<channel>-<thread, or 0>`
+//! in the agent's folder), given read only to the work there, where its container shows it as its home's `inbox`
 //! (see `work::view`): what it reads, with its `read` tool or given with a request (a scheduled wake-up's thread; the
 //! conversation, when it has no tools), brings the files there (`<message id>/<name>`), wherever it read them, and the
 //! inbox is emptied when a piece of work there begins and ends (a resident session's when it has nothing left to do,
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn the_newest_files_come_first() {
-        let data = &Layout::legacy("/data");
+        let data = &Layout::within("/data");
         let message = |id: Id, attachments: Vec<Attachment>| Message {
             id,
             channel_id: 1,
@@ -292,10 +292,10 @@ mod tests {
             notice: None,
             sent_from: None,
         };
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within(&data);
         let mut inbox = Inbox::of_place(&layout, (4, Some(9)), FsPath::new("/home/claude/inbox"));
         inbox.replan(&[message]);
-        assert_eq!(inbox.own.join(inbox.places[&12].as_ref().unwrap()), data.join("agent-inbox/4-9/3/a.png"));
+        assert_eq!(inbox.own.join(inbox.places[&12].as_ref().unwrap()), layout.session_inbox((4, Some(9))).join("3/a.png"));
         // Emptied, it keeps its folder: its session sees it where it was given.
         let own = layout.session_inbox((4, Some(9)));
         std::fs::create_dir_all(own.join("3")).unwrap();

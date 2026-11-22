@@ -1,7 +1,7 @@
 //! The agent at work in the workspace. It lives in the workspace: asked in a channel or in a direct conversation, the
 //! agent (Claude Code on the server) starts there, with the whole picture: the workspace's own instructions
 //! (`AGENTS.md` at its root, read before anything else), every channel's repository with its history (read only), and
-//! its own copy of every channel's repository (`agent/work/<repository>/` on the server, on the main branch), where it
+//! its own copy of every channel's repository (`copies/<agent>` in the channel's folder, on the main branch), where it
 //! reads and changes files, runs commands, builds and tests. What it commits then comes into the channels'
 //! repositories (onto their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each
 //! channel like any push, and its answer is posted where it was asked. Only commits for someone who asked for the work
@@ -1102,7 +1102,7 @@ async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) 
 async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Copy>, String> {
     let repo = state.git.path_of(channel.id);
     let name = view::name(&channel);
-    let path = state.layout.copy_of(&channel, &name, None);
+    let path = state.layout.copy_of(&channel, None);
     if !repo.is_dir() || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         return Ok(None);
     }
@@ -1140,7 +1140,7 @@ async fn prepare_in(
         return Ok(None);
     }
     let name = view::name(&channel);
-    let path = state.layout.copy_of(&channel, &name, own);
+    let path = state.layout.copy_of(&channel, own);
     let work = path.parent().ok_or("a copy has no folder")?.to_owned();
     // What is being written is committed first, and the work starts from the main branch as it is then.
     let (main, base) = {
@@ -1187,7 +1187,7 @@ async fn prepare_in(
     {
         // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
         let at = crate::db::now();
-        let aside = state.layout.copy_aside(&copy.channel, &name, own, at);
+        let aside = state.layout.copy_aside(&copy.channel, own, at);
         if let Some(folder) = aside.parent() {
             real_folders(state.layout.root(), folder)?;
         }
@@ -1741,11 +1741,11 @@ pub async fn forget_copies(state: &AppState, channel: &Channel) {
             layouts.push(layout);
         }
     }
-    let (channel, name) = (channel.clone(), view::name(channel));
+    let channel = channel.clone();
     let id = channel.id;
     let removed = tokio::task::spawn_blocking(move || {
         for layout in &layouts {
-            forget_copies_in(layout, &channel, &name);
+            forget_copies_in(layout, &channel);
         }
     })
     .await;
@@ -1754,8 +1754,8 @@ pub async fn forget_copies(state: &AppState, channel: &Channel) {
     }
 }
 
-/// `forget_copies`, in the workspace laid out as `layout` says, for the channel whose copies are called `name`.
-fn forget_copies_in(layout: &Layout, channel: &Channel, name: &str) {
+/// `forget_copies`, in the workspace laid out as `layout` says.
+fn forget_copies_in(layout: &Layout, channel: &Channel) {
     let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(folder)
             .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
@@ -1763,7 +1763,7 @@ fn forget_copies_in(layout: &Layout, channel: &Channel, name: &str) {
     };
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let of_place = |file: &str| file.strip_prefix(&format!("{}-", channel.id)).is_some_and(digits);
-    let mut doomed = layout.copies_of_channel(channel, name);
+    let mut doomed = vec![layout.channel_copies(channel)];
     for root in [layout.sessions(), layout.session_inboxes()] {
         doomed.extend(entries(&root).into_iter().filter(|(file, _)| of_place(file)).map(|(_, path)| path));
     }
@@ -2981,7 +2981,7 @@ pub(crate) mod tests {
         let data = std::env::temp_dir().join(format!("polybius-landing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         state
             .db
             .conn()
@@ -4064,7 +4064,7 @@ pub(crate) mod tests {
         let (state, data) = landing_workspace("noted").await;
         let (channel, repo, _, base) = channel_with(&state, "noted", &[("a.rs", "fn a() {}\n")]).await;
         let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
-        let path = state.layout.copy_of(&channel, "noted", None);
+        let path = state.layout.copy_of(&channel, None);
         let id = channel.id;
         let mut copy = Copy {
             channel,
@@ -4185,10 +4185,9 @@ pub(crate) mod tests {
         before.extend(["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
         before.extend(["--unshare-all", "--die-with-parent", "--new-session", "--share-net"]);
         assert_eq!(args(&jail(FsPath::new("/usr/bin/bwrap"), true)), before);
-        // Claude Code's container: the system first, its view, its top folders after, as before. (Without the old
-        // paths' links, which are not counted then.)
+        // Claude Code's container: the system first, its view, its top folders after, as before.
         let data = PathBuf::from("/srv/workspace");
-        let layout = &Layout::legacy(&data);
+        let layout = &Layout::within(&data);
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let claude = FsPath::new("/opt/claude/versions/1/claude");
         let bwrap = FsPath::new("/usr/bin/bwrap");
@@ -4238,8 +4237,8 @@ pub(crate) mod tests {
             }))
             .unwrap()
         };
-        let runs = data.join("channels/engine/data");
-        let notes = data.join("channels/design/data");
+        let runs = layout.root().join("channels/engine/data");
+        let notes = layout.root().join("channels/design/data");
         let folders = [
             (channel(7, "engine"), Mount { path: runs.clone(), writable: true, only_for: None }),
             (channel(8, "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
@@ -4255,7 +4254,7 @@ pub(crate) mod tests {
     #[test]
     fn claude_code_is_launched_as_it_was() {
         use crate::harness::{Harness, SessionSpec};
-        let layout = &Layout::legacy("/srv/workspace");
+        let layout = &Layout::within("/srv/workspace");
         let plain = plain_view(layout, &[], &[]);
         let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
         let folder = layout.session((1, None));
@@ -4380,17 +4379,18 @@ pub(crate) mod tests {
         let given = |list: Vec<(Channel, bool)>| list.iter().map(|(c, w)| (c.id, *w)).collect::<Vec<_>>();
         assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true)]);
         assert_eq!(given(copied_channels(&state, &admin).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
-        // The copies of the others in the agent's folder are not in its container at all (nor those set aside): never
-        // shown, never attached.
-        let work = state.layout.copies();
+        // The agent's copies of the others are not in its container at all (nor those set aside): never shown, never
+        // attached.
         let (mine, other) = (view::name(&ours), view::name(&theirs));
-        for name in [mine.clone(), other.clone(), format!("{other}-kept-17")] {
-            std::fs::create_dir_all(work.join(name)).unwrap();
+        let (my_copy, other_copy) = (state.layout.copy_of(&ours, None), state.layout.copy_of(&theirs, None));
+        let aside = state.layout.copy_aside(&theirs, None, 17);
+        for folder in [&my_copy, &other_copy, &aside] {
+            std::fs::create_dir_all(folder).unwrap();
         }
         let copy = Copy {
             channel: ours.clone(),
             repo: state.git.path_of(ours.id),
-            path: work.join(&mine),
+            path: my_copy.clone(),
             name: mine.clone(),
             main: "dev".into(),
             base: String::new(),
@@ -4403,14 +4403,14 @@ pub(crate) mod tests {
             own: None,
         };
         let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[]);
-        std::fs::write(work.join(&other).join("b.md"), "b").unwrap();
-        std::fs::write(work.join(&mine).join("a2.md"), "a").unwrap();
+        std::fs::write(other_copy.join("b.md"), "b").unwrap();
+        std::fs::write(my_copy.join("a2.md"), "a").unwrap();
         let folders = shown.folders(&state.layout);
         assert!(folders.attachable(&format!("/workspace/{other}/b.md")).is_err());
-        assert!(folders.attachable(&work.join(&other).join("b.md").to_string_lossy()).is_err(), "nor by its path on the server");
-        assert_eq!(folders.attachable(&format!("/workspace/{mine}/a2.md")), Ok(work.join(&mine).join("a2.md")));
-        for hidden in [work.join(&other), work.join(format!("{other}-kept-17"))] {
-            assert_eq!(shown.shown(&hidden), None, "{}", hidden.display());
+        assert!(folders.attachable(&other_copy.join("b.md").to_string_lossy()).is_err(), "nor by its path on the server");
+        assert_eq!(folders.attachable(&format!("/workspace/{mine}/a2.md")), Ok(my_copy.join("a2.md")));
+        for hidden in [&other_copy, &aside] {
+            assert_eq!(shown.shown(hidden), None, "{}", hidden.display());
         }
         // Open reading: every channel, each copy changed (each commit checked for whom it is), nothing hidden; the data
         // folders written to only for the channels the agent is in, whoever asks (read only for the others).
@@ -4492,8 +4492,8 @@ pub(crate) mod tests {
         let copy = Copy {
             repo: state.git.path_of(channel.id),
             name: "engine".into(),
+            path: state.layout.copy_of(&channel, None),
             channel,
-            path: state.layout.copy("engine"),
             main: "trunk".into(),
             base: String::new(),
             writable: true,

@@ -1,12 +1,12 @@
-//! The program's folder in the new layout (`~/.polybius`): the binary in `bin/`, its web client in `web/`, its
+//! The program's folder (`~/.polybius`): the binary in `bin/`, its web client in `web/`, its
 //! environment file `env` (which the binary reads itself, for what its environment does not set), its keys in `keys/`,
 //! its logs in `logs/`, where it builds its updates in `build/`, its sockets and the build slot's lock in `run/`, the
 //! build slot's programs in `build-slot/`, the admins' terminals in `terminals/`, and the file that marks it as one,
 //! `polybius-home`.
 //!
 //! Which folder it is: `POLYBIUS_HOME`; else, for a binary in `<folder>/bin/` beside that mark, `<folder>`; else none (a
-//! program not installed there, a development checkout's: the new layout then keeps it in the data folder, in
-//! `.polybius`, so neither development nor the tests ever touch an installed one's).
+//! program not installed there, a development checkout's: the layout then keeps it in the data folder, in `.polybius`,
+//! so neither development nor the tests ever touch an installed one's).
 
 use std::path::{Path, PathBuf};
 
