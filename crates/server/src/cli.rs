@@ -79,6 +79,10 @@ Commands:
                                Publishes it now (refused while it is off, or if the scan finds anything). The first
                                publication to a repository needs --confirm with the number of commits it pushes, as
                                the dry run says.
+  commits                      Lists the name and address each person's commits carry.
+  commits USERNAME NAME ADDRESS
+                               Sets them for a person (the name may be several words; the address comes last), as
+                               root only (`sudo polybius commits ...`): what they would set in their own settings.
   keys                         Lists everyone's public signing keys: Polybius signs the commits it brings in from
                                an agent's work, each person's with their own key, the agent's own with its key.
   keys show USERNAME           Prints one person's or agent's public signing key (to add to GitHub as a signing
@@ -252,6 +256,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 && let Some(verb) = words.get(1).filter(|v| *v == "grant" || *v == "revoke")
             {
                 bail!("Making an admin, or unmaking one, takes root on the server: sudo polybius admin {verb} USERNAME");
+            }
+            if !root && words.first().is_some_and(|w| w == "commits") && words.len() > 1 {
+                bail!("Setting the name and address on someone's commits takes root on the server: sudo polybius commits \
+                       USERNAME NAME ADDRESS");
             }
             let asked = if root {
                 let stream = tokio::net::UnixStream::connect(layout.command_socket()).await.ok();
@@ -667,6 +675,20 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let count = count.parse::<u64>().map_err(|_| format!("{count} is not a number of commits."))?;
             let (id, _) = channel_for(state, None, channel).await?;
             crate::mirror::publish_words(state, id, Some(count)).await
+        }
+        ("commits", []) => crate::signing::identities(state).await,
+        ("commits", [username, rest @ ..]) => {
+            if !root {
+                return Err("Setting the name and address on someone's commits takes root on the server: sudo polybius \
+                            commits USERNAME NAME ADDRESS"
+                    .into());
+            }
+            match rest {
+                [name @ .., address] if !name.is_empty() => {
+                    crate::signing::set_identity(state, username, &name.join(" "), address).await
+                }
+                _ => Err("Give the name, then the address: polybius commits USERNAME NAME ADDRESS".into()),
+            }
         }
         ("keys", []) => crate::signing::listing(state).await,
         ("keys", ["show", username]) => crate::signing::shown(state, username).await,
