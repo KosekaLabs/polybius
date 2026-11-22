@@ -6999,6 +6999,11 @@
 		color: rgb(var(--text));
 	}
 
+	/* (A space between the rows, wider than the sidebar's: they are read and tapped at a glance.) */
+	.quick-search-row + .quick-search-row {
+		margin-top: var(--space);
+	}
+
 	@keyframes quick-search-drop {
 		from {
 			transform: translateY(-140%);
