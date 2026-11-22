@@ -806,8 +806,14 @@ async fn bring_in_fetched(
     }
     // The channel's main branch takes the project: as it is, if the channel had nothing yet; else merged with what the
     // channel holds (its notes), both histories kept.
+    let seeded = match &local_tip {
+        Some(local) => only_seeded(&state.git, &repo, local).await,
+        None => false,
+    };
     let main_commit = match &local_tip {
         None => imported_tip.clone(),
+        // Holding only the `.gitignore` it began with: the project takes its place.
+        Some(_) if seeded => imported_tip.clone(),
         // Already in it (imported before): nothing to merge.
         Some(local) if state.git.contains(&repo, &imported_tip, local).await == Some(true) => local.clone(),
         // Ahead of it (the project moved on since it came in): the branch follows, with no merge.
@@ -1172,9 +1178,38 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
     state.git.place(id, &channel.name);
     let path = state.git.path_of(id);
     if !path.exists() {
-        state.git.init(&path, &default_branch(&state.db).await).await?;
+        let branch = default_branch(&state.db).await;
+        state.git.init(&path, &branch).await?;
+        seed(state, &channel, &path, &branch).await;
     }
     Ok(())
+}
+
+/// What a new channel's repository holds from the start: a `.gitignore` for what a repository never holds (builds,
+/// caches, secrets, editors' files, logs: the channel's log and large files live in its data folder), which its people
+/// change freely.
+pub const DEFAULT_GITIGNORE: &str = include_str!("templates/gitignore");
+
+/// The first commit's message: an import into a repository holding only it takes its place (see `bring_in_fetched`).
+const SEEDED: &str = "chore: start with a .gitignore";
+
+/// Makes a new channel's first commit, by whoever made the channel: its `.gitignore`. (Should it fail, the repository
+/// stays empty, as before.)
+async fn seed(state: &AppState, channel: &Channel, repo: &FsPath, branch: &str) {
+    let Ok(Some(maker)) = crate::auth::user_by_id(&state.db, channel.created_by).await else { return };
+    let identity = Identity::of(&maker, &state.public_origin);
+    let files = [(".gitignore", DEFAULT_GITIGNORE)];
+    if let Err(e) = crate::edits::first_commit(&state.git, repo, branch, &files, SEEDED, &identity).await {
+        tracing::warn!("#{}'s repository starts empty: {e:?}", channel.name);
+    }
+}
+
+/// Whether `commit` is a channel's first commit and nothing else (see `seed`): an import takes its place.
+async fn only_seeded(git: &Git, repo: &FsPath, commit: &str) -> bool {
+    let Ok(ran) = git.run(repo, &["log", "-1", "--format=%P%x00%s", commit], None, 4096).await else { return false };
+    let text = ran.text();
+    let (parents, subject) = text.trim_end().split_once('\0').unwrap_or(("x", ""));
+    ran.ok && parents.trim().is_empty() && subject == SEEDED
 }
 
 /// Sets aside the repository a direct conversation was given before they became chats only (kept with the repositories

@@ -774,6 +774,12 @@ pub async fn apply(
                 .with("version", named(Some(&follow.name()), &commit)),
         ));
     }
+    let text = format!(
+        "Started an update to {}{}.",
+        named(Some(&follow.name()), &commit),
+        asker.map(|a| format!(", for {}", a.display_name)).unwrap_or_default()
+    );
+    crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::SERVER, &who.display_name, text)).await;
     let target = Target { source, reference: follow.reference(), followed: follow.name(), commit };
     deploy::start(state, who, asker, target, from).await
 }

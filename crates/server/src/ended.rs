@@ -76,11 +76,17 @@ pub async fn post(
     ending: Ending,
 ) {
     let notice = ending.notice_in(channel.kind);
+    // The log says it ended, with all Polybius had to say of it (where its changes went too, whatever of it is posted).
+    let said = ending.notice_in(ChannelKind::Channel).map(|n| n.english().trim().to_owned()).unwrap_or_default();
+    let how = if ending.ended.is_some() { "Its work ended badly." } else { "Its work ended." };
+    let text = if said.is_empty() { how.to_owned() } else { format!("{how}\n{said}") };
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::WORK, &agent.display_name, text);
+    crate::logbook::write_in(state, channel, thread_root, entry).await;
     if let Some(answer) = ending.answer {
         crate::agents::post_answer(state, channel, agent, thread_root, anchor, answer).await;
     }
     if let Some(notice) = notice {
-        self::notice(state, channel, agent, thread_root, &notice).await;
+        say(state, channel, agent, thread_root, &notice, false).await;
     }
 }
 
@@ -88,11 +94,24 @@ pub async fn post(
 /// place's error bar, and goes to the error log (`faults`). In a direct conversation nothing else is said; in a channel,
 /// the rest (where the changes went, say) is posted, as a notice.
 pub async fn notice(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, notice: &Notice) {
+    say(state, channel, agent, thread_root, notice, true).await;
+}
+
+/// `notice`, written in the place's log too if `logged` (the end of a piece of work is logged whole, see `post`).
+async fn say(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, notice: &Notice, logged: bool) {
     let (wrong, rest) = crate::faults::split(notice);
     if !wrong.is_empty() {
         crate::faults::report(state, channel, agent, thread_root, &wrong).await;
     }
-    if channel.kind == ChannelKind::Direct || rest.is_empty() {
+    if rest.is_empty() {
+        return;
+    }
+    if logged {
+        let entry =
+            crate::logbook::Entry::new(crate::logbook::kind::NOTICE, &agent.display_name, rest.english().trim());
+        crate::logbook::write_in(state, channel, thread_root, entry).await;
+    }
+    if channel.kind == ChannelKind::Direct {
         return;
     }
     if let Err(e) = crate::chat::post_notice(state, channel.id, agent, thread_root, &rest).await {

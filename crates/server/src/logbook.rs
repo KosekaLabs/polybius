@@ -4,8 +4,8 @@
 //! in them what an agent would need to trace back what went on: work beginning and ending (whose, where, for whom, how
 //! it went), commits coming in, cards decided, updates and restarts, rollovers, wake-ups, voice messages transcribed,
 //! people joining, channels made and settings changed, and errors (the workspace's, kind `error`, see `faults`). Agents
-//! write a channel's with their `log` tool. A log is read by time, never by line: the `logs` tool and `GET /api/logs`
-//! take a place and a span, and Polybius gathers the entries from the day files, oldest first, each with its moment.
+//! write a channel's with their `log` tool. A log is read by time, never by line: the `logs` tool takes a place and a
+//! span, and Polybius gathers the entries from the day files, oldest first, each with its moment.
 //!
 //! A day file reads:
 //!
@@ -62,6 +62,7 @@ pub mod kind {
 
 /// A log: the workspace's, or a channel's (a direct conversation's entries go into the workspace's).
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // (Made for a moment, one at a time.)
 pub enum Book {
     Workspace,
     Channel(Channel),
@@ -308,7 +309,7 @@ pub async fn read(state: &AppState, book: &Book, span: &Span<'_>, visible: impl 
         found.extend(parse(&day, &text).into_iter().filter(|e| {
             e.at >= span.from
                 && e.at <= span.to
-                && (span.kinds.is_empty() || span.kinds.iter().any(|k| *k == e.kind))
+                && (span.kinds.is_empty() || span.kinds.contains(&e.kind))
                 && e.channel.is_none_or(&visible)
         }));
     }

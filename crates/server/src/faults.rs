@@ -1,11 +1,10 @@
 //! What goes wrong in the workspace, kept apart from its conversations (2026-11-22). Polybius never posts a
 //! failure as a message: how an agent's work in a place failed (it could not answer, its session reached its limit or
 //! got stuck, its changes could not come in) shows as a bar at the bottom of that place (`Fault`, to its members) until
-//! someone closes it or the agent answers there again; and every one is written, timestamped, to the workspace's error
-//! log, one Markdown file a day (`logs/errors/2026-11-22.md` in the workspace's folder), which the admins read in the
-//! Server view and the agents with their `errors` tool. What only says how the work went (stopped by the person who
-//! asked, carried on after a restart, a session closed) is not an error: in a direct conversation it is not said at
-//! all, in a channel it stays a notice of Polybius's (see `ended::notice`).
+//! someone closes it or the agent writes there again; and every one is written into the workspace's log (`logbook`),
+//! kind `error`, which the admins read in the Server view and the agents with their `logs` tool. What only says how the
+//! work went (stopped by the person who asked, carried on after a restart, a session closed) is not an error: in a
+//! direct conversation it is not said at all, in a channel it stays a notice of Polybius's (see `ended::notice`).
 
 use std::{
     collections::HashMap,
@@ -16,7 +15,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use polybius_protocol::{Channel, ChannelKind, Event, Fault, Id, User, words::Notice};
+use polybius_protocol::{Channel, Event, Fault, Id, User, words::Notice};
 use serde::Deserialize;
 
 use crate::{
@@ -105,75 +104,36 @@ pub fn clear(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent
     }
 }
 
-/// The day's log file for a moment, and the line said of `fault`: `- 11:42:03 UTC · #polybius (channel 12) · Monday ·
-/// what went wrong`.
-fn line(fault: &Fault, channel: &Channel, agent: &User) -> (String, String) {
-    let moment = crate::db::utc(fault.at);
-    let (day, time) = moment.split_once(' ').unwrap_or((moment.as_str(), ""));
-    let place = match channel.kind {
-        ChannelKind::Direct => format!("a direct conversation (channel {})", channel.id),
-        _ => format!("#{} (channel {})", channel.name, channel.id),
-    };
-    let thread = fault.thread_root.map(|root| format!(", thread {root}")).unwrap_or_default();
-    let text = fault.text.replace('\n', " ");
-    (day.to_owned(), format!("- {time} UTC · {place}{thread} · {} · {text}\n", agent.display_name))
-}
-
 async fn log(state: &AppState, fault: &Fault, channel: &Channel, agent: &User) {
-    use tokio::io::AsyncWriteExt;
-    let (day, line) = line(fault, channel, agent);
-    let dir = state.layout.error_logs();
-    let path = dir.join(format!("{day}.md"));
-    let written = async {
-        tokio::fs::create_dir_all(&dir).await?;
-        let fresh = !tokio::fs::try_exists(&path).await.unwrap_or(false);
-        let mut out = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await?;
-        if fresh {
-            out.write_all(format!("# Errors, {day} (UTC)\n\n").as_bytes()).await?;
-        }
-        out.write_all(line.as_bytes()).await?;
-        out.flush().await
-    }
-    .await;
-    if let Err(e) = written {
-        tracing::warn!("Could not write to the error log: {e}");
-    }
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, &agent.display_name, fault.text.clone());
+    let entry = crate::logbook::Entry { at: fault.at, ..entry }.in_place(channel, fault.thread_root);
+    crate::logbook::write_workspace(state, entry).await;
 }
 
-/// The days the error log has, newest first (`2026-11-22`).
-pub async fn days(state: &AppState) -> Vec<String> {
-    let mut days = Vec::new();
-    if let Ok(mut entries) = tokio::fs::read_dir(state.layout.error_logs()).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            if let Some(day) = entry.file_name().to_str().and_then(|n| n.strip_suffix(".md")).filter(|d| valid_day(d)) {
-                days.push(day.to_owned());
-            }
-        }
-    }
-    days.sort_unstable_by(|a, b| b.cmp(a));
-    days
-}
-
-fn valid_day(day: &str) -> bool {
-    day.len() == 10 && day.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() })
-}
-
-/// The lines of a day's log (today's, UTC, if none is given), those about places `visible` keeps only.
-pub async fn lines(state: &AppState, day: Option<&str>, visible: impl Fn(Id) -> bool) -> ApiResult<(String, Vec<String>)> {
+/// A day's errors, as the Server view lists them, newest first: `- 11:42:03 UTC · #polybius (channel 12) · Claude ·
+/// what went wrong`.
+async fn lines(state: &AppState, day: Option<&str>) -> ApiResult<(String, Vec<String>)> {
     let today = crate::db::utc(crate::db::now()).chars().take(10).collect::<String>();
     let day = day.map_or(today, str::to_owned);
-    if !valid_day(&day) {
-        return Err(ApiError::BadRequest("A day is written 2026-11-22.".into()));
-    }
-    let text = tokio::fs::read_to_string(state.layout.error_logs().join(format!("{day}.md"))).await.unwrap_or_default();
-    let kept = text.lines().filter(|l| l.starts_with("- ")).filter(|l| place_of(l).is_none_or(&visible)).map(str::to_owned);
-    Ok((day, kept.collect()))
-}
-
-/// The channel a log line is about (`(channel 12`).
-pub fn place_of(line: &str) -> Option<Id> {
-    let (_, after) = line.split_once("(channel ")?;
-    after.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    let from = crate::db::parse_utc(&day)
+        .filter(|_| crate::logbook::valid_day(&day))
+        .ok_or_else(|| ApiError::BadRequest("A day is written 2026-11-22.".into()))?;
+    let kinds = [crate::logbook::kind::ERROR.to_owned()];
+    let span = crate::logbook::Span { from, to: from + 86_400_000 - 1, kinds: &kinds, last: 10_000 };
+    let entries = crate::logbook::read(state, &crate::logbook::Book::Workspace, &span, |_| true).await;
+    let lines = entries
+        .iter()
+        .rev()
+        .map(|e| {
+            let clock = crate::db::utc(e.at).split_once(' ').map(|(_, c)| c.to_owned()).unwrap_or_default();
+            let place = match e.channel {
+                Some(id) => format!(" · {} (channel {id}){}", e.place, e.thread.map(|t| format!(", thread {t}")).unwrap_or_default()),
+                None => String::new(),
+            };
+            format!("- {clock} UTC{place} · {} · {}", e.who, e.text.replace('\n', " "))
+        })
+        .collect();
+    Ok((day, lines))
 }
 
 /// `GET /api/faults`: the bars showing in the places one is in.
@@ -219,8 +179,10 @@ pub async fn day(
     Query(asked): Query<Day>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::access::require_of(&state.db, &me, polybius_protocol::access::Act::UseTerminal).await?;
-    let (day, lines) = lines(&state, asked.day.as_deref(), |_| true).await?;
-    Ok(Json(serde_json::json!({ "day": day, "lines": lines, "days": days(&state).await })))
+    let (day, lines) = lines(&state, asked.day.as_deref()).await?;
+    let mut days = crate::logbook::days(&state, &crate::logbook::Book::Workspace).await;
+    days.reverse();
+    Ok(Json(serde_json::json!({ "day": day, "lines": lines, "days": days })))
 }
 
 #[cfg(test)]
@@ -239,12 +201,5 @@ mod tests {
         assert_eq!(rest.paragraphs, vec![vec![went]]);
         let stopped = crate::ended::stopped("Ada", "Claude", "");
         assert!(split(&stopped.into()).0.is_empty(), "stopped by someone is no error");
-    }
-
-    #[test]
-    fn a_log_line_says_when_where_and_who() {
-        assert_eq!(place_of("- 11:42:03 UTC · #polybius (channel 12) · Monday · it failed"), Some(12));
-        assert_eq!(place_of("- 11:42:03 UTC · a direct conversation (channel 7), thread 9 · Claude · x"), Some(7));
-        assert!(valid_day("2026-11-22") && !valid_day("2026-11-2") && !valid_day("../secret.md"));
     }
 }

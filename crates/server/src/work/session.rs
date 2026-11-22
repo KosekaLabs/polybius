@@ -358,6 +358,11 @@ pub async fn resident_work(
     job: Job,
     again: bool,
 ) -> Result<Option<Done>, String> {
+    let asker = crate::agents::asker_of(state, message).await.map(|a| a.display_name).unwrap_or_default();
+    let what = if again { "Took up again, after a restart" } else { "Took" };
+    let text = format!("{what} message {} from {asker}.", message.id);
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::WORK, &me.display_name, text);
+    crate::logbook::write_in(state, channel, message.thread_root, entry).await;
     match send_in(state, agent, me, channel, message, &job, again).await {
         Ok(None) => {
             // Its job goes to the session's task, which carries it until the session is idle.

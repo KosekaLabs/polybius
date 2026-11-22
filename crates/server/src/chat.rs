@@ -452,6 +452,8 @@ pub async fn make_channel(
         tracing::error!("The channel {id} has no repository: {e:?}");
     }
     let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+    let text = format!("Made #{} ({}).", channel.name, channel.shown_name());
+    crate::logbook::write_in(state, &channel, None, crate::logbook::Entry::new(crate::logbook::kind::PEOPLE, &me.display_name, text)).await;
     // It goes at the end of the channels' order.
     crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));

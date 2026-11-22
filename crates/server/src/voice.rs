@@ -61,6 +61,12 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
         };
         // A failed or empty transcription is recorded as an empty transcript, so nothing (the agent) waits for it, and
         // the sender can still write one.
+        let text = if transcript.trim().is_empty() {
+            format!("File {id}: no transcript (the transcription failed, or heard nothing).")
+        } else {
+            format!("File {id} transcribed ({} characters).", transcript.chars().count())
+        };
+        crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::VOICE, "Polybius", text)).await;
         if let Err(e) = crate::files::set_transcript(&state, id, &transcript).await {
             tracing::error!("Could not save the transcript of {id}: {e}");
         }

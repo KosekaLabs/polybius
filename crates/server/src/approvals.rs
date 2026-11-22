@@ -1214,6 +1214,13 @@ pub(crate) async fn decide_with(
     } else if deciders != "members" || kind != PERMISSION {
         crate::access::require(&standing, Act::DecideForHeads)?;
     }
+    // The log says who decided which card (whatever comes of it after).
+    if let Some(channel) = crate::chat::channel_by_id(&state.db, channel_id).await? {
+        let decided = if allow { "approved" } else { "denied" };
+        let text = format!("{} {decided} card {id} ({kind}).", me.display_name);
+        crate::logbook::write_in(state, &channel, None, crate::logbook::Entry::new(crate::logbook::kind::CARD, &me.display_name, text))
+            .await;
+    }
     if kind == PROPOSAL {
         return decide_proposal(state, id, me, allow).await;
     }
