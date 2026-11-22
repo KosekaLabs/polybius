@@ -193,13 +193,16 @@ fn tool_words(tool: ToolUse) -> &'static str {
         ToolUse::Remembering => tr("Remembering…"),
         ToolUse::Writing => tr("Writing…"),
         ToolUse::Rolling => tr("Regrouping…"),
+        ToolUse::Building => tr("Building…"),
+        ToolUse::Running => tr("Running…"),
         ToolUse::Working => tr("Working…"),
     }
 }
 
 /// What an agent is doing, in a word, as it goes on (`Thinking…`): while a tool use of its own is under way, its kind
 /// (`Reading…`, `Executing…`; an older server says only that one is: working), else thinking while a turn of its
-/// runs. None while it rests, or while only its subagents work (their count shows apart).
+/// runs; between its turns, a job of its in the background (`Building…`, `Running…`). None while it rests, or while
+/// only its subagents work (their count shows apart).
 pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     let status = status?;
     match status.tool {
@@ -939,6 +942,8 @@ mod tests {
             (ToolUse::Remembering, "Remembering…"),
             (ToolUse::Writing, "Writing…"),
             (ToolUse::Rolling, "Regrouping…"),
+            (ToolUse::Building, "Building…"),
+            (ToolUse::Running, "Running…"),
             (ToolUse::Working, "Working…"),
         ];
         for (tool, said) in words {

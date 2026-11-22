@@ -453,9 +453,9 @@
 	opacity: 0.55;
 }
 
-/* A file being moved in the text (held, then dragged): it stays faded where it stands while a copy of it follows the
-   pointer (`.pbx-ghost`, moved by its transform alone, every frame), and a caret of its own shows where it would go
-   (`.pbx-drop`); the text makes way for it once it is let go there. */
+/* A file being moved in the text (held, then dragged): a copy of it follows the pointer (`.pbx-ghost`, moved by its
+   transform alone, every frame), while the file itself, faded, stands where it would land, the text flowing around it
+   there live. */
 .pbx-chip[data-moving] {
 	opacity: 0.35;
 	cursor: grabbing;
@@ -480,28 +480,6 @@
 		opacity: 0;
 		box-shadow: 0 0 0 rgb(0 0 0 / 0);
 	}
-}
-
-.pbx-drop {
-	position: absolute;
-	z-index: 3;
-	top: 0;
-	left: 0;
-	width: 2px;
-	height: 1.2em;
-	border-radius: 1px;
-	background-color: var(--pbx-accent);
-	box-shadow: 0 0 6px rgb(var(--pbx-accent-rgb) / 0.35);
-	pointer-events: none;
-	opacity: 0;
-	transition:
-		transform 0.08s cubic-bezier(0.16, 1, 0.3, 1),
-		opacity 0.12s var(--pbx-ease);
-	will-change: transform;
-}
-
-.pbx-drop[data-shown] {
-	opacity: 1;
 }
 
 .pbx-editor[data-moving] {

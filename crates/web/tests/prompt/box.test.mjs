@@ -985,7 +985,7 @@ await test("a picture in the text stands as a miniature, another file as a pill"
 	b.box.destroy()
 })
 
-await test("a mouse moves a file in the text: pressed, dragged, let go there; a caret shows where it would go", () => {
+await test("a mouse moves a file in the text: pressed, dragged, the text flowing around it live, let go there", () => {
 	const b = mountVoice(linux, "ab @F cd ef", [imageOf(1)])
 	const forget = screenOf(linux, b.editor)
 	try {
@@ -996,27 +996,26 @@ await test("a mouse moves a file in the text: pressed, dragged, let go there; a 
 		document.dispatch("pointermove", {pointerId: 3, clientX: 39, clientY: 0})
 		assert.equal(b.shown(), "ab @F cd ef")
 		assert.ok(!chip.hasAttribute("data-moving"))
-		// Dragged: lifted, the text as it is; its caret shows where it would go, once a frame.
+		// Dragged: lifted; once a frame, it goes where it would land, the text flowing around it (the same node).
 		const changes = b.named("onChange").length
 		document.dispatch("pointermove", {pointerId: 3, clientX: 85, clientY: 0})
 		assert.ok(chip.hasAttribute("data-moving"))
-		assert.equal(b.shown(), "ab @F cd ef", "nothing laid out again while it moves")
-		const drop = b.host.querySelector(".pbx-drop")
-		assert.ok(!drop.hasAttribute("data-shown"))
+		assert.equal(b.shown(), "ab @F cd ef", "laid out once a frame, not at every move")
 		b.flush()
-		assert.ok(drop.hasAttribute("data-shown"), "its caret shows where it would go")
+		assert.equal(b.shown(), "ab  cd @Fef", "the text flows around it where it would land")
+		assert.equal(b.editor.querySelector(".pbx-chip"), chip)
+		assert.ok(chip.hasAttribute("data-moving"))
+		// A pointer still (within the slop) leaves it there, whatever the text under it now.
+		document.dispatch("pointermove", {pointerId: 3, clientX: 88, clientY: 0})
+		b.flush()
+		assert.equal(b.shown(), "ab  cd @Fef")
 		document.dispatch("pointermove", {pointerId: 3, clientX: 15, clientY: 0})
 		b.flush()
-		assert.equal(b.shown(), "ab @F cd ef")
-		// Back over itself: it would stay, no caret.
-		document.dispatch("pointermove", {pointerId: 3, clientX: 35, clientY: 0})
-		b.flush()
-		assert.ok(!drop.hasAttribute("data-shown"))
+		assert.equal(b.shown(), "a@Fb  cd ef")
 		assert.equal(b.named("onChange").length, changes, "said once it is let go, not at every step")
-		// Let go: it goes there, the same node (a picture is not drawn again, a voice message keeps playing).
+		// Let go: it stays there, the same node (a picture is not drawn again, a voice message keeps playing).
 		document.dispatch("pointerup", {pointerId: 3, clientX: 15, clientY: 0})
 		assert.equal(b.editor.querySelector(".pbx-chip"), chip)
-		assert.ok(!drop.hasAttribute("data-shown"))
 		assert.ok(!chip.hasAttribute("data-moving"))
 		assert.equal(b.shown(), "a@Fb  cd ef")
 		const [, content] = b.named("onChange").at(-1)
@@ -1056,11 +1055,11 @@ await test("Escape puts a file being moved back where it was, and nothing is sai
 		b.editor.dispatch("pointerdown", {target: chip, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, clientX: 35, clientY: 0})
 		document.dispatch("pointermove", {pointerId: 2, clientX: 5, clientY: 0})
 		b.flush()
-		assert.ok(b.host.querySelector(".pbx-drop").hasAttribute("data-shown"))
+		assert.equal(b.shown(), "@Fab  cd", "where it would land, live")
 		const escape = b.editor.dispatch("keydown", keyOf("Escape"))
 		assert.ok(escape.defaultPrevented)
 		assert.equal(b.shown(), "ab @F cd")
-		assert.ok(!b.host.querySelector(".pbx-drop").hasAttribute("data-shown"))
+		assert.equal(b.editor.querySelector(".pbx-chip"), chip)
 		document.dispatch("pointerup", {pointerId: 2, clientX: 5, clientY: 0})
 		assert.equal(b.shown(), "ab @F cd")
 		assert.equal(b.named("onChange").length, changes)
