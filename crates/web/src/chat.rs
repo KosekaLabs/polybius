@@ -291,15 +291,19 @@ pub fn Sidebar() -> View {
     view! {
         // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size;
         // it sits in the top corner as one's own picture sits in the bottom one (`.pane-head`, `.side-foot`).
-        div(class="pane-bar top pane-head flex items-center gap-1 px-1 pb-1", data-size-var="--bar-top") {
-            // The workspace's picture and name, its title, centred on its picture, cut short when long: the switcher of
-            // one's workspaces when there are others (see `workspaces`).
-            // Under its name, where the page's connection to the server stands (`server::status_line`).
-            (crate::workspaces::switcher(store))
-            // Search, at the end of the line: the whole workspace, in a view of the main area (`search.rs`). (Nothing
-            // puts the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the conversation
-            // beside it, does.)
-            (crate::search::header_button(store))
+        // The header is the same element as one's own at the bottom, mirrored: a pill with the workspace's picture and
+        // name, and search inside it where the gear is in one's own.
+        div(class="pane-bar top pane-head px-1 pb-1", data-size-var="--bar-top") {
+            div(class="side-entry") {
+                // The workspace's picture and name, cut short when long: the switcher of one's workspaces when there are
+                // others (see `workspaces`). Under its name, where the page's connection to the server stands
+                // (`server::status_line`).
+                (crate::workspaces::switcher(store))
+                // Search, at the pill's end: the whole workspace, in a view of the main area (`search.rs`). (Nothing
+                // puts the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the
+                // conversation beside it, does.)
+                (crate::search::header_button(store))
+            }
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {

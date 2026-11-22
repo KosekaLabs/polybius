@@ -39,13 +39,13 @@ pub fn header_button(store: Store) -> View {
     view! {
         button(
             r#type="button",
-            class="btn btn-icon search-button",
+            class="btn btn-icon side-action search-button",
             aria-label=tr("Search"),
             title=tr("Search"),
             aria-pressed=move || current.get().to_string(),
             on:click=move |_| open(store),
         ) {
-            (icon("magnifier", "h-[18px] w-[18px]"))
+            (icon("magnifier", "h-5 w-5"))
         }
     }
 }
