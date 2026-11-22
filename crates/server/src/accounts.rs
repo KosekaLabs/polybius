@@ -261,9 +261,8 @@ pub const INSTALLATION_SETTINGS: &[&str] = &[
 /// commits are made.
 pub const PERSONAL_SETTINGS: &[&str] = &["language:", "commit_name:", "commit_email:", "sign_commits:", "agents_commit:"];
 
-/// The powers over the server, kept here (a head's passing on of watching the server, `monitor_passed`, is its
-/// workspace's).
-pub const SERVER_POWERS: &[&str] = &[crate::access::ADMIN, crate::access::UPDATE, crate::access::MONITOR];
+/// The powers over the server, kept here.
+pub const SERVER_POWERS: &[&str] = &[crate::access::ADMIN, crate::access::UPDATE];
 
 /// A workspace of the installation, as kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -725,14 +724,14 @@ pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: Id, only: Option<
     Ok(())
 }
 
-/// Writes into a workspace's database its copy of the powers over the server, as the accounts keep them (a head's
-/// passing on of watching the server, `monitor_passed`, is the workspace's own and stays).
+/// Writes into a workspace's database its copy of the powers over the server, as the accounts keep them (and lets go of
+/// the grants to watch the server once made: that is an admin's alone).
 pub async fn mirror_grants(accounts: &Db, db: &Db) -> ApiResult<()> {
     let grants = read_rows(accounts, "SELECT user_id, power, granted_by, granted_at FROM grants", 4).await?;
     let conn = db.conn().await;
     conn.execute("BEGIN", ()).await?;
     let copied = async {
-        conn.execute("DELETE FROM grants WHERE power IN ('admin', 'update', 'monitor')", ()).await?;
+        conn.execute("DELETE FROM grants WHERE power IN ('admin', 'update', 'monitor', 'monitor_passed')", ()).await?;
         for g in &grants {
             conn.execute(
                 "INSERT OR REPLACE INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, ?2, ?3, ?4)",
@@ -1139,12 +1138,12 @@ mod tests {
             found
         };
         assert_eq!(roles, [(1, Role::Head), (2, Role::Member), (3, Role::Agent), (4, Role::Member)]);
-        // The powers over the server come over; a head's passing on stays the workspace's.
+        // The powers over the server come over; a watch passed on does not.
         assert_eq!(count(accounts, "SELECT COUNT(*) FROM grants").await, 2);
         assert_eq!(count(accounts, "SELECT COUNT(*) FROM grants WHERE power = 'monitor_passed'").await, 0);
         let powers =
             crate::access::powers(&state.db, &crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap()).await.unwrap();
-        assert!(powers.may_update && powers.may_monitor && !powers.admin);
+        assert!(powers.may_update && !powers.admin);
         // The sessions still open, the invite still open, the devices and subscriptions.
         assert_eq!(session_user(accounts, "s-ada").await.unwrap(), Some(1));
         assert_eq!(session_user(accounts, "s-old").await.unwrap(), None);
