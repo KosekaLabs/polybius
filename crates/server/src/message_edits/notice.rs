@@ -94,6 +94,83 @@ pub fn edited(state: &AppState, channel: &Channel, message: &Message, before: &s
     });
 }
 
+/// What the agent's instructions say of a transcript that comes in after it read the message.
+pub const TRANSCRIBED: &str = "\n\nWhen you read a voice message addressed to you before its transcript was in (it \
+     shows as \"no transcript yet\"), Polybius tells you once it is, for you alone: read the message again with `read` \
+     (the notice says how) and do what it asks, as you would have with its transcript there.";
+
+/// The server set the last missing transcript of a voice recording of the message `id`: each agent it is addressed to
+/// (see `addressed`) that had read it before, without it, is told, as of an edit (see `told`); a message whose other
+/// recordings still wait for theirs tells no one yet. In the background.
+pub fn transcribed(state: &AppState, id: Id) {
+    if crate::agents::configured().is_none() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Ok(Some(message)) = crate::chat::message_by_id(&state.db, id).await else { return };
+        let waiting = message
+            .attachments
+            .iter()
+            .any(|a| a.kind == polybius_protocol::AttachmentKind::Voice && a.transcript.is_none());
+        let Ok(Some(author)) = crate::auth::user_by_id(&state.db, message.author_id).await else { return };
+        let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, message.channel_id).await else { return };
+        if waiting || author.is_agent || channel.archived_at.is_some() {
+            return;
+        }
+        let at = crate::db::now();
+        let what = format!("that the transcript of message {id} is in");
+        for (own, config, agent) in crate::told::working_agents(&state, &what).await {
+            let state = &own;
+            let work = work_of(agent.id);
+            let Some(place) = addressed(&channel, &message, &message.body, agent.id, &config.username, author.id, &work)
+            else {
+                continue;
+            };
+            if !matches!(read_before(state, agent.id, &message, at).await, Ok(true)) {
+                continue;
+            }
+            let from =
+                crate::agent_tools::place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
+            let say = |joined| transcript_words(&author, &channel, &from, &message, joined);
+            crate::told::deliver_as_work(state, &config, &agent, &author, &channel, place.1, at, &say, WAIT_AT_MOST, &what)
+                .await;
+        }
+    });
+}
+
+/// What the agent is told of a transcript come in after it read the message: whose voice message, where (`from`, as
+/// its tools name the conversation), how to read it again, and what to do. `joined`: it comes into a turn under way.
+fn transcript_words(author: &User, channel: &Channel, from: &str, message: &Message, joined: bool) -> String {
+    let name = &author.display_name;
+    let place = match (channel.kind, message.thread_root) {
+        (ChannelKind::Direct, None) => "in your direct conversation".to_owned(),
+        (ChannelKind::Direct, Some(_)) => "in a thread of your direct conversation".to_owned(),
+        (ChannelKind::Channel, None) => format!("in {from}"),
+        (ChannelKind::Channel, Some(_)) => format!("in a thread of {from}"),
+    };
+    let how = match message.thread_root {
+        Some(root) => format!("{{\"from\": \"{from}\", \"thread\": {root}, \"before\": {}, \"limit\": 1}}", message.id + 1),
+        None => format!("{{\"from\": \"{from}\", \"before\": {}, \"limit\": 1}}", message.id + 1),
+    };
+    let said = format!(
+        "The transcript of {name}'s voice message {id} {place} is in now; it was not yet when you read it. Read the \
+         message again with your `read` tool ({how}).",
+        id = message.id
+    );
+    if joined {
+        return format!(
+            "Polybius tells you, for you alone (no one sees this): {said} Do what it asks of you as you continue, as you \
+             would have with its transcript there. If this is all you have to answer, answer only the word quiet, and \
+             nothing is posted."
+        );
+    }
+    format!(
+        "{said} Polybius tells you so here, for you alone: no one sees it. Do what it asks of you here, if you have not \
+         already; if nothing is left to do, answer only the word quiet, and nothing is posted."
+    )
+}
+
 /// Tells the agent working in the workspace of the edits `burst` of the message `id` by its author `editor`, if it is
 /// to be told (see `to_tell`).
 async fn tell(state: &AppState, editor: &User, id: Id, burst: &Burst) {
@@ -306,6 +383,31 @@ mod tests {
         assert!(joined.starts_with(&expected), "{joined}");
         assert!(joined.contains(", 40 s after it was posted;") && joined.contains("carry on with your work"), "{joined}");
         assert!(TOLD.contains("`edits`") && TOLD.contains("rather than the whole message again"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_transcript_come_in_late_says_how_to_read_the_message_again() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("transcript-notice-words").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let say = NewMessage { body: "Listen.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let (message, _) = crate::chat::post_anchored(&state, direct.id, ada, say, None).await.unwrap();
+        let told = transcript_words(ada, &direct, "@ada", &message, false);
+        let expected = format!(
+            "The transcript of Ada's voice message {id} in your direct conversation is in now; it was not yet when you \
+             read it. Read the message again with your `read` tool ({{\"from\": \"@ada\", \"before\": {}, \"limit\": 1}}).",
+            message.id + 1,
+            id = message.id
+        );
+        assert!(told.starts_with(&expected), "{told}");
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let reply = Message { thread_root: Some(1), ..message.clone() };
+        let joined = transcript_words(ada, &team, "#team", &reply, true);
+        assert!(joined.starts_with("Polybius tells you, for you alone (no one sees this): "), "{joined}");
+        assert!(joined.contains("in a thread of #team") && joined.contains("\"thread\": 1"), "{joined}");
+        assert!(TRANSCRIBED.contains("no transcript yet") && TRANSCRIBED.contains("`read`"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
