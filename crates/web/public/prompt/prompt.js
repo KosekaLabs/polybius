@@ -2653,6 +2653,11 @@ function mount(host, options) {
 			return
 		}
 		hidePreview()
+		// A character typed (or pasted) while the recording is picked goes after it: only Delete takes it away.
+		const typed = event.key.length === 1 && !event.ctrlKey && !event.metaKey
+		const pasted = (event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V")
+		const picked = (typed || pasted) && !event.isComposing && recordingPicked()
+		if (picked) stepTo(afterRecording(picked))
 		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
 		const wasUpper = preferUpper
 		preferUpper = false
@@ -2758,6 +2763,14 @@ function mount(host, options) {
 		if (lifting) {
 			// Typing is refused while the sent text lifts away.
 			event.preventDefault()
+			return
+		}
+		// (A keyboard that sends no keys, a phone's: what it types while the recording is picked goes after it too.)
+		const picked = type.startsWith("insert") && recordingPicked()
+		if (picked) {
+			event.preventDefault()
+			stepTo(afterRecording(picked))
+			if (type === "insertText" && event.data) insertPlain(event.data, "type")
 			return
 		}
 		if (type === "insertText" && event.data && /[\r\n]/.test(event.data)) {
@@ -3618,7 +3631,28 @@ function mount(host, options) {
 		// records stands apart from it, and once it is done, no second space comes (`spaceAfter`).
 		const next = model.text[offset]
 		const spaced = next === " " || next === "\t" || next === "\u00a0"
-		edit(offset, offset, spaced ? insert : `${insert} `, [recordingFile], "file", collapsed(offset + insert.length + 1))
+		// (It starts picked, the box focused, as a file clicked: Delete throws it away at once. What is typed goes after
+		// it, never over it: `recordingPicked`.)
+		const at = offset + insert.indexOf(OBJECT)
+		edit(offset, offset, spaced ? insert : `${insert} `, [recordingFile], "file", {start: at, end: at + 1, backward: false})
+		if (!focused() && lastPointer === "mouse") editor.focus({preventScroll: true})
+		if (focused()) writeSelection(remembered)
+		refresh()
+	}
+
+	// The voice message being recorded, when it is picked alone (as it starts): the selection, else nothing.
+	function recordingPicked() {
+		const file = recordingFile
+		if (!file || file.finishing || !model.files.includes(file)) return null
+		const range = (focused() && readSelection()) || remembered
+		if (!range || range.end - range.start !== 1 || model.text[range.start] !== OBJECT) return null
+		return model.files[countObjects(model.text, 0, range.start)] === file ? range : null
+	}
+
+	// Where what is typed goes while the recording is picked: after it and the space that follows it.
+	function afterRecording(range) {
+		const next = model.text[range.end]
+		return collapsed(range.end + (next === " " || next === "\t" || next === "\u00a0" ? 1 : 0))
 	}
 
 	// What is heard so far of the voice message being recorded (the host asks the server as it records): shown in its
