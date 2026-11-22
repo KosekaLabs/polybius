@@ -1466,6 +1466,18 @@
 	animation: pbx-swap 0.22s var(--pbx-ease-out);
 }
 
+/* (In the "barre-icones" preview, the bar also takes the fingers put down under it, down to the window's bottom: a swipe
+   up from there sends too, where it would otherwise open the quick search.) */
+.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus]) .pbx-sendbar::after {
+	content: "";
+	position: absolute;
+	top: 100%;
+	right: 0;
+	left: 0;
+	height: 80px;
+	touch-action: none;
+}
+
 .pbx-sendbar-line {
 	width: 34%;
 	max-width: 140px;
