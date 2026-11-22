@@ -3,14 +3,19 @@
 // a reply in a thread), opening the conversation they come from when one is tapped.
 //
 // What it keeps (one cache): the files each build names by their content (`polybius-web-1a2b…_bg.wasm`, its script, its
-// stylesheets: they never change, so a copy is good for ever), the fonts and the icons. They come from the cache, the
-// network only the first time. The page itself always comes from the network, so it always names the build the server
+// stylesheets: they never change, so a copy is good for ever), the fonts and the icon set. They come from the cache,
+// the network only the first time; the app's own marks (its logo) come from the network, a copy kept for when it fails. The page itself always comes from the network, so it always names the build the server
 // serves (an update shows at once, and the "Polybius was updated" pill's Reload is a plain reload); only when the
 // network fails is the last page used. Each page that comes in says which build files are current: the copies of
 // others are let go. Nothing else is kept (the API, the scripts that change in place, uploads).
-const CACHE = "polybius-app"
+// (Named anew when what it kept must go: the first worker kept the app's own marks for ever, under names that do not
+// change, so a new logo never showed.)
+const CACHE = "polybius-app-2"
 const BUILT = /-[0-9a-f]{8,16}(_bg)?\.(js|wasm|css)$/
-const KEPT = /^\/(fonts|icons)\//
+const KEPT = /^\/(fonts|icons\/solar)\//
+// The app's own marks (its logo, its icons, the favicon): from the network, so a new one shows at the next load; the
+// copy kept only when the network fails.
+const FRESH = /^\/icons\/[^/]+$/
 
 self.addEventListener("install", () => self.skipWaiting())
 self.addEventListener("activate", (event) =>
@@ -32,6 +37,8 @@ self.addEventListener("fetch", (event) => {
 		event.respondWith(page(request))
 	} else if (BUILT.test(url.pathname) || KEPT.test(url.pathname)) {
 		event.respondWith(kept(request))
+	} else if (FRESH.test(url.pathname)) {
+		event.respondWith(fresh(request))
 	}
 })
 
@@ -43,6 +50,20 @@ async function kept(request) {
 	const response = await fetch(request)
 	if (response.ok && response.type === "basic") await cache.put(request, response.clone())
 	return response
+}
+
+// One of the app's marks: the network's, kept for when it fails; else the copy kept.
+async function fresh(request) {
+	const cache = await caches.open(CACHE)
+	try {
+		const response = await fetch(request, {cache: "no-cache"})
+		if (response.ok && response.type === "basic") await cache.put(request, response.clone())
+		return response
+	} catch (problem) {
+		const copy = await cache.match(request)
+		if (copy) return copy
+		throw problem
+	}
 }
 
 // The page: from the network (the last one kept when it fails), the build files it does not name let go.
