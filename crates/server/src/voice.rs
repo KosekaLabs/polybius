@@ -26,6 +26,18 @@ use crate::{
 /// The farthest a position goes (a day): a voice message is never longer.
 const LONGEST_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// What was heard of the voice message `id` while it was recorded live, unless that went amiss (or there was none): it
+/// is transcribed whole then, never left with no transcript.
+fn kept_live(id: Id, heard_live: Option<Result<String, String>>) -> Option<String> {
+    match heard_live? {
+        Ok(text) => Some(text),
+        Err(problem) => {
+            tracing::warn!("The live transcription of {id} failed ({problem}): it is transcribed whole");
+            None
+        }
+    }
+}
+
 /// Transcribes the voice message `id` in the background: by the server's command if it names one, else by the model
 /// on the graphics card (`transcribe`, waiting for it there if need be), unless transcription is off. `live`: its uploader and the key of its recording, sent
 /// live as it was made, whose parts were transcribed then (only what is left after them is transcribed now).
@@ -38,15 +50,7 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
             }
             _ => None,
         };
-        // (What was heard live, unless it went amiss: then the voice message is transcribed whole.)
-        let heard_live = match heard_live {
-            Some(Err(problem)) => {
-                tracing::warn!("The live transcription of {id} failed ({problem}): it is transcribed whole");
-                None
-            }
-            heard => heard,
-        };
-        let transcript = if let Some(Ok(text)) = heard_live {
+        let transcript = if let Some(text) = kept_live(id, heard_live) {
             text
         } else if crate::transcribe::by_command() {
             by_command(id, &path).await
@@ -237,6 +241,14 @@ mod tests {
     use polybius_protocol::User;
 
     use super::*;
+
+    // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
+    #[test]
+    fn a_live_transcription_amiss_is_transcribed_whole() {
+        assert_eq!(kept_live(1, Some(Ok("Heard live.".into()))).as_deref(), Some("Heard live."));
+        assert_eq!(kept_live(1, Some(Err("nothing heard".into()))), None);
+        assert_eq!(kept_live(1, None), None);
+    }
 
     /// A workspace of its own: Ada (the admin), Bo and Cy; #general (Ada, Bo) with Ada's voice message (attachment 1),
     /// Bo's file (2) and a voice message in a thread (4); #design (Cy alone) with Cy's voice message (3).

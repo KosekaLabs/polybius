@@ -328,20 +328,34 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
         return None;
     }
     let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None, language: entry.language };
-    // (A rest with no speech in it, a silence at the end, leaves the parts as they are.)
-    let rest = super::part(state, ask, false).await;
-    Some(rest.map(|rest| {
-        let mut texts = entry.texts;
-        if let Some(rest) = rest.filter(|rest| !rest.text.is_empty()) {
-            texts.push(rest.text);
-        }
-        texts.join(" ")
-    }))
+    Some(joined(entry.texts, super::part(state, ask, false).await))
+}
+
+/// The transcript of a voice message recorded live: the parts heard while it was recorded (`texts`), then what was
+/// heard in the rest after them. A rest with no speech in it (a silence at the end: none heard) leaves the parts as they
+/// are; only a rest that failed fails it all (and the voice message is transcribed whole).
+fn joined(mut texts: Vec<String>, rest: Result<Option<super::Heard>, String>) -> Result<String, String> {
+    if let Some(rest) = rest?.filter(|rest| !rest.text.is_empty()) {
+        texts.push(rest.text);
+    }
+    Ok(texts.join(" "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A regression (2026-11-22): a silence after the last part, heard as nothing, threw away the whole transcript.
+    #[test]
+    fn a_silent_rest_keeps_the_parts_heard_live() {
+        let parts = || vec!["First part.".to_owned(), "Second part.".to_owned()];
+        let heard = |text: &str| Ok(Some(crate::transcribe::Heard { text: text.into(), language: None }));
+        assert_eq!(joined(parts(), Ok(None)).unwrap(), "First part. Second part.");
+        assert_eq!(joined(parts(), heard("")).unwrap(), "First part. Second part.");
+        assert_eq!(joined(parts(), heard("The end.")).unwrap(), "First part. Second part. The end.");
+        assert_eq!(joined(Vec::new(), heard("All of it.")).unwrap(), "All of it.");
+        assert!(joined(parts(), Err("the card failed".into())).is_err());
+    }
 
     #[test]
     fn a_part_ends_in_the_quiet() {
