@@ -7041,12 +7041,35 @@
 
 	/* On a phone, the sidebar takes the whole screen, edge to edge, with no pane of its own: no glass, no outline, no
 	   shadow. It slides in over the conversation as before, over the veil alone, whose blur and tint (.sidebar-veil)
-	   come in with it, as under the conversation's header. */
+	   come in with it, as under the conversation's header. It reaches the screen's top and bottom too, so the blurs
+	   under its head and its foot run to the very edges, with no strip of the bare veil left above or below them (its
+	   head and foot keep their place on the screen, padded by the space they stood from its edges, which their blurs
+	   follow: --bar-top, --bar-bottom). */
 	@media (max-width: 767px) {
 		.sidebar-pane {
+			top: 0;
+			bottom: 0;
 			left: 0;
 			width: 100%;
 			border-radius: 0;
+		}
+
+		.sidebar-pane > .pane-head {
+			padding-top: calc(var(--top-edge) + var(--top-inset));
+		}
+
+		.sidebar-pane > .side-foot {
+			padding-bottom: calc(var(--foot-axis) - var(--entry-height) / 2 + var(--safe-bottom));
+		}
+
+		.sidebar-pane > .pane-blur.upper {
+			top: 0;
+			height: calc(var(--bar-top, 0px) + var(--bar-ramp));
+		}
+
+		.sidebar-pane > .pane-blur.lower {
+			bottom: 0;
+			height: calc(var(--bar-bottom, 0px) + var(--bar-ramp));
 		}
 
 		.sidebar-pane.glass.layered {
