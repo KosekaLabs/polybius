@@ -547,21 +547,6 @@
 
 	}
 
-	/* The search button ends the sidebar header's line, centred on the axis of the controls below it. */
-	.pane-head > .search-button {
-		margin-left: auto;
-		margin-right: calc(var(--side-axis) - 1.125rem);
-	}
-
-	/* (On a phone, at least 44 pixels across, as every target of the sidebar.) */
-	@media (max-width: 767px) {
-		.pane-head > .search-button {
-			width: 2.75rem;
-			height: 2.75rem;
-			margin-right: calc(var(--side-axis) - 1.375rem);
-		}
-	}
-
 	/* A row of panes side by side keeps the sidebar's gap from the window's edges (its top and bottom are utilities). */
 	.panes-row {
 		padding-right: var(--space);
@@ -3761,26 +3746,35 @@
 		margin-left: calc(var(--space) / 2);
 	}
 
-	/* The switcher (workspaces.rs): the workspace's picture and name at the top of the sidebar, a pill that lights
-	   under the pointer and opens the menu of one's workspaces. Its picture keeps the inset of the rows' below. */
+	/* The switcher (workspaces.rs): the workspace's picture and name at the top of the sidebar, the same pill as one's
+	   own at its bottom (`.row-pill`, `.side-row`), search at its end where the gear is in one's own; it lights under the
+	   pointer and opens the menu of one's workspaces. The name a step above an entry's, and a step below a title, so
+	   the connection's line under it has room. */
 	.workspace-switch {
-		display: flex;
-		min-width: 0;
-		flex: 1 1 auto;
-		align-items: center;
-		gap: var(--space);
-		margin-left: calc(var(--space) / 2);
-		padding-right: var(--space);
-		border-radius: 999px;
 		color: rgb(var(--text));
-		text-align: left;
-		transition: background-color var(--fast) var(--ease);
 	}
 
-	.workspace-switch:hover,
-	.workspace-switch:focus-visible,
 	.workspace-switch[aria-expanded="true"] {
 		background-color: var(--hover);
+	}
+
+	/* (With no other workspace to switch to, it is no button, and never lights.) */
+	.row-pill.still:hover,
+	.side-entry:hover > .row-pill.still:not(.active) {
+		background-color: transparent;
+	}
+
+	.workspace-name {
+		min-width: 0;
+		color: rgb(var(--text));
+		font-size: 0.9375rem;
+		font-weight: 600;
+		letter-spacing: -0.01em;
+		line-height: 1.25;
+	}
+
+	.workspace-switch .link-status {
+		margin-top: 2px;
 	}
 
 	.workspace-chevron {
@@ -5584,8 +5578,9 @@
 		border-radius: 9999px;
 		background-color: var(--glass);
 		background-image: var(--glass-sheen);
+		/* (Its rim inside its circle, as the tab's is: drawn outside, it stood a pixel taller than a tab each way.) */
 		box-shadow:
-			0 0 0 1px var(--glass-edge),
+			inset 0 0 0 1px var(--glass-edge),
 			var(--glass-light);
 		color: rgb(var(--muted));
 		-webkit-backdrop-filter: blur(var(--blur-radius));
