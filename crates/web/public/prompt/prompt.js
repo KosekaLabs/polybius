@@ -858,7 +858,7 @@ function drawVoice(chip, face, type, file) {
 // Draws the voice message being recorded, where it goes in the text: the same element as the voice message it will
 // be, as wide, in the record colour. Where play will be, a red pill with a white dot blinking where play's glyph will
 // be and its time so far (`voice_label`, set as it runs) where what is left to hear will be; then its 28 bars, moving;
-// the speed's room, empty; and its transcript's button, whose menu shows what is heard so far (`heard`, as it grows).
+// its speed, locked (dimmed); and its transcript's button, whose menu shows what is heard so far (`heard`, as it grows).
 // No ×: picked (a click), Delete throws it away, as any file; the record button stops it (it then becomes the voice
 // message, in its place). Once stopped, it waits a moment for its voice message (`finishing`).
 function drawRecording(chip, face, type, file) {
@@ -888,7 +888,7 @@ function drawRecording(chip, face, type, file) {
 			line.append(bar)
 		})
 		bars.append(line)
-		// (The speed's room, as wide, empty: the transcript's button stands where it will be.)
+		// (Its speed, locked while it records (dimmed, see prompt.css): the transcript's button stands where it will be.)
 		const speed = element("span", "pbx-voice-speed pbx-rec-speed")
 		speed.setAttribute("aria-hidden", "true")
 		speed.textContent = "1×"
