@@ -10,10 +10,11 @@
 //! The view stays in the page while another shows (as the conversation stays under the settings), so the terminals go
 //! on, drawn and connected; the stats' live connection is open only while it shows.
 //!
-//! The server button also says whether the page's own live connection to the server is up: a small dot on its corner,
-//! green while it is, red while it is down and coming back. While it is down the view says so, with the time of the
-//! last contact, and the stats and the terminals come back by themselves with it. Those without the view get the dot
-//! alone, in the same place.
+//! The server button sits in one's own element at the sidebar's foot, left of the gear, for whoever has the view. Where
+//! the page's live connection to the server stands is said to everyone under the workspace's name, at the sidebar's
+//! top: a small light and a word or two (`status_line`): connected, connecting, reconnecting, or offline when the device
+//! itself has no network. While it is down the view says so too, with the time of the last contact, and the stats and
+//! the terminals come back by themselves with it.
 
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
@@ -49,11 +50,15 @@ enum Link {
     Up,
     /// It was, and is down: coming back.
     Down,
+    /// The device itself has no network.
+    Offline,
 }
 
 fn link(store: Store) -> Link {
     if store.online.get() {
         Link::Up
+    } else if !store.device_online.get() {
+        Link::Offline
     } else if store.last_contact.with(Option::is_some) {
         Link::Down
     } else {
@@ -64,16 +69,43 @@ fn link(store: Store) -> Link {
 fn link_words(link: Link) -> &'static str {
     match link {
         Link::Up => tr("Connected"),
-        Link::Down => tr("Server unreachable, reconnecting…"),
+        Link::Down => tr("Reconnecting…"),
         Link::Connecting => tr("Connecting…"),
+        Link::Offline => tr("Offline"),
     }
 }
 
-fn link_dot(link: Link) -> &'static str {
+fn link_light(link: Link) -> &'static str {
     match link {
-        Link::Up => "link-dot",
-        Link::Down => "link-dot down",
-        Link::Connecting => "link-dot waiting",
+        Link::Up => "link-light",
+        Link::Down | Link::Connecting => "link-light waiting",
+        Link::Offline => "link-light down",
+    }
+}
+
+/// Keeps `device_online` as the browser says, listening once for the page's life.
+fn watch_device(store: Store) {
+    thread_local!(static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if WATCHING.with(|w| w.replace(true)) {
+        return;
+    }
+    let Some(window) = web_sys::window() else { return };
+    for (kind, up) in [("online", true), ("offline", false)] {
+        let listener = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || store.device_online.set(up));
+        let _ = window.add_event_listener_with_callback(kind, listener.as_ref().unchecked_ref());
+        listener.forget();
+    }
+}
+
+/// Where the connection stands, under the workspace's name: a light, then a word or two. For everyone.
+pub fn status_line(store: Store) -> View {
+    watch_device(store);
+    let state = create_selector(move || link(store));
+    view! {
+        span(class="link-status", role="status", aria-live="polite") {
+            span(class=move || link_light(state.get()), aria-hidden="true")
+            span(class="truncate") { (move || link_words(state.get())) }
+        }
     }
 }
 
@@ -96,9 +128,16 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-/// Whether the person has the Server view: they may watch the server, or have terminals on it.
+/// Whether the person has the Server view: they may watch the server, have terminals on it, or change its settings.
 pub fn has_view(store: Store) -> bool {
-    store.may_monitor() || store.terminal.get()
+    store.may_monitor() || store.terminal.get() || crate::settings::has_server_settings(store)
+}
+
+/// What the view shows: the server's resources (the stats and the terminals), or its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Resources,
+    Settings,
 }
 
 /// Opens the Server view (cross-faded, unless the sidebar slides away over it on a phone).
@@ -113,10 +152,8 @@ pub fn open(store: Store) {
     }
 }
 
-/// The server button of the sidebar's header, with the connection's dot on its corner (its tooltip says what the dot
-/// means); for those without the view, the dot alone, in the same place.
-pub fn header_button(store: Store) -> View {
-    let state = create_selector(move || link(store));
+/// The server button, in one's own element at the sidebar's foot, left of the gear: for whoever has the view.
+pub fn foot_button(store: Store) -> View {
     let has = create_selector(move || has_view(store));
     let current = create_selector(move || store.screen.get() == Screen::Server);
     view! {
@@ -124,27 +161,22 @@ pub fn header_button(store: Store) -> View {
             view! {
                 button(
                     r#type="button",
-                    class="btn btn-icon server-button",
-                    aria-label=tr("Server"),
-                    title=move || link_words(state.get()),
-                    aria-current=move || if current.get() { "page" } else { "false" },
+                    class="btn btn-icon side-action server-button",
+                    aria-label=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
+                    title=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
+                    aria-pressed=move || current.get().to_string(),
                     on:click=move |_| open(store),
                 ) {
-                    (icon("server-minimalistic", "h-[18px] w-[18px]"))
-                    span(class=move || link_dot(state.get()), aria-hidden="true")
+                    (icon("server-minimalistic", "h-5 w-5"))
+                    (if store.update_available.get() {
+                        view! { span(class="dot update-mark", aria-hidden="true") }
+                    } else {
+                        view! {}
+                    })
                 }
             }
         } else {
-            view! {
-                span(
-                    class="server-link-only",
-                    role="status",
-                    aria-label=move || link_words(state.get()),
-                    title=move || link_words(state.get()),
-                ) {
-                    span(class=move || link_dot(state.get()), aria-hidden="true")
-                }
-            }
+            view! {}
         })
     }
 }
@@ -291,7 +323,14 @@ fn split(view_ref: NodeRef, height: Signal<Option<f64>>) -> View {
 
 /// The view's header, a conversation's: the server's badge, its name and what the stats say of it; on a phone with both
 /// parts, the choice between them.
-fn header(monitor: Monitor, terminals: Terminals, both: ReadSignal<bool>, watching: ReadSignal<bool>) -> View {
+fn header(
+    monitor: Monitor,
+    terminals: Terminals,
+    both: ReadSignal<bool>,
+    watching: ReadSignal<bool>,
+    side: Signal<Side>,
+    sides: ReadSignal<bool>,
+) -> View {
     let subtitle = move || {
         if watching.get() {
             untrack(|| crate::monitor::header_line(monitor))
@@ -299,8 +338,25 @@ fn header(monitor: Monitor, terminals: Terminals, both: ReadSignal<bool>, watchi
             view! { p(class="truncate text-xs text-muted") { (tr("Your terminals on the server")) } }
         }
     };
+    // The resources or the settings, for whoever has both.
+    let choose = move || {
+        if !sides.get() {
+            return view! {};
+        }
+        untrack(|| {
+            let segments = [(Side::Resources, "chart-2", tr("Resources")), (Side::Settings, "settings-minimalistic", tr("Settings"))]
+                .into_iter()
+                .map(|(value, glyph, label)| {
+                    let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
+                    Segment::new(value, content).named(label).with_tip(label)
+                })
+                .collect::<Vec<_>>();
+            let show = move |value| crate::ui::cross_fade(move || side.set(value));
+            segmented(segments, move || Some(side.get()), show, "glass-chip shrink-0", tr("Show"))
+        })
+    };
     let parts = move || {
-        if !both.get() {
+        if !both.get() || side.get() == Side::Settings {
             return view! {};
         }
         untrack(|| {
@@ -324,6 +380,7 @@ fn header(monitor: Monitor, terminals: Terminals, both: ReadSignal<bool>, watchi
                     (subtitle)
                 }
                 (parts)
+                (choose)
             }
         }
     }
@@ -339,6 +396,37 @@ pub fn ServerView() -> View {
     let watching = create_selector(move || store.may_monitor());
     let terminal = create_selector(move || store.terminal.get());
     let both = create_selector(move || watching.get() && terminal.get());
+    let resources = create_selector(move || watching.get() || terminal.get());
+    let configures = create_selector(move || crate::settings::has_server_settings(store));
+    let sides = create_selector(move || resources.get() && configures.get());
+    let side = create_signal(Side::Resources);
+    // Whoever has only one side sees it.
+    create_effect(move || {
+        if !resources.get() && configures.get() {
+            side.set(Side::Settings);
+        } else if !configures.get() {
+            side.set(Side::Resources);
+        }
+    });
+    // (Rebuilt only when what one may do on the server changes.)
+    let powers = create_memo(move || crate::settings::SERVER_ACTS.iter().map(|act| store.may(*act)).collect::<Vec<bool>>());
+    let settings = move || {
+        if !configures.get() {
+            return view! {};
+        }
+        let powers = powers.get_clone();
+        untrack(|| {
+            let cards = crate::settings::server_section(store, &powers);
+            view! {
+                div(
+                    class="server-settings glass-page absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                    style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                ) {
+                    div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
+                }
+            }
+        })
+    };
     let state = create_selector(move || link(store));
     let height = create_signal(storage().and_then(|s| {
         for key in OLD_KEYS {
@@ -353,7 +441,8 @@ pub fn ServerView() -> View {
             _ => "terminals-only",
         };
         let offline = if state.get() == Link::Down { " offline" } else { "" };
-        format!("server-view {layout}{offline}")
+        let side = if side.get() == Side::Settings { " settings" } else { "" };
+        format!("server-view {layout}{offline}{side}")
     };
     let style = move || height.get().map(|h| format!("--stats-height:{h:.0}px")).unwrap_or_default();
     let part = move || match terminals.part.get() {
@@ -410,11 +499,15 @@ pub fn ServerView() -> View {
 
     view! {
         section(r#ref=view_ref, class=class, style=style, data-part=part, aria-label=tr("Server")) {
-            (header(monitor, terminals, both, watching))
-            div(class="server-body", "inert"=move || crate::ui::inert(state.get() == Link::Down)) {
+            (header(monitor, terminals, both, watching, side, sides))
+            div(class="server-body", "inert"=move || crate::ui::inert(state.get() == Link::Down || side.get() == Side::Settings)) {
                 (stats)
                 (line)
                 (terminals_pane)
+            }
+            div(class="server-settings-layer", "inert"=move || crate::ui::inert(side.get() != Side::Settings)) {
+                (settings)
+                div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
             }
             (down)
         }
@@ -428,8 +521,11 @@ mod tests {
     #[test]
     fn the_connection_in_words() {
         assert_eq!(link_words(Link::Up), "Connected");
-        assert_eq!(link_words(Link::Down), "Server unreachable, reconnecting…");
-        assert_eq!(link_dot(Link::Down), "link-dot down");
-        assert_eq!(link_dot(Link::Connecting), "link-dot waiting");
+        assert_eq!(link_words(Link::Down), "Reconnecting…");
+        assert_eq!(link_words(Link::Offline), "Offline");
+        assert_eq!(link_light(Link::Up), "link-light");
+        assert_eq!(link_light(Link::Down), "link-light waiting");
+        assert_eq!(link_light(Link::Connecting), "link-light waiting");
+        assert_eq!(link_light(Link::Offline), "link-light down");
     }
 }

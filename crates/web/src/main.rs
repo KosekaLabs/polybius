@@ -57,6 +57,7 @@ mod resolve;
 mod review;
 mod running;
 mod self_notes;
+mod search;
 mod server;
 mod server_read;
 mod session_limit;

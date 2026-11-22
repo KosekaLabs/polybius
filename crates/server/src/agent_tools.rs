@@ -864,7 +864,7 @@ async fn as_now(state: &AppState, user: &User) -> Result<User, String> {
 async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
     let (agent, asker) = (as_now(state, &caller.agent).await?, caller.asker.clone());
     if !crate::updates::may_update(&agent) {
-        return Err("You may not update Polybius: no admin has let you (Settings, Updates).".into());
+        return Err("You may not update Polybius: no admin has let you (Server → Settings → Updates).".into());
     }
     if caller.seat().is_some_and(crate::resident::in_background) {
         return Err(format!(
@@ -1481,7 +1481,7 @@ fn workspace_listing() -> Value {
         {
             "name": "update",
             "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
-                tag, as set in Settings, Updates), then restarts into the new version. Only when you may update and so \
+                tag, as set in Server → Settings → Updates), then restarts into the new version. Only when you may update and so \
                 may the person you work for (an admin, or someone an admin lets), and not while your own subagents or \
                 background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \

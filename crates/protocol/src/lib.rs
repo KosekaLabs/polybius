@@ -3320,3 +3320,32 @@ impl Problem {
         Problem { error, code: code.to_owned(), words: (!words.is_plain()).then_some(words) }
     }
 }
+
+/// What a search of the workspace found (`GET /api/search?q=`), in what the person may see: the messages holding every
+/// word (newest first), the files of the channels' repositories whose path or a line holds them, and the commits whose
+/// message does. Parties and channels are looked for in the page itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchResults {
+    pub messages: Vec<Message>,
+    pub files: Vec<FoundFile>,
+    pub commits: Vec<FoundCommit>,
+}
+
+/// A file of a channel's repository found by a search: its path, and the first line holding the words, if its content
+/// does (none when only its path does).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundFile {
+    pub channel_id: Id,
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// A commit of a channel's repository found by a search.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundCommit {
+    pub channel_id: Id,
+    pub commit: CommitSummary,
+}
