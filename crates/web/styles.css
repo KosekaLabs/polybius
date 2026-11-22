@@ -11,7 +11,13 @@
 @tailwind components;
 @tailwind utilities;
 
-/* A key number's share (server.rs, `.summary-gauge`), registered so that its ring turns smoothly to the next sample. */
+/* A message's text size, for its pictures' height: a whole number of its lines, as in the message box (`--pbx-em`). */
+@property --msg-em {
+	syntax: "<length>";
+	inherits: true;
+	initial-value: 15px;
+}
+
 /* How far the sidebar's veil is in, from 0 to 1 (its blur and its tint: .sidebar-veil), registered so that it glides. */
 @property --veil {
 	syntax: "<number>";
@@ -19,6 +25,7 @@
 	initial-value: 0;
 }
 
+/* A key number's share (server.rs, `.summary-gauge`), registered so that its ring turns smoothly to the next sample. */
 @property --share {
 	syntax: "<number>";
 	inherits: true;
@@ -2949,30 +2956,32 @@
 		height: 100%;
 	}
 
-	/* A picture in a message's text stands as its miniature, as in the message box (`prompt.css`, `.pbx-shot`): taller
-	   than a line, as tall on every picture (less on a phone), as wide as the picture is, between three quarters of
-	   its height and twice it; at the left of its line, the text wrapping around it as in a document (the message
-	   holds it: `.message-body`). */
+	/* A picture in a message's text stands exactly as the message box showed it (`prompt.css`, `.pbx-shot`): as tall
+	   on every picture, its margins included, as a whole number of the text's lines (four, three on a phone), so the
+	   text beside it and under it keeps to its lines; as wide as the picture is; at the left of its line, the text
+	   wrapping around it as in a document (the message holds it: `.message-body`). (The message's line is 1.625 of its
+	   text's size, Tailwind's `leading-relaxed`, `--msg-em`; the margins, 0.45 of it, as in the box.) */
 	.message-body {
+		--msg-em: 1em;
+		--shot: calc(var(--msg-em) * (1.625 * 4 - 0.45));
 		display: flow-root;
 	}
 
+	@media (max-width: 640px) {
+		.message-body {
+			--shot: calc(var(--msg-em) * (1.625 * 3 - 0.45));
+		}
+	}
+
 	a.file-chip[data-image] {
-		--shot: 96px;
 		float: left;
-		height: var(--shot);
-		margin: 0.15em 0.6em 0.3em 0;
+		height: var(--shot, 96px);
+		margin: calc(var(--msg-em) * 0.15) 0.6em calc(var(--msg-em) * 0.3) 0;
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
 		line-height: normal;
 		vertical-align: bottom;
-	}
-
-	@media (max-width: 640px) {
-		a.file-chip[data-image] {
-			--shot: 72px;
-		}
 	}
 
 	/* A picture keeps its own shape, never cut: as tall as every picture, as wide as its shape makes it (one wider than
@@ -5393,8 +5402,10 @@
 		opacity: 0;
 	}
 
+	/* (Inherited, never `visible`: a part made visible shows even inside a view kept hidden, and the server's cards
+	   then stood over the conversation, on no background, once the Server view had been left on its settings.) */
 	.server-view.settings .server-settings-layer {
-		visibility: visible;
+		visibility: inherit;
 		opacity: 1;
 	}
 
@@ -5607,6 +5618,12 @@
 	.terminal-tabs-blur.end {
 		right: 0;
 		animation-name: tabs-to-come;
+	}
+
+	/* (Their animation makes them visible, which would show them over the next view while the Server view is kept
+	   hidden.) */
+	.view-layer.away .terminal-tabs-blur {
+		animation: none;
 	}
 
 	.terminal-tabs-blur .fog-tint {

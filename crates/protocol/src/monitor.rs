@@ -1,5 +1,5 @@
 //! The server's resources, as its monitor reads them from the system (`GET /api/monitor`, and live, one sample after
-//! another, on `GET /api/monitor/live`): for the admin, and the parties the admin lets watch the server. Sizes are in
+//! another, on `GET /api/monitor/live`): for the admins alone. Sizes are in
 //! bytes, rates in bytes per second, shares in percent (0 to 100), temperatures in degrees Celsius, power in watts.
 
 use serde::{Deserialize, Serialize};
@@ -8,13 +8,6 @@ use crate::Timestamp;
 
 /// How far back the history the monitor keeps reaches, in milliseconds.
 pub const HISTORY_MS: i64 = 10 * 60_000;
-
-/// What `PUT /api/monitor/grants/{id}` takes: whether that party may watch the server (the admin only decides; the
-/// admin always may).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MonitorGrant {
-    pub may_monitor: bool,
-}
 
 /// What the monitor says. On its live connection: first `Start`, then a `Sample` each time one is taken (every two
 /// seconds while someone watches).

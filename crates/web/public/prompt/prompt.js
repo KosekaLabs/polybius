@@ -1315,8 +1315,6 @@ function mount(host, options) {
 	// (The rest of the word Polybius's keyboard suggests, after the caret, in the "suggestions" preview: keyboard.js.)
 	const ghost = element("div", "pbx-ghost")
 	ghost.setAttribute("aria-hidden", "true")
-	// Where a file being moved would go, as a caret of its own (`move`).
-	const dropMark = element("div", "pbx-drop")
 	// Attach and record, side by side (in the bubble look, record at the end, in the send button's place while there is
 	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes the record button's place,
 	// beside attach, and the send button shows (the recording is something to send).
@@ -1341,7 +1339,7 @@ function mount(host, options) {
 	sendBar.append(element("span", "pbx-sendbar-line"))
 
 	placeholder.textContent = placeholderText
-	for (const decoration of [placeholder, bandTop, bandBottom, caret, dropMark]) decoration.setAttribute("aria-hidden", "true")
+	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
 	recording.type = "button"
 	recording.hidden = true
 	recording.append(recordingGlyph, recordingTime)
@@ -1373,7 +1371,6 @@ function mount(host, options) {
 		bandBottom,
 		caret,
 		ghost,
-		dropMark,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,
@@ -2838,16 +2835,18 @@ function mount(host, options) {
 
 	// A file in the text (a picture, a voice message, any other) moves as a picture in a document does: with a mouse,
 	// pressed and dragged past `MOVE_SLOP` pixels; with a finger, held still for `MOVE_HOLD` ms, then dragged (a finger
-	// that moves first scrolls, and a short tap stays a tap). Lifted, a copy of it follows the pointer, frame by frame,
-	// where it stands faded, and a caret of its own (`dropMark`) shows where it would go; the text stays as it is until
-	// it is let go there, as one step to undo (nothing is laid out again while it moves, so it never lags behind the
-	// pointer). Escape (or a pointer the browser takes back) puts it back. A voice message's bars are pressed to seek,
-	// never to move it; a recording stays where it records. Near the text's top or bottom edge (`MOVE_EDGE`), the text
-	// scrolls.
+	// that moves first scrolls, and a short tap stays a tap). Lifted, a copy of it follows the pointer, frame by frame
+	// (by its transform alone, so it never lags behind), while the file itself, faded, goes live to where it would land:
+	// the text flows around it there as the pointer moves, once a frame at most, as it will stand once let go (the same
+	// node, so a picture is not drawn again and a voice message keeps playing). Once it moved, it moves again only once
+	// the pointer has gone `MOVE_SLOP` pixels further, so the text laid out anew under a still pointer never sends it back
+	// and forth. Let go, it stays there, as one step to undo, and only then is the change said. Escape (or a pointer the
+	// browser takes back) puts it back where it was. A voice message's bars are pressed to seek, never to move it; a
+	// recording stays where it records. Near the text's top or bottom edge (`MOVE_EDGE`), the text scrolls.
 	const MOVE_SLOP = 6
 	const MOVE_HOLD = 350
 	const MOVE_EDGE = 28
-	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, to, ghost, frame}
+	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, placedAt: {x, y}, ghost, frame}
 	let move = null
 	let pan = null // a finger that moved off a file before its hold: it scrolls the text, {y, top}
 	let movedAt = -Infinity // when a move ended: the click its lift brings does nothing
@@ -2861,7 +2860,7 @@ function mount(host, options) {
 
 	function beginMove(chip, pointer, x, y, byTouch) {
 		endMove(false)
-		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null, last: {x, y}, to: null, ghost: null, frame: 0}
+		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null, last: {x, y}, placedAt: null, ghost: null, frame: 0}
 		if (byTouch) move.timer = setTimeout(liftMove, MOVE_HOLD)
 	}
 
@@ -2933,32 +2932,17 @@ function mount(host, options) {
 		}
 	}
 
-	// Where the file being moved would go for where the pointer is now (`move.to`: an offset of the text as it is, or
-	// null where it stays), shown by its caret. Outside the text, it keeps the last place it was over.
-	function aimMove() {
+	// The file being moved goes live to where it would land for where the pointer is now, the text flowing around it
+	// there (`placeMoved`); over itself, right beside itself, or outside the text, it stays. Within `MOVE_SLOP` pixels
+	// of where the pointer was when it last moved it stays too (unless `settle`, at the lift's end).
+	function aimMove(settle) {
 		if (!move?.lifted) return
-		const target = moveTarget(move.last.x, move.last.y)
-		if (target === null) return
-		move.to = target.to
-		showDrop(target.state)
-	}
-
-	function showDrop(state) {
-		const to = move?.to
-		if (to === null || to === undefined) {
-			dropMark.removeAttribute("data-shown")
-			return
-		}
-		const spot = caretSpot(state, to)
-		const view = editor.getBoundingClientRect()
-		if (view.height > 0 && (spot.top < view.top - 1 || spot.top + spot.height > view.bottom + 1)) {
-			dropMark.removeAttribute("data-shown")
-			return
-		}
-		const box = root.getBoundingClientRect()
-		dropMark.style.transform = `translate(${spot.x - box.left - 1}px, ${spot.top - box.top}px)`
-		dropMark.style.height = `${spot.height}px`
-		dropMark.setAttribute("data-shown", "")
+		const {x, y} = move.last
+		if (!settle && move.placedAt && Math.hypot(x - move.placedAt.x, y - move.placedAt.y) <= MOVE_SLOP) return
+		const target = moveTarget(x, y)
+		if (target === null || target.to === null) return
+		placeMoved(target.to)
+		move.placedAt = {x, y}
 	}
 
 	// Where the file being moved would go for a point of the screen: `{to, state}`, `to` an offset of the text as it
@@ -3001,18 +2985,21 @@ function mount(host, options) {
 		render(true, remembered)
 	}
 
-	// Ends the move: the file goes where its caret shows (`keep`), or stays where it was.
+	// Ends the move: the file stays where it went (`keep`), or goes back where it was.
 	function endMove(keep) {
 		if (!move) return
 		clearTimeout(move.timer)
 		if (move.frame) cancelAnimationFrame(move.frame)
 		const ended = move
-		if (keep && ended.lifted) {
-			aimMove()
-			if (ended.to !== null) placeMoved(ended.to)
+		if (ended.lifted) {
+			if (keep) aimMove(true)
+			else {
+				model = {text: ended.start.text, files: ended.start.files.slice()}
+				remembered = ended.before
+				render(true, ended.before)
+			}
 		}
 		move = null
-		dropMark.removeAttribute("data-shown")
 		ended.ghost?.remove()
 		if (!ended.lifted) return
 		movedAt = Date.now()
