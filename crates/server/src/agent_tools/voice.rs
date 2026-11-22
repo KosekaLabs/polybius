@@ -28,7 +28,7 @@ pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Va
         return Err("This server transcribes by a command of its own: Polybius cannot run it again.".into());
     }
     if !crate::transcribe::on(state).await {
-        return Err("Transcription is off on this server (Settings → Transcription).".into());
+        return Err("Transcription is off on this server (Server → Settings → Transcription).".into());
     }
     let model = crate::transcribe::MODEL;
     let mut heard = Vec::new();

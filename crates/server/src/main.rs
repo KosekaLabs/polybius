@@ -69,6 +69,7 @@ mod resident;
 mod rollover;
 mod running;
 mod screentime;
+mod search;
 mod secrets;
 mod selftest;
 mod server_read;
@@ -348,6 +349,7 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/mirror/publish", post(mirror::publish_by_hand))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
+        .route("/search", get(search::search))
         .route("/channels/{id}/repository/tree", get(repos::tree))
         .route("/channels/{id}/repository/blob", get(repos::blob))
         .route(

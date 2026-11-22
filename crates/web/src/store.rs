@@ -50,6 +50,8 @@ pub enum Screen {
     Settings,
     /// The server: its resources live, and the admin's terminals (`server.rs`).
     Server,
+    /// Searching the workspace (`search.rs`).
+    Search,
 }
 
 /// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
@@ -308,6 +310,8 @@ pub struct Store {
     pub online: Signal<bool>,
     /// When the live connection was last known to be up (its opening, or its end): none until it first opens.
     pub last_contact: Signal<Option<f64>>,
+    /// Whether the device itself has a network, as the browser says (`online` and `offline` events: `server.rs`).
+    pub device_online: Signal<bool>,
     /// A problem to show the person, until they dismiss it.
     pub notice: Signal<Option<String>>,
     /// The sidebar, on a phone: shown over the conversation, or hidden.
@@ -442,6 +446,9 @@ impl Store {
             unread: create_memo(move || standing.with(crate::reads::Standing::unread)),
             online: create_signal(false),
             last_contact: create_signal(None),
+            device_online: create_signal(
+                web_sys::window().is_none_or(|w| w.navigator().on_line()),
+            ),
             notice: create_signal(None),
             sidebar_open: create_signal(false),
             pane: create_signal(Pane::Chat),

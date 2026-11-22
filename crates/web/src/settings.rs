@@ -1,8 +1,9 @@
-//! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admins and those
-//! an admin lets update), how the commits made for one are made (`commits.rs`), password, the appearance on this device
-//! (theme, mode, top of the screen), the keyboard on a phone (`keyboard.rs`), one's devices (`devices.rs`), the
-//! workspace (for its heads: its name, invites, its agents and people, its archived channels, the agent), the server
-//! (for its admins: who is an admin, its backups, its build folders (`builds.rs`) and its address), and signing out.
+//! The settings: one's profile (picture, name, username, GitHub account), how the commits made for one are made
+//! (`commits.rs`), password, the appearance on this device (theme, mode, top of the screen), the keyboard on a phone
+//! (`keyboard.rs`), one's devices (`devices.rs`), the workspace (for its heads: its name, invites, its agents and people,
+//! its archived channels, the agent), and signing out. The server's own settings (Polybius's updates, who is an admin,
+//! its backups, its build folders, its address…) are made here too (`server_section`) but shown in the Server view, for
+//! whoever may change them (Amon, 2026-11-22).
 //! Each card shows to whoever may use it, by the rules the server checks (`access`). Polybius never asks for an email
 //! address, only the address on one's commits, which it suggests.
 
@@ -1342,7 +1343,7 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-const SERVER_ACTS: [Act; 11] = [
+pub(crate) const SERVER_ACTS: [Act; 11] = [
     Act::Update,
     Act::CreateWorkspace,
     Act::ManageProviders,
@@ -1358,7 +1359,7 @@ const SERVER_ACTS: [Act; 11] = [
 
 /// The server's part of the settings, its title over the cards one may use (`powers`: whether one may do each of
 /// `SERVER_ACTS`); nothing if none.
-fn server_section(store: Store, powers: &[bool]) -> View {
+pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
     let may = |act: Act| SERVER_ACTS.iter().position(|a| *a == act).is_some_and(|i| powers.get(i) == Some(&true));
     if !powers.iter().any(|on| *on) {
         return view! {};
@@ -1380,10 +1381,12 @@ fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::SetAddress), &|| address_card(store)),
         shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
     ];
-    view! {
-        h2(class="settings-group") { (tr("Server")) }
-        (cards)
-    }
+    view! { (cards) }
+}
+
+/// Whether the person may do something in the server's settings (shown in the Server view, `server.rs`).
+pub(crate) fn has_server_settings(store: Store) -> bool {
+    SERVER_ACTS.iter().any(|act| store.may(*act))
 }
 
 #[component]
@@ -1440,9 +1443,8 @@ pub fn Settings() -> View {
             view! {}
         }
     };
-    // The page in two: one's own settings, with the workspace's by one's role (its heads'); then the server's (its
-    // admins', and the updates for those an admin lets update), which appear as soon as one is granted them, and go as
-    // soon as one no longer is. A channel's own settings are in its dialog.
+    // One's own settings, then the workspace's by one's role (its heads'). The server's are in the Server view; a
+    // channel's own settings are in its dialog.
     let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SeeParties, Act::SeeArchived].iter().any(|act| may(*act)) {
         view! { h2(class="settings-group") { (tr("Workspace")) } }
     } else {
@@ -1454,12 +1456,6 @@ pub fn Settings() -> View {
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
         (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
-    };
-    // (Rebuilt only when what one may do on the server changes, not at each change of one's profile.)
-    let server_powers = create_memo(move || SERVER_ACTS.iter().map(|act| store.may(*act)).collect::<Vec<bool>>());
-    let server = move || {
-        let powers = server_powers.get_clone();
-        untrack(|| server_section(store, &powers))
     };
     // One's handle, as it reads in a message: kept current when the username changes.
     let handle = move || store.me.with(|m| m.as_ref().map(|u| format!("@{}", u.username)).unwrap_or_default());
@@ -1493,7 +1489,6 @@ pub fn Settings() -> View {
                     (notifications)
                     (password_card)
                     (space)
-                    (server)
                     section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
                         div {
                             h2(class="text-lg font-semibold tracking-tight") { (tr("Account")) }

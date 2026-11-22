@@ -2,7 +2,7 @@
 //! speech-to-text model, open weights under the MIT licence), run in Rust (candle, through `whisper`) on the server's
 //! graphics card, in 16-bit numbers. One model, in one place: no smaller one, and never the processor.
 //!
-//! - **One switch** (Settings → Transcription, the admins; or `polybius transcription on|off`). On, the rest is
+//! - **One switch** (the Server view's Settings → Transcription, the admins; or `polybius transcription on|off`). On, the rest is
 //!   automatic: the model's files (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded once from its
 //!   page on Hugging Face into the installation's `models/whisper-large-v3-turbo/`, and it is loaded onto the card
 //!   with the most memory free, where it stays (`card`). Off, it leaves the card, and voice messages arrive without a
