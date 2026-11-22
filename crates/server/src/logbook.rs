@@ -424,6 +424,7 @@ struct Section {
 /// The dated sections of a former `Log.md` (`written`: who wrote each line, and when).
 fn sections(text: &str, written: &HashMap<usize, (String, i64)>) -> Vec<Section> {
     let mut found: Vec<Section> = Vec::new();
+    let mut bodies: Vec<String> = Vec::new();
     let mut last_at = i64::MIN;
     for (index, line) in text.lines().enumerate() {
         if let Some((day, clock, title)) = dated(line) {
@@ -440,15 +441,21 @@ fn sections(text: &str, written: &HashMap<usize, (String, i64)>) -> Vec<Section>
             let at = if day_of(last_at.max(0)) == day && at <= last_at { last_at + 1000 } else { at };
             last_at = at;
             let who = author.map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Log.md".into());
-            let text = if title.is_empty() { String::new() } else { format!("**{title}**\n\n") };
-            found.push(Section { at, who, text });
-        } else if let Some(section) = found.last_mut() {
-            section.text.push_str(line);
-            section.text.push('\n');
+            // (Its title for now; its body, trimmed, follows once read.)
+            found.push(Section { at, who, text: title.to_owned() });
+            bodies.push(String::new());
+        } else if let Some(body) = bodies.last_mut() {
+            body.push_str(line);
+            body.push('\n');
         }
     }
-    for section in &mut found {
-        section.text = section.text.trim().to_owned();
+    for (section, body) in found.iter_mut().zip(bodies) {
+        let body = body.trim();
+        section.text = match (section.text.is_empty(), body.is_empty()) {
+            (true, _) => body.to_owned(),
+            (false, true) => format!("**{}**", section.text),
+            (false, false) => format!("**{}**\n\n{body}", section.text),
+        };
     }
     found
 }

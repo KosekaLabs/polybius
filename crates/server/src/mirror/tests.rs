@@ -17,6 +17,11 @@ async fn workspace(name: &str) -> (AppState, PathBuf, Vec<User>, Channel, String
         .await
         .unwrap();
     crate::repos::establish(&state, 1).await.unwrap();
+    // (Without the first commit a new repository is given, its default .gitignore: these tests make their own history.)
+    let repo = state.git.path_of(1);
+    for branch in run(&repo, &["for-each-ref", "--format=%(refname)", "refs/heads"]).lines() {
+        run(&repo, &["update-ref", "-d", branch]);
+    }
     let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
     let host = host_of(&state.public_origin);
     (state, data, users, channel, host)

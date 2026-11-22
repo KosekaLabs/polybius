@@ -2217,6 +2217,11 @@ pub(crate) mod tests {
     #[test]
     fn the_tools_are_listed() {
         let listed = listing(false, Offered::Workspace);
+        // (A tool's required arguments, found by its name.)
+        let required = |listed: &Value, name: &str| -> Value {
+            let tools = listed["tools"].as_array().unwrap();
+            tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]["required"].clone()
+        };
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -2272,18 +2277,18 @@ pub(crate) mod tests {
                 "browser_share"
             ]
         );
-        assert_eq!(listed["tools"][24]["inputSchema"]["required"], json!(["message"]));
-        assert_eq!(listed["tools"][15]["inputSchema"]["required"], json!(["party"]));
-        assert_eq!(listed["tools"][16]["inputSchema"]["required"], json!(["party"]));
+        assert_eq!(required(&listed, "edits"), json!(["message"]));
+        assert_eq!(required(&listed, "profile"), json!(["party"]));
+        assert_eq!(required(&listed, "may"), json!(["party"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[48..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[49..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[51..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[52..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -2302,19 +2307,19 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][50]["inputSchema"]["required"], json!(["command"]));
-        assert_eq!(listed["tools"][31]["inputSchema"]["required"], json!(["command", "for"]));
-        assert_eq!(listed["tools"][33]["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(required(&with, "server_run"), json!(["command"]));
+        assert_eq!(required(&listed, "job"), json!(["command", "for"]));
+        assert_eq!(required(&listed, "watch"), json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
-        assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to", "path"]));
-        assert_eq!(listed["tools"][7]["inputSchema"]["required"], json!(["to"]));
-        assert_eq!(listed["tools"][4]["inputSchema"]["required"], json!(["to", "text"]));
-        assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
-        assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["text"]));
-        assert_eq!(listed["tools"][24]["inputSchema"]["required"], json!(["message"]));
-        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["message", "text"]));
-        assert_eq!(listed["tools"][28]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(required(&listed, "attach"), json!(["to", "path"]));
+        assert_eq!(required(&listed, "send"), json!(["to"]));
+        assert_eq!(required(&listed, "post"), json!(["to", "text"]));
+        assert_eq!(required(&listed, "read"), json!(["from"]));
+        assert_eq!(required(&listed, "search"), json!(["text"]));
+        assert_eq!(required(&listed, "edits"), json!(["message"]));
+        assert_eq!(required(&listed, "edit"), json!(["message", "text"]));
+        assert_eq!(required(&listed, "delete"), json!(["message"]));
         let (name, config) = server_with(false, Offered::Workspace);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
@@ -2799,8 +2804,10 @@ pub(crate) mod tests {
         crate::logbook::write_workspace(&state, started).await;
         let read =
             async |asker: usize, arguments: Value| call(&state, &caller(&users, asker), &calls, "logs", &arguments).await;
+        // (Leaving out the one the workspace wrote as it opened, "Started (its version).".)
         let texts = |got: &Value| -> Vec<String> {
-            got["entries"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap().to_owned()).collect()
+            let all = got["entries"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap().to_owned());
+            all.filter(|text| !text.starts_with("Started (")).collect()
         };
         // Ada, with a terminal on the server, reads all of the workspace's; Bo only what is about where Bo is.
         let all = read(0, json!({})).await.unwrap();

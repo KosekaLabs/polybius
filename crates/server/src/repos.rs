@@ -2052,7 +2052,8 @@ mod tests {
         let (state, _) = workspace("new", |_| {}).await;
         assert_eq!(default_branch(&state.db).await, "main");
         let id = channel(&state, "design").await;
-        assert_eq!(head_and_branches(&state.git.path_of(id)), ("main".to_owned(), Vec::new()));
+        // (Its first commit, the default .gitignore, on main.)
+        assert_eq!(head_and_branches(&state.git.path_of(id)), ("main".to_owned(), vec!["main".to_owned()]));
         // The admin chooses another for the repositories to come; those made keep theirs.
         crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some("trunk")).await.unwrap();
         let next = channel(&state, "engine").await;
@@ -2103,7 +2104,8 @@ mod tests {
         std::fs::write(tree.join("Notes.md"), "notes").unwrap();
         git_in(&tree, &["add", "Notes.md"], &[]);
         git_in(&tree, &["commit", "--quiet", "-m", "notes"], &me);
-        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"], &[]);
+        // (In place of its first commit, the default .gitignore.)
+        git_in(&tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "dev"], &[]);
         import_local(&state, notes, &one, &ada).await.unwrap();
         assert_eq!(head_and_branches(&repo), ("main".to_owned(), vec!["feature".to_owned(), "main".to_owned()]));
         let files = git_in(&repo, &["ls-tree", "--name-only", "main"], &[]);
@@ -2114,7 +2116,7 @@ mod tests {
         let both = project("both", &["dev"]);
         let other = channel(&state, "other").await;
         let repo = state.git.path_of(other);
-        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"], &[]);
+        git_in(&tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "dev"], &[]);
         import_local(&state, other, &both, &ada).await.unwrap();
         assert_eq!(head_and_branches(&repo), ("main".to_owned(), vec!["dev".to_owned(), "main".to_owned()]));
         assert_eq!(git_in(&repo, &["show", "dev:dev.txt"], &[]), "dev");
