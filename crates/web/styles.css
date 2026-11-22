@@ -6993,9 +6993,10 @@
 		transition: transform var(--keyboard-slide) var(--keyboard-curve);
 	}
 
+	/* (Its name stands well clear of its picture: 14px.) */
 	.quick-search-row {
 		width: 100%;
-		gap: var(--space-1-2);
+		gap: calc(var(--space) * 1.4);
 		color: rgb(var(--text));
 	}
 
