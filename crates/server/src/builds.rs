@@ -2,8 +2,8 @@
 //! target folder, and never takes away what an older build left there. Only the folders Polybius itself builds in,
 //! each a Cargo target folder (it has Cargo's `.rustc_info.json`, or its `CACHEDIR.TAG`), are cleaned: the agent's
 //! build caches (`Layout::targets`, one for each copy, which its sessions share), each shared copy's own `target`
-//! (where the agent builds outside a session), and the folder updates build Polybius in (`Layout::build`, only when
-//! Polybius made it, and only its `target` inside it). Never anything else: never a project's own files, nor anyone's
+//! (where the agent builds outside a session), the folder updates build Polybius in (`Layout::build`, only when
+//! Polybius made it, and only its `target` inside it), and the previews' own target beside it (see `previews`). Never anything else: never a project's own files, nor anyone's
 //! caches.
 //!
 //! Whole pieces go, never single files (which could leave Cargo's fingerprints saying something is built that is not);
@@ -176,7 +176,7 @@ fn is_cargo_target(folder: &Path) -> bool {
 }
 
 /// The build folders Polybius builds in itself, each a Cargo target folder on disk now: the agent's build caches, each
-/// shared copy's own, then the updates'.
+/// shared copy's own, then the updates' and the previews'.
 pub(crate) fn folders(layout: &Layout) -> Vec<Folder> {
     let mut found: Vec<Folder> = layout
         .copy_build_folders()
@@ -186,6 +186,9 @@ pub(crate) fn folders(layout: &Layout) -> Vec<Folder> {
         .collect();
     if let Some(path) = crate::deploy::update_target(layout).filter(|t| real_folder(t)) {
         found.push(Folder { name: "updates".into(), path, updates: true });
+    }
+    if let Some(path) = crate::deploy::previews_target(layout).filter(|t| real_folder(t)) {
+        found.push(Folder { name: "previews".into(), path, updates: false });
     }
     found.retain(|f| is_cargo_target(&f.path));
     found

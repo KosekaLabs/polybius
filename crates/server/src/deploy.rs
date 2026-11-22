@@ -418,6 +418,15 @@ pub(crate) fn update_target(layout: &Layout) -> Option<PathBuf> {
     (build.join(".git").join(MARK).is_file() && target.starts_with(&build) && target != build).then_some(target)
 }
 
+/// The Cargo target previews build in (see `previews`): their build folder's own `target`, beside the updates' build
+/// folder, once Polybius made that folder. Never the updates' target: two checkouts building in one target are taken by
+/// Cargo for the same crates, and what one built could be taken for the other's (a preview built against the protocol
+/// of the last update, or an update against a preview's).
+pub(crate) fn previews_target(layout: &Layout) -> Option<PathBuf> {
+    let build = beside(&layout.build()?, "-previews");
+    build.join(".git").join(MARK).is_file().then(|| build.join("target"))
+}
+
 /// Whether an update (or a rollback) is under way.
 pub(crate) fn under_way() -> bool {
     RUNNING.try_lock().is_err()
