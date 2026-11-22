@@ -6927,7 +6927,7 @@
 		pointer-events: none;
 	}
 
-	/* Where one is, at rest: whole, a touch larger, with a bar beside it. Something new: whole, with a ring of the
+	/* Where one is, at rest: whole, a touch larger, with a bar beside it. Something new: whole, with a thin ring of the
 	   accent around it, a small gap away, as around an entry's picture in the sidebar (.ring-frame). */
 	.rail-item.current .rail-face {
 		transform: scale(0.5);
@@ -6951,23 +6951,17 @@
 		transition: opacity 0.2s;
 	}
 
-	/* (Around the picture at rest, 16px: 2px away, 1.5px wide; drawn by the item, unscaled, so it stays as sharp and as
-	   thin as the sidebar's. The wave hides it, as it moves the picture away.) */
-	.rail-item.unread::before {
+	/* (Drawn by the picture, at its size under the finger, so it grows and moves with it through the wave and stays
+	   until the conversation is opened: at rest (scale 0.4), 1px wide, 2px away.) */
+	.rail-item.unread .rail-face::after {
 		content: "";
 		position: absolute;
-		top: 50%;
-		left: 50%;
-		width: 23px;
-		height: 23px;
-		margin: -11.5px 0 0 -11.5px;
-		border: 1.5px solid rgb(var(--accent));
+		inset: -7.5px;
+		border: 2.5px solid rgb(var(--accent));
 		border-radius: 9999px;
 		pointer-events: none;
-		transition: opacity 0.2s;
 	}
 
-	.rail.sweeping .rail-item::before,
 	.rail.sweeping .rail-item::after {
 		opacity: 0;
 	}

@@ -457,15 +457,19 @@ fn listen(store: Store) {
 }
 
 /// Tells the server how far the person reads, as long as the conversation view lives: where the page shows the
-/// conversation's messages or a thread while it is in front of them (on a phone, not under the menu), up to the newest
-/// message there, whoever's it is. Even when it is the person's own doing (`Message::is_own`): what they typed marks
-/// them read up to it as it is posted, but what Polybius posts as theirs (an update's notice, a push from their own
-/// git, a merge) does not, and a message of someone else's before it would stay unread for ever, its ring coming back
-/// at every reload until someone else wrote. (Told only if the server does not know it already, see `known`.)
+/// conversation's messages or a thread while it is in front of them (on a phone, not under the menu, nor while a finger
+/// sweeps through the rail), up to the newest message there, whoever's it is. Even when it is the person's own doing
+/// (`Message::is_own`): what they typed marks them read up to it as it is posted, but what Polybius posts as theirs (an
+/// update's notice, a push from their own git, a merge) does not, and a message of someone else's before it would stay
+/// unread for ever, its ring coming back at every reload until someone else wrote. (Told only if the server does not
+/// know it already, see `known`.)
 pub fn follow(store: Store) {
     listen(store);
     create_effect(move || {
-        let shown = store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat && !store.sidebar_open.get();
+        let shown = store.screen.get() == Screen::Chat
+            && store.pane.get() == Pane::Chat
+            && !store.sidebar_open.get()
+            && !store.sweeping.get();
         if !store.in_front.get() || !shown {
             return;
         }
@@ -485,7 +489,10 @@ pub fn follow(store: Store) {
     // dot on their reply count), but no longer make the conversation unread once it is left. (Told after this run:
     // `want` moves the standing this follows.)
     create_effect(move || {
-        let shown = store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat && !store.sidebar_open.get();
+        let shown = store.screen.get() == Screen::Chat
+            && store.pane.get() == Pane::Chat
+            && !store.sidebar_open.get()
+            && !store.sweeping.get();
         if !store.in_front.get() || !shown {
             return;
         }

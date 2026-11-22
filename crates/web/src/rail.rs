@@ -115,7 +115,10 @@ pub fn Rail() -> View {
             let dy = stretched(distance, reach);
             let scale = REST + (1.0 - REST) * near;
             style(picture, "transform", &format!("translate({:.1}px, {dy:.1}px) scale({scale:.3})", -OUT_PX * near));
-            style(picture, "opacity", &format!("{:.2}", 0.55 + 0.45 * near.max(0.0)));
+            // (Something new stays whole, its ring with it, as the wave goes by.)
+            let new = picture.parent_element().is_some_and(|item| item.class_list().contains("unread"));
+            let opacity = if new { 1.0 } else { 0.55 + 0.45 * near.max(0.0) };
+            style(picture, "opacity", &format!("{opacity:.2}"));
             if nearest.is_none_or(|(_, d)| distance.abs() < d) {
                 nearest = Some((index, distance.abs()));
             }
@@ -196,6 +199,7 @@ pub fn Rail() -> View {
                 Sweep { items, pitch, from_y: y, from_focus: focus, picked: None, settle: None, pointer: e.pointer_id() };
             let _ = rail.class_list().add_1("sweeping");
             on.set(true);
+            store.sweeping.set(true);
             let picked = lay_out(&mut state, focus);
             if let Some(index) = picked {
                 show_label(&state, index);
@@ -251,6 +255,8 @@ pub fn Rail() -> View {
             if let Some(index) = state.picked {
                 open_entry(state.items[index].1, true);
             }
+            // Only now is the conversation let go on read (reads.rs): those the wave opened on its way stay new.
+            store.sweeping.set(false);
         }
     };
     let (end_up, end_cancel) = (end.clone(), end);
@@ -259,8 +265,11 @@ pub fn Rail() -> View {
         let current = store.current.get();
         current.is_some() && target(store, entry) == current && store.screen.get() == Screen::Chat
     };
+    // (The conversation the wave opens keeps its ring until the finger lets go on it.)
     let unread_of = move |entry: Entry| {
-        target(store, entry).is_some_and(|id| store.unread.with(|u| u.contains(&id)) && store.current.get() != Some(id))
+        target(store, entry).is_some_and(|id| {
+            store.unread.with(|u| u.contains(&id)) && (store.current.get() != Some(id) || store.sweeping.get())
+        })
     };
 
     view! {
