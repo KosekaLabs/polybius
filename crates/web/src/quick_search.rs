@@ -18,6 +18,8 @@ use crate::{
 /// How far up a finger goes from the message box before the search comes, in px, and how much more up than sideways.
 const SWIPE_PX: f64 = 64.0;
 const UPRIGHT: f64 = 1.4;
+/// How far the list is scrolled down from its top before the keyboard goes away, in px.
+const KEYBOARD_AWAY_PX: i32 = 8;
 
 /// A result: a channel, or a party.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,6 +219,24 @@ fn search(store: Store, open: Signal<bool>) -> View {
         let pull = pull.clone();
         move |_: web_sys::TouchEvent| *pull.borrow_mut() = None
     };
+    // The keyboard follows the list: scrolled down from its top, the field lets go of the focus and the keyboard goes
+    // away, leaving the list the whole height; back at its top (its first row in view), the field takes it again and the
+    // keyboard comes back. (Only while the list still has more than it shows: a list the keyboard's going lets show whole
+    // falls back to its top by itself, and would call the keyboard back at once.)
+    let last_top = Rc::new(std::cell::Cell::new(0));
+    let on_scroll = move |_: web_sys::Event| {
+        let Some(scroller) = list.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
+        let Some(input) = field.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+        let top = scroller.scroll_top();
+        let before = last_top.replace(top);
+        let focused =
+            web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element()).is_some_and(|a| a == *input.as_ref());
+        if top > before && top > KEYBOARD_AWAY_PX && focused {
+            let _ = input.blur();
+        } else if top <= 0 && before > 0 && !focused && scroller.scroll_height() > scroller.client_height() {
+            let _ = input.focus();
+        }
+    };
     // The field takes the focus once it is in the page (and the keyboard comes with it).
     on_mount(move || {
         gloo_timers::callback::Timeout::new(20, move || {
@@ -243,6 +263,7 @@ fn search(store: Store, open: Signal<bool>) -> View {
                 r#ref=list,
                 class="quick-search-results",
                 role="list",
+                on:scroll=on_scroll,
                 on:click=move |e: web_sys::MouseEvent| {
                     if e.target() == e.current_target() {
                         open.set(false);
