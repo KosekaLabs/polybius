@@ -17,6 +17,13 @@
 	initial-value: 6px;
 }
 
+/* The text's size, for the pictures' height: a whole number of its lines. */
+@property --pbx-em {
+	syntax: "<length>";
+	inherits: true;
+	initial-value: 16px;
+}
+
 .pbx {
 	/* The host's tokens, with fallbacks. */
 	--pbx-s: var(--space, 10px);
@@ -384,17 +391,19 @@
 	line-height: 0;
 }
 
-/* A picture, as a miniature standing in the line like a picture in a document: taller than a line (the line grows to
- * it), as tall on every picture (`--pbx-shot`, less on a phone's narrow box), and as wide as its own shape makes it:
- * never cut. Only a picture wider than three times its height is shown whole, smaller, within that width. Its name
- * shows in its preview. */
+/* A picture, as a miniature standing in the line like a picture in a document: as tall on every picture
+ * (`--pbx-shot`), with its margins exactly a whole number of the text's lines (four, three on a phone's narrow box), so
+ * the text beside it and under it keeps to its lines; and as wide as its own shape makes it: never cut. Only a picture
+ * wider than three times its height is shown whole, smaller, within that width. Its name shows in its preview. (The
+ * text's line is 1.5 of its size, `--pbx-em`; the margins, 0.45 of it.) */
 .pbx {
-	--pbx-shot: 96px;
+	--pbx-em: 1em;
+	--pbx-shot: calc(var(--pbx-em) * (1.5 * 4 - 0.45));
 }
 
 @media (max-width: 640px) {
 	.pbx {
-		--pbx-shot: 72px;
+		--pbx-shot: calc(var(--pbx-em) * (1.5 * 3 - 0.45));
 	}
 }
 
@@ -403,7 +412,7 @@
 .pbx-chip.pbx-shot {
 	float: left;
 	height: var(--pbx-shot);
-	margin: 0.15em 0.6em 0.3em 0;
+	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
 	padding: 0;
 	border-radius: 0.7em;
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));

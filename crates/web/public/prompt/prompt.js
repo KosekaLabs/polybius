@@ -2276,7 +2276,15 @@ function mount(host, options) {
 			const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.from === from)
 			if (item) {
 				const box = item.node.getBoundingClientRect()
-				const margin = parseFloat(getComputedStyle(item.node).marginLeft) || 0
+				const style = getComputedStyle(item.node)
+				// After a picture (standing at the left of its line, the text beside it): where what is typed next goes,
+				// right of it, on its first line, not halfway down its side.
+				if (previous === OBJECT && style.float === "left") {
+					const x = box.right + (parseFloat(style.marginRight) || 0)
+					const lineTop = box.top - (parseFloat(style.marginTop) || 0)
+					return {x, top: lineTop + lineHeight() / 2 - tall / 2, height: tall}
+				}
+				const margin = parseFloat(style.marginLeft) || 0
 				const x = previous === OBJECT ? box.right + margin / 2 : box.left - margin / 2
 				return {x, top: box.top + box.height / 2 - tall / 2, height: tall}
 			}
