@@ -17,10 +17,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{
-    Id,
-    monitor::{HISTORY_MS, Machine, MonitorFrame, MonitorGrant, Point, Sample},
-};
+use polybius_protocol::monitor::{HISTORY_MS, Machine, MonitorFrame, Point, Sample};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -371,58 +368,6 @@ impl Monitor {
             }
             MonitorFrame::Unavailable { reason } => self.status.set(Status::Unavailable(reason)),
         }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Who may watch (the settings' switches).
-
-/// Lets a party watch the server, or no longer (an admin; a head an admin let watch it, for the members and agents),
-/// and keeps the page's list current (the grants, with who made each, come as the server tells everyone).
-fn grant(store: Store, id: Id, on: bool) {
-    spawn_local(async move {
-        match api::put::<Vec<Id>>(&format!("/api/monitor/grants/{id}"), &MonitorGrant { may_monitor: on }).await {
-            Ok(ids) => store.monitors.set(ids),
-            Err(e) => store.fail(e),
-        }
-    });
-}
-
-/// A party's "May monitor the server" switch, saved at once.
-fn monitor_switch(store: Store, id: Id) -> View {
-    let on = create_selector(move || store.monitors.with(|ids| ids.contains(&id)));
-    let label = create_selector(move || {
-        store.user(id).map(|u| trf("{name} may monitor the server", &[("name", &u.display_name)])).unwrap_or_default()
-    });
-    crate::ui::switch(move || on.get(), move |may| grant(store, id, may), move || label.get_clone())
-}
-
-/// What may be done about a party's watching the server, for whoever may grant it (`Act::GrantMonitor`): an admin
-/// switches it for anyone but the admins, who always may; a head an admin let watch it switches it for the members and
-/// agents, but a grant someone else made only says so, and a head gets it from an admin.
-pub(crate) fn monitor_control(store: Store, id: Id) -> View {
-    let me = store.me_id();
-    let shown = create_selector(move || {
-        let admin = store.powers.with(|p| p.admin);
-        if admin {
-            return if store.admins.with(|a| a.contains(&id)) { 0 } else { 1 };
-        }
-        if store.role_of(id, None) == Some(polybius_protocol::Role::Head) {
-            return 2;
-        }
-        let by = store.monitor_grants.with(|all| all.iter().find(|h| h.user_id == id).map(|h| h.granted_by));
-        match by {
-            Some(by) if by != Some(me) => 3,
-            _ => 1,
-        }
-    });
-    view! {
-        (match shown.get() {
-            0 => view! { span(class="text-xs text-faint") { (tr("Always, as an admin")) } },
-            1 => monitor_switch(store, id),
-            2 => view! { span(class="text-xs text-faint") { (tr("Given by an admin")) } },
-            _ => view! { span(class="text-xs text-faint") { (tr("On, given by someone else")) } },
-        })
     }
 }
 

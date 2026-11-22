@@ -8,12 +8,10 @@
 //! (`role_in`).
 //!
 //! **Powers** are not roles and show no badge: they are what a party was granted over the server Polybius runs on.
-//! **Admin** is access to the server itself (a terminal, the updates and where they come from, backups, build folders,
-//! the address, the agent's server folders and graphics card, the agents' conduct); several people may hold it, granted
-//! from the server's command line (`polybius admin grant USER`), or in the app by an admin who types their password
-//! again. **May update** lets someone who is not an admin update Polybius. **May monitor** lets someone watch the
-//! server's resources: an admin grants it, and a head who holds it from an admin may pass it on to the workspace's
-//! members and agents (one level: it lapses when that head no longer holds it, or is no longer a head).
+//! **Admin** is access to the server itself (its view of the resources and its terminals, the updates and where they
+//! come from, backups, build folders, the address, the agent's server folders and graphics card, the agents' conduct);
+//! several people may hold it, granted only by root on the server (`sudo polybius admin grant USER`). **May update**
+//! lets someone who is not an admin update Polybius. Watching the server is an admin's alone.
 //!
 //! Every act has a scope: the installation's acts take a power, the workspace's take a head, a channel's take one of its
 //! leads or a head. An agent never holds a role above its own, nor admin; what it does for someone is checked against
@@ -36,8 +34,7 @@
 //! | `server_read.rs` reading the server: the right and its calls (each read is for an admin, unless an admin lets anyone) | `GiveAgentServerAccess` | admins |
 //! | `agents.rs` `claude_bin`, sign-in, sign-out | `SignInAgent` | admins |
 //! | `channel_data.rs` `view` (the folder's path on the server) | `SeeServerPaths` | admins |
-//! | `monitor.rs` view, live, still watching | `WatchServer` | admins, and those granted it |
-//! | `monitor.rs` `set_grant` | `GrantMonitor` | admins; heads holding it from an admin, for members and agents |
+//! | `monitor.rs` view, live, still watching | `WatchServer` | admins |
 //! | `conduct.rs` view, edit, reset (the agents' conduct, installation-wide); `cli.rs` `conduct` | `SetAgentConduct` | admins (the command line: the server's holder) |
 //! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication; `cli.rs` `mirror` | `AllowMirror` | admins (the command line: the server's holder) |
 //! | `workspaces.rs` make a workspace; `cli.rs` `workspace create` | `CreateWorkspace` | admins (the command line: the server's holder) |
@@ -120,12 +117,6 @@ pub struct Powers {
     /// May update Polybius, and roll it back (an admin always may).
     #[serde(default)]
     pub may_update: bool,
-    /// May watch the server's resources (an admin always may).
-    #[serde(default)]
-    pub may_monitor: bool,
-    /// May let the workspace's members and agents watch them too: a head who holds it from an admin, or an admin.
-    #[serde(default)]
-    pub delegates_monitor: bool,
 }
 
 /// Where a party stands: who they are, their role in the workspace and their powers.
@@ -184,7 +175,6 @@ pub enum Act {
     SignInAgent,
     SeeServerPaths,
     WatchServer,
-    GrantMonitor,
     SetAgentConduct,
     AllowMirror,
     CreateWorkspace,
@@ -231,7 +221,6 @@ impl Act {
             | SignInAgent
             | SeeServerPaths
             | WatchServer
-            | GrantMonitor
             | SetAgentConduct
             | AllowMirror
             | CreateWorkspace
@@ -260,7 +249,6 @@ impl Act {
             SignInAgent => words("sign an agent in or out"),
             SeeServerPaths => words("see where things are on the server"),
             WatchServer => words("watch the server"),
-            GrantMonitor => words("let someone watch the server"),
             SetAgentConduct => words("set the agents' conduct"),
             AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it for the first time"),
             CreateWorkspace => words("make a workspace"),
@@ -291,22 +279,18 @@ impl Act {
 }
 
 /// Whether the party standing as `standing` may do `act` (in `channel`, for a channel's act: without one, only a head
-/// may). An agent may only update Polybius or watch the server, when granted (and what it does for someone is checked
-/// against them too).
+/// may). An agent may only update Polybius, when granted (and what it does for someone is checked against them too).
 pub fn may(standing: &Standing, act: Act, channel: Option<&Channel>) -> bool {
     let powers = standing.powers;
     if standing.agent() {
         return match act {
             Act::Update => powers.may_update,
-            Act::WatchServer => powers.may_monitor,
             _ => false,
         };
     }
     match act.scope() {
         Scope::Installation => match act {
             Act::Update => powers.admin || powers.may_update,
-            Act::WatchServer => powers.admin || powers.may_monitor,
-            Act::GrantMonitor => powers.admin || (standing.head() && powers.delegates_monitor),
             _ => powers.admin,
         },
         Scope::Workspace => standing.head(),
@@ -318,8 +302,6 @@ pub fn may(standing: &Standing, act: Act, channel: Option<&Channel>) -> bool {
 pub fn refusal(act: Act) -> Words {
     let said = match act {
         Act::Update => words("Only an admin, and those an admin lets, can {what}."),
-        Act::WatchServer => words("Only an admin, and those granted it, can {what}."),
-        Act::GrantMonitor => words("Only an admin, or a head an admin let watch the server, can {what}."),
         _ => match act.scope() {
             Scope::Installation => words("Only an admin can {what}."),
             Scope::Workspace => words("Only a head can {what}."),
@@ -407,7 +389,6 @@ mod tests {
         Act::SignInAgent,
         Act::SeeServerPaths,
         Act::WatchServer,
-        Act::GrantMonitor,
         Act::SetAgentConduct,
         Act::AllowMirror,
         Act::CreateWorkspace,
@@ -450,18 +431,10 @@ mod tests {
             assert!(!may(&head, act, None), "{act:?}");
             assert!(may(&member_admin, act, None), "{act:?}");
         }
-        // Updating and watching take their own grant; a head passes watching on only once an admin let them watch.
+        // Updating takes its own grant; watching the server is an admin's alone.
         let updater = Standing::new(&party(3, Role::Member), Powers { may_update: true, ..Powers::default() });
         assert!(may(&updater, Act::Update, None) && !may(&updater, Act::ChangeUpdateSource, None));
-        assert!(!may(&updater, Act::GrantUpdate, None));
-        let watcher = Standing::new(&party(3, Role::Member), Powers { may_monitor: true, ..Powers::default() });
-        assert!(may(&watcher, Act::WatchServer, None) && !may(&watcher, Act::GrantMonitor, None));
-        let passer =
-            Standing::new(&party(1, Role::Head), Powers { may_monitor: true, delegates_monitor: true, ..Powers::default() });
-        assert!(may(&passer, Act::GrantMonitor, None) && !may(&passer, Act::UseTerminal, None));
-        // (A member never passes it on, whatever they were told.)
-        let member = Standing::new(&party(3, Role::Member), Powers { delegates_monitor: true, ..Powers::default() });
-        assert!(!may(&member, Act::GrantMonitor, None));
+        assert!(!may(&updater, Act::GrantUpdate, None) && !may(&updater, Act::WatchServer, None));
     }
 
     #[test]
@@ -503,13 +476,13 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_only_updates_or_watches_when_granted() {
+    fn an_agent_only_updates_when_granted() {
         let agent = Standing::new(
             &party(4, Role::Agent),
-            Powers { admin: true, may_update: true, may_monitor: true, delegates_monitor: true },
+            Powers { admin: true, may_update: true },
         );
         for act in INSTALLATION.into_iter().chain(WORKSPACE).chain(CHANNEL) {
-            assert_eq!(may(&agent, act, None), matches!(act, Act::Update | Act::WatchServer), "{act:?}");
+            assert_eq!(may(&agent, act, None), matches!(act, Act::Update), "{act:?}");
         }
         // Even marked a head, an agent stands as one.
         let marked = party(5, Role::Head);

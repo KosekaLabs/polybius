@@ -11,7 +11,7 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
-    MonitorHolder, PartyStatus, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Thread, User, Workspace,
+    PartyStatus, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Thread, User, Workspace,
     access::{self, Act, Standing},
 };
 use serde::{Deserialize, Serialize};
@@ -369,11 +369,7 @@ pub struct Store {
     pub live_generation: Signal<u32>,
     /// Whether the person has a terminal on the server (an admin, when the server has them on).
     pub terminal: Signal<bool>,
-    /// The parties granted to watch the server's resources (the admins always may, and are not listed).
-    pub monitors: Signal<Vec<Id>>,
-    /// Those grants, each with who made it (an admin, or a head passing it on).
-    pub monitor_grants: Signal<Vec<MonitorHolder>>,
-    /// The powers the person holds over the server (`access`): admin, may update, may watch it, may let others watch.
+    /// The powers the person holds over the server (`access`): admin, may update.
     pub powers: Signal<Powers>,
     /// The admins, as an admin is told them (empty for anyone else).
     pub admins: Signal<Vec<Id>>,
@@ -476,8 +472,6 @@ impl Store {
             live_generation: create_signal(0),
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),
-            monitors: create_signal(Vec::new()),
-            monitor_grants: create_signal(Vec::new()),
             powers: create_signal(Powers::default()),
             admins: create_signal(Vec::new()),
             statuses: create_signal(HashMap::new()),
@@ -560,7 +554,7 @@ impl Store {
         untrack(|| self.may(act))
     }
 
-    /// Whether the person may watch the server's resources: an admin, and those granted it.
+    /// Whether the person may watch the server's resources: an admin.
     pub fn may_monitor(&self) -> bool {
         self.may(Act::WatchServer)
     }
@@ -664,8 +658,6 @@ impl Store {
         }
         self.workspaces.set(workspace.workspaces);
         self.terminal.set(workspace.terminal);
-        self.monitors.set(workspace.monitors);
-        self.monitor_grants.set(workspace.monitor_grants);
         self.powers.set(workspace.powers);
         self.load_admins();
         self.server_version.set(Some(workspace.version));
@@ -1091,10 +1083,6 @@ impl Store {
             Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
             Event::UpdateAvailable { available } => self.update_available.set(available),
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
-            Event::MonitorHolders(holders) => {
-                self.monitors.set(holders.iter().map(|h| h.user_id).collect());
-                self.monitor_grants.set(holders);
-            }
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();

@@ -465,7 +465,9 @@ pub enum WritingTo {
 /// it works through: reading (a file, or a workspace tool that looks something up), editing a file, executing a command,
 /// searching (files, or its tools), browsing the web, delegating to a subagent, planning, remembering (its memory
 /// tools), writing a message (its tools that write one), regrouping (rolling over: its session ending, its context nearly full,
-/// a fresh one to follow), or anything else, working. A kind an older client does not know reads as working.
+/// a fresh one to follow), or anything else, working. Between its turns, a job of its running in the background shows
+/// too: building (a build, a check or a test suite) or running (any other command). A kind an older client does not
+/// know reads as working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolUse {
@@ -479,6 +481,8 @@ pub enum ToolUse {
     Remembering,
     Writing,
     Rolling,
+    Building,
+    Running,
     #[default]
     #[serde(other)]
     Working,
@@ -498,6 +502,8 @@ impl ToolUse {
             ToolUse::Remembering => "remembering",
             ToolUse::Writing => "writing",
             ToolUse::Rolling => "rolling",
+            ToolUse::Building => "building",
+            ToolUse::Running => "running",
             ToolUse::Working => "working",
         }
     }
@@ -1727,15 +1733,7 @@ pub struct Workspace {
     /// Whether the person has a terminal on the server: an admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
     #[serde(default)]
     pub terminal: bool,
-    /// The parties granted to watch the server's resources (the admins always may, and are not listed).
-    #[serde(default)]
-    pub monitors: Vec<Id>,
-    /// Those grants, each with who made it (an admin, or a head passing it on), so those who grant it see which they
-    /// may take back.
-    #[serde(default)]
-    pub monitor_grants: Vec<MonitorHolder>,
-    /// The powers the person holds over the server (none of them a role): admin, may update, may watch the server, may
-    /// let others watch it.
+    /// The powers the person holds over the server (none of them a role): admin, may update.
     #[serde(default)]
     pub powers: Powers,
     /// Every party's status, as it is now.
@@ -1771,14 +1769,6 @@ pub struct Workspace {
     /// The workspaces the person is in, this one among them, for the switcher.
     #[serde(default)]
     pub workspaces: Vec<WorkspaceEntry>,
-}
-
-/// A grant to watch the server's resources: to whom, and who made it (none when it is older than the record of who did).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MonitorHolder {
-    pub user_id: Id,
-    #[serde(default)]
-    pub granted_by: Option<Id>,
 }
 
 /// What `PUT /api/parties/{user_id}/head` takes (a head): whether that person is a head of the workspace.
@@ -1885,10 +1875,8 @@ pub enum Event {
     UpdateUnderWay,
     /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
     ChannelOrder(ChannelOrder),
-    /// Someone was let watch the server's resources, or no longer: the grants now (the admins always may).
-    MonitorHolders(Vec<MonitorHolder>),
-    /// The powers of the one told changed (sent to them alone): they were made an admin, or let update or watch the
-    /// server, or no longer.
+    /// The powers of the one told changed (sent to them alone): they were made an admin, or let update Polybius, or
+    /// no longer.
     PowersChanged(Powers),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
