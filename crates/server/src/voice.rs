@@ -38,14 +38,16 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
             }
             _ => None,
         };
-        let transcript = if let Some(heard) = heard_live {
-            match heard {
-                Ok(text) => text,
-                Err(problem) => {
-                    tracing::warn!("The transcription of {id} failed: {problem}");
-                    String::new()
-                }
+        // (What was heard live, unless it went amiss: then the voice message is transcribed whole.)
+        let heard_live = match heard_live {
+            Some(Err(problem)) => {
+                tracing::warn!("The live transcription of {id} failed ({problem}): it is transcribed whole");
+                None
             }
+            heard => heard,
+        };
+        let transcript = if let Some(Ok(text)) = heard_live {
+            text
         } else if crate::transcribe::by_command() {
             by_command(id, &path).await
         } else if crate::transcribe::on(&state).await {

@@ -328,10 +328,11 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
         return None;
     }
     let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None, language: entry.language };
-    let rest = super::part(state, ask, false).await.and_then(|heard| heard.ok_or_else(|| "nothing heard".to_owned()));
+    // (A rest with no speech in it, a silence at the end, leaves the parts as they are.)
+    let rest = super::part(state, ask, false).await;
     Some(rest.map(|rest| {
         let mut texts = entry.texts;
-        if !rest.text.is_empty() {
+        if let Some(rest) = rest.filter(|rest| !rest.text.is_empty()) {
             texts.push(rest.text);
         }
         texts.join(" ")
