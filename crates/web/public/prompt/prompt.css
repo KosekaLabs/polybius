@@ -392,18 +392,19 @@
 }
 
 /* A picture, as a miniature standing in the line like a picture in a document: as tall on every picture
- * (`--pbx-shot`), with its margins exactly a whole number of the text's lines (four, three on a phone's narrow box), so
- * the text beside it and under it keeps to its lines; and as wide as its own shape makes it: never cut. Only a picture
- * wider than three times its height is shown whole, smaller, within that width. Its name shows in its preview. (The
- * text's line is 1.5 of its size, `--pbx-em`; the margins, 0.45 of it.) */
+ * (`--pbx-shot`), with its margins exactly a whole number of the text's lines (eight, five on a phone's narrow box), so
+ * the text beside it and under it keeps to its lines; as wide as its own shape makes it, at most half the text's width:
+ * never cut (one wider than that shown whole, smaller, within it). Its name shows in its preview. (The text's line is
+ * 1.5 of its size, `--pbx-em`; the margins, 0.45 of it.) A sent message lays it out the same way (Polybius's
+ * `a.file-chip[data-image]`). */
 .pbx {
 	--pbx-em: 1em;
-	--pbx-shot: calc(var(--pbx-em) * (1.5 * 4 - 0.45));
+	--pbx-shot: calc(var(--pbx-em) * (1.5 * 8 - 0.45));
 }
 
 @media (max-width: 640px) {
 	.pbx {
-		--pbx-shot: calc(var(--pbx-em) * (1.5 * 3 - 0.45));
+		--pbx-shot: calc(var(--pbx-em) * (1.5 * 5 - 0.45));
 	}
 }
 
@@ -411,6 +412,7 @@
    it is tall, then under it, never leaving a band of empty lines beside it. */
 .pbx-chip.pbx-shot {
 	float: left;
+	max-width: 50%;
 	height: var(--pbx-shot);
 	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
 	padding: 0;
@@ -425,16 +427,17 @@
 	display: grid;
 	place-items: center;
 	width: auto;
-	min-width: calc(var(--pbx-shot) * 0.75);
+	min-width: calc(var(--pbx-shot) * 0.5);
 	height: 100%;
 	margin: 0;
 	border-radius: 0;
 }
 
-/* (Its height given outright, not as a share of the face's: the width then follows the picture's own shape.) */
+/* (Its height given outright, not as a share of the face's: the width then follows the picture's own shape, within the
+   half of the text's width.) */
 .pbx-shot .pbx-chip-face img {
 	width: auto;
-	max-width: calc(var(--pbx-shot) * 3);
+	max-width: 100%;
 	height: var(--pbx-shot);
 	object-fit: contain;
 }
