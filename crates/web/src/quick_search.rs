@@ -1,8 +1,8 @@
-//! The quick search ("barre-icones" preview): a finger swiping up from the message box (above its send bar: from the bar
-//! and under it, a swipe up sends) brings a search field down in the conversation's header's place (the header gives
-//! way while it is open), the keyboard up, and the channels and the parties under it, narrowed as one types; a tap (or
-//! Enter, for the first) opens one. A tap beside them, a swipe down while the list is at its top, or Escape, puts it
-//! away.
+//! The quick search ("barre-icones" preview): a finger swiping up from the message box while it is empty (above its
+//! send bar: from the bar and under it, a swipe up sends) brings a search field down in the conversation's header's
+//! place (the header gives way while it is open), the keyboard up, and the channels and the parties under it, narrowed
+//! as one types; a tap (or Enter, for the first) opens one. A tap beside them, a swipe down while the list is at its
+//! top, or Escape, puts it away.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -52,13 +52,23 @@ fn pulled_down(from: (f64, f64), to: (f64, f64)) -> bool {
     dy > SWIPE_PX && dy > UPRIGHT * dx.abs()
 }
 
-/// Whether a finger put down at height `y` on `el` starts a swipe that opens the search: in the message box's zone,
-/// above its send bar (or above the box's bottom while the bar is away), never on the bar, under it (where a swipe up
-/// sends, prompt.css) nor on the keyboard.
+/// Whether a finger put down at height `y` on `el` starts a swipe that opens the search: in the message box's zone while
+/// the box is empty, above its send bar (or above the box's bottom while the bar is away), never on the bar, under it
+/// (where a swipe up sends, prompt.css) nor on the keyboard. (A box with words in it is being written in: a finger
+/// drawn up there moves through them, and never takes them away behind the search.)
 fn opens_search(el: &web_sys::Element, y: f64) -> bool {
     let within = |selector: &str| el.closest(selector).ok().flatten();
     let Some(zone) = within(".composer-zone") else { return false };
     if within(".pkb").is_some() || within(".pbx-sendbar").is_some() {
+        return false;
+    }
+    let written = zone
+        .query_selector(".pbx-editor")
+        .ok()
+        .flatten()
+        .and_then(|editor| editor.text_content())
+        .is_some_and(|text| !text.trim().is_empty());
+    if written {
         return false;
     }
     let edge_of = |selector: &str, edge: fn(&web_sys::DomRect) -> f64| {
