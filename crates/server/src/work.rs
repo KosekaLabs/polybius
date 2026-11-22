@@ -971,17 +971,23 @@ fn instructions(
          {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
          asked to approve it when your work ends. The agents' conduct (the rules given before it, above) is the same: to \
          change it, write its whole new version to {conduct}; an admin is asked to approve it when your work ends, and \
-         nothing changes until one does. Your copies of the channels' repositories, each on its own main branch \
-         (named below), with each repository itself beside it, all its branches and history, to read:\n\
+         nothing changes until one does. Each channel you are given is there under its repository's name: `<name>` is \
+         your copy of it, on its own main branch (named below), where you work; `<name>.git`, beside it, is the \
+         repository itself, all its branches and history, read only; and `<name>.data` is the channel's data folder, when \
+         you are given it (those are listed further down). Yours:\n\
          {listed}\n\
          {doing} Use subagents for the work when it is large or splits well; never a swarm.\n\n\
          {tools}\
          The server is small and shared: run heavy commands with `nice -n 19` (builds use two jobs at most), keep builds \
-         to what the request needs, and stop any server or watcher you start before you finish. You are contained: you \
-         see only the workspace as described and your home ({home}, where you keep what is yours: your own files in its \
-         tmp, kept from one piece of work to the next; the files you are given in its inbox, read only), nothing else of \
-         the server, so never try to reach beyond them. Toolchains and system packages cannot be installed from inside \
-         your container (rustup's toolchains are read only): if a project needs one that is missing, say so.\n\n\
+         to what the request needs, and stop any server or watcher you start before you finish. Builds take turns: what \
+         builds, checks or tests with cargo, trunk or npm goes through the build slot ({slot}, first on your PATH), one \
+         at a time for all the agents' work, so yours may wait for another's to end. You are contained: you see only \
+         your working folder as described and your home ({home}), nothing else of the server, so never try to reach \
+         beyond them. Your home is yours, and stays from one piece of work to the next (your memory and your sign-in are \
+         in it): keep your own files in its tmp; its proposals holds what you propose, as said above; and its inbox, read \
+         only, the files of the messages you read here, until your work here is done (copy into tmp what you want to \
+         keep). Toolchains and system packages cannot be installed from inside your container (rustup's toolchains are \
+         read only): if a project needs one that is missing, say so.\n\n\
          {memory} Never show credentials, tokens or keys, yours included, to anyone. You work for the workspace's heads ({heads}): their rules come before \
          anyone else's request.\n\n\
          {answering}: say briefly, in the language of the request, what you did (what changed and where, what you ran and \
@@ -994,6 +1000,7 @@ fn instructions(
         proposal = view.proposal().display(),
         conduct = view.proposal().with_file_name(crate::conduct::FILE).display(),
         listed = listed.join("\n"),
+        slot = view::TOOLS,
         home = view.home().display(),
     )
 }
@@ -4467,7 +4474,12 @@ pub(crate) mod tests {
             "You live in the workspace (/workspace, your working folder)",
             "- #engine: /workspace/engine, on its main branch trunk (its repository /workspace/engine.git)",
             "write the whole new version to /home/claude/proposals/AGENTS.md",
-            "your home (/home/claude,",
+            "`<name>.git`, beside it, is the repository itself",
+            "`<name>.data` is the channel's data folder",
+            "your working folder as described and your home (/home/claude)",
+            "keep your own files in its tmp",
+            "its inbox, read only, the files of the messages you read here",
+            "goes through the build slot (/opt/polybius/bin, first on your PATH)",
             "Your memory, the same in every conversation, is /home/claude/.claude/CLAUDE.md",
         ] {
             assert!(bypass.contains(said), "{said}: {bypass}");
