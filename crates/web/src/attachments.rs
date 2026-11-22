@@ -709,6 +709,77 @@ impl Pieces {
 thread_local! {
     /// The recordings stopping: kept until the recorder says it stopped (its callbacks must outlive the composer).
     static ENDING: RefCell<Vec<Rc<Recording>>> = const { RefCell::new(Vec::new()) };
+    /// The microphone opened ahead (`warm_microphone`): its asking, and which opening it is.
+    static WARM: RefCell<Option<(js_sys::Promise, u32)>> = const { RefCell::new(None) };
+    /// Which opening ahead is the latest: an older one's release does nothing.
+    static WARM_COUNT: Cell<u32> = const { Cell::new(0) };
+    /// Whether the page may open the microphone without asking the person (it did, or the browser says so).
+    static GRANTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How long the microphone opened ahead waits for its recording, in milliseconds, before it is closed again.
+const WARM_MS: u32 = 1_500;
+
+/// The record key's first tap (`record_key`): the microphone opens now, so that the second, a moment later, records
+/// from the first word, rather than from once the device woke up (a few hundred milliseconds, the words said meanwhile
+/// lost). Only where the microphone is granted already (it never asks from a tap), and closed again unless a recording
+/// takes it within `WARM_MS`.
+pub fn warm_microphone() {
+    if !GRANTED.get() || WARM.with_borrow(Option::is_some) {
+        return;
+    }
+    let Some(devices) = web_sys::window().and_then(|w| w.navigator().media_devices().ok()) else { return };
+    let constraints = web_sys::MediaStreamConstraints::new();
+    constraints.set_audio(&JsValue::TRUE);
+    let Ok(asked) = devices.get_user_media_with_constraints(&constraints) else { return };
+    let count = WARM_COUNT.get().wrapping_add(1);
+    WARM_COUNT.set(count);
+    WARM.set(Some((asked, count)));
+    spawn_local(async move {
+        gloo_timers::future::TimeoutFuture::new(WARM_MS).await;
+        let unused = WARM.with_borrow_mut(|warm| match warm {
+            Some((_, latest)) if *latest == count => warm.take(),
+            _ => None,
+        });
+        if let Some((asked, _)) = unused
+            && let Ok(stream) = JsFuture::from(asked).await.and_then(|s| s.dyn_into::<web_sys::MediaStream>())
+        {
+            close_stream(&stream);
+        }
+    });
+}
+
+/// Learns whether the browser lets the page open the microphone without asking (where it says: the Permissions API).
+pub fn learn_microphone_granted() {
+    let Some(window) = web_sys::window() else { return };
+    let Ok(permissions) = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("permissions")) else { return };
+    let Ok(query) = js_sys::Reflect::get(&permissions, &JsValue::from_str("query")) else { return };
+    let Ok(query) = query.dyn_into::<js_sys::Function>() else { return };
+    let asked = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&asked, &JsValue::from_str("name"), &JsValue::from_str("microphone"));
+    let Ok(answer) = query.call1(&permissions, &asked) else { return };
+    let Ok(answer) = answer.dyn_into::<js_sys::Promise>() else { return };
+    spawn_local(async move {
+        let Ok(status) = JsFuture::from(answer).await else { return };
+        let state = js_sys::Reflect::get(&status, &JsValue::from_str("state")).ok().and_then(|s| s.as_string());
+        if state.as_deref() == Some("granted") {
+            GRANTED.set(true);
+        }
+    });
+}
+
+/// The microphone opened ahead, if it was: taken by the recording starting.
+fn take_warm() -> Option<js_sys::Promise> {
+    WARM.take().map(|(asked, _)| asked)
+}
+
+/// Closes a stream's tracks (the microphone's light goes out once none is open).
+fn close_stream(stream: &web_sys::MediaStream) {
+    for track in stream.get_tracks().iter() {
+        if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
+            track.stop();
+        }
+    }
 }
 
 /// The type the browser records in, known once recording started (Chrome reports none before), else the recorded
@@ -902,10 +973,22 @@ impl Recorder {
         // (The audio session made one that records first: once a voice message has played, Safari's refuses it.)
         crate::player::microphone(true);
         let asked = async {
+            // (Opened ahead by the record key's first tap, if it was and is still open: it records from the first word.)
+            if let Some(warm) = take_warm()
+                && let Ok(stream) = JsFuture::from(warm).await.and_then(|s| s.dyn_into::<web_sys::MediaStream>())
+            {
+                if stream.active() {
+                    return Ok(stream);
+                }
+                close_stream(&stream);
+            }
             JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?.dyn_into::<web_sys::MediaStream>()
         };
         let stream: web_sys::MediaStream = match asked.await {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                GRANTED.set(true);
+                stream
+            }
             Err(e) => {
                 crate::player::microphone(false);
                 return Err(e);
