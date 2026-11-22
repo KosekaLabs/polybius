@@ -944,9 +944,10 @@
 	visibility: hidden;
 }
 
+/* (Inherited, never `visible`: the box's view may be kept hidden, and a band made visible would show over the next.) */
 .pbx[data-more-above] .pbx-band-top,
 .pbx[data-more-below] .pbx-band-bottom {
-	visibility: visible;
+	visibility: inherit;
 }
 
 .pbx-band-top {
