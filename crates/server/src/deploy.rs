@@ -1653,7 +1653,7 @@ pub(crate) mod tests {
         // The agent is at work in a conversation, with a task in the background.
         let place = crate::jobs::Seat::new((9111, None), 7);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        resident::spawn_with(place, 7, fake_claude("restart"), resident::tests::data(), sender, QUICK).unwrap();
+        resident::spawn_with(place, 7, fake_claude("restart"), sender, QUICK).unwrap();
         resident::send(place, "go on in the background").await.unwrap();
         let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let watching = {

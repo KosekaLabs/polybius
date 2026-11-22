@@ -54,8 +54,6 @@ pub struct Folders {
     places: Vec<(PathBuf, PathBuf)>,
     /// What is never attached, as the container shows it: its Claude Code settings and sign-in.
     hidden: Vec<PathBuf>,
-    /// The paths its container showed before, each with the new place it leads to, the deepest first.
-    aliases: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Folders {
@@ -64,15 +62,7 @@ impl Folders {
     /// never attached, `hidden`.
     pub fn new(cwd: &Path, data: &Path, home: &Path, mut places: Vec<(PathBuf, PathBuf)>, hidden: Vec<PathBuf>) -> Folders {
         places.sort_by_key(|(shown, _)| std::cmp::Reverse(shown.components().count()));
-        Folders { cwd: cwd.to_owned(), data: data.to_owned(), home: home.to_owned(), places, hidden, aliases: Vec::new() }
-    }
-
-    /// The same, with the paths its container showed before leading to their new places (`aliases`: each old path and
-    /// its new place).
-    pub fn with_aliases(mut self, mut aliases: Vec<(PathBuf, PathBuf)>) -> Folders {
-        aliases.sort_by_key(|(old, _)| std::cmp::Reverse(old.components().count()));
-        self.aliases = aliases;
-        self
+        Folders { cwd: cwd.to_owned(), data: data.to_owned(), home: home.to_owned(), places, hidden }
     }
 
     /// Where a file the agent names is, if it may attach it (for tests elsewhere).
@@ -82,7 +72,7 @@ impl Folders {
     }
 
     /// Where a file the agent names is on the server, if it lies in its own folders: its path as the container shows
-    /// it (absolute, from its working folder, or from `~`; an old path leads to its new place), with no `..`.
+    /// it (absolute, from its working folder, or from `~`), with no `..`.
     fn find(&self, given: &str) -> Result<PathBuf, String> {
         let full = match given.strip_prefix("~/") {
             Some(rest) => self.home.join(rest),
@@ -95,11 +85,6 @@ impl Folders {
                 Component::CurDir => {}
                 Component::ParentDir | Component::Prefix(_) => return Err("Name the file without `..`.".into()),
             }
-        }
-        if let Some((old, new)) = self.aliases.iter().find(|(old, _)| path.starts_with(old))
-            && let Ok(rest) = path.strip_prefix(old)
-        {
-            path = new.join(rest);
         }
         if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
             return Err("Your Claude Code settings and sign-in are never attached.".into());

@@ -249,15 +249,10 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
     crate::open_in(install, layout, db, row).await
 }
 
-/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), what its agent kept from before its
-/// fixed view, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
-/// wait on, through restarts: see `approvals`.)
+/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its scheduled wake-ups, who is here,
+/// the time spent, the drafts. (The agent's requests still waiting wait on, through restarts: see `approvals`.)
 pub async fn start(state: &AppState) {
     crate::agents::ensure(state).await;
-    // What the agent kept from before its container showed a fixed view comes where the view shows it, before any of
-    // its work starts (see `work::view`).
-    let worked = crate::work::view::settle(&state.layout);
-    crate::work::view::settle_notice(&state.db, worked).await;
     crate::wakeups::start(state);
     crate::due::start(state);
     crate::agent_jobs::start(state);

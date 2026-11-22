@@ -18,7 +18,6 @@ use tokio::{process::Command, sync::mpsc};
 use crate::{
     harness::Harness,
     jobs::Seat,
-    layout::Layout,
     resident::{self, Happening, Limits, Why},
 };
 
@@ -102,7 +101,7 @@ while IFS= read -r line; do
       ;;
     *)
       echo 'a warning, not an event'
-      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/srv/polybius/agent/work/x/a.rs"}}]}}'
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/workspace/x/a.rs"}}]}}'
       if [ "$held" = 1 ]; then ended b2; held=0; answer 'Done.'; init; by_itself 'It finished.'; else answer 'Done.'; fi
       ;;
   esac
@@ -126,7 +125,7 @@ pub async fn run(print: impl Fn(&str)) -> Result<(), String> {
     std::fs::create_dir_all(&folder).map_err(|e| format!("its folder could not be made ({e})"))?;
     let script = folder.join("claude.sh");
     std::fs::write(&script, STAND_IN).map_err(|e| format!("the stand-in could not be written ({e})"))?;
-    let test = Test { folder: folder.clone(), script, layout: Layout::legacy(&folder) };
+    let test = Test { folder: folder.clone(), script };
     let outcome = test.steps(&print).await;
     for seat in resident::live_seats().into_iter().filter(|seat| PLACES.contains(&seat.place.0)) {
         resident::stop(seat);
@@ -138,7 +137,6 @@ pub async fn run(print: impl Fn(&str)) -> Result<(), String> {
 struct Test {
     folder: PathBuf,
     script: PathBuf,
-    layout: Layout,
 }
 
 /// A session's happenings, as the self-test follows them.
@@ -215,7 +213,7 @@ impl Test {
     fn spawn(&self, place: Id, limits: Limits) -> Result<(Seat, Events), String> {
         let seat = Seat::new((place, None), AGENT);
         let (sender, events) = mpsc::unbounded_channel();
-        resident::spawn(seat, ASKER, self.command(), protocol(), self.layout.clone(), sender, limits)
+        resident::spawn(seat, ASKER, self.command(), protocol(), sender, limits)
             .map_err(|e| format!("the session could not start ({e})"))?;
         Ok((seat, Events(events)))
     }
@@ -323,7 +321,7 @@ impl Test {
         let (sender, events) = mpsc::unbounded_channel();
         let mut events = Events(events);
         let started = resident::State::new(Instant::now());
-        resident::attach(seat, ASKER, protocol(), self.layout.clone(), sender, limits, &socket, started, false)
+        resident::attach(seat, ASKER, protocol(), sender, limits, &socket, started, false)
             .await
             .map_err(|e| format!("its keeper could not be reached ({e})"))?;
         send(seat, "background").await?;
@@ -335,7 +333,7 @@ impl Test {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let (sender, events) = mpsc::unbounded_channel();
         let mut events = Events(events);
-        resident::adopt(seat, ASKER, protocol(), self.layout.clone(), sender, limits, &socket, kept, age)
+        resident::adopt(seat, ASKER, protocol(), sender, limits, &socket, kept, age)
             .await
             .map_err(|e| format!("it could not be taken back ({e})"))?;
         let seen = events.until("its close once idle", |h| matches!(h, Happening::Closed { .. })).await?;
