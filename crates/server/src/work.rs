@@ -2006,6 +2006,7 @@ async fn set_up_with(
     system.push_str(crate::downloads::TOLD);
     system.push_str(crate::writing::TOLD);
     system.push_str(crate::message_edits::notice::TOLD);
+    system.push_str(crate::message_edits::notice::TRANSCRIBED);
     // The graphics cards, when the admin lets it use them.
     let gpu = match crate::agent_access::gpu_on(state, me.id).await {
         true => {

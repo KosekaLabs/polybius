@@ -624,6 +624,10 @@ pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiRe
         && let Some(channel) = crate::chat::channel_by_id(&state.db, message.channel_id).await?
     {
         state.live.send(crate::chat::audience(&channel), Event::MessageEdited(message));
+        // (An agent that read it before its transcript was in is told it is now: when there is one to read.)
+        if !transcript.trim().is_empty() {
+            crate::message_edits::notice::transcribed(state, message_id);
+        }
     }
     Ok(())
 }
