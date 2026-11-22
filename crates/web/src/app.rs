@@ -482,10 +482,11 @@ pub fn App() -> View {
     view! {
         (match phase.get() {
             Phase::Loading => view! {
-                div(class="app-root grid place-items-center") {
-                    div(class="flex flex-col items-center gap-1 text-sm text-faint") {
-                        span(class="glass grid h-14 w-14 place-items-center rounded-full") { img(src="/icons/mark.svg", alt="", class="polybius-mark h-7 w-7") }
-                        (tr("Connecting…"))
+                // (The same mark, in the same place, as index.html's while the app loaded: the words show under it.)
+                div(class="boot") {
+                    div(class="boot-mark") {
+                        img(src="/icons/mark.svg", alt="", class="polybius-mark")
+                        span(class="boot-note text-faint") { (tr("Connecting…")) }
                     }
                 }
             },

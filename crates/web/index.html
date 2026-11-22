@@ -255,36 +255,55 @@
 		</script>
 		<link data-trunk rel="rust" data-wasm-opt="s" />
 	</head>
-	<!-- What shows while the app loads (taken away as it starts, main.rs): Polybius's mark on a disc, where the app's own
-	     "Connecting…" shows it next, in the theme's colours as soon as its styles are in. -->
+	<!-- What shows while the app loads (taken away as it starts, main.rs): Polybius's mark alone in the middle of the page,
+	     as large as an app's icon on a phone's home screen, larger on a computer. The app's own "Connecting…" (app.rs)
+	     takes its place with the same classes: the mark stays exactly where it was, the words show under it. -->
 	<body class="antialiased">
-		<div
-			id="boot"
-			aria-hidden="true"
-			style="position: fixed; inset: 0; display: grid; place-items: center; animation: boot-in 0.4s ease 0.3s backwards"
-		>
-			<span
-				style="
-					display: grid;
-					place-items: center;
-					width: 56px;
-					height: 56px;
-					border-radius: 9999px;
-					background: var(--glass, rgb(255 255 255 / 0.6));
-					box-shadow:
-						0 0 0 1px var(--glass-edge, rgb(0 0 0 / 0.08)),
-						var(--glass-shadow, 0 8px 24px rgb(0 0 0 / 0.12));
-				"
-			>
-				<img class="polybius-mark" src="/icons/mark.svg" alt="" width="28" height="28" />
-			</span>
-		</div>
 		<style>
+			.boot {
+				position: fixed;
+				inset: 0;
+				display: grid;
+				place-items: center;
+			}
+			.boot-mark {
+				position: relative;
+				width: 64px;
+				height: 64px;
+			}
+			.boot-mark > img {
+				display: block;
+				width: 100%;
+				height: 100%;
+			}
+			/* Under the mark, outside its box: showing or not, it never moves the mark. */
+			.boot-note {
+				position: absolute;
+				top: 100%;
+				left: 50%;
+				margin-top: 16px;
+				transform: translateX(-50%);
+				white-space: nowrap;
+				font-size: 0.875rem;
+				animation: boot-in 0.3s ease backwards;
+			}
+			@media (min-width: 768px) {
+				.boot-mark {
+					width: 96px;
+					height: 96px;
+				}
+				.boot-note {
+					margin-top: 20px;
+				}
+			}
 			@keyframes boot-in {
 				from {
 					opacity: 0;
 				}
 			}
 		</style>
+		<div id="boot" class="boot" aria-hidden="true" style="animation: boot-in 0.4s ease 0.3s backwards">
+			<div class="boot-mark"><img class="polybius-mark" src="/icons/mark.svg" alt="" /></div>
+		</div>
 	</body>
 </html>
