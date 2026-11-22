@@ -1151,6 +1151,33 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
+    // While a voice message records here, what is heard of it so far shows in its transcript's menu, growing as its
+    // parts are transcribed on the server (`/api/voice/live/{key}`, asked every two seconds).
+    create_effect(move || {
+        let Some(live) = recorder.live_key_in(key) else { return };
+        spawn_local(async move {
+            #[derive(Deserialize)]
+            struct Heard {
+                text: String,
+            }
+            let mut said = String::new();
+            loop {
+                TimeoutFuture::new(2_000).await;
+                if !handle.is_alive() || recorder.live_key_in_untracked(key).as_deref() != Some(live.as_str()) {
+                    return;
+                }
+                let Ok(heard) = api::get::<Heard>(&format!("/api/voice/live/{live}")).await else { continue };
+                if heard.text == said || !handle.is_alive() {
+                    continue;
+                }
+                said = heard.text;
+                if let Some(prompt) = handle.get_clone_untracked() {
+                    call(&prompt, "setRecordingTranscript", &[JsValue::from_str(&said)]);
+                }
+            }
+        });
+    });
+
     // What the others are doing here, when their drafts do not show.
     let here = crate::parties::here(store, channel_id, thread_root);
 

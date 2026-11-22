@@ -200,6 +200,13 @@ pub async fn discard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> A
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /api/voice/live/{key}`: what is heard so far of a recording under way (`{"text": …}`, empty before its first
+/// part is transcribed, or for a recording unknown here).
+pub async fn heard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> axum::Json<serde_json::Value> {
+    let text = if valid(&key) { live().get(&slot(me.id, &key)).map(|l| l.texts.join(" ")) } else { None };
+    axum::Json(serde_json::json!({ "text": text.unwrap_or_default() }))
+}
+
 /// Transcribes the next parts of the recording in `slot`, while there is enough past what is.
 async fn advance(state: AppState, slot: String) {
     loop {
