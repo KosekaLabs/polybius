@@ -1088,9 +1088,12 @@ impl Recorder {
         self.session.with(|s| s.as_ref().map(|r| r.id.to_string()))
     }
 
-    /// `live_key_in`, not tracked.
+    /// `live_key_in`, not tracked: safe outside any reactive root (in a task of its own), where `untrack` panics.
     pub fn live_key_in_untracked(&self, place: DraftKey) -> Option<String> {
-        untrack(|| self.live_key_in(place))
+        if self.place.get_untracked() != Some(place) {
+            return None;
+        }
+        self.session.with_untracked(|s| s.as_ref().map(|r| r.id.to_string()))
     }
 }
 
