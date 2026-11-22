@@ -506,7 +506,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-no-channel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
         let db = state.db.clone();
         // The first account is the admin's, with no channel made for it; the other invite the server printed is spent.
         let printed = [create_invite(&state, None).await.unwrap(), create_invite(&state, None).await.unwrap()];
@@ -556,7 +556,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-everywhere-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
         let first = create_invite(&state, None).await.unwrap();
         let ada = create_account(&state, "ada", "Ada", None, &token_hash(&first.token)).await.unwrap();
         let other = create_invite(&state, Some(ada.id)).await.unwrap();
@@ -594,7 +594,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-signup-commits-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         let invite = create_invite(&state, None).await.unwrap();
         // A client from before these were asked: the defaults (signed, the agents committing in one's name).
         let mut older: SignUp = serde_json::from_value(serde_json::json!({

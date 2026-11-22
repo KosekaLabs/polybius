@@ -1644,7 +1644,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(data);
             std::fs::create_dir_all(data).unwrap();
         }
-        let state = crate::open_workspace(crate::layout::Layout::legacy(data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(data)).await.unwrap();
         if fresh {
             state
                 .db
@@ -1807,7 +1807,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-conduct-proposal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         state
             .db
             .conn()
@@ -1886,7 +1886,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let file = data.join(INSTRUCTIONS);
         std::fs::write(&file, "Be kind.\n").unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         state
             .db
             .conn()

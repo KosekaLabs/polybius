@@ -516,8 +516,8 @@ mod tests {
         use p256::ecdsa::signature::Verifier;
         let dir = std::env::temp_dir().join(format!("polybius-push-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let keys = load_or_create(&crate::layout::Layout::legacy(&dir)).unwrap();
-        let again = load_or_create(&crate::layout::Layout::legacy(&dir)).unwrap();
+        let keys = load_or_create(&crate::layout::Layout::within(&dir)).unwrap();
+        let again = load_or_create(&crate::layout::Layout::within(&dir)).unwrap();
         assert_eq!(keys.public, again.public);
         let header = authorization(&keys, "https://fcm.googleapis.com", "mailto:polybius@localhost");
         let token = header.strip_prefix("vapid t=").unwrap().split(", k=").next().unwrap();

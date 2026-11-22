@@ -27,9 +27,9 @@ Commands:
                                from the web app.
   admin revoke USERNAME        Takes that back (never from the last admin), as root too.
   workspaces                   Lists the server's workspaces: each one's short name, name, heads and people.
-  workspace create SLUG NAME   Makes a workspace (the new folders only): SLUG is its short name in addresses (2 to
-                               32 lowercase letters, digits and hyphens), NAME the name people see. The first
-                               person invited into it (`polybius invite --workspace SLUG`) is its head.
+  workspace create SLUG NAME   Makes a workspace: SLUG is its short name in addresses (2 to 32 lowercase letters,
+                               digits and hyphens), NAME the name people see. The first person invited into it
+                               (`polybius invite --workspace SLUG`) is its head.
   workspace                    Lists the workspace's heads, who run it. There is always one at least.
   workspace head USERNAME      Makes a person a head of the workspace (someone with an account in another
                                workspace joins it so).
@@ -168,7 +168,10 @@ pub fn serves(args: &[String]) -> bool {
 /// Runs what the arguments say.
 pub async fn run(args: Vec<String>) -> Result<()> {
     let (data, words) = parse(&args)?;
-    let layout = Layout::from_folder(data);
+    let layout = match Layout::from_folder(data) {
+        Ok(layout) => layout,
+        Err(problem) => bail!("{problem}"),
+    };
     match words.first().map(String::as_str) {
         None | Some("serve") => crate::serve(layout).await,
         Some("help" | "--help" | "-h") => {
@@ -1165,16 +1168,16 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
             && let Ok(accounts) =
                 crate::db::Db::open_with(&layout.accounts().to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await
         {
-            chosen = backups::folder_in(&accounts, layout).await.ok().flatten();
+            chosen = backups::folder_in(&accounts).await.ok().flatten();
         }
         if chosen.is_none()
             && let Ok(db) = crate::db::Db::open(&layout.database().to_string_lossy()).await
         {
-            chosen = backups::folder_in(&db, layout).await.ok().flatten();
+            chosen = backups::folder_in(&db).await.ok().flatten();
         }
         let folder = chosen.or_else(|| {
             let given = std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty())?;
-            Some(backups::within(layout, Path::new(given.trim())))
+            Some(backups::within(Path::new(given.trim())))
         });
         let Some(folder) = folder else { bail!("Where the backups are is not known: give the backup's path.") };
         folder.join(given)

@@ -1202,7 +1202,7 @@ mod tests {
         assert!(mark_for(&users[0]) && !mark_for(&users[1]));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
-        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::legacy("/nonexistent")).unwrap_or_default());
+        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::within("/nonexistent")).unwrap_or_default());
     }
 
     #[tokio::test]

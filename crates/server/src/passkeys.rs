@@ -904,7 +904,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-passkeys-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        (crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap(), data)
+        (crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap(), data)
     }
 
     async fn signed_up(state: &AppState, username: &str, device: &Device) -> User {

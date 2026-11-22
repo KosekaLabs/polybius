@@ -1286,7 +1286,7 @@ mod tests {
     async fn a_page_off_the_web() {
         let url = std::env::var("POLYBIUS_BROWSER_PAGE").unwrap_or_else(|_| "https://example.com".into());
         let data = std::env::temp_dir().join(format!("polybius-browser-web-{}", std::process::id()));
-        let layout = Layout::legacy(data.clone());
+        let layout = Layout::within(data.clone());
         let page = open(&layout, 1, None, &url, None, None).await.unwrap();
         println!("{}", serde_json::to_string_pretty(&page).unwrap());
         let shot = screenshot(&layout, 1, page["tab"].as_u64().unwrap() as u32, false).await.unwrap();
@@ -1306,7 +1306,7 @@ mod tests {
             return;
         }
         let data = std::env::temp_dir().join(format!("polybius-browser-{}", std::process::id()));
-        let layout = Layout::legacy(data.clone());
+        let layout = Layout::within(data.clone());
         reset_for_tests(&mut *BROWSER.lock().await);
         let page = "data:text/html,<title>Form</title><h1>Hello</h1><form action='https://example.invalid/'>\
             <label>Name <input name=n></label><button type=button onclick=\"document.title='clicked '+document.querySelector('input').value\">Go</button></form>\

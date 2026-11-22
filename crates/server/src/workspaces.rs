@@ -204,14 +204,10 @@ async fn default(install: &Installation, request: Request) -> Response {
 // Opening and starting.
 
 /// Where a workspace of the installation is laid out, beside the first one's (`first`): its own folder in the data
-/// folder's `workspaces/` (the new layout only: the legacy one holds a single workspace).
+/// folder's `workspaces/` (none if the accounts name no folder for it).
 pub fn layout_for(first: &crate::layout::Layout, row: &WorkspaceRow) -> Option<crate::layout::Layout> {
-    match first {
-        crate::layout::Layout::V2 { home, data, .. } if !row.folder.is_empty() => {
-            Some(crate::layout::Layout::v2(home, data, &row.folder, &crate::layout::default_agent(), None))
-        }
-        _ => None,
-    }
+    let agent = crate::layout::default_agent();
+    (!row.folder.is_empty()).then(|| crate::layout::Layout::new(first.home(), first.data(), &row.folder, &agent))
 }
 
 /// Opens every workspace of the installation not served yet (and not archived), beside the first one's layout
@@ -226,10 +222,7 @@ pub async fn open_others(install: &Arc<Installation>, first: &crate::layout::Lay
     };
     for row in rows.iter().filter(|r| r.archived_at.is_none() && install.by_id(r.id).is_none()) {
         let Some(layout) = layout_for(first, row) else {
-            tracing::error!(
-                "The workspace {} cannot be served from the legacy layout: move to the new folders first.",
-                row.slug
-            );
+            tracing::error!("The workspace {} has no folder of its own: it is not served.", row.slug);
             continue;
         };
         // (A workspace whose database is gone is never made anew, empty: it is said, and left out.)
@@ -265,7 +258,7 @@ pub async fn start(state: &AppState) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Making workspaces, and joining them.
 
-/// Makes a workspace of the installation `install` (the new layout only, beside the first workspace's folders): its row
+/// Makes a workspace of the installation `install`, beside the first workspace's folders: its row
 /// in the accounts, its own range of ids, its folder in `workspaces/`, its name, and `by` (if anyone: the command line
 /// makes it with no one) its first head. It is served at once, its loops started. Answers its state.
 pub async fn create(
@@ -280,13 +273,6 @@ pub async fn create(
         return Err(ApiError::BadRequest("A workspace's name is 1 to 64 characters.".into()));
     }
     let first = install.first().ok_or(ApiError::Internal)?;
-    if !first.layout.is_v2() {
-        return Err(ApiError::BadRequest(
-            "This server keeps its workspace in the legacy layout, which holds one workspace: move it to the new folders \
-             first (`polybius layout migrate`)."
-                .into(),
-        ));
-    }
     if accounts::workspaces(&install.accounts).await?.iter().any(|w| w.slug == slug || w.folder == slug) {
         return Err(ApiError::Conflict(words("There is a workspace called {slug} already.").with("slug", slug)));
     }
@@ -472,7 +458,7 @@ pub(crate) mod tests {
     use axum::body::Body;
     use polybius_protocol::{Role, User};
 
-    /// An installation in the new layout with two workspaces: `first` (Ada, its head and the admin, and Bo) and `second`
+    /// An installation with two workspaces: `first` (Ada, its head and the admin, and Bo) and `second`
     /// (made by Ada, its head; Cy signed up with an invite to it), with #lab in the second (Ada, Cy) holding a message
     /// and a file. Each person has a session (`token-<username>`).
     pub(crate) struct Two {
@@ -496,7 +482,7 @@ pub(crate) mod tests {
     pub(crate) async fn two(name: &str) -> Two {
         let root = std::env::temp_dir().join(format!("polybius-two-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let layout = crate::layout::Layout::v2(root.join("home"), root.join("data"), "first", "claude", None);
+        let layout = crate::layout::Layout::new(root.join("home"), root.join("data"), "first", "claude");
         let first = crate::open_workspace(layout).await.unwrap();
         let install = first.install.clone();
         first

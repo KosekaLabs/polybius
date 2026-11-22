@@ -550,7 +550,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         // (Opened as the server opens it: migrated, adopted into the installation's accounts, settled.)
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
         let db = state.db.clone();
         let users = all_users(&db).await.unwrap();
         let roles: Vec<Role> = users.iter().map(|u| u.role).collect();

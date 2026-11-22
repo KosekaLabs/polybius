@@ -804,7 +804,7 @@ async fn start_with(
     let copies = session_copies(state, me, asker, at.place).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
-        real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel, &copy.name))?;
+        real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel))?;
     }
     // (Its container is made for whom it starts for: it takes the messages of those it would be the same for, see
     // `Fit`.)

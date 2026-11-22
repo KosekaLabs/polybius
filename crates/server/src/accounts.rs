@@ -9,8 +9,7 @@
 //! that workspace) and the server's grants. Nothing writes those copies but this module (`mirror`), from here.
 //!
 //! Its schema is its own list of migrations (`ACCOUNT_MIGRATIONS`), like a workspace's. It lives beside the workspaces:
-//! `~/polybius/accounts.db` in the new layout, beside the database in the legacy one (both the data folder's
-//! `accounts.db`). An installation from before it is adopted at its first start (`adopt`): the workspace there becomes
+//! the data folder's `accounts.db` (`~/polybius/accounts.db`). An installation from before it is adopted at its first start (`adopt`): the workspace there becomes
 //! the installation's first (its ids from 0), every party keeps their id, and everything above comes over from its
 //! database, which keeps its own copy for a version rolled back to.
 //!
@@ -246,7 +245,6 @@ pub const INSTALLATION_SETTINGS: &[&str] = &[
     "deploy_branch",
     "backup_folder",
     "backup_keep",
-    "backup_folder_layout",
     "builds_on",
     "builds_unused_days",
     "builds_limit_gb",
@@ -270,7 +268,7 @@ pub struct WorkspaceRow {
     pub id: Id,
     pub slug: String,
     pub name: String,
-    /// Its folder in the data folder's `workspaces/` (the new layout); empty for the legacy data folder.
+    /// Its folder in the data folder's `workspaces/`.
     pub folder: String,
     /// The first of its own ids.
     pub id_base: Id,
@@ -309,42 +307,9 @@ pub async fn open(layout: &Layout, workspace: &Db) -> mabe::Result<(Db, Workspac
     Ok((accounts, row))
 }
 
-/// The folder name a workspace laid out as `layout` has in the accounts: its folder in `workspaces/`, or none for the
-/// legacy data folder.
-fn folder_of(layout: &Layout) -> String {
-    match layout {
-        Layout::Legacy { .. } => String::new(),
-        Layout::V2 { workspace, .. } => workspace.clone(),
-    }
-}
-
-/// The workspace laid out as `layout`, as the accounts know it: by its folder (the legacy data folder's is the
-/// installation's first workspace, wherever it moved to).
+/// The workspace laid out as `layout`, as the accounts know it: by its folder in `workspaces/`.
 pub async fn workspace_for_layout(accounts: &Db, layout: &Layout) -> ApiResult<Option<WorkspaceRow>> {
-    let folder = folder_of(layout);
-    let all = workspaces(accounts).await?;
-    if let Some(found) = all.iter().find(|w| w.folder == folder) {
-        return Ok(Some(found.clone()));
-    }
-    // (The legacy data folder is always the installation's first workspace, the one adopted: back in it after it moved,
-    // by `polybius layout undo` or a restore, its folder is noted as none again, or the server could not start.)
-    if folder.is_empty() {
-        let Some(first) = all.iter().find(|w| w.id_base == 0) else { return Ok(None) };
-        accounts.conn().await.execute("UPDATE workspaces SET folder = '' WHERE id = ?1", [first.id]).await?;
-        return Ok(Some(WorkspaceRow { folder, ..first.clone() }));
-    }
-    // (The first workspace, adopted in the legacy layout, then moved to the new one: its folder is noted now.)
-    if let Some(first) = all.iter().find(|w| w.folder.is_empty()) {
-        if !folder.is_empty() {
-            accounts
-                .conn()
-                .await
-                .execute("UPDATE workspaces SET folder = ?1 WHERE id = ?2", (folder.as_str(), first.id))
-                .await?;
-        }
-        return Ok(Some(WorkspaceRow { folder, ..first.clone() }));
-    }
-    Ok(None)
+    Ok(workspaces(accounts).await?.into_iter().find(|w| w.folder == layout.workspace()))
 }
 
 /// Every workspace of the installation, the first first.
@@ -391,28 +356,16 @@ pub fn role_of(id: &str) -> Role {
 // ---------------------------------------------------------------------------------------------------------------------
 // The adoption.
 
-/// The first workspace's slug, for the workspace laid out as `layout` whose database is `db`: its folder's name in the
-/// new layout; in the legacy one its name's (`atlas` for "Atlas"), else `main`.
-async fn first_slug(db: &Db, layout: &Layout) -> ApiResult<String> {
-    if let Layout::V2 { workspace, .. } = layout {
-        return Ok(workspace.clone());
-    }
-    let named = crate::db::setting(db, "space_name")
-        .await?
-        .or_else(|| std::env::var("POLYBIUS_WORKSPACE_NAME").or_else(|_| std::env::var("POLYBIUS_SPACE_NAME")).ok());
-    Ok(named.and_then(|n| crate::layout::folder_slug(&n)).unwrap_or_else(|| "main".to_owned()))
-}
-
 /// Adopts the workspace laid out as `layout`, its database `db`, into the installation's new accounts, in one
-/// transaction: it becomes the installation's first workspace (its ids from 0), and from its database come every
-/// party (each keeping their id; a person's role there, an agent bound to it), the powers over the server, the
-/// invites still open, the sessions, the devices, the notification subscriptions, each person's own settings and the
-/// installation's settings. The workspace's database keeps all of it (for a version rolled back to), unread from now
-/// on but for its copy of the parties and the grants (`mirror`).
+/// transaction: it becomes the installation's first workspace (its ids from 0, its slug its folder's name), and from
+/// its database come every party (each keeping their id; a person's role there, an agent bound to it), the powers over
+/// the server, the invites still open, the sessions, the devices, the notification subscriptions, each person's own
+/// settings and the installation's settings. The workspace's database keeps all of it (for a version rolled back to),
+/// unread from now on but for its copy of the parties and the grants (`mirror`).
 pub async fn adopt(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<()> {
-    let slug = first_slug(db, layout).await?;
+    let slug = layout.workspace().to_owned();
     let name = crate::space::space(db).await?.name;
-    let folder = folder_of(layout);
+    let folder = slug.clone();
     let created = now();
     // What the workspace keeps, read first (one database's lock at a time).
     let users = read_rows(
@@ -1063,9 +1016,9 @@ mod tests {
     /// update and watch the server, passed on by Ada), Cy (a member who left no session), the agent; their sessions
     /// (one ended), invites (one open, one used, one past), devices, notification subscriptions, settings of the
     /// installation and of each person, channels, messages.
-    async fn workspace_from_before(folder: &std::path::Path) {
-        let path = folder.join("polybius.db");
-        let db = Db::open(&path.to_string_lossy()).await.unwrap();
+    async fn workspace_from_before(layout: &Layout) {
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let db = Db::open(&layout.database().to_string_lossy()).await.unwrap();
         let far = now() + 86_400_000;
         db.conn()
             .await
@@ -1108,17 +1061,18 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-adoption-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        workspace_from_before(&folder).await;
-        let state = crate::open_workspace(Layout::legacy(&folder)).await.unwrap();
+        let layout = Layout::new(folder.join(".polybius"), &folder, "atlas", "claude");
+        workspace_from_before(&layout).await;
+        let state = crate::open_workspace(layout.clone()).await.unwrap();
         let accounts = &state.accounts;
-        // The workspace is the installation's first, named from its name, its ids from 0.
+        // The workspace is the installation's first, named from its folder, its ids from 0.
         assert_eq!(
             workspaces(accounts).await.unwrap(),
             [WorkspaceRow {
                 id: 1,
                 slug: "atlas".into(),
                 name: "Atlas".into(),
-                folder: String::new(),
+                folder: "atlas".into(),
                 id_base: 0,
                 archived_at: None
             }]
@@ -1179,41 +1133,11 @@ mod tests {
         // A session opens the workspace for its person; a second start adopts nothing again.
         assert_eq!(crate::auth::session_person(&state, "s-bo").await.unwrap().map(|u| u.id), Some(2));
         drop(state);
-        let state = crate::open_workspace(Layout::legacy(&folder)).await.unwrap();
+        let state = crate::open_workspace(layout).await.unwrap();
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM users").await, 4);
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM workspaces").await, 1);
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM workspace_members").await, 4);
         drop(state);
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[tokio::test]
-    async fn the_legacy_folder_finds_the_first_workspace_after_a_move_undone() {
-        let folder = std::env::temp_dir().join(format!("polybius-undone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let accounts = Db::open_with(&folder.join(FILE).to_string_lossy(), ACCOUNT_MIGRATIONS).await.unwrap();
-        accounts
-            .conn()
-            .await
-            .execute_batch(
-                "INSERT INTO workspaces (id, slug, name, folder, id_base, created_at) VALUES (1, 'atlas', 'Atlas', '', 0, 1);
-                 INSERT INTO workspaces (id, slug, name, folder, id_base, created_at)
-                 VALUES (2, 'second', 'Second', 'second', 1099511627776, 2);",
-            )
-            .await
-            .unwrap();
-        let legacy = Layout::legacy(folder.join("polybius-data"));
-        let moved = Layout::v2(folder.join(".polybius"), folder.join("polybius"), "atlas", "claude", None);
-        // Moved: its folder is noted.
-        assert_eq!(workspace_for_layout(&accounts, &moved).await.unwrap().map(|w| (w.id, w.folder)), Some((1, "atlas".into())));
-        // Put back (`polybius layout undo`): the legacy folder is still the first workspace, and noted so again.
-        let back = workspace_for_layout(&accounts, &legacy).await.unwrap().unwrap();
-        assert_eq!((back.id, back.folder.as_str()), (1, ""));
-        assert_eq!(workspaces(&accounts).await.unwrap()[0].folder, "");
-        // And moved again.
-        assert_eq!(workspace_for_layout(&accounts, &moved).await.unwrap().map(|w| w.id), Some(1));
-        drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

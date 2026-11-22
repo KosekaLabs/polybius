@@ -213,7 +213,7 @@ impl View {
             if given.resident && copy.writable {
                 // (A resident session's own copy, with the build cache the sessions share for it.)
                 add(&mut view, Bind::new(&copy.path, &shown, true), true);
-                let cache = layout.cache_of(&copy.channel, &copy.name);
+                let cache = layout.cache_of(&copy.channel);
                 add(&mut view, Bind::new(cache, shown.join("target"), true), true);
             } else {
                 add(&mut view, Bind::new(&copy.path, &shown, copy.writable), true);
@@ -412,20 +412,20 @@ mod tests {
         }
     }
 
-    /// A view in the workspace at `/srv/space`: the copies of #engine (written to) and #design (read only), the
+    /// A view in the workspace kept in `/srv/space`: the copies of #engine (written to) and #design (read only), the
     /// archived #old's repository, #engine's data folder, a server folder of the admin's with the backups hidden in it.
     fn sample(resident: bool) -> (Layout, View) {
-        let data = PathBuf::from("/srv/space");
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within("/srv/space");
         let place = (4, Some(9));
         let (engine, design) = (channel(7, "engine"), channel(8, "design"));
-        let own = if resident { layout.session_copies_of(place).join("engine") } else { layout.copy("engine") };
+        let own = layout.copy_of(&engine, resident.then_some(place));
         let copies = [
             copy_of(engine.clone(), own, layout.repository(7, "engine"), true),
-            copy_of(design, layout.copy("design"), layout.repository(8, "design"), false),
+            copy_of(design.clone(), layout.copy_of(&design, None), layout.repository(8, "design"), false),
         ];
         let archived = [(channel(9, "old"), layout.repository(9, "old"))];
-        let data_folders = [(engine, Mount { path: data.join("channels/engine/data"), writable: true, only_for: None })];
+        let data = layout.channel_data(&engine).unwrap();
+        let data_folders = [(engine, Mount { path: data, writable: true, only_for: None })];
         let mounts = [Mount { path: "/srv/runs".into(), writable: true, only_for: None }];
         let masks = [PathBuf::from("/srv/runs/backups")];
         let sessions = layout.session(place);
@@ -445,21 +445,29 @@ mod tests {
         (layout, view)
     }
 
+    /// A path of the workspace's own folder in `/srv/space`, and one of the program's there.
+    fn at(path: &str) -> PathBuf {
+        PathBuf::from("/srv/space/workspaces/main").join(path)
+    }
+
+    fn program(path: &str) -> PathBuf {
+        PathBuf::from("/srv/space/.polybius").join(path)
+    }
+
     #[test]
     fn the_container_shows_a_view_of_its_own() {
         let (layout, view) = sample(false);
-        let at = |path: &str| PathBuf::from("/srv/space").join(path);
         let bound: Vec<(PathBuf, PathBuf, bool)> =
             view.binds().iter().map(|b| (b.host.clone(), b.container.clone(), b.rw)).collect();
         let expected: Vec<(PathBuf, PathBuf, bool)> = [
-            (at("agent/work/engine"), "/workspace/engine", true),
-            (at("repositories/7.git"), "/workspace/engine.git", false),
-            (at("agent/work/design"), "/workspace/design", false),
-            (at("repositories/8.git"), "/workspace/design.git", false),
-            (at("repositories/9.git"), "/workspace/old.git", false),
+            (at("channels/engine/copies/claude"), "/workspace/engine", true),
+            (at("channels/engine/repository.git"), "/workspace/engine.git", false),
+            (at("channels/design/copies/claude"), "/workspace/design", false),
+            (at("channels/design/repository.git"), "/workspace/design.git", false),
+            (at("channels/old/repository.git"), "/workspace/old.git", false),
             (at("channels/engine/data"), "/workspace/engine.data", true),
-            (at("agent/home"), "/home/claude", true),
-            (at(".agent-settings.json"), "/home/claude/.claude/settings.json", false),
+            (at("agents/claude/home"), "/home/claude", true),
+            (at("agents/claude/claude-settings.json"), "/home/claude/.claude/settings.json", false),
         ]
         .into_iter()
         .map(|(host, container, rw)| (host, PathBuf::from(container), rw))
@@ -467,15 +475,16 @@ mod tests {
         // (The workspace's AGENTS.md is bound only when there is one: none here.)
         assert_eq!(bound[..expected.len()], expected[..]);
         for folder in SESSION_FOLDERS {
-            let session = (at("agent-sessions/4-9").join(folder), PathBuf::from("/home/claude/.claude").join(folder), true);
+            let session =
+                (at("agents/claude/sessions/4-9").join(folder), PathBuf::from("/home/claude/.claude").join(folder), true);
             assert!(bound.contains(&session), "{folder}");
         }
         let rest = [
-            (at("agent/proposals"), "/home/claude/proposals", true),
-            (at("agent/tmp"), "/home/claude/tmp", true),
-            (at("agent-inbox/4-9"), "/home/claude/inbox", false),
-            (at("agent-tools"), "/opt/polybius/bin", false),
-            (at("agent-locks/build.lock"), "/run/polybius/build.lock", false),
+            (at("agents/claude/home/proposals"), "/home/claude/proposals", true),
+            (at("agents/claude/home/tmp"), "/home/claude/tmp", true),
+            (at("agents/claude/inbox/4-9"), "/home/claude/inbox", false),
+            (program("build-slot"), "/opt/polybius/bin", false),
+            (program("run/build.lock"), "/run/polybius/build.lock", false),
             (PathBuf::from("/srv/runs"), "/srv/runs", true),
         ]
         .map(|(host, container, rw)| (host, PathBuf::from(container), rw));
@@ -486,17 +495,20 @@ mod tests {
 
         // Both ways: a path of the container is found on the server, and back.
         for (shown, host) in [
-            ("/workspace/engine", at("agent/work/engine")),
-            ("/home/claude", at("agent/home")),
-            ("/workspace/engine/src/main.rs", at("agent/work/engine/src/main.rs")),
-            ("/workspace/design.git/HEAD", at("repositories/8.git/HEAD")),
+            ("/workspace/engine", at("channels/engine/copies/claude")),
+            ("/home/claude", at("agents/claude/home")),
+            ("/workspace/engine/src/main.rs", at("channels/engine/copies/claude/src/main.rs")),
+            ("/workspace/design.git/HEAD", at("channels/design/repository.git/HEAD")),
             ("/workspace/engine.data/runs/1.log", at("channels/engine/data/runs/1.log")),
-            ("/home/claude/notes.md", at("agent/home/notes.md")),
-            ("/home/claude/.claude/CLAUDE.md", at("agent/home/.claude/CLAUDE.md")),
-            ("/home/claude/.claude/projects/-workspace/a.jsonl", at("agent-sessions/4-9/projects/-workspace/a.jsonl")),
-            ("/home/claude/tmp/plot.png", at("agent/tmp/plot.png")),
-            ("/home/claude/inbox/3/a.png", at("agent-inbox/4-9/3/a.png")),
-            ("/run/polybius/build.lock", at("agent-locks/build.lock")),
+            ("/home/claude/notes.md", at("agents/claude/home/notes.md")),
+            ("/home/claude/.claude/CLAUDE.md", at("agents/claude/home/.claude/CLAUDE.md")),
+            (
+                "/home/claude/.claude/projects/-workspace/a.jsonl",
+                at("agents/claude/sessions/4-9/projects/-workspace/a.jsonl"),
+            ),
+            ("/home/claude/tmp/plot.png", at("agents/claude/home/tmp/plot.png")),
+            ("/home/claude/inbox/3/a.png", at("agents/claude/inbox/4-9/3/a.png")),
+            ("/run/polybius/build.lock", program("run/build.lock")),
             ("/srv/runs/1/out.txt", PathBuf::from("/srv/runs/1/out.txt")),
         ] {
             assert_eq!(view.host_of(Path::new(shown)), Some(host.clone()), "{shown}");
@@ -506,17 +518,24 @@ mod tests {
         for shown in ["/etc/passwd", "/workspace", "/workspace/other", "/srv/runs/backups/polybius.db", "/home/ops"] {
             assert_eq!(view.host_of(Path::new(shown)), None, "{shown}");
         }
-        for host in [at("polybius.db"), at("agent/home/tmp/old.png"), at("agent/work/other"), at("agent/inbox/3/a.png")] {
+        // Nor the workspace's database, another channel's copies, another place's inbox or session, another agent's
+        // copy of a channel it is given.
+        for host in [
+            layout.database(),
+            at("channels/other/copies/claude"),
+            at("agents/claude/inbox/4-0/3/a.png"),
+            at("agents/claude/sessions/4-0/projects"),
+            at("channels/engine/copies/aria/src/main.rs"),
+            at("channels/engine/copies/claude@4-9/src/main.rs"),
+        ] {
             assert_eq!(view.shown(&host), None, "{}", host.display());
         }
-        let _ = layout;
     }
 
     #[test]
     fn on_polybiuss_memory_the_core_is_read_where_claude_code_reads_its_memory() {
         let (_, view) = sample(false);
-        let at = |path: &str| PathBuf::from("/srv/space").join(path);
-        let core = at("agent-sessions/4-9/memory-core.md");
+        let core = at("agents/claude/sessions/4-9/memory-core.md");
         let view = view.with_memory(&core, &["CLAUDE.md.before-memory".to_owned(), "../escape".to_owned()]);
         let bound: Vec<(PathBuf, PathBuf, bool)> =
             view.binds().iter().map(|b| (b.host.clone(), b.container.clone(), b.rw)).collect();
@@ -536,15 +555,17 @@ mod tests {
     #[test]
     fn a_resident_session_has_its_own_copy_where_the_shared_one_is_shown() {
         let (_, view) = sample(true);
-        let at = |path: &str| PathBuf::from("/srv/space").join(path);
-        let own = Bind::new(at("agent-sessions-work/4-9/engine"), "/workspace/engine", true);
-        let cache = Bind::new(at("agent-targets/engine"), "/workspace/engine/target", true);
+        let own = Bind::new(at("channels/engine/copies/claude@4-9"), "/workspace/engine", true);
+        let cache = Bind::new(at("channels/engine/copies/claude@cache"), "/workspace/engine/target", true);
         let position = |bind: &Bind| view.binds().iter().position(|b| b == bind);
         assert!(position(&own).unwrap() < position(&cache).unwrap(), "{:?}", view.binds());
-        assert_eq!(view.host_of(Path::new("/workspace/engine/target/debug/x")), Some(at("agent-targets/engine/debug/x")));
-        assert_eq!(view.host_of(Path::new("/workspace/engine/a.rs")), Some(at("agent-sessions-work/4-9/engine/a.rs")));
+        assert_eq!(
+            view.host_of(Path::new("/workspace/engine/target/debug/x")),
+            Some(at("channels/engine/copies/claude@cache/debug/x"))
+        );
+        assert_eq!(view.host_of(Path::new("/workspace/engine/a.rs")), Some(at("channels/engine/copies/claude@4-9/a.rs")));
         // (The copy it may only read stays the shared one.)
-        assert_eq!(view.host_of(Path::new("/workspace/design/b.md")), Some(at("agent/work/design/b.md")));
+        assert_eq!(view.host_of(Path::new("/workspace/design/b.md")), Some(at("channels/design/copies/claude/b.md")));
     }
 
     #[test]
@@ -563,16 +584,15 @@ mod tests {
     fn only_the_agents_own_files_are_attached_by_their_paths_in_the_view() {
         let root = std::env::temp_dir().join(format!("polybius-view-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let layout = Layout::legacy(&root);
+        let layout = Layout::within(&root);
         let place = (4, None);
         let engine = channel(7, "engine");
-        let copies = [copy_of(engine, layout.copy("engine"), layout.repository(7, "engine"), true)];
-        for folder in
-            [layout.copy("engine"), layout.agent_home().join(".claude"), layout.agent_tmp(), layout.session_inbox(place)]
-        {
+        let copy = layout.copy_of(&engine, None);
+        let copies = [copy_of(engine, copy.clone(), layout.repository(7, "engine"), true)];
+        for folder in [copy.clone(), layout.agent_home().join(".claude"), layout.agent_tmp(), layout.session_inbox(place)] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        std::fs::write(layout.copy("engine").join("a.md"), "a").unwrap();
+        std::fs::write(copy.join("a.md"), "a").unwrap();
         std::fs::write(layout.agent_home().join("plot.png"), "png").unwrap();
         std::fs::write(layout.agent_tmp().join("out.txt"), "out").unwrap();
         std::fs::write(layout.session_inbox(place).join("pic.jpg"), "jpg").unwrap();
@@ -592,8 +612,8 @@ mod tests {
         };
         let folders = View::of(&given).folders(&layout);
         let found = |given: &str| folders.attachable(given);
-        assert_eq!(found("/workspace/engine/a.md"), Ok(layout.copy("engine").join("a.md")));
-        assert_eq!(found("engine/a.md"), Ok(layout.copy("engine").join("a.md")), "from the working folder");
+        assert_eq!(found("/workspace/engine/a.md"), Ok(copy.join("a.md")));
+        assert_eq!(found("engine/a.md"), Ok(copy.join("a.md")), "from the working folder");
         assert_eq!(found("~/plot.png"), Ok(layout.agent_home().join("plot.png")));
         assert_eq!(found("/home/claude/tmp/out.txt"), Ok(layout.agent_tmp().join("out.txt")));
         assert_eq!(found("/home/claude/inbox/pic.jpg"), Ok(layout.session_inbox(place).join("pic.jpg")));
@@ -606,7 +626,7 @@ mod tests {
             "/workspace/other/a.md",
             "/home/claude/.claude/.credentials.json",
             "~/../../etc/passwd",
-            root.join("polybius.db").to_str().unwrap(),
+            layout.database().to_str().unwrap(),
         ] {
             assert!(found(refused).is_err(), "{refused}");
         }
@@ -627,9 +647,10 @@ mod tests {
             assert_eq!(view.shown(&layout.signing_keys().join("3")), None);
             assert_eq!(view.shown(&layout.push_key()), None);
         }
-        let layout = Layout::legacy("/srv/space");
-        outside(&layout, &chores(&layout, &layout.copy("engine"), Some(&layout.repository(7, "engine"))));
-        outside(&layout, &chores(&layout, &layout.session_copies_of((4, Some(9))).join("engine"), None));
+        let layout = Layout::within("/srv/space");
+        let engine = channel(7, "engine");
+        outside(&layout, &chores(&layout, &layout.copy_of(&engine, None), Some(&layout.repository(7, "engine"))));
+        outside(&layout, &chores(&layout, &layout.copy_of(&engine, Some((4, Some(9)))), None));
         outside(&layout, &signing_in(&layout, "claude").0);
     }
 
@@ -643,7 +664,7 @@ mod tests {
             assert_eq!(home_with(root, server, odd), PathBuf::from("/home/agent"), "{odd:?}");
         }
         assert_eq!(home_with(Path::new("/home/agent/space"), server, "ops"), PathBuf::from("/home/polybius-agent"));
-        let layout = Layout::legacy("/srv/space");
+        let layout = Layout::within("/srv/space");
         let reserved = reserved(&layout, "claude");
         for path in ["/workspace", "/opt/polybius", "/run/polybius", "/opt/node", "/opt/cargo"] {
             assert!(reserved.contains(&PathBuf::from(path)), "{path}");

@@ -655,25 +655,27 @@ mod tests {
         }
         crate::db::set_setting(&state.db, "home_channel", Some(&id.to_string())).await.unwrap();
         crate::db::set_setting(&state.db, &format!("agent_schedule_thread_{id}"), Some("1")).await.unwrap();
-        // The agent's copies of it, beside those of the other channel (and of one named much like it).
-        let copy = |root: &str| data.join(root);
+        // The agents' copies of it, and the agent's inbox and sessions there, beside those of the other channel.
+        let root = state.layout.root().to_owned();
+        let copy = |inside: &str| root.join(inside);
         let gone = [
-            "agent/work/design".to_owned(),
-            "agent/work/design-kept-12".to_owned(),
-            "agent-sessions-work/9-0/design".to_owned(),
-            "agent-sessions-work/aside/9-0-design-kept-12".to_owned(),
-            "agent-targets/design".to_owned(),
-            format!("agent-inbox/{id}-0"),
-            format!("agent-sessions/{id}-{id}"),
+            "channels/design/copies/claude".to_owned(),
+            "channels/design/copies/claude@kept-12".to_owned(),
+            "channels/design/copies/claude@9-0".to_owned(),
+            "channels/design/copies/claude@cache".to_owned(),
+            "channels/design/copies/aria".to_owned(),
+            format!("agents/claude/inbox/{id}-0"),
+            format!("agents/claude/sessions/{id}-{id}"),
         ];
         let stays = [
-            "agent/work/general",
-            "agent/work/my-design-kept-12",
-            "agent-sessions-work/9-0/general",
-            "agent-sessions-work/aside/9-0-my-design-kept-12",
-            "agent-targets/general",
+            "channels/general/copies/claude".to_owned(),
+            "channels/general/copies/claude@kept-12".to_owned(),
+            "channels/general/copies/claude@9-0".to_owned(),
+            "channels/general/copies/claude@cache".to_owned(),
+            format!("agents/claude/inbox/{}-0", kept.id),
+            format!("agents/claude/sessions/{}-{id}", kept.id),
         ];
-        for folder in gone.iter().map(String::as_str).chain(stays) {
+        for folder in gone.iter().chain(&stays) {
             std::fs::create_dir_all(copy(folder)).unwrap();
         }
 
@@ -703,7 +705,7 @@ mod tests {
             assert_eq!(count(&state, table, kept.id).await, rows, "{table}");
         }
         assert!(state.git.path_of(kept.id).is_dir());
-        for folder in stays {
+        for folder in &stays {
             assert!(copy(folder).exists(), "{folder}");
         }
         assert_eq!(listed(&state, bo).await, [kept.id]);

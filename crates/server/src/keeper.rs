@@ -702,7 +702,7 @@ mod tests {
         for other in ["", "120", "a-120-0", "1-2-3-4", "7-120-"] {
             assert_eq!(seat_named(other), None, "{other:?}");
         }
-        let layout = crate::layout::Layout::Legacy { data: PathBuf::from("/data"), other: None };
+        let layout = crate::layout::Layout::within("/data");
         let sockets = layout.session_sockets(crate::jobs::Seat::new((120, Some(45)), 7));
         let name = sockets.file_name().unwrap().to_str().unwrap();
         assert_eq!(seat_named(name.strip_prefix("session-").unwrap()), Some((Some(7), (120, Some(45)))));

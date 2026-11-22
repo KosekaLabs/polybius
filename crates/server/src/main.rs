@@ -527,7 +527,7 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
     remove_leftovers(&folders);
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
-    crate::layout::note_established(&layout).context("Could not note the new layout in the data folder.")?;
+    crate::layout::note_established(&layout).context("Could not note the workspace in the data folder.")?;
     Ok((layout, db))
 }
 

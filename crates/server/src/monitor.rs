@@ -1126,9 +1126,10 @@ mod tests {
             return;
         }
         let data = std::env::temp_dir().join(format!("polybius-monitor-{}", std::process::id()));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("polybius.db"), vec![0; 4096]).unwrap();
-        let mut reader = Reader::new(Layout::legacy(&data));
+        let layout = Layout::within(&data);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        std::fs::write(layout.database(), vec![0; 4096]).unwrap();
+        let mut reader = Reader::new(layout);
         let first = reader.read(Vec::new(), None).unwrap();
         assert!(first.cpu.total.abs() < f32::EPSILON, "the first reading has nothing to compare to");
         // Some work, for the second reading to see.
