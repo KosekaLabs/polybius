@@ -1,6 +1,6 @@
 //! How large an agent's context window is, in its row of the Agents card (the heads only): always a number, any number
 //! of thousands of tokens from 100K to 1M, typed, or 50K less or more a press away (said shortly, `i18n::compact`);
-//! never "automatic" (Amon, 2026-11-22). An agent whose window was left automatic shows what that meant (what Claude
+//! never "automatic" (2026-11-22). An agent whose window was left automatic shows what that meant (what Claude
 //! Code says for its model, else the largest), and it is saved so, chosen. Saved at once. The server rolls the
 //! agent's sessions over before the window is full, and applies a change at once.
 //!

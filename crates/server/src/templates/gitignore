@@ -1,0 +1,63 @@
+# What a channel's repository never holds (Polybius writes this file in a new channel's first commit; change it freely).
+# The channel's log and its large files live in its data folder, outside the repository.
+
+# Build
+*.egg-info
+*.py[oc]
+/bin/
+/lib/
+build
+dist
+dist-js
+dist-ssr
+lib-types
+wheels
+
+# Cache
+.cache
+.mf
+.rollup.cache
+__pycache__
+tsconfig.tsbuildinfo
+
+# Development
+*.local
+.env
+.env.*
+!.env.example
+.venv
+node_modules
+target
+tmp
+
+# Secrets
+*.key
+*.pem
+*.p12
+
+# Editors and systems
+*.njsproj
+*.ntvs*
+*.sln
+*.sublime*
+*.suo
+*.sw?
+.DS_Store
+Thumbs.db
+.idea
+.vs
+.vscode
+.zed
+
+# Logs
+*.log
+logs
+lerna-debug.log*
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Yarn
+.yarn/*
+!.yarn/releases
