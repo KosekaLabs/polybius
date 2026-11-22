@@ -1773,9 +1773,12 @@ function mount(host, options) {
 		}
 	}
 
-	// A deletion the browser would get wrong is done here, on the text: one that touches a chip (a chip goes like one
-	// character), and one from a place that is no text of the editor's own (an anchor, a place between elements), where
-	// the browser would delete only the anchor's invisible character, or nothing. Whether it did it.
+	// A deletion the browser would get wrong is done here, on the text: one that touches a chip, and one from a place that
+	// is no text of the editor's own (an anchor, a place between elements), where the browser would delete only the
+	// anchor's invisible character, or nothing. A file goes only once picked (clicked or tapped, which selects it, its
+	// outline showing: `pickChip`), or within a selection (Amon, 2026-11-22): from a caret beside it, a deletion steps
+	// over it, deleting nothing, and one reaching further (a word, a line) deletes the text around it and keeps it.
+	// Whether it did it.
 	function deleteWithChips(event, type) {
 		const state = scan()
 		const range = readSelection(state)
@@ -1787,28 +1790,74 @@ function mount(host, options) {
 			const node = selectionInEditor()?.focusNode
 			const besideChip = text[start - 1] === OBJECT || text[start] === OBJECT
 			const placeOnly = besideChip && (!inOwnText(node) || !!node.parentElement?.closest(".pbx-anchor"))
-			if (type === "deleteContentBackward" && text[start - 1] === OBJECT) start--
-			else if (type === "deleteContentForward" && text[end] === OBJECT) end++
-			else if (placeOnly) {
+			const backward = type.endsWith("Backward")
+			if (type === "deleteContentBackward" && text[start - 1] === OBJECT) {
+				event.preventDefault()
+				stepTo(collapsed(start - 1))
+				return true
+			}
+			if (type === "deleteContentForward" && text[end] === OBJECT) {
+				event.preventDefault()
+				stepTo(collapsed(end + 1))
+				return true
+			}
+			if (placeOnly) {
 				const span = deletionSpan(state, type, start)
 				if (!span) return false
 				event.preventDefault()
-				if (span[0] !== span[1]) edit(span[0], span[1], "", [], "delete", collapsed(span[0]))
+				if (span[0] !== span[1]) keepChipsIn(state, span[0], span[1], backward)
 				return true
-			} else {
-				const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
-				if (target) {
-					const a = offsetOf(state, target.startContainer, target.startOffset)
-					const b = offsetOf(state, target.endContainer, target.endOffset)
-					start = Math.min(a, b)
-					end = Math.max(a, b)
-				}
 			}
+			const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
+			if (target) {
+				const a = offsetOf(state, target.startContainer, target.startOffset)
+				const b = offsetOf(state, target.endContainer, target.endOffset)
+				start = Math.min(a, b)
+				end = Math.max(a, b)
+			}
+			if (start === end || !text.slice(start, end).includes(OBJECT)) return false
+			event.preventDefault()
+			keepChipsIn(state, start, end, backward)
+			return true
 		}
-		if (start === end || !text.slice(start, end).includes(OBJECT)) return false
+		if (!text.slice(start, end).includes(OBJECT)) return false
 		event.preventDefault()
 		edit(start, end, "", [], "delete", collapsed(start))
 		return true
+	}
+
+	// Deletes the text from `start` to `end` but the files in it, which stay, side by side; the caret after them going
+	// backward, before them going forward.
+	function keepChipsIn(state, start, end, backward) {
+		const text = state.text
+		const first = countObjects(text, 0, start)
+		const count = countObjects(text, start, end)
+		const kept = OBJECT.repeat(count)
+		if (kept.length === end - start) {
+			stepTo(collapsed(backward ? start : end))
+			return
+		}
+		edit(start, end, kept, state.files.slice(first, first + count), "delete", collapsed(backward ? start + count : start))
+	}
+
+	// The caret moved there, nothing deleted.
+	function stepTo(range) {
+		remembered = range
+		writeSelection(range)
+		refresh()
+	}
+
+	// A file clicked or tapped is picked: selected alone, its outline showing (`data-sel`), so that Delete or Backspace
+	// takes it away.
+	function pickChip(chip) {
+		const state = scan()
+		const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.node === chip)
+		if (!item) return
+		const range = {start: item.from, end: item.from + 1, backward: false}
+		remembered = range
+		if (!focused() && lastPointer === "mouse") editor.focus({preventScroll: true})
+		if (focused()) writeSelection(range, state)
+		refresh()
 	}
 
 	// Whether what is typed now lands where the caret shows if the browser types it: over no chip, and beside one only
@@ -3105,6 +3154,7 @@ function mount(host, options) {
 		if (!tapped || !editor.contains(tapped.chip) || event.touches.length) return
 		event.preventDefault()
 		const file = tapped.chip[FILE]
+		pickChip(tapped.chip)
 		if (isVoice(file) || isRecording(file)) {
 			pressVoice(tapped.chip, tapped.part)
 			return
@@ -3131,6 +3181,8 @@ function mount(host, options) {
 			event.preventDefault()
 			return
 		}
+		// Clicked, it is picked (Delete takes it away).
+		pickChip(chip)
 		// A voice message's parts act on a click (or a tap the browser turned into one), as on a tap.
 		if (isVoice(chip[FILE]) || isRecording(chip[FILE])) {
 			event.preventDefault()

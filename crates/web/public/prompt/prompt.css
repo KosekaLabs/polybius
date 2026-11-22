@@ -338,6 +338,12 @@
 	opacity: 0.2;
 }
 
+/* Picked (clicked or tapped, or within a selection): its outline shows, and Delete or Backspace takes it away. */
+.pbx-chip[data-sel] {
+	outline: 2px solid var(--pbx-accent);
+	outline-offset: 1px;
+}
+
 .pbx-chip-face {
 	position: relative;
 	display: inline-block;

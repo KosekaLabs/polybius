@@ -169,20 +169,31 @@ await test("arrows on a line without a chip are the browser's", () => {
 	assert.equal(b.key("Home"), false)
 })
 
-await test("Backspace and Delete take a chip as one character, and undo brings it back", () => {
+await test("Backspace and Delete step over a chip beside the caret, deleting nothing; picked, it goes, and undo brings it back", () => {
 	const b = mount(linux, "ab@Fcd")
 	b.place(3)
 	b.remove("deleteContentBackward")
-	assert.equal(b.content(), "abcd")
-	assert.equal(b.at(), 2)
-	b.key("z", {ctrlKey: true})
 	assert.equal(b.content(), "ab@Fcd")
-	b.place(2)
-	b.remove("deleteContentForward")
-	assert.equal(b.content(), "abcd")
+	assert.equal(b.at(), 2, "the caret stepped over it")
+	b.remove("deleteContentBackward")
+	assert.equal(b.content(), "a@Fcd", "then the text before it goes")
+	const c = mount(linux, "ab@Fcd")
+	c.place(2)
+	c.remove("deleteContentForward")
+	assert.equal(c.content(), "ab@Fcd")
+	assert.equal(c.at(), 3)
+	// Clicked, it is picked (its outline shows); Backspace then takes it.
+	const chip = c.editor.querySelector(".pbx-chip")
+	c.editor.dispatch("click", {target: chip, ctrlKey: false, metaKey: false})
+	assert.deepEqual(c.caret(), {anchor: 2, focus: 3})
+	assert.ok(chip.hasAttribute("data-sel"))
+	c.remove("deleteContentBackward")
+	assert.equal(c.content(), "abcd")
+	c.key("z", {ctrlKey: true})
+	assert.equal(c.content(), "ab@Fcd")
 })
 
-await test("Backspace before a chip starting a line joins the lines; Delete there takes the chip", () => {
+await test("Backspace before a chip starting a line joins the lines; Delete there steps over the chip", () => {
 	const b = mount(linux, "x\n@Fy")
 	b.place(2)
 	b.remove("deleteContentBackward")
@@ -191,7 +202,8 @@ await test("Backspace before a chip starting a line joins the lines; Delete ther
 	const c = mount(linux, "x\n@Fy")
 	c.place(2)
 	c.remove("deleteContentForward")
-	assert.equal(c.content(), "x\ny")
+	assert.equal(c.content(), "x\n@Fy")
+	assert.equal(c.at(), 3)
 })
 
 await test("deleting at the very start or end next to a chip", () => {
@@ -203,7 +215,8 @@ await test("deleting at the very start or end next to a chip", () => {
 	b.remove("deleteContentForward")
 	assert.equal(b.content(), "@F")
 	b.remove("deleteContentBackward")
-	assert.equal(b.content(), "")
+	assert.equal(b.content(), "@F")
+	assert.equal(b.at(), 0)
 })
 
 await test("Shift and the arrows select across a chip; typing replaces the selection", () => {
@@ -338,7 +351,7 @@ await test("an @ typed beside a chip lists the parties", () => {
 	assert.equal(b.content(), "@F@claude ")
 })
 
-await test("a chip has no ×; a tap shows its preview and a second hides it, neither moving the caret", () => {
+await test("a chip has no ×; a tap picks it and shows its preview, and a second hides it", () => {
 	const b = mount(linux, "ab@Fcd")
 	b.place(1)
 	const chip = b.editor.querySelector(".pbx-chip")
@@ -348,10 +361,10 @@ await test("a chip has no ×; a tap shows its preview and a second hides it, nei
 		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
 		return b.editor.dispatch("touchend", {target: chip, touches: []})
 	}
-	assert.ok(tap().defaultPrevented, "its lift does nothing else: no caret moved, no keyboard raised")
+	assert.ok(tap().defaultPrevented, "its lift does nothing else: no keyboard raised")
 	assert.equal(preview.hidden, false)
 	assert.ok(chip.hasAttribute("data-previewed"))
-	assert.equal(b.at(), 1)
+	assert.deepEqual(b.caret(), {anchor: 2, focus: 3}, "it is picked: selected alone, so Delete takes it")
 	tap()
 	assert.equal(preview.hidden, true)
 	assert.ok(!chip.hasAttribute("data-previewed"))
@@ -730,7 +743,8 @@ await test("a recording whose chip is deleted is thrown away: it stops, and undo
 	b.place(5)
 	b.box.setRecording({state: "recording", label: "0:02"})
 	assert.ok(b.editor.querySelector(".pbx-rec-chip"))
-	// Backspace after it takes it, as any chip.
+	// Picked, Backspace takes it, as any chip.
+	b.click(b.editor.querySelector(".pbx-rec-chip"))
 	b.editor.dispatch("beforeinput", {inputType: "deleteContentBackward", isComposing: false, getTargetRanges: () => []})
 	b.flush()
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
