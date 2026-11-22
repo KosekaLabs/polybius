@@ -647,11 +647,15 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	// A press in the menu keeps it (to scroll it, or to type in it).
 	document.dispatch("pointerdown", {target: text, pointerType: "mouse", button: 0})
 	assert.equal(preview.hidden, false)
-	// Typed, then Enter: kept, and handed to the host; the menu stays.
+	// Enter starts a new line (a transcript has paragraphs): nothing kept yet.
 	text.focus()
-	text.textContent = "hello, there"
 	const enter = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
-	assert.ok(enter.defaultPrevented, "Enter adds no line")
+	assert.ok(!enter.defaultPrevented, "Enter adds a line")
+	assert.equal(corrections.length, 0)
+	// Typed, then ⌘/Ctrl+Enter: kept, and handed to the host; the menu stays.
+	text.textContent = "hello, there"
+	const keep = preview.dispatch("keydown", {target: text, key: "Enter", ctrlKey: true, stopPropagation() {}})
+	assert.ok(keep.defaultPrevented, "Ctrl+Enter adds no line")
 	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
 	assert.equal(preview.hidden, false)
 	// Saved by the host: the menu shows the new one.
