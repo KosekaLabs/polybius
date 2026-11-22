@@ -384,8 +384,9 @@ async function steps(page) {
 		await page.click('button[aria-label="New channel"]')
 		await page.click('input[placeholder="Website redesign"]')
 		await page.send("Input.insertText", {text: channel})
-		await page.until(`!document.querySelector('form button[type="submit"]').disabled`, "the channel's name taken")
-		await page.click('form button[type="submit"]')
+		// (The dialog's own button: the views kept hidden, the server's settings among them, have forms of their own.)
+		await page.until(`!document.querySelector('[role=dialog] form button[type="submit"]').disabled`, "the channel's name taken")
+		await page.click('[role=dialog] form button[type="submit"]')
 		await page.until(`!!document.querySelector(".pbx-editor") && getComputedStyle(document.querySelector(".pbx")).opacity !== "0"`, "the message box")
 		await page.until(
 			`[...document.querySelectorAll("a, button, [role=button], li")].some((e) => e.textContent.trim() === ${JSON.stringify(channel)})`,
@@ -733,11 +734,11 @@ async function steps(page) {
 		await page.until(`${shown(".file-chip[data-image]")}.length === 2`, "the second picture in the conversation", 30_000)
 	})
 
-	// The element shown whose words are `words` (else whose name is), the first among those `selector` finds, marked
-	// `data-e2e="<name>"` to be clicked.
+	// The element shown (not in a view kept hidden) whose words are `words` (else whose name is), the first among those
+	// `selector` finds, marked `data-e2e="<name>"` to be clicked.
 	const mark = (selector, words, name) =>
 		page.until(
-			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0);
+			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
 				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
 				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
 			`"${words}" to show`
