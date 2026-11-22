@@ -6952,13 +6952,13 @@
 	}
 
 	/* (Drawn by the picture, at its size under the finger, so it grows and moves with it through the wave and stays
-	   until the conversation is opened: the picture's own edge lit, with no gap, over its outermost 1px at rest (scale
-	   0.4).) */
+	   until the conversation is opened: the picture's own edge lit, with no gap, over its outermost 1.4px at rest
+	   (scale 0.4).) */
 	.rail-item.unread .rail-face::after {
 		content: "";
 		position: absolute;
 		inset: 0;
-		border: 2.5px solid rgb(var(--accent));
+		border: 3.5px solid rgb(var(--accent));
 		border-radius: 9999px;
 		pointer-events: none;
 	}
