@@ -138,6 +138,7 @@ impl FileRef {
                 mime: self.mime.clone(),
                 size: self.size,
                 voice_ms: self.voice_ms,
+                live: None,
             }),
         }
     }
@@ -414,7 +415,7 @@ async fn upload_retrying(
     let mut delay = 1_000;
     let mut tries = 0;
     loop {
-        let result = api::upload(blob, &upload.name, upload.voice_ms, None).await;
+        let result = api::upload(blob, &upload.name, upload.voice_ms, upload.live.as_deref()).await;
         tries += 1;
         match result {
             Err(e) if matches!(e.status, 0 | 502 | 503 | 504) && (tries < 3 || !store.online.get_untracked()) => {
@@ -564,11 +565,11 @@ pub fn transcript_corrected(store: Store, key: DraftKey, attachment: &Attachment
 }
 
 /// Keeps a voice recording in a place's draft, as a file uploading into it (sent with the message, as a voice message).
-pub fn keep_clip(store: Store, key: DraftKey, blob: web_sys::Blob, ms: i64) {
+pub fn keep_clip(store: Store, key: DraftKey, blob: web_sys::Blob, ms: i64, live: Option<String>) {
     let mime = blob.type_();
     #[allow(clippy::cast_possible_truncation)]
     let size = blob.size() as i64;
-    let upload = Upload { key: new_key(), name: voice_name(&mime).to_owned(), mime, size, voice_ms: Some(ms) };
+    let upload = Upload { key: new_key(), name: voice_name(&mime).to_owned(), mime, size, voice_ms: Some(ms), live };
     upload_into(store, key, upload, blob, true);
 }
 
@@ -642,7 +643,7 @@ pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
                     restore(store, left.key, content_of(with));
                 }
                 if let Some(blob) = left.blob {
-                    keep_clip(store, left.key, blob, left.ms);
+                    keep_clip(store, left.key, blob, left.ms, Some(left.id.to_string()));
                 }
             }
             crate::keep::forget_recording(left.key, left.id);
@@ -848,7 +849,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let upload = move |file: web_sys::File| {
         #[allow(clippy::cast_possible_truncation)]
         let attach = move |blob: web_sys::Blob, name: String, mime: String| {
-            let upload = Upload { key: new_key(), name, mime, size: blob.size() as i64, voice_ms: None };
+            let upload = Upload { key: new_key(), name, mime, size: blob.size() as i64, voice_ms: None, live: None };
             upload_into(store, key, upload, blob, true);
         };
         // A picture not every browser shows (a HEIC from an iPhone) is made into one that every browser shows first.
@@ -926,7 +927,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
         recorder.start(store, key, move |blob, ms, send, pieces| {
             if !send {
-                keep_clip(store, key, blob, ms);
+                keep_clip(store, key, blob, ms, Some(pieces.live_key()));
                 pieces.forget();
                 return;
             }
@@ -951,7 +952,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     }
                     Err(e) => {
                         restore(store, key, written);
-                        keep_clip(store, key, blob, ms);
+                        keep_clip(store, key, blob, ms, Some(pieces.live_key()));
                         if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                     }
                 }

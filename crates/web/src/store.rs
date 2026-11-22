@@ -209,6 +209,10 @@ pub struct Upload {
     pub size: i64,
     #[serde(default)]
     pub voice_ms: Option<i64>,
+    /// For a voice message, the key its recording went to the server under as it was made (`/api/voice/live/{key}`):
+    /// sent with its upload, so that only what is left after the parts transcribed live is transcribed then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
 }
 
 impl Draft {
@@ -1178,7 +1182,7 @@ mod tests {
     }
 
     fn uploading(key: &str) -> DraftFile {
-        DraftFile::Uploading(Upload { key: key.into(), name: "a.pdf".into(), mime: String::new(), size: 1, voice_ms: None })
+        DraftFile::Uploading(Upload { key: key.into(), name: "a.pdf".into(), mime: String::new(), size: 1, voice_ms: None, live: None })
     }
 
     fn ids(files: &[Attachment]) -> Vec<Id> {

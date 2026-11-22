@@ -1,8 +1,11 @@
 //! Voice messages transcribed while they are recorded, so the transcript comes seconds after the last word rather than
 //! a whole recording's time after it: the browser sends each second of a recording as it comes (`PUT
 //! /api/voice/live/{key}/{seq}`), the server keeps them end to end (a recording cut short, which decodes as far as it
-//! goes), and once 32 seconds are there past what is transcribed, transcribes the next 24 to 30, cut at the quietest
-//! half second there (between two words, not in one), in the language heard in the first part. When the voice message
+//! goes), and once 14 seconds are there past what is transcribed, transcribes the next 8 to 12, cut at the quietest
+//! half second there (between two words, not in one), in the language heard in the first part: so the transcript
+//! follows the voice a quarter of a minute behind at most, and what is left to transcribe once it is sent is short,
+//! however long the voice message (Amon, 2026-11-22). What is heard so far is told to whoever asks
+//! (`GET /api/voice/live/{key}`: the transcript as it grows, for the voice message's transcript while it is recorded). When the voice message
 //! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined.
 //!
 //! Only while the model is on the graphics card now (`card`): a part is not kept waiting for it, while the whole
@@ -30,11 +33,11 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// What is transcribed as soon as there is that much past what is: enough for a window and the search for a cut.
-const AHEAD: f64 = 32.0;
+/// What is transcribed as soon as there is that much past what is: enough for a part and the search for a cut.
+const AHEAD: f64 = 14.0;
 /// Where a part may end, after its start: the quietest half second between these.
-const CUT_FROM: f64 = 24.0;
-const CUT_TO: f64 = 30.0;
+const CUT_FROM: f64 = 8.0;
+const CUT_TO: f64 = 12.0;
 /// The stretch whose loudness is weighed, looking for a cut.
 const QUIET: f64 = 0.5;
 /// Looked at every so many pieces (seconds), not at each: each look decodes the recording so far.
@@ -335,18 +338,18 @@ mod tests {
     #[test]
     fn a_part_ends_in_the_quiet() {
         let rate = 16_000;
-        // 40 seconds of a tone, silent from 27 to 27.6 s.
+        // 40 seconds of a tone, silent from 10 to 10.6 s.
         #[allow(clippy::cast_precision_loss)]
         let samples: Vec<f32> = (0..40 * rate)
             .map(|i| {
                 let t = i as f64 / f64::from(rate);
-                if (27.0..27.6).contains(&t) { 0.0 } else { (t * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.3 }
+                if (10.0..10.6).contains(&t) { 0.0 } else { (t * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.3 }
             })
             .collect();
         let cut = cut_after(&samples, rate, 0.0).unwrap();
-        assert!((27.0..27.6).contains(&cut), "{cut}");
-        assert_eq!(cut_after(&samples, rate, 10.0), None, "not enough after 10 s yet");
-        assert_eq!(cut_after(&samples[..31 * rate as usize], rate, 0.0), None);
+        assert!((10.0..10.6).contains(&cut), "{cut}");
+        assert_eq!(cut_after(&samples, rate, 30.0), None, "not enough after 30 s yet");
+        assert_eq!(cut_after(&samples[..13 * rate as usize], rate, 0.0), None);
     }
 
     #[test]
