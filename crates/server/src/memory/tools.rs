@@ -71,7 +71,8 @@ pub fn listing() -> Vec<Value> {
                         or `agent` (your own notes, recalled whoever you work for). Not given: the conversation's." },
                     "pin": { "type": "boolean", "description": "A fact always in your core (for its audience)." },
                     "due": { "type": "string", "description": "When a commitment comes due, in UTC (`2026-11-20 09:00`): \
-                        it shows in your core from then on." },
+                        it shows in your core from then on, and Polybius wakes you then, once, where you write it (to \
+                        be woken when you wait on something no notice will tell you of)." },
                     "new": { "type": "boolean", "description": "true: keep this fact beside a close one, rather than be \
                         shown it." },
                 },
