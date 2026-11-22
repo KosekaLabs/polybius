@@ -584,8 +584,6 @@ pub async fn open_in(
     // with none (before any repository is made), then every channel is a repository: those made before are made so,
     // and their folders brought in.
     repos::settle_default_branch(&state).await;
-    // What the database still says of the folders the workspace moved from, if it moved.
-    layout::migrate::settle(&state).await;
     space::settle_agent_reading(&state.db).await;
     reads::settle_unread_since(&state.db).await;
     repos::establish_all(&state).await.context("Could not make the channels' repositories.")?;
@@ -608,8 +606,6 @@ pub async fn open_in(
 /// and the command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the
 /// old one stops taking connections (those open finish).
 pub async fn serve(layout: Layout) -> Result<()> {
-    // (A move to the new folders cut short goes on, and one asked for is made: the server then restarts into them.)
-    let layout = layout::migrate::at_start(layout).await?;
     let data = layout.data();
     layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
@@ -683,8 +679,6 @@ pub async fn serve(layout: Layout) -> Result<()> {
         }
     }
     deploy::started(&state);
-    // A workspace in the legacy layout moves to the new one once this version has served a while (see `migrate`).
-    layout::migrate::schedule(&state);
     // What was asked of each agent and not answered when the server stopped runs again.
     for workspace in install.all() {
         pending::resume(&workspace);

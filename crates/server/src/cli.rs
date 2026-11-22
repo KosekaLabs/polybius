@@ -125,13 +125,7 @@ Commands:
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
   rollback                     Puts the version before back, and restarts into it.
-  layout                       Says where the workspace and the program are kept, and whether they move to the new
-                               folders (~/polybius for the data, ~/.polybius for the program).
-  layout migrate [--dry-run]   Moves them there now: the server restarts once the agent is at a safe point, and moves
-                               them as it starts (the server stopped, the command moves them). --dry-run: says how.
-  layout undo                  Puts a moved workspace back where it was, and keeps it there (the server stopped).
-  layout cleanup               Removes what the old folder keeps once the workspace moved (its links, and what
-                               `layout undo` needs).
+  layout                       Says where the workspace's data and the program are kept.
   self-test                    Runs the agents' self-test: an agent's life through the code that runs it, with a
                                stand-in for its harness (no model). Every update runs it on the new version first.
   help                         Shows this.
@@ -273,18 +267,6 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             };
             let answer = match asked {
                 Some(answer) => answer,
-                // (Moving the folders, or putting them back, works on the folders themselves, the workspace closed.)
-                None if matches!(words.as_slice(), [command, verb] if command == "layout" && (verb == "migrate" || verb == "undo")) =>
-                {
-                    let done = match words[1].as_str() {
-                        "migrate" => crate::layout::migrate::migrate_directly(&layout).await,
-                        _ => crate::layout::migrate::undo_directly(&layout).await,
-                    };
-                    match done {
-                        Ok(text) => Answer { ok: true, text },
-                        Err(text) => Answer { ok: false, text },
-                    }
-                }
                 None => run_directly(&layout, &words, root).await?,
             };
             if answer.ok {
@@ -810,27 +792,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             Ok(format!("The last {count} backups are kept."))
         }
         ("conduct", rest) => crate::conduct::command(state, rest).await,
-        ("layout", []) => Ok(crate::layout::migrate::described(&state.layout)),
-        ("layout", ["migrate", "--dry-run"]) => crate::layout::migrate::planned(state).await.map(|plan| plan.said()),
-        ("layout", ["migrate"]) => {
-            let plan = crate::layout::migrate::planned(state).await?;
-            if !plan.problems.is_empty() {
-                return Err(plan.problems.join(" "));
-            }
-            for asked in [crate::layout::migrate::FAILED, crate::layout::migrate::HELD] {
-                let _ = std::fs::remove_file(state.layout.data().join(asked));
-            }
-            let state = state.clone();
-            tokio::spawn(async move {
-                let problem = crate::layout::migrate::move_now(&state).await;
-                tracing::warn!("Polybius's folders were not moved: {problem}");
-            });
-            Ok("Moving Polybius's folders: it restarts once the agent is at a safe point, and moves them as it starts \
-                (`polybius layout` says where they are)."
-                .into())
-        }
-        ("layout", ["undo"]) => Err("Stop the server first (`systemctl --user stop polybius`), then undo the move.".into()),
-        ("layout", ["cleanup"]) => crate::layout::migrate::cleanup(&state.layout),
+        ("layout", []) => Ok(crate::layout::described(&state.layout)),
         ("transcription", rest) => crate::transcribe::command(state, rest).await,
         ("builds", []) => crate::builds::described(state).await.map_err(said),
         ("builds", ["clean"]) => {
