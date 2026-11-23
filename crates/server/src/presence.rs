@@ -1431,7 +1431,7 @@ mod tests {
         {
             let conn = db.conn().await;
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (1, 'cy', 'Cy', '', 0)",
+                "INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'cy', 'Cy', 0)",
                 (),
             )
             .await

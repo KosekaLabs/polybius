@@ -1141,8 +1141,8 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('claude', 'Claude', '!', 'agent', 1, 0);
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
                  INSERT INTO channels (kind, name, created_by, created_at)
                  VALUES ('channel', 'general', 1, 0), ('channel', 'design', 1, 0), ('channel', 'team', 1, 0);",
             )

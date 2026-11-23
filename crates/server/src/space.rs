@@ -3,8 +3,8 @@
 //! channels of the person asking (`agent_reads_own_channels`). Its icon is
 //! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
 //! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
-//! workspace no longer uploads any. A workspace that did keeps its `fonts` table, its `space_font` setting and the
-//! files in its data folder's `fonts/`, all unused.
+//! workspace no longer uploads any. A workspace that did keeps its `space_font` setting and the files in its data
+//! folder's `fonts/`, both unused.
 
 use axum::{Json, body::Body, extract::State, response::Response};
 use polybius_protocol::words::words;

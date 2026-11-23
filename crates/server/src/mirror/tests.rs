@@ -638,8 +638,8 @@ async fn a_given_repository_dry_run() {
         let id = parts.next().and_then(|i| i.parse::<i64>().ok());
         let conn = state.db.conn().await;
         conn.execute(
-            "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-             SELECT ?1, ?1, '!', 'member', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?1)",
+            "INSERT INTO users (username, display_name, role, is_agent, created_at)
+             SELECT ?1, ?1, 'member', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?1)",
             [username.clone()],
         )
         .await

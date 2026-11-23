@@ -712,6 +712,24 @@ Expired: nobody answered in time.'
     );
     CREATE INDEX agent_jobs_by_agent ON agent_jobs(agent_id, ended_at);
     ",
+    // 43: what nothing reads any more goes. The tables the installation's accounts took over (the sessions, the
+    // invites, the devices and the notification subscriptions: see `accounts`), and the fonts once uploaded to a
+    // workspace; of a party, the hash of a password nobody signs in with, and what roles and powers replaced in
+    // migration 31 (`is_admin`, `may_deploy`, and a member's `may_manage`); of a repository, its kind and its address
+    // elsewhere: each is hosted here.
+    "
+    DROP TABLE sessions;
+    DROP TABLE invites;
+    DROP TABLE devices;
+    DROP TABLE push_subscriptions;
+    DROP TABLE fonts;
+    ALTER TABLE users DROP COLUMN password_hash;
+    ALTER TABLE users DROP COLUMN is_admin;
+    ALTER TABLE users DROP COLUMN may_deploy;
+    ALTER TABLE members DROP COLUMN may_manage;
+    ALTER TABLE repositories DROP COLUMN kind;
+    ALTER TABLE repositories DROP COLUMN remote;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
@@ -848,4 +866,79 @@ pub async fn set_setting(db: &Db, key: &str, value: Option<&str>) -> crate::erro
         None => conn.execute("DELETE FROM settings WHERE key = ?1", [key]).await?,
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a query counting rows answers.
+    async fn count(db: &Db, sql: &str) -> i64 {
+        let conn = db.conn().await;
+        let mut rows = conn.query(sql, ()).await.unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_nothing_reads_goes_and_the_rest_stays() {
+        let folder = std::env::temp_dir().join(format!("polybius-unused-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
+        // A workspace from before migration 43: its people, a channel with its members and its repository, and a row
+        // in two of the tables that go.
+        let older = Db::open_before(&path, 43).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, may_deploy, role, created_at)
+                 VALUES ('ada', 'Ada', '!', 1, 0, 'head', 1), ('bo', 'Bo', '!', 0, 1, 'member', 2);
+                 INSERT INTO channels (kind, name, display_name, has_folder, created_by, created_at)
+                 VALUES ('channel', 'plans', 'Plans', 1, 1, 3);
+                 INSERT INTO members (channel_id, user_id, joined_at, may_manage, role)
+                 VALUES (1, 1, 3, 1, 'lead'), (1, 2, 4, 0, 'member');
+                 INSERT INTO repositories (channel_id, kind, name, remote, created_by, created_at)
+                 VALUES (1, 'hosted', 'plans', NULL, 1, 3);
+                 INSERT INTO fonts (name, mime, size, uploaded_by, created_at) VALUES ('one', 'font/woff2', 1, 1, 0);
+                 INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('hash', 1, 0, 0);",
+            )
+            .await
+            .unwrap();
+        drop(older);
+        let db = Db::open(&path).await.unwrap();
+        // The people, the channel, who is in it and its repository are as they were.
+        let people = crate::auth::all_users(&db).await.unwrap();
+        let roles: Vec<_> = people.iter().map(|u| (u.username.as_str(), u.role)).collect();
+        assert_eq!(roles, [("ada", polybius_protocol::Role::Head), ("bo", polybius_protocol::Role::Member)]);
+        let channel = crate::chat::channel_by_id(&db, 1).await.unwrap().unwrap();
+        assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[1, 2][..]));
+        assert_eq!(channel.leads, [1]);
+        assert_eq!(channel.repository.map(|r| r.name).as_deref(), Some("plans"));
+        assert_eq!((channel.has_folder, channel.created_by, channel.archived_at), (true, 1, None));
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM repositories WHERE created_by = 1 AND created_at = 3").await, 1);
+        // What went is no longer there, and a repository's name is still its own alone.
+        let gone = [
+            "SELECT password_hash FROM users",
+            "SELECT is_admin FROM users",
+            "SELECT may_deploy FROM users",
+            "SELECT may_manage FROM members",
+            "SELECT kind FROM repositories",
+            "SELECT remote FROM repositories",
+            "SELECT COUNT(*) FROM sessions",
+            "SELECT COUNT(*) FROM invites",
+            "SELECT COUNT(*) FROM devices",
+            "SELECT COUNT(*) FROM push_subscriptions",
+            "SELECT COUNT(*) FROM fonts",
+        ];
+        let conn = db.conn().await;
+        for sql in gone {
+            assert!(conn.query(sql, ()).await.is_err(), "{sql}");
+        }
+        let twice = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (2, 'plans', 1, 4)";
+        assert!(conn.execute(twice, ()).await.is_err());
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
