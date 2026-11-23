@@ -1979,6 +1979,16 @@ mod tests {
         String::from_utf8_lossy(&lock(&terminal.screen).scrollback.contents()).into_owned()
     }
 
+    /// Whether the program `name` itself runs in front of the terminal's shell. (Its group is in front a moment before
+    /// it does: the shell's copy that becomes it, which still takes a Ctrl-C as the shell does, and the program then
+    /// never gets it.)
+    fn runs_in_front(terminal: &Terminal, name: &str) -> bool {
+        // SAFETY: this only reads the descriptor.
+        let front = unsafe { libc::tcgetpgrp(terminal.master.as_raw_fd()) };
+        let running = std::fs::read_to_string(format!("/proc/{front}/comm")).unwrap_or_default();
+        front != terminal.pid && running.trim_end() == name
+    }
+
     #[test]
     fn the_shells_line_editor_reads_its_settings_and_highlights_no_paste() {
         let folder = std::env::temp_dir().join(format!("polybius-inputrc-{}", std::process::id()));
@@ -2260,7 +2270,7 @@ mod tests {
         assert_eq!(listed(&terminals).folder.as_deref(), Some("/"));
         // A program running in front of the shell: not ready, until it ends.
         assert!(terminal.run("sleep 30").await.unwrap());
-        until("the sleep in front", || !terminal.shell_in_front()).await;
+        until("the sleep in front", || runs_in_front(&terminal, "sleep")).await;
         assert!(!listed(&terminals).ready);
         terminal.type_in(vec![0x03]);
         until("the prompt after it", || listed(&terminals).ready).await;
