@@ -73,13 +73,11 @@ pub(super) async fn seen(state: &AppState, caller: &Caller, arguments: &Value) -
     let (message, channel, said) = message_for(state, caller, id).await?;
     let marks = crate::reads::marks(&state.db, channel.id).await.map_err(failed)?;
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let in_place =
-        |root: Option<Id>| root == message.thread_root || (message.thread_root.is_none() && root == Some(message.id));
     let (mut read, mut not_read) = (Vec::new(), Vec::new());
     for user in users.iter().filter(|u| channel.members.contains(&u.id) && u.id != message.author_id) {
         let mark = marks
             .iter()
-            .filter(|m| m.user_id == user.id && in_place(m.thread_root) && m.message_id >= message.id)
+            .filter(|m| m.user_id == user.id && message.shown_in((channel.id, m.thread_root)) && m.message_id >= message.id)
             .min_by_key(|m| m.at);
         match mark {
             Some(mark) => {
@@ -326,7 +324,7 @@ async fn writing_to(state: &AppState, agent: &User) -> Vec<(Id, String, Option<I
             ChannelKind::Channel => state
                 .live
                 .drafts(|d| d.body((activity.user_id, activity.channel_id, activity.thread_root)))
-                .is_some_and(|body| crate::agents::mentions(&body, &agent.username)),
+                .is_some_and(|body| polybius_protocol::mentions(&body, &agent.username)),
         };
         if !to_me {
             continue;

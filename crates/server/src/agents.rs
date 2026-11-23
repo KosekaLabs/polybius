@@ -30,7 +30,7 @@ use axum::{
 };
 use polybius_protocol::{
     AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message,
-    NewMessage, User,
+    NewMessage, User, mentions,
     words::{phrase, words},
 };
 use serde_json::{Value, json};
@@ -896,18 +896,6 @@ fn addressed(body: &str, channel: &Channel, agent: Id, username: &str) -> bool {
         ChannelKind::Channel => {}
     }
     mentions(body, username)
-}
-
-/// Whether `body` mentions `username`: `@` and the whole handle (letters, digits, `.`, `_`, `-`, without a final `.`),
-/// as the client marks them, so `@claude.smith` is someone else, and `me@claude.ai` is no mention at all.
-pub fn mentions(body: &str, username: &str) -> bool {
-    let lower = body.to_lowercase();
-    lower.match_indices('@').any(|(at, _)| {
-        let before_ok = lower[..at].chars().last().is_none_or(|c| !c.is_alphanumeric());
-        let after = &lower[at + 1..];
-        let len = after.find(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c))).unwrap_or(after.len());
-        before_ok && after[..len].trim_end_matches('.') == username
-    })
 }
 
 /// Whether an edit from `before` to `after` newly asks for the agent: only in a channel, when the mention of

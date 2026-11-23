@@ -232,16 +232,6 @@ fn work_of(agent: Id) -> Vec<(Place, Id)> {
     work
 }
 
-/// The places that show a message: the conversation outside threads, or its thread; and, for a message outside
-/// threads, the thread it may have begun.
-fn places_showing(message: &Message) -> Vec<Place> {
-    let mut places = vec![(message.channel_id, message.thread_root)];
-    if message.thread_root.is_none() {
-        places.push((message.channel_id, Some(message.id)));
-    }
-    places
-}
-
 /// Where the agent (`agent`, named `username`) is told of an edit of `message` in `channel` (its text `before` the
 /// edits) by its author `editor`, if the message is addressed to it: where it works on the editor's request, if it does
 /// in a place showing the message (`work`: the places of its work under way, each with whom it is for); else where it
@@ -259,12 +249,12 @@ fn addressed(
     if !channel.members.contains(&agent) {
         return None;
     }
-    let showing = places_showing(message);
+    let showing = message.places();
     if let Some((place, _)) = work.iter().find(|(place, asker)| *asker == editor && showing.contains(place)) {
         return Some(*place);
     }
     let direct = channel.kind == ChannelKind::Direct;
-    let mentions = crate::agents::mentions(before, username) || crate::agents::mentions(&message.body, username);
+    let mentions = polybius_protocol::mentions(before, username) || polybius_protocol::mentions(&message.body, username);
     (direct || mentions).then(|| crate::agents::place_of(channel, message))
 }
 
@@ -272,7 +262,7 @@ fn addressed(
 /// read mark in a place showing it is at or past it, and it last read there before the edit.
 async fn read_before(state: &AppState, agent: Id, message: &Message, last_at: i64) -> crate::error::ApiResult<bool> {
     let mut read = false;
-    for (channel_id, thread_root) in places_showing(message) {
+    for (channel_id, thread_root) in message.places() {
         if let Some((mark, read_at)) = crate::reads::last_read(&state.db, agent, channel_id, thread_root).await?
             && mark >= message.id
         {

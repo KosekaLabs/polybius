@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
 };
 
-use polybius_protocol::{Event, Id, MarkRead, Message, ReadMark, ReadState, Timestamp};
+use polybius_protocol::{Event, Id, MarkRead, Message, Place, ReadMark, ReadState, Timestamp, follows_thread, mentions};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -27,9 +27,6 @@ use crate::{
     time,
     ui::avatar,
 };
-
-/// A place: a conversation, and the thread in it (none for its messages outside threads).
-type Place = (Id, Option<Id>);
 
 /// How long the page waits before it tells the server, so that a burst of messages is told once.
 const WAIT_MS: u32 = 1_000;
@@ -103,14 +100,11 @@ pub struct Standing {
     thread_newest: HashMap<(Id, Id), Id>,
 }
 
-/// Whether a reply is in one of the person's threads, so that it may be new to them: any thread of a direct
-/// conversation; elsewhere, one whose first message they wrote, one they have read in (opened, or replied), or a reply
-/// that mentions them by their handle (as the server counts it, `reads::states`).
+/// Whether a reply may be new to the person: it is in one of their threads (`follows_thread`: any thread of a direct
+/// conversation; elsewhere, one whose first message they wrote or one they have read in), or it mentions them by their
+/// handle (`mentions`). The server counts by the same two (`reads::states`).
 pub fn theirs(me: Id, handle: &str, direct: bool, reply: &Message, root: Option<&Message>, read_in: bool) -> bool {
-    direct
-        || read_in
-        || root.is_some_and(|root| root.author_id == me)
-        || (!handle.is_empty() && reply.body.to_lowercase().contains(&format!("@{}", handle.to_lowercase())))
+    follows_thread(direct, root.is_some_and(|root| root.author_id == me), read_in) || mentions(&reply.body, handle)
 }
 
 impl Standing {
@@ -811,6 +805,9 @@ mod tests {
         // Mentioned, in any thread; and any thread of a direct conversation.
         standing.hear(ME, "me", false, &replied(14, CLAUDE, 6, BO, "Ask @Me."));
         assert!(standing.is_thread_unread(7, 6));
+        // (A longer handle is someone else's.)
+        standing.hear(ME, "me", false, &replied(16, CLAUDE, 9, BO, "Ask @Meg."));
+        assert!(!standing.is_thread_unread(7, 9));
         standing.hear(ME, "me", true, &replied(15, CLAUDE, 8, BO, "Done."));
         assert!(standing.is_thread_unread(7, 8));
         // The server's word: what it lists is new; what it knew of and does not list was read elsewhere; what came
