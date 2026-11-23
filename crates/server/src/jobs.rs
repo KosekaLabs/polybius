@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Where the agent is asked: the conversation, and the thread in it (none for a direct conversation's own flow).
-pub type Place = (Id, Option<Id>);
+pub use polybius_protocol::Place;
 
 /// An agent's seat in a place: each agent has its own session there (live, kept, or a piece of work under way), beside
 /// other agents' (two agents asked in one thread, or talking in their own direct conversation, each keep theirs).

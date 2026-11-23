@@ -172,8 +172,8 @@ pub struct EditDraft {
 /// Which file a change is to: the conversation, the branch, and the file's path (`+folder` for a new one).
 pub type EditKey = (Id, String, String);
 
-/// Where a draft is written: a conversation, and the thread in it (or none).
-pub type DraftKey = (Id, Option<Id>);
+/// Where a draft is written: a place (a conversation, and the thread in it or none).
+pub type DraftKey = polybius_protocol::Place;
 
 /// Where each file sits in a draft's text.
 const OBJECT: char = '\u{FFFC}';

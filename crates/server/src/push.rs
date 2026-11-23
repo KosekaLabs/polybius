@@ -294,7 +294,7 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
             ChannelKind::Direct => concerned.extend(channel.members.iter().copied()),
             ChannelKind::Channel => {
                 for user in users.iter().filter(|u| channel.members.contains(&u.id)) {
-                    if crate::agents::mentions(&message.body, &user.username) {
+                    if polybius_protocol::mentions(&message.body, &user.username) {
                         concerned.insert(user.id);
                     }
                 }

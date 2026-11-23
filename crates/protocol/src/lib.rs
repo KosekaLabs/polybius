@@ -7,9 +7,11 @@ pub mod marks;
 pub mod memory;
 pub mod mirror;
 pub mod monitor;
+pub mod place;
 pub mod words;
 
 pub use access::{Powers, Role};
+pub use place::{Place, follows_thread, mentions, shows};
 
 /// What `GET /api/health` answers: the server is up, and which build it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

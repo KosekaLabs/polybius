@@ -60,7 +60,7 @@ pub fn newly_mentioned(agents: &[(Id, String)], before: &str, after: &str) -> Ve
     }
     agents
         .iter()
-        .filter(|(_, handle)| crate::agents::mentions(after, handle) && !crate::agents::mentions(before, handle))
+        .filter(|(_, handle)| polybius_protocol::mentions(after, handle) && !polybius_protocol::mentions(before, handle))
         .map(|(id, _)| *id)
         .collect()
 }
