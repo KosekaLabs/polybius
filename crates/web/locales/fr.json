@@ -126,6 +126,8 @@
 	"Only the admins see this: what each agent reaches of the server beyond its container, from its next piece of work.": "Seuls les admins voient ceci : ce que chaque agent atteint du serveur au-delà de son conteneur, dès son prochain travail.",
 	"People and channels": "Personnes et canaux",
 	"Polybius is updated only from a terminal on the server, in the Server view:": "Polybius se met à jour uniquement depuis un terminal sur le serveur, dans la vue Serveur :",
+	"The recording was interrupted before anything was recorded.": "L’enregistrement a été interrompu avant d’avoir capté quoi que ce soit.",
+	"The recording was interrupted. What was recorded until then is kept.": "L’enregistrement a été interrompu. Ce qui a été enregistré jusque-là est gardé.",
 	"puts the version before back": "remet la version précédente",
 	"Ready on graphics card {card}, holding {held} MiB of it.": "Prêt sur la carte graphique {card}, qui lui réserve {held} Mio.",
 	"Search messages, files, commits, people and channels.": "Cherchez dans les messages, les fichiers, les commits, les personnes et les canaux.",
