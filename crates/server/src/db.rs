@@ -732,6 +732,41 @@ Expired: nobody answered in time.'
     ALTER TABLE repositories DROP COLUMN kind;
     ALTER TABLE repositories DROP COLUMN remote;
     ",
+    // 44: what is unread is said by the read marks alone, the same in every place. Two settings said from when
+    // messages counted where a person had no mark (`unread_since`, outside threads) and from when a thread's replies
+    // counted at all (`unread_threads_since`): the first starts of the versions that began counting them. What the
+    // later of the two still kept from being new becomes marks: for each person and each thread that is theirs (in a
+    // direct conversation, one they began, one they have a mark in, or a reply that mentions them) with a reply not
+    // their own doing from before that time, past their mark there, their mark moves to the thread's newest reply from
+    // before it, read at that time. Then the two settings go. (Outside threads a mark already counted alone; the
+    // agents never counted from those times.)
+    "
+    INSERT OR REPLACE INTO reads (user_id, channel_id, thread_root, message_id, read_at)
+    SELECT mb.user_id, mb.channel_id, m.thread_root,
+           (SELECT MAX(x.id) FROM messages x
+             WHERE x.thread_root = m.thread_root
+               AND x.created_at < MAX(mb.joined_at,
+                     MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_since'), 0),
+                         COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_threads_since'), 0)))),
+           MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_since'), 0),
+               COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_threads_since'), 0))
+    FROM members mb
+    JOIN users me ON me.id = mb.user_id AND me.is_agent = 0
+    JOIN channels c ON c.id = mb.channel_id
+    JOIN messages m ON m.channel_id = mb.channel_id AND m.thread_root IS NOT NULL
+    JOIN messages root ON root.id = m.thread_root
+    LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
+    WHERE m.created_at >= mb.joined_at
+      AND m.created_at < MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_since'), 0),
+                             COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_threads_since'), 0))
+      AND m.id > COALESCE(r.message_id, 0)
+      AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius'
+           OR COALESCE(json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id) <> mb.user_id)
+      AND (c.kind = 'direct' OR root.author_id = mb.user_id OR r.message_id IS NOT NULL
+           OR instr(lower(m.body), '@' || lower(me.username)) > 0)
+    GROUP BY mb.user_id, mb.channel_id, m.thread_root;
+    DELETE FROM settings WHERE key IN ('unread_since', 'unread_threads_since');
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
