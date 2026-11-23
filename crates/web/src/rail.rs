@@ -5,6 +5,9 @@
 //! sweep starts from the conversation open, wherever the finger lands on the rail. The sidebar keeps the rest (the
 //! workspace, one's notes to self, oneself and the settings).
 //!
+//! A ⋮ above the column opens what an admin will do with it: make a channel, or move, rename and delete them. For now
+//! these only show, to see how they would look: nothing in them acts.
+//!
 //! The wave is laid out here, on each move, straight on the pictures' styles (no signal changes while the finger
 //! moves): each picture is moved away from the focus as a lens would (the column stretches around the focus), out from
 //! the edge and grown by how near it is (a cosine bell, wide of `REACH`).
@@ -18,7 +21,9 @@ use wasm_bindgen::JsCast;
 
 use crate::{
     i18n::tr,
-    store::{Screen, Store},
+    menu::Choice,
+    store::{Dialog, Screen, Store},
+    ui::icon,
 };
 
 /// How far around the focus the wave reaches, in rows.
@@ -101,6 +106,8 @@ pub fn Rail() -> View {
     let thumb = create_node_ref();
     let sweep: Rc<RefCell<Option<Sweep>>> = Rc::new(RefCell::new(None));
     let on = create_signal(false);
+    // The ⋮ whose menu is open.
+    let more = create_signal(None::<web_sys::Element>);
 
     let element = move |node: NodeRef| node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok());
 
@@ -285,6 +292,17 @@ pub fn Rail() -> View {
             on:pointercancel=end_cancel,
             on:contextmenu=|e: web_sys::MouseEvent| e.prevent_default(),
         ) {
+            // (Above the column, out of its rows; a finger on it starts no sweep.)
+            button(
+                r#type="button",
+                class="rail-more",
+                aria-label=tr("Manage the sidebar"),
+                title=tr("Manage the sidebar"),
+                on:pointerdown=|e: web_sys::PointerEvent| e.stop_propagation(),
+                on:click=move |e: web_sys::MouseEvent| {
+                    more.set(e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()));
+                },
+            ) { (icon("menu-dots-vertical", "h-4 w-4")) }
             Keyed(
                 list=entries,
                 view=move |entry| {
@@ -323,6 +341,74 @@ pub fn Rail() -> View {
             )
             span(r#ref=thumb, class="rail-thumb", aria-hidden="true")
             span(r#ref=label, class="rail-label", aria-hidden="true")
+        }
+        (match more.get_clone() {
+            None => view! {},
+            Some(button) => untrack(|| {
+                let choices = vec![
+                    Choice::new(Dialog::RailNewChannel, tr("New channel")).with_icon("add-circle"),
+                    Choice::new(Dialog::RailEdit, tr("Edit the sidebar")).with_icon("pen"),
+                ];
+                let pick = move |dialog| store.dialog.set(Some(dialog));
+                crate::menu::anchored(button, tr("Manage the sidebar"), choices, 0, pick, move || more.set(None))
+            }),
+        })
+    }
+}
+
+/// What says that a panel of the rail's menu only shows.
+fn preview_note() -> View {
+    view! { p(class="text-sm text-muted") { (tr("A preview: only an admin will have this, and nothing here is saved.")) } }
+}
+
+/// How making a channel from the rail's menu would look: nothing in it acts.
+pub fn new_channel_preview() -> View {
+    view! {
+        (preview_note())
+        label(class="mt-2 block") {
+            span(class="label") { (tr("Name")) }
+            input(class="field", placeholder=tr("Website redesign"), disabled=true)
+        }
+        label(class="mt-1 block") {
+            span(class="label") { (tr("Topic")) }
+            input(class="field", placeholder=tr("What this channel is for…"), disabled=true)
+        }
+        div(class="flex justify-end pt-2") {
+            button(r#type="button", class="btn btn-primary", aria-disabled="true") { (tr("Create the channel")) }
+        }
+    }
+}
+
+/// How moving, renaming and deleting the channels from the rail's menu would look: nothing in it acts.
+pub fn edit_preview(store: Store, close: impl Fn() + Copy + 'static) -> View {
+    let rows: Vec<View> = store
+        .channels
+        .with_untracked(|cs| crate::chat::listed_channels(cs))
+        .into_iter()
+        .filter_map(|id| store.channel(id).map(|c| (id, c)))
+        .map(|(id, c)| {
+            let face = crate::ui::channel_face(id, c.picture, c.icon.clone(), "h-9 w-9", "h-[18px] w-[18px]");
+            let name = store.title(&c);
+            view! {
+                div(class="rail-edit-row") {
+                    span(class="rail-edit-grip", title=tr("Move")) { (icon("sort-vertical", "h-4 w-4")) }
+                    (face)
+                    span(class="min-w-0 flex-1 truncate") { (name) }
+                    button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Rename"), aria-disabled="true") {
+                        (icon("pen", "h-4 w-4"))
+                    }
+                    button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Delete"), aria-disabled="true") {
+                        (icon("trash-bin-minimalistic", "h-4 w-4"))
+                    }
+                }
+            }
+        })
+        .collect();
+    view! {
+        (preview_note())
+        div(class="mt-2 space-y-1/2") { (rows) }
+        div(class="flex justify-end pt-2") {
+            button(r#type="button", class="btn btn-primary", on:click=move |_| close()) { (tr("Done")) }
         }
     }
 }
