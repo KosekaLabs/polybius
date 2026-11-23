@@ -7074,9 +7074,8 @@
 		transition-duration: 0.3s;
 	}
 
-	/* On a phone, the sidebar takes the whole screen, edge to edge, with no pane of its own: no glass, no outline, no
-	   shadow. It slides in over the conversation as before, over the veil alone, whose blur and tint (.sidebar-veil)
-	   come in with it, as under the conversation's header. It reaches the screen's top and bottom too, so the blurs
+	/* On a phone, the sidebar takes the whole screen, edge to edge, with no pane of its own: no outline, no shadow, and
+	   its glass drawn by the veil (.sidebar-veil), which comes in with it as under the conversation's header. It reaches the screen's top and bottom too, so the blurs
 	   under its head and its foot run to the very edges, with no strip of the bare veil left above or below them (its
 	   head and foot keep their place on the screen, padded by the space they stood from its edges, which their blurs
 	   follow: --bar-top, --bar-bottom). */
@@ -7119,20 +7118,26 @@
 			transform: translateX(-100%);
 		}
 
-		/* What lies behind melts rather than shows: a blur deep enough that no line or shape of the conversation is
-		   left, only its colours, softly; a touch more of the page's own colour over it, the most at the top and the
-		   bottom, where the sidebar's head and foot stand, so its rows seem to float over a frosted depth rather than
-		   over a blurred copy of the conversation. (Grown with --veil, as the rest of the veil.) */
+		/* The same frosted material as the floating sidebar on a computer, over the whole screen and with no shape: the
+		   veil's tint and blur, then the glass's colour, blur and sheen. They are one element that stays in place, so no
+		   edge crosses the screen as the sidebar slides. (Two blurs of 8px add up to 11.3px, and their saturations
+		   multiply. All of it grows with --veil, the sheen by an opacity of its own, which the veil's blur never sees.) */
 		.sidebar-veil {
-			--veil-blur: 30px;
-			--veil-saturate: 1.4;
+			--veil-blur: calc(var(--blur-radius) * 1.414);
+			--veil-saturate: calc(var(--blur-saturate) * var(--blur-saturate));
 			background-image: linear-gradient(
-				to bottom,
-				rgb(var(--surface) / calc(0.3 * var(--veil))),
-				rgb(var(--surface) / calc(0.14 * var(--veil))) 30%,
-				rgb(var(--surface) / calc(0.14 * var(--veil))) 70%,
-				rgb(var(--surface) / calc(0.3 * var(--veil)))
+				color-mix(in srgb, var(--glass) calc(var(--veil) * 100%), transparent),
+				color-mix(in srgb, var(--glass) calc(var(--veil) * 100%), transparent)
 			);
+		}
+
+		.sidebar-veil::before {
+			content: "";
+			position: absolute;
+			inset: 0;
+			background-image: var(--glass-sheen);
+			opacity: var(--veil);
+			pointer-events: none;
 		}
 	}
 
