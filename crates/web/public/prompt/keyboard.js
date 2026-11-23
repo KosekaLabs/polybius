@@ -379,6 +379,11 @@ const SLIDE_MS = 420
 const GRIP_START = 6
 const SEND_PULL = 110
 const EMPTY_PULL = 0.3
+// A flick up the bar sends too, short of `SEND_PULL`: at least this far (pixels), at this speed (pixels a millisecond) over
+// its last moments (milliseconds; a finger that rested first flicks from where it rested).
+const SEND_FLICK_MIN = 40
+const SEND_FLICK = 0.45
+const SEND_FLICK_MS = 120
 // A tap on the bar: a finger down and up within `GRIP_TAP_MS`, moving no more than `GRIP_TAP_SLOP` (a thumb rolls a little
 // as it taps; the keyboard follows a finger going down only past that); two within `GRIP_DOUBLE_MS` of each other send.
 const GRIP_TAP_MS = 350
@@ -1393,12 +1398,27 @@ function startGrip(event) {
 	try {
 		panel.setPointerCapture(event.pointerId)
 	} catch {}
-	grip = {id: event.pointerId, y: event.clientY, start: event.clientY, at: Date.now(), way: null, armed: false}
+	const at = Date.now()
+	grip = {id: event.pointerId, y: event.clientY, start: event.clientY, at, way: null, armed: false, trail: [{y: event.clientY, time: at}]}
 	parts.bar.setAttribute("data-active", "")
 }
 
 function moveGrip(event) {
+	const {trail} = grip
+	trail.push({y: event.clientY, time: Date.now()})
+	if (trail.length > 12) trail.shift()
 	pullTo(event.clientY, event)
+}
+
+// Whether the finger, let go at `y` now, was flicking up the bar.
+function flickedUp(y, now) {
+	if (typeof y !== "number" || !Number.isFinite(y)) return false
+	const from = grip.trail.find((point) => now - point.time <= SEND_FLICK_MS)
+	if (!from) return false
+	const way = from.y - y
+	// (Over less than a frame, the clock says nothing of its speed.)
+	const took = now - from.time
+	return took >= 8 && way >= SEND_FLICK_MIN && way / took >= SEND_FLICK
 }
 
 // The finger on the bar at `y`: down past `GRIP_START`, the keyboard follows it (`event`, a move; at a lift, never);
@@ -1445,6 +1465,7 @@ function pullTo(y, event = null) {
 function endGrip(lifted, y = null) {
 	if (lifted && typeof y === "number" && Number.isFinite(y)) pullTo(y)
 	const {way, armed, at, start} = grip
+	const flicked = lifted && flickedUp(y, Date.now())
 	const still = typeof y !== "number" || Math.abs(y - start) <= GRIP_TAP_SLOP
 	grip = null
 	const now = Date.now()
@@ -1470,7 +1491,7 @@ function endGrip(lifted, y = null) {
 		document.documentElement.classList.add("own-keyboard-pulling")
 	}
 	pull.setAttribute("data-settling", "")
-	sends ||= lifted && armed && shown?.ready?.()
+	sends ||= lifted && (armed || flicked) && shown?.ready?.()
 	if (sends) {
 		pull.style.opacity = "1"
 		pull.setAttribute("data-sent", "")
