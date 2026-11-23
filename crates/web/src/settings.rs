@@ -492,7 +492,7 @@ fn notifications_card(store: Store) -> View {
             },
         })
         p(class="hint") {
-            (tr("A direct message, a mention, or a reply in a thread you took part in reaches your devices when Polybius is not open in front of you."))
+            (tr("Every message of a direct conversation, and any message that mentions you in a channel, reaches your devices when Polybius is not open in front of you."))
         }
     };
     card(tr("Notifications"), "", content)

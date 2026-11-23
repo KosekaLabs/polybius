@@ -1,5 +1,6 @@
-//! Notifications on people's devices, through Web Push: a direct message, a mention, or a reply in a thread one took
-//! part in reaches the devices of whoever it concerns, unless they have Polybius open in front of them.
+//! Notifications on people's devices, through Web Push: every message of a direct conversation, and in a channel a
+//! message that mentions them, reaches the devices of whoever it concerns (`concerned`), unless they have Polybius open
+//! in front of them.
 //!
 //! Each device subscribes with its browser's push service (Google's for Chrome and Android, Mozilla's for Firefox,
 //! Apple's for Safari on the Mac, the iPhone and the iPad) and gives the server where to send and the keys to encrypt
@@ -8,7 +9,7 @@
 //! server send requests elsewhere. No third-party service is involved beyond the browsers' own push services, and they
 //! see only encrypted messages.
 
-use std::{collections::HashSet, path::Path, sync::OnceLock, time::Duration};
+use std::{path::Path, sync::OnceLock, time::Duration};
 
 use aes_gcm::{
     Aes128Gcm, Nonce,
@@ -278,9 +279,21 @@ fn preview(message: &Message, language: &impl Language) -> String {
     if text.chars().count() > 180 { format!("{}…", text.chars().take(179).collect::<String>()) } else { text.to_owned() }
 }
 
-/// Tells the devices of whoever a new message concerns: everyone else in a direct conversation; in a channel, those it
-/// mentions, and those who took part in the thread it replies in. People with Polybius open in front of them see it
-/// there already, and agents have no devices.
+/// Whom a new message concerns, among the people of its conversation (agents have no devices), its author aside: in a
+/// direct conversation, the other person, for every message, outside threads and in any thread; in a channel, those
+/// the message mentions (`mentions`), outside threads and in a thread alike, and no one else, whoever began the thread
+/// or wrote in it.
+fn concerned(users: &[User], channel: &Channel, message: &Message, author: Id) -> Vec<Id> {
+    let people = users.iter().filter(|u| !u.is_agent && u.id != author && channel.members.contains(&u.id));
+    let concerned = people.filter(|u| match channel.kind {
+        ChannelKind::Direct => true,
+        ChannelKind::Channel => polybius_protocol::mentions(&message.body, &u.username),
+    });
+    concerned.map(|u| u.id).collect()
+}
+
+/// Tells the devices of whoever a new message concerns (`concerned`). People with Polybius open in front of them see
+/// it there already.
 pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &User) {
     if state.push.is_none() {
         return;
@@ -288,26 +301,9 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
     let (state, channel, message, author) = (state.clone(), channel.clone(), message.clone(), author.clone());
     tokio::spawn(async move {
         let Ok(users) = all_users(&state.db).await else { return };
-        let person = |id: &Id| users.iter().any(|u| u.id == *id && !u.is_agent);
-        let mut concerned: HashSet<Id> = HashSet::new();
-        match channel.kind {
-            ChannelKind::Direct => concerned.extend(channel.members.iter().copied()),
-            ChannelKind::Channel => {
-                for user in users.iter().filter(|u| channel.members.contains(&u.id)) {
-                    if polybius_protocol::mentions(&message.body, &user.username) {
-                        concerned.insert(user.id);
-                    }
-                }
-                if let Some(root) = message.thread_root
-                    && let Ok(thread) = crate::chat::thread_messages(&state.db, root).await
-                {
-                    concerned.extend(thread.iter().map(|m| m.author_id).filter(|id| channel.members.contains(id)));
-                }
-            }
-        }
-        concerned.remove(&author.id);
         let present = state.live.present();
-        let recipients: Vec<Id> = concerned.into_iter().filter(|id| person(id) && !present.contains(id)).collect();
+        let recipients: Vec<Id> =
+            concerned(&users, &channel, &message, author.id).into_iter().filter(|id| !present.contains(id)).collect();
         if recipients.is_empty() {
             return;
         }
@@ -492,6 +488,69 @@ mod tests {
             (preview(&only, &Spoken::English), preview(&only, &french)),
             ("Sent a picture".into(), "A envoyé une image".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_direct_conversation_notifies_of_every_message_and_a_channel_only_of_a_mention() {
+        use polybius_protocol::NewMessage;
+        // A workspace of its own: Ada, Bo and Cy, and the agent; #general (all of them), and Ada's and Bo's direct
+        // conversation.
+        let data = std::env::temp_dir().join(format!("polybius-push-concerned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
+                        ('claude', 'Claude', 'agent', 1, 0);
+                 INSERT INTO channels (kind, name, created_by, created_at)
+                 VALUES ('channel', 'general', 1, 0), ('direct', '', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at)
+                 VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0), (1, 4, 0), (2, 1, 0), (2, 2, 0);",
+            )
+            .await
+            .unwrap();
+        let users = all_users(&state.db).await.unwrap();
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let say = async |channel: Id, who: &User, body: &str, thread_root: Option<Id>| {
+            let form = NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
+            crate::chat::post_as(&state, channel, who, form).await.unwrap()
+        };
+        let told = |channel: &Channel, message: &Message| concerned(&users, channel, message, message.author_id);
+
+        // A direct conversation: every message reaches the other person, outside threads and in a thread.
+        let (first, direct) = say(2, ada, "Look.", None).await;
+        assert_eq!(told(&direct, &first), [bo.id]);
+        let (reply, _) = say(2, ada, "And this.", Some(first.id)).await;
+        assert_eq!((reply.thread_root, told(&direct, &reply)), (Some(first.id), vec![bo.id]));
+        let (back, _) = say(2, bo, "Seen.", Some(first.id)).await;
+        assert_eq!(told(&direct, &back), [ada.id]);
+
+        // A channel: a message that mentions no one reaches no one, outside threads...
+        let (asked, general) = say(1, bo, "Lunch?", None).await;
+        assert!(told(&general, &asked).is_empty());
+        // ...nor in a thread, not even whoever began it and wrote in it.
+        say(1, bo, "At noon.", Some(asked.id)).await;
+        let (untagged, _) = say(1, ada, "Fine.", Some(asked.id)).await;
+        assert_eq!(untagged.thread_root, Some(asked.id));
+        assert!(told(&general, &untagged).is_empty());
+        // One that mentions someone reaches them, and them alone, outside threads and in a thread.
+        let (tagged, _) = say(1, ada, "@bo, where?", None).await;
+        assert_eq!(told(&general, &tagged), [bo.id]);
+        let (both, _) = say(1, ada, "@bo and @cy?", Some(asked.id)).await;
+        assert_eq!(told(&general, &both), [bo.id, cy.id]);
+        // Never its author, an agent, or someone whose handle only begins the same; nor someone not in the channel.
+        let own = Message { body: "@ada @claude @cyril, see above.".into(), ..tagged.clone() };
+        assert!(told(&general, &own).is_empty());
+        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = 1 AND user_id = 3", ()).await.unwrap();
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        assert_eq!(told(&general, &both), [bo.id]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
