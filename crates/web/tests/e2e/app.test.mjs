@@ -125,6 +125,8 @@ class Page {
 		this.waiting = new Map()
 		this.crashes = []
 		this.console = []
+		// The requests held back (`Fetch.enable`), to let go.
+		this.held = []
 		socket.onmessage = (event) => {
 			const message = JSON.parse(event.data)
 			if (message.id && this.waiting.has(message.id)) {
@@ -134,7 +136,9 @@ class Page {
 				else done(message.result)
 				return
 			}
-			if (message.method === "Runtime.consoleAPICalled") {
+			if (message.method === "Fetch.requestPaused") {
+				this.held.push(message.params.requestId)
+			} else if (message.method === "Runtime.consoleAPICalled") {
 				const text = message.params.args.map((a) => a.value ?? a.description ?? "").join(" ")
 				this.console.push(`${message.params.type}: ${text}`)
 				if (text.includes("Polybius stopped")) this.crashes.push(text)
@@ -680,10 +684,39 @@ async function steps(page) {
 		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip")`, "the picture in the box")
 		await page.click(".pbx-editor")
 		await page.send("Input.insertText", {text: "A picture"})
-		// (Sent once it is uploaded: the box says so before.)
+		// (Here, once it is uploaded; sent before that, the next step.)
 		await page.until(`(() => { const chip = document.querySelector(".pbx-editor .pbx-chip"); return chip && !chip.hasAttribute("data-pending") })()`, "the upload")
 		await page.key("Enter", "Enter", 13)
 		await page.until(`${shown(".file-chip[data-image]")}.length === 1`, "the picture in the conversation", 30_000)
+	})
+
+	// (It used to be refused, everything left in the box, with "A file is still uploading".)
+	await test(page, "a message sent while its file uploads leaves the box at once", async () => {
+		const words = "Sent while uploading"
+		const inMessage = `[...document.querySelectorAll(".message-body")].some((e) => !e.closest(".pbx, [data-sending]") && e.textContent.includes(${JSON.stringify(words)}))`
+		const onItsWay = `[...document.querySelectorAll("[data-sending]")].some((e) => e.textContent.includes(${JSON.stringify(words)}))`
+		await page.send("Fetch.enable", {patterns: [{urlPattern: "*/uploads*"}]})
+		try {
+			const {root} = await page.send("DOM.getDocument", {depth: 0})
+			const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})
+			await page.send("DOM.setFileInputFiles", {nodeId, files: [picture]})
+			await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-pending]")`, "the picture in the box, uploading")
+			await page.click(".pbx-editor")
+			await page.send("Input.insertText", {text: words})
+			await page.key("Enter", "Enter", 13)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip") && document.querySelector(".pbx-editor").textContent.replace(/[\\u200b\\ufeff]/g, "").trim() === ""`, "the box to empty")
+			await page.until(onItsWay, "the message on its way in the conversation")
+			assert.equal(await page.eval(inMessage), false, "it is not sent before its file is in")
+			for (let waited = 0; !page.held.length && waited < 50; waited++) await sleep(100)
+			assert.ok(page.held.length, "the upload was held back")
+			for (const requestId of page.held.splice(0)) await page.send("Fetch.continueRequest", {requestId})
+			await page.until(inMessage, "the message, once its file is in", 30_000)
+			await page.until(`!document.querySelector("[data-sending]")`, "the message on its way to go")
+			await page.until(`${shown(".file-chip[data-image]")}.length === 2`, "its picture in the conversation", 30_000)
+		} finally {
+			for (const requestId of page.held.splice(0)) await page.send("Fetch.continueRequest", {requestId}).catch(() => {})
+			await page.send("Fetch.disable")
+		}
 	})
 
 	// Where a character of the box's words is on the page: the left edge of the first character of `word` (or the
@@ -736,7 +769,7 @@ async function steps(page) {
 		// (Focused, not clicked: a click might land on the picture and open it.)
 		await page.eval(`document.querySelector(".pbx-editor").focus()`)
 		await page.key("Enter", "Enter", 13)
-		await page.until(`${shown(".file-chip[data-image]")}.length === 2`, "the second picture in the conversation", 30_000)
+		await page.until(`${shown(".file-chip[data-image]")}.length === 3`, "the third picture in the conversation", 30_000)
 	})
 
 	// The element shown (not in a view kept hidden) whose words are `words` (else whose name is), the first among those
@@ -860,7 +893,63 @@ async function steps(page) {
 		)
 	})
 
+	// (It stood partly under the blur, as if there were more to scroll to, and only sometimes: tried at several lengths
+	// and with the server's answer coming before, during and after the box shrinks back.)
+	await test(page, "on a phone, a message just sent stands whole above the box", async () => {
+		await page.tap(".pbx-editor")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "the keyboard up")
+		let delay = 0
+		let on = true
+		const answers = (async () => {
+			while (on) {
+				const requestId = page.held.shift()
+				if (!requestId) {
+					await sleep(10)
+					continue
+				}
+				const wait = delay
+				sleep(wait).then(() => page.send("Fetch.continueRequest", {requestId}).catch(() => {}))
+			}
+		})()
+		await page.send("Fetch.enable", {patterns: [{urlPattern: "*/messages"}]})
+		const wrong = []
+		try {
+			let n = 0
+			for (const length of [3, 30, 150]) {
+				for (delay of [0, 120, 350, 800]) {
+					const end = `end${n++}x`
+					const words = [...Array.from({length}, (_, i) => `word${i}`), end].join(" ")
+					await page.send("Input.insertText", {text: words})
+					await page.until(`document.querySelector(".pbx-editor").textContent.includes(${JSON.stringify(end)})`, "the message in the box")
+					const bar = await page.still(".pkb-grip")
+					const touches = ["touchStart", "touchEnd", "touchStart", "touchEnd"]
+					await Promise.all(touches.map((type) => page.send("Input.dispatchTouchEvent", {type, touchPoints: type === "touchStart" ? [bar] : []})))
+					const placed = `(() => {
+						const found = [...document.querySelectorAll(".message-body")].filter((e) => !e.closest(".pbx, [data-sending]") && e.textContent.includes(${JSON.stringify(end)})).at(-1)
+						if (!found || document.querySelector("[data-sending], [data-gliding]")) return null
+						if (document.querySelector(".pbx-editor").textContent.includes(${JSON.stringify(end)})) return null
+						const blur = [...document.querySelectorAll(".menu-blur.lower")].find((e) => e.getClientRects().length > 0 && e.getBoundingClientRect().width > 0)
+						return {message: found.getBoundingClientRect().bottom, box: document.querySelector(".pbx").getBoundingClientRect().top, blur: blur ? blur.getBoundingClientRect().top : null}
+					})()`
+					await page.until(placed, "the message sent, and the list settled", 30_000)
+					await sleep(900)
+					const {message, box, blur} = await page.eval(placed)
+					const limit = Math.min(box, blur ?? box)
+					if (message > limit + 1) wrong.push(`${length} words, answer after ${delay} ms: its end at ${message}, the blur at ${blur}, the box at ${box}`)
+				}
+			}
+		} finally {
+			on = false
+			await answers
+			for (const requestId of page.held.splice(0)) await page.send("Fetch.continueRequest", {requestId}).catch(() => {})
+			await page.send("Fetch.disable")
+		}
+		assert.deepEqual(wrong, [], "each message stands whole above the box and its blur")
+	})
+
 	await test(page, "on a phone, a swipe up from a box with words in it opens the search, which goes gently", async () => {
+		await page.tap(".pbx-editor")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "the keyboard up")
 		for (const letter of ["o", "k"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
 		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Ok")`, "the words typed in the box")
 		// The keyboard taken down by its bar: the words stay in the box.

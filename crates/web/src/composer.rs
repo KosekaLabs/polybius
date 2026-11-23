@@ -339,7 +339,7 @@ fn content(handle: &JsValue) -> Content {
 }
 
 /// A key no other file in the prompts has, nor any kept from before a reload.
-fn new_key() -> String {
+pub(crate) fn new_key() -> String {
     thread_local! {
         static NEXT: Cell<u64> = const { Cell::new(1) };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -358,8 +358,9 @@ thread_local! {
     static PROMPTS: RefCell<HashMap<DraftKey, JsValue>> = RefCell::new(HashMap::new());
     /// The miniatures of the pictures still uploading, by key (shown again if their message box is opened anew).
     static PREVIEWS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-    /// What goes with each place's voice message being stopped to be sent: the words and files written beside it.
-    static WITH_VOICE: RefCell<HashMap<DraftKey, Content>> = RefCell::new(HashMap::new());
+    /// What goes with each place's voice message being stopped to be sent: the words and files written beside it, and
+    /// the message on its way that shows them (`sending.rs`).
+    static WITH_VOICE: RefCell<HashMap<DraftKey, (Content, String)>> = RefCell::new(HashMap::new());
     /// How each open message box starts a voice message, for the record key (`record_key.rs`).
     static RECORDS: RefCell<HashMap<DraftKey, std::rc::Rc<dyn Fn()>>> = RefCell::new(HashMap::new());
     /// The message box last written in (focused): the record key records there first.
@@ -400,9 +401,10 @@ fn voice_name(mime: &str) -> &'static str {
     if mime.contains("mp4") { "voice.m4a" } else { "voice.webm" }
 }
 
-/// Whether an upload is still wanted: it is still in its place's draft.
+/// Whether an upload is still wanted: it is still in its place's draft, or in a message on its way.
 fn wanted(store: Store, key: DraftKey, upload: &str) -> bool {
     store.drafts.with_untracked(|d| d.get(&key).is_some_and(|d| d.uploads().any(|u| u.key == upload)))
+        || crate::sending::holds_upload(store, upload)
 }
 
 /// Uploads a file, trying again while the server cannot be reached (a restart: the live connection is down too; else
@@ -490,12 +492,14 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
             Some(Ok(attachment)) => {
                 let voice = attachment.kind == AttachmentKind::Voice && attachment.transcript.is_none();
                 let id = attachment.id;
+                crate::sending::settled(store, &upload.key, Some(attachment.clone()));
                 settle(store, key, &upload.key, Some(attachment));
                 if voice {
                     await_transcript(store, key, id).await;
                 }
             }
             Some(Err(e)) => {
+                crate::sending::settled(store, &upload.key, None);
                 settle(store, key, &upload.key, None);
                 store.fail(e);
             }
@@ -622,8 +626,27 @@ fn restore(store: Store, key: DraftKey, written: Content) {
 /// At the start, after a reload: the uploads the drafts kept on this device hold start again (their bytes kept, else
 /// they go), and the recordings left behind become voice messages in their places' drafts, with the words and files
 /// they were being sent with.
-pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
+pub fn resume(store: Store, mut uploads: Vec<(DraftKey, Upload)>) {
     spawn_local(async move {
+        // What was on its way when the page went comes back to its box, its files still uploading starting again.
+        let recordings = crate::keep::left_recordings().await;
+        let mut came_back = false;
+        for (key, draft) in crate::keep::left_sending() {
+            if store.channel(key.0).is_some() {
+                uploads.extend(draft.uploads().cloned().map(|u| (key, u)));
+                restore(store, key, content_of(&draft));
+                came_back = true;
+            }
+        }
+        if came_back {
+            store.notice.set(Some(tr("A message was still being sent when the page closed. It waits in its message box.").into()));
+        }
+        for left in &recordings {
+            if let Some(with) = left.with.as_ref().filter(|_| store.channel(left.key.0).is_some()) {
+                uploads.extend(with.uploads().cloned().map(|u| (left.key, u)));
+                restore(store, left.key, content_of(with));
+            }
+        }
         crate::keep::clean_uploads(uploads.iter().map(|(_, u)| u.key.clone()).collect()).await;
         for (key, upload) in uploads {
             match crate::keep::upload_bytes(&upload.key).await {
@@ -637,15 +660,12 @@ pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
                 }
             }
         }
-        for left in crate::keep::left_recordings().await {
+        for left in recordings {
             // (A conversation the person left takes its recordings with it.)
-            if store.channel(left.key.0).is_some() {
-                if let Some(with) = &left.with {
-                    restore(store, left.key, content_of(with));
-                }
-                if let Some(blob) = left.blob {
-                    keep_clip(store, left.key, blob, left.ms, Some(left.id.to_string()));
-                }
+            if store.channel(left.key.0).is_some()
+                && let Some(blob) = left.blob
+            {
+                keep_clip(store, left.key, blob, left.ms, Some(left.id.to_string()));
             }
             crate::keep::forget_recording(left.key, left.id);
         }
@@ -808,10 +828,14 @@ fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &J
     }
 }
 
+/// How long the server has to answer a message, in milliseconds: a connection that died (a phone waking up) would
+/// otherwise hold it for as long as the browser cares to.
+const POST_WAIT_MS: u32 = 30_000;
+
 /// Posts a message (text, attachments, or both) and shows it at once.
 async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: String, attachments: Vec<Id>) -> api::ApiResult<()> {
     let form = NewMessage { body, thread_root, attachments, anchor: None };
-    let message = api::post::<Message>(&format!("/api/channels/{channel_id}/messages"), &form).await?;
+    let message = api::post_within::<Message>(&format!("/api/channels/{channel_id}/messages"), &form, POST_WAIT_MS).await?;
     // The live event brings it too; showing it now, in the pane of its place, covers a live connection that is down.
     for pane in store.showing(&message) {
         pane.messages.update(|list| {
@@ -821,6 +845,37 @@ async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: Strin
         });
     }
     Ok(())
+}
+
+/// What a message on its way holds once it may go (`written`, with its files now in), and whether a file of it was lost
+/// (its upload's failure was said).
+async fn when_ready(store: Store, written: &Content, leaving: &str) -> (Content, bool) {
+    let (draft, lost) = crate::sending::turn(store, leaving).await;
+    let mut content = content_of(&draft);
+    content.voice_at = written.voice_at;
+    (content, lost)
+}
+
+/// Sends a message that left its box, once its files are in; if it cannot go, what was written comes back to the box,
+/// before whatever has been written since.
+async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String) {
+    let (written, lost) = when_ready(store, &written, &leaving).await;
+    if lost {
+        restore(store, key, written);
+        crate::sending::end(store, &leaving);
+        return;
+    }
+    let body = written.marked();
+    let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
+    crate::sending::posting(store, &leaving, &body);
+    let result = post(store, key.0, key.1, body, attachments).await;
+    if let Err(e) = result
+        && !crate::sending::arrived(store, &leaving)
+    {
+        restore(store, key, written);
+        store.fail(e);
+    }
+    crate::sending::end(store, &leaving);
 }
 
 /// The composer of a conversation (or of a thread in it, with `thread_root`).
@@ -858,17 +913,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     };
 
-    // Sends what the prompt holds: it empties at once, so the next message can be written while this one is on its
-    // way; if sending fails, what was written comes back (into the prompt if it is still empty, else into the draft).
-    // With a voice message recording, they go together: the recording stops, and the message leaves once
-    // it is uploaded.
+    // Sends what the prompt holds: it empties at once and the message shows in the conversation, on its way
+    // (`sending.rs`), so the next one can be written meanwhile, whatever is still uploading; if sending fails, what was
+    // written comes back (into the prompt if it is still empty, else into the draft). With a voice message recording,
+    // they go together: the recording stops, and the message leaves once it is uploaded.
     let send = move |written: Content| {
         let with_voice = recorder.started_in(key);
         if written.is_empty() && !with_voice {
-            return;
-        }
-        if written.files.iter().any(|f| f.pending || f.id.is_none()) {
-            store.notice.set(Some(tr("A file is still uploading. Send again once it is in.").into()));
             return;
         }
         if let Some(prompt) = handle.get_clone_untracked() {
@@ -880,22 +931,15 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         });
         // The live draft goes at once, before the message it becomes.
         crate::drafts::flush(key);
+        let leaving = crate::sending::begin(store, key, written.draft(), with_voice);
         if with_voice {
             // (Kept with the recording's pieces on this device until it is sent: a reload brings them back with it.)
             recorder.send_with(key, &written.draft());
-            WITH_VOICE.with_borrow_mut(|w| w.insert(key, written));
+            WITH_VOICE.with_borrow_mut(|w| w.insert(key, (written, leaving)));
             recorder.stop(false);
             return;
         }
-        let body = written.marked();
-        let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
-        spawn_local(async move {
-            if let Err(e) = post(store, channel_id, thread_root, body, attachments).await {
-                // What was sent comes back before whatever has been written since.
-                restore(store, key, written);
-                store.fail(e);
-            }
-        });
+        spawn_local(deliver(store, key, written, leaving));
     };
 
     // The record button starts a recording; while one runs, the recording's pill in its place ends it, and it goes into
@@ -924,20 +968,33 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 pieces.forget();
                 return;
             }
-            let written = WITH_VOICE.with_borrow_mut(|w| w.remove(&key)).unwrap_or_default();
+            let (written, leaving) = WITH_VOICE
+                .with_borrow_mut(|w| w.remove(&key))
+                .unwrap_or_else(|| (Content::default(), crate::sending::begin(store, key, Draft::default(), true)));
             spawn_local(async move {
                 let waits = if written.is_empty() {
                     tr("The voice message could not be sent. It waits in the message box: send it again.")
                 } else {
                     tr("The message could not be sent. It waits in the message box: send it again.")
                 };
-                let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
-                match api::upload(&blob, voice_name(&blob.type_()), Some(ms), Some(&pieces.live_key())).await {
+                let uploaded = api::upload(&blob, voice_name(&blob.type_()), Some(ms), Some(&pieces.live_key())).await;
+                // (The files sent with it may still be uploading, and what was sent before it goes first.)
+                let (written, lost) = when_ready(store, &written, &leaving).await;
+                match uploaded {
+                    Ok(voice) if lost => {
+                        restore(store, key, written);
+                        add_file(store, key, voice);
+                    }
                     Ok(voice) => {
+                        let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
                         // (Where it was recording in the text, there it goes.)
                         let body = written.with_voice(&voice).marked();
                         let attachments = std::iter::once(voice.id).chain(files).collect();
-                        if let Err(e) = post(store, channel_id, thread_root, body, attachments).await {
+                        crate::sending::posting(store, &leaving, &body);
+                        let result = post(store, channel_id, thread_root, body, attachments).await;
+                        if let Err(e) = result
+                            && !crate::sending::arrived(store, &leaving)
+                        {
                             restore(store, key, written);
                             add_file(store, key, voice);
                             if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
@@ -949,6 +1006,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                     }
                 }
+                crate::sending::end(store, &leaving);
                 pieces.forget();
             });
         });

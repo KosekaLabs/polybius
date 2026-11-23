@@ -134,11 +134,11 @@
 	--focus-fade: 0.8s;
 	--theme-change: 0.8s;
 	/* Polybius's own keyboard coming up or going down, and what rises onto it or glides with it (prompt/keyboard.js,
-	   styles.css, chat.rs): one time and one curve for all. A sheet's curve, as a phone's own panels move: under way at
-	   once, then settling softly, in one motion (a sharper curve, most of its way in its first few frames, read as the
-	   keyboard appearing all at once). */
-	--keyboard-slide: 0.42s;
-	--keyboard-curve: cubic-bezier(0.32, 0.72, 0, 1);
+	   styles.css, chat.rs): one time and one curve for all. Quick, and smooth at both ends: it starts from rest (a curve
+	   already at speed in its first frame reads as the keyboard popping up or dropping), gathers speed, and settles
+	   softly, in one motion. */
+	--keyboard-slide: 0.34s;
+	--keyboard-curve: cubic-bezier(0.3, 0, 0.1, 1);
 
 	/* Derived from each palette (light mode; the dark mode changes the first two below). */
 	--warm-border: color-mix(in srgb, rgb(var(--accent)) 45%, rgb(var(--border)));
@@ -269,7 +269,7 @@
 	--prompt-text: #e6e6e6;
 	--hover: rgb(255 255 255 / 0.07);
 	--tint: rgb(8 8 8 / 0.44);
-	--selection: rgb(255 255 255 / 0.2);
+	--selection: rgb(var(--text));
 	--link: #f0f0f0;
 	--mention: rgb(255 255 255 / 0.1);
 	--accent-strong: #fff;
@@ -304,6 +304,12 @@
 	--code-type: #c9b3e4;
 	--code-property: #9fcdc7;
 	--code-meta: #c2b6a6;
+}
+
+/* Selected text is inverted: a translucent grey over this black could not be told from code's and mentions' own grey
+   backgrounds, so one could not see where a selection began and ended. */
+:root[data-theme="mono"][data-mode="dark"] ::selection {
+	color: rgb(var(--bg));
 }
 
 /* ------------------------------------------------------------------------------------------------------------------

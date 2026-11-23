@@ -188,6 +188,14 @@ pub async fn post<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> Api
     send(Request::post(&ws_path(path)), Some(body)).await
 }
 
+/// POST that gives up after `ms` milliseconds without a whole answer (as the connection being lost).
+pub async fn post_within<T: DeserializeOwned>(path: &str, body: &impl Serialize, ms: u32) -> ApiResult<T> {
+    let controller = web_sys::AbortController::new().map_err(|_| ApiError::offline())?;
+    let request = Request::post(&ws_path(path)).abort_signal(Some(&controller.signal()));
+    let _deadline = gloo_timers::callback::Timeout::new(ms, move || controller.abort());
+    send(request, Some(body)).await
+}
+
 pub async fn patch<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> ApiResult<T> {
     send(Request::patch(&ws_path(path)), Some(body)).await
 }
