@@ -900,25 +900,82 @@ fn scroll_to_end(node: NodeRef) {
     }
 }
 
-/// Scrolls the element to its end smoothly, once the browser has laid out what was just added: one's own message just
-/// sent glides into view right above the emptied message box, wherever the conversation stood.
-fn glide_to_end(node: NodeRef) {
-    use wasm_bindgen::JsCast;
-    let Some(element) = node.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else {
-        return;
-    };
-    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-        let reduce = web_sys::window()
-            .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
-            .is_some_and(|m| m.matches());
-        let options = web_sys::ScrollToOptions::new();
-        options.set_top(f64::from(element.scroll_height()));
-        options.set_behavior(if reduce { web_sys::ScrollBehavior::Instant } else { web_sys::ScrollBehavior::Smooth });
-        element.scroll_to_with_scroll_to_options(&options);
+/// A glide to a list's end: how quickly it closes in (the time, in milliseconds, for about two thirds of what is left),
+/// and how long it goes on holding the end, at least and at most, as what is below still changes (the message box
+/// shrinking back to one line, the message on its way becoming the message, a picture coming in).
+const GLIDE_PACE_MS: f64 = 90.0;
+const GLIDE_HOLD_MS: f64 = 900.0;
+const GLIDE_MAX_MS: f64 = 2_000.0;
+
+/// Where a glide stands `elapsed` milliseconds on, from `top`, towards `end`.
+fn glide_step(top: f64, end: f64, elapsed: f64) -> f64 {
+    let next = top + (end - top) * (1.0 - (-elapsed / GLIDE_PACE_MS).exp());
+    if (end - next).abs() < 0.75 { end } else { next }
+}
+
+/// Whether the person took the list during a glide: it stands above where the glide left it, and not because its end
+/// came up.
+fn taken_by_hand(left_at: f64, now: f64, end: f64) -> bool {
+    now < left_at - 2.0 && now < end - 1.0
+}
+
+/// A glide's next frame. It follows the list's end as that moves, until it has held it long enough, or the person takes
+/// the list.
+fn glide_frame(
+    element: web_sys::HtmlElement,
+    glide: String,
+    reduce: bool,
+    started: Option<f64>,
+    last: f64,
+    left_at: Option<f64>,
+) {
+    let callback = Closure::once_into_js(move |now: f64| {
+        if element.get_attribute("data-gliding").as_deref() != Some(glide.as_str()) {
+            return;
+        }
+        let started = started.unwrap_or(now);
+        let end = f64::from(element.scroll_height() - element.client_height()).max(0.0);
+        let top = js_sys::Reflect::get(&element, &JsValue::from_str("scrollTop")).ok().and_then(|t| t.as_f64()).unwrap_or(0.0);
+        let by_hand = left_at.is_some_and(|at| taken_by_hand(at, top, end));
+        let held = now - started >= GLIDE_HOLD_MS && (end - top).abs() < 1.0;
+        if by_hand || held || now - started >= GLIDE_MAX_MS || !element.is_connected() {
+            if !by_hand && (end - top).abs() >= 1.0 {
+                element.set_scroll_top(element.scroll_height());
+            }
+            let _ = element.remove_attribute("data-gliding");
+            return;
+        }
+        let next = if reduce { end } else { glide_step(top, end, (now - last).clamp(1.0, 64.0)) };
+        if (next - top).abs() > 0.01 {
+            let options = web_sys::ScrollToOptions::new();
+            options.set_top(next);
+            options.set_behavior(web_sys::ScrollBehavior::Instant);
+            element.scroll_to_with_scroll_to_options(&options);
+        }
+        glide_frame(element, glide, reduce, Some(started), now, Some(next));
     });
     if let Some(window) = web_sys::window() {
         let _ = window.request_animation_frame(callback.unchecked_ref());
     }
+}
+
+/// Scrolls the element to its end smoothly, once the browser has laid out what was just added: one's own message just
+/// sent glides into view right above the emptied message box, wherever the conversation stood, and stands there whole
+/// however what is below it changes meanwhile. A finger or a wheel taking the list ends it.
+fn glide_to_end(node: NodeRef) {
+    thread_local!(static GLIDES: Cell<u32> = const { Cell::new(0) });
+    let Some(element) = node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else {
+        return;
+    };
+    let reduce = web_sys::window()
+        .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
+        .is_some_and(|m| m.matches());
+    let glide = GLIDES.with(|g| {
+        g.set(g.get().wrapping_add(1));
+        g.get().to_string()
+    });
+    let _ = element.set_attribute("data-gliding", &glide);
+    glide_frame(element, glide, reduce, None, 0.0, None);
 }
 
 /// How near its top, in heights of its own, a conversation loads the messages before the first shown: far enough
@@ -994,6 +1051,19 @@ fn follow_drafts(store: Store, channel_id: Id, thread_root: Option<Id>, list: No
         if at_end(list) {
             scroll_to_end(list);
         }
+    });
+}
+
+/// One's message just sent glides into view on its way, as it does once it has come.
+fn follow_sending(store: Store, place: crate::store::DraftKey, list: NodeRef) {
+    let count = create_selector(move || crate::sending::count(store, place));
+    let before = create_signal(0usize);
+    create_effect(move || {
+        let now = count.get();
+        if now > before.get_untracked() {
+            glide_to_end(list);
+        }
+        before.set(now);
     });
 }
 
@@ -1124,6 +1194,10 @@ fn hold_bottom(list: NodeRef) {
                 Closure::<dyn FnMut(JsValue)>::new(move |_| {
                     let (before, after) = (last_room.get(), room(&element));
                     last_room.set(after);
+                    // (A glide to the end follows the end itself.)
+                    if element.has_attribute("data-gliding") {
+                        return;
+                    }
                     // (Hidden, or shown again: nothing to hold.)
                     if before <= 0.0 || after <= 0.0 || (before - after).abs() < 0.5 {
                         return;
@@ -1445,8 +1519,10 @@ fn conversation_body(
     };
     let composer_view = composer(store, channel.id, None, placeholder);
     let channel_id = channel.id;
+    let sending_view = crate::sending::bubbles(store, (channel_id, None));
     let drafts_view = crate::drafts::live_bubbles(store, channel_id, None);
     follow_drafts(store, channel_id, None, list);
+    follow_sending(store, (channel_id, None), list);
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
     // Back from the files or the code, the conversation opens at its latest message, as it does at first.
@@ -1487,6 +1563,7 @@ fn conversation_body(
                     view=move |row| row_view(store, row, false, editing, receipts),
                     key=|row| (row.message.id, row.with_header, row.day.clone()),
                 )
+                (sending_view)
                 (drafts_view)
             }
         }
@@ -1559,8 +1636,10 @@ pub fn ThreadPanel() -> View {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
             let root_view = message_view(store, root.clone(), true, true, editing, receipts);
             let composer_view = composer(store, channel_id, Some(root_id), thread_box_words());
+            let sending_view = crate::sending::bubbles(store, (channel_id, Some(root_id)));
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
+            follow_sending(store, (channel_id, Some(root_id)), list);
             hold_bottom(list);
             view! {
                 aside(class=move || if leaving.get() { "thread-pane glass pane layered leaving" } else { "thread-pane glass pane layered" }) {
@@ -1597,6 +1676,7 @@ pub fn ThreadPanel() -> View {
                                 view=move |row| row_view(store, Row { day: None, ..row }, true, editing, receipts),
                                 key=|row| (row.message.id, row.with_header),
                             )
+                            (sending_view)
                             (drafts_view)
                         }
                         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
@@ -1625,6 +1705,34 @@ pub fn thread_box_words() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{glide_step, taken_by_hand};
+
+    /// One's message stood partly under the blur when what is below it changed during its glide: the glide reaches the
+    /// end wherever that has moved to.
+    #[test]
+    fn a_glide_reaches_the_end_as_it_moves() {
+        let (mut top, mut end) = (0.0, 600.0);
+        for frame in 0..200 {
+            // (The message box shrinks back to one line: the end comes up, then a picture pushes it down.)
+            if frame == 10 {
+                end = 520.0;
+            }
+            if frame == 30 {
+                end = 700.0;
+            }
+            top = glide_step(top, end, 16.0);
+        }
+        assert_eq!(top, 700.0);
+        assert!(glide_step(0.0, 600.0, 16.0) < 120.0, "it starts gently");
+    }
+
+    #[test]
+    fn a_finger_ends_a_glide_but_the_end_coming_up_does_not() {
+        assert!(taken_by_hand(500.0, 440.0, 700.0), "the person pulled it up");
+        assert!(!taken_by_hand(500.0, 498.5, 700.0), "a rounding");
+        assert!(!taken_by_hand(500.0, 420.0, 420.0), "the list got shorter: it stands at its new end");
+    }
+
     use super::*;
 
     #[test]

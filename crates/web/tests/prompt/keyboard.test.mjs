@@ -569,11 +569,13 @@ test("the symbols' two rows under the digits slide sideways together, in a loop,
 	assert.ok(moved > 10, `coasted to column ${moved}`)
 	assert.equal(moved, Math.round(moved), "on a whole column")
 	assert.equal(state.text, `${before}^/`, "nothing typed")
-	// Down, it still takes the keyboard down rather than sliding.
+	// Down, it neither slides nor takes the keyboard with it.
 	const id = pointer++
+	const stood = track.style.transform
 	panel.dispatch("pointerdown", {target: keyOf("1"), pointerId: id, isPrimary: true, clientX: 100, clientY: 120})
 	panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 102, clientY: 170})
-	assert.ok(panel.hasAttribute("data-dragging"))
+	assert.ok(!panel.hasAttribute("data-dragging"))
+	assert.equal(track.style.transform, stood)
 	panel.dispatch("pointerup", {target: panel, pointerId: id, clientX: 102, clientY: 170})
 	flush()
 	state.text = before
@@ -629,13 +631,17 @@ test("the bar above the keys: swiped up far enough it sends, not far enough or w
 	const pull = fakeDocument.body.childNodes.find((node) => node.className === "pkb-pull")
 	assert.ok(bar && pull, "the bar and its tint")
 	assert.equal(bar.getAttribute("aria-label"), "Send")
+	// (Slowly: a flick sends from less far.)
 	const swipe = (to, id) => {
+		clock.at(70_000 + id * 2_000)
 		panel.dispatch("pointerdown", {target: bar, pointerId: id, clientX: 100, clientY: 500})
 		// (Past the start's threshold, 6 px, then `to` further.)
 		panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 100, clientY: 500 - 7})
 		panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 100, clientY: 500 - 6 - to})
 		const shown = Number(pull.style.opacity)
+		clock.at(70_000 + id * 2_000 + 1_000)
 		panel.dispatch("pointerup", {target: panel, pointerId: id, clientX: 100, clientY: 500 - 6 - to})
+		clock.at(null)
 		for (const timer of timers.splice(0)) timer()
 		for (const timer of timers.splice(0)) timer()
 		return shown
@@ -679,7 +685,7 @@ test("a gesture whose lift never came never leaves the keyboard stuck", () => {
 	assert.ok(!bar.hasAttribute("data-active"), "the bar let go of")
 	assert.equal(typed().length, before.length + 1, "the key typed")
 	// The keyboard dragged down, its lift lost: the same, and it settles back.
-	panel.dispatch("pointerdown", {target: key, pointerId: 202, isPrimary: true, clientX: 100, clientY: 500})
+	panel.dispatch("pointerdown", {target: bar, pointerId: 202, isPrimary: true, clientX: 100, clientY: 500})
 	panel.dispatch("pointermove", {target: panel, pointerId: 202, clientX: 100, clientY: 560})
 	assert.ok(panel.hasAttribute("data-dragging"))
 	panel.dispatch("pointerdown", {target: key, pointerId: 203, isPrimary: true, clientX: 0, clientY: 0})
@@ -794,10 +800,13 @@ test("the bar: a flick up sends where it is let go, however few moves the browse
 	panel.dispatch("pointerup", {target: panel, pointerId: 501, clientX: 100, clientY: 330})
 	settle()
 	assert.equal(state.sent, sent + 2, "a flick with one move")
-	// Let go not far enough above: nothing goes.
+	// Let go not far enough above, slowly: nothing goes.
 	write()
+	clock.at(90_000)
 	panel.dispatch("pointerdown", {target: bar, pointerId: 502, isPrimary: true, clientX: 100, clientY: 500})
+	clock.at(90_800)
 	panel.dispatch("pointerup", {target: panel, pointerId: 502, clientX: 100, clientY: 440})
+	clock.at(null)
 	settle()
 	assert.equal(state.sent, sent + 2, "not far enough")
 	// Its lift lost, the last finger off the screen far above: it goes all the same.
@@ -807,6 +816,42 @@ test("the bar: a flick up sends where it is let go, however few moves the browse
 	assert.equal(state.sent, sent + 3, "sent at the touch's end")
 	state.text = ""
 	state.caret = 0
+})
+
+// (The bar lit up and nothing went: a quick swipe short of the whole pull used to send nothing.)
+test("the bar: a quick flick sends from less far than a slow pull, a short or slow one does not", () => {
+	const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+	const settle = () => {
+		for (const timer of timers.splice(0)) timer()
+		for (const timer of timers.splice(0)) timer()
+	}
+	const flick = (id, at, way, took, rest = 0) => {
+		state.text = "hello"
+		state.caret = 5
+		clock.at(at)
+		panel.dispatch("pointerdown", {target: bar, pointerId: id, isPrimary: true, clientX: 100, clientY: 500})
+		if (rest) clock.at(at + rest)
+		panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 100, clientY: 499})
+		clock.at(at + rest + took)
+		panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 100, clientY: 500 - way})
+		panel.dispatch("pointerup", {target: panel, pointerId: id, clientX: 100, clientY: 500 - way})
+		settle()
+	}
+	try {
+		const sent = state.sent || 0
+		flick(600, 200_000, 60, 80)
+		assert.equal(state.sent, sent + 1, "60 px in 80 ms sends")
+		flick(601, 201_000, 60, 700)
+		assert.equal(state.sent, sent + 1, "the same, slowly, does not")
+		flick(602, 202_000, 25, 30)
+		assert.equal(state.sent, sent + 1, "too short to be a flick")
+		flick(603, 203_000, 60, 80, 900)
+		assert.equal(state.sent, sent + 2, "a finger that rested on the bar first flicks all the same")
+	} finally {
+		clock.at(null)
+		state.text = ""
+		state.caret = 0
+	}
 })
 
 test("a lost lift never blocks the next finger, even one the browser gives the same number", () => {
@@ -836,7 +881,7 @@ test("a lost lift never blocks the next finger, even one the browser gives the s
 	settle()
 	assert.equal(state.sent, sent + 2, "the swipe after a key's lost lift sends")
 	// The keyboard dragged down, its lift lost; the next finger, same number, on a key: it types.
-	panel.dispatch("pointerdown", {target: keyOf("q"), pointerId: 602, isPrimary: true, clientX: 100, clientY: 500})
+	panel.dispatch("pointerdown", {target: bar, pointerId: 602, isPrimary: true, clientX: 100, clientY: 500})
 	panel.dispatch("pointermove", {target: panel, pointerId: 602, clientX: 100, clientY: 560})
 	assert.ok(panel.hasAttribute("data-dragging"))
 	const before = state.text.length
@@ -846,6 +891,153 @@ test("a lost lift never blocks the next finger, even one the browser gives the s
 	assert.ok(!panel.hasAttribute("data-dragging"), "settled back")
 	assert.equal(state.text.length, before + 1, "the key typed")
 	settle()
+	state.text = ""
+	state.caret = 0
+})
+
+test("a finger sliding on the keys never moves the keyboard: only the bar does", () => {
+	const blurred = []
+	const was = hooks.blur
+	hooks.blur = () => blurred.push(true)
+	try {
+		state.text = ""
+		state.caret = 0
+		const id = pointer++
+		panel.dispatch("pointerdown", {target: keyOf("q"), pointerId: id, isPrimary: true, clientX: 100, clientY: 500})
+		// Straight down, far, and fast: as a thumb slips while typing.
+		for (const y of [510, 525, 560, 640, 760]) {
+			panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 100, clientY: y})
+			assert.ok(!panel.hasAttribute("data-dragging"), `not taken at ${y}`)
+			assert.equal(panel.style.transform || "", "", `not moved at ${y}`)
+		}
+		panel.dispatch("pointerup", {target: panel, pointerId: id, clientX: 100, clientY: 760})
+		flush()
+		assert.equal(state.text, "q", "the key typed all the same")
+		assert.equal(blurred.length, 0, "the keyboard stays")
+		assert.equal(panel.style.transform || "", "")
+	} finally {
+		hooks.blur = was
+		state.text = ""
+		state.caret = 0
+	}
+})
+
+test("the bar: a tap that rolls a little is still a tap, whichever way", () => {
+	const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+	const pull = fakeDocument.body.childNodes.find((node) => node.className === "pkb-pull")
+	const settle = () => {
+		for (const timer of timers.splice(0)) timer()
+		for (const timer of timers.splice(0)) timer()
+	}
+	let id = 700
+	const tap = (at, rolled) => {
+		const finger = id++
+		clock.at(at)
+		panel.dispatch("pointerdown", {target: bar, pointerId: finger, isPrimary: true, clientX: 100, clientY: 500})
+		panel.dispatch("pointermove", {target: panel, pointerId: finger, clientX: 100, clientY: 500 + rolled})
+		assert.ok(!panel.hasAttribute("data-dragging"), "a tap never takes the keyboard")
+		clock.at(at + 70)
+		panel.dispatch("pointerup", {target: panel, pointerId: finger, clientX: 100, clientY: 500 + rolled})
+		panel.dispatch("click", {target: bar})
+	}
+	try {
+		for (const [first, second] of [[8, 8], [-8, -8], [9, -7], [-9, 10]]) {
+			state.text = "hello"
+			state.caret = 5
+			const sent = state.sent || 0
+			const at = 60_000 + Math.abs(first) * 10_000 + second * 100
+			tap(at, first)
+			assert.equal(state.sent || 0, sent, "one tap sends nothing")
+			tap(at + 200, second)
+			assert.equal(state.sent, sent + 1, `two taps rolled ${first} and ${second} send`)
+			settle()
+			assert.equal(pull.hidden, true, "the tint gone after")
+		}
+	} finally {
+		clock.at(null)
+		state.text = ""
+		state.caret = 0
+	}
+})
+
+test("the bar: the panel losing the finger before its lift loses nothing", () => {
+	const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+	const settle = () => {
+		for (const timer of timers.splice(0)) timer()
+		for (const timer of timers.splice(0)) timer()
+	}
+	const blurred = []
+	const was = hooks.blur
+	hooks.blur = () => blurred.push(true)
+	try {
+		// Swiped up: it goes.
+		state.text = "hello"
+		state.caret = 5
+		const sent = state.sent || 0
+		panel.dispatch("pointerdown", {target: bar, pointerId: 800, isPrimary: true, clientX: 100, clientY: 500})
+		panel.dispatch("pointermove", {target: panel, pointerId: 800, clientX: 100, clientY: 300})
+		panel.dispatch("lostpointercapture", {target: panel, pointerId: 800})
+		assert.ok(bar.hasAttribute("data-active"), "still held")
+		panel.dispatch("pointerup", {target: panel, pointerId: 800, clientX: 100, clientY: 300})
+		settle()
+		assert.equal(state.sent, sent + 1, "a swipe up sends")
+		// Two taps: it goes.
+		state.text = "hello"
+		state.caret = 5
+		for (const [finger, at] of [[801, 90_000], [802, 90_200]]) {
+			clock.at(at)
+			panel.dispatch("pointerdown", {target: bar, pointerId: finger, isPrimary: true, clientX: 100, clientY: 500})
+			clock.at(at + 60)
+			panel.dispatch("lostpointercapture", {target: panel, pointerId: finger})
+			panel.dispatch("pointerup", {target: panel, pointerId: finger, clientX: 100, clientY: 500})
+		}
+		clock.at(null)
+		settle()
+		assert.equal(state.sent, sent + 2, "two taps send")
+		// Taken down far: it goes.
+		panel.dispatch("pointerdown", {target: bar, pointerId: 803, isPrimary: true, clientX: 100, clientY: 400})
+		panel.dispatch("pointermove", {target: panel, pointerId: 803, clientX: 100, clientY: 430})
+		panel.dispatch("pointermove", {target: panel, pointerId: 803, clientX: 100, clientY: 700})
+		panel.dispatch("lostpointercapture", {target: panel, pointerId: 803})
+		assert.ok(panel.hasAttribute("data-dragging"), "still following")
+		panel.dispatch("pointerup", {target: panel, pointerId: 803, clientX: 100, clientY: 700})
+		flush()
+		assert.equal(blurred.length, 1, "the keyboard goes")
+		assert.ok(!panel.hasAttribute("data-dragging"))
+		// Its lift gone elsewhere, the last finger off the screen far down: it goes all the same.
+		panel.dispatch("pointerdown", {target: bar, pointerId: 804, isPrimary: true, clientX: 100, clientY: 400})
+		panel.dispatch("pointermove", {target: panel, pointerId: 804, clientX: 100, clientY: 430})
+		panel.dispatch("pointermove", {target: panel, pointerId: 804, clientX: 100, clientY: 700})
+		fakeDocument.dispatch("touchend", {target: new FakeElement("div"), touches: [], changedTouches: [{clientX: 100, clientY: 700}]})
+		flush()
+		assert.equal(blurred.length, 2, "the keyboard goes at the touch's end")
+		assert.ok(!panel.hasAttribute("data-dragging"))
+	} finally {
+		clock.at(null)
+		hooks.blur = was
+		state.text = ""
+		state.caret = 0
+	}
+})
+
+test("the bar: a tap while the tint fades leaves no tint behind", () => {
+	const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+	const pull = fakeDocument.body.childNodes.find((node) => node.className === "pkb-pull")
+	state.text = "hello"
+	state.caret = 5
+	const sent = state.sent || 0
+	// Pulled up a little and let go: the tint starts to fade.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 900, isPrimary: true, clientX: 100, clientY: 500})
+	panel.dispatch("pointermove", {target: panel, pointerId: 900, clientX: 100, clientY: 440})
+	panel.dispatch("pointerup", {target: panel, pointerId: 900, clientX: 100, clientY: 440})
+	for (const timer of timers.splice(0)) timer()
+	// A finger comes down on the bar as it ends, and stays a moment.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 901, isPrimary: true, clientX: 100, clientY: 500})
+	for (const timer of timers.splice(0)) timer()
+	panel.dispatch("pointerup", {target: panel, pointerId: 901, clientX: 100, clientY: 500})
+	for (const timer of timers.splice(0)) timer()
+	assert.equal(pull.hidden, true, "the tint is gone")
+	assert.equal(state.sent || 0, sent)
 	state.text = ""
 	state.caret = 0
 })

@@ -33,8 +33,8 @@
 // the box, the best in the middle; once a word is done, the words likely to come next. Nothing goes in by itself: a
 // tapped pill puts its word in place of what was typed of it, with a space after. What is sent from the box teaches
 // it this person's words (kept on this device).
-// Swiped down, it follows the finger and goes (or comes back up, let go early); a tap outside it and the box puts it
-// away too. It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
+// A finger on its keys never moves it, however it slides: only the bar takes it down. A tap outside it and the box puts
+// it away too. It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
 // Swiped down from the bar, the keyboard follows the finger and goes past a distance, else springs back; swiped up, a
 // tint and a blur rise over everything behind the keyboard, stronger as the finger goes, and let go past a distance the
 // message is sent (the box's `send()`; with nothing to send, the tint stays faint and nothing goes). A flick counts
@@ -376,24 +376,28 @@ const DOUBLE_SPACE_MS = 450
 // How far a finger slides on the space bar before it moves the caret, and how far for each character (pixels).
 const SLIDE_START = 12
 const SLIDE_STEP = 9
-// A finger going down the keyboard (more down than sideways, past this many pixels) takes it with it instead of typing;
-// let go past this far (or past a quarter of its height), or flicked down this fast (pixels a millisecond), it goes.
-const SWIPE_START = 18
-// (A flick takes it away only past this much: a quick tap that rolls down a little, as a finger on an end key does, is
-// no flick.)
+// The keyboard taken down by its bar: let go past this far (or past a quarter of its height), or flicked down this fast
+// (pixels a millisecond), it goes.
+// (A flick takes it away only past this much: a quick tap that rolls down a little is no flick.)
 const SWIPE_FLICK_MIN = 32
 const SWIPE_AWAY = 64
 const SWIPE_FLICK = 0.45
 // How long the keyboard takes to come and go, unless the page says (`--keyboard-slide`, themes.css).
-const SLIDE_MS = 420
+const SLIDE_MS = 340
 // The bar above the keyboard: how far a finger goes before its way counts (pixels), how far up sends, and how strong
 // the tint grows when there is nothing to send.
 const GRIP_START = 6
 const SEND_PULL = 110
 const EMPTY_PULL = 0.3
-// A tap on the bar: a finger down and up within `GRIP_TAP_MS`, moving no more than `GRIP_START`; two within
-// `GRIP_DOUBLE_MS` of each other send.
+// A flick up the bar sends too, short of `SEND_PULL`: at least this far (pixels), at this speed (pixels a millisecond) over
+// its last moments (milliseconds; a finger that rested first flicks from where it rested).
+const SEND_FLICK_MIN = 40
+const SEND_FLICK = 0.45
+const SEND_FLICK_MS = 120
+// A tap on the bar: a finger down and up within `GRIP_TAP_MS`, moving no more than `GRIP_TAP_SLOP` (a thumb rolls a little
+// as it taps; the keyboard follows a finger going down only past that); two within `GRIP_DOUBLE_MS` of each other send.
 const GRIP_TAP_MS = 350
+const GRIP_TAP_SLOP = 10
 const GRIP_DOUBLE_MS = 400
 // The strip of the symbols and the emoji: how far a finger goes sideways before it slides it (pixels); how far a flick
 // carries it on (its speed times this, in milliseconds), how long it may take to settle; how many columns it keeps (the
@@ -502,7 +506,7 @@ function build() {
 	panel.addEventListener("pointermove", onKeyMove)
 	panel.addEventListener("pointerup", onKeyUp)
 	panel.addEventListener("pointercancel", onKeyCancel)
-	panel.addEventListener("lostpointercapture", onKeyCancel)
+	panel.addEventListener("lostpointercapture", onCaptureLost)
 	// A key pressed without a finger (a screen reader's double tap, a switch): its click.
 	panel.addEventListener("click", onKeyClick)
 	panel.addEventListener("contextmenu", (event) => event.preventDefault())
@@ -998,13 +1002,8 @@ function onKeyMove(event) {
 		if (!press.done) pickAlternative(press, event.clientX)
 		return
 	}
-	// Down the keyboard: it follows the finger, and nothing is typed.
 	const dx = event.clientX - press.x
 	const dy = event.clientY - press.y
-	if (!press.sliding && dy > SWIPE_START && dy > Math.abs(dx) * 1.5) {
-		startDrag(press, event)
-		return
-	}
 	// Sideways on the strip: it slides with the finger, and nothing is typed.
 	if (press.inStrip && strip && !press.rolled && Math.abs(dx) > STRIP_START && Math.abs(dx) > Math.abs(dy)) {
 		startSwipe(press, event)
@@ -1123,8 +1122,17 @@ function onTouchEnd(event) {
 			// (The bar's own lift, should its pointer's have been lost: it ends as a lift, so a pull far enough sends.)
 			endGrip(true, lifted.clientY)
 		}
+		// (So does the keyboard taken down: far enough, it goes.)
+		if (drag && lifted) endDrag(lifted)
 		unstick(null)
 	}
+}
+
+// The panel no longer holds a finger. On the bar, or with the keyboard taken down, the gesture is not over for that: an
+// iPhone can say so before the finger's lift, which then ends it as a lift (`onKeyUp`, or `onTouchEnd` if it goes elsewhere).
+function onCaptureLost(event) {
+	if (grip?.id === event.pointerId || drag?.id === event.pointerId) return
+	onKeyCancel(event)
 }
 
 function onKeyCancel(event) {
@@ -1372,27 +1380,7 @@ function hideAlternatives() {
 	parts.alternatives.replaceChildren()
 }
 
-// ---- Swiped down: the keyboard follows the finger, and goes or comes back ---------------------------------------
-
-function startDrag(press, event) {
-	clearTimeout(press.timer)
-	if (press.repeat) stopRepeat()
-	press.done = true
-	press.button.removeAttribute("data-pressed")
-	press.button.removeAttribute("data-sliding")
-	hidePreview()
-	hideAlternatives()
-	// (Other fingers' keys are let go of: they type nothing more.)
-	for (const [id, other] of presses) {
-		if (id === press.id) continue
-		release(other)
-		presses.delete(id)
-	}
-	// (From where the finger is now: the keyboard does not jump to it.)
-	drag = {id: press.id, from: press.y + SWIPE_START, offset: 0, trail: []}
-	panel.setAttribute("data-dragging", "")
-	follow(event)
-}
+// ---- Taken down by its bar: the keyboard follows the finger, and goes or comes back ------------------------------
 
 function follow(event) {
 	const now = Date.now()
@@ -1430,12 +1418,27 @@ function startGrip(event) {
 	try {
 		panel.setPointerCapture(event.pointerId)
 	} catch {}
-	grip = {id: event.pointerId, y: event.clientY, start: event.clientY, at: Date.now(), way: null, armed: false}
+	const at = Date.now()
+	grip = {id: event.pointerId, y: event.clientY, start: event.clientY, at, way: null, armed: false, trail: [{y: event.clientY, time: at}]}
 	parts.bar.setAttribute("data-active", "")
 }
 
 function moveGrip(event) {
+	const {trail} = grip
+	trail.push({y: event.clientY, time: Date.now()})
+	if (trail.length > 12) trail.shift()
 	pullTo(event.clientY, event)
+}
+
+// Whether the finger, let go at `y` now, was flicking up the bar.
+function flickedUp(y, now) {
+	if (typeof y !== "number" || !Number.isFinite(y)) return false
+	const from = grip.trail.find((point) => now - point.time <= SEND_FLICK_MS)
+	if (!from) return false
+	const way = from.y - y
+	// (Over less than a frame, the clock says nothing of its speed.)
+	const took = now - from.time
+	return took >= 8 && way >= SEND_FLICK_MIN && way / took >= SEND_FLICK
 }
 
 // The finger on the bar at `y`: down past `GRIP_START`, the keyboard follows it (`event`, a move; at a lift, never);
@@ -1443,9 +1446,9 @@ function moveGrip(event) {
 function pullTo(y, event = null) {
 	const dy = y - grip.y
 	if (!grip.way) {
-		if (dy > GRIP_START) {
+		if (dy > GRIP_TAP_SLOP) {
 			if (!event) return
-			// Down: the keyboard follows the finger, as a swipe on its keys takes it (from where the finger is now).
+			// Down: the keyboard follows the finger (from where the finger is now).
 			const id = grip.id
 			grip = null
 			parts.bar.removeAttribute("data-active")
@@ -1482,7 +1485,8 @@ function pullTo(y, event = null) {
 function endGrip(lifted, y = null) {
 	if (lifted && typeof y === "number" && Number.isFinite(y)) pullTo(y)
 	const {way, armed, at, start} = grip
-	const still = typeof y !== "number" || Math.abs(y - start) <= GRIP_START
+	const flicked = lifted && flickedUp(y, Date.now())
+	const still = typeof y !== "number" || Math.abs(y - start) <= GRIP_TAP_SLOP
 	grip = null
 	const now = Date.now()
 	gripLifted = now
@@ -1490,23 +1494,24 @@ function endGrip(lifted, y = null) {
 	bar.removeAttribute("data-active")
 	bar.style.removeProperty("--pkb-pull")
 	let sends = false
-	if (way !== "up") {
-		// A tap (the finger lifted where it came down, soon): the second of two quick ones sends.
-		if (!lifted || !still || now - at > GRIP_TAP_MS) return
-		if (now - gripTapped > GRIP_DOUBLE_MS) {
-			gripTapped = now
-			return
+	// A tap (the finger lifted about where it came down, soon, even if it rolled up a little): the second of two quick
+	// ones sends.
+	if (lifted && still && now - at <= GRIP_TAP_MS) {
+		if (now - gripTapped > GRIP_DOUBLE_MS) gripTapped = now
+		else {
+			gripTapped = 0
+			sends = Boolean(shown?.ready?.())
 		}
-		gripTapped = 0
-		if (!shown?.ready?.()) return
-		sends = true
+	}
+	if (way !== "up" && !sends) return
+	if (sends) {
 		buzz()
 		pull.removeAttribute("data-settling")
 		pull.hidden = false
 		document.documentElement.classList.add("own-keyboard-pulling")
 	}
 	pull.setAttribute("data-settling", "")
-	sends ||= lifted && armed && shown?.ready?.()
+	sends ||= lifted && (armed || flicked) && shown?.ready?.()
 	if (sends) {
 		pull.style.opacity = "1"
 		pull.setAttribute("data-sent", "")
@@ -1516,7 +1521,8 @@ function endGrip(lifted, y = null) {
 		() => {
 			pull.style.opacity = "0"
 			setTimeout(() => {
-				if (grip) return
+				// (Unless a finger is pulling it up again; one only tapping leaves it to go.)
+				if (grip?.way === "up") return
 				pull.hidden = true
 				pull.removeAttribute("data-settling")
 				pull.removeAttribute("data-sent")

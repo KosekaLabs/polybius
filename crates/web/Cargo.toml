@@ -91,4 +91,6 @@ web-sys = { version = "0.3.107", features = [
   "MutationObserverInit",
   "AddEventListenerOptions",
   "NodeList",
+  "AbortController",
+  "AbortSignal",
 ] }
