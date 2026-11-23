@@ -162,17 +162,146 @@ pub async fn marks(db: &Db, channel_id: Id) -> ApiResult<Vec<ReadMark>> {
     Ok(marks)
 }
 
-/// The condition, on a message `m` in a conversation of the member `mb`, that it is not their own doing
-/// (`Message::is_own`: someone else wrote it, or made the change it records, or it is a notice of Polybius's).
-const NOT_OWN: &str = "(json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius' OR COALESCE(
-                            json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id
-                           ) <> mb.user_id)";
+/// What makes a message `m` new to the member `mb`, whose mark in the message's place is `r`: it is past their mark
+/// there, or with no mark, it came since they joined; and it is not their own doing (`Message::is_own`: someone else
+/// wrote it, or made the change it records, or it is a notice of Polybius's). The one rule, in every place.
+const NEW_TO_THEM: &str = "m.id > COALESCE(r.message_id, 0) AND (r.message_id IS NOT NULL OR m.created_at >= mb.joined_at)
+     AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius' OR COALESCE(
+          json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id) <> mb.user_id)";
 
-/// Where `user_id` stands in each conversation they are in (an archived channel aside). In every place, what is new
-/// to them is what is not their own doing past their mark there, or with no mark, since they joined. Outside threads:
-/// their mark, and the newest such message. In threads: each of their threads (`follows_thread`: in a direct
-/// conversation, any; elsewhere, one whose first message they wrote or where they have a mark) with such a reply,
-/// their mark there and the newest; and any other thread with such a reply that mentions them (`mentions`).
+/// Where a person stands in a place: their mark there, and the newest message there that is new to them.
+struct Stand {
+    place: Place,
+    read: Option<Id>,
+    newest: Option<Id>,
+}
+
+/// Where `user_id` stands in each of their places (an archived channel's aside): each conversation they are in
+/// outside threads, and each thread there where they have a mark or something new. What is new to them in a place is
+/// said by `NEW_TO_THEM`, the same in every place; which places are theirs is all that differs: everyone in a
+/// conversation follows it outside threads, a thread is a person's by `follows_thread`, and in a thread not theirs
+/// only a reply that mentions them is new to them (`mentions`). By conversation, then outside threads first.
+async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<Stand>> {
+    // Their conversations, and their marks there, place by place (outside threads: 0).
+    let mut rows = conn
+        .query(
+            "SELECT mb.channel_id, r.thread_root, r.message_id
+             FROM members mb
+             JOIN channels c ON c.id = mb.channel_id
+             LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id
+             WHERE mb.user_id = ?1 AND c.archived_at IS NULL
+             ORDER BY mb.channel_id, r.thread_root",
+            [user_id],
+        )
+        .await?;
+    let mut stands: Vec<Stand> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let channel_id: Id = row.get(0)?;
+        if stands.last().is_none_or(|last| last.place.0 != channel_id) {
+            stands.push(Stand { place: (channel_id, None), read: None, newest: None });
+        }
+        match row.get::<Option<Id>>(1)? {
+            Some(0) => {
+                if let Some(outside) = stands.last_mut() {
+                    outside.read = row.get(2)?;
+                }
+            }
+            Some(root) => stands.push(Stand { place: (channel_id, Some(root)), read: row.get(2)?, newest: None }),
+            None => {}
+        }
+    }
+    drop(rows);
+    // What may be new to them, place by place: the place, their mark there, what says whether a thread is theirs (it
+    // is in a direct conversation; they began it), the newest message new to them, and the newest whose text may
+    // mention them (their handle after an `@`: looked at below). Outside threads, through the index, by conversation;
+    // in threads, by thread.
+    let outside = format!(
+        "SELECT mb.channel_id, 0, r.message_id, 0, 0,
+                (SELECT MAX(m.id) FROM messages m
+                 WHERE m.channel_id = mb.channel_id AND m.thread_root IS NULL AND {NEW_TO_THEM}),
+                NULL
+         FROM members mb
+         JOIN channels c ON c.id = mb.channel_id
+         LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = 0
+         WHERE mb.user_id = ?1 AND c.archived_at IS NULL
+         ORDER BY mb.channel_id"
+    );
+    let in_threads = format!(
+        "SELECT m.channel_id, m.thread_root, r.message_id, c.kind = 'direct', root.author_id = mb.user_id, MAX(m.id),
+                MAX(CASE WHEN instr(lower(m.body), '@' || lower(me.username)) > 0 THEN m.id END)
+         FROM members mb
+         JOIN channels c ON c.id = mb.channel_id
+         JOIN users me ON me.id = mb.user_id
+         JOIN messages m ON m.channel_id = mb.channel_id AND m.thread_root IS NOT NULL
+         JOIN messages root ON root.id = m.thread_root
+         LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
+         WHERE mb.user_id = ?1 AND c.archived_at IS NULL AND {NEW_TO_THEM}
+         GROUP BY m.channel_id, m.thread_root
+         ORDER BY m.channel_id, m.thread_root"
+    );
+    // (The threads not theirs where a reply may mention them.)
+    let mut asked: Vec<Place> = Vec::new();
+    let mut found: Vec<Stand> = Vec::new();
+    for sql in [outside, in_threads] {
+        let mut rows = conn.query(&sql, [user_id]).await?;
+        while let Some(row) = rows.next().await? {
+            let (channel_id, thread): (Id, Id) = (row.get(0)?, row.get(1)?);
+            let place: Place = (channel_id, (thread != 0).then_some(thread));
+            let read: Option<Id> = row.get(2)?;
+            let (direct, began) = (row.get::<i64>(3)? != 0, row.get::<i64>(4)? != 0);
+            let (newest, may_mention): (Option<Id>, Option<Id>) = (row.get(5)?, row.get(6)?);
+            // Everyone in a conversation follows it outside threads; a thread is theirs or not.
+            if place.1.is_none() || follows_thread(direct, began, read.is_some()) {
+                found.push(Stand { place, read, newest });
+            } else if may_mention.is_some() {
+                asked.push(place);
+            }
+        }
+    }
+    if !asked.is_empty() {
+        // In a thread not theirs, the newest reply that mentions them is new to them (they have no mark there: one
+        // would make it theirs).
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT m.channel_id, m.thread_root, m.id, m.body, me.username
+                     FROM members mb
+                     JOIN channels c ON c.id = mb.channel_id
+                     JOIN users me ON me.id = mb.user_id
+                     JOIN messages m ON m.channel_id = mb.channel_id AND m.thread_root IS NOT NULL
+                     LEFT JOIN reads r
+                       ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
+                     WHERE mb.user_id = ?1 AND c.archived_at IS NULL AND r.message_id IS NULL AND {NEW_TO_THEM}
+                       AND instr(lower(m.body), '@' || lower(me.username)) > 0
+                     ORDER BY m.id DESC"
+                ),
+                [user_id],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let place: Place = (row.get(0)?, Some(row.get(1)?));
+            let (id, body, username): (Id, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
+            // (Newest first: the first one that mentions them is the thread's.)
+            if asked.contains(&place) && mentions(&body, &username) {
+                asked.retain(|other| *other != place);
+                found.push(Stand { place, read: None, newest: Some(id) });
+            }
+        }
+    }
+    for Stand { place, newest, .. } in found {
+        match stands.iter_mut().find(|s| s.place == place) {
+            Some(stand) => stand.newest = newest,
+            None if newest.is_some() => stands.push(Stand { place, read: None, newest }),
+            None => {}
+        }
+    }
+    stands.sort_by_key(|s| s.place);
+    Ok(stands)
+}
+
+/// Where `user_id` stands in each conversation they are in (an archived channel aside), as their pages take it: by
+/// conversation, their mark outside threads and the newest message new to them there; their threads with replies new
+/// to them (their mark there and the newest); and the threads they have read in (`standing`).
 pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
     let conn = db.conn().await;
     // (Taken first: whatever comes after it is past it, and kept by the page as it heard it.)
@@ -182,117 +311,20 @@ pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
         None => None,
     };
     drop(rows);
-    let mut rows = conn
-        .query(
-            &format!("SELECT mb.channel_id, r.message_id,
-                    (SELECT MAX(m.id) FROM messages m
-                     WHERE m.channel_id = mb.channel_id AND m.thread_root IS NULL
-                       AND {NOT_OWN}
-                       AND m.id > COALESCE(r.message_id, 0)
-                       AND (r.message_id IS NOT NULL OR m.created_at >= mb.joined_at))
-             FROM members mb
-             JOIN channels c ON c.id = mb.channel_id
-             LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = 0
-             WHERE mb.user_id = ?1 AND c.archived_at IS NULL
-             ORDER BY mb.channel_id"),
-            [user_id],
-        )
-        .await?;
-    let mut states = Vec::new();
-    while let Some(row) = rows.next().await? {
-        let (channel_id, read, newest) = (row.get(0)?, row.get(1)?, row.get(2)?);
-        states.push(ReadState { channel_id, read, newest, upto, ..ReadState::default() });
-    }
-    drop(rows);
-    // The threads they have read in.
-    let mut rows = conn
-        .query(
-            "SELECT r.channel_id, r.thread_root
-             FROM reads r JOIN members mb ON mb.channel_id = r.channel_id AND mb.user_id = r.user_id
-             WHERE r.user_id = ?1 AND r.thread_root <> 0 ORDER BY r.channel_id, r.thread_root",
-            [user_id],
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let (channel_id, root): (Id, Id) = (row.get(0)?, row.get(1)?);
-        if let Some(state) = states.iter_mut().find(|s| s.channel_id == channel_id) {
-            state.read_threads.push(root);
-        }
-    }
-    drop(rows);
-    // The threads with replies that may be new to them: each one's newest such reply, what says whether the thread is
-    // theirs, and whether a reply there may mention them (their handle after an `@`: looked at below).
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT m.channel_id, m.thread_root, r.message_id, c.kind = 'direct', root.author_id = mb.user_id, MAX(m.id),
-                        MAX(CASE WHEN instr(lower(m.body), '@' || lower(me.username)) > 0 THEN m.id END)
-                 FROM members mb
-                 JOIN channels c ON c.id = mb.channel_id
-                 JOIN users me ON me.id = mb.user_id
-                 JOIN messages m ON m.channel_id = mb.channel_id AND m.thread_root IS NOT NULL
-                 JOIN messages root ON root.id = m.thread_root
-                 LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
-                 WHERE mb.user_id = ?1 AND c.archived_at IS NULL
-                   AND m.id > COALESCE(r.message_id, 0)
-                   AND (r.message_id IS NOT NULL OR m.created_at >= mb.joined_at)
-                   AND {NOT_OWN}
-                 GROUP BY m.channel_id, m.thread_root
-                 ORDER BY m.channel_id, m.thread_root"
-            ),
-            [user_id],
-        )
-        .await?;
-    // (The threads not theirs where a reply may mention them.)
-    let mut asked: Vec<Place> = Vec::new();
-    while let Some(row) = rows.next().await? {
-        let (channel_id, root): (Id, Id) = (row.get(0)?, row.get(1)?);
-        let read: Option<Id> = row.get(2)?;
-        let (direct, began) = (row.get::<i64>(3)? != 0, row.get::<i64>(4)? != 0);
-        let may_mention: Option<Id> = row.get(6)?;
-        if follows_thread(direct, began, read.is_some()) {
-            if let Some(state) = states.iter_mut().find(|s| s.channel_id == channel_id) {
-                state.threads.push(ThreadReadState { root, read, newest: row.get(5)? });
+    let mut states: Vec<ReadState> = Vec::new();
+    for Stand { place: (channel_id, thread), read, newest } in standing(&conn, user_id).await? {
+        match (thread, states.last_mut()) {
+            // (A conversation's place outside threads comes first, then its threads.)
+            (None, _) => states.push(ReadState { channel_id, read, newest, upto, ..ReadState::default() }),
+            (Some(root), Some(state)) if state.channel_id == channel_id => {
+                if read.is_some() {
+                    state.read_threads.push(root);
+                }
+                if let Some(newest) = newest {
+                    state.threads.push(ThreadReadState { root, read, newest });
+                }
             }
-        } else if may_mention.is_some() {
-            asked.push((channel_id, Some(root)));
-        }
-    }
-    drop(rows);
-    if asked.is_empty() {
-        return Ok(states);
-    }
-    // In a thread not theirs, the newest reply that mentions them is new to them (they have no mark there: one would
-    // make it theirs).
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT m.channel_id, m.thread_root, m.id, m.body, me.username
-                 FROM members mb
-                 JOIN channels c ON c.id = mb.channel_id
-                 JOIN users me ON me.id = mb.user_id
-                 JOIN messages m ON m.channel_id = mb.channel_id AND m.thread_root IS NOT NULL
-                 LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
-                 WHERE mb.user_id = ?1 AND c.archived_at IS NULL
-                   AND r.message_id IS NULL AND m.created_at >= mb.joined_at
-                   AND {NOT_OWN}
-                   AND instr(lower(m.body), '@' || lower(me.username)) > 0
-                 ORDER BY m.id DESC"
-            ),
-            [user_id],
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let place: Place = (row.get(0)?, Some(row.get(1)?));
-        let (id, body, username): (Id, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
-        if !asked.contains(&place) || !mentions(&body, &username) {
-            continue;
-        }
-        // (Newest first: the first one that mentions them is the thread's.)
-        asked.retain(|other| *other != place);
-        if let (Some(state), Some(root)) = (states.iter_mut().find(|s| s.channel_id == place.0), place.1) {
-            state.threads.push(ThreadReadState { root, read: None, newest: id });
-            state.threads.sort_unstable_by_key(|t| t.root);
+            (Some(_), _) => {}
         }
     }
     Ok(states)
