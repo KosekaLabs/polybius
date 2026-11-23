@@ -681,12 +681,14 @@ type RecorderCallbacks = (Closure<dyn FnMut(web_sys::BlobEvent)>, Closure<dyn Fn
 /// How long each piece of a recording is, in milliseconds.
 const PIECE_MS: i32 = 1_000;
 
-/// How a recording ends: sent, kept in its place's draft (its message box went away), or thrown away.
+/// How a recording ends: sent, kept in its place's draft (its message box went away), thrown away, or cut by the device
+/// with nobody asking (a call, another app taking the microphone): what it holds is kept in its draft, never sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Send,
     Keep,
     Discard,
+    Cut,
 }
 
 /// A recording's pieces kept on this device, until it is safe elsewhere (sent, or kept in its draft).
@@ -929,7 +931,7 @@ impl Recorder {
         self.paused.set(false);
         self.abandoned.set(false);
         spawn_local(async move {
-            let result = self.begin(place, done).await.map(Rc::new);
+            let result = self.begin(store, place, done).await.map(Rc::new);
             // The composer may be gone by now (the microphone prompt can take a while): then nothing is kept.
             if !self.session.is_alive() {
                 if let Ok(recording) = result {
@@ -963,6 +965,7 @@ impl Recorder {
 
     async fn begin(
         self,
+        store: Store,
         place: DraftKey,
         done: impl Fn(web_sys::Blob, i64, bool, Pieces) + 'static,
     ) -> Result<Recording, JsValue> {
@@ -1010,7 +1013,8 @@ impl Recorder {
             }
         };
         let chunks: Rc<RefCell<Vec<web_sys::Blob>>> = Rc::default();
-        let end = Rc::new(Cell::new(End::Send));
+        // (Until someone ends it: a recorder that stops with nobody asking was cut.)
+        let end = Rc::new(Cell::new(End::Cut));
         let clock = Rc::new(RefCell::new(Clock { banked: 0.0, since: Some(js_sys::Date::now()) }));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let id = js_sys::Date::now() as u64;
@@ -1040,6 +1044,7 @@ impl Recorder {
             let end = Rc::clone(&end);
             let clock = Rc::clone(&clock);
             let recorder = recorder.clone();
+            let stream = stream.clone();
             let session = self.session;
             let place_now = self.place;
             Closure::<dyn FnMut()>::new(move || {
@@ -1058,6 +1063,21 @@ impl Recorder {
                 };
                 spawn_local(async move { drop((finished, current)) });
                 let pieces = Pieces { place, id };
+                if end.get() == End::Cut {
+                    // (`Recording::stop` did not run: the microphone is still to close.)
+                    close_stream(&stream);
+                    crate::player::microphone(false);
+                    let said = if chunks.borrow().is_empty() {
+                        tr("The recording was interrupted before anything was recorded.")
+                    } else {
+                        tr("The recording was interrupted. What was recorded until then is kept.")
+                    };
+                    store.notice.set(Some(said.to_owned()));
+                    if chunks.borrow().is_empty() {
+                        pieces.forget();
+                        return;
+                    }
+                }
                 if end.get() == End::Discard {
                     pieces.forget();
                     spawn_local(async move {

@@ -676,6 +676,32 @@ async function steps(page) {
 		await page.until(`!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to pause")
 	})
 
+	// (A phone can take the microphone back in the middle of a recording: what was recorded went out by itself, and its
+	// pill stood frozen in the box for a few seconds.)
+	await test(page, "a recording the device cuts off stays in the box, unsent", async () => {
+		await page.eval(`(() => {
+			const devices = navigator.mediaDevices
+			const open = devices.getUserMedia.bind(devices)
+			devices.getUserMedia = async (asked) => (window.e2eMicrophone = await open(asked))
+		})()`)
+		await page.click(".pbx-record")
+		await page.until(`!!window.e2eMicrophone && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+		await sleep(1500)
+		await page.eval(`window.e2eMicrophone.getTracks().forEach((track) => track.stop())`)
+		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice]")`, "what it recorded in the box", 30_000)
+		await page.until(`document.querySelector(".toast")?.textContent.includes("interrupted")`, "the person told")
+		await sleep(1000)
+		assert.equal(await page.eval(`${shown(".voice-chip[data-voice]")}.length`), 1, "nothing was sent by itself")
+		page.healthy()
+		// (The notice stands over the box: closed, for what comes next.)
+		await page.click(".toast-close")
+		await page.until(`!document.querySelector(".toast")`, "the notice closed")
+		await page.click(".pbx-editor")
+		await page.key("Enter", "Enter", 13)
+		await page.until(`${shown(".voice-chip[data-voice]")}.length === 2`, "it sent when asked", 30_000)
+		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+	})
+
 	await test(page, "a picture is attached, and sent with words", async () => {
 		const {root} = await page.send("DOM.getDocument", {depth: 0})
 		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})
