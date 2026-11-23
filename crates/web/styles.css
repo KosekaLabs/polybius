@@ -7155,7 +7155,11 @@
  * the top over a blur, the channels and the parties under it.
  * ----------------------------------------------------------------------------------------------------------------- */
 @layer components {
+	/* It comes and goes in one motion, from rest and settling softly: the veil, the field from the top, the rows, and the
+	   blurs from their edges. (The blurs only ever move: an opacity on them would leave their layers nothing to blur.) */
 	.quick-search {
+		--quick-search-time: 0.42s;
+		--quick-search-curve: var(--ease-soft);
 		position: fixed;
 		inset: 0;
 		z-index: 60;
@@ -7164,12 +7168,20 @@
 	.quick-search-veil {
 		position: absolute;
 		inset: 0;
-		animation: quick-search-in 0.32s var(--ease-out) both;
+		animation: veil-in var(--quick-search-time) var(--quick-search-curve) both;
 	}
 
-	/* The conversation's header gives its place to the field. */
+	.quick-search.leaving .quick-search-veil {
+		animation: veil-out var(--quick-search-time) var(--quick-search-curve) both;
+	}
+
+	/* The conversation's header gives its place to the field, and takes it back as the field goes. */
 	:root.quick-searching .main-head > * {
-		visibility: hidden;
+		animation: quick-search-head-out 0.2s var(--ease-soft) both;
+	}
+
+	:root.quick-search-leaving .main-head > * {
+		animation: quick-search-head-in 0.34s var(--ease-soft) 0.08s both;
 	}
 
 	/* The field in the header's place, drawn as the message box is: its words straight on the blur under it, no pill. */
@@ -7184,7 +7196,11 @@
 		gap: var(--space-1-2);
 		height: 3rem;
 		padding: 0 var(--space-1-2);
-		animation: quick-search-drop 0.42s var(--ease-out) both;
+		animation: quick-search-drop var(--quick-search-time) var(--quick-search-curve) both;
+	}
+
+	.quick-search.leaving .quick-search-field {
+		animation: quick-search-lift var(--quick-search-time) var(--quick-search-curve) both;
 	}
 
 	.quick-search-input {
@@ -7220,7 +7236,11 @@
 			calc(env(safe-area-inset-left, 0px) + var(--space));
 		scroll-padding-top: calc(var(--top-edge) + 3rem + var(--space));
 		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--header-ramp));
-		animation: quick-search-in 0.42s var(--ease-out) 0.06s both;
+		animation: quick-search-rise var(--quick-search-time) var(--quick-search-curve) both;
+	}
+
+	.quick-search.leaving .quick-search-results {
+		animation: quick-search-sink var(--quick-search-time) var(--quick-search-curve) both;
 	}
 
 	/* The blurs (blur.js): under the field, ending where the first row begins, so that row shows clear at rest; and over
@@ -7239,7 +7259,11 @@
 		height: calc(var(--top-edge) + 3rem + var(--space));
 		/* (As strong under the field as before it was raised: the same blur over a shorter ramp.) */
 		--blur-slope: 0.085;
-		animation: quick-search-drop 0.42s var(--ease-out) both;
+		animation: quick-search-blur-from-top var(--quick-search-time) var(--quick-search-curve) both;
+	}
+
+	.quick-search.leaving .quick-search-blur.upper {
+		animation: quick-search-blur-to-top var(--quick-search-time) var(--quick-search-curve) both;
 	}
 
 	.quick-search-blur.lower {
@@ -7248,6 +7272,12 @@
 		--blur-slope: 0.09;
 		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
 		transition: transform var(--keyboard-slide) var(--keyboard-curve);
+		/* (By `translate`, so that it adds to the keyboard's `transform` rather than takes its place.) */
+		animation: quick-search-blur-from-bottom var(--quick-search-time) var(--quick-search-curve) both;
+	}
+
+	.quick-search.leaving .quick-search-blur.lower {
+		animation: quick-search-blur-to-bottom var(--quick-search-time) var(--quick-search-curve) both;
 	}
 
 	/* (Its name stands well clear of its picture: 14px.) */
@@ -7264,11 +7294,64 @@
 
 	@keyframes quick-search-drop {
 		from {
-			transform: translateY(-140%);
+			opacity: 0;
+			translate: 0 -140%;
 		}
 	}
 
-	@keyframes quick-search-in {
+	@keyframes quick-search-lift {
+		to {
+			opacity: 0;
+			translate: 0 -140%;
+		}
+	}
+
+	@keyframes quick-search-rise {
+		from {
+			opacity: 0;
+			translate: 0 14px;
+		}
+	}
+
+	@keyframes quick-search-sink {
+		to {
+			opacity: 0;
+			translate: 0 14px;
+		}
+	}
+
+	@keyframes quick-search-blur-from-top {
+		from {
+			translate: 0 -100%;
+		}
+	}
+
+	@keyframes quick-search-blur-to-top {
+		to {
+			translate: 0 -100%;
+		}
+	}
+
+	@keyframes quick-search-blur-from-bottom {
+		from {
+			translate: 0 100%;
+		}
+	}
+
+	@keyframes quick-search-blur-to-bottom {
+		to {
+			translate: 0 100%;
+		}
+	}
+
+	@keyframes quick-search-head-out {
+		to {
+			opacity: 0;
+			visibility: hidden;
+		}
+	}
+
+	@keyframes quick-search-head-in {
 		from {
 			opacity: 0;
 		}

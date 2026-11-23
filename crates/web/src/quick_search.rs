@@ -1,8 +1,8 @@
-//! The quick search ("barre-icones" preview): a finger swiping up from the message box while it is empty (above its
-//! send bar: from the bar and under it, a swipe up sends) brings a search field down in the conversation's header's
+//! The quick search ("barre-icones" preview): a finger swiping up from the message box, written in or not (above its
+//! send bar: from the bar and under it, a swipe up sends), brings a search field down in the conversation's header's
 //! place (the header gives way while it is open), the keyboard up, and the channels and the parties under it, narrowed
 //! as one types; a tap (or Enter, for the first) opens one. A tap beside them, a swipe down while the list is at its
-//! top, or Escape, puts it away.
+//! top, or Escape, puts it away, as gently as it came. What the box holds stays in it.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -18,6 +18,9 @@ use crate::{
 /// How far up a finger goes from the message box before the search comes, in px, and how much more up than sideways.
 const SWIPE_PX: f64 = 64.0;
 const UPRIGHT: f64 = 1.4;
+/// How long the search stays in the page as it goes, in milliseconds: its leaving animation (`--quick-search-time`,
+/// styles.css), and a little more.
+const LEAVE_MS: u32 = 440;
 
 /// A result: a channel, or a party.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,25 +56,20 @@ fn pulled_down(from: (f64, f64), to: (f64, f64)) -> bool {
 }
 
 /// Whether a finger put down at height `y` on `el` starts a swipe that opens the search: in the message box's zone
-/// while the box is empty and no keyboard is up, above its send bar (or above the box's bottom while the bar is away),
-/// never on the bar, under it (where a swipe up sends, prompt.css) nor on the keyboard. (A box with words in it is
-/// being written in: a finger drawn up there moves through them, and never takes them away behind the search.)
+/// while no keyboard is up, above its send bar (or above the box's bottom while the bar is away), never on the bar,
+/// under it (where a swipe up sends, prompt.css) nor on the keyboard. Words in the box change nothing, unless there are
+/// more than it shows: a finger on them scrolls them then.
 fn opens_search(el: &web_sys::Element, y: f64) -> bool {
     let within = |selector: &str| el.closest(selector).ok().flatten();
     let Some(zone) = within(".composer-zone") else { return false };
     if within(".pkb").is_some() || within(".pbx-sendbar").is_some() {
         return false;
     }
-    let written = zone
-        .query_selector(".pbx-editor")
-        .ok()
-        .flatten()
-        .and_then(|editor| editor.text_content())
-        .is_some_and(|text| !text.trim().is_empty());
+    let scrolls = within(".pbx-editor").is_some() && zone.query_selector(".pbx[data-overflows]").ok().flatten().is_some();
     // (Nor while a keyboard is up: the phone's, as the box has the focus, or Polybius's own.)
     let typing = zone.query_selector(".pbx[data-focus]").ok().flatten().is_some()
         || el.owner_document().and_then(|d| d.document_element()).is_some_and(|r| r.class_list().contains("own-keyboard-up"));
-    if written || typing {
+    if scrolls || typing {
         return false;
     }
     let edge_of = |selector: &str, edge: fn(&web_sys::DomRect) -> f64| {
@@ -135,19 +133,33 @@ pub fn QuickSearch() -> View {
     let store = use_context::<Store>();
     let open = create_signal(false);
     watch_swipes(open);
-    // While it is open, the conversation's header gives its place to the search field.
+    let (shown, leaving) = crate::ui::linger(move || open.get().then_some(()), LEAVE_MS);
+    // While it is open, the conversation's header gives its place to the search field, and takes it back as it goes.
     create_effect(move || {
-        let on = open.get();
+        let (on, going) = (open.get(), leaving.get());
         if let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
             let _ = root.class_list().toggle_with_force("quick-searching", on);
+            let _ = root.class_list().toggle_with_force("quick-search-leaving", going);
+        }
+    });
+    // The keyboard goes as the search starts to, not once it has left the page.
+    create_effect(move || {
+        if leaving.get() {
+            let active = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element());
+            if let Some(input) = active
+                .filter(|el| el.closest(".quick-search").ok().flatten().is_some())
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let _ = input.blur();
+            }
         }
     });
     view! {
-        (if open.get() { untrack(|| search(store, open)) } else { view! {} })
+        (if shown.with(Option::is_some) { untrack(|| search(store, open, leaving)) } else { view! {} })
     }
 }
 
-fn search(store: Store, open: Signal<bool>) -> View {
+fn search(store: Store, open: Signal<bool>, leaving: ReadSignal<bool>) -> View {
     let query = create_signal(String::new());
     let field = create_node_ref();
     let found = create_selector(move || {
@@ -217,9 +229,16 @@ fn search(store: Store, open: Signal<bool>) -> View {
         let pull = pull.clone();
         move |_: web_sys::TouchEvent| *pull.borrow_mut() = None
     };
-    // The field takes the focus once it is in the page (and the keyboard comes with it).
-    on_mount(move || {
+    // The field takes the focus once it is in the page (and the keyboard comes with it), and again if the search is
+    // brought back as it was going.
+    create_effect(move || {
+        if leaving.get() {
+            return;
+        }
         gloo_timers::callback::Timeout::new(20, move || {
+            if !open.get_untracked() {
+                return;
+            }
             if let Some(input) = field.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
                 let _ = input.focus();
             }
@@ -228,7 +247,7 @@ fn search(store: Store, open: Signal<bool>) -> View {
     });
     view! {
         div(
-            class="quick-search",
+            class=move || if leaving.get() { "quick-search leaving" } else { "quick-search" },
             role="dialog",
             aria-label=tr("Search channels and people"),
             on:touchstart=on_touchstart,
