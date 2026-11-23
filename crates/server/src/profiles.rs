@@ -285,8 +285,8 @@ mod tests {
                  VALUES (701, 'channel', 'one', '', {a}, 0), (702, 'channel', 'two', '', {a}, 0),
                         (703, 'channel', 'three', '', {a}, 0), (704, 'channel', 'chat', '', {a}, 0),
                         (705, 'direct', '', '', {b}, 0);
-                 INSERT INTO repositories (channel_id, kind, name, created_by, created_at)
-                 VALUES (701, 'hosted', 'one', {a}, 0), (702, 'hosted', 'two', {a}, 0), (703, 'hosted', 'three', {a}, 0);
+                 INSERT INTO repositories (channel_id, name, created_by, created_at)
+                 VALUES (701, 'one', {a}, 0), (702, 'two', {a}, 0), (703, 'three', {a}, 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
                  VALUES (701, {b}, 0), (701, {c}, 0), (701, {k}, 0), (702, {b}, 0), (702, {k}, 0),
                         (703, {a}, 0), (703, {c}, 0), (704, {b}, 0), (704, {c}, 0), (705, {b}, 0), (705, {c}, 0);"

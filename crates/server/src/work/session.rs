@@ -2896,8 +2896,8 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('dee', 'Dee', '!', 'member', 0, 0);
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('dee', 'Dee', 'member', 0, 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
                  SELECT c.id, u.id, 0 FROM users u, channels c WHERE u.username = 'dee' AND c.id IN (1, 3, 4);",
             )

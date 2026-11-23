@@ -1107,7 +1107,7 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
             .conn()
             .await
             .execute(
-                "INSERT INTO repositories (channel_id, kind, name, created_by, created_at) VALUES (?1, 'hosted', ?2, ?3, ?4)",
+                "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (?1, ?2, ?3, ?4)",
                 (id, name.as_str(), channel.created_by, now()),
             )
             .await;
@@ -1923,8 +1923,8 @@ mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0)",
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0)",
                 (),
             )
             .await

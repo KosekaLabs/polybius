@@ -225,6 +225,10 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         used_at INTEGER
     );
     ",
+    // 5: nobody signs in with a password (each account has its passkeys: migration 4), so the hash kept of one goes.
+    "
+    ALTER TABLE users DROP COLUMN password_hash;
+    ",
 ];
 
 /// The powers over the server, kept here.
@@ -363,36 +367,35 @@ pub async fn take_in(state: &crate::AppState) -> ApiResult<()> {
     let (accounts, db, workspace) = (&state.accounts, &state.db, state.workspace.id);
     let users = read_rows(
         db,
-        "SELECT id, username, display_name, password_hash, is_agent, avatar, github_login, github_id, bio, created_at, role
+        "SELECT id, username, display_name, is_agent, avatar, github_login, github_id, bio, created_at, role
          FROM users ORDER BY id",
-        11,
+        10,
     )
     .await?;
     let grants = read_rows(db, "SELECT user_id, power, granted_by, granted_at FROM grants", 4).await?;
     let conn = accounts.conn().await;
     for u in &users {
-        let is_agent = u[4].as_integer().copied().unwrap_or(0) != 0;
+        let is_agent = u[3].as_integer().copied().unwrap_or(0) != 0;
         conn.execute(
-            "INSERT OR IGNORE INTO users (id, username, display_name, password_hash, is_agent, workspace_id, avatar,
-             github_login, github_id, bio, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR IGNORE INTO users (id, username, display_name, is_agent, workspace_id, avatar, github_login,
+             github_id, bio, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             turso::params_from_iter([
                 u[0].clone(),
                 u[1].clone(),
                 u[2].clone(),
-                u[3].clone(),
                 turso::Value::Integer(i64::from(is_agent)),
                 if is_agent { turso::Value::Integer(workspace) } else { turso::Value::Null },
+                u[4].clone(),
                 u[5].clone(),
                 u[6].clone(),
                 u[7].clone(),
                 u[8].clone(),
-                u[9].clone(),
             ]),
         )
         .await?;
         conn.execute(
             "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, ?3, ?4)",
-            turso::params_from_iter([turso::Value::Integer(workspace), u[0].clone(), u[10].clone(), u[9].clone()]),
+            turso::params_from_iter([turso::Value::Integer(workspace), u[0].clone(), u[9].clone(), u[8].clone()]),
         )
         .await?;
     }
@@ -486,8 +489,8 @@ pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: Id, only: Option<
             .await?;
         } else {
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, is_agent, avatar, github_login, github_id,
-                 bio, role, created_at) VALUES (?1, ?2, ?3, '!', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO users (id, username, display_name, is_agent, avatar, github_login, github_id, bio, role,
+                 created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 (
                     p.id,
                     p.username.as_str(),
@@ -637,7 +640,7 @@ pub async fn add_person(
     created: i64,
 ) -> turso::Result<Id> {
     conn.execute(
-        "INSERT INTO users (username, display_name, password_hash, is_agent, created_at) VALUES (?1, ?2, '', 0, ?3)",
+        "INSERT INTO users (username, display_name, is_agent, created_at) VALUES (?1, ?2, 0, ?3)",
         (username, display_name, created),
     )
     .await?;
@@ -689,8 +692,7 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
     let created = now();
     let conn = accounts.conn().await;
     conn.execute(
-        "INSERT INTO users (username, display_name, password_hash, is_agent, workspace_id, created_at)
-         VALUES (?1, ?2, '!', 1, ?3, ?4)",
+        "INSERT INTO users (username, display_name, is_agent, workspace_id, created_at) VALUES (?1, ?2, 1, ?3, ?4)",
         (username, display_name, workspace, created),
     )
     .await?;
@@ -808,7 +810,7 @@ pub async fn seed_ids(db: &Db, id_base: Id) -> ApiResult<()> {
 
 /// The tables of a workspace's database whose ids show outside it (each `AUTOINCREMENT`, so they follow its
 /// `sqlite_sequence`).
-const ID_TABLES: &[&str] = &["channels", "messages", "attachments", "pull_requests", "memories", "fonts"];
+const ID_TABLES: &[&str] = &["channels", "messages", "attachments", "pull_requests", "memories"];
 
 /// The error a request outside the workspaces one is in gets.
 pub fn not_in_workspace() -> ApiError {
@@ -870,6 +872,42 @@ mod tests {
         assert_eq!(workspace_of_id(ID_SPAN + 1), 2);
         assert_eq!(workspace_of_id(42), 1);
         drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn the_hash_of_a_password_goes_and_the_accounts_stay() {
+        let folder = std::env::temp_dir().join(format!("polybius-no-password-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(FILE).to_string_lossy().into_owned();
+        // The accounts from before migration 5: Ada, Bo, and an agent since removed for good.
+        let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 5).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '', 0, 1), ('bo', 'Bo', '', 0, 2);
+                 INSERT INTO users (username, display_name, password_hash, is_agent, workspace_id, created_at)
+                 VALUES ('claude', 'Claude', '!', 1, 1, 3);
+                 DELETE FROM users WHERE username = 'claude';",
+            )
+            .await
+            .unwrap();
+        drop(older);
+        let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        assert_eq!(person_by_username(&accounts, "bo").await.unwrap(), Some(2));
+        assert_eq!(people_count(&accounts).await.unwrap(), 2);
+        let conn = accounts.conn().await;
+        assert!(conn.query("SELECT password_hash FROM users", ()).await.is_err());
+        // An id is still never given twice, and a username still taken once.
+        let cy = add_person(&conn, "cy", "Cy", 1, Role::Member, 4).await.unwrap();
+        assert_eq!(cy, 4);
+        assert!(add_person(&conn, "cy", "Cy", 1, Role::Member, 5).await.is_err());
+        drop(conn);
+        assert!(add_agent(&accounts, 1, "claude", "Claude").await.unwrap() > cy);
+        drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

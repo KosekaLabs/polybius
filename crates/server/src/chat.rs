@@ -125,7 +125,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
                 "SELECT c.id, c.kind, c.name, c.topic,
                         (SELECT group_concat(joined_at || ':' || user_id) FROM members WHERE channel_id = c.id),
                         (SELECT MAX(id) FROM messages WHERE channel_id = c.id AND thread_root IS NULL),
-                        c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote,
+                        c.icon, c.has_folder, c.created_by, r.name,
                         COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
                         (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND role = 'lead'),
                         c.picture, c.archived_at
@@ -138,22 +138,22 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
     let mut channels = Vec::new();
     while let Some(row) = rows.next().await? {
         let members: Option<String> = row.get(4)?;
-        let leads: Option<String> = row.get(13)?;
+        let leads: Option<String> = row.get(11)?;
         channels.push(Channel {
             id: row.get(0)?,
             kind: kind_from(&row.get::<String>(1)?),
             name: row.get(2)?,
-            display_name: row.get(12)?,
+            display_name: row.get(10)?,
             topic: row.get(3)?,
             members: members_by_join(members),
             last_message_id: row.get(5)?,
             icon: row.get(6)?,
             has_folder: row.get(7)?,
             created_by: row.get(8)?,
-            repository: crate::repos::repository_from(row.get(10)?),
+            repository: crate::repos::repository_from(row.get(9)?),
             leads: ids(leads),
-            picture: row.get(14)?,
-            archived_at: row.get(15)?,
+            picture: row.get(12)?,
+            archived_at: row.get(13)?,
         });
     }
     Ok(channels)
