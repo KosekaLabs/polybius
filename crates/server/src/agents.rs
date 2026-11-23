@@ -1275,8 +1275,8 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
         }
     };
     // It goes on from the thread's newest message, in the name of the head it is for (whose rights it has).
-    let thread = crate::chat::thread_messages(&state.db, root).await.map_err(said)?;
-    let mut message = thread.last().cloned().ok_or("the thread is empty")?;
+    let newest = crate::chat::messages_in(&state.db, channel.id, Some(root), Some(1)).await.map_err(said)?;
+    let mut message = newest.into_iter().next().ok_or("the thread is empty")?;
     message.author_id = head.id;
     let place = (channel.id, Some(root));
     let why = if told.is_some() { "Woken" } else { "Woken on its schedule" };
@@ -1452,12 +1452,10 @@ fn edited(message: &Message, seen: Id, seen_at: i64) -> bool {
     message.id <= seen && message.edited_at.is_some_and(|at| at > seen_at)
 }
 
-/// The messages of the place a message is in: its thread, or the channel's latest outside threads.
+/// The messages of the place a message is in: its thread, whole, or the conversation's latest outside threads.
 async fn place_messages(state: &AppState, channel: &Channel, message: &Message) -> Result<Vec<Message>, String> {
-    match message.thread_root {
-        Some(root) => crate::chat::thread_messages(&state.db, root).await.map_err(|e| e.to_string()),
-        None => crate::chat::recent_messages(&state.db, channel.id, CONTEXT_MESSAGES).await.map_err(|e| e.to_string()),
-    }
+    let limit = message.thread_root.is_none().then_some(CONTEXT_MESSAGES);
+    crate::chat::messages_in(&state.db, channel.id, message.thread_root, limit).await.map_err(|e| e.to_string())
 }
 
 /// Messages as the agent reads them, one line each: who, when, and what they said or attached.

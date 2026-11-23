@@ -531,7 +531,7 @@ mod tests {
 
     /// The newest message in #general.
     async fn last_in_general(state: &AppState) -> polybius_protocol::Message {
-        crate::chat::recent_messages(&state.db, 1, 1).await.unwrap().remove(0)
+        crate::chat::messages_in(&state.db, 1, None, Some(1)).await.unwrap().remove(0)
     }
 
     /// Reads #general to its newest message, as `who`, and checks nothing is new to them there then.
@@ -544,7 +544,7 @@ mod tests {
     /// The newest message in #general new to `who` by `Message::is_own` (the page's rule): the server's must agree.
     async fn new_by_the_page_s_rule(state: &AppState, who: &User) -> Option<Id> {
         let (read, _) = standing(state, who, 1).await.unwrap();
-        let messages = crate::chat::recent_messages(&state.db, 1, 100).await.unwrap();
+        let messages = crate::chat::messages_in(&state.db, 1, None, Some(100)).await.unwrap();
         messages.iter().filter(|m| m.thread_root.is_none() && m.id > read.unwrap_or(0) && !m.is_own(who.id)).map(|m| m.id).max()
     }
 

@@ -404,7 +404,7 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
         said_in_channel(&state, claude, channel, "engine", &bare, &before).await;
-        let said = crate::chat::recent_messages(&state.db, channel, 10).await.unwrap();
+        let said = crate::chat::messages_in(&state.db, channel, None, Some(10)).await.unwrap();
         assert_eq!(said.iter().map(|m| m.author_id).collect::<Vec<_>>(), [ada.id, bo.id, claude.id]);
         let commits = |i: usize| said[i].push.as_ref().unwrap().refs[0].commits.clone();
         assert_eq!(commits(0)[0].author_id, Some(ada.id));
