@@ -322,6 +322,8 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/mirror/key", post(mirror::new_key))
         .route("/channels/{id}/mirror/dry-run", post(mirror::dry_run_now))
         .route("/channels/{id}/mirror/publish", post(mirror::publish_by_hand))
+        .route("/mirror", get(mirror::base_view).patch(mirror::edit_base))
+        .route("/mirror/key", post(mirror::new_base_key))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/search", get(search::search))

@@ -72,13 +72,23 @@ Commands:
   mirror                       Lists the channels whose code is published (to a public repository, without the
                                team's notes), and where each stands. Each is set in its channel's settings.
   mirror show CHANNEL          Says how a channel's code is published, and prints its deploy key's public half (to
-                               add to the repository, with write access), made first if it has none.
+                               add to the repository, with write access), made first if it has none; the workspace's
+                               key's, for a channel that pushes with it.
   mirror dry-run CHANNEL       Says exactly what publishing now would push (the commits, the files at the tip) and
                                what the scan before any push finds. Nothing leaves the server.
   mirror publish CHANNEL [--confirm N]
                                Publishes it now (refused while it is off, or if the scan finds anything). The first
                                publication to a repository needs --confirm with the number of commits it pushes, as
                                the dry run says.
+  mirror base [ADDRESS|none]   Says the workspace's base, or sets it: where its channels' repositories are on a git
+                               host (git@example.com:acme/). A channel with no address of its own is published to
+                               the base followed by its name and .git. Changing it turns off every channel published
+                               under it, until each is turned on again and its first publication there confirmed.
+  mirror host-key [LINE|none]  Says the host key the channels under the base trust, or sets it (a line of
+                               known_hosts, for a host other than GitHub).
+  mirror key [new]             Prints the workspace's key's public half, made first if it has none (new: made anew),
+                               for an account on the host that may write to the workspace's repositories. The
+                               channels under the base push with it.
   commits                      Lists the name and address each person's commits carry.
   commits USERNAME NAME ADDRESS
                                Sets them for a person (the name may be several words; the address comes last), as
@@ -132,7 +142,8 @@ Commands:
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
 the commands go through it. A server with several workspaces is told which one a workspace's command is for with
---workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent); with one, it is that one.
+--workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror); with one, it is that
+one.
 ";
 
 /// What a command answers: whether it worked, and what to say.
@@ -503,7 +514,8 @@ async fn memory_import(state: &AppState, rest: &[&str], serving: bool) -> std::r
 
 /// The commands that act in one workspace (the others are the server's): told which with `--workspace` when the server
 /// has several.
-const IN_A_WORKSPACE: &[&str] = &["invite", "workspace", "channels", "channel", "import", "export", "memory", "agent"];
+const IN_A_WORKSPACE: &[&str] =
+    &["invite", "workspace", "channels", "channel", "import", "export", "memory", "agent", "mirror"];
 
 /// The workspace a command is for, and its words without `--workspace SLUG`: the one named, else the only one (a
 /// command of the server's acts as the installation's first workspace's).
@@ -664,6 +676,12 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let (id, _) = channel_for(state, None, channel).await?;
             crate::mirror::publish_words(state, id, Some(count)).await
         }
+        ("mirror", ["base"]) => crate::mirror::base_words(state, None).await,
+        ("mirror", ["base", address]) => crate::mirror::base_words(state, Some(address)).await,
+        ("mirror", ["host-key"]) => crate::mirror::base_host_key_words(state, None).await,
+        ("mirror", ["host-key", line @ ..]) => crate::mirror::base_host_key_words(state, Some(&line.join(" "))).await,
+        ("mirror", ["key"]) => crate::mirror::key_words(state, false).await,
+        ("mirror", ["key", "new"]) => crate::mirror::key_words(state, true).await,
         ("commits", []) => crate::signing::identities(state).await,
         ("commits", [username, rest @ ..]) => {
             if !root {
@@ -1305,6 +1323,14 @@ mod tests {
         let listed = run(&["channels", "--workspace=second"]).await.unwrap();
         assert!(listed.contains("lab"), "{listed}");
         assert!(!run(&["channels", "--workspace", "first"]).await.unwrap().contains("lab"));
+        // A workspace's publishing base is its own: never the first workspace's by default.
+        assert!(run(&["mirror", "base", "git@example.com:acme/"]).await.unwrap_err().contains("--workspace"));
+        let based = run(&["mirror", "base", "git@example.com:acme", "--workspace", "second"]).await.unwrap();
+        assert_eq!(based, "The workspace's base is git@example.com:acme/ now.");
+        assert!(run(&["mirror", "base", "--workspace", "first"]).await.unwrap().starts_with("The workspace has no base"));
+        assert!(run(&["mirror", "base", "--workspace", "second"]).await.unwrap().contains("git@example.com:acme/"));
+        let host_key = ["mirror", "host-key", "example.com", "ssh-ed25519", "AAAAbase", "--workspace=second"];
+        assert_eq!(run(&host_key).await.unwrap(), "Kept: example.com ssh-ed25519 AAAAbase");
         // The server's own commands need none; the workspaces are listed, and one made.
         let all = run(&["workspaces"]).await.unwrap();
         assert!(all.contains("first") && all.contains("second  Second  (heads: Ada (@ada); 2 people)"), "{all}");
