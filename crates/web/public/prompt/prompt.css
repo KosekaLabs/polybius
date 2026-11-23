@@ -154,7 +154,9 @@
 	scrollbar-width: none;
 	outline: none;
 	color: var(--pbx-prompt-text);
-	caret-color: transparent;
+	/* Unseen, but the accent's: iOS ignores `::selection` and tints a selection with this colour at its own opacity, so
+	   `transparent` (a black) laid a black veil on the text, with no block to see on a dark theme. */
+	caret-color: rgb(var(--pbx-accent-rgb) / 0);
 	cursor: text;
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
@@ -1503,7 +1505,7 @@
 	/* Polybius's own keyboard types here (keyboard.js): the box's drawn caret instead of the system's, which could stay
 	   behind as the box moved with the keyboard. */
 	.pbx[data-own-keyboard] .pbx-editor {
-		caret-color: transparent;
+		caret-color: rgb(var(--pbx-accent-rgb) / 0);
 	}
 
 	/* Rows a finger finds, their faces still one half-space from the pill's edge. */

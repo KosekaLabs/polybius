@@ -877,6 +877,17 @@ async function steps(page) {
 		}
 		await page.tap(".pbx-editor")
 		await page.until(`(() => { const k = document.querySelector(".pkb"); return k && k.getClientRects().length > 0 && document.documentElement.classList.contains("own-keyboard-up") })()`, "Polybius's keyboard up")
+		// The system's caret is hidden, in the accent's colour: iOS tints a selection with it, and a hidden black (`transparent`)
+		// made a selection unseen on a dark theme.
+		const caret = await page.eval(`(() => {
+			const probe = document.createElement("i")
+			probe.style.color = "rgb(" + getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() + " / 0)"
+			document.body.append(probe)
+			const hidden = getComputedStyle(probe).color
+			probe.remove()
+			return {caret: getComputedStyle(document.querySelector(".pbx-editor")).caretColor, hidden}
+		})()`)
+		assert.equal(caret.caret, caret.hidden, "the hidden caret keeps the accent's colour")
 		for (const letter of ["h", "i"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
 		// (A sentence starts with a capital.)
 		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Hi")`, "the words typed in the box")
