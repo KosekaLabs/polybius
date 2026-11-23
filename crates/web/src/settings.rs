@@ -1455,6 +1455,7 @@ pub fn Settings() -> View {
     let space = view! {
         (workspace_title)
         (shown(may(Act::EditWorkspace), &|| space_card(store)))
+        (shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)))
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
         (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
