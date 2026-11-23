@@ -269,7 +269,7 @@
 	--prompt-text: #e6e6e6;
 	--hover: rgb(255 255 255 / 0.07);
 	--tint: rgb(8 8 8 / 0.44);
-	--selection: rgb(255 255 255 / 0.2);
+	--selection: rgb(var(--text));
 	--link: #f0f0f0;
 	--mention: rgb(255 255 255 / 0.1);
 	--accent-strong: #fff;
@@ -304,6 +304,12 @@
 	--code-type: #c9b3e4;
 	--code-property: #9fcdc7;
 	--code-meta: #c2b6a6;
+}
+
+/* Selected text is inverted: a translucent grey over this black could not be told from code's and mentions' own grey
+   backgrounds, so one could not see where a selection began and ended. */
+:root[data-theme="mono"][data-mode="dark"] ::selection {
+	color: rgb(var(--bg));
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
