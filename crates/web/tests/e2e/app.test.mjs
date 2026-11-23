@@ -859,6 +859,35 @@ async function steps(page) {
 			"the message sent from the keyboard"
 		)
 	})
+
+	await test(page, "on a phone, a swipe up from a box with words in it opens the search, which goes gently", async () => {
+		for (const letter of ["o", "k"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
+		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Ok")`, "the words typed in the box")
+		// The keyboard taken down by its bar: the words stay in the box.
+		const bar = await page.still(".pkb-grip")
+		await page.touchDrag(bar, {x: bar.x, y: bar.y + 300}, 40)
+		await page.until(
+			`!document.documentElement.classList.contains("own-keyboard-up") && !document.documentElement.classList.contains("own-keyboard-moving") && !document.querySelector(".pbx[data-focus]")`,
+			"the keyboard to go"
+		)
+		const words = await page.still(".pbx-editor")
+		await page.touchDrag(words, {x: words.x, y: words.y - 140}, 40)
+		await page.until(`!!document.querySelector(".quick-search:not(.leaving) .quick-search-input")`, "the search to open")
+		await page.until(`document.activeElement === document.querySelector(".quick-search-input")`, "its field to take the focus")
+		await page.key("Escape", "Escape", 27)
+		// It stays in the page as it goes, taking no touch, and its field moves away.
+		await page.until(
+			`(() => { const s = document.querySelector(".quick-search.leaving"); return !!s && getComputedStyle(s).pointerEvents === "none" &&
+				getComputedStyle(s.querySelector(".quick-search-field")).animationName === "quick-search-lift" })()`,
+			"the search to be leaving"
+		)
+		await page.until(`!document.querySelector(".quick-search")`, "the search to be gone")
+		await page.until(
+			`!document.documentElement.classList.contains("quick-searching") && !document.documentElement.classList.contains("quick-search-leaving")`,
+			"the header back"
+		)
+		assert.ok(await page.eval(`document.querySelector(".pbx-editor").textContent.includes("Ok")`), "the words are still in the box")
+	})
 }
 
 try {
