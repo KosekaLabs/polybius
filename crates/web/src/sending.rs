@@ -121,17 +121,15 @@ pub async fn turn(store: Store, id: &str) -> (Draft, bool) {
         TimeoutFuture::new(LOOK_EVERY_MS).await;
         waited += LOOK_EVERY_MS;
     }
-    store
-        .sending
-        .with_untracked(|all| all.iter().find(|l| l.id == id).map(|l| (l.draft.clone(), l.lost)))
-        .unwrap_or_default()
+    store.sending.with_untracked(|all| all.iter().find(|l| l.id == id).map(|l| (l.draft.clone(), l.lost))).unwrap_or_default()
 }
 
 /// A message is being given to the server, with this text. (What came in before now is not it, even in the same words:
 /// the same thing said twice in a row, the first is in by now.)
 pub fn posting(store: Store, id: &str, body: &str) {
     let place = store.sending.with_untracked(|all| all.iter().find(|l| l.id == id).map(|l| l.place));
-    let newest = place.and_then(|place| pane_of(store, place)).map(|pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.id)));
+    let newest =
+        place.and_then(|place| pane_of(store, place)).map(|pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.id)));
     store.sending.update(|all| {
         if let Some(leaving) = all.iter_mut().find(|l| l.id == id) {
             leaving.body = Some(body.to_owned());
@@ -167,10 +165,7 @@ pub fn bubbles(store: Store, place: DraftKey) -> View {
         }
         let me = store.me_id();
         let pane = pane_of(store, place);
-        here.into_iter()
-            .filter(|l| !pane.is_some_and(|p| p.with(|m| came_through(m, me, l))))
-            .map(|l| l.id)
-            .collect::<Vec<_>>()
+        here.into_iter().filter(|l| !pane.is_some_and(|p| p.with(|m| came_through(m, me, l)))).map(|l| l.id).collect::<Vec<_>>()
     });
     view! {
         Keyed(list=ids, view=move |id| bubble(store, id), key=|id| id.clone())
@@ -249,7 +244,14 @@ mod tests {
     use crate::store::Upload;
 
     fn upload(key: &str) -> DraftFile {
-        DraftFile::Uploading(Upload { key: key.into(), name: "big.pdf".into(), mime: String::new(), size: 9, voice_ms: None, live: None })
+        DraftFile::Uploading(Upload {
+            key: key.into(),
+            name: "big.pdf".into(),
+            mime: String::new(),
+            size: 9,
+            voice_ms: None,
+            live: None,
+        })
     }
 
     fn attachment(id: Id) -> Attachment {
@@ -290,7 +292,11 @@ mod tests {
 
     #[test]
     fn messages_leave_a_place_in_order() {
-        let mut all = vec![leaving("a", (1, None), vec![upload("u1")]), leaving("b", (1, None), Vec::new()), leaving("c", (2, None), Vec::new())];
+        let mut all = vec![
+            leaving("a", (1, None), vec![upload("u1")]),
+            leaving("b", (1, None), Vec::new()),
+            leaving("c", (2, None), Vec::new()),
+        ];
         assert!(!may_go(&all, "b", false), "the words wait for the file sent before them");
         assert!(may_go(&all, "b", true), "but not forever");
         assert!(may_go(&all, "c", false), "another place does not wait");

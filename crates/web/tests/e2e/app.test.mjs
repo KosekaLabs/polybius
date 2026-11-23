@@ -892,6 +892,60 @@ async function steps(page) {
 			"the message sent from the keyboard"
 		)
 	})
+
+	// (It stood partly under the blur, as if there were more to scroll to, and only sometimes: tried at several lengths
+	// and with the server's answer coming before, during and after the box shrinks back.)
+	await test(page, "on a phone, a message just sent stands whole above the box", async () => {
+		await page.tap(".pbx-editor")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "the keyboard up")
+		let delay = 0
+		let on = true
+		const answers = (async () => {
+			while (on) {
+				const requestId = page.held.shift()
+				if (!requestId) {
+					await sleep(10)
+					continue
+				}
+				const wait = delay
+				sleep(wait).then(() => page.send("Fetch.continueRequest", {requestId}).catch(() => {}))
+			}
+		})()
+		await page.send("Fetch.enable", {patterns: [{urlPattern: "*/messages"}]})
+		const wrong = []
+		try {
+			let n = 0
+			for (const length of [3, 30, 150]) {
+				for (delay of [0, 120, 350, 800]) {
+					const end = `end${n++}x`
+					const words = [...Array.from({length}, (_, i) => `word${i}`), end].join(" ")
+					await page.send("Input.insertText", {text: words})
+					await page.until(`document.querySelector(".pbx-editor").textContent.includes(${JSON.stringify(end)})`, "the message in the box")
+					const bar = await page.still(".pkb-grip")
+					const touches = ["touchStart", "touchEnd", "touchStart", "touchEnd"]
+					await Promise.all(touches.map((type) => page.send("Input.dispatchTouchEvent", {type, touchPoints: type === "touchStart" ? [bar] : []})))
+					const placed = `(() => {
+						const found = [...document.querySelectorAll(".message-body")].filter((e) => !e.closest(".pbx, [data-sending]") && e.textContent.includes(${JSON.stringify(end)})).at(-1)
+						if (!found || document.querySelector("[data-sending], [data-gliding]")) return null
+						if (document.querySelector(".pbx-editor").textContent.includes(${JSON.stringify(end)})) return null
+						const blur = [...document.querySelectorAll(".menu-blur.lower")].find((e) => e.getClientRects().length > 0 && e.getBoundingClientRect().width > 0)
+						return {message: found.getBoundingClientRect().bottom, box: document.querySelector(".pbx").getBoundingClientRect().top, blur: blur ? blur.getBoundingClientRect().top : null}
+					})()`
+					await page.until(placed, "the message sent, and the list settled", 30_000)
+					await sleep(900)
+					const {message, box, blur} = await page.eval(placed)
+					const limit = Math.min(box, blur ?? box)
+					if (message > limit + 1) wrong.push(`${length} words, answer after ${delay} ms: its end at ${message}, the blur at ${blur}, the box at ${box}`)
+				}
+			}
+		} finally {
+			on = false
+			await answers
+			for (const requestId of page.held.splice(0)) await page.send("Fetch.continueRequest", {requestId}).catch(() => {})
+			await page.send("Fetch.disable")
+		}
+		assert.deepEqual(wrong, [], "each message stands whole above the box and its blur")
+	})
 }
 
 try {
