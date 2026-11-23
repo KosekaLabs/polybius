@@ -18,7 +18,7 @@ use std::{
 
 use gloo_timers::callback::Timeout;
 use polybius_protocol::{
-    Attachment, AttachmentKind, EditMessage, Id, Message, NewMessage, Thread, Timestamp,
+    Attachment, AttachmentKind, EditMessage, Id, Message, NewMessage, Timestamp,
     marks::{self, Part},
 };
 use serde::{Deserialize, Serialize};
@@ -1085,11 +1085,15 @@ fn send_backup(store: Store, channel_id: Id) {
             return;
         }
         let into = match backup.id {
-            Some(id) => match api::get::<Thread>(&format!("/api/messages/{id}/thread")).await {
-                Ok(thread) => Some(thread.root),
-                Err(e) if e.status == 404 => None,
-                Err(e) => return store.fail(e),
-            },
+            // (The note itself: the first message of the thread it would begin, and nothing after it.)
+            Some(id) => {
+                let itself = format!("/api/channels/{channel_id}/messages?thread={id}&before={}&limit=1", id + 1);
+                match api::get::<Vec<Message>>(&itself).await {
+                    Ok(found) => found.into_iter().find(|m| m.id == id),
+                    Err(e) if e.status == 404 => None,
+                    Err(e) => return store.fail(e),
+                }
+            }
             None => None,
         };
         // (Of the files deleted from it, those it still carries.)
