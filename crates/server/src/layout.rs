@@ -281,6 +281,12 @@ impl Layout {
         overlap(path, &self.data) || (overlap(path, &self.home) && !path.starts_with(self.home.join("build")))
     }
 
+    /// Whether Polybius may build in the folder `path`: as `overlaps` says, but for the previews' build folder too, which
+    /// stands beside the updates' in the program's folder (`deploy::beside`). Only for a build: nothing else goes there.
+    pub fn may_build_in(&self, path: &Path) -> bool {
+        !self.overlaps(path) || (!overlap(path, &self.data) && path.starts_with(self.home.join("build-previews")))
+    }
+
     /// The folders no tool of the agent's that reads the server may read (see `server_read`): the data folder and the
     /// program's folder.
     pub fn private_folders(&self) -> Vec<PathBuf> {
@@ -917,6 +923,10 @@ pub(crate) mod tests {
         assert!(layout.overlaps(&data) && layout.overlaps(&w("files")) && layout.overlaps(Path::new("/home/ada")));
         assert!(layout.overlaps(&h("keys")) && layout.overlaps(&home));
         assert!(!layout.overlaps(&h("build")) && !layout.overlaps(&h("build/target")));
+        // The previews build beside the updates, and only a build may go there.
+        assert!(layout.overlaps(&h("build-previews")) && layout.may_build_in(&h("build-previews")));
+        assert!(layout.may_build_in(&h("build-previews/target")) && layout.may_build_in(&h("build")));
+        assert!(!layout.may_build_in(&h("keys")) && !layout.may_build_in(&home) && !layout.may_build_in(&data));
         assert!(!layout.overlaps(Path::new("/home/ada/polybius-2")) && !layout.overlaps(Path::new("/home/ada/other")));
         assert_eq!(layout.private_folders(), vec![data.clone(), home.clone()]);
         assert_eq!(layout.home(), home.as_path());

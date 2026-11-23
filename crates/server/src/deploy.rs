@@ -420,7 +420,7 @@ pub(crate) fn usable_build_folder(layout: &Layout) -> Result<PathBuf, String> {
 /// `build`, if Polybius may build there: outside the workspace's folder, and either made by Polybius (marked so) or
 /// empty. Else why not.
 pub(crate) fn usable_as_build(layout: &Layout, build: PathBuf) -> Result<PathBuf, String> {
-    if layout.overlaps(&build) {
+    if !layout.may_build_in(&build) {
         return Err("The build folder (POLYBIUS_BUILD) must be outside the workspace's folder.".into());
     }
     let ours = build.join(".git").join(MARK).is_file();
@@ -1430,6 +1430,16 @@ pub fn started(state: &AppState) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_previews_build_beside_the_updates_in_the_programs_folder() {
+        let root = std::env::temp_dir().join(format!("polybius-previews-folder-{}", std::process::id()));
+        let (home, data) = (root.join("program"), root.join("data"));
+        let layout = Layout::new(&home, &data, "atlas", "claude");
+        let previews = beside(&home.join("build"), "-previews");
+        assert_eq!(usable_as_build(&layout, previews.clone()), Ok(previews));
+        assert!(usable_as_build(&layout, home.join("keys")).is_err());
+    }
 
     #[test]
     fn the_card_s_kernels_are_built_for_what_its_driver_runs() {
