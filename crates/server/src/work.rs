@@ -3905,6 +3905,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_agents_lanes_outlive_its_copies() {
         let (state, data) = landing_workspace("lanes").await;
+        // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
+        ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let place = (channel.id, Some(7));
@@ -3960,6 +3962,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_session_without_lanes_never_drops_those_another_kept() {
         let (state, data) = landing_workspace("lanes-two").await;
+        // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
+        ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-two", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let made = async |thread: Id| {
