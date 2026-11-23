@@ -373,6 +373,8 @@ pub struct Store {
     pub activities: Signal<Vec<PlaceActivity>>,
     /// The drafts the others share live in the conversations the person is in.
     pub shared_drafts: Signal<Vec<SharedDraft>>,
+    /// The messages on their way, shown in their places until the server has them (`sending.rs`).
+    pub sending: Signal<Vec<crate::sending::Leaving>>,
     /// The commit the server was built from, as it last said (`version.rs` compares it with the client's).
     pub server_version: Signal<Option<String>>,
     /// Whether an update of Polybius, or a newer version of it, is out (told only to those who may update): a quiet
@@ -532,6 +534,7 @@ impl Store {
             statuses: create_signal(HashMap::new()),
             activities: create_signal(Vec::new()),
             shared_drafts: create_signal(Vec::new()),
+            sending: create_signal(Vec::new()),
             server_version: create_signal(None),
             update_available: create_signal(false),
             faults: create_signal(Vec::new()),

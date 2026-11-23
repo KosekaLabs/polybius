@@ -17,6 +17,7 @@ use crate::store::{Draft, DraftKey};
 
 const DRAFT_PREFIX: &str = "polybius-draft-";
 const RECORDING_PREFIX: &str = "polybius-recording-";
+const SENDING_PREFIX: &str = "polybius-sending-";
 /// How long a recording's note may go unchanged before it counts as left behind (its page closed without saying so,
 /// a phone ending an app in the background). A recording goes on writing it every second.
 const STALE_MS: f64 = 5_000.0;
@@ -186,6 +187,43 @@ pub fn backups() -> Vec<(DraftKey, Backup)> {
         .into_iter()
         .filter_map(|(place, text)| Some((parse_place(&place)?, serde_json::from_str(&text).ok()?)))
         .collect()
+}
+
+fn sending_item(id: &str) -> String {
+    format!("{SENDING_PREFIX}{}-{id}", me())
+}
+
+/// Keeps a message on its way (`sending.rs`) until the server has it: it left its place's draft as it went.
+pub fn keep_sending(id: &str, key: DraftKey, draft: &Draft) {
+    if me() == 0 {
+        return;
+    }
+    if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(&(key, draft))) {
+        let _ = storage.set_item(&sending_item(id), &text);
+    }
+}
+
+/// A message is no longer on its way.
+pub fn forget_sending(id: &str) {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(&sending_item(id));
+    }
+}
+
+/// The messages that were on their way when the page went (once, at the start), each forgotten here: they go back to
+/// their drafts.
+pub fn left_sending() -> Vec<(DraftKey, Draft)> {
+    if me() == 0 {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (id, text) in stored_under(&format!("{SENDING_PREFIX}{}-", me())) {
+        forget_sending(&id);
+        if let Ok(left) = serde_json::from_str::<(DraftKey, Draft)>(&text) {
+            found.push(left);
+        }
+    }
+    found
 }
 
 // ---- IndexedDB, through `public/ui/keep.js` ----------------------------------------------------------------------

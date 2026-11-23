@@ -1033,6 +1033,19 @@ fn follow_drafts(store: Store, channel_id: Id, thread_root: Option<Id>, list: No
     });
 }
 
+/// One's message just sent glides into view on its way, as it does once it has come.
+fn follow_sending(store: Store, place: crate::store::DraftKey, list: NodeRef) {
+    let count = create_selector(move || crate::sending::count(store, place));
+    let before = create_signal(0usize);
+    create_effect(move || {
+        let now = count.get();
+        if now > before.get_untracked() {
+            glide_to_end(list);
+        }
+        before.set(now);
+    });
+}
+
 /// Whether the element is scrolled to (near) its end, so new messages should keep it there.
 fn at_end(node: NodeRef) -> bool {
     use wasm_bindgen::JsCast;
@@ -1481,8 +1494,10 @@ fn conversation_body(
     };
     let composer_view = composer(store, channel.id, None, placeholder);
     let channel_id = channel.id;
+    let sending_view = crate::sending::bubbles(store, (channel_id, None));
     let drafts_view = crate::drafts::live_bubbles(store, channel_id, None);
     follow_drafts(store, channel_id, None, list);
+    follow_sending(store, (channel_id, None), list);
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
     // Back from the files or the code, the conversation opens at its latest message, as it does at first.
@@ -1523,6 +1538,7 @@ fn conversation_body(
                     view=move |row| row_view(store, row, false, editing, receipts),
                     key=|row| (row.message.id, row.with_header, row.day.clone()),
                 )
+                (sending_view)
                 (drafts_view)
             }
         }
@@ -1595,8 +1611,10 @@ pub fn ThreadPanel() -> View {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
             let root_view = message_view(store, root.clone(), true, true, editing, receipts);
             let composer_view = composer(store, channel_id, Some(root_id), thread_box_words());
+            let sending_view = crate::sending::bubbles(store, (channel_id, Some(root_id)));
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
+            follow_sending(store, (channel_id, Some(root_id)), list);
             hold_bottom(list);
             view! {
                 aside(class=move || if leaving.get() { "thread-pane glass pane layered leaving" } else { "thread-pane glass pane layered" }) {
@@ -1633,6 +1651,7 @@ pub fn ThreadPanel() -> View {
                                 view=move |row| row_view(store, Row { day: None, ..row }, true, editing, receipts),
                                 key=|row| (row.message.id, row.with_header),
                             )
+                            (sending_view)
                             (drafts_view)
                         }
                         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
