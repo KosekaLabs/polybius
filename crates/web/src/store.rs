@@ -673,7 +673,7 @@ impl Store {
         let joined: HashSet<Id> = self.channels.with_untracked(|cs| cs.iter().map(|c| c.id).collect());
         self.standing.update(|s| {
             s.keep_only(&joined);
-            s.take(&workspace.read_states);
+            s.take(&workspace.read_state);
         });
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);
@@ -785,10 +785,7 @@ impl Store {
             {
                 let me = self.me_id();
                 for mine in marks.iter().filter(|m| m.user_id == me) {
-                    self.standing.update(|s| match mine.thread_root {
-                        None => s.read_to(id, mine.message_id),
-                        Some(root) => s.read_thread_to(id, root, mine.message_id),
-                    });
+                    self.standing.update(|s| s.read_to((id, mine.thread_root), mine.message_id));
                 }
                 self.reads.update(|known| {
                     for mark in marks {

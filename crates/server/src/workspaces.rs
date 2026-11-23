@@ -20,7 +20,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{Event, Id, ReadState};
+use polybius_protocol::{Event, Id};
 use tower::ServiceExt;
 
 use crate::{
@@ -337,7 +337,7 @@ pub async fn entries_for(install: &Installation, user: Id) -> ApiResult<Vec<poly
     for (row, role) in accounts::memberships(&install.accounts, user).await? {
         let Some(state) = install.by_id(row.id) else { continue };
         let space = crate::space::space(&state.db).await?;
-        let unread = crate::reads::states(&state.db, user).await?.iter().any(ReadState::is_unread);
+        let unread = crate::reads::states(&state.db, user).await?.any_unread();
         entries.push(polybius_protocol::WorkspaceEntry {
             id: row.id,
             slug: row.slug,

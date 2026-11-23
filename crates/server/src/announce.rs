@@ -422,7 +422,7 @@ mod tests {
         assert!(said.iter().all(|m| m.is_own(claude.id)));
         for who in [ada, bo] {
             let standing = crate::reads::states(&state.db, who.id).await.unwrap();
-            let newest = standing.iter().find(|s| s.channel_id == channel).and_then(|s| s.newest);
+            let newest = standing.at((channel, None)).and_then(|s| s.newest);
             assert_eq!(newest, Some(said[2].id));
         }
 

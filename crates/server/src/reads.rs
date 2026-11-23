@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    Channel, Event, Id, MarkRead, Place, ReadMark, ReadState, ThreadReadState, User, follows_thread, mentions, shows,
+    Channel, Event, Id, MarkRead, Place, PlaceState, ReadMark, ReadState, User, follows_thread, mentions, shows,
 };
 
 use crate::{
@@ -169,11 +169,9 @@ const NEW_TO_THEM: &str = "m.id > COALESCE(r.message_id, 0) AND (r.message_id IS
      AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius' OR COALESCE(
           json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id) <> mb.user_id)";
 
-/// Where a person stands in a place: their mark there, and the newest message there that is new to them.
-struct Stand {
-    place: Place,
-    read: Option<Id>,
-    newest: Option<Id>,
+/// Where a person stands in the place `place`: their mark there (`read`) and the newest message new to them.
+fn stand((channel_id, thread_root): Place, read: Option<Id>, newest: Option<Id>) -> PlaceState {
+    PlaceState { channel_id, thread_root, read, newest }
 }
 
 /// Where `user_id` stands in each of their places (an archived channel's aside): each conversation they are in
@@ -181,7 +179,7 @@ struct Stand {
 /// said by `NEW_TO_THEM`, the same in every place; which places are theirs is all that differs: everyone in a
 /// conversation follows it outside threads, a thread is a person's by `follows_thread`, and in a thread not theirs
 /// only a reply that mentions them is new to them (`mentions`). By conversation, then outside threads first.
-async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<Stand>> {
+async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceState>> {
     // Their conversations, and their marks there, place by place (outside threads: 0).
     let mut rows = conn
         .query(
@@ -194,11 +192,11 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<Stand>
             [user_id],
         )
         .await?;
-    let mut stands: Vec<Stand> = Vec::new();
+    let mut stands: Vec<PlaceState> = Vec::new();
     while let Some(row) = rows.next().await? {
         let channel_id: Id = row.get(0)?;
-        if stands.last().is_none_or(|last| last.place.0 != channel_id) {
-            stands.push(Stand { place: (channel_id, None), read: None, newest: None });
+        if stands.last().is_none_or(|last| last.channel_id != channel_id) {
+            stands.push(stand((channel_id, None), None, None));
         }
         match row.get::<Option<Id>>(1)? {
             Some(0) => {
@@ -206,7 +204,7 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<Stand>
                     outside.read = row.get(2)?;
                 }
             }
-            Some(root) => stands.push(Stand { place: (channel_id, Some(root)), read: row.get(2)?, newest: None }),
+            Some(root) => stands.push(stand((channel_id, Some(root)), row.get(2)?, None)),
             None => {}
         }
     }
@@ -241,7 +239,7 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<Stand>
     );
     // (The threads not theirs where a reply may mention them.)
     let mut asked: Vec<Place> = Vec::new();
-    let mut found: Vec<Stand> = Vec::new();
+    let mut found: Vec<PlaceState> = Vec::new();
     for sql in [outside, in_threads] {
         let mut rows = conn.query(&sql, [user_id]).await?;
         while let Some(row) = rows.next().await? {
@@ -252,7 +250,7 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<Stand>
             let (newest, may_mention): (Option<Id>, Option<Id>) = (row.get(5)?, row.get(6)?);
             // Everyone in a conversation follows it outside threads; a thread is theirs or not.
             if place.1.is_none() || follows_thread(direct, began, read.is_some()) {
-                found.push(Stand { place, read, newest });
+                found.push(stand(place, read, newest));
             } else if may_mention.is_some() {
                 asked.push(place);
             }
@@ -284,25 +282,23 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<Stand>
             // (Newest first: the first one that mentions them is the thread's.)
             if asked.contains(&place) && mentions(&body, &username) {
                 asked.retain(|other| *other != place);
-                found.push(Stand { place, read: None, newest: Some(id) });
+                found.push(stand(place, None, Some(id)));
             }
         }
     }
-    for Stand { place, newest, .. } in found {
-        match stands.iter_mut().find(|s| s.place == place) {
-            Some(stand) => stand.newest = newest,
-            None if newest.is_some() => stands.push(Stand { place, read: None, newest }),
+    for new in found {
+        match stands.iter_mut().find(|s| s.place() == new.place()) {
+            Some(known) => known.newest = new.newest,
+            None if new.newest.is_some() => stands.push(new),
             None => {}
         }
     }
-    stands.sort_by_key(|s| s.place);
+    stands.sort_by_key(PlaceState::place);
     Ok(stands)
 }
 
-/// Where `user_id` stands in each conversation they are in (an archived channel aside), as their pages take it: by
-/// conversation, their mark outside threads and the newest message new to them there; their threads with replies new
-/// to them (their mark there and the newest); and the threads they have read in (`standing`).
-pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
+/// Where `user_id` stands, place by place (`standing`), as their pages take it.
+pub async fn states(db: &Db, user_id: Id) -> ApiResult<ReadState> {
     let conn = db.conn().await;
     // (Taken first: whatever comes after it is past it, and kept by the page as it heard it.)
     let mut rows = conn.query("SELECT MAX(id) FROM messages", ()).await?;
@@ -311,23 +307,7 @@ pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
         None => None,
     };
     drop(rows);
-    let mut states: Vec<ReadState> = Vec::new();
-    for Stand { place: (channel_id, thread), read, newest } in standing(&conn, user_id).await? {
-        match (thread, states.last_mut()) {
-            // (A conversation's place outside threads comes first, then its threads.)
-            (None, _) => states.push(ReadState { channel_id, read, newest, upto, ..ReadState::default() }),
-            (Some(root), Some(state)) if state.channel_id == channel_id => {
-                if read.is_some() {
-                    state.read_threads.push(root);
-                }
-                if let Some(newest) = newest {
-                    state.threads.push(ThreadReadState { root, read, newest });
-                }
-            }
-            (Some(_), _) => {}
-        }
-    }
-    Ok(states)
+    Ok(ReadState { places: standing(&conn, user_id).await?, upto })
 }
 
 /// Where a message is: its conversation, and its thread (none outside threads).
@@ -350,9 +330,9 @@ pub async fn list(
     Ok(Json(marks(&state.db, id).await?))
 }
 
-/// `GET /api/reads`: where the person stands in each of their conversations, so a page that was away (a phone in the
+/// `GET /api/reads`: where the person stands in each of their places, so a page that was away (a phone in the
 /// background) catches up with what they read elsewhere meanwhile.
-pub async fn mine(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<ReadState>>> {
+pub async fn mine(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<ReadState>> {
     Ok(Json(states(&state.db, me.id).await?))
 }
 
@@ -473,10 +453,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// Where a person stands in a conversation: their mark there, and the newest message new to them.
+    /// Where a person stands in a conversation outside threads: their mark there, and the newest message new to them.
     async fn standing(state: &AppState, who: &User, channel_id: Id) -> Option<(Option<Id>, Option<Id>)> {
         let states = states(&state.db, who.id).await.unwrap();
-        states.iter().find(|s| s.channel_id == channel_id).map(|s| (s.read, s.newest))
+        states.at((channel_id, None)).map(|s| (s.read, s.newest))
     }
 
     #[tokio::test]
@@ -662,8 +642,8 @@ mod tests {
     /// A person's threads with replies new to them: each one's first message, their mark there and the newest reply.
     async fn threads(state: &AppState, who: &User, channel_id: Id) -> Vec<(Id, Option<Id>, Id)> {
         let states = states(&state.db, who.id).await.unwrap();
-        let state = states.into_iter().find(|s| s.channel_id == channel_id).unwrap_or_default();
-        state.threads.iter().map(|t| (t.root, t.read, t.newest)).collect()
+        let there = states.places.iter().filter(|p| p.channel_id == channel_id);
+        there.filter_map(|p| Some((p.thread_root?, p.read, p.newest?))).collect()
     }
 
     /// Writes a message as `author` (in the thread `root`, if given) at the time `at`: its id.
@@ -686,7 +666,7 @@ mod tests {
         // until she looks at the conversation past that reply (it stays new in its thread).
         assert_eq!(threads(&state, ada, 1).await, [(1, None, 2)]);
         post(&state, ada, MarkRead { thread_root: None, message_id: 1 }).await.unwrap();
-        let unread = async || states(&state.db, ada.id).await.unwrap().iter().any(|s| s.channel_id == 1 && s.is_unread());
+        let unread = async || states(&state.db, ada.id).await.unwrap().is_unread(1);
         assert!(unread().await);
         post(&state, ada, MarkRead { thread_root: None, message_id: 3 }).await.unwrap();
         assert!(!unread().await);
@@ -698,9 +678,10 @@ mod tests {
         post(&state, ada, MarkRead { thread_root: Some(1), message_id: 2 }).await.unwrap();
         assert!(threads(&state, ada, 1).await.is_empty());
         let mine = states(&state.db, ada.id).await.unwrap();
-        let general = mine.iter().find(|s| s.channel_id == 1).unwrap();
-        assert!(!general.is_unread());
-        assert_eq!(general.read_threads, [1]);
+        assert!(!mine.is_unread(1) && !mine.any_unread());
+        assert_eq!(mine.at((1, Some(1))), Some(&stand((1, Some(1)), Some(2), None)));
+        // (Each of her conversations outside threads, then its threads, and nothing else.)
+        assert_eq!(mine.places.iter().map(PlaceState::place).collect::<Vec<_>>(), [(1, None), (1, Some(1))]);
 
         // The agent answers there too: new to her, still not to Bo, who never read in it; once he replies, it is his.
         let answer = write(&state, 1, claude.id, Some(1), "Noon.", 3000).await;
@@ -809,7 +790,8 @@ mod tests {
         // What is new to each is what was: the replies since that time, in their threads.
         let threads = async |who: Id| {
             let states = states(&db, who).await.unwrap();
-            states.iter().flat_map(|s| s.threads.iter().map(|t| (s.channel_id, t.root, t.read, t.newest))).collect::<Vec<_>>()
+            let threads = states.places.iter().filter_map(|p| Some((p.channel_id, p.thread_root?, p.read, p.newest?)));
+            threads.collect::<Vec<_>>()
         };
         assert_eq!(threads(1).await, [(1, 1, Some(3), 4), (2, 8, Some(10), 11)]);
         assert!(threads(2).await.is_empty());

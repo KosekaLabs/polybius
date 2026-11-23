@@ -451,7 +451,7 @@ fn message_view(
         create_selector(move || current.with(|m| m.as_ref().map(crate::message_history::edited_tip).unwrap_or_default()));
     let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
     // Whether its thread is one of the person's with replies new to them (`reads::Standing`): a dot on its count.
-    let new_replies = create_selector(move || !in_thread && store.standing.with(|s| s.is_thread_unread(channel_id, id)));
+    let new_replies = create_selector(move || !in_thread && store.standing.with(|s| s.is_place_unread((channel_id, Some(id)))));
     // Who is writing in its thread (an agent answering it, mostly): the thread shows under it at once, with what is
     // being written, before its first reply as after.
     let thread_writers = create_selector(move || {
