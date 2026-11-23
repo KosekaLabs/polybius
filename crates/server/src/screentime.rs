@@ -3,9 +3,8 @@
 //! whether its page is visible, which kind of device it is on, and which conversation it shows. An agent counts while a
 //! turn of its runs, in the conversation it runs for. The server credits the time every few seconds, split evenly
 //! between what is on screen at once, so two devices in front of someone never count twice. It keeps the time in
-//! minute buckets per party, per conversation shown (0: none) and per kind of device (`phone`, `laptop` or `desktop`,
-//! `computer` before there were three; none for an agent); after 30 days
-//! the minutes are folded into their hours, and after 400 days they go.
+//! minute buckets per party, per conversation shown (0: none) and per kind of device (`phone`, `laptop` or `desktop`;
+//! none for an agent); after 30 days the minutes are folded into their hours, and after 400 days they go.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -435,7 +434,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("polybius-connected-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = Db::open(dir.join("polybius.db").to_str().unwrap()).await.unwrap();
+        let db = Db::open(dir.join("workspace.db").to_str().unwrap()).await.unwrap();
         (db, dir)
     }
 

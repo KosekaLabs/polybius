@@ -25,7 +25,7 @@ use axum::{
 };
 use polybius_protocol::{
     ChangeKind, Channel, ChannelKind, CommitDetail, CommitPage, CommitSummary, Compare, FileChange, GitRef, Id,
-    ImportRepository, Mergeable, Repository, RepositoryKind, RepositoryView, Tree, TreeEntry, TreeEntryKind, User,
+    ImportRepository, Mergeable, Repository, RepositoryView, Tree, TreeEntry, TreeEntryKind, User,
 };
 use serde::Deserialize;
 use tokio::{
@@ -185,7 +185,7 @@ impl Git {
             browsing: Semaphore::new(8),
             pushes: std::sync::Mutex::default(),
         };
-        let root = git.layout.repositories();
+        let root = git.layout.channels();
         if let Err(e) = std::fs::create_dir_all(&root) {
             tracing::error!("Repositories are off: could not create {}: {e}", root.display());
             return git;
@@ -247,16 +247,12 @@ impl Git {
         self.paths.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, path);
     }
 
-    /// The hosted repositories on disk, each with its channel's id: those the layout finds by their names, and those
-    /// of the channels placed (see `place`) that are there.
+    /// The hosted repositories on disk, each with its channel's id: those of the channels placed (see `place`) that
+    /// are there.
     pub fn repositories(&self) -> Vec<(Id, PathBuf)> {
-        let mut found = self.layout.repositories_on_disk();
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (id, path) in paths.iter() {
-            if !found.iter().any(|(known, _)| known == id) && path.is_dir() {
-                found.push((*id, path.clone()));
-            }
-        }
+        let mut found: Vec<(Id, PathBuf)> =
+            paths.iter().filter(|(_, path)| path.is_dir()).map(|(id, path)| (*id, path.clone())).collect();
         found.sort();
         found
     }
@@ -273,11 +269,6 @@ impl Git {
                 }
             }
         }
-    }
-
-    /// Where repositories that are no longer a channel's are set aside.
-    pub fn removed(&self) -> PathBuf {
-        self.layout.removed()
     }
 
     /// The lock a push to the channel's repository holds.
@@ -725,26 +716,17 @@ pub(crate) fn parse_commits(text: &str) -> Vec<Listed> {
         .collect()
 }
 
-/// A repository as a channel carries it, from its row (`kind`, `name`, `remote`).
-pub fn repository_from(kind: Option<String>, name: Option<String>, remote: Option<String>) -> Option<Repository> {
-    match kind.as_deref()? {
-        "hosted" => Some(Repository { kind: RepositoryKind::Hosted, name: name?, remote: None }),
-        "linked" => {
-            let remote = remote?;
-            let name = remote.strip_prefix("https://github.com/").unwrap_or(&remote).to_owned();
-            Some(Repository { kind: RepositoryKind::Linked, name, remote: Some(remote) })
-        }
-        _ => None,
-    }
+/// A repository as a channel carries it, from its row's name.
+pub fn repository_from(name: Option<String>) -> Option<Repository> {
+    name.map(|name| Repository { name })
 }
 
-/// The channel `id`, its hosted repository and where it is, if `me` is in the channel.
+/// The channel `id`, its repository and where it is, if `me` is in the channel.
 pub async fn hosted(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, Repository, PathBuf)> {
     let channel = accessible_channel(&state.db, id, me).await?;
     let repository = channel
         .repository
         .clone()
-        .filter(|r| r.kind == RepositoryKind::Hosted)
         .ok_or_else(|| ApiError::NotFound("This channel has no repository hosted here.".into()))?;
     state.git.available()?;
     Ok((channel, repository, state.git.path_of(id)))
@@ -806,8 +788,14 @@ async fn bring_in_fetched(
     }
     // The channel's main branch takes the project: as it is, if the channel had nothing yet; else merged with what the
     // channel holds (its notes), both histories kept.
+    let seeded = match &local_tip {
+        Some(local) => only_seeded(&state.git, &repo, local).await,
+        None => false,
+    };
     let main_commit = match &local_tip {
         None => imported_tip.clone(),
+        // Holding only the `.gitignore` it began with: the project takes its place.
+        Some(_) if seeded => imported_tip.clone(),
         // Already in it (imported before): nothing to merge.
         Some(local) if state.git.contains(&repo, &imported_tip, local).await == Some(true) => local.clone(),
         // Ahead of it (the project moved on since it came in): the branch follows, with no merge.
@@ -1055,23 +1043,6 @@ pub async fn default_branch(db: &crate::db::Db) -> String {
     }
 }
 
-/// Gives the workspace its default branch at its first start with none: `dev` if its repositories are on `dev`
-/// already (made before the setting, when every repository started there), so nothing changes for them; else `main`.
-pub async fn settle_default_branch(state: &AppState) {
-    if !matches!(crate::db::setting(&state.db, DEFAULT_BRANCH).await, Ok(None)) {
-        return;
-    }
-    let on_dev = state
-        .git
-        .repositories()
-        .iter()
-        .any(|(_, repo)| std::fs::read_to_string(repo.join("HEAD")).is_ok_and(|head| head.trim() == "ref: refs/heads/dev"));
-    let branch = if on_dev { "dev" } else { "main" };
-    if let Err(e) = crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some(branch)).await {
-        tracing::error!("Could not keep the workspace's default branch: {e:?}");
-    }
-}
-
 /// Forgets what an import set apart (`refs/import/…`), when it does not come in.
 async fn forget_import(git: &Git, repo: &FsPath) {
     let Ok(listed) =
@@ -1115,83 +1086,75 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
 }
 
 /// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on the
-/// workspace's default branch until something is written there. Every channel is one, made with it; one only linked
-/// on GitHub before becomes one hosted here, its address kept (for the mirror to come). A direct conversation is a
-/// chat only: one it had is set aside.
+/// workspace's default branch until something is written there. Every channel is one, made with it. A direct
+/// conversation is a chat only: it has none.
 pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
     state.git.available()?;
     let channel =
         channel_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))?;
     if channel.kind == ChannelKind::Direct {
-        return retire_direct(state, id).await;
+        return Ok(());
     }
-    let current: Option<(String, Option<String>)> = {
+    let there = {
         let conn = state.db.conn().await;
-        let mut rows = conn.query("SELECT kind, name FROM repositories WHERE channel_id = ?1", [id]).await?;
-        match rows.next().await? {
-            Some(row) => Some((row.get(0)?, row.get(1)?)),
-            None => None,
-        }
+        let mut rows = conn.query("SELECT 1 FROM repositories WHERE channel_id = ?1", [id]).await?;
+        rows.next().await?.is_some()
     };
-    match current {
-        Some((kind, Some(_))) if kind == "hosted" => {}
-        Some((_, name)) => {
-            let name = match name {
-                Some(name) => name,
-                None => repository_name(state, &channel).await?,
-            };
-            state
-                .db
-                .conn()
-                .await
-                .execute("UPDATE repositories SET kind = 'hosted', name = ?1 WHERE channel_id = ?2", (name.as_str(), id))
-                .await?;
-        }
-        None => {
-            let name = repository_name(state, &channel).await?;
-            let inserted = state
-                .db
-                .conn()
-                .await
-                .execute(
-                    "INSERT INTO repositories (channel_id, kind, name, created_by, created_at) VALUES (?1, 'hosted', ?2, ?3, ?4)",
-                    (id, name.as_str(), channel.created_by, now()),
-                )
-                .await;
-            // Made meanwhile by another request for the same conversation: that one stands.
-            if let Err(e) = inserted {
-                let conn = state.db.conn().await;
-                let mut rows = conn.query("SELECT 1 FROM repositories WHERE channel_id = ?1", [id]).await?;
-                if rows.next().await?.is_none() {
-                    return Err(e.into());
-                }
+    if !there {
+        let name = repository_name(state, &channel).await?;
+        let inserted = state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (?1, ?2, ?3, ?4)",
+                (id, name.as_str(), channel.created_by, now()),
+            )
+            .await;
+        // Made meanwhile by another request for the same conversation: that one stands.
+        if let Err(e) = inserted {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT 1 FROM repositories WHERE channel_id = ?1", [id]).await?;
+            if rows.next().await?.is_none() {
+                return Err(e.into());
             }
         }
     }
-    state.db.conn().await.execute("UPDATE channels SET has_folder = 1 WHERE id = ?1 AND has_folder = 0", [id]).await?;
     state.git.place(id, &channel.name);
     let path = state.git.path_of(id);
     if !path.exists() {
-        state.git.init(&path, &default_branch(&state.db).await).await?;
+        let branch = default_branch(&state.db).await;
+        state.git.init(&path, &branch).await?;
+        seed(state, &channel, &path, &branch).await;
     }
     Ok(())
 }
 
-/// Sets aside the repository a direct conversation was given before they became chats only (kept with the repositories
-/// set aside, where an admin of the server can find it).
-async fn retire_direct(state: &AppState, id: Id) -> ApiResult<()> {
-    let path = state.git.path_of(id);
-    if path.exists() {
-        let aside = state.git.removed();
-        tokio::fs::create_dir_all(&aside).await.map_err(|e| failed("set a repository aside", &e))?;
-        let target = aside.join(format!("direct-{id}-{}.git", now()));
-        tokio::fs::rename(&path, &target).await.map_err(|e| failed("set a repository aside", &e))?;
-        tracing::info!("The direct conversation {id} is a chat only: its repository is kept at {}", target.display());
+/// What a new channel's repository holds from the start: a `.gitignore` for what a repository never holds (builds,
+/// caches, secrets, editors' files, logs: the channel's log and large files live in its data folder), which its people
+/// change freely.
+pub const DEFAULT_GITIGNORE: &str = include_str!("templates/gitignore");
+
+/// The first commit's message: an import into a repository holding only it takes its place (see `bring_in_fetched`).
+const SEEDED: &str = "chore: start with a .gitignore";
+
+/// Makes a new channel's first commit, by whoever made the channel: its `.gitignore`. (Should it fail, the repository
+/// stays empty, as before.)
+async fn seed(state: &AppState, channel: &Channel, repo: &FsPath, branch: &str) {
+    let Ok(Some(maker)) = crate::auth::user_by_id(&state.db, channel.created_by).await else { return };
+    let identity = Identity::of(&maker, &state.public_origin);
+    let files = [(".gitignore", DEFAULT_GITIGNORE)];
+    if let Err(e) = crate::edits::first_commit(&state.git, repo, branch, &files, SEEDED, &identity).await {
+        tracing::warn!("#{}'s repository starts empty: {e:?}", channel.name);
     }
-    let conn = state.db.conn().await;
-    conn.execute("DELETE FROM repositories WHERE channel_id = ?1", [id]).await?;
-    conn.execute("UPDATE channels SET has_folder = 0 WHERE id = ?1", [id]).await?;
-    Ok(())
+}
+
+/// Whether `commit` is a channel's first commit and nothing else (see `seed`): an import takes its place.
+async fn only_seeded(git: &Git, repo: &FsPath, commit: &str) -> bool {
+    let Ok(ran) = git.run(repo, &["log", "-1", "--format=%P%x00%s", commit], None, 4096).await else { return false };
+    let text = ran.text();
+    let (parents, subject) = text.trim_end().split_once('\0').unwrap_or(("x", ""));
+    ran.ok && parents.trim().is_empty() && subject == SEEDED
 }
 
 /// Notes where every channel's repository is (see `Git::place`), as the workspace opens, before anything looks for one.
@@ -1204,8 +1167,7 @@ pub async fn place_all(db: &crate::db::Db, git: &Git) -> ApiResult<()> {
     Ok(())
 }
 
-/// Makes every channel a repository (those made before they all were), and direct conversations chats only, at the
-/// server's start.
+/// Makes sure every channel has its repository, at the server's start.
 pub async fn establish_all(state: &AppState) -> ApiResult<()> {
     if state.git.available().is_err() {
         return Ok(());
@@ -1949,20 +1911,19 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A fresh workspace in a folder of its own (`prepare`: done to its folder first), with its admin, Ada.
-    async fn workspace(name: &str, prepare: impl FnOnce(&FsPath)) -> (AppState, User) {
+    /// A fresh workspace in a folder of its own, with its admin, Ada.
+    async fn workspace(name: &str) -> (AppState, User) {
         let data = std::env::temp_dir().join(format!("polybius-branches-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        prepare(&data);
-        let state = crate::open_workspace(crate::layout::Layout::legacy(data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(data)).await.unwrap();
         state
             .db
             .conn()
             .await
             .execute(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0)",
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0)",
                 (),
             )
             .await
@@ -2014,10 +1975,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_workspace_starts_its_repositories_on_main_and_an_older_one_keeps_dev() {
-        let (state, _) = workspace("new", |_| {}).await;
+        let (state, _) = workspace("new").await;
         assert_eq!(default_branch(&state.db).await, "main");
         let id = channel(&state, "design").await;
-        assert_eq!(head_and_branches(&state.git.path_of(id)), ("main".to_owned(), Vec::new()));
+        // (Its first commit, the default .gitignore, on main.)
+        assert_eq!(head_and_branches(&state.git.path_of(id)), ("main".to_owned(), vec!["main".to_owned()]));
         // The admin chooses another for the repositories to come; those made keep theirs.
         crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some("trunk")).await.unwrap();
         let next = channel(&state, "engine").await;
@@ -2025,28 +1987,12 @@ mod tests {
         assert_eq!(head_and_branches(&state.git.path_of(id)).0, "main");
         assert_eq!(crate::space::space(&state.db).await.unwrap().default_branch, "trunk");
         std::fs::remove_dir_all(state.layout.root()).unwrap();
-
-        // A workspace from before the setting, whose repositories are on dev, keeps dev for its new ones.
-        let (state, _) = workspace("older", |data| {
-            let repo = crate::layout::Layout::legacy(data).repository(1, "design");
-            std::fs::create_dir_all(&repo).unwrap();
-            git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
-        })
-        .await;
-        assert_eq!(crate::db::setting(&state.db, DEFAULT_BRANCH).await.unwrap().as_deref(), Some("dev"));
-        let id = channel(&state, "design").await;
-        assert_eq!(head_and_branches(&state.git.path_of(id)).0, "dev");
-        std::fs::remove_dir_all(state.layout.root()).unwrap();
     }
 
     #[tokio::test]
     async fn an_import_keeps_the_projects_own_main_branch() {
-        let (state, ada) = workspace("import", |data| {
-            let repo = crate::layout::Layout::legacy(data).repository(1, "design");
-            std::fs::create_dir_all(&repo).unwrap();
-            git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
-        })
-        .await;
+        let (state, ada) = workspace("import").await;
+        crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some("dev")).await.unwrap();
         let one = project("one", &["feature"]);
         // Into an empty repository (on dev, this workspace's default): the project's main stays main, HEAD with it.
         let empty = channel(&state, "empty").await;
@@ -2068,7 +2014,8 @@ mod tests {
         std::fs::write(tree.join("Notes.md"), "notes").unwrap();
         git_in(&tree, &["add", "Notes.md"], &[]);
         git_in(&tree, &["commit", "--quiet", "-m", "notes"], &me);
-        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"], &[]);
+        // (In place of its first commit, the default .gitignore.)
+        git_in(&tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "dev"], &[]);
         import_local(&state, notes, &one, &ada).await.unwrap();
         assert_eq!(head_and_branches(&repo), ("main".to_owned(), vec!["feature".to_owned(), "main".to_owned()]));
         let files = git_in(&repo, &["ls-tree", "--name-only", "main"], &[]);
@@ -2079,7 +2026,7 @@ mod tests {
         let both = project("both", &["dev"]);
         let other = channel(&state, "other").await;
         let repo = state.git.path_of(other);
-        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"], &[]);
+        git_in(&tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "dev"], &[]);
         import_local(&state, other, &both, &ada).await.unwrap();
         assert_eq!(head_and_branches(&repo), ("main".to_owned(), vec!["dev".to_owned(), "main".to_owned()]));
         assert_eq!(git_in(&repo, &["show", "dev:dev.txt"], &[]), "dev");

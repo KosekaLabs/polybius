@@ -33,8 +33,8 @@
 		<link rel="manifest" href="/manifest.webmanifest" />
 		<!-- (`?v=` names the logo's drawing: browsers keep a favicon apart from everything else, by its address, so a new
 		     logo takes a new one.) -->
-		<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg?v=14" />
-		<link rel="apple-touch-icon" href="/icons/icon-180.png?v=13" />
+		<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg?v=16" />
+		<link rel="apple-touch-icon" href="/icons/icon-180.png?v=16" />
 		<title>Polybius</title>
 		<!-- The theme is set before the first paint: the one chosen on this device, else the house style following the
 		     system. -->
@@ -211,8 +211,8 @@
 		     `#code:`, a document's address, `#` for nothing) are followed by the app itself, never by the browser, which
 		     would add an entry each time: one the app did not follow is followed here, in place (a heading's `#anchor`
 		     scrolls to it; another of the app's addresses replaces this one). No form is ever sent by the
-		     browser either (each is the app's). And should the history hold an entry of this page all the same (left by an
-		     earlier version, or by the browser), a step back or forward to it changes nothing: the address stays as it was. -->
+		     browser either (each is the app's). And should the history hold an entry of this page all the same (left by the
+		     browser), a step back or forward to it changes nothing: the address stays as it was. -->
 		<script>
 			;(() => {
 				// (Last, once the app's own handlers had the click: one it did not follow itself is followed here, in place.)
@@ -255,36 +255,55 @@
 		</script>
 		<link data-trunk rel="rust" data-wasm-opt="s" />
 	</head>
-	<!-- What shows while the app loads (taken away as it starts, main.rs): Polybius's mark on a disc, where the app's own
-	     "Connecting…" shows it next, in the theme's colours as soon as its styles are in. -->
+	<!-- What shows while the app loads (taken away as it starts, main.rs): Polybius's mark alone in the middle of the page,
+	     as large as an app's icon on a phone's home screen, larger on a computer. The app's own "Connecting…" (app.rs)
+	     takes its place with the same classes: the mark stays exactly where it was, the words show under it. -->
 	<body class="antialiased">
-		<div
-			id="boot"
-			aria-hidden="true"
-			style="position: fixed; inset: 0; display: grid; place-items: center; animation: boot-in 0.4s ease 0.3s backwards"
-		>
-			<span
-				style="
-					display: grid;
-					place-items: center;
-					width: 56px;
-					height: 56px;
-					border-radius: 9999px;
-					background: var(--glass, rgb(255 255 255 / 0.6));
-					box-shadow:
-						0 0 0 1px var(--glass-edge, rgb(0 0 0 / 0.08)),
-						var(--glass-shadow, 0 8px 24px rgb(0 0 0 / 0.12));
-				"
-			>
-				<img class="polybius-mark" src="/icons/mark.svg" alt="" width="28" height="28" />
-			</span>
-		</div>
 		<style>
+			.boot {
+				position: fixed;
+				inset: 0;
+				display: grid;
+				place-items: center;
+			}
+			.boot-mark {
+				position: relative;
+				width: 64px;
+				height: 64px;
+			}
+			.boot-mark > img {
+				display: block;
+				width: 100%;
+				height: 100%;
+			}
+			/* Under the mark, outside its box: showing or not, it never moves the mark. */
+			.boot-note {
+				position: absolute;
+				top: 100%;
+				left: 50%;
+				margin-top: 16px;
+				transform: translateX(-50%);
+				white-space: nowrap;
+				font-size: 0.875rem;
+				animation: boot-in 0.3s ease backwards;
+			}
+			@media (min-width: 768px) {
+				.boot-mark {
+					width: 96px;
+					height: 96px;
+				}
+				.boot-note {
+					margin-top: 20px;
+				}
+			}
 			@keyframes boot-in {
 				from {
 					opacity: 0;
 				}
 			}
 		</style>
+		<div id="boot" class="boot" aria-hidden="true" style="animation: boot-in 0.4s ease 0.3s backwards">
+			<div class="boot-mark"><img class="polybius-mark" src="/icons/mark.svg" alt="" /></div>
+		</div>
 	</body>
 </html>

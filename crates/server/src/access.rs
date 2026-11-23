@@ -4,10 +4,8 @@
 //! how roles and powers change, and what always holds: a workspace keeps one head at least, each channel one lead at
 //! least, each lead in it; the server keeps one admin at least.
 //!
-//! The powers are rows of `grants`: `admin` (access to the server: granted from its command line, or in the app by an
-//! admin who types their password again, the other admins told) and `update` (granted by an admin). Watching the server
-//! is an admin's alone: the grants to watch it that were once made (`monitor`, `monitor_passed`) are dropped at start.
-//! An agent is never an admin.
+//! The powers are rows of `grants`: `admin` (access to the server: granted from its command line, the admins told) and
+//! `update` (granted by an admin). Watching the server is an admin's alone. An agent is never an admin.
 
 use std::collections::HashSet;
 
@@ -32,11 +30,6 @@ use crate::{
 /// The grants' names, as kept.
 pub const ADMIN: &str = "admin";
 pub const UPDATE: &str = "update";
-/// The grants to watch the server once made (to anyone, and passed on by a head), dropped at start: watching it is an
-/// admin's alone.
-const FORMER: &[&str] = &["monitor", "monitor_passed"];
-/// Where a workspace kept who it let watch the server, before grants were kept (dropped at start too).
-const FORMER_WATCHERS_KEY: &str = "monitor_parties";
 
 /// A grant, as kept: to whom, what, and who made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,14 +238,12 @@ pub async fn person_named(state: &AppState, username: &str) -> ApiResult<User> {
     let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 0", username.as_str()).await?;
     let is_agent = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", username.as_str()).await?.is_some();
     match found {
-        Some((user, _)) => Ok(user),
+        Some(user) => Ok(user),
         None if is_agent => {
             Err(ApiError::BadRequest(words("@{username} is an agent: only a person can be that.").with("username", username)))
         }
         None => match crate::accounts::person_by_username(&state.accounts, &username).await? {
-            Some((id, _)) => {
-                crate::accounts::user(&state.accounts, Some(state.workspace.id), id).await?.ok_or(ApiError::Internal)
-            }
+            Some(id) => crate::accounts::user(&state.accounts, Some(state.workspace.id), id).await?.ok_or(ApiError::Internal),
             None => Err(ApiError::NotFound(words("No one on this server is called @{username}.").with("username", username))),
         },
     }
@@ -421,8 +412,8 @@ pub fn may_leave(channel: &Channel, user_id: Id) -> ApiResult<()> {
     Ok(())
 }
 
-/// `PUT /api/channels/{id}/leads/{user_id}` and `DELETE …` (also at `…/managers/…`, as the release before had it): a
-/// head, or one of the channel's leads, makes a member of it a lead, or no longer.
+/// `PUT /api/channels/{id}/leads/{user_id}` and `DELETE …`: a head, or one of the channel's leads, makes a member of it
+/// a lead, or no longer.
 pub async fn grant_lead(
     State(state): State<AppState>,
     access: Access,
@@ -455,7 +446,7 @@ async fn change_lead(state: AppState, access: Access, id: Id, user_id: Id, on: b
 
 /// Brings the workspace to what always holds, at each start: a head if it has people but none (its first admin, else
 /// its first person), and a lead in each channel left without one (its creator if they are in it, else the person in
-/// it longest); and the grants to watch the server once made are dropped (watching it is an admin's alone).
+/// it longest).
 pub async fn settle(state: &AppState) -> ApiResult<()> {
     let db = &state.db;
     let users = all_users(db).await?;
@@ -484,14 +475,6 @@ pub async fn settle(state: &AppState) -> ApiResult<()> {
             .await?;
         tracing::info!("The channel {} had no lead: party {lead} leads it now.", channel.id);
     }
-    if crate::db::setting(db, FORMER_WATCHERS_KEY).await?.is_some() {
-        crate::db::set_setting(db, FORMER_WATCHERS_KEY, None).await?;
-    }
-    for kept in [&state.accounts, db] {
-        for power in FORMER {
-            kept.conn().await.execute("DELETE FROM grants WHERE power = ?1", [*power]).await?;
-        }
-    }
     Ok(())
 }
 
@@ -504,16 +487,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_agent_is_never_an_admin_and_watching_is_no_power() {
-        // 1 an admin, 2 a member who may update, 3 a member once let watch the server, 4 an agent marked an admin.
+    fn an_agent_is_never_an_admin() {
+        // 1 an admin, 2 a member who may update, 3 a member, 4 an agent marked an admin.
         let parties = Parties { heads: [1].into(), agents: [4].into() };
-        let grants = vec![
-            grant(1, ADMIN, None),
-            grant(2, UPDATE, Some(1)),
-            grant(3, "monitor", Some(1)),
-            grant(3, "monitor_passed", Some(1)),
-            grant(4, ADMIN, None),
-        ];
+        let grants = vec![grant(1, ADMIN, None), grant(2, UPDATE, Some(1)), grant(4, ADMIN, None)];
         let powers = |id| powers_from(&grants, &parties, id);
         assert_eq!(powers(1), Powers { admin: true, may_update: true });
         assert_eq!(powers(2), Powers { may_update: true, ..Powers::default() });
@@ -522,14 +499,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_workspace_from_before_gets_its_heads_leads_and_grants() {
+    async fn roles_and_powers_come_with_their_migration_and_a_start_gives_what_always_holds() {
         let folder = std::env::temp_dir().join(format!("polybius-roles-migration-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("polybius.db").to_string_lossy().into_owned();
+        let layout = crate::layout::Layout::within(&folder);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let path = layout.database().to_string_lossy().into_owned();
         {
             // One admin (Ada), Bo who may deploy and manages #design (which Ada left), Cy who made #plans (no manager),
-            // an archived channel, a direct conversation, and the watchers kept in a setting.
+            // an archived channel and a direct conversation.
             let db = Db::open_before(&path, 31).await.unwrap();
             db.conn()
                 .await
@@ -543,15 +522,13 @@ pub(crate) mod tests {
                      UPDATE channels SET archived_at = 50 WHERE id = 3;
                      INSERT INTO members (channel_id, user_id, joined_at, may_manage)
                      VALUES (1, 2, 10, 1), (1, 3, 11, 0), (1, 4, 12, 0), (2, 1, 11, 0), (2, 3, 12, 0), (4, 1, 13, 0),
-                            (4, 4, 13, 0);
-                     INSERT INTO settings (key, value) VALUES ('monitor_parties', '3,4,99');",
+                            (4, 4, 13, 0);",
                 )
                 .await
                 .unwrap();
         }
-        // (Opened as the server opens it: migrated, adopted into the installation's accounts, settled.)
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
-        let db = state.db.clone();
+        // Migrated: the admin is a head and an admin, who could deploy may update.
+        let db = Db::open(&path).await.unwrap();
         let users = all_users(&db).await.unwrap();
         let roles: Vec<Role> = users.iter().map(|u| u.role).collect();
         assert_eq!(roles, [Role::Head, Role::Member, Role::Member, Role::Agent]);
@@ -562,9 +539,6 @@ pub(crate) mod tests {
         assert_eq!(powers(2), Powers { may_update: true, ..Powers::default() });
         assert_eq!(powers(3), Powers::default());
         assert_eq!(powers(4), Powers { may_update: true, ..Powers::default() });
-        // The watchers it kept are let go: watching the server is an admin's alone.
-        assert!(grants.iter().all(|g| !FORMER.contains(&g.power.as_str())));
-        assert_eq!(crate::db::setting(&db, FORMER_WATCHERS_KEY).await.unwrap(), None);
         // The admin leads every channel, back in those they had left; who managed one leads it too.
         let channel = |id| {
             let db = db.clone();
@@ -579,9 +553,17 @@ pub(crate) mod tests {
         assert!(old.members.is_empty() && old.leads.is_empty() && direct.leads.is_empty());
         assert_eq!(direct.members, [1, 4]);
         assert_eq!(admins(&db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
+        drop(db);
 
         // A channel left without a lead gets one at the next start: its creator, if in it, else whoever has been in it
-        // longest; a workspace with people but no head, its first admin.
+        // longest; a workspace with people but no head, its first person.
+        let state = crate::open_workspace(layout).await.unwrap();
+        crate::accounts::take_in(&state).await.unwrap();
+        let db = state.db.clone();
+        let channel = |id| {
+            let db = db.clone();
+            async move { crate::chat::channel_by_id(&db, id).await.unwrap().unwrap() }
+        };
         db.conn().await.execute_batch("UPDATE members SET role = 'member' WHERE channel_id = 2;").await.unwrap();
         settle(&state).await.unwrap();
         assert_eq!(channel(2).await.leads, [3]);

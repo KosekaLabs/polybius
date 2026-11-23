@@ -30,7 +30,7 @@ use axum::{
 };
 use polybius_protocol::{
     AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message,
-    NewMessage, User,
+    NewMessage, User, mentions,
     words::{phrase, words},
 };
 use serde_json::{Value, json};
@@ -237,7 +237,7 @@ pub async fn all(state: &AppState) -> Vec<User> {
 pub async fn first(state: &AppState) -> Option<User> {
     let config = configured()?;
     let found = user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await.ok().flatten();
-    found.map(|(user, _)| user).filter(|u| !u.removed)
+    found.filter(|u| !u.removed)
 }
 
 /// The agent `agent` as configured: where its answers come from (the server's configuration, the same for every
@@ -280,11 +280,11 @@ async fn join_space(state: &AppState) -> bool {
     };
     let username = agent.username.clone();
     match user_where(&state.db, "username = ?1", username.as_str()).await {
-        Ok(Some((user, _))) if user.is_agent && !is_first(&state.db, user.id).await => {
+        Ok(Some(user)) if user.is_agent && !is_first(&state.db, user.id).await => {
             tracing::error!("An agent made in the settings holds the handle {username}, so the configured agent cannot join");
             false
         }
-        Ok(Some((user, _))) if user.is_agent => {
+        Ok(Some(user)) if user.is_agent => {
             if user.display_name != agent.name {
                 let change = crate::accounts::Change { display_name: Some(&agent.name), ..Default::default() };
                 if crate::accounts::change(&state.accounts, user.id, change).await.is_ok() {
@@ -323,7 +323,7 @@ async fn join_space(state: &AppState) -> bool {
                         .await
                         .is_ok()
                 {
-                    if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
+                    if let Ok(Some(user)) = user_where(&state.db, "username = ?1", username.as_str()).await {
                         state.live.send_all(Event::UserJoined(user));
                     }
                     tracing::info!("{} is now @{username}", agent.name);
@@ -339,7 +339,7 @@ async fn join_space(state: &AppState) -> bool {
                 tracing::error!("Could not create the agent's account: {e}");
                 return false;
             }
-            if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
+            if let Ok(Some(user)) = user_where(&state.db, "username = ?1", username.as_str()).await {
                 state.live.send_all(Event::UserJoined(user));
             }
             tracing::info!("{} (@{username}) joined the workspace", agent.name);
@@ -441,13 +441,10 @@ async fn setup_of(state: &AppState, agent: &User) -> ApiResult<Json<AgentSetup>>
     setup(state, agent).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
 
-/// The agent `id` (or the workspace's first agent, for the routes from before several agents: `id` none), for a head.
-async fn for_head(state: &AppState, me: &User, id: Option<Id>) -> ApiResult<User> {
+/// The agent `id`, for a head.
+async fn for_head(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
-    match id {
-        Some(id) => agent_by_id(state, id).await,
-        None => first(state).await.ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into())),
-    }
+    agent_by_id(state, id).await
 }
 
 /// The agent's Claude Code program, for signing it in and out (an admin: its account is the server's), with the
@@ -461,61 +458,16 @@ async fn claude_bin(state: &AppState, me: &User, agent: &User) -> ApiResult<(Str
     }
 }
 
-/// The agent a sign-in route names: `id`, or the workspace's first agent (`id` none).
-async fn signing(state: &AppState, id: Option<Id>) -> ApiResult<User> {
-    match id {
-        Some(id) => agent_by_id(state, id).await,
-        None => first(state).await.ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into())),
-    }
-}
-
-/// Starts signing the agent in to its own Claude account; answers Claude's page.
-async fn start_sign_in(state: &AppState, me: &User, id: Option<Id>) -> ApiResult<Json<AgentSignIn>> {
-    let agent = signing(state, id).await?;
-    let (bin, own) = claude_bin(state, me, &agent).await?;
-    let url = crate::work::start_sign_in(&bin, &own.layout, &agent).await.map_err(|e| ApiError::Conflict(e.into()))?;
-    Ok(Json(AgentSignIn { url }))
-}
-
-/// Finishes it with the code from Claude's page.
-async fn finish_sign_in(state: &AppState, me: &User, id: Option<Id>, code: &str) -> ApiResult<Json<AgentSetup>> {
-    let agent = signing(state, id).await?;
-    let (bin, own) = claude_bin(state, me, &agent).await?;
-    crate::work::finish_sign_in(&bin, &own.layout, &agent, code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
-    tracing::info!("{} signed {} in to Claude", me.username, agent.username);
-    setup_of(state, &agent).await
-}
-
-/// Signs the agent out of its Claude account.
-async fn sign_agent_out(state: &AppState, me: &User, id: Option<Id>) -> ApiResult<Json<AgentSetup>> {
-    let agent = signing(state, id).await?;
-    let (bin, own) = claude_bin(state, me, &agent).await?;
-    crate::work::sign_out(&bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
-    tracing::info!("{} signed {} out of Claude", me.username, agent.username);
-    setup_of(state, &agent).await
-}
-
-/// `POST /api/agent/sign-in`: starts signing the workspace's first agent in to Claude; answers Claude's page.
-pub async fn sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSignIn>> {
-    start_sign_in(&state, &me, None).await
-}
-
 /// `POST /api/agents/{id}/sign-in`: starts signing an agent in to its own Claude account; answers Claude's page.
 pub async fn sign_in_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSignIn>> {
-    start_sign_in(&state, &me, Some(id)).await
-}
-
-/// `POST /api/agent/sign-in/code`: finishes it with the code from Claude's page.
-pub async fn sign_in_code(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Json(form): Json<AgentCode>,
-) -> ApiResult<Json<AgentSetup>> {
-    finish_sign_in(&state, &me, None, &form.code).await
+    let agent = agent_by_id(&state, id).await?;
+    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    let url = crate::work::start_sign_in(&bin, &own.layout, &agent).await.map_err(|e| ApiError::Conflict(e.into()))?;
+    Ok(Json(AgentSignIn { url }))
 }
 
 /// `POST /api/agents/{id}/sign-in/code`: finishes an agent's sign-in with the code from Claude's page.
@@ -525,15 +477,11 @@ pub async fn sign_in_agent_code(
     Path(id): Path<Id>,
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
-    finish_sign_in(&state, &me, Some(id), &form.code).await
-}
-
-/// `DELETE /api/agent/sign-in`: gives up a sign-in under way.
-pub async fn cancel_sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<()> {
-    let agent = signing(&state, None).await?;
-    claude_bin(&state, &me, &agent).await?;
-    crate::work::cancel_sign_in(agent.id).await;
-    Ok(())
+    let agent = agent_by_id(&state, id).await?;
+    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    crate::work::finish_sign_in(&bin, &own.layout, &agent, &form.code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
+    tracing::info!("{} signed {} in to Claude", me.username, agent.username);
+    setup_of(&state, &agent).await
 }
 
 /// `DELETE /api/agents/{id}/sign-in`: gives up an agent's sign-in under way.
@@ -542,15 +490,10 @@ pub async fn cancel_agent_sign_in(
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<()> {
-    let agent = signing(&state, Some(id)).await?;
+    let agent = agent_by_id(&state, id).await?;
     claude_bin(&state, &me, &agent).await?;
     crate::work::cancel_sign_in(agent.id).await;
     Ok(())
-}
-
-/// `POST /api/agent/sign-out`: signs the workspace's first agent out of Claude.
-pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
-    sign_agent_out(&state, &me, None).await
 }
 
 /// `POST /api/agents/{id}/sign-out`: signs an agent out of its Claude account.
@@ -559,7 +502,11 @@ pub async fn sign_out_agent(
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
-    sign_agent_out(&state, &me, Some(id)).await
+    let agent = agent_by_id(&state, id).await?;
+    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    crate::work::sign_out(&bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
+    tracing::info!("{} signed {} out of Claude", me.username, agent.username);
+    setup_of(&state, &agent).await
 }
 
 /// Sets the agent `agent`'s model, effort and permission mode, each if given (empty: back to the default), in its
@@ -692,41 +639,25 @@ async fn edit_agent(state: &AppState, agent: &User, form: &EditAgent) -> ApiResu
     setup_of(state, agent).await
 }
 
-/// `GET /api/agent`: the workspace's first agent, as a head sees it.
-pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, None).await?;
-    setup_of(&state, &agent).await
-}
-
 /// `GET /api/agents/{id}/setup`: an agent, as a head sees it.
 pub async fn view_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, Some(id)).await?;
+    let agent = for_head(&state, &me, id).await?;
     setup_of(&state, &agent).await
 }
 
-/// `PUT /api/agent`: a head chooses the workspace's first agent's harness, its model, how hard it thinks, what it may
-/// do on its own and who approves what it asks.
-pub async fn edit(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Json(form): Json<EditAgent>,
-) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, None).await?;
-    edit_agent(&state, &agent, &form).await
-}
-
-/// `PUT /api/agents/{id}/setup`: the same, for any agent.
+/// `PUT /api/agents/{id}/setup`: a head chooses an agent's harness, its model, how hard it thinks, what it may do on
+/// its own and who approves what it asks.
 pub async fn edit_setup(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
-    let agent = for_head(&state, &me, Some(id)).await?;
+    let agent = for_head(&state, &me, id).await?;
     edit_agent(&state, &agent, &form).await
 }
 
@@ -753,7 +684,7 @@ async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResu
     }
     let configured = configured().is_some_and(|a| a.username == handle);
     let taken = crate::accounts::username_taken(&state.accounts, &handle, except).await?
-        || user_where(&state.db, "username = ?1", handle.as_str()).await?.is_some_and(|(u, _)| Some(u.id) != except);
+        || user_where(&state.db, "username = ?1", handle.as_str()).await?.is_some_and(|u| Some(u.id) != except);
     if handle == USERNAME || configured || taken {
         return Err(ApiError::Conflict(words("The handle {handle} is taken.").with("handle", handle)));
     }
@@ -761,12 +692,10 @@ async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResu
 }
 
 /// A folder name for a new agent's own folders, from its handle: one no other agent of the workspace has, nor the
-/// first agent's (now, or once the workspace moves to the new layout), nor anything already there.
+/// first agent's, nor anything already there.
 async fn free_folder(state: &AppState, handle: &str) -> String {
-    let mut taken: Vec<String> = vec![USERNAME.to_owned(), crate::layout::default_agent()];
-    if let crate::layout::Layout::V2 { agent, .. } = &state.layout {
-        taken.push(agent.clone());
-    }
+    let mut taken: Vec<String> =
+        vec![USERNAME.to_owned(), crate::layout::default_agent(), state.layout.first_agent().to_owned()];
     for agent in crate::auth::all_users(&state.db).await.unwrap_or_default().iter().filter(|u| u.is_agent) {
         if let Some(folder) = folder_of(&state.db, agent.id).await {
             taken.push(folder);
@@ -816,9 +745,9 @@ pub(crate) async fn make(
         // (Its folder first: the agent is never seen without it, as if it were the first agent.)
         crate::db::set_setting(&state.db, &folder_key(id), Some(&folder)).await?;
         crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await?;
-        // Its own choices from the start, never the workspace's settings from before (those are the first agent's), each
-        // filled in, so it can be talked to at once: through Claude, the model and effort the server's configuration
-        // names, else the first model and the default effort; the default permission mode.
+        // Its own choices from the start, each filled in, so it can be talked to at once: through Claude, the model and
+        // effort the server's configuration names, else the first model and the default effort; the default
+        // permission mode.
         let claude = matches!(backend, Backend::ClaudeCode { .. }) && harness.is_none_or(|k| k == Kind::ClaudeCode);
         let (model, effort) = backend.chosen();
         let choice = crate::harness::setting::Choice {
@@ -967,18 +896,6 @@ fn addressed(body: &str, channel: &Channel, agent: Id, username: &str) -> bool {
         ChannelKind::Channel => {}
     }
     mentions(body, username)
-}
-
-/// Whether `body` mentions `username`: `@` and the whole handle (letters, digits, `.`, `_`, `-`, without a final `.`),
-/// as the client marks them, so `@claude.smith` is someone else, and `me@claude.ai` is no mention at all.
-pub fn mentions(body: &str, username: &str) -> bool {
-    let lower = body.to_lowercase();
-    lower.match_indices('@').any(|(at, _)| {
-        let before_ok = lower[..at].chars().last().is_none_or(|c| !c.is_alphanumeric());
-        let after = &lower[at + 1..];
-        let len = after.find(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c))).unwrap_or(after.len());
-        before_ok && after[..len].trim_end_matches('.') == username
-    })
 }
 
 /// Whether an edit from `before` to `after` newly asks for the agent: only in a channel, when the mention of
@@ -1284,11 +1201,7 @@ async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bo
         tracing::warn!("No agent to run again the request of message {}: it stays kept", pending.message);
         return;
     }
-    // (Kept by a version rolled back to, for no agent: the workspace's first agent's.)
-    let agent = match pending.agent {
-        0 => first(&state).await,
-        id => agent_by_id(&state, id).await.ok(),
-    };
+    let agent = agent_by_id(&state, pending.agent).await.ok();
     let Some((config, agent)) = (match agent {
         Some(agent) => config_of(&state.db, &agent).await.map(|config| (config, agent)),
         None => None,
@@ -1362,10 +1275,13 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
         }
     };
     // It goes on from the thread's newest message, in the name of the head it is for (whose rights it has).
-    let thread = crate::chat::thread_messages(&state.db, root).await.map_err(said)?;
-    let mut message = thread.last().cloned().ok_or("the thread is empty")?;
+    let newest = crate::chat::messages_in(&state.db, channel.id, Some(root), Some(1)).await.map_err(said)?;
+    let mut message = newest.into_iter().next().ok_or("the thread is empty")?;
     message.author_id = head.id;
     let place = (channel.id, Some(root));
+    let why = if told.is_some() { "Woken" } else { "Woken on its schedule" };
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::WAKE, &agent.display_name, format!("{why}, for {}.", head.display_name));
+    crate::logbook::write_in(state, &channel, Some(root), entry).await;
     let handoff = if crate::memory::session::polybius(state, agent.id).await {
         "`remember` kind `episode`, key `handoff`"
     } else {
@@ -1536,12 +1452,10 @@ fn edited(message: &Message, seen: Id, seen_at: i64) -> bool {
     message.id <= seen && message.edited_at.is_some_and(|at| at > seen_at)
 }
 
-/// The messages of the place a message is in: its thread, or the channel's latest outside threads.
+/// The messages of the place a message is in: its thread, whole, or the conversation's latest outside threads.
 async fn place_messages(state: &AppState, channel: &Channel, message: &Message) -> Result<Vec<Message>, String> {
-    match message.thread_root {
-        Some(root) => crate::chat::thread_messages(&state.db, root).await.map_err(|e| e.to_string()),
-        None => crate::chat::recent_messages(&state.db, channel.id, CONTEXT_MESSAGES).await.map_err(|e| e.to_string()),
-    }
+    let limit = message.thread_root.is_none().then_some(CONTEXT_MESSAGES);
+    crate::chat::messages_in(&state.db, channel.id, message.thread_root, limit).await.map_err(|e| e.to_string())
 }
 
 /// Messages as the agent reads them, one line each: who, when, and what they said or attached.
@@ -1852,9 +1766,7 @@ mod tests {
             display_name: "General".into(),
             topic: String::new(),
             members,
-            last_message_id: None,
             icon: None,
-            has_folder: false,
             created_by: 1,
             repository: None,
             leads: Vec::new(),
@@ -2036,18 +1948,18 @@ mod tests {
         let aria = make(&state, ada, &form(" Aria ", "@Aria"), backend()).await.unwrap();
         assert_eq!((aria.username.as_str(), aria.display_name.as_str(), aria.is_agent), ("aria", "Aria", true));
         assert_eq!(all(&state).await.iter().map(|a| a.id).collect::<Vec<_>>(), [claude.id, aria.id]);
-        // The first agent keeps its folders where they were; the new one has its own, beside them.
+        // The first agent keeps its folders; the new one has its own, beside them.
         assert!(is_first(&state.db, claude.id).await && !is_first(&state.db, aria.id).await);
         let (mine, hers) = (state_for(&state, claude.id).await.layout, state_for(&state, aria.id).await.layout);
         assert_eq!(mine, state.layout);
-        assert_eq!(hers.agent_home(), data.join("agents/aria/home"));
+        assert_eq!(hers.agent_home(), state.layout.root().join("agents/aria/home"));
         assert_ne!(mine.claude_config(), hers.claude_config());
         assert_ne!(mine.session((1, None)), hers.session((1, None)));
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        assert_ne!(mine.copy_of(&general, "general", None), hers.copy_of(&general, "general", None));
+        assert_ne!(mine.copy_of(&general, None), hers.copy_of(&general, None));
         assert_eq!(mine.build_lock(), hers.build_lock(), "one build slot for all");
-        // Its own choices from the start, not the first agent's from before, each filled in so it works at once.
-        crate::db::set_setting(&state.db, "agent_model", Some("claude-fable-5-2")).await.unwrap();
+        // Its own choices from the start, not the first agent's, each filled in so it works at once.
+        crate::harness::setting::change(&state.db, "claude", |c| c.model = Some("claude-fable-5-2".into())).await.unwrap();
         let hers = crate::harness::setting::of(&state.db, Some(aria.id)).await;
         assert_eq!(
             (hers.model.as_deref(), hers.effort.as_deref(), hers.permissions.as_deref()),
@@ -2089,7 +2001,7 @@ mod tests {
         // Its handle changes (its things stay, by its id); the first agent's is the configuration's.
         let renamed = rename(&state, ada, &aria, &polybius_protocol::RenameAgent { username: "ari".into() }).await.unwrap();
         assert_eq!(renamed.username, "ari");
-        assert_eq!(state_for(&state, aria.id).await.layout.agent_home(), data.join("agents/aria/home"));
+        assert_eq!(state_for(&state, aria.id).await.layout.agent_home(), state.layout.root().join("agents/aria/home"));
         let first = rename(&state, ada, claude, &polybius_protocol::RenameAgent { username: "cl".into() }).await;
         assert!(matches!(first, Err(ApiError::BadRequest(_))));
         // Removed, its memory kept: no longer a party, its handle free again, its row kept for its messages.

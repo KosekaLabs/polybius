@@ -102,7 +102,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-secrets-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        (Layout::legacy(&data), data)
+        (Layout::within(&data), data)
     }
 
     #[test]

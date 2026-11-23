@@ -1,6 +1,6 @@
 //! The command line. `polybius` runs the server; its commands work on the workspace: through the running server (a
-//! socket in the workspace's folder that only the server's own user can open), or on the workspace directly when the
-//! server is stopped, holding the workspace's lock so the two never meet.
+//! socket in the program folder's `run/` that only the server's own user can open), or on the workspace directly when
+//! the server is stopped, holding the workspace's lock so the two never meet.
 
 use std::path::{Path, PathBuf};
 
@@ -27,9 +27,9 @@ Commands:
                                from the web app.
   admin revoke USERNAME        Takes that back (never from the last admin), as root too.
   workspaces                   Lists the server's workspaces: each one's short name, name, heads and people.
-  workspace create SLUG NAME   Makes a workspace (the new folders only): SLUG is its short name in addresses (2 to
-                               32 lowercase letters, digits and hyphens), NAME the name people see. The first
-                               person invited into it (`polybius invite --workspace SLUG`) is its head.
+  workspace create SLUG NAME   Makes a workspace: SLUG is its short name in addresses (2 to 32 lowercase letters,
+                               digits and hyphens), NAME the name people see. The first person invited into it
+                               (`polybius invite --workspace SLUG`) is its head.
   workspace                    Lists the workspace's heads, who run it. There is always one at least.
   workspace head USERNAME      Makes a person a head of the workspace (someone with an account in another
                                workspace joins it so).
@@ -72,13 +72,27 @@ Commands:
   mirror                       Lists the channels whose code is published (to a public repository, without the
                                team's notes), and where each stands. Each is set in its channel's settings.
   mirror show CHANNEL          Says how a channel's code is published, and prints its deploy key's public half (to
-                               add to the repository, with write access), made first if it has none.
+                               add to the repository, with write access), made first if it has none; the workspace's
+                               key's, for a channel that pushes with it.
   mirror dry-run CHANNEL       Says exactly what publishing now would push (the commits, the files at the tip) and
                                what the scan before any push finds. Nothing leaves the server.
   mirror publish CHANNEL [--confirm N]
                                Publishes it now (refused while it is off, or if the scan finds anything). The first
                                publication to a repository needs --confirm with the number of commits it pushes, as
                                the dry run says.
+  mirror base [ADDRESS|none]   Says the workspace's base, or sets it: where its channels' repositories are on a git
+                               host (git@example.com:acme/). A channel with no address of its own is published to
+                               the base followed by its name and .git. Changing it turns off every channel published
+                               under it, until each is turned on again and its first publication there confirmed.
+  mirror host-key [LINE|none]  Says the host key the channels under the base trust, or sets it (a line of
+                               known_hosts, for a host other than GitHub).
+  mirror key [new]             Prints the workspace's key's public half, made first if it has none (new: made anew),
+                               for an account on the host that may write to the workspace's repositories. The
+                               channels under the base push with it.
+  commits                      Lists the name and address each person's commits carry.
+  commits USERNAME NAME ADDRESS
+                               Sets them for a person (the name may be several words; the address comes last), as
+                               root only (`sudo polybius commits ...`): what they would set in their own settings.
   keys                         Lists everyone's public signing keys: Polybius signs the commits it brings in from
                                an agent's work, each person's with their own key, the agent's own with its key.
   keys show USERNAME           Prints one person's or agent's public signing key (to add to GitHub as a signing
@@ -121,20 +135,15 @@ Commands:
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
   rollback                     Puts the version before back, and restarts into it.
-  layout                       Says where the workspace and the program are kept, and whether they move to the new
-                               folders (~/polybius for the data, ~/.polybius for the program).
-  layout migrate [--dry-run]   Moves them there now: the server restarts once the agent is at a safe point, and moves
-                               them as it starts (the server stopped, the command moves them). --dry-run: says how.
-  layout undo                  Puts a moved workspace back where it was, and keeps it there (the server stopped).
-  layout cleanup               Removes what the old folder keeps once the workspace moved (its links, and what
-                               `layout undo` needs).
+  layout                       Says where the workspace's data and the program are kept.
   self-test                    Runs the agents' self-test: an agent's life through the code that runs it, with a
                                stand-in for its harness (no model). Every update runs it on the new version first.
   help                         Shows this.
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
 the commands go through it. A server with several workspaces is told which one a workspace's command is for with
---workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent); with one, it is that one.
+--workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror); with one, it is that
+one.
 ";
 
 /// What a command answers: whether it worked, and what to say.
@@ -170,24 +179,30 @@ pub fn serves(args: &[String]) -> bool {
 /// Runs what the arguments say.
 pub async fn run(args: Vec<String>) -> Result<()> {
     let (data, words) = parse(&args)?;
-    let layout = Layout::from_folder(data);
+    // (These three read no data folder: they answer whatever it holds.)
     match words.first().map(String::as_str) {
-        None | Some("serve") => crate::serve(layout).await,
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
-            Ok(())
+            return Ok(());
         }
         Some("version" | "--version" | "-V") => {
             println!("{}", crate::deploy::version());
-            Ok(())
+            return Ok(());
         }
-        Some("self-test") => match crate::selftest::run(|line| println!("{line}")).await {
-            Ok(()) => {
-                println!("The agents' self-test passed.");
-                Ok(())
-            }
-            Err(problem) => bail!("The agents' self-test failed: {problem}"),
-        },
+        Some("self-test") => {
+            return match crate::selftest::run(|line| println!("{line}")).await {
+                Ok(()) => {
+                    println!("The agents' self-test passed.");
+                    Ok(())
+                }
+                Err(problem) => bail!("The agents' self-test failed: {problem}"),
+            };
+        }
+        _ => {}
+    }
+    let layout = Layout::from_folder(data);
+    match words.first().map(String::as_str) {
+        None | Some("serve") => crate::serve(layout).await,
         Some("restore") => restore(&layout, &words[1..]).await,
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
@@ -253,6 +268,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             {
                 bail!("Making an admin, or unmaking one, takes root on the server: sudo polybius admin {verb} USERNAME");
             }
+            if !root && words.first().is_some_and(|w| w == "commits") && words.len() > 1 {
+                bail!("Setting the name and address on someone's commits takes root on the server: sudo polybius commits \
+                       USERNAME NAME ADDRESS");
+            }
             let asked = if root {
                 let stream = tokio::net::UnixStream::connect(layout.command_socket()).await.ok();
                 become_owner(&layout)?;
@@ -265,18 +284,6 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             };
             let answer = match asked {
                 Some(answer) => answer,
-                // (Moving the folders, or putting them back, works on the folders themselves, the workspace closed.)
-                None if matches!(words.as_slice(), [command, verb] if command == "layout" && (verb == "migrate" || verb == "undo")) =>
-                {
-                    let done = match words[1].as_str() {
-                        "migrate" => crate::layout::migrate::migrate_directly(&layout).await,
-                        _ => crate::layout::migrate::undo_directly(&layout).await,
-                    };
-                    match done {
-                        Ok(text) => Answer { ok: true, text },
-                        Err(text) => Answer { ok: false, text },
-                    }
-                }
                 None => run_directly(&layout, &words, root).await?,
             };
             if answer.ok {
@@ -507,7 +514,8 @@ async fn memory_import(state: &AppState, rest: &[&str], serving: bool) -> std::r
 
 /// The commands that act in one workspace (the others are the server's): told which with `--workspace` when the server
 /// has several.
-const IN_A_WORKSPACE: &[&str] = &["invite", "workspace", "channels", "channel", "import", "export", "memory", "agent"];
+const IN_A_WORKSPACE: &[&str] =
+    &["invite", "workspace", "channels", "channel", "import", "export", "memory", "agent", "mirror"];
 
 /// The workspace a command is for, and its words without `--workspace SLUG`: the one named, else the only one (a
 /// command of the server's acts as the installation's first workspace's).
@@ -668,6 +676,26 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let (id, _) = channel_for(state, None, channel).await?;
             crate::mirror::publish_words(state, id, Some(count)).await
         }
+        ("mirror", ["base"]) => crate::mirror::base_words(state, None).await,
+        ("mirror", ["base", address]) => crate::mirror::base_words(state, Some(address)).await,
+        ("mirror", ["host-key"]) => crate::mirror::base_host_key_words(state, None).await,
+        ("mirror", ["host-key", line @ ..]) => crate::mirror::base_host_key_words(state, Some(&line.join(" "))).await,
+        ("mirror", ["key"]) => crate::mirror::key_words(state, false).await,
+        ("mirror", ["key", "new"]) => crate::mirror::key_words(state, true).await,
+        ("commits", []) => crate::signing::identities(state).await,
+        ("commits", [username, rest @ ..]) => {
+            if !root {
+                return Err("Setting the name and address on someone's commits takes root on the server: sudo polybius \
+                            commits USERNAME NAME ADDRESS"
+                    .into());
+            }
+            match rest {
+                [name @ .., address] if !name.is_empty() => {
+                    crate::signing::set_identity(state, username, &name.join(" "), address).await
+                }
+                _ => Err("Give the name, then the address: polybius commits USERNAME NAME ADDRESS".into()),
+            }
+        }
         ("keys", []) => crate::signing::listing(state).await,
         ("keys", ["show", username]) => crate::signing::shown(state, username).await,
         ("channels", []) => {
@@ -788,27 +816,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             Ok(format!("The last {count} backups are kept."))
         }
         ("conduct", rest) => crate::conduct::command(state, rest).await,
-        ("layout", []) => Ok(crate::layout::migrate::described(&state.layout)),
-        ("layout", ["migrate", "--dry-run"]) => crate::layout::migrate::planned(state).await.map(|plan| plan.said()),
-        ("layout", ["migrate"]) => {
-            let plan = crate::layout::migrate::planned(state).await?;
-            if !plan.problems.is_empty() {
-                return Err(plan.problems.join(" "));
-            }
-            for asked in [crate::layout::migrate::FAILED, crate::layout::migrate::HELD] {
-                let _ = std::fs::remove_file(state.layout.data().join(asked));
-            }
-            let state = state.clone();
-            tokio::spawn(async move {
-                let problem = crate::layout::migrate::move_now(&state).await;
-                tracing::warn!("Polybius's folders were not moved: {problem}");
-            });
-            Ok("Moving Polybius's folders: it restarts once the agent is at a safe point, and moves them as it starts \
-                (`polybius layout` says where they are)."
-                .into())
-        }
-        ("layout", ["undo"]) => Err("Stop the server first (`systemctl --user stop polybius`), then undo the move.".into()),
-        ("layout", ["cleanup"]) => crate::layout::migrate::cleanup(&state.layout),
+        ("layout", []) => Ok(crate::layout::described(&state.layout)),
         ("transcription", rest) => crate::transcribe::command(state, rest).await,
         ("builds", []) => crate::builds::described(state).await.map_err(said),
         ("builds", ["clean"]) => {
@@ -842,7 +850,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 return Err("The server is not running: an update installs into it and restarts it, so start it first.".into());
             }
             let who = first_admin(state).await?;
-            let commit = crate::updates::apply(state, &who, None).await.map_err(said)?;
+            let commit = crate::updates::apply(state, &who, None, None).await.map_err(said)?;
             let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!(
                 "Updating to {}: it builds on the server, then Polybius restarts into it. `polybius update` follows it.",
@@ -864,7 +872,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
         }
         ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
-            let (party, _) = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
+            let party = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
                 .await
                 .map_err(said)?
                 .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;
@@ -1173,24 +1181,18 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let backup = if given.contains('/') {
         PathBuf::from(given)
     } else {
-        // The backups' folder is the installation's setting (in its accounts; before them, the workspace's: read, then
-        // the database closed before it is replaced), else POLYBIUS_BACKUPS: a database too broken to open is often why
-        // one restores.
+        // The backups' folder is the installation's setting (in its accounts: read, then the database closed before it
+        // is replaced), else POLYBIUS_BACKUPS: a database too broken to open is often why one restores.
         let mut chosen = None;
         if layout.accounts().is_file()
             && let Ok(accounts) =
                 crate::db::Db::open_with(&layout.accounts().to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await
         {
-            chosen = backups::folder_in(&accounts, layout).await.ok().flatten();
-        }
-        if chosen.is_none()
-            && let Ok(db) = crate::db::Db::open(&layout.database().to_string_lossy()).await
-        {
-            chosen = backups::folder_in(&db, layout).await.ok().flatten();
+            chosen = backups::folder_in(&accounts).await.ok().flatten();
         }
         let folder = chosen.or_else(|| {
             let given = std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty())?;
-            Some(backups::within(layout, Path::new(given.trim())))
+            Some(backups::within(Path::new(given.trim())))
         });
         let Some(folder) = folder else { bail!("Where the backups are is not known: give the backup's path.") };
         folder.join(given)
@@ -1321,6 +1323,14 @@ mod tests {
         let listed = run(&["channels", "--workspace=second"]).await.unwrap();
         assert!(listed.contains("lab"), "{listed}");
         assert!(!run(&["channels", "--workspace", "first"]).await.unwrap().contains("lab"));
+        // A workspace's publishing base is its own: never the first workspace's by default.
+        assert!(run(&["mirror", "base", "git@example.com:acme/"]).await.unwrap_err().contains("--workspace"));
+        let based = run(&["mirror", "base", "git@example.com:acme", "--workspace", "second"]).await.unwrap();
+        assert_eq!(based, "The workspace's base is git@example.com:acme/ now.");
+        assert!(run(&["mirror", "base", "--workspace", "first"]).await.unwrap().starts_with("The workspace has no base"));
+        assert!(run(&["mirror", "base", "--workspace", "second"]).await.unwrap().contains("git@example.com:acme/"));
+        let host_key = ["mirror", "host-key", "example.com", "ssh-ed25519", "AAAAbase", "--workspace=second"];
+        assert_eq!(run(&host_key).await.unwrap(), "Kept: example.com ssh-ed25519 AAAAbase");
         // The server's own commands need none; the workspaces are listed, and one made.
         let all = run(&["workspaces"]).await.unwrap();
         assert!(all.contains("first") && all.contains("second  Second  (heads: Ada (@ada); 2 people)"), "{all}");

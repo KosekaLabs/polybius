@@ -171,8 +171,8 @@ impl Live {
     }
 }
 
-/// What a client says as it opens its live connection: the kind of device it is on (`phone`, `laptop` or `desktop`;
-/// `computer` from an older page), and from a page that keeps one, its device's id, a name for it, how it shows
+/// What a client says as it opens its live connection: the kind of device it is on (`phone`, `laptop` or `desktop`),
+/// and from a page that keeps one, its device's id, a name for it, how it shows
 /// Polybius (theme, mode, dark), its screen (`1470x956@2`: its size in points and its pixel ratio) and whether it runs
 /// added to the home screen.
 #[derive(serde::Deserialize)]

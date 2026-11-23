@@ -1261,7 +1261,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(refused.contains("an agent may write"), "{refused}");
-        let inside = data.join("repositories");
+        let inside = state.layout.channels();
         std::fs::create_dir_all(&inside).unwrap();
         let refused = call(&state, &ada, "server_run", &run_args("git", &["-C", &inside.display().to_string(), "log"]))
             .await

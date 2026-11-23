@@ -1,12 +1,11 @@
-//! The screen before signing in: sign in with a passkey (or, for an account from before passkeys, with its password,
-//! once: it makes its passkey then), create an account with an invite (a link `/?invite=...` opens the sign-up form),
-//! or make a new passkey with a recovery link (`/?recover=...`). Signing up asks the account (name, username), how the
-//! agents' commits for the person are made (the name and address on them, signed or not, in their name or the
-//! agent's: see `commits.rs`), and, if they like, their language, theme, keyboard, picture and GitHub account, each
-//! with what it would be anyway, and shows the time zone found; then it makes their passkey, and the account with it.
-//! All of it changes in the settings later.
+//! The screen before signing in: sign in with a passkey, create an account with an invite (a link `/?invite=...` opens
+//! the sign-up form), or make a new passkey with a recovery link (`/?recover=...`). Signing up asks the account (name,
+//! username), how the agents' commits for the person are made (the name and address on them, signed or not, in their
+//! name or the agent's: see `commits.rs`), and, if they like, their language, theme, keyboard, picture and GitHub
+//! account, each with what it would be anyway, and shows the time zone found; then it makes their passkey, and the
+//! account with it. All of it changes in the settings later.
 
-use polybius_protocol::{LinkGithub, PasskeyStart, Recover, RecoveryInfo, SignIn, SignUp, Theme, User};
+use polybius_protocol::{LinkGithub, PasskeyStart, Recover, RecoveryInfo, SignUp, Theme, User};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -113,8 +112,6 @@ fn recovery_in_url() -> Option<String> {
 enum Step {
     /// Signing in with a passkey.
     SignIn,
-    /// Signing in with a password: an account from before, which makes its passkey once in.
-    Password,
     /// Making an account with an invite (and its passkey).
     SignUp,
     /// Making a new passkey with a recovery link.
@@ -135,7 +132,6 @@ pub fn Welcome() -> View {
     });
     let username = create_signal(String::new());
     let display_name = create_signal(String::new());
-    let password = create_signal(String::new());
     // How the agents' commits for the person are made.
     let commit_name = create_signal(String::new());
     let commit_email = create_signal(String::new());
@@ -181,7 +177,6 @@ pub fn Welcome() -> View {
                         invite,
                         username: username.get_clone(),
                         display_name: display_name.get_clone(),
-                        password: String::new(),
                         commit_name: commit_name.get_clone(),
                         commit_email: commit_email.get_clone(),
                         sign_commits: sign_commits.get(),
@@ -221,19 +216,6 @@ pub fn Welcome() -> View {
                         Err(e) => Err(e),
                     }
                 }
-                (Step::Password, _, _) => {
-                    let form = SignIn { username: username.get_clone(), password: password.get_clone() };
-                    api::post::<User>("/api/session", &form).await.map_err(|e| {
-                        if e.status == 401 {
-                            api::ApiError {
-                                status: 401,
-                                message: tr("The username or the password is wrong, or the account signs in with a passkey now.").into(),
-                            }
-                        } else {
-                            e
-                        }
-                    })
-                }
                 _ => passkeys::sign_in().await,
             };
             // The screen may be gone (an earlier sign-in already loaded the workspace).
@@ -247,7 +229,7 @@ pub fn Welcome() -> View {
                         Ok(_) => {
                             // Someone with an account who opened an invite joins its workspace, and it opens; else the
                             // workspace replaces this screen.
-                            if matches!(now, Step::SignIn | Step::Password)
+                            if now == Step::SignIn
                                 && let Some(invite) = invite_in_url()
                                 && crate::workspaces::accept(invite).await.is_ok()
                             {
@@ -292,13 +274,12 @@ pub fn Welcome() -> View {
                         (match step.get() {
                             Step::SignUp => tr("Join the workspace"),
                             Step::Recover => tr("Make a new passkey"),
-                            Step::SignIn | Step::Password => tr("Sign in to Polybius"),
+                            Step::SignIn => tr("Sign in to Polybius"),
                         })
                     }
                     (match step.get() {
                         Step::SignUp => view! { p(class="text-sm text-muted") { (tr("You were invited. Choose how you'll appear, then make your passkey: your face, your fingerprint or your device's code opens Polybius, with no password.")) } },
                         Step::SignIn => view! { p(class="text-sm text-muted") { (tr("With your passkey: your face, your fingerprint or your device's code. On a computer without one, your phone can sign in for it.")) } },
-                        Step::Password => view! { p(class="text-sm text-muted") { (tr("For an account made before passkeys. Once in, you make your passkey, and the password goes.")) } },
                         Step::Recover => view! {
                             p(class="text-sm text-muted") {
                                 (match recovering.get_clone() {
@@ -320,12 +301,6 @@ pub fn Welcome() -> View {
                             (field(tr("Username"), "text", username, "username"))
                         }
                     },
-                    Step::Password => view! {
-                        div(class="space-y-2") {
-                            (field(tr("Username"), "text", username, "username"))
-                            (field(tr("Password"), "password", password, "current-password"))
-                        }
-                    },
                     Step::SignIn | Step::Recover => view! {},
                 })
                 (if step.get() == Step::SignUp {
@@ -343,7 +318,7 @@ pub fn Welcome() -> View {
                     class="btn btn-primary h-11 w-full",
                     disabled=move || busy.get() || (step.get() == Step::Recover && !recovering.with(|r| r.as_ref().is_some_and(|i| i.valid))),
                 ) {
-                    (if step.get() != Step::Password { crate::ui::icon("key", "h-[18px] w-[18px]") } else { view! {} })
+                    (crate::ui::icon("key", "h-[18px] w-[18px]"))
                     (if busy.get() {
                         tr("One moment…")
                     } else {
@@ -351,21 +326,9 @@ pub fn Welcome() -> View {
                             Step::SignUp => tr("Make my passkey and join"),
                             Step::Recover => tr("Make my new passkey"),
                             Step::SignIn => tr("Sign in with a passkey"),
-                            Step::Password => tr("Sign in"),
                         }
                     })
                 }
-                (match step.get() {
-                    Step::SignIn => view! {
-                        button(r#type="button", class="btn w-full", on:click=move |_| go(Step::Password)) {
-                            (tr("My account has a password still"))
-                        }
-                    },
-                    Step::Password => view! {
-                        button(r#type="button", class="btn w-full", on:click=move |_| go(Step::SignIn)) { (tr("Sign in with a passkey")) }
-                    },
-                    Step::SignUp | Step::Recover => view! {},
-                })
                 (if has_invite {
                     view! {
                         button(

@@ -259,13 +259,15 @@ where
     };
     let place = (channel.id, thread_root);
     let job = Job::unseen(state, place, agent.id, person.id);
+    let mut gave_way = false;
     let done = {
         let mut run = std::pin::pin!(run(channel, &asks, &job, words));
         loop {
             tokio::select! {
                 done = &mut run => break done,
                 () = tokio::time::sleep(GIVE_WAY_EVERY) => {
-                    if asked_meanwhile(&crate::jobs::snapshot(), place, job.id()) {
+                    if !gave_way && asked_meanwhile(&crate::jobs::snapshot(), place, job.id()) {
+                        gave_way = true;
                         job.stop("Polybius");
                     }
                 }
@@ -273,6 +275,11 @@ where
         }
     };
     drop(job);
+    // Having given way is how this is meant to go, not a failure: the agent's next run, for whoever asked, carries on
+    // (told of the changes it left on a branch of their own), and nothing is said of it here.
+    if gave_way {
+        return done.map(|_| ());
+    }
     let done = done?;
     // (A run a restart cut short does not run again, and says nothing unless it left changes.)
     let answer = if crate::agents::quiet(&done.answer) || done.resumes { String::new() } else { done.answer };

@@ -79,12 +79,16 @@ pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) 
     // (A branch the channel publishes moved: its publication follows, once changes settle.)
     let moved: Vec<String> = push.refs.iter().filter(|u| !u.tag && u.after.is_some()).map(|u| u.name.clone()).collect();
     crate::mirror::moved(state, channel_id, &moved).await;
-    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
-    let members = channel.map(|c| c.members).unwrap_or_default();
+    let channel_found = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
+    let members = channel_found.as_ref().map(|c| c.members.clone()).unwrap_or_default();
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
     let poster = |commit: &CommitSummary| commit.author_id.filter(|id| members.contains(id)).unwrap_or(made_by.id);
     for (by, push) in by_author(push, made_by.id, poster) {
         let who = users.iter().find(|u| u.id == by).unwrap_or(made_by);
+        if let Some(channel) = &channel_found {
+            let entry = crate::logbook::Entry::new(crate::logbook::kind::COMMITS, &who.display_name, describe(&push));
+            crate::logbook::write(state, &crate::logbook::Book::of(channel), entry).await;
+        }
         if let Err(e) = crate::chat::post_push(state, channel_id, who, &describe(&push), &push).await {
             tracing::warn!("A change to {} could not be said in its channel: {e}", push.repository);
         }
@@ -400,7 +404,7 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
         said_in_channel(&state, claude, channel, "engine", &bare, &before).await;
-        let said = crate::chat::recent_messages(&state.db, channel, 10).await.unwrap();
+        let said = crate::chat::messages_in(&state.db, channel, None, Some(10)).await.unwrap();
         assert_eq!(said.iter().map(|m| m.author_id).collect::<Vec<_>>(), [ada.id, bo.id, claude.id]);
         let commits = |i: usize| said[i].push.as_ref().unwrap().refs[0].commits.clone();
         assert_eq!(commits(0)[0].author_id, Some(ada.id));
@@ -418,7 +422,7 @@ mod tests {
         assert!(said.iter().all(|m| m.is_own(claude.id)));
         for who in [ada, bo] {
             let standing = crate::reads::states(&state.db, who.id).await.unwrap();
-            let newest = standing.iter().find(|s| s.channel_id == channel).and_then(|s| s.newest);
+            let newest = standing.at((channel, None)).and_then(|s| s.newest);
             assert_eq!(newest, Some(said[2].id));
         }
 

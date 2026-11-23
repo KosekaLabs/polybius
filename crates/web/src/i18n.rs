@@ -724,7 +724,7 @@ mod tests {
     fn the_servers_refusals_are_said_in_the_language_shown() {
         use polybius_protocol::{Problem, words::words};
         // A refusal without values is found by its English; one with values by its words.
-        let plain = Problem::new("forbidden", "That password is wrong.".into());
+        let plain = Problem::new("forbidden", "This invite is not valid: it was used, or it expired.".into());
         let valued = Problem::new("not_found", words("{path} does not exist.").with("path", "notes/a.md"));
         let refused = Problem::new("forbidden", polybius_protocol::access::refusal(polybius_protocol::access::Act::Invite));
         let unknown = Problem::new("bad_request", "Port 80 is taken.".to_owned().into());
@@ -734,7 +734,10 @@ mod tests {
             assert_eq!(crate::api::problem_said(&refused), "Only a head can invite people.");
         });
         with_language(Language::French, || {
-            assert_eq!(crate::api::problem_said(&plain), "Ce mot de passe est incorrect.");
+            assert_eq!(
+                crate::api::problem_said(&plain),
+                "Cette invitation n’est pas valide : elle a été utilisée, ou elle a expiré."
+            );
             assert_eq!(crate::api::problem_said(&valued), "notes/a.md n’existe pas.");
             assert_eq!(crate::api::problem_said(&refused), "Seul un responsable peut inviter des personnes.");
             assert_eq!(crate::api::problem_said(&unknown), "Port 80 is taken.");

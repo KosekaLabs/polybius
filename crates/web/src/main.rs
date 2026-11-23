@@ -25,6 +25,7 @@ mod devices;
 mod doc_links;
 mod drafts;
 mod edit;
+mod error_log;
 mod highlight;
 mod i18n;
 mod icons;

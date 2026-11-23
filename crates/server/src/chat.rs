@@ -9,7 +9,7 @@ use axum::{
 use polybius_protocol::words::words;
 use polybius_protocol::{
     AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel,
-    NewDirect, NewMessage, Push, Role, SentFrom, Thread, User, Workspace,
+    NewDirect, NewMessage, Push, Role, SentFrom, User, Workspace,
     access::{self, Act, Standing},
     words::Notice,
 };
@@ -124,8 +124,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             format!(
                 "SELECT c.id, c.kind, c.name, c.topic,
                         (SELECT group_concat(joined_at || ':' || user_id) FROM members WHERE channel_id = c.id),
-                        (SELECT MAX(id) FROM messages WHERE channel_id = c.id AND thread_root IS NULL),
-                        c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote,
+                        c.icon, c.created_by, r.name,
                         COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
                         (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND role = 'lead'),
                         c.picture, c.archived_at
@@ -138,22 +137,20 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
     let mut channels = Vec::new();
     while let Some(row) = rows.next().await? {
         let members: Option<String> = row.get(4)?;
-        let leads: Option<String> = row.get(13)?;
+        let leads: Option<String> = row.get(9)?;
         channels.push(Channel {
             id: row.get(0)?,
             kind: kind_from(&row.get::<String>(1)?),
             name: row.get(2)?,
-            display_name: row.get(12)?,
+            display_name: row.get(8)?,
             topic: row.get(3)?,
             members: members_by_join(members),
-            last_message_id: row.get(5)?,
-            icon: row.get(6)?,
-            has_folder: row.get(7)?,
-            created_by: row.get(8)?,
-            repository: crate::repos::repository_from(row.get(9)?, row.get(10)?, row.get(11)?),
+            icon: row.get(5)?,
+            created_by: row.get(6)?,
+            repository: crate::repos::repository_from(row.get(7)?),
             leads: ids(leads),
-            picture: row.get(14)?,
-            archived_at: row.get(15)?,
+            picture: row.get(10)?,
+            archived_at: row.get(11)?,
         });
     }
     Ok(channels)
@@ -342,7 +339,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let live_drafts = crate::drafts::shares(&state.db, me.id).await;
     let version = crate::deploy::running(&state.layout);
     let update_available = crate::updates::mark_for(&me);
-    let read_states = crate::reads::states(&state.db, me.id).await?;
+    let read_state = crate::reads::states(&state.db, me.id).await?;
     let language = crate::db::setting(&state.accounts, &crate::profile::language_key(me.id)).await?;
     let workspaces = crate::workspaces::entries_for(&state.install, me.id).await?;
     Ok(Json(Workspace {
@@ -359,7 +356,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         live_drafts,
         version,
         update_available,
-        read_states,
+        read_state,
         language,
         slug: state.workspace.slug.clone(),
         workspaces,
@@ -452,6 +449,8 @@ pub async fn make_channel(
         tracing::error!("The channel {id} has no repository: {e:?}");
     }
     let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+    let text = format!("Made #{} ({}).", channel.name, channel.shown_name());
+    crate::logbook::write_in(state, &channel, None, crate::logbook::Entry::new(crate::logbook::kind::PEOPLE, &me.display_name, text)).await;
     // It goes at the end of the channels' order.
     crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
@@ -717,15 +716,18 @@ pub async fn open_direct(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct Page {
+    /// The thread to read (its first message, or a reply in it); none: the conversation outside threads.
+    thread: Option<Id>,
     /// Only messages older than this one.
     before: Option<Id>,
     limit: Option<i64>,
 }
 
-/// `GET /api/channels/{id}/messages?before=&limit=`: the channel's latest messages (not the replies in threads),
-/// oldest first.
+/// `GET /api/channels/{id}/messages?thread=&before=&limit=`: a page of a place's messages, oldest first, its latest
+/// unless `before` asks for older ones: the conversation's outside threads (not the replies in threads), or with
+/// `thread`, that thread's (its first message and its replies).
 pub async fn list_messages(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -733,13 +735,31 @@ pub async fn list_messages(
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Message>>> {
     accessible_channel(&state.db, id, &me).await?;
+    let thread_root = match page.thread {
+        Some(thread) => {
+            let message = message_by_id(&state.db, thread).await?.filter(|m| m.channel_id == id);
+            let message = message.ok_or_else(|| ApiError::NotFound("This thread does not exist.".into()))?;
+            Some(message.thread_root.unwrap_or(message.id))
+        }
+        None => None,
+    };
     let limit = page.limit.unwrap_or(50);
     let before = page.before.unwrap_or(i64::MAX);
-    Ok(Json(messages_before(&state.db, id, None, before, limit).await?))
+    Ok(Json(messages_before(&state.db, id, thread_root, before, limit).await?))
 }
 
-/// A page of a conversation's messages older than `before`, oldest first: outside threads, or a thread's (its first
-/// message and its replies). At most `limit` of them (and never more than a page holds).
+/// The condition on `messages m` of a place, given as the conversation `?1` and the thread `?2` (0 for none): the
+/// conversation outside threads, or the thread (its first message and its replies). Every reading of a place's
+/// messages goes by it; it is said so that each kind of place is read through its index.
+fn in_place(thread_root: Option<Id>) -> &'static str {
+    match thread_root {
+        None => "m.channel_id = ?1 AND ?2 = 0 AND m.thread_root IS NULL",
+        Some(_) => "m.channel_id = ?1 AND (m.id = ?2 OR m.thread_root = ?2)",
+    }
+}
+
+/// A page of a place's messages (outside threads, or a thread: its first message and its replies) older than
+/// `before`, oldest first. At most `limit` of them (and never more than a page holds).
 pub async fn messages_before(
     db: &Db,
     channel_id: Id,
@@ -747,31 +767,30 @@ pub async fn messages_before(
     before: Id,
     limit: i64,
 ) -> ApiResult<Vec<Message>> {
-    let limit = limit.clamp(1, MAX_PAGE);
+    newest_before(db, channel_id, thread_root, before, Some(limit.clamp(1, MAX_PAGE))).await
+}
+
+/// A place's messages, oldest first: its newest `limit`, or with none, all of them (a thread read whole).
+pub async fn messages_in(db: &Db, channel_id: Id, thread_root: Option<Id>, limit: Option<i64>) -> ApiResult<Vec<Message>> {
+    newest_before(db, channel_id, thread_root, Id::MAX, limit).await
+}
+
+/// A place's messages older than `before`, oldest first: the newest `limit` of them, or all.
+async fn newest_before(
+    db: &Db,
+    channel_id: Id,
+    thread_root: Option<Id>,
+    before: Id,
+    limit: Option<i64>,
+) -> ApiResult<Vec<Message>> {
     let mut messages = {
         let conn = db.conn().await;
-        let mut rows = match thread_root {
-            Some(root) => {
-                conn.query(
-                    format!(
-                        "SELECT {MESSAGE_COLUMNS} FROM messages m
-                         WHERE m.channel_id = ?1 AND (m.id = ?2 OR m.thread_root = ?2) AND m.id < ?3
-                         ORDER BY m.id DESC LIMIT ?4"
-                    ),
-                    (channel_id, root, before, limit),
-                )
-                .await?
-            }
-            None => {
-                conn.query(
-                    format!(
-                        "SELECT {MESSAGE_COLUMNS} FROM messages m
-                         WHERE m.channel_id = ?1 AND m.thread_root IS NULL AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3"
-                    ),
-                    (channel_id, before, limit),
-                )
-                .await?
-            }
+        let here = in_place(thread_root);
+        let all = format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {here} AND m.id < ?3 ORDER BY m.id DESC");
+        let place = thread_root.unwrap_or(0);
+        let mut rows = match limit {
+            Some(limit) => conn.query(format!("{all} LIMIT ?4"), (channel_id, place, before, limit)).await?,
+            None => conn.query(all, (channel_id, place, before)).await?,
         };
         let mut messages = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -783,11 +802,6 @@ pub async fn messages_before(
     complete(db, &mut messages).await?;
     Ok(messages)
 }
-
-/// The condition on `messages m` of a place: the conversation `?1`, outside threads when `?2` is 0, else the thread
-/// `?2` (its first message and its replies).
-const IN_PLACE: &str =
-    "m.channel_id = ?1 AND ((?2 = 0 AND m.thread_root IS NULL) OR (?2 <> 0 AND (m.id = ?2 OR m.thread_root = ?2)))";
 
 /// The messages of a place (outside threads, or a thread) that came after the message `after`, oldest first: the
 /// newest `limit` of them (never more than a page holds).
@@ -801,8 +815,8 @@ pub async fn messages_after(
     let limit = limit.clamp(1, MAX_PAGE);
     let mut messages = {
         let conn = db.conn().await;
-        let sql =
-            format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {IN_PLACE} AND m.id > ?3 ORDER BY m.id DESC LIMIT ?4");
+        let here = in_place(thread_root);
+        let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {here} AND m.id > ?3 ORDER BY m.id DESC LIMIT ?4");
         let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after, limit)).await?;
         let mut messages = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -820,9 +834,10 @@ pub async fn messages_after(
 pub async fn edited_after(db: &Db, channel_id: Id, thread_root: Option<Id>, up_to: Id, since: i64) -> ApiResult<Vec<Message>> {
     let mut messages = {
         let conn = db.conn().await;
+        let here = in_place(thread_root);
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages m
-             WHERE {IN_PLACE} AND m.id <= ?3 AND m.edited_at > ?4 ORDER BY m.id LIMIT ?5"
+             WHERE {here} AND m.id <= ?3 AND m.edited_at > ?4 ORDER BY m.id LIMIT ?5"
         );
         let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), up_to, since, MAX_PAGE)).await?;
         let mut messages = Vec::new();
@@ -839,9 +854,10 @@ pub async fn edited_after(db: &Db, channel_id: Id, thread_root: Option<Id>, up_t
 /// it is a commit notice (Polybius's words, posted as from its commits' author).
 pub async fn senders_after(db: &Db, channel_id: Id, thread_root: Option<Id>, after: Id) -> ApiResult<Vec<(Id, Id, i64, bool)>> {
     let conn = db.conn().await;
+    let here = in_place(thread_root);
     let sql = format!(
         "SELECT m.id, m.author_id, m.created_at, m.push IS NOT NULL FROM messages m
-         WHERE {IN_PLACE} AND m.id > ?3 ORDER BY m.id"
+         WHERE {here} AND m.id > ?3 ORDER BY m.id"
     );
     let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after)).await?;
     let mut senders = Vec::new();
@@ -1021,6 +1037,10 @@ async fn post_anchored_from(
     crate::reads::wrote(state, me, &channel, thread_root, message.id).await;
     // The draft it was written in is gone, for everyone: it is this message now.
     crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
+    // An agent writing in a place answered there again: the error bar its work left there goes (see `faults`).
+    if me.is_agent {
+        crate::faults::clear(state, &channel, thread_root, Some(me.id));
+    }
     crate::push::notify(state, &channel, &message, me);
     Ok((message, channel))
 }
@@ -1091,33 +1111,6 @@ pub async fn insert_record(db: &Db, channel_id: Id, author_id: Id, body: &str, p
     Ok(conn.last_insert_rowid())
 }
 
-/// Writes a notice in a conversation as `author_id`, as earlier versions wrote how an update went (as whoever updated),
-/// not yet told to anyone: a record among the messages, as a push is, its words kept for each reader's language and its
-/// English as its body. Nothing writes one any more but the tests (an earlier version's notice, changed in place).
-#[cfg(test)]
-pub async fn insert_notice(db: &Db, channel_id: Id, author_id: Id, notice: &Notice) -> ApiResult<Id> {
-    let body: String = notice.english().chars().take(MAX_BODY).collect();
-    let record = notice_record(false, notice);
-    let conn = db.conn().await;
-    conn.execute(
-        "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
-        (channel_id, author_id, body.as_str(), now(), record.as_str()),
-    )
-    .await?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// Changes what a notice written by `insert_notice` says, in place (`retell` tells it).
-pub async fn change_notice(db: &Db, message_id: Id, notice: &Notice) -> ApiResult<()> {
-    let body: String = notice.english().chars().take(MAX_BODY).collect();
-    let record = notice_record(false, notice);
-    db.conn()
-        .await
-        .execute("UPDATE messages SET body = ?1, push = ?2 WHERE id = ?3", (body.as_str(), record.as_str(), message_id))
-        .await?;
-    Ok(())
-}
-
 /// Tells the conversation's members about a message just written.
 pub async fn announce(state: &AppState, channel: &Channel, message_id: Id) -> ApiResult<Message> {
     let message = message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
@@ -1142,31 +1135,6 @@ async fn complete(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     crate::pulls::attach(db, messages).await?;
     crate::comments::attach(db, messages).await?;
     crate::approvals::attach(db, messages).await
-}
-
-/// `GET /api/messages/{id}/thread`: a message's thread (asked of a reply, its whole thread).
-pub async fn thread(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<Thread>> {
-    let (message, _) = accessible_message(&state.db, id, &me).await?;
-    let root = match message.thread_root {
-        Some(root_id) => message_by_id(&state.db, root_id).await?.ok_or(ApiError::Internal)?,
-        None => message,
-    };
-    let conn = state.db.conn().await;
-    let mut rows = conn
-        .query(format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.thread_root = ?1 ORDER BY m.id"), [root.id])
-        .await?;
-    let mut replies = Vec::new();
-    while let Some(row) = rows.next().await? {
-        replies.push(message_from(&row)?);
-    }
-    drop(rows);
-    drop(conn);
-    complete(&state.db, &mut replies).await?;
-    Ok(Json(Thread { root, replies }))
 }
 
 /// `PATCH /api/messages/{id}`: its author edits a message, and may add files they uploaded to it (a voice recording
@@ -1407,50 +1375,6 @@ pub async fn search_ids(db: &Db, channels: &[Id], words: &[String], before: Id, 
         ids.push(row.get::<Id>(0)?);
     }
     Ok(ids)
-}
-
-/// A thread's messages, its first message then the replies, oldest first (for the agents).
-pub async fn thread_messages(db: &Db, root: Id) -> ApiResult<Vec<Message>> {
-    let mut messages = {
-        let conn = db.conn().await;
-        let mut rows = conn
-            .query(
-                format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1 OR m.thread_root = ?1 ORDER BY m.id"),
-                [root],
-            )
-            .await?;
-        let mut messages = Vec::new();
-        while let Some(row) = rows.next().await? {
-            messages.push(message_from(&row)?);
-        }
-        messages
-    };
-    complete(db, &mut messages).await?;
-    Ok(messages)
-}
-
-/// A channel's latest `limit` messages outside threads, oldest first (for the agents).
-pub async fn recent_messages(db: &Db, channel_id: Id, limit: i64) -> ApiResult<Vec<Message>> {
-    let mut messages = {
-        let conn = db.conn().await;
-        let mut rows = conn
-            .query(
-                format!(
-                    "SELECT {MESSAGE_COLUMNS} FROM messages m
-                     WHERE m.channel_id = ?1 AND m.thread_root IS NULL ORDER BY m.id DESC LIMIT ?2"
-                ),
-                (channel_id, limit),
-            )
-            .await?;
-        let mut messages = Vec::new();
-        while let Some(row) = rows.next().await? {
-            messages.push(message_from(&row)?);
-        }
-        messages
-    };
-    messages.reverse();
-    complete(db, &mut messages).await?;
-    Ok(messages)
 }
 
 #[cfg(test)]
@@ -1880,12 +1804,70 @@ mod tests {
         let (sent, _) = post_as_from(&state, channel.id, ada, form("From my phone."), Some(phone.clone())).await.unwrap();
         assert_eq!(sent.sent_from.as_ref(), Some(&phone));
         assert_eq!(message_by_id(&state.db, sent.id).await.unwrap().unwrap().sent_from, Some(phone));
-        // None known (an agent's, a page too old to say).
+        // None known (an agent's, a page that names none).
         let (plain, _) = post_as(&state, channel.id, bo, form("Hi.")).await.unwrap();
         assert_eq!(plain.sent_from, None);
         // A browser's id the person never connected with names no device.
         assert_eq!(crate::devices::sent_from(&state.accounts, ada.id, "unknown-browser-key").await, None);
         assert_eq!(crate::devices::sent_from(&state.accounts, ada.id, "").await, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_place_is_read_the_same_way_outside_threads_and_in_a_thread() {
+        let (state, data, users) = crate::deploy::tests::people("place-pages").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let say = async |who: &User, body: &str, thread_root: Option<Id>| {
+            let form = NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
+            post_as(&state, channel.id, who, form).await.unwrap().0.id
+        };
+        // Three messages outside threads, the second with three replies; another conversation's is never read.
+        let first = say(ada, "One.", None).await;
+        let asked = say(ada, "Two?", None).await;
+        let replies = [say(bo, "Yes.", Some(asked)).await, say(ada, "Sure?", Some(asked)).await];
+        let third = say(bo, "Three.", None).await;
+        let last = say(bo, "Sure.", Some(asked)).await;
+        let other = make_channel(&state, ada, "Plans", "", None, Vec::new()).await.unwrap();
+        let elsewhere = NewMessage { body: "Elsewhere.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        post_as(&state, other.id, ada, elsewhere).await.unwrap();
+        let ids = |messages: Vec<Message>| messages.iter().map(|m| m.id).collect::<Vec<_>>();
+        let (main, replied) = (None, Some(asked));
+
+        // A place whole, oldest first: outside threads, no reply; a thread, its first message and its replies.
+        assert_eq!(ids(messages_in(&state.db, channel.id, main, None).await.unwrap()), [first, asked, third]);
+        let whole = [asked, replies[0], replies[1], last];
+        assert_eq!(ids(messages_in(&state.db, channel.id, replied, None).await.unwrap()), whole);
+        // Its newest ones, and a page of those before a message: the same in both.
+        assert_eq!(ids(messages_in(&state.db, channel.id, main, Some(2)).await.unwrap()), [asked, third]);
+        assert_eq!(ids(messages_in(&state.db, channel.id, replied, Some(2)).await.unwrap()), [replies[1], last]);
+        assert_eq!(ids(messages_before(&state.db, channel.id, main, third, 1).await.unwrap()), [asked]);
+        assert_eq!(ids(messages_before(&state.db, channel.id, replied, last, 2).await.unwrap()), [replies[0], replies[1]]);
+        assert_eq!(ids(messages_before(&state.db, channel.id, replied, replies[0], 9).await.unwrap()), [asked]);
+        // What came after one, and who wrote it.
+        assert_eq!(ids(messages_after(&state.db, channel.id, main, first, 9).await.unwrap()), [asked, third]);
+        assert_eq!(ids(messages_after(&state.db, channel.id, replied, replies[0], 9).await.unwrap()), [replies[1], last]);
+        let senders = senders_after(&state.db, channel.id, replied, asked).await.unwrap();
+        let wrote: Vec<(Id, Id)> = senders.iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(wrote, [(replies[0], bo.id), (replies[1], ada.id), (last, bo.id)]);
+        // A thread of another conversation is not one here.
+        assert!(messages_in(&state.db, other.id, replied, None).await.unwrap().is_empty());
+        // As the pages ask for them: the conversation's latest outside threads; a thread (named by its first message
+        // or by a reply in it), its latest too; and the page before a message.
+        let page = async |who: &User, of: Id, page: Page| {
+            list_messages(State(state.clone()), CurrentUser(who.clone()), Path(of), Query(page)).await.map(|Json(m)| ids(m))
+        };
+        assert_eq!(page(bo, channel.id, Page::default()).await.unwrap(), [first, asked, third]);
+        assert_eq!(page(bo, channel.id, Page { thread: Some(asked), ..Page::default() }).await.unwrap(), whole);
+        let newest = Page { thread: Some(last), limit: Some(2), ..Page::default() };
+        assert_eq!(page(bo, channel.id, newest).await.unwrap(), [replies[1], last]);
+        let older = Page { thread: Some(asked), before: Some(replies[1]), limit: Some(2) };
+        assert_eq!(page(bo, channel.id, older).await.unwrap(), [asked, replies[0]]);
+        // A thread of another conversation is not one there, and a conversation is read only by who is in it.
+        let elsewhere = page(ada, other.id, Page { thread: Some(asked), ..Page::default() }).await;
+        assert!(matches!(elsewhere, Err(ApiError::NotFound(_))));
+        assert!(matches!(page(bo, other.id, Page::default()).await, Err(ApiError::NotFound(_))));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1931,7 +1913,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-display-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("polybius.db").to_string_lossy().into_owned();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
         {
             let db = Db::open_before(&path, 23).await.unwrap();
             db.conn()

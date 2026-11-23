@@ -1,7 +1,7 @@
 //! The agent's inbox: the files attached to the messages it reads, so it can open them (Claude Code reads images, PDFs
 //! and text). It only ever holds what the agent reads, so it gets no file of a message it does not read anyway. Each
-//! place where the agent is asked has an inbox of its own, outside the agent's folder (`agent-inbox/<channel>-<thread,
-//! or 0>` in the data folder), given read only to the work there, where its container shows it as its home's `inbox`
+//! place where the agent is asked has an inbox of its own, outside the agent's home (`inbox/<channel>-<thread, or 0>`
+//! in the agent's folder), given read only to the work there, where its container shows it as its home's `inbox`
 //! (see `work::view`): what it reads, with its `read` tool or given with a request (a scheduled wake-up's thread; the
 //! conversation, when it has no tools), brings the files there (`<message id>/<name>`), wherever it read them, and the
 //! inbox is emptied when a piece of work there begins and ends (a resident session's when it has nothing left to do,
@@ -128,44 +128,6 @@ pub fn given(inbox: Option<&Inbox>, attachment: &Attachment) -> String {
     }
 }
 
-/// Empties the agent's shared inbox, which earlier versions gave it in its folder (`Layout::agent_inbox`): removes it,
-/// and whatever the agent left in its place (a link is removed, never followed; nor does the removal follow one inside
-/// it). The new layout has none.
-pub fn empty(layout: &Layout) -> Result<(), String> {
-    let Some(inbox) = layout.agent_inbox() else { return Ok(()) };
-    let removed = match std::fs::symlink_metadata(&inbox) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => Err(e),
-        Ok(meta) if meta.is_dir() => {
-            // Folders the agent left locked (read only, or closed) are opened first, so they can be emptied.
-            let _ = open_up(&inbox);
-            std::fs::remove_dir_all(&inbox)
-        }
-        Ok(_) => std::fs::remove_file(&inbox),
-    };
-    match removed {
-        Ok(()) => Ok(()),
-        // Whatever could still not be removed is set aside, so the next piece of work gets an empty inbox all the same.
-        Err(e) => {
-            let aside = inbox.with_file_name(format!("inbox-left-{}", crate::db::now()));
-            std::fs::rename(&inbox, &aside).map_err(|_| format!("could not empty the inbox: {e}"))?;
-            Err(format!("the inbox could not be emptied ({e}), so it was set aside as {}", aside.display()))
-        }
-    }
-}
-
-/// Gives the server back every folder under `path` (a real folder each, never a link followed): read, write, enter.
-fn open_up(path: &FsPath) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    for entry in std::fs::read_dir(path)?.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = open_up(&entry.path());
-        }
-    }
-    Ok(())
-}
-
 /// Copies a stored file into the inbox, as a new file (never through anything already there), up to the largest size.
 async fn copy(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
     let source = tokio::fs::File::open(from).await?;
@@ -263,7 +225,7 @@ mod tests {
 
     #[test]
     fn the_newest_files_come_first() {
-        let data = &Layout::legacy("/data");
+        let data = &Layout::within("/data");
         let message = |id: Id, attachments: Vec<Attachment>| Message {
             id,
             channel_id: 1,
@@ -330,10 +292,10 @@ mod tests {
             notice: None,
             sent_from: None,
         };
-        let layout = Layout::legacy(&data);
+        let layout = Layout::within(&data);
         let mut inbox = Inbox::of_place(&layout, (4, Some(9)), FsPath::new("/home/claude/inbox"));
         inbox.replan(&[message]);
-        assert_eq!(inbox.own.join(inbox.places[&12].as_ref().unwrap()), data.join("agent-inbox/4-9/3/a.png"));
+        assert_eq!(inbox.own.join(inbox.places[&12].as_ref().unwrap()), layout.session_inbox((4, Some(9))).join("3/a.png"));
         // Emptied, it keeps its folder: its session sees it where it was given.
         let own = layout.session_inbox((4, Some(9)));
         std::fs::create_dir_all(own.join("3")).unwrap();

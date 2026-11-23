@@ -1214,6 +1214,13 @@ pub(crate) async fn decide_with(
     } else if deciders != "members" || kind != PERMISSION {
         crate::access::require(&standing, Act::DecideForHeads)?;
     }
+    // The log says who decided which card (whatever comes of it after).
+    if let Some(channel) = crate::chat::channel_by_id(&state.db, channel_id).await? {
+        let decided = if allow { "approved" } else { "denied" };
+        let text = format!("{} {decided} card {id} ({kind}).", me.display_name);
+        crate::logbook::write_in(state, &channel, None, crate::logbook::Entry::new(crate::logbook::kind::CARD, &me.display_name, text))
+            .await;
+    }
     if kind == PROPOSAL {
         return decide_proposal(state, id, me, allow).await;
     }
@@ -1637,16 +1644,16 @@ mod tests {
             let _ = std::fs::remove_dir_all(data);
             std::fs::create_dir_all(data).unwrap();
         }
-        let state = crate::open_workspace(crate::layout::Layout::legacy(data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(data)).await.unwrap();
         if fresh {
             state
                 .db
                 .conn()
                 .await
                 .execute_batch(
-                    "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                     VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0),
-                            ('claude', 'Claude', '!', 'agent', 1, 0);
+                    "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                     VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0),
+                            ('claude', 'Claude', 'agent', 1, 0);
                      INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                      INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
                      INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
@@ -1800,14 +1807,14 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-conduct-proposal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         state
             .db
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0), ('claude', 'Claude', '!', 'agent', 1, 0);
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
                  INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
@@ -1872,21 +1879,21 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_admin_decides_a_proposal() {
-        use crate::work::INSTRUCTIONS;
         let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
-        std::fs::create_dir_all(&data).unwrap();
-        let file = data.join(INSTRUCTIONS);
+        let layout = crate::layout::Layout::within(&data);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let file = layout.instructions();
         std::fs::write(&file, "Be kind.\n").unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(layout).await.unwrap();
         state
             .db
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0), ('claude', 'Claude', '!', 'agent', 1, 0);
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
                  INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",

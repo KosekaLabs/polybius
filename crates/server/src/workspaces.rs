@@ -3,13 +3,12 @@
 //! agent) and its own router (the API as one workspace has always had it, its handlers unchanged).
 //!
 //! A request names its workspace in its path, `/api/w/<slug>/…`, and goes to that workspace's router (see `app`).
-//! One that names none (`/api/…`, as every page before several workspaces asked) goes to the first workspace of the
-//! person signed in, else to the installation's first: the pages of the release before, and the links in
-//! notifications, keep working. What belongs to the installation (signing in, one's account, devices, the server's
-//! settings) reads the accounts whichever workspace's router answers.
+//! One that names none (`/api/…`: a page that does not know its workspace yet, a link in a notification) goes to the
+//! first workspace of the person signed in, else to the installation's first. What belongs to the installation (signing
+//! in, one's account, devices, the server's settings) reads the accounts whichever workspace's router answers.
 //!
 //! Each workspace's ids are its own range (see `accounts::ID_SPAN`), so a channel's number alone tells its workspace
-//! (`Installation::of_channel`), and a request in one workspace never finds anything of another: everything it reads is
+//! (`accounts::workspace_of_id`), and a request in one workspace never finds anything of another: everything it reads is
 //! in its own database, and only its parties are there (anyone else gets `404`).
 
 use polybius_protocol::words::words;
@@ -21,7 +20,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{Event, Id, ReadState};
+use polybius_protocol::{Event, Id};
 use tower::ServiceExt;
 
 use crate::{
@@ -103,11 +102,6 @@ impl Installation {
 
     fn router_by_id(&self, id: Id) -> Option<Router> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| s.router)
-    }
-
-    /// The workspace a channel (or a message, a file: anything numbered in a workspace) belongs to, by its number.
-    pub fn of_channel(&self, id: Id) -> Option<AppState> {
-        self.by_id(accounts::workspace_of_id(id))
     }
 
     /// Writes a party's account into the copy of every workspace served that they are in, and tells each that they
@@ -204,14 +198,10 @@ async fn default(install: &Installation, request: Request) -> Response {
 // Opening and starting.
 
 /// Where a workspace of the installation is laid out, beside the first one's (`first`): its own folder in the data
-/// folder's `workspaces/` (the new layout only: the legacy one holds a single workspace).
+/// folder's `workspaces/` (none if the accounts name no folder for it).
 pub fn layout_for(first: &crate::layout::Layout, row: &WorkspaceRow) -> Option<crate::layout::Layout> {
-    match first {
-        crate::layout::Layout::V2 { home, data, .. } if !row.folder.is_empty() => {
-            Some(crate::layout::Layout::v2(home, data, &row.folder, &crate::layout::default_agent(), None))
-        }
-        _ => None,
-    }
+    let agent = crate::layout::default_agent();
+    (!row.folder.is_empty()).then(|| crate::layout::Layout::new(first.home(), first.data(), &row.folder, &agent))
 }
 
 /// Opens every workspace of the installation not served yet (and not archived), beside the first one's layout
@@ -226,10 +216,7 @@ pub async fn open_others(install: &Arc<Installation>, first: &crate::layout::Lay
     };
     for row in rows.iter().filter(|r| r.archived_at.is_none() && install.by_id(r.id).is_none()) {
         let Some(layout) = layout_for(first, row) else {
-            tracing::error!(
-                "The workspace {} cannot be served from the legacy layout: move to the new folders first.",
-                row.slug
-            );
+            tracing::error!("The workspace {} has no folder of its own: it is not served.", row.slug);
             continue;
         };
         // (A workspace whose database is gone is never made anew, empty: it is said, and left out.)
@@ -249,16 +236,12 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
     crate::open_in(install, layout, db, row).await
 }
 
-/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), what its agent kept from before its
-/// fixed view, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
-/// wait on, through restarts: see `approvals`.)
+/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its scheduled wake-ups, who is here,
+/// the time spent, the drafts. (The agent's requests still waiting wait on, through restarts: see `approvals`.)
 pub async fn start(state: &AppState) {
     crate::agents::ensure(state).await;
-    // What the agent kept from before its container showed a fixed view comes where the view shows it, before any of
-    // its work starts (see `work::view`).
-    let worked = crate::work::view::settle(&state.layout);
-    crate::work::view::settle_notice(&state.db, worked).await;
     crate::wakeups::start(state);
+    crate::due::start(state);
     crate::agent_jobs::start(state);
     crate::presence::start(state).await;
     crate::screentime::start(state).await;
@@ -269,7 +252,7 @@ pub async fn start(state: &AppState) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Making workspaces, and joining them.
 
-/// Makes a workspace of the installation `install` (the new layout only, beside the first workspace's folders): its row
+/// Makes a workspace of the installation `install`, beside the first workspace's folders: its row
 /// in the accounts, its own range of ids, its folder in `workspaces/`, its name, and `by` (if anyone: the command line
 /// makes it with no one) its first head. It is served at once, its loops started. Answers its state.
 pub async fn create(
@@ -284,13 +267,6 @@ pub async fn create(
         return Err(ApiError::BadRequest("A workspace's name is 1 to 64 characters.".into()));
     }
     let first = install.first().ok_or(ApiError::Internal)?;
-    if !first.layout.is_v2() {
-        return Err(ApiError::BadRequest(
-            "This server keeps its workspace in the legacy layout, which holds one workspace: move it to the new folders \
-             first (`polybius layout migrate`)."
-                .into(),
-        ));
-    }
     if accounts::workspaces(&install.accounts).await?.iter().any(|w| w.slug == slug || w.folder == slug) {
         return Err(ApiError::Conflict(words("There is a workspace called {slug} already.").with("slug", slug)));
     }
@@ -361,7 +337,7 @@ pub async fn entries_for(install: &Installation, user: Id) -> ApiResult<Vec<poly
     for (row, role) in accounts::memberships(&install.accounts, user).await? {
         let Some(state) = install.by_id(row.id) else { continue };
         let space = crate::space::space(&state.db).await?;
-        let unread = crate::reads::states(&state.db, user).await?.iter().any(ReadState::is_unread);
+        let unread = crate::reads::states(&state.db, user).await?.any_unread();
         entries.push(polybius_protocol::WorkspaceEntry {
             id: row.id,
             slug: row.slug,
@@ -476,7 +452,7 @@ pub(crate) mod tests {
     use axum::body::Body;
     use polybius_protocol::{Role, User};
 
-    /// An installation in the new layout with two workspaces: `first` (Ada, its head and the admin, and Bo) and `second`
+    /// An installation with two workspaces: `first` (Ada, its head and the admin, and Bo) and `second`
     /// (made by Ada, its head; Cy signed up with an invite to it), with #lab in the second (Ada, Cy) holding a message
     /// and a file. Each person has a session (`token-<username>`).
     pub(crate) struct Two {
@@ -500,7 +476,7 @@ pub(crate) mod tests {
     pub(crate) async fn two(name: &str) -> Two {
         let root = std::env::temp_dir().join(format!("polybius-two-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let layout = crate::layout::Layout::v2(root.join("home"), root.join("data"), "first", "claude", None);
+        let layout = crate::layout::Layout::new(root.join("home"), root.join("data"), "first", "claude");
         let first = crate::open_workspace(layout).await.unwrap();
         let install = first.install.clone();
         first
@@ -508,8 +484,8 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0);
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (kind, name, display_name, created_by, created_at)
                  VALUES ('channel', 'general', 'General', 1, 0);
@@ -522,13 +498,13 @@ pub(crate) mod tests {
         let users = crate::auth::all_users(&first.db).await.unwrap();
         let (ada, bo) = (users[0].clone(), users[1].clone());
         let second = create(&install, Some(&ada), "second", "Second").await.unwrap();
-        // Cy signs up with an invite to the second workspace (through the first's router, as an old page would).
+        // Cy signs up with an invite to the second workspace (through the first's router, as a page that names no
+        // workspace does).
         let invite = crate::auth::create_invite(&second, Some(ada.id)).await.unwrap();
         let mut form = polybius_protocol::SignUp {
             invite: invite.token,
             username: "cy".into(),
             display_name: "Cy".into(),
-            password: String::new(),
             commit_name: String::new(),
             commit_email: String::new(),
             sign_commits: false,

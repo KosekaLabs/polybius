@@ -283,7 +283,9 @@ fn with_waiting(words: &[String], input: &str) -> String {
 /// the next input it receives anyway (a notice, a look, a note), so no turn begins for it alone. A session that closes
 /// before then is never told: the next one begins with what changed. Answers how many sessions it reaches.
 pub(super) async fn tell_all(text: &str) -> usize {
-    tell_among(|_| true, text).await
+    // (None in the tests: they run at once in one process, each a server of its own, so the sessions live there are
+    // other tests' too, which what one test changes is not for. They tell through `tell_among`.)
+    tell_among(|_| !cfg!(test), text).await
 }
 
 /// `tell_all`, among the places `among` takes.
@@ -358,6 +360,11 @@ pub async fn resident_work(
     job: Job,
     again: bool,
 ) -> Result<Option<Done>, String> {
+    let asker = crate::agents::asker_of(state, message).await.map(|a| a.display_name).unwrap_or_default();
+    let what = if again { "Took up again, after a restart" } else { "Took" };
+    let text = format!("{what} message {} from {asker}.", message.id);
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::WORK, &me.display_name, text);
+    crate::logbook::write_in(state, channel, message.thread_root, entry).await;
     match send_in(state, agent, me, channel, message, &job, again).await {
         Ok(None) => {
             // Its job goes to the session's task, which carries it until the session is idle.
@@ -618,12 +625,10 @@ async fn read_in(
 }
 
 /// What a session is given of Polybius's own words (`words`: a scheduled wake-up, a message from another of its
-/// sessions), as a piece of work run once is given them (see `work`): once, where things are in its container now, then
-/// the words, then its subagents' limit and what still runs in the background there (see `bash_gate::still_running`). (`@` written as in a notice, which its tools take as well.)
+/// sessions), as a piece of work run once is given them (see `work`): the words, then its subagents' limit and what still runs in the background there (see `bash_gate::still_running`). (`@` written as in a notice, which its tools take as well.)
 async fn told_input(state: &AppState, me: &User, seat: Seat, words: &str) -> String {
-    let first = super::view::notice(state, &me.username).await.map(|notice| format!("{notice}\n\n")).unwrap_or_default();
     let running = crate::bash_gate::still_running(seat).map(|r| format!("\n\n{r}")).unwrap_or_default();
-    format!("{first}{words}\n\n{}{running}", crate::subagents::told(state, me.id).await).replace('@', "\u{FF20}")
+    format!("{words}\n\n{}{running}", crate::subagents::told(state, me.id).await).replace('@', "\u{FF20}")
 }
 
 /// The agent works on Polybius's own words (`words`, of the kind `kind` as `told` keeps them: a scheduled wake-up, a
@@ -801,7 +806,7 @@ async fn start_with(
     let copies = session_copies(state, me, asker, at.place).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
-        real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel, &copy.name))?;
+        real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel))?;
     }
     // (Its container is made for whom it starts for: it takes the messages of those it would be the same for, see
     // `Fit`.)
@@ -906,8 +911,8 @@ async fn start_with(
     let sockets = state.layout.session_sockets(at);
     let kept = if crate::keeper::enabled() {
         let socket = sockets.join(crate::keeper::SOCKET);
-        let (layout, sender) = (state.layout.clone(), events.clone());
-        let kept = resident::spawn_kept(at, asker.id, &command, harness.protocol(true), layout, sender, limits, &socket).await;
+        let sender = events.clone();
+        let kept = resident::spawn_kept(at, asker.id, &command, harness.protocol(true), sender, limits, &socket).await;
         crate::keeper::note(kept.as_ref().err().map(ToString::to_string).as_deref());
         kept.inspect_err(|problem| tracing::warn!("The agent's session in channel {} has no keeper: {problem}", at.place.0))
             .ok()
@@ -916,7 +921,7 @@ async fn start_with(
     };
     let spawned = match kept {
         Some(()) => Ok(()),
-        None => resident::spawn(at, asker.id, command, harness.protocol(true), state.layout.clone(), events, limits),
+        None => resident::spawn(at, asker.id, command, harness.protocol(true), events, limits),
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
     handle.shared().slot = slot.take();
@@ -955,7 +960,6 @@ async fn start_with(
         return Err("its session did not begin".into());
     }
     crate::jobs::keep(&state.db, at.place, me.id, &id, seen, seen_at).await;
-    super::view::noticed(state).await;
     Ok(Sent::In)
 }
 
@@ -1351,8 +1355,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
             own: kept.own.then_some(at.place),
         });
     }
-    // Its tools and its approvals, opened again where its container reaches them: beside its keeper's socket (a session
-    // kept by a version before seats had its folder named after its place alone).
+    // Its tools and its approvals, opened again where its container reaches them: beside its keeper's socket.
     let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at), Path::to_path_buf);
     let tools = match &record.tools {
         Some(kept) => {
@@ -1431,7 +1434,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
     kept_state.warned = record.warned;
     kept_state.finishing = record.finishing;
     let age = Duration::from_millis(record.age_ms);
-    resident::adopt(at, now.id, harness.protocol(true), state.layout.clone(), events, limits, &record.socket, kept_state, age)
+    resident::adopt(at, now.id, harness.protocol(true), events, limits, &record.socket, kept_state, age)
         .await
         .map_err(|e| format!("its keeper could not be reached: {e}"))?;
     crate::subagents::restore(at, &record.subagents);
@@ -1925,14 +1928,10 @@ impl Task {
         drop(held);
         self.offer().await;
         // An update it asked for once its turn ended starts now, from what just came in (see `updates::after_turn`);
-        // if it cannot, the session hears why with its next input.
+        // if it cannot, the session is woken to hear why.
         if crate::updates::after_turn_pending(self.at) {
             let (state, at) = (self.state.clone(), self.at);
-            tokio::spawn(async move {
-                if let Some(said) = crate::updates::start_after_turn(&state, at, is_error || stopped).await {
-                    keep_waiting(at, vec![said]);
-                }
-            });
+            tokio::spawn(async move { crate::updates::start_after_turn(&state, at, is_error || stopped).await });
         }
         // A turn that failed for want of room (its harness said so, or it failed with its context near full) would fail
         // again in this session, Claude Code's compaction being off: it rolls over, and the next input starts a fresh
@@ -2378,7 +2377,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_session_is_told_at_once_when_at_work_and_else_with_its_next_input() {
-        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        use crate::resident::tests::{QUICK, fake_claude, folder, next};
         let place = Seat::new((93_202, Some(4)), 7);
         let ours = move |at: Place| at == place.place;
         let input = folder("tell-all").join("input.jsonl");
@@ -2391,7 +2390,7 @@ mod tests {
         // An idle session: nothing goes in now, and no turn begins for it.
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
-        resident::spawn_with(place, 7, fake_claude("tell-all"), data(), sender, limits).unwrap();
+        resident::spawn_with(place, 7, fake_claude("tell-all"), sender, limits).unwrap();
         resident::send(place, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert_eq!(tell_among(ours, &changed).await, 1);
@@ -2488,7 +2487,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_turns_free_text_is_posted_to_no_one_and_starts_nothing() {
-        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        use crate::resident::tests::{QUICK, fake_claude, folder, next};
         let (state, root, users) = crate::agent_tools::tests::workspace("session-free-text").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
@@ -2496,7 +2495,7 @@ mod tests {
         let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
         // A live session there, its turn just ended with words written outside a tool call.
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(place, ada.id, fake_claude("free-text"), data(), sender, QUICK).unwrap();
+        resident::spawn_with(place, ada.id, fake_claude("free-text"), sender, QUICK).unwrap();
         resident::send(place, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         let mut task = task_for(&state, agent, ada, &direct, place, true);
@@ -2529,9 +2528,10 @@ mod tests {
         assert!(!crate::speaking::take(place).any());
         task.answered(None, "it broke".into(), true, false).await;
         assert!(!crate::speaking::take(place).any());
-        let said = posted().await;
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
+        // (Said as the place's error bar, never as a message: see `faults`.)
+        assert!(posted().await.is_empty());
+        let fault = crate::faults::showing_at(&state, place.place).expect("its error bar");
+        assert!(fault.text.contains("could not do it just now"), "{fault:?}");
         // Without its tools, its final text is its answer, posted as its own.
         let mut without = task_for(&state, agent, ada, &direct, place, false);
         without.answered(None, "Here it is.".into(), false, false).await;
@@ -2544,7 +2544,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_ping_to_keep_a_session_warm_asks_for_nothing_and_says_nothing() {
-        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        use crate::resident::tests::{QUICK, fake_claude, folder, next};
         let (state, root, users) = crate::agent_tools::tests::workspace("session-warm").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
@@ -2556,7 +2556,7 @@ mod tests {
             ..QUICK
         };
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(place, ada.id, fake_claude("warm-task"), data(), sender, limits).unwrap();
+        resident::spawn_with(place, ada.id, fake_claude("warm-task"), sender, limits).unwrap();
         resident::send(place, "hold").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         let task = task_for(&state, agent, ada, &direct, place, true);
@@ -2616,23 +2616,21 @@ mod tests {
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
         let place = Seat::new((direct.id, None), agent.id);
-        let last = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().pop().unwrap();
-        // At work, it ends on its own (nothing asked it to stop): Polybius says so, and that it carries on in a new
-        // session (started from the agent's own work, which needs it able to work: not here).
+        let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
+        let fault = || crate::faults::showing_at(&state, place.place).map(|f| f.text).unwrap_or_default();
+        // At work, it ends on its own (nothing asked it to stop): it carries on in a new session (started from the
+        // agent's own work, which needs it able to work: not here). In a direct conversation that is not said.
         task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
-        let said = last().await;
-        assert!(said.by_polybius, "{said:?}");
-        assert!(
-            said.body.contains("Claude's session ended on its own while at work: Claude carries on in a new session"),
-            "{said:?}"
-        );
-        // Again within the half hour: its harness keeps stopping, so it is not carried on again, only said.
+        assert!(posted().await.is_empty());
+        // Again within the half hour: its harness keeps stopping, so it is not carried on again, and that it ended
+        // shows as the place's error bar.
         task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
-        assert!(last().await.body.contains("Claude's session ended before it could answer"));
+        assert!(fault().contains("Claude's session ended before it could answer"), "{}", fault());
         // Closed for a reason of Polybius's (stuck, here): never carried on.
         CARRIED_ON.lock().unwrap().clear();
         task_for(&state, agent, ada, &direct, place, true).closed(Some(Why::Silent), None).await;
-        assert!(last().await.body.contains("taken as stuck"));
+        assert!(fault().contains("taken as stuck"), "{}", fault());
+        assert!(posted().await.is_empty(), "never a message");
         assert!(carry_on_once(place), "nothing was carried on there meanwhile");
         CARRIED_ON.lock().unwrap().clear();
         drop(state);
@@ -2641,7 +2639,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_context_notice_never_starts_a_turn_and_the_safety_net_rolls_over() {
-        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        use crate::resident::tests::{QUICK, fake_claude, folder, next};
         let (state, root, users) = crate::agent_tools::tests::workspace("session-context").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
@@ -2649,7 +2647,7 @@ mod tests {
         let place = Seat::new((9420, None), agent.id);
         let (sender, mut events) = mpsc::unbounded_channel();
         let patient = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
-        resident::spawn_with(place, ada.id, fake_claude("context"), data(), sender, patient).unwrap();
+        resident::spawn_with(place, ada.id, fake_claude("context"), sender, patient).unwrap();
         crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5")).await;
         let task = task_for(&state, agent, ada, &direct, place, true);
         // Its notice, measured while no turn runs: nothing goes in, no turn begins; the next input carries it.
@@ -2689,7 +2687,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_that_found_no_room_rolls_over_and_its_request_runs_again_once() {
-        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        use crate::resident::tests::{QUICK, fake_claude, folder, next};
         let (state, root, users) = crate::agent_tools::tests::workspace("session-overflow").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
@@ -2700,7 +2698,7 @@ mod tests {
         crate::jobs::keep(&state.db, place.place, agent.id, "s1", 0, 0).await;
         crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5")).await;
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(place, ada.id, fake_claude("overflow"), data(), sender, QUICK).unwrap();
+        resident::spawn_with(place, ada.id, fake_claude("overflow"), sender, QUICK).unwrap();
         resident::send(place, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         let task = task_for(&state, agent, ada, &direct, place, true);
@@ -2733,8 +2731,8 @@ mod tests {
         crate::rollover::begin(&state, place, "s2", Some("claude-opus-5-5")).await;
         asked(&task, 4001);
         task.answered(None, "Prompt is too long".into(), true, false).await;
-        let said = posted().await;
-        assert!(said.len() == 1 && said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
+        let fault = crate::faults::showing_at(&state, (direct.id, place.place.1)).expect("its error bar");
+        assert!(posted().await.is_empty() && fault.text.contains("could not do it just now"), "{fault:?}");
         assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced), "it rolls over all the same");
         // A turn that failed otherwise with its context near full rolls over too (and is said, as any failure).
         crate::rollover::begin(&state, place, "s3", Some("claude-opus-5-5")).await;
@@ -2835,7 +2833,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_goes_into_a_running_turn_as_a_notice() {
-        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        use crate::resident::tests::{QUICK, fake_claude, folder, next};
         let (state, root, users) = crate::agent_tools::tests::workspace("session-notice").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
@@ -2861,7 +2859,7 @@ mod tests {
         // Sent while a turn runs, it is taken into that turn, which answers once for all.
         let place = Seat::new((9441, None), agent.id);
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(place, ada.id, fake_claude("notice"), data(), sender, QUICK).unwrap();
+        resident::spawn_with(place, ada.id, fake_claude("notice"), sender, QUICK).unwrap();
         resident::send(place, "slow down").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Step(_)) {}
         resident::send(place, &sent).await.unwrap();
@@ -2898,8 +2896,8 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('dee', 'Dee', '!', 'member', 0, 0);
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('dee', 'Dee', 'member', 0, 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
                  SELECT c.id, u.id, 0 FROM users u, channels c WHERE u.username = 'dee' AND c.id IN (1, 3, 4);",
             )

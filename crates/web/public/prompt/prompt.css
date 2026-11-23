@@ -69,10 +69,11 @@
 	--pbx-inset: calc((var(--pbx-line) - 32px) / 2);
 	/* The attach and record buttons side by side, until the box has measured them. */
 	--pbx-tools: calc(64px + var(--pbx-s) / 2);
-	/* The scroll bands keep clear of the corners. */
-	--pbx-band-x: min(var(--pbx-r), calc(var(--pbx-line) / 2));
 
 	position: relative;
+	/* (Its own block: the text's margins, which take back what its padding adds past the edges while it scrolls, never
+	   collapse through the box's.) */
+	display: flow-root;
 	box-sizing: border-box;
 	color: var(--pbx-text);
 	font-family: inherit;
@@ -126,6 +127,18 @@
  * The text.
  * ---------------------------------------------------------------------------------------------------------------- */
 
+/* The text and what is drawn over it (the placeholder, the bands, the caret), in a layer of their own above the glass,
+   as large as the box (so they stand where they would in the box itself). Its `filter` (which changes nothing drawn)
+   makes it a backdrop root: the bands' blur takes in what the layer holds, the box's own text, and never the
+   conversation passing behind the box, which its own gradient blur and the glass already treat. It is its own block
+   too, as the box is, for the text's margins. */
+.pbx-layer {
+	position: relative;
+	z-index: 1;
+	display: flow-root;
+	filter: blur(0);
+}
+
 .pbx .pbx-editor {
 	position: relative;
 	z-index: 1;
@@ -157,10 +170,16 @@
 		"clig" 0;
 }
 
-/* Its text is never masked or faded: at an edge with more text beyond it (`data-more-above`, `data-more-below`), it
-   passes under a gradient blur, the one under the app's header and at the sidebar's ends (the bands, below), over a
-   line and a little more (`--pbx-fade-depth`, prompt.js). (A mask also made WebKit leave parts of a text it was editing
-   unpainted.) */
+/* Its text is never masked or faded, and stays sharp up to the box's edge. While it scrolls (`data-overflows`), the
+   text reaches past the edge, out of the box, by `--pbx-fade-depth` (prompt.js): it goes on there under a gradient
+   blur, the one under the app's header and at the sidebar's ends (the bands, below), growing from nothing at the edge
+   until the text is gone. (A mask also made WebKit leave parts of a text it was editing unpainted.) The text's
+   place on screen stays where it was: the margin takes back what the padding adds. */
+.pbx[data-overflows] .pbx-editor {
+	max-height: calc(var(--pbx-max) + 2 * var(--pbx-fade-depth, 0px));
+	margin-block: calc(-1 * var(--pbx-fade-depth, 0px));
+	padding-block: calc(var(--pbx-s) + var(--pbx-fade-depth, 0px));
+}
 
 .pbx .pbx-editor:focus,
 .pbx .pbx-editor:focus-visible {
@@ -338,6 +357,12 @@
 	opacity: 0.2;
 }
 
+/* Picked (clicked or tapped, or within a selection): its outline shows, and Delete or Backspace takes it away. */
+.pbx-chip[data-sel] {
+	outline: 2px solid var(--pbx-accent);
+	outline-offset: 1px;
+}
+
 .pbx-chip-face {
 	position: relative;
 	display: inline-block;
@@ -392,18 +417,19 @@
 }
 
 /* A picture, as a miniature standing in the line like a picture in a document: as tall on every picture
- * (`--pbx-shot`), with its margins exactly a whole number of the text's lines (four, three on a phone's narrow box), so
- * the text beside it and under it keeps to its lines; and as wide as its own shape makes it: never cut. Only a picture
- * wider than three times its height is shown whole, smaller, within that width. Its name shows in its preview. (The
- * text's line is 1.5 of its size, `--pbx-em`; the margins, 0.45 of it.) */
+ * (`--pbx-shot`), with its margins exactly a whole number of the text's lines (eight, five on a phone's narrow box), so
+ * the text beside it and under it keeps to its lines; as wide as its own shape makes it, at most half the text's width:
+ * never cut (one wider than that shown whole, smaller, within it). Its name shows in its preview. (The text's line is
+ * 1.5 of its size, `--pbx-em`; the margins, 0.45 of it.) A sent message lays it out the same way (Polybius's
+ * `a.file-chip[data-image]`). */
 .pbx {
 	--pbx-em: 1em;
-	--pbx-shot: calc(var(--pbx-em) * (1.5 * 4 - 0.45));
+	--pbx-shot: calc(var(--pbx-em) * (1.5 * 8 - 0.45));
 }
 
 @media (max-width: 640px) {
 	.pbx {
-		--pbx-shot: calc(var(--pbx-em) * (1.5 * 3 - 0.45));
+		--pbx-shot: calc(var(--pbx-em) * (1.5 * 5 - 0.45));
 	}
 }
 
@@ -411,6 +437,7 @@
    it is tall, then under it, never leaving a band of empty lines beside it. */
 .pbx-chip.pbx-shot {
 	float: left;
+	max-width: 50%;
 	height: var(--pbx-shot);
 	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
 	padding: 0;
@@ -425,16 +452,17 @@
 	display: grid;
 	place-items: center;
 	width: auto;
-	min-width: calc(var(--pbx-shot) * 0.75);
+	min-width: calc(var(--pbx-shot) * 0.5);
 	height: 100%;
 	margin: 0;
 	border-radius: 0;
 }
 
-/* (Its height given outright, not as a share of the face's: the width then follows the picture's own shape.) */
+/* (Its height given outright, not as a share of the face's: the width then follows the picture's own shape, within the
+   half of the text's width.) */
 .pbx-shot .pbx-chip-face img {
 	width: auto;
-	max-width: calc(var(--pbx-shot) * 3);
+	max-width: 100%;
 	height: var(--pbx-shot);
 	object-fit: contain;
 }
@@ -453,33 +481,14 @@
 	opacity: 0.55;
 }
 
-/* A file being moved in the text (held, then dragged): a copy of it follows the pointer (`.pbx-ghost`, moved by its
-   transform alone, every frame), while the file itself, faded, stands where it would land, the text flowing around it
-   there live. */
+/* A file being moved in the text (held, then dragged): the file itself stands where it would land, lifted from the
+   page, the text flowing around it there live; no copy of it follows the pointer. */
 .pbx-chip[data-moving] {
-	opacity: 0.35;
+	position: relative;
+	z-index: 2;
+	box-shadow: 0 8px 22px rgb(0 0 0 / 0.22);
 	cursor: grabbing;
-	transition: opacity 0.18s var(--pbx-ease);
-}
-
-.pbx-chip.pbx-ghost {
-	position: absolute;
-	z-index: 4;
-	float: none;
-	margin: 0;
-	box-shadow: 0 10px 24px rgb(0 0 0 / 0.22);
-	opacity: 0.94;
-	pointer-events: none;
-	transform-origin: center;
-	will-change: transform;
-	animation: pbx-ghost-in 0.16s var(--pbx-ease-out);
-}
-
-@keyframes pbx-ghost-in {
-	from {
-		opacity: 0;
-		box-shadow: 0 0 0 rgb(0 0 0 / 0);
-	}
+	transition: box-shadow 0.16s var(--pbx-ease);
 }
 
 .pbx-editor[data-moving] {
@@ -575,8 +584,7 @@
 
 .pbx-voice-play,
 .pbx-voice-speed,
-.pbx-voice-text,
-.pbx-rec-discard {
+.pbx-voice-text {
 	display: grid;
 	flex: none;
 	place-items: center;
@@ -614,8 +622,7 @@
 	mask-image: url("../icons/solar/bold/pause.svg");
 }
 
-.pbx-voice-play:active,
-.pbx-rec-discard:active {
+.pbx-voice-play:active {
 	transform: scale(0.92);
 }
 
@@ -628,8 +635,7 @@
 }
 
 /* Round, as wide as tall. (The transcript's leans into the speed's own room, so the gap between them stays.) */
-.pbx-voice-text,
-.pbx-rec-discard {
+.pbx-voice-text {
 	width: 2.15em;
 	color: var(--pbx-muted);
 }
@@ -638,8 +644,7 @@
 	margin-left: -0.125em;
 }
 
-.pbx-voice-text .pbx-icon,
-.pbx-rec-discard .pbx-icon {
+.pbx-voice-text .pbx-icon {
 	width: 1.25em;
 	height: 1.25em;
 }
@@ -651,8 +656,7 @@
 
 @media (hover: hover) {
 	.pbx-voice-speed:hover,
-	.pbx-voice-text:hover,
-	.pbx-rec-discard:hover {
+	.pbx-voice-text:hover {
 		background-color: var(--pbx-hover);
 		color: var(--pbx-text);
 	}
@@ -702,9 +706,10 @@
 	transform: scaleY(1.15);
 }
 
-/* The voice message being recorded, where it goes in the text, laid out as it will be: on its left, where play will
- * be, a red pill with a dot where play's glyph will be and its time so far where what is left will be; then its sound
- * bars moving, and throw it away. Stopped, it waits for its voice message, still. */
+/* The voice message being recorded, where it goes in the text: the same element as the voice message it will be, as
+ * wide, in the record colour. Where play will be, a red pill with a white dot blinking where play's glyph will be and
+ * its time so far where what is left will be; then its 28 bars, moving, each at its own pace; the speed's room, empty;
+ * and its transcript's button. Stopped, it waits for its voice message, still. */
 .pbx-chip.pbx-rec-chip {
 	background-color: rgb(var(--pbx-record-rgb) / 0.1);
 }
@@ -739,49 +744,24 @@
 	background-color: currentColor;
 }
 
-.pbx-rec-chip .pbx-rec-bars {
-	margin-right: calc(var(--voice-gap) - 0.35em);
+.pbx-rec-clock .pbx-rec-time {
+	color: inherit;
+	font-weight: 500;
 }
 
 .pbx-rec-bars {
-	display: inline-flex;
-	align-items: center;
-	gap: 2.5px;
-	height: 1.3em;
 	color: rgb(var(--pbx-record-rgb));
+	cursor: default;
 }
 
-.pbx-rec-bars > span {
-	width: 3px;
-	height: 100%;
-	border-radius: 9999px;
-	background-color: currentColor;
+.pbx-rec-bars .pbx-voice-line > span {
+	transform-origin: center;
 	animation: pbx-rec-bar 0.9s var(--pbx-ease-soft) infinite alternate;
-}
-
-.pbx-rec-bars > span:nth-child(1) {
-	animation-delay: -0.45s;
-}
-
-.pbx-rec-bars > span:nth-child(2) {
-	animation-delay: -0.15s;
-}
-
-.pbx-rec-bars > span:nth-child(3) {
-	animation-delay: -0.6s;
-}
-
-.pbx-rec-bars > span:nth-child(4) {
-	animation-delay: -0.3s;
-}
-
-.pbx-rec-bars > span:nth-child(5) {
-	animation-delay: -0.75s;
 }
 
 @keyframes pbx-rec-bar {
 	0% {
-		transform: scaleY(0.25);
+		transform: scaleY(0.3);
 	}
 
 	100% {
@@ -789,24 +769,22 @@
 	}
 }
 
-.pbx-rec-clock .pbx-rec-time {
-	color: inherit;
-	font-weight: 500;
+/* (The speed's room: there, as wide, unseen.) */
+/* While it records, its speed shows where it will be, locked: dimmed, and no pointer takes it. */
+.pbx-rec-speed {
+	opacity: 0.4;
+	pointer-events: none;
+	cursor: default;
 }
 
 .pbx-rec-chip[data-finishing] .pbx-rec-dot,
-.pbx-rec-chip[data-finishing] .pbx-rec-bars > span {
+.pbx-rec-chip[data-finishing] .pbx-rec-bars .pbx-voice-line > span {
 	animation: none;
 	opacity: 0.45;
 }
 
-.pbx-rec-chip[data-finishing] .pbx-rec-discard {
-	opacity: 0.4;
-	pointer-events: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
-	.pbx-rec-bars > span {
+	.pbx-rec-bars .pbx-voice-line > span {
 		animation: none;
 	}
 }
@@ -929,45 +907,40 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The bands over the edges of the text, where it goes on beyond them: a blur growing towards the edge (paintRamp, the
- * same stacked layers as blur.js's), never a fade.
+ * The bands just outside the box, above and below it: a blur growing from nothing at the box's edge to its full
+ * strength where the text ends, then waning again (paintRamp, the same stacked layers as blur.js's), never a fade and
+ * never a tint. Always there, as the header's, over the text that goes on past the edge, and over it alone: they are in
+ * the text's layer (`.pbx-layer`), whose backdrop holds nothing of the conversation passing behind. On the bubble, only
+ * while its text scrolls.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx-band {
 	position: absolute;
 	z-index: 2;
-	left: var(--pbx-band-x);
-	right: var(--pbx-band-x);
-	height: var(--pbx-fade-depth, var(--pbx-scroll-blur));
+	left: 0;
+	right: 0;
+	/* As deep again as the text reaches past the edge: the blur wanes again beyond the text's end (paintRamp). */
+	height: calc(2 * var(--pbx-fade-depth, var(--pbx-scroll-blur)));
 	pointer-events: none;
-	/* (Hidden rather than faded: an opacity on the band would leave its layers' blurs nothing to see.) */
+}
+
+/* (Hidden rather than faded: an opacity on the band would leave its layers' blurs nothing to see.) */
+.pbx[data-look="bubble"]:not([data-overflows]) .pbx-band {
 	visibility: hidden;
 }
 
-/* (Inherited, never `visible`: the box's view may be kept hidden, and a band made visible would show over the next.) */
-.pbx[data-more-above] .pbx-band-top,
-.pbx[data-more-below] .pbx-band-bottom {
-	visibility: inherit;
-}
-
 .pbx-band-top {
-	top: 1px;
+	bottom: 100%;
 }
 
 .pbx-band-bottom {
-	bottom: 1px;
+	top: 100%;
 }
 
 .pbx-ramp {
 	position: absolute;
 	inset: 0;
 	pointer-events: none;
-}
-
-.pbx-ramp-tint {
-	background-color: var(--pbx-tint);
-	-webkit-backdrop-filter: saturate(var(--pbx-saturate));
-	backdrop-filter: saturate(var(--pbx-saturate));
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
@@ -1377,13 +1350,12 @@
 	display: none;
 }
 
-/* On the bubble, the bands blur its text alone, with no tint of glass over it: a tint would show as a mist. */
-.pbx[data-look="bubble"] .pbx-ramp-tint {
-	display: none;
-}
-
 .pbx[data-look="bubble"] .pbx-editor {
 	padding: var(--pbx-pad) var(--pbx-end) var(--pbx-pad) var(--pbx-start);
+}
+
+.pbx[data-look="bubble"][data-overflows] .pbx-editor {
+	padding-block: calc(var(--pbx-pad) + var(--pbx-fade-depth, 0px));
 }
 
 .pbx[data-look="bubble"] .pbx-placeholder {

@@ -1192,6 +1192,10 @@ mod tests {
             tests::{caller, workspace},
         };
         let (state, data, users) = workspace("agent-watches").await;
+        // (What goes on is known by its agent and its number, server-wide, and two test workspaces number both alike:
+        // this one's watches are numbered apart from the jobs of the test above.)
+        let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 1000)";
+        state.db.conn().await.execute(apart, ()).await.unwrap();
         let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
         let calls = Calls::default();
         let root = data.join("jail");

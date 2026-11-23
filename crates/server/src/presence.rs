@@ -45,7 +45,7 @@ struct Connection {
     used_at: Timestamp,
 }
 
-/// The device a connection is open on: its record among its person's devices (none for a page too old to say which),
+/// The device a connection is open on: its record among its person's devices (none for a page that named none),
 /// its kind and its name, and the id its browser keeps (several browsers can be one device).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenOn {
@@ -500,7 +500,7 @@ impl Tracker {
             _ => Presence::Idle,
         };
         // Online, the devices used lately; idle, those open (offline, there are none). Each device once: by its record,
-        // or for pages too old to name one, by their kind.
+        // or for pages that named none, by their kind.
         let mut on: Vec<OnDevice> = Vec::new();
         let mut counted: HashSet<(Option<Id>, Option<Device>)> = HashSet::new();
         for open in self.connections.values().filter(|c| c.user == user) {
@@ -530,7 +530,6 @@ impl Tracker {
             activity,
             writing_to: None,
             thinking: work.thinking,
-            tools: work.thinking && work.tool.is_some(),
             // (Between its turns, what its jobs in the background do.)
             tool: if work.thinking { work.tool } else { work.jobs },
             subagents: work.tasks,
@@ -672,7 +671,7 @@ pub(crate) fn at_work_among(
     agents
 }
 
-/// When parties were last online, as stored (in `users.last_seen`, its name from before).
+/// When parties were last online, as stored (in `users.last_seen`).
 async fn stored(db: &Db) -> Vec<(Id, Timestamp)> {
     let conn = db.conn().await;
     let Ok(mut rows) = conn.query("SELECT id, last_seen FROM users WHERE last_seen IS NOT NULL", ()).await else {
@@ -966,7 +965,7 @@ mod tests {
         assert_eq!(tracker.device(10, 3_000), Some((Presence::Online, 2_000)));
         assert_eq!(tracker.device(10, 2_000 + IDLE_AFTER), Some((Presence::Idle, 2_000)));
         tracker.used(1, 5_000);
-        // (A page too old to name its device is no device of record.)
+        // (A page that named no device is no device of record.)
         assert_eq!(tracker.device_uses(), [(10, 5_000)]);
         assert_eq!(tracker.connection_use(1), Some((10, 5_000)));
         assert_eq!(tracker.connection_use(3), None);
@@ -976,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_too_old_to_name_their_device_count_once_by_kind() {
+    fn pages_that_name_no_device_count_once_by_kind() {
         let mut tracker = Tracker::default();
         tracker.connect(1, ADA, Device::Laptop, 0);
         assert!(tracker.connect(2, ADA, Device::Laptop, 0).statuses.is_empty());
@@ -1000,19 +999,9 @@ mod tests {
         assert_eq!(Device::named(Some("phone")), Device::Phone);
         assert_eq!(Device::named(Some("laptop")), Device::Laptop);
         assert_eq!(Device::named(Some("desktop")), Device::Desktop);
-        // An older client says a computer, or nothing; another something unknown: a laptop.
-        assert_eq!(Device::named(Some("computer")), Device::Laptop);
+        // A client that says nothing, or something unknown: a laptop.
         assert_eq!(Device::named(None), Device::Laptop);
         assert_eq!(Device::named(Some("tablet")), Device::Laptop);
-        assert_eq!(serde_json::from_str::<Device>(r#""computer""#).unwrap(), Device::Laptop);
-        // A status from an older server, without devices (or with them as they were told), reads as on none.
-        let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"online"}"#).unwrap();
-        assert!(old.on.is_empty());
-        let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"online","devices":{"phone":true}}"#).unwrap();
-        assert!(old.on.is_empty());
-        // Its words for idle and for when they were last online still read.
-        let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"away","last_seen":5}"#).unwrap();
-        assert_eq!((old.presence, old.last_online), (Presence::Idle, Some(5)));
         let new = serde_json::to_value(PartyStatus { presence: Presence::Idle, ..PartyStatus::default() }).unwrap();
         assert_eq!(new["presence"], "idle");
     }
@@ -1092,13 +1081,12 @@ mod tests {
         let at_work = |thinking, tool, tasks| HashMap::from([(AGENT, AtWork { thinking, tool, tasks, jobs: None })]);
         let changes = tracker.agents(at_work(true, None, 0), 0);
         assert!(changes.statuses[0].shown.thinking);
-        assert!(!changes.statuses[0].shown.tools);
         assert_eq!(changes.statuses[0].shown.tool, None);
         assert_eq!(tracker.agents(at_work(true, None, 0), 1), Changes::default());
-        // A tool use of its own is told as it begins, with its kind (and that one is under way, for older clients)…
+        // A tool use of its own is told as it begins, with its kind…
         let tools = tracker.agents(at_work(true, Some(ToolUse::Reading), 0), 2);
         let shown = &tools.statuses[0].shown;
-        assert!(shown.thinking && shown.tools);
+        assert!(shown.thinking);
         assert_eq!(shown.tool, Some(ToolUse::Reading));
         // …as another kind follows it…
         let executing = tracker.agents(at_work(true, Some(ToolUse::Executing), 0), 3);
@@ -1106,20 +1094,16 @@ mod tests {
         assert_eq!(tracker.agents(at_work(true, Some(ToolUse::Executing), 0), 4), Changes::default());
         // …and as it ends.
         let back = tracker.agents(at_work(true, None, 0), 5);
-        assert!(back.statuses[0].shown.thinking && !back.statuses[0].shown.tools);
+        assert!(back.statuses[0].shown.thinking);
         assert_eq!(back.statuses[0].shown.tool, None);
         // (Never a tool use outside a turn.)
         let tasks = tracker.agents(at_work(false, Some(ToolUse::Editing), 2), 6);
         let shown = &tasks.statuses[0].shown;
-        assert_eq!((shown.thinking, shown.tools, shown.tool, shown.subagents), (false, false, None, 2));
+        assert_eq!((shown.thinking, shown.tool, shown.subagents), (false, None, 2));
         let idle = tracker.agents(HashMap::new(), 7);
         assert_eq!((idle.statuses[0].shown.thinking, idle.statuses[0].shown.subagents), (false, 0));
         assert_eq!(tracker.agents(HashMap::new(), 8), Changes::default());
-        // A status from an older server, which says only that a tool is in use, reads with no kind.
-        let old: PartyStatus =
-            serde_json::from_str(r#"{"user_id":3,"presence":"online","thinking":true,"tools":true}"#).unwrap();
-        assert_eq!((old.tools, old.tool), (true, None));
-        // A kind an older client does not know reads as working.
+        // A kind a page does not know (one open since before an update) reads as working.
         let new = serde_json::to_value(PartyStatus { tool: Some(ToolUse::Delegating), ..PartyStatus::default() }).unwrap();
         assert_eq!(new["tool"], "delegating");
         let unknown: PartyStatus = serde_json::from_str(r#"{"user_id":3,"presence":"online","tool":"juggling"}"#).unwrap();
@@ -1443,11 +1427,11 @@ mod tests {
     async fn last_online_is_stored() {
         let folder = std::env::temp_dir().join(format!("polybius-presence-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let db = Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
+        let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
         {
             let conn = db.conn().await;
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (1, 'cy', 'Cy', '', 0)",
+                "INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'cy', 'Cy', 0)",
                 (),
             )
             .await

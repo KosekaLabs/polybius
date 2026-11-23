@@ -18,7 +18,7 @@ use std::{
 
 use gloo_timers::callback::Timeout;
 use polybius_protocol::{
-    Attachment, AttachmentKind, EditMessage, Id, Message, NewMessage, Thread, Timestamp,
+    Attachment, AttachmentKind, EditMessage, Id, Message, NewMessage, Timestamp,
     marks::{self, Part},
 };
 use serde::{Deserialize, Serialize};
@@ -193,7 +193,7 @@ pub fn notes(store: Store, channel_id: Id) -> View {
         let Some(wanted) = store.note_wanted.get() else { return };
         let ready = match wanted {
             NoteWanted::New => true,
-            NoteWanted::Note(id) => store.messages.with(|all| all.iter().any(|m| m.id == id)),
+            NoteWanted::Note(id) => store.conversation.messages.with(|all| all.iter().any(|m| m.id == id)),
         };
         if !ready {
             return;
@@ -263,7 +263,7 @@ pub fn sidebar_notes(store: Store) -> View {
                 })
                 .collect::<Vec<_>>()
         };
-        if live { store.messages.with(list) } else { fetched.with(list) }
+        if live { store.conversation.messages.with(list) } else { fetched.with(list) }
     });
     let want = move |wanted: NoteWanted| {
         store.note_wanted.set(Some(wanted));
@@ -320,7 +320,7 @@ pub fn sidebar_notes(store: Store) -> View {
 fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy + 'static) -> View {
     let order = create_selector(move || {
         let me = store.me_id();
-        store.messages.with(|all| note_order(all, me))
+        store.conversation.messages.with(|all| note_order(all, me))
     });
     // The note whose menu is open, with its button; and the one just copied (its button shows a check a moment).
     let menu = create_signal(None::<(Id, web_sys::Element)>);
@@ -330,13 +330,13 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
     let more = move || {
         let Some(element) = scroller.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
         let left = element.scroll_height() - element.scroll_top() - element.client_height();
-        if left < NEAR_END_PX && store.more_before.get_untracked() {
+        if left < NEAR_END_PX && store.conversation.more_before.get_untracked() {
             store.load_older();
         }
     };
     create_effect(move || {
         order.track();
-        store.more_before.track();
+        store.conversation.more_before.track();
         // (Once the new cards are laid out.)
         Timeout::new(50, move || {
             if order.is_alive() {
@@ -373,7 +373,7 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
                     view! {}
                 })
                 div(class="notes-grid", role="list", aria-label=tr("Notes")) { (list) }
-                (if store.more_before.get() {
+                (if store.conversation.more_before.get() {
                     view! {
                         div(class="flex justify-center py-1") {
                             button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| store.load_older()) {
@@ -409,7 +409,8 @@ fn card(
     menu: Signal<Option<(Id, web_sys::Element)>>,
     copied: Signal<Option<Id>>,
 ) -> View {
-    let preview = create_selector(move || store.messages.with(|all| all.iter().find(|m| m.id == id).map(Preview::of)));
+    let shown = store.conversation.messages;
+    let preview = create_selector(move || shown.with(|all| all.iter().find(|m| m.id == id).map(Preview::of)));
     let open_it = move |_| crate::ui::cross_fade(move || open.set(Some(Opened::Note(id))));
     let open_menu = move |e: web_sys::MouseEvent| {
         if let Some(button) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
@@ -500,7 +501,7 @@ fn note_menu(
     ];
     let pick = move |action| match action {
         Action::Copy => {
-            let text = store.messages.with_untracked(|all| {
+            let text = store.conversation.messages.with_untracked(|all| {
                 all.iter().find(|m| m.id == id).map(|m| {
                     marks::replace(&m.body, |file| m.attachments.iter().find(|a| a.id == file).map(|a| a.name.clone()))
                 })
@@ -529,7 +530,7 @@ fn note_menu(
             if confirmed {
                 spawn_local(async move {
                     match api::delete::<()>(&format!("/api/messages/{id}")).await {
-                        Ok(()) => store.messages.update(|all| all.retain(|m| m.id != id)),
+                        Ok(()) => store.conversation.messages.update(|all| all.retain(|m| m.id != id)),
                         Err(e) => store.fail(e),
                     }
                 });
@@ -579,13 +580,10 @@ struct Backup {
     id: Option<Id>,
     title: String,
     text: String,
-    #[serde(default)]
     files: Vec<Id>,
     /// Files of the note to delete from it.
-    #[serde(default)]
     removed: Vec<Id>,
     /// When the note last changed on the server as it was being written (none for a new note).
-    #[serde(default)]
     base: Option<Timestamp>,
 }
 
@@ -621,7 +619,7 @@ fn show(store: Store, message: &Message) {
     if store.current.get_untracked() != Some(message.channel_id) || message.thread_root.is_some() {
         return;
     }
-    store.messages.update(|all| match all.iter_mut().find(|m| m.id == message.id) {
+    store.conversation.messages.update(|all| match all.iter_mut().find(|m| m.id == message.id) {
         Some(known) => *known = message.clone(),
         None => {
             all.push(message.clone());
@@ -710,7 +708,7 @@ impl Doc {
             if doc.left.get() && doc.is_blank() {
                 if let Some(id) = doc.id.take() {
                     match api::delete::<()>(&format!("/api/messages/{id}")).await {
-                        Ok(()) => doc.store.messages.update(|all| all.retain(|m| m.id != id)),
+                        Ok(()) => doc.store.conversation.messages.update(|all| all.retain(|m| m.id != id)),
                         Err(e) if e.status == 404 => {}
                         Err(e) => doc.store.fail(e),
                     }
@@ -724,7 +722,7 @@ impl Doc {
     async fn save_once(&self) -> bool {
         // (A file already gone from the note, deleted from another device, is not asked for again.)
         if let Some(id) = self.id.get() {
-            let still = self.store.messages.with_untracked(|all| {
+            let still = self.store.conversation.messages.with_untracked(|all| {
                 all.iter().find(|m| m.id == id).map(|m| m.attachments.iter().map(|a| a.id).collect::<Vec<_>>())
             });
             let still = still.unwrap_or_else(|| self.carried.borrow().clone());
@@ -828,7 +826,7 @@ fn note_files(
 /// note.
 fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Opened>>) -> View {
     let message = match opened {
-        Opened::Note(id) => store.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
+        Opened::Note(id) => store.conversation.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
         Opened::New(_) => None,
     };
     let (title, text) = message.as_ref().map(|m| parse_note(&m.body)).unwrap_or_default();
@@ -966,7 +964,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
     // Its files and voice recordings, as the note's message carries them now.
     let current = create_selector(move || {
         let id = shown_id.get()?;
-        store.messages.with(|all| all.iter().find(|m| m.id == id).cloned())
+        store.conversation.messages.with(|all| all.iter().find(|m| m.id == id).cloned())
     });
     let file_ids =
         create_selector(move || current.with(|m| m.as_ref().map(|m| m.attachments.iter().map(|a| a.id).collect::<Vec<_>>())));
@@ -1038,7 +1036,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                         }
                         // Kept, to become a note of its own once it is in.
                         Err(_) => {
-                            crate::composer::keep_clip(store, key, blob, ms);
+                            crate::composer::keep_clip(store, key, blob, ms, Some(pieces.live_key()));
                             store
                                 .notice
                                 .set(Some(tr("The voice note could not be added. It was kept as a note of its own.").into()));
@@ -1209,11 +1207,15 @@ fn send_backup(store: Store, channel_id: Id) {
             return;
         }
         let into = match backup.id {
-            Some(id) => match api::get::<Thread>(&format!("/api/messages/{id}/thread")).await {
-                Ok(thread) => Some(thread.root),
-                Err(e) if e.status == 404 => None,
-                Err(e) => return store.fail(e),
-            },
+            // (The note itself: the first message of the thread it would begin, and nothing after it.)
+            Some(id) => {
+                let itself = format!("/api/channels/{channel_id}/messages?thread={id}&before={}&limit=1", id + 1);
+                match api::get::<Vec<Message>>(&itself).await {
+                    Ok(found) => found.into_iter().find(|m| m.id == id),
+                    Err(e) if e.status == 404 => None,
+                    Err(e) => return store.fail(e),
+                }
+            }
             None => None,
         };
         // (Of the files deleted from it, those it still carries.)
@@ -1290,7 +1292,7 @@ mod tests {
         assert_eq!(parse_note("# Groceries"), (Some("Groceries".into()), String::new()));
         assert_eq!(parse_note("  # Indented #\nText"), (Some("Indented".into()), "Text".into()));
         assert_eq!(parse_note("# C# notes"), (Some("C# notes".into()), String::new()));
-        // Notes from before have none: their text is all of them.
+        // A note without a title: its text is all of it.
         assert_eq!(parse_note("Milk\nEggs"), (None, "Milk\nEggs".into()));
         assert_eq!(parse_note("## Smaller\nText"), (None, "## Smaller\nText".into()));
         assert_eq!(parse_note("#hashtag"), (None, "#hashtag".into()));
@@ -1398,11 +1400,10 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_from_before_reads_with_its_defaults() {
-        let old: Backup = serde_json::from_str(r#"{"id":null,"title":"T","text":"x"}"#).unwrap();
+    fn a_backup_reads_back_as_it_was_kept() {
         let empty =
             Backup { id: None, title: "T".into(), text: "x".into(), files: Vec::new(), removed: Vec::new(), base: None };
-        assert_eq!(old, empty);
+        assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&empty).unwrap()).unwrap(), empty);
         let kept =
             Backup { id: Some(4), title: String::new(), text: "y".into(), files: vec![7], removed: vec![3], base: Some(99) };
         assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);

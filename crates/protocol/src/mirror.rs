@@ -1,7 +1,11 @@
 //! Publishing a channel's code (`/api/channels/{id}/mirror`): Polybius pushes a filtered copy of a channel's repository
 //! to a public one (a GitHub repository, say), without the team's notes, with private addresses rewritten, only the
-//! branches chosen, over SSH with a deploy key Polybius holds. It is off until an admin turns it on, and the first
-//! publication to a repository needs an admin's explicit confirmation after a dry run.
+//! branches chosen, over SSH with a key Polybius holds. It is off until a head of the workspace (or an admin) turns it
+//! on, and the first publication to a repository needs their explicit confirmation after a dry run.
+//!
+//! A workspace may have a base (`/api/mirror`, its heads): the address its channels' repositories are under on a git
+//! host (`git@example.com:acme/`), and a key of its own for them. A channel with no address of its own then goes to
+//! the base followed by its name (`derived_remote`).
 //!
 //! The patterns are written as a `.gitignore`'s are: a pattern without a `/` (but at its end) matches a file or a
 //! folder of that name at any depth (`Log.md`, `*.excalidraw`); one with a `/` inside is from the repository's top
@@ -28,7 +32,8 @@ pub const INTERNAL_FILE: &str = ".internal";
 /// pattern alone, files not searched for secrets (test data, bundles of other projects' code); `text: pattern`, files
 /// that may hold that text though it must not go out elsewhere (a word the heads listed, an internal address or host),
 /// whatever its case (the text may be a pattern, as a rewrite's address is: `ada@*`). The rules of the branches published, at their tips, apply to everything a publication sends; the
-/// file itself is never published. Until an admin publishes by hand once after it changed, nothing goes out by itself.
+/// file itself is never published. Until a head or an admin publishes by hand once after it changed, nothing goes out
+/// by itself.
 pub const EXEMPT_FILE: &str = ".mirror-exempt";
 
 /// An address rewrite's target meaning: the address GitHub gives the person whose address it is, if they linked their
@@ -67,11 +72,19 @@ pub struct Replacement {
     pub regex: bool,
 }
 
+/// Where a channel named `channel` (its short name, which never changes: `website-redesign`) is published when it has
+/// no address of its own and the workspace's base is `base` (which ends where a repository's name starts, in `/` or
+/// `:`): the base, the channel's name, `.git`. `git@example.com:acme/` and `site` give `git@example.com:acme/site.git`.
+pub fn derived_remote(base: &str, channel: &str) -> String {
+    format!("{base}{channel}.git")
+}
+
 /// How a channel's code is published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorSettings {
     /// Where it goes: a git address over SSH (`git@github.com:Org/repo.git`, `ssh://git@host/repo.git`), or a folder on
-    /// the server. Empty: nowhere yet.
+    /// the server. Empty: no address of its own (under the workspace's base if it has one, see `derived_remote`; else
+    /// nowhere yet).
     #[serde(default)]
     pub remote: String,
     /// The branches published, by name or pattern (`dev`, `v[0-9]*`).
@@ -91,14 +104,15 @@ pub struct MirrorSettings {
     /// a message, whatever its case, as a whole word.
     #[serde(default)]
     pub words: Vec<String>,
-    /// Files the scan does not search for secrets, as patterns (test data made to look like keys or tokens). An admin
-    /// sets them.
+    /// Files the scan does not search for secrets, as patterns (test data made to look like keys or tokens). A head or
+    /// an admin sets them.
     #[serde(default)]
     pub allow: Vec<String>,
-    /// The remote's host key, as a `known_hosts` line, for a host other than GitHub (whose key Polybius knows).
+    /// The remote's host key, as a `known_hosts` line, for a host other than GitHub (whose key Polybius knows). A
+    /// channel published under the workspace's base trusts the base's host key too.
     #[serde(default)]
     pub host_key: String,
-    /// Whether it is published: off until an admin turns it on.
+    /// Whether it is published: off until a head or an admin turns it on.
     #[serde(default)]
     pub on: bool,
 }
@@ -134,20 +148,38 @@ pub struct Mirror {
     pub settings: MirrorSettings,
     /// What the settings are by default, to go back to.
     pub defaults: MirrorSettings,
-    /// The deploy key's public half, to add to the repository with write access (admins only; none until made).
+    /// Where it goes while the channel has no address of its own: under the workspace's base (see `derived_remote`).
+    /// None if the workspace has no base.
+    #[serde(default)]
+    pub default_remote: Option<String>,
+    /// The channel's deploy key's public half, to add to the repository with write access (none until made).
     pub public_key: Option<String>,
+    /// The workspace's key's public half, when this publication pushes with it instead of the channel's deploy key:
+    /// the channel has no address of its own, the workspace has a base, and a key.
+    #[serde(default)]
+    pub workspace_key: Option<String>,
     /// Where it was last published, if ever.
     pub published: Option<Published>,
     pub last: Option<MirrorRun>,
     /// Whether the one asking may change the settings (a head).
     pub may_set: bool,
     /// Whether they may turn it on or off, set what the scan lets through, make the key and publish for the first time
-    /// (an admin).
+    /// (a head, or an admin).
     pub may_allow: bool,
 }
 
-/// What `PATCH /api/channels/{id}/mirror` takes: what changes. `on`, `allow` and `host_key` take an admin. Changing
-/// the remote while it is on turns it off.
+impl Mirror {
+    /// Where it goes now: the channel's own address, else under the workspace's base; empty: nowhere yet.
+    pub fn destination(&self) -> &str {
+        match self.settings.remote.as_str() {
+            "" => self.default_remote.as_deref().unwrap_or_default(),
+            own => own,
+        }
+    }
+}
+
+/// What `PATCH /api/channels/{id}/mirror` takes: what changes. `on`, `allow` and `host_key` take a head or an admin,
+/// the rest a head. Changing the remote turns it off (an empty one: back under the workspace's base).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditMirror {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,7 +252,7 @@ pub struct Finding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorPlan {
     pub remote: String,
-    /// Whether it would be the first publication to this repository (an admin confirms it, with `commits`).
+    /// Whether it would be the first publication to this repository (a head or an admin confirms it, with `commits`).
     pub first: bool,
     pub branches: Vec<PlannedBranch>,
     /// How many commits would go out, all branches together.
@@ -236,15 +268,98 @@ pub struct MirrorPlan {
     /// What the branches' `.mirror-exempt` lets through the scan, one rule each as written there (see `EXEMPT_FILE`).
     #[serde(default)]
     pub exempt: Vec<String>,
-    /// Whether that changed since an admin last published: nothing goes out by itself until an admin publishes by hand.
+    /// Whether that changed since it was last published by hand: nothing goes out by itself until a head or an admin
+    /// publishes by hand.
     #[serde(default)]
     pub exempt_new: bool,
 }
 
 /// What `POST /api/channels/{id}/mirror/publish` takes: for the first publication to a repository, how many commits the
-/// admin confirms go out (as the dry run said); refused if that changed since.
+/// one publishing confirms go out (as the dry run said); refused if that changed since.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishMirror {
     #[serde(default)]
     pub commits: Option<u64>,
+}
+
+/// What `GET /api/mirror` answers (the workspace's heads): where the workspace's channels are published unless a
+/// channel says otherwise, and the key they push with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorBase {
+    /// The address the channels' repositories are under on the workspace's git host (`git@example.com:acme/`,
+    /// `ssh://git@example.com/acme/`), ending where a repository's name starts. Empty: none, each channel names its own
+    /// repository.
+    #[serde(default)]
+    pub base: String,
+    /// The base's host key, as `known_hosts` lines, for a host other than GitHub (whose key Polybius knows): every
+    /// channel published under the base trusts it.
+    #[serde(default)]
+    pub host_key: String,
+    /// The workspace's key's public half, for an account on the host that may write to the repositories (none until
+    /// made). The channels published under the base push with it; without one, each with its own deploy key.
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// The channels published under the base now (no address of their own, turned on): changing the base turns each
+    /// off, until it is turned on and its first publication to the new repository confirmed.
+    #[serde(default)]
+    pub channels: Vec<Id>,
+}
+
+/// What `PATCH /api/mirror` takes: what changes (an empty base: none).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditMirrorBase {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_channel_without_an_address_goes_under_the_base() {
+        assert_eq!(derived_remote("git@example.com:acme/", "site"), "git@example.com:acme/site.git");
+        assert_eq!(
+            derived_remote("ssh://git@example.com/acme/", "website-redesign"),
+            "ssh://git@example.com/acme/website-redesign.git"
+        );
+        let settings = MirrorSettings {
+            remote: String::new(),
+            branches: Vec::new(),
+            exclude: Vec::new(),
+            rewrites: Vec::new(),
+            fallback: String::new(),
+            replacements: Vec::new(),
+            words: Vec::new(),
+            allow: Vec::new(),
+            host_key: String::new(),
+            on: false,
+        };
+        let mut mirror = Mirror {
+            channel_id: 1,
+            settings: settings.clone(),
+            defaults: settings,
+            default_remote: None,
+            public_key: None,
+            workspace_key: None,
+            published: None,
+            last: None,
+            may_set: true,
+            may_allow: true,
+        };
+        assert_eq!(mirror.destination(), "", "nowhere yet");
+        mirror.default_remote = Some("git@example.com:acme/site.git".into());
+        assert_eq!(mirror.destination(), "git@example.com:acme/site.git");
+        // Its own address comes first.
+        mirror.settings.remote = "git@example.com:elsewhere/site.git".into();
+        assert_eq!(mirror.destination(), "git@example.com:elsewhere/site.git");
+        // What a server from before the base sends still reads.
+        let sent = serde_json::to_value(&mirror).unwrap();
+        let mut older = sent.clone();
+        older.as_object_mut().unwrap().remove("default_remote");
+        older.as_object_mut().unwrap().remove("workspace_key");
+        assert_eq!(serde_json::from_value::<Mirror>(older).unwrap().default_remote, None);
+    }
 }

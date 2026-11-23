@@ -1,5 +1,5 @@
 //! The settings: one's profile (picture, name, username, GitHub account), how the commits made for one are made
-//! (`commits.rs`), password, the appearance on this device (theme, mode, top of the screen), the keyboard on a phone
+//! (`commits.rs`), passkeys, the appearance on this device (theme, mode, top of the screen), the keyboard on a phone
 //! (`keyboard.rs`), one's devices (`devices.rs`), the workspace (for its heads: its name, invites, its agents and people,
 //! its archived channels, the agent), and signing out. The server's own settings (Polybius's updates, who is an admin,
 //! its backups, its build folders, its address…) are made here too (`server_section`) but shown in the Server view, for
@@ -492,7 +492,7 @@ fn notifications_card(store: Store) -> View {
             },
         })
         p(class="hint") {
-            (tr("A direct message, a mention, or a reply in a thread you took part in reaches your devices when Polybius is not open in front of you."))
+            (tr("Every message of a direct conversation, and any message that mentions you in a channel, reaches your devices when Polybius is not open in front of you."))
         }
     };
     card(tr("Notifications"), "", content)
@@ -1343,7 +1343,7 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-pub(crate) const SERVER_ACTS: [Act; 11] = [
+pub(crate) const SERVER_ACTS: [Act; 12] = [
     Act::Update,
     Act::CreateWorkspace,
     Act::ManageProviders,
@@ -1355,6 +1355,7 @@ pub(crate) const SERVER_ACTS: [Act; 11] = [
     Act::SetTranscription,
     Act::SetAddress,
     Act::GiveAgentServerAccess,
+    Act::UseTerminal,
 ];
 
 /// The server's part of the settings, its title over the cards one may use (`powers`: whether one may do each of
@@ -1380,6 +1381,7 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),
         shown(may(Act::SetAddress), &|| address_card(store)),
         shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
+        shown(may(Act::UseTerminal), &|| crate::error_log::error_log_card(store)),
     ];
     view! { (cards) }
 }
@@ -1435,7 +1437,7 @@ pub fn Settings() -> View {
     let keyboard = crate::keyboard::keyboard_card();
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
-    let password_card = crate::passkeys::passkeys_card(store);
+    let passkeys_card = crate::passkeys::passkeys_card(store);
     let shown = |on: bool, card: &dyn Fn() -> View| {
         if on {
             card()
@@ -1453,6 +1455,7 @@ pub fn Settings() -> View {
     let space = view! {
         (workspace_title)
         (shown(may(Act::EditWorkspace), &|| space_card(store)))
+        (shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)))
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
         (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
@@ -1487,7 +1490,7 @@ pub fn Settings() -> View {
                     (keyboard)
                     (devices)
                     (notifications)
-                    (password_card)
+                    (passkeys_card)
                     (space)
                     section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
                         div {

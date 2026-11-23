@@ -36,6 +36,7 @@ use crate::{
     attachments::Recorder,
     i18n::{tr, trf},
     store::{Draft, DraftFile, DraftKey, Store, Upload},
+    ui::icon,
 };
 
 /// Where a file sits in the text.
@@ -138,6 +139,7 @@ impl FileRef {
                 mime: self.mime.clone(),
                 size: self.size,
                 voice_ms: self.voice_ms,
+                live: None,
             }),
         }
     }
@@ -414,7 +416,7 @@ async fn upload_retrying(
     let mut delay = 1_000;
     let mut tries = 0;
     loop {
-        let result = api::upload(blob, &upload.name, upload.voice_ms, None).await;
+        let result = api::upload(blob, &upload.name, upload.voice_ms, upload.live.as_deref()).await;
         tries += 1;
         match result {
             Err(e) if matches!(e.status, 0 | 502 | 503 | 504) && (tries < 3 || !store.online.get_untracked()) => {
@@ -564,11 +566,11 @@ pub fn transcript_corrected(store: Store, key: DraftKey, attachment: &Attachment
 }
 
 /// Keeps a voice recording in a place's draft, as a file uploading into it (sent with the message, as a voice message).
-pub fn keep_clip(store: Store, key: DraftKey, blob: web_sys::Blob, ms: i64) {
+pub fn keep_clip(store: Store, key: DraftKey, blob: web_sys::Blob, ms: i64, live: Option<String>) {
     let mime = blob.type_();
     #[allow(clippy::cast_possible_truncation)]
     let size = blob.size() as i64;
-    let upload = Upload { key: new_key(), name: voice_name(&mime).to_owned(), mime, size, voice_ms: Some(ms) };
+    let upload = Upload { key: new_key(), name: voice_name(&mime).to_owned(), mime, size, voice_ms: Some(ms), live };
     upload_into(store, key, upload, blob, true);
 }
 
@@ -642,7 +644,7 @@ pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
                     restore(store, left.key, content_of(with));
                 }
                 if let Some(blob) = left.blob {
-                    keep_clip(store, left.key, blob, left.ms);
+                    keep_clip(store, left.key, blob, left.ms, Some(left.id.to_string()));
                 }
             }
             crate::keep::forget_recording(left.key, left.id);
@@ -810,19 +812,11 @@ fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &J
 async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: String, attachments: Vec<Id>) -> api::ApiResult<()> {
     let form = NewMessage { body, thread_root, attachments, anchor: None };
     let message = api::post::<Message>(&format!("/api/channels/{channel_id}/messages"), &form).await?;
-    // The live event brings it too; showing it now covers a live connection that is down.
-    if thread_root.is_none() && store.current.get_untracked() == Some(channel_id) {
-        store.messages.update(|list| {
+    // The live event brings it too; showing it now, in the pane of its place, covers a live connection that is down.
+    for pane in store.showing(&message) {
+        pane.messages.update(|list| {
             if !list.iter().any(|m| m.id == message.id) {
-                list.push(message);
-            }
-        });
-    } else if let Some(root) = thread_root {
-        store.thread.update(|t| {
-            if let Some(t) = t.as_mut().filter(|t| t.root.id == root)
-                && !t.replies.iter().any(|m| m.id == message.id)
-            {
-                t.replies.push(message);
+                list.push(message.clone());
             }
         });
     }
@@ -848,7 +842,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let upload = move |file: web_sys::File| {
         #[allow(clippy::cast_possible_truncation)]
         let attach = move |blob: web_sys::Blob, name: String, mime: String| {
-            let upload = Upload { key: new_key(), name, mime, size: blob.size() as i64, voice_ms: None };
+            let upload = Upload { key: new_key(), name, mime, size: blob.size() as i64, voice_ms: None, live: None };
             upload_into(store, key, upload, blob, true);
         };
         // A picture not every browser shows (a HEIC from an iPhone) is made into one that every browser shows first.
@@ -926,7 +920,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
         recorder.start(store, key, move |blob, ms, send, pieces| {
             if !send {
-                keep_clip(store, key, blob, ms);
+                keep_clip(store, key, blob, ms, Some(pieces.live_key()));
                 pieces.forget();
                 return;
             }
@@ -951,7 +945,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     }
                     Err(e) => {
                         restore(store, key, written);
-                        keep_clip(store, key, blob, ms);
+                        keep_clip(store, key, blob, ms, Some(pieces.live_key()));
                         if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                     }
                 }
@@ -1150,8 +1144,37 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
+    // While a voice message records here, what is heard of it so far shows in its transcript's menu, growing as its
+    // parts are transcribed on the server (`/api/voice/live/{key}`, asked every two seconds).
+    create_effect(move || {
+        let Some(live) = recorder.live_key_in(key) else { return };
+        spawn_local(async move {
+            #[derive(Deserialize)]
+            struct Heard {
+                text: String,
+            }
+            let mut said = String::new();
+            loop {
+                TimeoutFuture::new(2_000).await;
+                if !handle.is_alive() || recorder.live_key_in_untracked(key).as_deref() != Some(live.as_str()) {
+                    return;
+                }
+                let Ok(heard) = api::get::<Heard>(&format!("/api/voice/live/{live}")).await else { continue };
+                if heard.text == said || !handle.is_alive() {
+                    continue;
+                }
+                said = heard.text;
+                if let Some(prompt) = handle.get_clone_untracked() {
+                    call(&prompt, "setRecordingTranscript", &[JsValue::from_str(&said)]);
+                }
+            }
+        });
+    });
+
     // What the others are doing here, when their drafts do not show.
     let here = crate::parties::here(store, channel_id, thread_root);
+    // What went wrong here, if anything: a bar over the box, never a message.
+    let fault = fault_bar(store, key);
 
     // No picture, name or role: one knows who is writing.
 
@@ -1161,6 +1184,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             data-size-var="--composer-height",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
+                (fault)
                 (here)
                 div(class="draft-bubble px-1 pt-1") {
                     // (A voice message being recorded shows in the message box, where the caret was: its time and
@@ -1173,6 +1197,38 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 }
             }
         }
+    }
+}
+
+/// What went wrong in the place `key` (an agent's work that failed there, said by Polybius: `faults` on the server), as
+/// a bar over its message box with its time, until it is closed (for everyone there) or the agent answers there again.
+/// (Over the box's blur past its top edge, as the line saying who is writing.)
+fn fault_bar(store: Store, key: DraftKey) -> View {
+    let fault = create_selector(move || {
+        store.faults.with(|f| f.iter().find(|f| (f.channel_id, f.thread_root) == key).cloned())
+    });
+    view! {
+        (match fault.get_clone() {
+            Some(fault) => {
+                let said = crate::i18n::notice(&fault.notice);
+                let at = crate::time::clock(fault.at);
+                view! {
+                    div(class="fault-bar spawn relative z-[3] mb-1/2", role="alert") {
+                        (icon("danger-triangle", "h-4 w-4 shrink-0"))
+                        span(class="min-w-0 flex-1") { (said) }
+                        span(class="fault-time") { (at) }
+                        button(
+                            r#type="button",
+                            class="btn btn-icon btn-small fault-close",
+                            aria-label=tr("Close"),
+                            title=tr("Close"),
+                            on:click=move |_| store.close_fault(key),
+                        ) { (icon("close-circle", "h-4 w-4")) }
+                    }
+                }
+            }
+            None => view! {},
+        })
     }
 }
 

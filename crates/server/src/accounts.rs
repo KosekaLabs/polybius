@@ -9,10 +9,8 @@
 //! that workspace) and the server's grants. Nothing writes those copies but this module (`mirror`), from here.
 //!
 //! Its schema is its own list of migrations (`ACCOUNT_MIGRATIONS`), like a workspace's. It lives beside the workspaces:
-//! `~/polybius/accounts.db` in the new layout, beside the database in the legacy one (both the data folder's
-//! `accounts.db`). An installation from before it is adopted at its first start (`adopt`): the workspace there becomes
-//! the installation's first (its ids from 0), every party keeps their id, and everything above comes over from its
-//! database, which keeps its own copy for a version rolled back to.
+//! the data folder's `accounts.db` (`~/polybius/accounts.db`). At its first start, the workspace it opens with becomes
+//! the installation's first (its ids from 0: see `first_workspace`).
 //!
 //! A workspace's own ids (channels, messages, files, pull requests, memories…) are unique across the installation:
 //! workspace number `n` gives them from `(n - 1) · 2^40` (`ID_SPAN`), so an id from one never names anything in
@@ -32,16 +30,11 @@ pub const FILE: &str = "accounts.db";
 /// How many ids each workspace has for its own (`2^40`): workspace `n` starts at `(n - 1) · ID_SPAN`.
 pub const ID_SPAN: i64 = 1 << 40;
 
-/// The setting that says the installation adopted the workspace it found (written with the adoption, in one
-/// transaction: an installation without it adopts again).
-const ADOPTED: &str = "adopted";
-
 /// Makes one, for each person, of the phones kept twice from before devices were matched by their signature: those of
 /// one kind (a phone) and one name (`iPhone`, as their pages guessed it, or a name the person gave each). The oldest
 /// stays, with its name and kind; it takes the others' browsers, the last time any was used, and the theme of the one
 /// used last; the others go. (The time connected is kept by kind of device, not by device: it stays as it is.) Each
-/// device's own id is noted among its browsers first. Run by migration 3, and again once a workspace's devices are
-/// adopted.
+/// device's own id is noted among its browsers first. Run by migration 3.
 macro_rules! phone_twins_made_one {
     () => {
         "
@@ -232,34 +225,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         used_at INTEGER
     );
     ",
+    // 5: nobody signs in with a password (each account has its passkeys: migration 4), so the hash kept of one goes.
+    "
+    ALTER TABLE users DROP COLUMN password_hash;
+    ",
 ];
-
-/// The installation's settings, as a workspace's database kept them before (copied at the adoption): its port, its
-/// updates, its backups, its builds, its push key, the invite printed at its start, the agents' conduct.
-pub const INSTALLATION_SETTINGS: &[&str] = &[
-    "port",
-    "tailscale_port",
-    "update_source",
-    "update_follows",
-    "update_announce",
-    "deploy_channel",
-    "deploy_branch",
-    "backup_folder",
-    "backup_keep",
-    "backup_folder_layout",
-    "builds_on",
-    "builds_unused_days",
-    "builds_limit_gb",
-    "builds_last",
-    "push_key_made",
-    "startup_invite",
-    "agent_conduct",
-    "agent_conduct_text",
-];
-
-/// Each person's own settings, as a workspace's database kept them before (`<prefix><id>`): their language, how their
-/// commits are made.
-pub const PERSONAL_SETTINGS: &[&str] = &["language:", "commit_name:", "commit_email:", "sign_commits:", "agents_commit:"];
 
 /// The powers over the server, kept here.
 pub const SERVER_POWERS: &[&str] = &[crate::access::ADMIN, crate::access::UPDATE];
@@ -270,7 +240,7 @@ pub struct WorkspaceRow {
     pub id: Id,
     pub slug: String,
     pub name: String,
-    /// Its folder in the data folder's `workspaces/` (the new layout); empty for the legacy data folder.
+    /// Its folder in the data folder's `workspaces/`.
     pub folder: String,
     /// The first of its own ids.
     pub id_base: Id,
@@ -291,7 +261,8 @@ fn workspace_from(row: &turso::Row) -> turso::Result<WorkspaceRow> {
 }
 
 /// Opens the installation's accounts for the workspace laid out as `layout`, whose database `workspace` is open: made
-/// and migrated, the workspace adopted if it was not yet (see `adopt`). Answers them, and that workspace's row.
+/// and migrated, that workspace made their first if they have none yet (see `first_workspace`). Answers them, and that
+/// workspace's row.
 pub async fn open(layout: &Layout, workspace: &Db) -> mabe::Result<(Db, WorkspaceRow)> {
     use mabe::Context;
     let path = layout.accounts();
@@ -299,8 +270,8 @@ pub async fn open(layout: &Layout, workspace: &Db) -> mabe::Result<(Db, Workspac
         std::fs::create_dir_all(parent).context("Could not make the data folder.")?;
     }
     let accounts = Db::open_with(&path.to_string_lossy(), ACCOUNT_MIGRATIONS).await?;
-    if crate::db::setting(&accounts, ADOPTED).await.context("Could not read the accounts.")?.is_none() {
-        adopt(&accounts, workspace, layout).await.context("Could not adopt the workspace into the installation's accounts.")?;
+    if workspaces(&accounts).await.context("Could not read the installation's workspaces.")?.is_empty() {
+        first_workspace(&accounts, workspace, layout).await.context("Could not make the installation's first workspace.")?;
     }
     let found = workspace_for_layout(&accounts, layout).await.context("Could not read the installation's workspaces.")?;
     let Some(row) = found else {
@@ -309,42 +280,9 @@ pub async fn open(layout: &Layout, workspace: &Db) -> mabe::Result<(Db, Workspac
     Ok((accounts, row))
 }
 
-/// The folder name a workspace laid out as `layout` has in the accounts: its folder in `workspaces/`, or none for the
-/// legacy data folder.
-fn folder_of(layout: &Layout) -> String {
-    match layout {
-        Layout::Legacy { .. } => String::new(),
-        Layout::V2 { workspace, .. } => workspace.clone(),
-    }
-}
-
-/// The workspace laid out as `layout`, as the accounts know it: by its folder (the legacy data folder's is the
-/// installation's first workspace, wherever it moved to).
+/// The workspace laid out as `layout`, as the accounts know it: by its folder in `workspaces/`.
 pub async fn workspace_for_layout(accounts: &Db, layout: &Layout) -> ApiResult<Option<WorkspaceRow>> {
-    let folder = folder_of(layout);
-    let all = workspaces(accounts).await?;
-    if let Some(found) = all.iter().find(|w| w.folder == folder) {
-        return Ok(Some(found.clone()));
-    }
-    // (The legacy data folder is always the installation's first workspace, the one adopted: back in it after it moved,
-    // by `polybius layout undo` or a restore, its folder is noted as none again, or the server could not start.)
-    if folder.is_empty() {
-        let Some(first) = all.iter().find(|w| w.id_base == 0) else { return Ok(None) };
-        accounts.conn().await.execute("UPDATE workspaces SET folder = '' WHERE id = ?1", [first.id]).await?;
-        return Ok(Some(WorkspaceRow { folder, ..first.clone() }));
-    }
-    // (The first workspace, adopted in the legacy layout, then moved to the new one: its folder is noted now.)
-    if let Some(first) = all.iter().find(|w| w.folder.is_empty()) {
-        if !folder.is_empty() {
-            accounts
-                .conn()
-                .await
-                .execute("UPDATE workspaces SET folder = ?1 WHERE id = ?2", (folder.as_str(), first.id))
-                .await?;
-        }
-        return Ok(Some(WorkspaceRow { folder, ..first.clone() }));
-    }
-    Ok(None)
+    Ok(workspaces(accounts).await?.into_iter().find(|w| w.folder == layout.workspace()))
 }
 
 /// Every workspace of the installation, the first first.
@@ -388,171 +326,21 @@ pub fn role_of(id: &str) -> Role {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The adoption.
-
-/// The first workspace's slug, for the workspace laid out as `layout` whose database is `db`: its folder's name in the
-/// new layout; in the legacy one its name's (`atlas` for "Atlas"), else `main`.
-async fn first_slug(db: &Db, layout: &Layout) -> ApiResult<String> {
-    if let Layout::V2 { workspace, .. } = layout {
-        return Ok(workspace.clone());
-    }
-    let named = crate::db::setting(db, "space_name")
-        .await?
-        .or_else(|| std::env::var("POLYBIUS_WORKSPACE_NAME").or_else(|_| std::env::var("POLYBIUS_SPACE_NAME")).ok());
-    Ok(named.and_then(|n| crate::layout::folder_slug(&n)).unwrap_or_else(|| "main".to_owned()))
-}
-
-/// Adopts the workspace laid out as `layout`, its database `db`, into the installation's new accounts, in one
-/// transaction: it becomes the installation's first workspace (its ids from 0), and from its database come every
-/// party (each keeping their id; a person's role there, an agent bound to it), the powers over the server, the
-/// invites still open, the sessions, the devices, the notification subscriptions, each person's own settings and the
-/// installation's settings. The workspace's database keeps all of it (for a version rolled back to), unread from now
-/// on but for its copy of the parties and the grants (`mirror`).
-pub async fn adopt(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<()> {
-    let slug = first_slug(db, layout).await?;
+/// Makes the workspace laid out as `layout`, its database `db`, the first of an installation that has none yet: its
+/// slug its folder's name, its name the workspace's own, its ids from 0.
+async fn first_workspace(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<()> {
+    let slug = layout.workspace();
     let name = crate::space::space(db).await?.name;
-    let folder = folder_of(layout);
-    let created = now();
-    // What the workspace keeps, read first (one database's lock at a time).
-    let users = read_rows(
-        db,
-        "SELECT id, username, display_name, password_hash, is_agent, avatar, github_login, github_id, bio, created_at, role
-         FROM users ORDER BY id",
-        11,
-    )
-    .await?;
-    let grants = read_rows(db, "SELECT user_id, power, granted_by, granted_at FROM grants", 4).await?;
-    let invites = read_rows(
-        db,
-        &format!(
-            "SELECT token_hash, created_by, created_at, expires_at FROM invites WHERE used_by IS NULL AND expires_at > {created}"
-        ),
-        4,
-    )
-    .await?;
-    let sessions = read_rows(
-        db,
-        &format!("SELECT token_hash, user_id, created_at, expires_at FROM sessions WHERE expires_at > {created}"),
-        4,
-    )
-    .await?;
-    let devices = read_rows(
-        db,
-        "SELECT id, user_id, key, name, kind, theme, mode, dark, first_seen, last_active FROM devices ORDER BY id",
-        10,
-    )
-    .await?;
-    let subscriptions = read_rows(db, "SELECT endpoint, user_id, p256dh, auth, created_at FROM push_subscriptions", 5).await?;
-    let settings = read_rows(db, "SELECT key, value FROM settings", 2).await?;
-
-    let conn = accounts.conn().await;
-    conn.execute("BEGIN", ()).await?;
-    let adopted = async {
-        conn.execute(
-            "INSERT INTO workspaces (id, slug, name, folder, id_base, created_by, created_at) VALUES (1, ?1, ?2, ?3, 0, NULL, ?4)",
-            (slug.as_str(), name.as_str(), folder.as_str(), created),
+    accounts
+        .conn()
+        .await
+        .execute(
+            "INSERT INTO workspaces (id, slug, name, folder, id_base, created_by, created_at)
+             VALUES (1, ?1, ?2, ?1, 0, NULL, ?3)",
+            (slug, name.as_str(), now()),
         )
         .await?;
-        for u in &users {
-            let is_agent = u[4].as_integer().copied().unwrap_or(0) != 0;
-            conn.execute(
-                "INSERT OR IGNORE INTO users (id, username, display_name, password_hash, is_agent, workspace_id, avatar,
-                 github_login, github_id, bio, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                turso::params_from_iter([
-                    u[0].clone(),
-                    u[1].clone(),
-                    u[2].clone(),
-                    u[3].clone(),
-                    turso::Value::Integer(i64::from(is_agent)),
-                    if is_agent { turso::Value::Integer(1) } else { turso::Value::Null },
-                    u[5].clone(),
-                    u[6].clone(),
-                    u[7].clone(),
-                    u[8].clone(),
-                    u[9].clone(),
-                ]),
-            )
-            .await?;
-            let role = if is_agent {
-                Role::Agent.id().to_owned()
-            } else if u[10].as_text().is_some_and(|r| r == Role::Head.id()) {
-                Role::Head.id().to_owned()
-            } else {
-                Role::Member.id().to_owned()
-            };
-            conn.execute(
-                "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (1, ?1, ?2, ?3)",
-                turso::params_from_iter([u[0].clone(), turso::Value::Text(role), u[9].clone()]),
-            )
-            .await?;
-        }
-        for g in grants.iter().filter(|g| g[1].as_text().is_some_and(|p| SERVER_POWERS.contains(&p.as_str()))) {
-            conn.execute(
-                "INSERT OR IGNORE INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, ?2, ?3, ?4)",
-                turso::params_from_iter(g.clone()),
-            )
-            .await?;
-        }
-        for i in &invites {
-            conn.execute(
-                "INSERT OR IGNORE INTO invites (token_hash, workspace_id, created_by, created_at, expires_at)
-                 VALUES (?1, 1, ?2, ?3, ?4)",
-                turso::params_from_iter(i.clone()),
-            )
-            .await?;
-        }
-        for s in &sessions {
-            conn.execute(
-                "INSERT OR IGNORE INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-                turso::params_from_iter(s.clone()),
-            )
-            .await?;
-        }
-        for d in &devices {
-            conn.execute(
-                "INSERT OR IGNORE INTO devices (id, user_id, key, name, kind, theme, mode, dark, first_seen, last_active)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                turso::params_from_iter(d.clone()),
-            )
-            .await?;
-        }
-        // (The workspace's phones kept twice, made one as migration 3 did for those already here.)
-        conn.execute_batch(phone_twins_made_one!()).await?;
-        for p in &subscriptions {
-            conn.execute(
-                "INSERT OR IGNORE INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                turso::params_from_iter(p.clone()),
-            )
-            .await?;
-        }
-        for s in &settings {
-            let key = s[0].as_text().cloned().unwrap_or_default();
-            let moves = INSTALLATION_SETTINGS.contains(&key.as_str())
-                || PERSONAL_SETTINGS.iter().any(|prefix| key.strip_prefix(prefix).is_some_and(|id| id.parse::<Id>().is_ok()));
-            if moves {
-                conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", turso::params_from_iter(s.clone()))
-                    .await?;
-            }
-        }
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", (ADOPTED, created.to_string())).await?;
-        Ok::<_, turso::Error>(())
-    }
-    .await;
-    match adopted {
-        Ok(()) => conn.execute("COMMIT", ()).await?,
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Err(e.into());
-        }
-    };
-    drop(conn);
-    tracing::info!(
-        "The installation's accounts adopted the workspace {slug}: {} parties, {} sessions, {} devices.",
-        users.len(),
-        sessions.len(),
-        devices.len()
-    );
+    tracing::info!("The workspace {slug} is the installation's first.");
     Ok(())
 }
 
@@ -579,36 +367,35 @@ pub async fn take_in(state: &crate::AppState) -> ApiResult<()> {
     let (accounts, db, workspace) = (&state.accounts, &state.db, state.workspace.id);
     let users = read_rows(
         db,
-        "SELECT id, username, display_name, password_hash, is_agent, avatar, github_login, github_id, bio, created_at, role
+        "SELECT id, username, display_name, is_agent, avatar, github_login, github_id, bio, created_at, role
          FROM users ORDER BY id",
-        11,
+        10,
     )
     .await?;
     let grants = read_rows(db, "SELECT user_id, power, granted_by, granted_at FROM grants", 4).await?;
     let conn = accounts.conn().await;
     for u in &users {
-        let is_agent = u[4].as_integer().copied().unwrap_or(0) != 0;
+        let is_agent = u[3].as_integer().copied().unwrap_or(0) != 0;
         conn.execute(
-            "INSERT OR IGNORE INTO users (id, username, display_name, password_hash, is_agent, workspace_id, avatar,
-             github_login, github_id, bio, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR IGNORE INTO users (id, username, display_name, is_agent, workspace_id, avatar, github_login,
+             github_id, bio, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             turso::params_from_iter([
                 u[0].clone(),
                 u[1].clone(),
                 u[2].clone(),
-                u[3].clone(),
                 turso::Value::Integer(i64::from(is_agent)),
                 if is_agent { turso::Value::Integer(workspace) } else { turso::Value::Null },
+                u[4].clone(),
                 u[5].clone(),
                 u[6].clone(),
                 u[7].clone(),
                 u[8].clone(),
-                u[9].clone(),
             ]),
         )
         .await?;
         conn.execute(
             "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, ?3, ?4)",
-            turso::params_from_iter([turso::Value::Integer(workspace), u[0].clone(), u[10].clone(), u[9].clone()]),
+            turso::params_from_iter([turso::Value::Integer(workspace), u[0].clone(), u[9].clone(), u[8].clone()]),
         )
         .await?;
     }
@@ -675,8 +462,7 @@ async fn parties(accounts: &Db, workspace: Id, only: Option<Id>) -> ApiResult<Ve
 
 /// Writes into a workspace's database (`db`, the workspace `workspace`) its copy of its parties (all of them, or the one
 /// given) as the accounts keep them: their row in its `users`, with their role there. A party it has not seen yet is
-/// added (with no password: those are the accounts'); one it has keeps what only it keeps (when they were last here,
-/// whether they share their drafts live).
+/// added; one it has keeps what only it keeps (when they were last here, whether they share their drafts live).
 pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: Id, only: Option<Id>) -> ApiResult<()> {
     let parties = parties(accounts, workspace, only).await?;
     let conn = db.conn().await;
@@ -703,8 +489,8 @@ pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: Id, only: Option<
             .await?;
         } else {
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, is_agent, avatar, github_login, github_id,
-                 bio, role, created_at) VALUES (?1, ?2, ?3, '!', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO users (id, username, display_name, is_agent, avatar, github_login, github_id, bio, role,
+                 created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 (
                     p.id,
                     p.username.as_str(),
@@ -724,14 +510,13 @@ pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: Id, only: Option<
     Ok(())
 }
 
-/// Writes into a workspace's database its copy of the powers over the server, as the accounts keep them (and lets go of
-/// the grants to watch the server once made: that is an admin's alone).
+/// Writes into a workspace's database its copy of the powers over the server, as the accounts keep them.
 pub async fn mirror_grants(accounts: &Db, db: &Db) -> ApiResult<()> {
     let grants = read_rows(accounts, "SELECT user_id, power, granted_by, granted_at FROM grants", 4).await?;
     let conn = db.conn().await;
     conn.execute("BEGIN", ()).await?;
     let copied = async {
-        conn.execute("DELETE FROM grants WHERE power IN ('admin', 'update', 'monitor', 'monitor_passed')", ()).await?;
+        conn.execute("DELETE FROM grants WHERE power IN ('admin', 'update')", ()).await?;
         for g in &grants {
             conn.execute(
                 "INSERT OR REPLACE INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, ?2, ?3, ?4)",
@@ -755,20 +540,10 @@ pub async fn mirror_grants(accounts: &Db, db: &Db) -> ApiResult<()> {
 // ---------------------------------------------------------------------------------------------------------------------
 // People and agents.
 
-/// A person's id and password's hash, by their username (agents never sign in).
-pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Option<(Id, String)>> {
+/// A person's id, by their username (an agent is no person).
+pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Option<Id>> {
     let conn = accounts.conn().await;
-    let mut rows = conn.query("SELECT id, password_hash FROM users WHERE username = ?1 AND is_agent = 0", [username]).await?;
-    Ok(match rows.next().await? {
-        Some(row) => Some((row.get(0)?, row.get(1)?)),
-        None => None,
-    })
-}
-
-/// A person's password's hash, by their id.
-pub async fn password_hash(accounts: &Db, user: Id) -> ApiResult<Option<String>> {
-    let conn = accounts.conn().await;
-    let mut rows = conn.query("SELECT password_hash FROM users WHERE id = ?1 AND is_agent = 0", [user]).await?;
+    let mut rows = conn.query("SELECT id FROM users WHERE username = ?1 AND is_agent = 0", [username]).await?;
     Ok(match rows.next().await? {
         Some(row) => Some(row.get(0)?),
         None => None,
@@ -814,7 +589,6 @@ pub struct Change<'a> {
     pub username: Option<&'a str>,
     pub display_name: Option<&'a str>,
     pub bio: Option<&'a str>,
-    pub password_hash: Option<&'a str>,
     /// Their picture's version (`Some(None)`: none).
     pub avatar: Option<Option<i64>>,
     /// Their GitHub account, its login and number (`Some(None)`: unlinked).
@@ -832,9 +606,6 @@ pub async fn change(accounts: &Db, user: Id, change: Change<'_>) -> ApiResult<()
     }
     if let Some(bio) = change.bio {
         conn.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio, user)).await?;
-    }
-    if let Some(hash) = change.password_hash {
-        conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (hash, user)).await?;
     }
     if let Some(avatar) = change.avatar {
         conn.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (avatar, user)).await?;
@@ -864,14 +635,13 @@ pub async fn add_person(
     conn: &turso::Connection,
     username: &str,
     display_name: &str,
-    password_hash: &str,
     workspace: Id,
     role: Role,
     created: i64,
 ) -> turso::Result<Id> {
     conn.execute(
-        "INSERT INTO users (username, display_name, password_hash, is_agent, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
-        (username, display_name, password_hash, created),
+        "INSERT INTO users (username, display_name, is_agent, created_at) VALUES (?1, ?2, 0, ?3)",
+        (username, display_name, created),
     )
     .await?;
     let id = conn.last_insert_rowid();
@@ -922,8 +692,7 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
     let created = now();
     let conn = accounts.conn().await;
     conn.execute(
-        "INSERT INTO users (username, display_name, password_hash, is_agent, workspace_id, created_at)
-         VALUES (?1, ?2, '!', 1, ?3, ?4)",
+        "INSERT INTO users (username, display_name, is_agent, workspace_id, created_at) VALUES (?1, ?2, 1, ?3, ?4)",
         (username, display_name, workspace, created),
     )
     .await?;
@@ -1041,7 +810,7 @@ pub async fn seed_ids(db: &Db, id_base: Id) -> ApiResult<()> {
 
 /// The tables of a workspace's database whose ids show outside it (each `AUTOINCREMENT`, so they follow its
 /// `sqlite_sequence`).
-const ID_TABLES: &[&str] = &["channels", "messages", "attachments", "pull_requests", "memories", "fonts"];
+const ID_TABLES: &[&str] = &["channels", "messages", "attachments", "pull_requests", "memories"];
 
 /// The error a request outside the workspaces one is in gets.
 pub fn not_in_workspace() -> ApiError {
@@ -1059,161 +828,25 @@ mod tests {
         rows.next().await.unwrap().unwrap().get(0).unwrap()
     }
 
-    /// A workspace's database shaped like one from before the accounts: Ada (head, admin), Bo (a member who may
-    /// update and watch the server, passed on by Ada), Cy (a member who left no session), the agent; their sessions
-    /// (one ended), invites (one open, one used, one past), devices, notification subscriptions, settings of the
-    /// installation and of each person, channels, messages.
-    async fn workspace_from_before(folder: &std::path::Path) {
-        let path = folder.join("polybius.db");
-        let db = Db::open(&path.to_string_lossy()).await.unwrap();
-        let far = now() + 86_400_000;
-        db.conn()
-            .await
-            .execute_batch(&format!(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, avatar, github_login, github_id,
-                                    bio, created_at)
-                 VALUES ('ada', 'Ada', 'hash-ada', 'head', 0, 5, 'AdaR', 77, 'Runs it.', 1),
-                        ('bo', 'Bo', 'hash-bo', 'member', 0, NULL, NULL, NULL, '', 2),
-                        ('claude', 'Claude', '!', 'agent', 1, 9, NULL, NULL, 'The agent.', 3),
-                        ('cy', 'Cy', 'hash-cy', 'member', 0, NULL, NULL, NULL, '', 4);
-                 INSERT INTO grants (user_id, power, granted_by, granted_at)
-                 VALUES (1, 'admin', NULL, 1), (2, 'update', 1, 2), (2, 'monitor_passed', 1, 3);
-                 INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-                 VALUES ('s-ada', 1, 1, {far}), ('s-bo', 2, 1, {far}), ('s-old', 4, 1, 2);
-                 INSERT INTO invites (token_hash, created_by, created_at, expires_at, used_by)
-                 VALUES ('i-open', 1, 1, {far}, NULL), ('i-used', 1, 1, {far}, 2), ('i-past', 1, 1, 2, NULL);
-                 INSERT INTO devices (user_id, key, name, kind, theme, mode, dark, first_seen, last_active)
-                 VALUES (1, 'ada-phone-key', 'iPhone', 'phone', 'clay', 'dark', 1, 1, 5),
-                        (1, 'ada-app-key', 'iPhone', 'phone', 'rose', 'light', 0, 3, 9),
-                        (2, 'bo-laptop-key', 'Mac', 'laptop', 'mono', 'system', 0, 1, 6);
-                 INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at)
-                 VALUES ('https://push.example/ada', 1, 'p', 'a', 1);
-                 INSERT INTO settings (key, value)
-                 VALUES ('space_name', 'Atlas'), ('update_source', '/srv/polybius.git'), ('update_follows', 'dev'),
-                        ('backup_folder', '/backup'), ('port', '4444'), ('builds_on', '1'), ('language:2', 'fr'),
-                        ('commit_name:1', 'Ada R.'), ('agent_name', 'Claude'), ('agent_reads_own_channels', '0');
-                 INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                 VALUES ('channel', 'polybius', 'Polybius', 1, 10), ('direct', '', '', 1, 11);
-                 INSERT INTO members (channel_id, user_id, joined_at, role)
-                 VALUES (1, 1, 10, 'lead'), (1, 2, 10, 'member'), (1, 3, 10, 'member'), (2, 1, 11, 'member'),
-                        (2, 3, 11, 'member');
-                 INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, 1, 'Hello.', 12);"
-            ))
-            .await
-            .unwrap();
-    }
-
     #[tokio::test]
-    async fn an_installation_from_before_is_adopted_whole() {
-        let folder = std::env::temp_dir().join(format!("polybius-adoption-{}", std::process::id()));
+    async fn the_workspace_an_installation_starts_with_is_its_first() {
+        let folder = std::env::temp_dir().join(format!("polybius-first-workspace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        workspace_from_before(&folder).await;
-        let state = crate::open_workspace(Layout::legacy(&folder)).await.unwrap();
-        let accounts = &state.accounts;
-        // The workspace is the installation's first, named from its name, its ids from 0.
+        let layout = Layout::new(folder.join(".polybius"), &folder, "atlas", "claude");
+        let state = crate::open_workspace(layout.clone()).await.unwrap();
+        // Named from its folder, its name the workspace's own, its ids from 0.
+        let name = crate::space::space(&state.db).await.unwrap().name;
         assert_eq!(
-            workspaces(accounts).await.unwrap(),
-            [WorkspaceRow {
-                id: 1,
-                slug: "atlas".into(),
-                name: "Atlas".into(),
-                folder: String::new(),
-                id_base: 0,
-                archived_at: None
-            }]
+            workspaces(&state.accounts).await.unwrap(),
+            [WorkspaceRow { id: 1, slug: "atlas".into(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
         );
         assert_eq!(*state.workspace, crate::workspaces::Here { id: 1, slug: "atlas".into(), id_base: 0 });
-        // Everyone kept their id, their password, their picture and their GitHub link; the agent is the workspace's.
-        let ada = user(accounts, Some(1), 1).await.unwrap().unwrap();
-        assert_eq!((ada.username.as_str(), ada.role, ada.avatar, ada.github_id), ("ada", Role::Head, Some(5), Some(77)));
-        assert_eq!(person_by_username(accounts, "ada").await.unwrap(), Some((1, "hash-ada".into())));
-        assert_eq!(person_by_username(accounts, "claude").await.unwrap(), None, "an agent never signs in");
-        assert_eq!(agents_of(accounts, 1).await.unwrap(), [3]);
-        let roles: Vec<(Id, Role)> = {
-            let mut found = Vec::new();
-            for id in 1..=4 {
-                found.push((id, memberships(accounts, id).await.unwrap()[0].1));
-            }
-            found
-        };
-        assert_eq!(roles, [(1, Role::Head), (2, Role::Member), (3, Role::Agent), (4, Role::Member)]);
-        // The powers over the server come over; a watch passed on does not.
-        assert_eq!(count(accounts, "SELECT COUNT(*) FROM grants").await, 2);
-        assert_eq!(count(accounts, "SELECT COUNT(*) FROM grants WHERE power = 'monitor_passed'").await, 0);
-        let powers =
-            crate::access::powers(&state.db, &crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap()).await.unwrap();
-        assert!(powers.may_update && !powers.admin);
-        // The sessions still open, the invite still open, the devices and subscriptions.
-        assert_eq!(session_user(accounts, "s-ada").await.unwrap(), Some(1));
-        assert_eq!(session_user(accounts, "s-old").await.unwrap(), None);
-        assert_eq!(open_invite(accounts, "i-open").await.unwrap(), Some(1));
-        assert_eq!(count(accounts, "SELECT COUNT(*) FROM invites").await, 1);
-        assert_eq!(count(accounts, "SELECT COUNT(*) FROM devices WHERE user_id = 1 AND key = 'ada-phone-key'").await, 1);
-        // (Ada's iPhone, kept twice before, by Safari and the home-screen app: one device, the oldest, with both.)
-        assert_eq!(count(accounts, "SELECT COUNT(*) FROM devices WHERE user_id = 1").await, 1);
-        assert_eq!(
-            count(
-                accounts,
-                "SELECT COUNT(*) FROM device_keys k, devices d WHERE k.device_id = d.id AND d.key = 'ada-phone-key'
-                 AND d.last_active = 9 AND d.theme = 'rose'"
-            )
-            .await,
-            2
-        );
-        assert_eq!(count(accounts, "SELECT COUNT(*) FROM push_subscriptions").await, 1);
-        // The installation's settings and each person's own, not the workspace's.
-        let setting = |key: &'static str| async move { crate::db::setting(accounts, key).await.unwrap() };
-        assert_eq!(setting("update_source").await.as_deref(), Some("/srv/polybius.git"));
-        assert_eq!(setting("port").await.as_deref(), Some("4444"));
-        assert_eq!(setting("backup_folder").await.as_deref(), Some("/backup"));
-        assert_eq!(setting("language:2").await.as_deref(), Some("fr"));
-        assert_eq!(setting("commit_name:1").await.as_deref(), Some("Ada R."));
-        assert_eq!(setting("agent_name").await, None);
-        assert_eq!(setting("space_name").await, None);
-        // The workspace's database keeps its own (a version rolled back to reads it), its parties as they were.
-        assert_eq!(crate::db::setting(&state.db, "update_source").await.unwrap().as_deref(), Some("/srv/polybius.git"));
-        let kept = crate::auth::user_where(&state.db, "id = ?1", 2).await.unwrap().unwrap();
-        assert_eq!(kept.1, "hash-bo");
-        assert_eq!(crate::auth::all_users(&state.db).await.unwrap().len(), 4);
-        // A session opens the workspace for its person; a second start adopts nothing again.
-        assert_eq!(crate::auth::session_person(&state, "s-bo").await.unwrap().map(|u| u.id), Some(2));
+        // A second start makes none again.
         drop(state);
-        let state = crate::open_workspace(Layout::legacy(&folder)).await.unwrap();
-        assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM users").await, 4);
+        let state = crate::open_workspace(layout).await.unwrap();
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM workspaces").await, 1);
-        assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM workspace_members").await, 4);
         drop(state);
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[tokio::test]
-    async fn the_legacy_folder_finds_the_first_workspace_after_a_move_undone() {
-        let folder = std::env::temp_dir().join(format!("polybius-undone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let accounts = Db::open_with(&folder.join(FILE).to_string_lossy(), ACCOUNT_MIGRATIONS).await.unwrap();
-        accounts
-            .conn()
-            .await
-            .execute_batch(
-                "INSERT INTO workspaces (id, slug, name, folder, id_base, created_at) VALUES (1, 'atlas', 'Atlas', '', 0, 1);
-                 INSERT INTO workspaces (id, slug, name, folder, id_base, created_at)
-                 VALUES (2, 'second', 'Second', 'second', 1099511627776, 2);",
-            )
-            .await
-            .unwrap();
-        let legacy = Layout::legacy(folder.join("polybius-data"));
-        let moved = Layout::v2(folder.join(".polybius"), folder.join("polybius"), "atlas", "claude", None);
-        // Moved: its folder is noted.
-        assert_eq!(workspace_for_layout(&accounts, &moved).await.unwrap().map(|w| (w.id, w.folder)), Some((1, "atlas".into())));
-        // Put back (`polybius layout undo`): the legacy folder is still the first workspace, and noted so again.
-        let back = workspace_for_layout(&accounts, &legacy).await.unwrap().unwrap();
-        assert_eq!((back.id, back.folder.as_str()), (1, ""));
-        assert_eq!(workspaces(&accounts).await.unwrap()[0].folder, "");
-        // And moved again.
-        assert_eq!(workspace_for_layout(&accounts, &moved).await.unwrap().map(|w| w.id), Some(1));
-        drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -1239,6 +872,42 @@ mod tests {
         assert_eq!(workspace_of_id(ID_SPAN + 1), 2);
         assert_eq!(workspace_of_id(42), 1);
         drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn the_hash_of_a_password_goes_and_the_accounts_stay() {
+        let folder = std::env::temp_dir().join(format!("polybius-no-password-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(FILE).to_string_lossy().into_owned();
+        // The accounts from before migration 5: Ada, Bo, and an agent since removed for good.
+        let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 5).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '', 0, 1), ('bo', 'Bo', '', 0, 2);
+                 INSERT INTO users (username, display_name, password_hash, is_agent, workspace_id, created_at)
+                 VALUES ('claude', 'Claude', '!', 1, 1, 3);
+                 DELETE FROM users WHERE username = 'claude';",
+            )
+            .await
+            .unwrap();
+        drop(older);
+        let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        assert_eq!(person_by_username(&accounts, "bo").await.unwrap(), Some(2));
+        assert_eq!(people_count(&accounts).await.unwrap(), 2);
+        let conn = accounts.conn().await;
+        assert!(conn.query("SELECT password_hash FROM users", ()).await.is_err());
+        // An id is still never given twice, and a username still taken once.
+        let cy = add_person(&conn, "cy", "Cy", 1, Role::Member, 4).await.unwrap();
+        assert_eq!(cy, 4);
+        assert!(add_person(&conn, "cy", "Cy", 1, Role::Member, 5).await.is_err());
+        drop(conn);
+        assert!(add_agent(&accounts, 1, "claude", "Claude").await.unwrap() > cy);
+        drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

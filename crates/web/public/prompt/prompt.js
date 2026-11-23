@@ -38,8 +38,10 @@
 // as its player goes (`data-playing`, `--played`, what is left and the speed) on the chips with its `data-voice`.
 //
 // A voice message being recorded (`setRecording`, from idle to recording) shows in the text where the caret was, as a
-// chip of its own: its time running, and throw it away (`onDiscard`); the record button stops it (`onRecord`), and the
-// box stays, to write beside it. It is no file of the content: while it records, `voiceAt` says where it is (in characters
+// chip of its own, the same element as the voice message it will be: its time running, its bars moving, its transcript's
+// menu showing what is heard so far (`setRecordingTranscript`); deleted as any file (picked, then Delete), it is thrown
+// away (`onDiscard`); the record button stops it (`onRecord`), and the box stays, to write beside it, a space after
+// it. It is no file of the content: while it records, `voiceAt` says where it is (in characters
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
 // which takes its place as it comes (`insertFile`), a space after it unless one follows already (`spaceAfter`).
 //
@@ -853,11 +855,12 @@ function drawVoice(chip, face, type, file) {
 	type.replaceChildren(bars, speed, text)
 }
 
-// Draws the voice message being recorded, where it goes in the text: on its left, where its play button will be, a
-// red pill with a dot where play's glyph will be and its time so far (`voice_label`, set as it runs) where what is
-// left to hear will be; then its sound bars moving, and throw it away. The record button stops it (it then becomes the
-// voice message, in its place): no stop of its own beside it. Once stopped, it waits a moment for its voice message
-// (`finishing`).
+// Draws the voice message being recorded, where it goes in the text: the same element as the voice message it will
+// be, as wide, in the record colour. Where play will be, a red pill with a white dot blinking where play's glyph will
+// be and its time so far (`voice_label`, set as it runs) where what is left to hear will be; then its 28 bars, moving;
+// its speed, locked (dimmed); and its transcript's button, whose menu shows what is heard so far (`heard`, as it grows).
+// No ×: picked (a click), Delete throws it away, as any file; the record button stops it (it then becomes the voice
+// message, in its place). Once stopped, it waits a moment for its voice message (`finishing`).
 function drawRecording(chip, face, type, file) {
 	chip.classList.add("pbx-rec-chip")
 	chip.classList.remove("pbx-voice", "pbx-shot")
@@ -873,12 +876,26 @@ function drawRecording(chip, face, type, file) {
 		const clock = element("span", "pbx-rec-clock")
 		clock.append(element("span", "pbx-rec-dot"), part("pbx-rec-time", "time"))
 		face.replaceChildren(clock)
-		const bars = element("span", "pbx-rec-bars")
+		const bars = element("span", "pbx-voice-bars pbx-rec-bars")
 		bars.setAttribute("aria-hidden", "true")
-		for (let i = 0; i < 5; i++) bars.append(element("span"))
-		const discard = part("pbx-rec-discard", "discard", tr("Throw the recording away"))
-		discard.append(icon("close"))
-		type.replaceChildren(bars, discard)
+		const line = element("span", "pbx-voice-line")
+		barHeights(7).forEach((height, i) => {
+			const bar = element("span")
+			bar.style.height = `${Math.round(height * 100)}%`
+			// (Each its own pace and phase, as a voice's are: never a wave marching across.)
+			bar.style.animationDuration = `${(0.7 + ((i * 37) % 11) / 20).toFixed(2)}s`
+			bar.style.animationDelay = `${(-((i * 53) % 17) / 17).toFixed(2)}s`
+			line.append(bar)
+		})
+		bars.append(line)
+		// (Its speed, locked while it records (dimmed, see prompt.css): the transcript's button stands where it will be.)
+		const speed = element("span", "pbx-voice-speed pbx-rec-speed")
+		speed.setAttribute("aria-hidden", "true")
+		speed.textContent = "1×"
+		const text = part("pbx-voice-text", "text", tr("Transcript"))
+		text.setAttribute("aria-haspopup", "dialog")
+		text.append(icon("subtitles"))
+		type.replaceChildren(bars, speed, text)
 	}
 	const shown = face.querySelector(".pbx-rec-time")
 	if (shown && shown.textContent !== time) shown.textContent = time
@@ -889,16 +906,21 @@ function drawRecording(chip, face, type, file) {
 // header ("Voice message" and its length): it scrolls edge to edge of the menu, under the header and the menu's bottom
 // edge, each over a blur gradient (`data-blur`, blur.js; styled in Polybius's styles.css, `.voice-said`, as a sent
 // message's, `attachments::voice_said_html`); and, with `correct` (still in the box, its transcript made), the
-// transcript is corrected right there: typed into, kept when it loses focus or on Enter, put back on Escape.
+// transcript is corrected right there: typed into (Enter starts a new line, for paragraphs), kept when it loses focus
+// or on ⌘/Ctrl+Enter, put back on Escape.
 function drawPreview(preview, file, placed, correct) {
-	if (isVoice(file)) {
+	if (isVoice(file) || isRecording(file)) {
 		const box = element("div", "voice-said")
 		const scroll = element("div", "voice-said-scroll")
 		const said = element("p", "voice-said-text")
 		const transcript = typeof file.transcript === "string" ? file.transcript.trim() : ""
-		said.textContent = transcript || tr("No transcript yet.")
-		said.toggleAttribute("data-none", !transcript)
-		if (!transcript) said.classList.add("faint")
+		// (Until its transcript is made, what was heard as it was recorded, if anything: never corrected, it is not
+		// the transcript yet.)
+		const heard = typeof file.heard === "string" ? file.heard.trim() : ""
+		said.textContent = transcript || heard || tr("No transcript yet.")
+		said.dataset.shown = transcript
+		said.toggleAttribute("data-none", !transcript && !heard)
+		if (!transcript && !heard) said.classList.add("faint")
 		if (correct && transcript) {
 			said.contentEditable = "plaintext-only"
 			if (said.contentEditable !== "plaintext-only") said.contentEditable = "true"
@@ -917,9 +939,9 @@ function drawPreview(preview, file, placed, correct) {
 		}
 		const head = element("div", "voice-said-head")
 		const label = element("span")
-		label.textContent = tr("Voice message")
+		label.textContent = isRecording(file) ? tr("Recording") : tr("Voice message")
 		const length = element("span", "voice-said-length")
-		length.textContent = clockText(file.voice_ms / 1000)
+		length.textContent = isRecording(file) ? file.voice_label || "0:00" : clockText(file.voice_ms / 1000)
 		head.append(label, length)
 		box.append(scroll, blur("upper", "to top"), blur("lower", "to bottom"), head)
 		preview.replaceChildren(box)
@@ -1234,6 +1256,11 @@ function setPrefixed(node, property, value) {
 	node.style.setProperty(property, value)
 }
 
+// A band past one of the box's edges, `reach` px deep up to where the text ends there, and as much again beyond: the
+// blur grows from nothing at the box's edge to its full strength where the text ends (`direction`: away from the
+// box), then wanes to nothing again over the rest, so that the text's own end is blurred away and no line shows where
+// the blur stops. The band only ever blurs the box's text (it is in the text's layer, `.pbx-layer`). Stacked layers as blur.js's: each
+// masked to come in over its own stretch, and to go out again over the same stretch mirrored.
 function paintRamp(band, state, direction, reach, style) {
 	if (reach === state.reach) return
 	state.reach = reach
@@ -1246,30 +1273,27 @@ function paintRamp(band, state, direction, reach, style) {
 		const from = reached / slope
 		if (from >= reach - 0.01) break
 		const target = Math.min(reached + step, cap)
-		plan.push({radius: Math.sqrt(target * target - reached * reached), from, to: target / slope})
+		plan.push({radius: Math.sqrt(target * target - reached * reached), from, to: Math.min(target / slope, reach)})
 		reached = target
-	}
-	if (!state.tint) {
-		state.tint = element("div", "pbx-ramp pbx-ramp-tint")
-		band.append(state.tint)
 	}
 	while (state.layers.length < plan.length) {
 		const layer = element("div", "pbx-ramp")
-		band.insertBefore(layer, state.tint)
+		band.append(layer)
 		state.layers.push(layer)
 	}
+	const far = 2 * reach
 	state.layers.forEach((layer, index) => {
 		const part = plan[index]
 		layer.style.display = part ? "" : "none"
 		if (!part) return
 		setPrefixed(layer, "backdrop-filter", `blur(${part.radius.toFixed(3)}px)`)
+		const at = (px) => `${px.toFixed(2)}px`
 		setPrefixed(
 			layer,
 			"mask-image",
-			`linear-gradient(${direction}, transparent ${part.from.toFixed(2)}px, #000 ${part.to.toFixed(2)}px)`
+			`linear-gradient(${direction}, transparent ${at(part.from)}, #000 ${at(part.to)}, #000 ${at(far - part.to)}, transparent ${at(far - part.from)})`
 		)
 	})
-	setPrefixed(state.tint, "mask-image", `linear-gradient(${direction}, transparent 0px, #000 ${(cap / slope).toFixed(2)}px)`)
 }
 
 // ====================================================================================================================
@@ -1363,14 +1387,13 @@ function mount(host, options) {
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
+	// The text and what is drawn over it, apart from the glass (prompt.css's `.pbx-layer`): the bands' blur takes in the
+	// box's own text only, never the conversation passing behind.
+	const layer = element("div", "pbx-layer")
+	layer.append(editor, placeholder, bandTop, bandBottom, caret, ghost)
 	root.append(
 		glass,
-		editor,
-		placeholder,
-		bandTop,
-		bandBottom,
-		caret,
-		ghost,
+		layer,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,
@@ -1425,11 +1448,14 @@ function mount(host, options) {
 	let drawsCaret = false // Polybius's own keyboard types here: the box draws its caret on a touch screen too
 	let ghostText = "" // the suggested rest of the word, shown after the caret (keyboard.js)
 	let ghostFont = "" // the text's font, read once for the ghost
-	let scrollEdge = null // how far from the text's blurred edges the caret is kept (--pbx-fade-depth, read once)
+	let scrollEdge = null // how far inside the editor's edges the caret is kept (its padding, read once)
+	let depthPx = 0 // how far the text goes on past the box's edges while it scrolls (--pbx-fade-depth)
+	// How far the text reaches past the box's edges now: past it, it is under the bands' blur.
+	const reach = () => (root.hasAttribute("data-overflows") ? depthPx : 0)
 
 	const bandStates = [
-		{band: bandTop, direction: "to top", layers: [], tint: null, reach: -1},
-		{band: bandBottom, direction: "to bottom", layers: [], tint: null, reach: -1},
+		{band: bandTop, direction: "to top", layers: [], reach: -1},
+		{band: bandBottom, direction: "to bottom", layers: [], reach: -1},
 	]
 
 	const cleanups = []
@@ -1779,9 +1805,12 @@ function mount(host, options) {
 		}
 	}
 
-	// A deletion the browser would get wrong is done here, on the text: one that touches a chip (a chip goes like one
-	// character), and one from a place that is no text of the editor's own (an anchor, a place between elements), where
-	// the browser would delete only the anchor's invisible character, or nothing. Whether it did it.
+	// A deletion the browser would get wrong is done here, on the text: one that touches a chip, and one from a place that
+	// is no text of the editor's own (an anchor, a place between elements), where the browser would delete only the
+	// anchor's invisible character, or nothing. A file goes only once picked (clicked or tapped, which selects it, its
+	// outline showing: `pickChip`), or within a selection: from a caret beside it, a deletion steps
+	// over it, deleting nothing, and one reaching further (a word, a line) deletes the text around it and keeps it.
+	// Whether it did it.
 	function deleteWithChips(event, type) {
 		const state = scan()
 		const range = readSelection(state)
@@ -1793,28 +1822,74 @@ function mount(host, options) {
 			const node = selectionInEditor()?.focusNode
 			const besideChip = text[start - 1] === OBJECT || text[start] === OBJECT
 			const placeOnly = besideChip && (!inOwnText(node) || !!node.parentElement?.closest(".pbx-anchor"))
-			if (type === "deleteContentBackward" && text[start - 1] === OBJECT) start--
-			else if (type === "deleteContentForward" && text[end] === OBJECT) end++
-			else if (placeOnly) {
+			const backward = type.endsWith("Backward")
+			if (type === "deleteContentBackward" && text[start - 1] === OBJECT) {
+				event.preventDefault()
+				stepTo(collapsed(start - 1))
+				return true
+			}
+			if (type === "deleteContentForward" && text[end] === OBJECT) {
+				event.preventDefault()
+				stepTo(collapsed(end + 1))
+				return true
+			}
+			if (placeOnly) {
 				const span = deletionSpan(state, type, start)
 				if (!span) return false
 				event.preventDefault()
-				if (span[0] !== span[1]) edit(span[0], span[1], "", [], "delete", collapsed(span[0]))
+				if (span[0] !== span[1]) keepChipsIn(state, span[0], span[1], backward)
 				return true
-			} else {
-				const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
-				if (target) {
-					const a = offsetOf(state, target.startContainer, target.startOffset)
-					const b = offsetOf(state, target.endContainer, target.endOffset)
-					start = Math.min(a, b)
-					end = Math.max(a, b)
-				}
 			}
+			const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
+			if (target) {
+				const a = offsetOf(state, target.startContainer, target.startOffset)
+				const b = offsetOf(state, target.endContainer, target.endOffset)
+				start = Math.min(a, b)
+				end = Math.max(a, b)
+			}
+			if (start === end || !text.slice(start, end).includes(OBJECT)) return false
+			event.preventDefault()
+			keepChipsIn(state, start, end, backward)
+			return true
 		}
-		if (start === end || !text.slice(start, end).includes(OBJECT)) return false
+		if (!text.slice(start, end).includes(OBJECT)) return false
 		event.preventDefault()
 		edit(start, end, "", [], "delete", collapsed(start))
 		return true
+	}
+
+	// Deletes the text from `start` to `end` but the files in it, which stay, side by side; the caret after them going
+	// backward, before them going forward.
+	function keepChipsIn(state, start, end, backward) {
+		const text = state.text
+		const first = countObjects(text, 0, start)
+		const count = countObjects(text, start, end)
+		const kept = OBJECT.repeat(count)
+		if (kept.length === end - start) {
+			stepTo(collapsed(backward ? start : end))
+			return
+		}
+		edit(start, end, kept, state.files.slice(first, first + count), "delete", collapsed(backward ? start + count : start))
+	}
+
+	// The caret moved there, nothing deleted.
+	function stepTo(range) {
+		remembered = range
+		writeSelection(range)
+		refresh()
+	}
+
+	// A file clicked or tapped is picked: selected alone, its outline showing (`data-sel`), so that Delete or Backspace
+	// takes it away.
+	function pickChip(chip) {
+		const state = scan()
+		const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.node === chip)
+		if (!item) return
+		const range = {start: item.from, end: item.from + 1, backward: false}
+		remembered = range
+		if (!focused() && lastPointer === "mouse") editor.focus({preventScroll: true})
+		if (focused()) writeSelection(range, state)
+		refresh()
 	}
 
 	// Whether what is typed now lands where the caret shows if the browser types it: over no chip, and beside one only
@@ -2083,7 +2158,7 @@ function mount(host, options) {
 		chip.setAttribute("data-previewed", "")
 		chip.querySelector('[data-part="text"]')?.setAttribute("aria-expanded", "true")
 		// (A voice message's is a menu, pressed into: its transcript scrolls, and may be corrected.)
-		preview.toggleAttribute("data-menu", isVoice(previewedFile))
+		preview.toggleAttribute("data-menu", isVoice(previewedFile) || isRecording(previewedFile))
 		drawPreview(preview, previewedFile, placePreview, mayCorrect(previewedFile))
 		preview.hidden = false
 		placePreview()
@@ -2095,12 +2170,29 @@ function mount(host, options) {
 		const file = previewedFile
 		if (!file || !mayCorrect(file)) return
 		const was = typeof file.transcript === "string" ? file.transcript.trim() : ""
-		const now = said.textContent.trim()
+		// (Its lines as they show: a field that is not plain text only makes a line of each new line's element.)
+		const now = linesOf(said).trim()
 		if (!now) said.textContent = was
 		if (!now || now === was) return
 		const corrected = copyFile(file)
 		corrected.transcript = now
 		notify("onCorrect", corrected)
+	}
+
+	// The text of a transcript being corrected, its new lines kept, however the browser made them.
+	function linesOf(said) {
+		const text = typeof said.innerText === "string" ? said.innerText : said.textContent
+		return text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ")
+	}
+
+	// What a transcript being corrected in its menu grew by (`was` the text the menu showed, the new one starting
+	// with it), put at its end, what is typed kept.
+	function growTranscript(said, patch) {
+		const was = said.dataset.shown ?? ""
+		const now = typeof patch.transcript === "string" ? patch.transcript.trim() : ""
+		if (!now || !now.startsWith(was) || now === was) return
+		said.dataset.shown = now
+		said.append(document.createTextNode(`${was ? " " : ""}${now.slice(was.length).trim()}`))
 	}
 
 	function hidePreview() {
@@ -2345,26 +2437,22 @@ function mount(host, options) {
 		return start
 	}
 
-	// Whether the text is longer than the box shows, so that it scrolls (its edges blur only then: prompt.css).
+	// Whether the text is longer than the box shows, so that it scrolls: it then goes on past the box's edges, under
+	// the bands' blur (prompt.css).
 	function markOverflow() {
-		root.toggleAttribute("data-overflows", editor.scrollHeight > editor.clientHeight + 1)
-		markEdges()
+		const overflows = editor.scrollHeight > editor.clientHeight + 1
+		if (overflows !== root.hasAttribute("data-overflows")) scrollEdge = null
+		root.toggleAttribute("data-overflows", overflows)
 	}
 
-	// Whether there is text beyond the top, or the bottom, of what the box shows: the text passes under a gradient blur
-	// at that edge only, over about a line (prompt.css), never where it simply begins or ends.
-	function markEdges() {
-		const beyond = editor.scrollHeight > editor.clientHeight + 1
-		root.toggleAttribute("data-more-above", beyond && editor.scrollTop > 1)
-		root.toggleAttribute("data-more-below", beyond && editor.scrollTop + editor.clientHeight < editor.scrollHeight - 1)
-	}
-
-	// Scrolls the text just enough that the caret is in full view, clear of the blurred edges. Whether it scrolled.
+	// Scrolls the text just enough that the caret is in full view, inside the box, clear of the blur past its edges by
+	// the text's own inset (the editor's padding, which reaches past the box by as much as the blur). Whether it
+	// scrolled.
 	function keepInView(spot) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
 		const view = editor.getBoundingClientRect()
 		// (Read once: a style read at every frame of typing made the browser work out the page's styles again.)
-		if (scrollEdge === null) scrollEdge = cssNumber(getComputedStyle(root), "--pbx-fade-depth", 10)
+		if (scrollEdge === null) scrollEdge = parseFloat(getComputedStyle(editor).paddingTop) || 10
 		const edge = scrollEdge
 		let delta = 0
 		if (spot.top < view.top + edge) delta = spot.top - (view.top + edge)
@@ -2385,7 +2473,9 @@ function mount(host, options) {
 		let spot = caretSpot(state, offset)
 		if (follow && keepInView(spot)) spot = caretSpot(state, offset)
 		const view = editor.getBoundingClientRect()
-		if (spot.top < view.top - 1 || spot.top + spot.height > view.bottom + 1) return hideCaret()
+		// (Within the box's own edges, not the text's: past them, the text is under the bands' blur.)
+		const past = reach()
+		if (spot.top < view.top + past - 1 || spot.top + spot.height > view.bottom - past + 1) return hideCaret()
 		const box = root.getBoundingClientRect()
 		// Never past the text's own sides: a space where a line wraps hangs past the right one (and a browser may
 		// measure it there), and the caret after it went out of the box, out of sight.
@@ -2560,16 +2650,22 @@ function mount(host, options) {
 		const value = `${left}px`
 		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
 		const flat = editor.clientHeight === 0
-		// How deep the blur over the text's edges reaches: a line and a little more, at the box's own size.
-		const depth = `${Math.round((parseFloat(getComputedStyle(editor).lineHeight) || 24) * 1.25)}px`
+		// (Its size changed: whether its text scrolls may have too, its stylesheet just in, say.)
+		markOverflow()
+		const style = getComputedStyle(root)
+		// How far the text goes on past the box's edges, under the bands' blur: a line and a half, and never less than
+		// the blur needs to grow to its full strength, so that the text is gone where it ends.
+		const full = cssNumber(style, "--blur-radius", 8) / Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
+		const line = parseFloat(getComputedStyle(editor).lineHeight) || 24
+		depthPx = Math.max(Math.round(line * 1.5), Math.ceil(full) + 4)
+		const depth = `${depthPx}px`
 		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
 			root.style.setProperty("--pbx-fade-depth", depth)
 			scrollEdge = null
 		}
-		const style = getComputedStyle(root)
 		for (const state of bandStates) {
 			state.band.hidden = flat
-			if (!flat) paintRamp(state.band, state, state.direction, state.band.offsetHeight, style)
+			if (!flat) paintRamp(state.band, state, state.direction, depthPx, style)
 		}
 		placeCaret(false)
 		placeMentions()
@@ -2589,6 +2685,11 @@ function mount(host, options) {
 			return
 		}
 		hidePreview()
+		// A character typed (or pasted) while the recording is picked goes after it: only Delete takes it away.
+		const typed = event.key.length === 1 && !event.ctrlKey && !event.metaKey
+		const pasted = (event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V")
+		const picked = (typed || pasted) && !event.isComposing && recordingPicked()
+		if (picked) stepTo(afterRecording(picked))
 		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
 		const wasUpper = preferUpper
 		preferUpper = false
@@ -2694,6 +2795,14 @@ function mount(host, options) {
 		if (lifting) {
 			// Typing is refused while the sent text lifts away.
 			event.preventDefault()
+			return
+		}
+		// (A keyboard that sends no keys, a phone's: what it types while the recording is picked goes after it too.)
+		const picked = type.startsWith("insert") && recordingPicked()
+		if (picked) {
+			event.preventDefault()
+			stepTo(afterRecording(picked))
+			if (type === "insertText" && event.data) insertPlain(event.data, "type")
 			return
 		}
 		if (type === "insertText" && event.data && /[\r\n]/.test(event.data)) {
@@ -2835,10 +2944,10 @@ function mount(host, options) {
 
 	// A file in the text (a picture, a voice message, any other) moves as a picture in a document does: with a mouse,
 	// pressed and dragged past `MOVE_SLOP` pixels; with a finger, held still for `MOVE_HOLD` ms, then dragged (a finger
-	// that moves first scrolls, and a short tap stays a tap). Lifted, a copy of it follows the pointer, frame by frame
-	// (by its transform alone, so it never lags behind), while the file itself, faded, goes live to where it would land:
-	// the text flows around it there as the pointer moves, once a frame at most, as it will stand once let go (the same
-	// node, so a picture is not drawn again and a voice message keeps playing). Once it moved, it moves again only once
+	// that moves first scrolls, and a short tap stays a tap). Lifted, the file itself goes live to where it would land,
+	// lifted from the page: the text flows around it there as the pointer moves, once a frame at most, as it will stand
+	// once let go (the same node, so a picture is not drawn again and a voice message keeps playing). No copy of it
+	// follows the pointer, and nothing stays where it was (2026-11-22: no afterimage). Once it moved, it moves again only once
 	// the pointer has gone `MOVE_SLOP` pixels further, so the text laid out anew under a still pointer never sends it back
 	// and forth. Let go, it stays there, as one step to undo, and only then is the change said. Escape (or a pointer the
 	// browser takes back) puts it back where it was. A voice message's bars are pressed to seek, never to move it; a
@@ -2846,7 +2955,7 @@ function mount(host, options) {
 	const MOVE_SLOP = 6
 	const MOVE_HOLD = 350
 	const MOVE_EDGE = 28
-	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, placedAt: {x, y}, ghost, frame}
+	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, placedAt: {x, y}, frame}
 	let move = null
 	let pan = null // a finger that moved off a file before its hold: it scrolls the text, {y, top}
 	let movedAt = -Infinity // when a move ended: the click its lift brings does nothing
@@ -2860,7 +2969,7 @@ function mount(host, options) {
 
 	function beginMove(chip, pointer, x, y, byTouch) {
 		endMove(false)
-		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null, last: {x, y}, placedAt: null, ghost: null, frame: 0}
+		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null, last: {x, y}, placedAt: null, frame: 0}
 		if (byTouch) move.timer = setTimeout(liftMove, MOVE_HOLD)
 	}
 
@@ -2876,30 +2985,7 @@ function mount(host, options) {
 		hidePreview()
 		move.chip.setAttribute("data-moving", "")
 		editor.setAttribute("data-moving", "")
-		// Its copy, over where it stands, follows the pointer from there.
-		if (typeof move.chip.cloneNode === "function") {
-			const rect = move.chip.getBoundingClientRect()
-			const box = root.getBoundingClientRect()
-			const ghost = move.chip.cloneNode(true)
-			for (const name of ["data-moving", "data-previewed", "data-sel"]) ghost.removeAttribute(name)
-			ghost.classList.add("pbx-ghost")
-			ghost.setAttribute("aria-hidden", "true")
-			ghost.style.left = `${rect.left - box.left}px`
-			ghost.style.top = `${rect.top - box.top}px`
-			ghost.style.width = `${rect.width}px`
-			ghost.style.height = `${rect.height}px`
-			root.append(ghost)
-			move.ghost = ghost
-			followGhost()
-		}
 		if (move.touch) navigator.vibrate?.(8)
-	}
-
-	// The copy at the pointer: moved by its transform alone, which lays nothing out.
-	function followGhost() {
-		if (!move?.ghost) return
-		const {x, y} = move.last
-		move.ghost.style.transform = `translate(${x - move.x}px, ${y - move.y}px) scale(1.04)`
 	}
 
 	function followMove(x, y) {
@@ -2916,11 +3002,11 @@ function mount(host, options) {
 			}
 			liftMove()
 		}
-		followGhost()
 		const box = editor.getBoundingClientRect()
 		if (box.height > 0) {
-			if (y < box.top + MOVE_EDGE) editor.scrollTop -= 8
-			else if (y > box.bottom - MOVE_EDGE) editor.scrollTop += 8
+			const past = reach()
+			if (y < box.top + past + MOVE_EDGE) editor.scrollTop -= 8
+			else if (y > box.bottom - past - MOVE_EDGE) editor.scrollTop += 8
 		}
 		// Where it would go, once a frame: what the pointer passes over between two is not looked at.
 		if (!move.frame) {
@@ -3000,7 +3086,6 @@ function mount(host, options) {
 			}
 		}
 		move = null
-		ended.ghost?.remove()
 		if (!ended.lifted) return
 		movedAt = Date.now()
 		ended.chip.removeAttribute("data-moving")
@@ -3109,12 +3194,14 @@ function mount(host, options) {
 	listen(document, "pointercancel", endScrub)
 
 	// A part of a voice message's chip pressed (a tap, or a click): play (or anywhere on it but its other parts), its
-	// speed, its transcript (its preview, as a menu); while it records, throw it away (the record button stops it).
+	// speed, its transcript (its preview, as a menu); while it records, its transcript only (the record button stops it).
 	function pressVoice(chip, name) {
 		const file = chip[FILE]
 		if (isRecording(file)) {
-			if (file.finishing || disabled) return
-			if (name === "discard") discardRecording()
+			// (Its transcript's menu, what is heard so far; nothing else of it is pressed.)
+			if (name !== "text") return
+			if (previewed === chip) hidePreview()
+			else showPreview(chip)
 			return
 		}
 		if (name === "bars") return
@@ -3163,6 +3250,7 @@ function mount(host, options) {
 		if (!tapped || !editor.contains(tapped.chip) || event.touches.length) return
 		event.preventDefault()
 		const file = tapped.chip[FILE]
+		pickChip(tapped.chip)
 		if (isVoice(file) || isRecording(file)) {
 			pressVoice(tapped.chip, tapped.part)
 			return
@@ -3189,6 +3277,8 @@ function mount(host, options) {
 			event.preventDefault()
 			return
 		}
+		// Clicked, it is picked (Delete takes it away).
+		pickChip(chip)
 		// A voice message's parts act on a click (or a tap the browser turned into one), as on a tap.
 		if (isVoice(chip[FILE]) || isRecording(chip[FILE])) {
 			event.preventDefault()
@@ -3269,7 +3359,6 @@ function mount(host, options) {
 	})
 
 	listen(editor, "scroll", () => {
-		markEdges()
 		hidePreview()
 		scheduleCaret(false)
 	})
@@ -3381,8 +3470,9 @@ function mount(host, options) {
 		const row = event.target.closest?.(".pbx-party")
 		return row && mentions.contains(row) ? Number(row.dataset.index) : -1
 	}
-	// A voice message's transcript, corrected in its menu: what is typed is kept once it loses focus (Enter, a press
-	// elsewhere), and handed to the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
+	// A voice message's transcript, corrected in its menu: Enter starts a new line (a transcript has paragraphs), and
+	// never reaches the box; what is typed is kept once it loses focus (⌘/Ctrl+Enter, a press elsewhere), and handed to
+	// the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
 	const transcriptIn = (event) => {
 		const said = event.target.closest?.(".voice-said-text[data-editable]")
 		return said && preview.contains(said) ? said : null
@@ -3395,9 +3485,13 @@ function mount(host, options) {
 			event.stopPropagation()
 			said.textContent = typeof previewedFile?.transcript === "string" ? previewedFile.transcript.trim() : ""
 			said.blur()
-		} else if (event.key === "Enter" && !event.shiftKey) {
+		} else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
 			event.preventDefault()
+			event.stopPropagation()
 			said.blur()
+		} else if (event.key === "Enter") {
+			// (The new line is the field's own; nothing around it takes Enter for sending.)
+			event.stopPropagation()
 		}
 	})
 	listen(preview, "focusout", (event) => {
@@ -3486,9 +3580,12 @@ function mount(host, options) {
 			const file = recordingFile
 			recordingFile = null
 			clearTimeout(finishTimer)
+			const heard = file.heard
 			// (The same file, so every step of the history holds the voice message too.)
 			for (const name of Object.keys(file)) delete file[name]
 			Object.assign(file, copyFile(description))
+			// (What was heard as it recorded shows in its menu until its transcript is made.)
+			if (typeof heard === "string" && heard && !file.transcript) file.heard = heard
 			for (const chip of editor.querySelectorAll(".pbx-chip")) if (chip[FILE] === file) drawChip(chip, file)
 			refresh()
 			emit()
@@ -3502,8 +3599,10 @@ function mount(host, options) {
 		edit(offset, offset, insert, [file], "file", collapsed(offset + insert.length))
 	}
 
-	// A space after a voice message just recorded, unless one follows it already, so that what is typed next stands
-	// apart from it: the caret, if it was against the chip, goes after the space.
+	// A space after a voice message just recorded, unless one follows it already (put there as it started recording,
+	// say), so that what is typed next stands apart from it: the caret, if it was against the chip, goes after the
+	// space. A box without focus takes it, on a computer, its caret after the space, to write on at once (the record
+	// key stopped it, from anywhere).
 	function spaceAfter(file) {
 		const index = model.files.indexOf(file)
 		if (index < 0) return
@@ -3514,15 +3613,29 @@ function mount(host, options) {
 			break
 		}
 		if (at < 0) return
+		const wake = !focused() && !disabled && !isTouch() && !lifting
 		const next = model.text[at + 1]
-		if (next === " " || next === "\t" || next === "\u00a0") return
+		if (next === " " || next === "\t" || next === "\u00a0") {
+			if (wake) takeFocusAt(collapsed(at + 2))
+			return
+		}
 		const now = (focused() && !lifting && readSelection()) || remembered
 		const moved = (offset) => (offset > at ? offset + 1 : offset)
 		const range =
-			!now || (now.start === at + 1 && now.end === at + 1)
+			wake || !now || (now.start === at + 1 && now.end === at + 1)
 				? collapsed(at + 2)
 				: {start: moved(now.start), end: moved(now.end), backward: !!now.backward}
 		edit(at + 1, at + 1, " ", [], "file", range)
+		if (wake) takeFocusAt(range)
+	}
+
+	// The box takes focus, its caret at `range`.
+	function takeFocusAt(range) {
+		editor.focus({preventScroll: true})
+		remembered = range
+		if (!focused()) return
+		writeSelection(range)
+		scheduleCaret(true)
 	}
 
 	// ---- The voice message being recorded, in the text -------------------------------------------------------------
@@ -3546,7 +3659,41 @@ function mount(host, options) {
 		if (composing) adoptScreen()
 		recordingFile = {key: `recording-${Date.now()}`, name: "", recording: true, voice_label: label || "0:00"}
 		const {offset, insert} = chipPlace()
-		edit(offset, offset, insert, [recordingFile], "file", collapsed(offset + insert.length))
+		// With a space after it (unless one follows already), the caret after that: what is written beside it while it
+		// records stands apart from it, and once it is done, no second space comes (`spaceAfter`).
+		const next = model.text[offset]
+		const spaced = next === " " || next === "\t" || next === "\u00a0"
+		// (It starts picked, the box focused, as a file clicked: Delete throws it away at once. What is typed goes after
+		// it, never over it: `recordingPicked`.)
+		const at = offset + insert.indexOf(OBJECT)
+		edit(offset, offset, spaced ? insert : `${insert} `, [recordingFile], "file", {start: at, end: at + 1, backward: false})
+		if (!focused() && lastPointer === "mouse") editor.focus({preventScroll: true})
+		if (focused()) writeSelection(remembered)
+		refresh()
+	}
+
+	// The voice message being recorded, when it is picked alone (as it starts): the selection, else nothing.
+	function recordingPicked() {
+		const file = recordingFile
+		if (!file || file.finishing || !model.files.includes(file)) return null
+		const range = (focused() && readSelection()) || remembered
+		if (!range || range.end - range.start !== 1 || model.text[range.start] !== OBJECT) return null
+		return model.files[countObjects(model.text, 0, range.start)] === file ? range : null
+	}
+
+	// Where what is typed goes while the recording is picked: after it and the space that follows it.
+	function afterRecording(range) {
+		const next = model.text[range.end]
+		return collapsed(range.end + (next === " " || next === "\t" || next === "\u00a0" ? 1 : 0))
+	}
+
+	// What is heard so far of the voice message being recorded (the host asks the server as it records): shown in its
+	// transcript's menu, as it grows.
+	function setRecordingTranscript(text) {
+		const file = recordingFile
+		if (destroyed || !file || typeof text !== "string" || file.heard === text) return
+		file.heard = text
+		if (previewed && previewed[FILE] === file) showPreview(previewed)
 	}
 
 	// Its time, as it runs.
@@ -3580,15 +3727,6 @@ function mount(host, options) {
 		}, 8000)
 	}
 
-	// Its ×: it is thrown away, its chip with it.
-	function discardRecording() {
-		const file = recordingFile
-		recordingFile = null
-		clearTimeout(finishTimer)
-		if (file) removeFile(file.key)
-		notify("onDiscard")
-	}
-
 	function updateFile(key, patch) {
 		if (destroyed || !patch || typeof patch !== "object") return
 		key = String(key)
@@ -3604,8 +3742,13 @@ function mount(host, options) {
 		const shown = current().files.some((file) => targets.has(file))
 		for (const file of targets) Object.assign(file, copyFile(patch))
 		for (const chip of editor.querySelectorAll(".pbx-chip")) if (targets.has(chip[FILE])) drawChip(chip, chip[FILE])
-		// (Its menu, if it shows, shows what changed: a transcript made, or corrected.)
-		if (previewed && targets.has(previewed[FILE])) showPreview(previewed)
+		// (Its menu, if it shows, shows what changed: a transcript made, or corrected. One being corrected there as
+		// more of it comes keeps what is typed, the rest put at its end.)
+		if (previewed && targets.has(previewed[FILE])) {
+			const typing = document.activeElement
+			if (typing && preview.contains(typing) && typing.hasAttribute?.("data-editable")) growTranscript(typing, patch)
+			else showPreview(previewed)
+		}
 		if (shown) emit()
 	}
 
@@ -3826,6 +3969,7 @@ function mount(host, options) {
 		clear,
 		focus,
 		setRecording,
+		setRecordingTranscript,
 		setDisabled,
 		setParties,
 		destroy,

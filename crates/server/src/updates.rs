@@ -15,12 +15,9 @@
 //! shows in the Updates section, never in a conversation (no message speaks for whoever started it). When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
 //! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
 //!
-//! Who updates: the admins, and the parties an admin lets (`may_update`, members or agents); the agent only for someone
-//! who may update too. Only an admin changes the source, and decides who may (see `access`).
-//!
-//! A workspace that deployed itself from one of its channels before (as Polybius once did) goes on as it did: at the
-//! first start without a source, that channel's repository (`deploy_channel`, else the channel named polybius, once it
-//! was deployed from) becomes the source, and its branch (`deploy_branch`, else `dev`) what is followed.
+//! Who updates: people only from a terminal on the server (`polybius update apply`, `polybius rollback`: no button in
+//! the app, 2026-11-22); an agent an admin lets (`may_update`), only when someone with a terminal on the server
+//! asks it (`agent_tools::update`). Only an admin changes the source, and decides which agents may (see `access`).
 
 use polybius_protocol::words::words;
 use std::{
@@ -38,7 +35,7 @@ use axum::{
     extract::{Path as UrlPath, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
+    EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
     User,
     access::{self, Act, Standing},
 };
@@ -289,62 +286,10 @@ pub async fn follows(state: &AppState) -> ApiResult<Follow> {
     Ok(setting(&state.accounts, FOLLOWS).await?.and_then(|f| Follow::parse(&f)).unwrap_or_else(default_follow))
 }
 
-/// The channel this workspace deployed itself from before, if it did: the one chosen then, else the channel named
-/// polybius, if Polybius was ever deployed here.
-async fn deployed_from(state: &AppState) -> ApiResult<Option<Channel>> {
-    if let Some(id) = setting(&state.accounts, "deploy_channel").await?.and_then(|id| id.parse::<Id>().ok())
-        && let Some(channel) = crate::chat::channel_by_id(&state.db, id).await?
-        && channel.kind == ChannelKind::Channel
-    {
-        return Ok(Some(channel));
-    }
-    if !deploy::ever_updated(&state.layout) && deploy::COMMIT.is_none() {
-        return Ok(None);
-    }
-    let id: Option<Id> = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT id FROM channels WHERE kind = 'channel' AND name = 'polybius' COLLATE NOCASE ORDER BY id LIMIT 1",
-                (),
-            )
-            .await?;
-        match rows.next().await? {
-            Some(row) => Some(row.get(0)?),
-            None => None,
-        }
-    };
-    match id {
-        Some(id) => crate::chat::channel_by_id(&state.db, id).await,
-        None => Ok(None),
-    }
-}
-
-/// Sets the source the first time, kept from then on: the repository of the channel this workspace deployed itself from
-/// before (with what it deployed from it followed), else `POLYBIUS_UPDATE_SOURCE`, else
-/// the project's own repository.
+/// Sets the source the first time, kept from then on: `POLYBIUS_UPDATE_SOURCE`, else the project's own repository.
 pub async fn establish(state: &AppState) -> ApiResult<()> {
     if setting(&state.accounts, SOURCE).await?.is_some_and(|s| !s.is_empty()) {
         return Ok(());
-    }
-    if let Some(channel) = deployed_from(state).await? {
-        let repo = state.git.path_of(channel.id);
-        let repo = std::path::absolute(&repo).unwrap_or(repo);
-        if repo.is_dir() {
-            let branch = setting(&state.accounts, "deploy_branch").await?.and_then(|b| Follow::parse(&b));
-            let follow = branch.unwrap_or_else(|| Follow::Branch("dev".into()));
-            set_setting(&state.accounts, SOURCE, Some(&repo.to_string_lossy())).await?;
-            set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
-            set_setting(&state.accounts, "deploy_channel", None).await?;
-            set_setting(&state.accounts, "deploy_branch", None).await?;
-            tracing::info!(
-                "Polybius follows {} of the repository of #{} ({}), as it deployed itself from it before",
-                follow.name(),
-                channel.name,
-                repo.display()
-            );
-            return Ok(());
-        }
     }
     let given = std::env::var("POLYBIUS_UPDATE_SOURCE").ok().filter(|s| !s.trim().is_empty());
     let first = match given.as_deref().map(checked_source) {
@@ -746,9 +691,15 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
     Ok(())
 }
 
-/// Starts an update to what is followed, by `who` (for `asker`, when the agent updates): asks the source for its
-/// commit now, then builds it in the background. Answers the commit. Who may update is checked before.
-pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiResult<String> {
+/// Starts an update to what is followed, by `who` (for `asker`, when the agent updates, from its session at `from`,
+/// woken there if it fails): asks the source for its commit now, then builds it in the background. Answers the commit.
+/// Who may update is checked before.
+pub async fn apply(
+    state: &AppState,
+    who: &User,
+    asker: Option<&User>,
+    from: Option<crate::jobs::Seat>,
+) -> ApiResult<String> {
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
@@ -767,8 +718,14 @@ pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiRes
                 .with("version", named(Some(&follow.name()), &commit)),
         ));
     }
+    let text = format!(
+        "Started an update to {}{}.",
+        named(Some(&follow.name()), &commit),
+        asker.map(|a| format!(", for {}", a.display_name)).unwrap_or_default()
+    );
+    crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::SERVER, &who.display_name, text)).await;
     let target = Target { source, reference: follow.reference(), followed: follow.name(), commit };
-    deploy::start(state, who, asker, target).await
+    deploy::start(state, who, asker, target, from).await
 }
 
 /// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
@@ -792,24 +749,44 @@ pub fn take_after_turn(seat: crate::jobs::Seat) -> Option<(User, User)> {
 }
 
 /// Starts the update asked for once the turn at `seat` ended (its changes now in), unless the turn failed or was
-/// stopped: then it is dropped, and the session is told so with its next input.
+/// stopped: then it is dropped. When it does not start, the session is woken to hear why (`wake_seat`), which this
+/// answers too.
 pub async fn start_after_turn(state: &AppState, seat: crate::jobs::Seat, failed: bool) -> Option<String> {
     let (agent, asker) = take_after_turn(seat)?;
-    if failed {
-        let said = "The update you asked for once your turn ended did not start: the turn failed or was stopped. Call \
-                    `update` again if it is still wanted.";
-        return Some(said.to_owned());
-    }
-    match apply(state, &agent, Some(&asker)).await {
-        Ok(commit) => {
-            tracing::info!("The agent updates Polybius to {commit} once its turn ended, for {}", asker.username);
-            None
+    let said = if failed {
+        "The update you asked for once your turn ended did not start: the turn failed or was stopped. Call `update` \
+         again if it is still wanted."
+            .to_owned()
+    } else {
+        match apply(state, &agent, Some(&asker), Some(seat)).await {
+            Ok(commit) => {
+                tracing::info!("The agent updates Polybius to {commit} once its turn ended, for {}", asker.username);
+                return None;
+            }
+            Err(problem) => {
+                tracing::warn!("The update the agent asked for once its turn ended could not start: {problem}");
+                format!("The update you asked for once your turn ended could not start: {problem}")
+            }
         }
-        Err(problem) => {
-            tracing::warn!("The update the agent asked for once its turn ended could not start: {problem}");
-            Some(format!("The update you asked for once your turn ended could not start: {problem}"))
+    };
+    wake_seat(state, agent, asker, seat, format!("A note from Polybius: {said}"));
+    Some(said)
+}
+
+/// Wakes the agent `agent`'s session at `seat` (for `asker`) to tell it `said` of an update it asked for, which it
+/// ended its turn waiting for: into its turn, else waking it, else in a session that starts there. (Spawned, its future
+/// boxed: it reaches the sessions, which reach the updates.)
+pub(crate) fn wake_seat(state: &AppState, agent: User, asker: User, seat: crate::jobs::Seat, said: String) {
+    let state = state.clone();
+    let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+        let (channel_id, thread) = seat.place;
+        let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await else { return };
+        match crate::agent_tools::wake(&state, &agent, &asker, &channel, thread, said, "note", None).await {
+            Ok(how) => tracing::info!("{} is told of its update: {how}", agent.username),
+            Err(why) => tracing::warn!("{} could not be told of its update: {why}", agent.username),
         }
-    }
+    });
+    tokio::spawn(task);
 }
 
 /// The updates in words, for the command line.
@@ -999,32 +976,12 @@ pub async fn check_now(State(state): State<AppState>, CurrentUser(me): CurrentUs
     Ok(Json(overview(&state).await?))
 }
 
-/// `POST /api/updates`: updates Polybius to what it follows (those who may update); it goes on in the background.
-pub async fn update_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&state, &me).await?;
-    to_completion(async move {
-        apply(&state, &me, None).await?;
-        Ok(Json(overview(&state).await?))
-    })
-    .await
-}
-
 /// Rolls back to the version before, by `who`, unless updates are managed outside Polybius here.
 pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
     deploy::roll_back(state, who).await
-}
-
-/// `POST /api/updates/rollback`: puts the version before back (those who may update); it goes on in the background.
-pub async fn rollback(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&state, &me).await?;
-    to_completion(async move {
-        roll_back(&state, &me).await?;
-        Ok(Json(overview(&state).await?))
-    })
-    .await
 }
 
 #[cfg(test)]
@@ -1189,7 +1146,7 @@ mod tests {
         assert!(mark_for(&users[0]) && !mark_for(&users[1]));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
-        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::legacy("/nonexistent")).unwrap_or_default());
+        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::within("/nonexistent")).unwrap_or_default());
     }
 
     #[tokio::test]
@@ -1240,39 +1197,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_workspace_that_deployed_from_a_channel_follows_it() {
-        // Deployed from the channel named polybius before (its log says so): it follows that channel's repository, on
-        // dev.
-        let (state, data, users) = people("updates-earlier").await;
-        let polybius = crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
-        std::fs::create_dir_all(state.git.path_of(polybius.id)).unwrap();
-        std::fs::write(data.join("deploy.log"), "Deploying…\n").unwrap();
-        establish(&state).await.unwrap();
-        let repo = std::path::absolute(state.git.path_of(polybius.id)).unwrap();
-        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
-        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
-        // Kept from then on.
-        set_setting(&state.accounts, "deploy_channel", Some("99")).await.unwrap();
-        establish(&state).await.unwrap();
-        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-        // Another channel chosen then, with its branch: it follows those.
-        let (state, data, users) = people("updates-chosen").await;
-        crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
-        let tools = crate::chat::make_channel(&state, &users[0], "tools", "", None, Vec::new()).await.unwrap();
-        std::fs::create_dir_all(state.git.path_of(tools.id)).unwrap();
-        set_setting(&state.accounts, "deploy_channel", Some(&tools.id.to_string())).await.unwrap();
-        set_setting(&state.accounts, "deploy_branch", Some("main")).await.unwrap();
-        let repo = std::path::absolute(state.git.path_of(tools.id)).unwrap();
-        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
-        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("main".into()));
-        assert_eq!(setting(&state.accounts, "deploy_channel").await.unwrap(), None);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-        // Never deployed (a channel named polybius is just a channel): the project's own repository, v1.
-        let (state, data, users) = people("updates-new").await;
-        crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
+    async fn a_new_installation_follows_the_projects_own_repository() {
+        let (state, data, _) = people("updates-new").await;
         assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
         drop(state);
@@ -1327,13 +1253,13 @@ mod tests {
         for who in [ada, bo] {
             assert!(view(State(state.clone()), as_now(&state, who).await).await.is_ok());
             assert!(check_now(State(state.clone()), as_now(&state, who).await).await.is_ok());
-            let updated = update_now(State(state.clone()), as_now(&state, who).await).await;
+            let updated = apply(&state, &as_now(&state, who).await.0, None, None).await;
             assert!(
                 matches!(&updated, Err(ApiError::BadRequest(said)) if said.english().starts_with("The source could not be reached")),
                 "{:?}",
                 updated.err()
             );
-            let rolled = rollback(State(state.clone()), as_now(&state, who).await).await;
+            let rolled = roll_back(&state, &as_now(&state, who).await.0).await;
             assert!(matches!(rolled, Err(ApiError::BadRequest(_))));
             let follows = EditUpdates { follows: Some("dev".into()), ..EditUpdates::default() };
             let Json(chosen) = edit_as(who, follows).await.unwrap();
@@ -1349,13 +1275,10 @@ mod tests {
         // Cy (not let): nothing.
         assert!(forbidden(&view(State(state.clone()), as_now(&state, cy).await).await));
         assert!(forbidden(&check_now(State(state.clone()), as_now(&state, cy).await).await));
-        assert!(forbidden(&update_now(State(state.clone()), as_now(&state, cy).await).await));
-        assert!(forbidden(&rollback(State(state.clone()), as_now(&state, cy).await).await));
         assert!(forbidden(&edit_as(cy, EditUpdates { follows: Some("v1".into()), ..EditUpdates::default() }).await));
         // Who may update is said in the updates' words.
         assert!(described(&state).await.unwrap().contains("The admins update, and so may @bo."));
         grant(&state, bo.id, false, None).await.unwrap();
-        assert!(forbidden(&update_now(State(state.clone()), as_now(&state, bo).await).await));
         assert!(described(&state).await.unwrap().contains("Only the admins update"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

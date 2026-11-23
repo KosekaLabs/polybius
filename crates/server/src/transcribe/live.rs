@@ -1,8 +1,11 @@
 //! Voice messages transcribed while they are recorded, so the transcript comes seconds after the last word rather than
 //! a whole recording's time after it: the browser sends each second of a recording as it comes (`PUT
 //! /api/voice/live/{key}/{seq}`), the server keeps them end to end (a recording cut short, which decodes as far as it
-//! goes), and once 32 seconds are there past what is transcribed, transcribes the next 24 to 30, cut at the quietest
-//! half second there (between two words, not in one), in the language heard in the first part. When the voice message
+//! goes), and once 14 seconds are there past what is transcribed, transcribes the next 8 to 12, cut at the quietest
+//! half second there (between two words, not in one), in the language heard in the first part: so the transcript
+//! follows the voice a quarter of a minute behind at most, and what is left to transcribe once it is sent is short,
+//! however long the voice message (2026-11-22). What is heard so far is told to whoever asks
+//! (`GET /api/voice/live/{key}`: the transcript as it grows, for the voice message's transcript while it is recorded). When the voice message
 //! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined.
 //!
 //! Only while the model is on the graphics card now (`card`): a part is not kept waiting for it, while the whole
@@ -30,11 +33,11 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// What is transcribed as soon as there is that much past what is: enough for a window and the search for a cut.
-const AHEAD: f64 = 32.0;
+/// What is transcribed as soon as there is that much past what is: enough for a part and the search for a cut.
+const AHEAD: f64 = 14.0;
 /// Where a part may end, after its start: the quietest half second between these.
-const CUT_FROM: f64 = 24.0;
-const CUT_TO: f64 = 30.0;
+const CUT_FROM: f64 = 8.0;
+const CUT_TO: f64 = 12.0;
 /// The stretch whose loudness is weighed, looking for a cut.
 const QUIET: f64 = 0.5;
 /// Looked at every so many pieces (seconds), not at each: each look decodes the recording so far.
@@ -197,6 +200,13 @@ pub async fn discard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> A
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /api/voice/live/{key}`: what is heard so far of a recording under way (`{"text": …}`, empty before its first
+/// part is transcribed, or for a recording unknown here).
+pub async fn heard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> axum::Json<serde_json::Value> {
+    let text = if valid(&key) { live().get(&slot(me.id, &key)).map(|l| l.texts.join(" ")) } else { None };
+    axum::Json(serde_json::json!({ "text": text.unwrap_or_default() }))
+}
+
 /// Transcribes the next parts of the recording in `slot`, while there is enough past what is.
 async fn advance(state: AppState, slot: String) {
     loop {
@@ -318,35 +328,50 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
         return None;
     }
     let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None, language: entry.language };
-    let rest = super::part(state, ask, false).await.and_then(|heard| heard.ok_or_else(|| "nothing heard".to_owned()));
-    Some(rest.map(|rest| {
-        let mut texts = entry.texts;
-        if !rest.text.is_empty() {
-            texts.push(rest.text);
-        }
-        texts.join(" ")
-    }))
+    Some(joined(entry.texts, super::part(state, ask, false).await))
+}
+
+/// The transcript of a voice message recorded live: the parts heard while it was recorded (`texts`), then what was
+/// heard in the rest after them. A rest with no speech in it (a silence at the end: none heard) leaves the parts as they
+/// are; only a rest that failed fails it all (and the voice message is transcribed whole).
+fn joined(mut texts: Vec<String>, rest: Result<Option<super::Heard>, String>) -> Result<String, String> {
+    if let Some(rest) = rest?.filter(|rest| !rest.text.is_empty()) {
+        texts.push(rest.text);
+    }
+    Ok(texts.join(" "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // A regression (2026-11-22): a silence after the last part, heard as nothing, threw away the whole transcript.
+    #[test]
+    fn a_silent_rest_keeps_the_parts_heard_live() {
+        let parts = || vec!["First part.".to_owned(), "Second part.".to_owned()];
+        let heard = |text: &str| Ok(Some(crate::transcribe::Heard { text: text.into(), language: None }));
+        assert_eq!(joined(parts(), Ok(None)).unwrap(), "First part. Second part.");
+        assert_eq!(joined(parts(), heard("")).unwrap(), "First part. Second part.");
+        assert_eq!(joined(parts(), heard("The end.")).unwrap(), "First part. Second part. The end.");
+        assert_eq!(joined(Vec::new(), heard("All of it.")).unwrap(), "All of it.");
+        assert!(joined(parts(), Err("the card failed".into())).is_err());
+    }
+
     #[test]
     fn a_part_ends_in_the_quiet() {
         let rate = 16_000;
-        // 40 seconds of a tone, silent from 27 to 27.6 s.
+        // 40 seconds of a tone, silent from 10 to 10.6 s.
         #[allow(clippy::cast_precision_loss)]
         let samples: Vec<f32> = (0..40 * rate)
             .map(|i| {
                 let t = i as f64 / f64::from(rate);
-                if (27.0..27.6).contains(&t) { 0.0 } else { (t * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.3 }
+                if (10.0..10.6).contains(&t) { 0.0 } else { (t * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.3 }
             })
             .collect();
         let cut = cut_after(&samples, rate, 0.0).unwrap();
-        assert!((27.0..27.6).contains(&cut), "{cut}");
-        assert_eq!(cut_after(&samples, rate, 10.0), None, "not enough after 10 s yet");
-        assert_eq!(cut_after(&samples[..31 * rate as usize], rate, 0.0), None);
+        assert!((10.0..10.6).contains(&cut), "{cut}");
+        assert_eq!(cut_after(&samples, rate, 30.0), None, "not enough after 30 s yet");
+        assert_eq!(cut_after(&samples[..13 * rate as usize], rate, 0.0), None);
     }
 
     #[test]
