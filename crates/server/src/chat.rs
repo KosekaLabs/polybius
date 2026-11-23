@@ -9,7 +9,7 @@ use axum::{
 use polybius_protocol::words::words;
 use polybius_protocol::{
     AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel,
-    NewDirect, NewMessage, Push, Role, SentFrom, Thread, User, Workspace,
+    NewDirect, NewMessage, Push, Role, SentFrom, User, Workspace,
     access::{self, Act, Standing},
     words::Notice,
 };
@@ -716,15 +716,18 @@ pub async fn open_direct(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct Page {
+    /// The thread to read (its first message, or a reply in it); none: the conversation outside threads.
+    thread: Option<Id>,
     /// Only messages older than this one.
     before: Option<Id>,
     limit: Option<i64>,
 }
 
-/// `GET /api/channels/{id}/messages?before=&limit=`: the channel's latest messages (not the replies in threads),
-/// oldest first.
+/// `GET /api/channels/{id}/messages?thread=&before=&limit=`: a page of a place's messages, oldest first, its latest
+/// unless `before` asks for older ones: the conversation's outside threads (not the replies in threads), or with
+/// `thread`, that thread's (its first message and its replies).
 pub async fn list_messages(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -732,9 +735,17 @@ pub async fn list_messages(
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Message>>> {
     accessible_channel(&state.db, id, &me).await?;
+    let thread_root = match page.thread {
+        Some(thread) => {
+            let message = message_by_id(&state.db, thread).await?.filter(|m| m.channel_id == id);
+            let message = message.ok_or_else(|| ApiError::NotFound("This thread does not exist.".into()))?;
+            Some(message.thread_root.unwrap_or(message.id))
+        }
+        None => None,
+    };
     let limit = page.limit.unwrap_or(50);
     let before = page.before.unwrap_or(i64::MAX);
-    Ok(Json(messages_before(&state.db, id, None, before, limit).await?))
+    Ok(Json(messages_before(&state.db, id, thread_root, before, limit).await?))
 }
 
 /// The condition on `messages m` of a place, given as the conversation `?1` and the thread `?2` (0 for none): the
@@ -1124,22 +1135,6 @@ async fn complete(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     crate::pulls::attach(db, messages).await?;
     crate::comments::attach(db, messages).await?;
     crate::approvals::attach(db, messages).await
-}
-
-/// `GET /api/messages/{id}/thread`: a message's thread (asked of a reply, its whole thread).
-pub async fn thread(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<Thread>> {
-    let (message, _) = accessible_message(&state.db, id, &me).await?;
-    let root = match message.thread_root {
-        Some(root_id) => message_by_id(&state.db, root_id).await?.ok_or(ApiError::Internal)?,
-        None => message,
-    };
-    let mut replies = messages_in(&state.db, root.channel_id, Some(root.id), None).await?;
-    replies.retain(|m| m.id != root.id);
-    Ok(Json(Thread { root, replies }))
 }
 
 /// `PATCH /api/messages/{id}`: its author edits a message, and may add files they uploaded to it (a voice recording
@@ -1858,9 +1853,21 @@ mod tests {
         assert_eq!(wrote, [(replies[0], bo.id), (replies[1], ada.id), (last, bo.id)]);
         // A thread of another conversation is not one here.
         assert!(messages_in(&state.db, other.id, replied, None).await.unwrap().is_empty());
-        // The thread as the page asks for it: its first message, and its replies.
-        let Json(asked_for) = thread(State(state.clone()), CurrentUser(bo.clone()), Path(last)).await.unwrap();
-        assert_eq!((asked_for.root.id, ids(asked_for.replies)), (asked, vec![replies[0], replies[1], last]));
+        // As the pages ask for them: the conversation's latest outside threads; a thread (named by its first message
+        // or by a reply in it), its latest too; and the page before a message.
+        let page = async |who: &User, of: Id, page: Page| {
+            list_messages(State(state.clone()), CurrentUser(who.clone()), Path(of), Query(page)).await.map(|Json(m)| ids(m))
+        };
+        assert_eq!(page(bo, channel.id, Page::default()).await.unwrap(), [first, asked, third]);
+        assert_eq!(page(bo, channel.id, Page { thread: Some(asked), ..Page::default() }).await.unwrap(), whole);
+        let newest = Page { thread: Some(last), limit: Some(2), ..Page::default() };
+        assert_eq!(page(bo, channel.id, newest).await.unwrap(), [replies[1], last]);
+        let older = Page { thread: Some(asked), before: Some(replies[1]), limit: Some(2) };
+        assert_eq!(page(bo, channel.id, older).await.unwrap(), [asked, replies[0]]);
+        // A thread of another conversation is not one there, and a conversation is read only by who is in it.
+        let elsewhere = page(ada, other.id, Page { thread: Some(asked), ..Page::default() }).await;
+        assert!(matches!(elsewhere, Err(ApiError::NotFound(_))));
+        assert!(matches!(page(bo, other.id, Page::default()).await, Err(ApiError::NotFound(_))));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

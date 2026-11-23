@@ -861,13 +861,29 @@ impl Store {
         });
     }
 
-    /// Opens a thread beside the conversation, if that conversation is still the one open when it arrives.
+    /// Opens a thread of the conversation open beside it, if that conversation is still the one open when it arrives:
+    /// its messages, read as the conversation's are, a page at a time from the latest back to its first message.
     pub fn open_thread(self, root: Id) {
+        let Some(channel) = self.current.get_untracked() else { return };
         spawn_local(async move {
-            match api::get::<Thread>(&format!("/api/messages/{root}/thread")).await {
-                Ok(thread) if self.current.get_untracked() == Some(thread.root.channel_id) => self.thread.set(Some(thread)),
-                Ok(_) => {}
-                Err(e) => self.fail(e),
+            let mut messages: Vec<Message> = Vec::new();
+            loop {
+                let before = messages.first().map(|m| format!("&before={}", m.id)).unwrap_or_default();
+                let page = format!("/api/channels/{channel}/messages?thread={root}&limit={PAGE}{before}");
+                match api::get::<Vec<Message>>(&page).await {
+                    Ok(older) => {
+                        let last = older.len() < PAGE;
+                        messages = merge(older, messages);
+                        if last {
+                            break;
+                        }
+                    }
+                    Err(e) => return self.fail(e),
+                }
+            }
+            if self.current.get_untracked() == Some(channel) && !messages.is_empty() {
+                let root = messages.remove(0);
+                self.thread.set(Some(Thread { root, replies: messages }));
             }
         });
     }
