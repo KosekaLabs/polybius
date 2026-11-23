@@ -3801,7 +3801,7 @@ pub(crate) mod tests {
         assert_eq!(message_of(&repo, "dev"), message);
         assert!(newest_held_card(&state).await.is_none());
         crate::announce::said_in_channel(&state, &claude, channel.id, &channel.name, &repo, &before).await;
-        let said = crate::chat::recent_messages(&state.db, channel.id, 1).await.unwrap();
+        let said = crate::chat::messages_in(&state.db, channel.id, None, Some(1)).await.unwrap();
         assert_eq!(said[0].author_id, cy.id);
         let push = said[0].push.clone().unwrap();
         let commit = &push.refs[0].commits[0];

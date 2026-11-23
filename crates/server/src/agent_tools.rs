@@ -2522,7 +2522,7 @@ pub(crate) mod tests {
         assert_eq!(crate::chat::direct_of(&state.db, users[3].id, users[2].id).await.unwrap().unwrap().id, direct.id);
         // In a channel the asker is in, in a thread too.
         call(&state, &bo, &calls, "post", &json!({ "to": "#team", "text": "Me too.", "thread": 2 })).await.unwrap();
-        let thread = crate::chat::thread_messages(&state.db, 1).await.unwrap();
+        let thread = crate::chat::messages_in(&state.db, 3, Some(1), None).await.unwrap();
         assert_eq!(thread.last().unwrap().body, "Me too.");
         // The agent writes where it chooses: it joins a channel it is not in, whoever asked (it is autonomous).
         call(&state, &bo, &calls, "post", &post("#design", "Done.")).await.unwrap();

@@ -737,8 +737,18 @@ pub async fn list_messages(
     Ok(Json(messages_before(&state.db, id, None, before, limit).await?))
 }
 
-/// A page of a conversation's messages older than `before`, oldest first: outside threads, or a thread's (its first
-/// message and its replies). At most `limit` of them (and never more than a page holds).
+/// The condition on `messages m` of a place, given as the conversation `?1` and the thread `?2` (0 for none): the
+/// conversation outside threads, or the thread (its first message and its replies). Every reading of a place's
+/// messages goes by it; it is said so that each kind of place is read through its index.
+fn in_place(thread_root: Option<Id>) -> &'static str {
+    match thread_root {
+        None => "m.channel_id = ?1 AND ?2 = 0 AND m.thread_root IS NULL",
+        Some(_) => "m.channel_id = ?1 AND (m.id = ?2 OR m.thread_root = ?2)",
+    }
+}
+
+/// A page of a place's messages (outside threads, or a thread: its first message and its replies) older than
+/// `before`, oldest first. At most `limit` of them (and never more than a page holds).
 pub async fn messages_before(
     db: &Db,
     channel_id: Id,
@@ -746,31 +756,30 @@ pub async fn messages_before(
     before: Id,
     limit: i64,
 ) -> ApiResult<Vec<Message>> {
-    let limit = limit.clamp(1, MAX_PAGE);
+    newest_before(db, channel_id, thread_root, before, Some(limit.clamp(1, MAX_PAGE))).await
+}
+
+/// A place's messages, oldest first: its newest `limit`, or with none, all of them (a thread read whole).
+pub async fn messages_in(db: &Db, channel_id: Id, thread_root: Option<Id>, limit: Option<i64>) -> ApiResult<Vec<Message>> {
+    newest_before(db, channel_id, thread_root, Id::MAX, limit).await
+}
+
+/// A place's messages older than `before`, oldest first: the newest `limit` of them, or all.
+async fn newest_before(
+    db: &Db,
+    channel_id: Id,
+    thread_root: Option<Id>,
+    before: Id,
+    limit: Option<i64>,
+) -> ApiResult<Vec<Message>> {
     let mut messages = {
         let conn = db.conn().await;
-        let mut rows = match thread_root {
-            Some(root) => {
-                conn.query(
-                    format!(
-                        "SELECT {MESSAGE_COLUMNS} FROM messages m
-                         WHERE m.channel_id = ?1 AND (m.id = ?2 OR m.thread_root = ?2) AND m.id < ?3
-                         ORDER BY m.id DESC LIMIT ?4"
-                    ),
-                    (channel_id, root, before, limit),
-                )
-                .await?
-            }
-            None => {
-                conn.query(
-                    format!(
-                        "SELECT {MESSAGE_COLUMNS} FROM messages m
-                         WHERE m.channel_id = ?1 AND m.thread_root IS NULL AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3"
-                    ),
-                    (channel_id, before, limit),
-                )
-                .await?
-            }
+        let here = in_place(thread_root);
+        let all = format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {here} AND m.id < ?3 ORDER BY m.id DESC");
+        let place = thread_root.unwrap_or(0);
+        let mut rows = match limit {
+            Some(limit) => conn.query(format!("{all} LIMIT ?4"), (channel_id, place, before, limit)).await?,
+            None => conn.query(all, (channel_id, place, before)).await?,
         };
         let mut messages = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -782,11 +791,6 @@ pub async fn messages_before(
     complete(db, &mut messages).await?;
     Ok(messages)
 }
-
-/// The condition on `messages m` of a place: the conversation `?1`, outside threads when `?2` is 0, else the thread
-/// `?2` (its first message and its replies).
-const IN_PLACE: &str =
-    "m.channel_id = ?1 AND ((?2 = 0 AND m.thread_root IS NULL) OR (?2 <> 0 AND (m.id = ?2 OR m.thread_root = ?2)))";
 
 /// The messages of a place (outside threads, or a thread) that came after the message `after`, oldest first: the
 /// newest `limit` of them (never more than a page holds).
@@ -800,8 +804,8 @@ pub async fn messages_after(
     let limit = limit.clamp(1, MAX_PAGE);
     let mut messages = {
         let conn = db.conn().await;
-        let sql =
-            format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {IN_PLACE} AND m.id > ?3 ORDER BY m.id DESC LIMIT ?4");
+        let here = in_place(thread_root);
+        let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {here} AND m.id > ?3 ORDER BY m.id DESC LIMIT ?4");
         let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after, limit)).await?;
         let mut messages = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -819,9 +823,10 @@ pub async fn messages_after(
 pub async fn edited_after(db: &Db, channel_id: Id, thread_root: Option<Id>, up_to: Id, since: i64) -> ApiResult<Vec<Message>> {
     let mut messages = {
         let conn = db.conn().await;
+        let here = in_place(thread_root);
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages m
-             WHERE {IN_PLACE} AND m.id <= ?3 AND m.edited_at > ?4 ORDER BY m.id LIMIT ?5"
+             WHERE {here} AND m.id <= ?3 AND m.edited_at > ?4 ORDER BY m.id LIMIT ?5"
         );
         let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), up_to, since, MAX_PAGE)).await?;
         let mut messages = Vec::new();
@@ -838,9 +843,10 @@ pub async fn edited_after(db: &Db, channel_id: Id, thread_root: Option<Id>, up_t
 /// it is a commit notice (Polybius's words, posted as from its commits' author).
 pub async fn senders_after(db: &Db, channel_id: Id, thread_root: Option<Id>, after: Id) -> ApiResult<Vec<(Id, Id, i64, bool)>> {
     let conn = db.conn().await;
+    let here = in_place(thread_root);
     let sql = format!(
         "SELECT m.id, m.author_id, m.created_at, m.push IS NOT NULL FROM messages m
-         WHERE {IN_PLACE} AND m.id > ?3 ORDER BY m.id"
+         WHERE {here} AND m.id > ?3 ORDER BY m.id"
     );
     let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after)).await?;
     let mut senders = Vec::new();
@@ -1131,17 +1137,8 @@ pub async fn thread(
         Some(root_id) => message_by_id(&state.db, root_id).await?.ok_or(ApiError::Internal)?,
         None => message,
     };
-    let conn = state.db.conn().await;
-    let mut rows = conn
-        .query(format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.thread_root = ?1 ORDER BY m.id"), [root.id])
-        .await?;
-    let mut replies = Vec::new();
-    while let Some(row) = rows.next().await? {
-        replies.push(message_from(&row)?);
-    }
-    drop(rows);
-    drop(conn);
-    complete(&state.db, &mut replies).await?;
+    let mut replies = messages_in(&state.db, root.channel_id, Some(root.id), None).await?;
+    replies.retain(|m| m.id != root.id);
     Ok(Json(Thread { root, replies }))
 }
 
@@ -1383,50 +1380,6 @@ pub async fn search_ids(db: &Db, channels: &[Id], words: &[String], before: Id, 
         ids.push(row.get::<Id>(0)?);
     }
     Ok(ids)
-}
-
-/// A thread's messages, its first message then the replies, oldest first (for the agents).
-pub async fn thread_messages(db: &Db, root: Id) -> ApiResult<Vec<Message>> {
-    let mut messages = {
-        let conn = db.conn().await;
-        let mut rows = conn
-            .query(
-                format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1 OR m.thread_root = ?1 ORDER BY m.id"),
-                [root],
-            )
-            .await?;
-        let mut messages = Vec::new();
-        while let Some(row) = rows.next().await? {
-            messages.push(message_from(&row)?);
-        }
-        messages
-    };
-    complete(db, &mut messages).await?;
-    Ok(messages)
-}
-
-/// A channel's latest `limit` messages outside threads, oldest first (for the agents).
-pub async fn recent_messages(db: &Db, channel_id: Id, limit: i64) -> ApiResult<Vec<Message>> {
-    let mut messages = {
-        let conn = db.conn().await;
-        let mut rows = conn
-            .query(
-                format!(
-                    "SELECT {MESSAGE_COLUMNS} FROM messages m
-                     WHERE m.channel_id = ?1 AND m.thread_root IS NULL ORDER BY m.id DESC LIMIT ?2"
-                ),
-                (channel_id, limit),
-            )
-            .await?;
-        let mut messages = Vec::new();
-        while let Some(row) = rows.next().await? {
-            messages.push(message_from(&row)?);
-        }
-        messages
-    };
-    messages.reverse();
-    complete(db, &mut messages).await?;
-    Ok(messages)
 }
 
 #[cfg(test)]
@@ -1862,6 +1815,52 @@ mod tests {
         // A browser's id the person never connected with names no device.
         assert_eq!(crate::devices::sent_from(&state.accounts, ada.id, "unknown-browser-key").await, None);
         assert_eq!(crate::devices::sent_from(&state.accounts, ada.id, "").await, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_place_is_read_the_same_way_outside_threads_and_in_a_thread() {
+        let (state, data, users) = crate::deploy::tests::people("place-pages").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let say = async |who: &User, body: &str, thread_root: Option<Id>| {
+            let form = NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
+            post_as(&state, channel.id, who, form).await.unwrap().0.id
+        };
+        // Three messages outside threads, the second with three replies; another conversation's is never read.
+        let first = say(ada, "One.", None).await;
+        let asked = say(ada, "Two?", None).await;
+        let replies = [say(bo, "Yes.", Some(asked)).await, say(ada, "Sure?", Some(asked)).await];
+        let third = say(bo, "Three.", None).await;
+        let last = say(bo, "Sure.", Some(asked)).await;
+        let other = make_channel(&state, ada, "Plans", "", None, Vec::new()).await.unwrap();
+        let elsewhere = NewMessage { body: "Elsewhere.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        post_as(&state, other.id, ada, elsewhere).await.unwrap();
+        let ids = |messages: Vec<Message>| messages.iter().map(|m| m.id).collect::<Vec<_>>();
+        let (main, replied) = (None, Some(asked));
+
+        // A place whole, oldest first: outside threads, no reply; a thread, its first message and its replies.
+        assert_eq!(ids(messages_in(&state.db, channel.id, main, None).await.unwrap()), [first, asked, third]);
+        let whole = [asked, replies[0], replies[1], last];
+        assert_eq!(ids(messages_in(&state.db, channel.id, replied, None).await.unwrap()), whole);
+        // Its newest ones, and a page of those before a message: the same in both.
+        assert_eq!(ids(messages_in(&state.db, channel.id, main, Some(2)).await.unwrap()), [asked, third]);
+        assert_eq!(ids(messages_in(&state.db, channel.id, replied, Some(2)).await.unwrap()), [replies[1], last]);
+        assert_eq!(ids(messages_before(&state.db, channel.id, main, third, 1).await.unwrap()), [asked]);
+        assert_eq!(ids(messages_before(&state.db, channel.id, replied, last, 2).await.unwrap()), [replies[0], replies[1]]);
+        assert_eq!(ids(messages_before(&state.db, channel.id, replied, replies[0], 9).await.unwrap()), [asked]);
+        // What came after one, and who wrote it.
+        assert_eq!(ids(messages_after(&state.db, channel.id, main, first, 9).await.unwrap()), [asked, third]);
+        assert_eq!(ids(messages_after(&state.db, channel.id, replied, replies[0], 9).await.unwrap()), [replies[1], last]);
+        let senders = senders_after(&state.db, channel.id, replied, asked).await.unwrap();
+        let wrote: Vec<(Id, Id)> = senders.iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(wrote, [(replies[0], bo.id), (replies[1], ada.id), (last, bo.id)]);
+        // A thread of another conversation is not one here.
+        assert!(messages_in(&state.db, other.id, replied, None).await.unwrap().is_empty());
+        // The thread as the page asks for it: its first message, and its replies.
+        let Json(asked_for) = thread(State(state.clone()), CurrentUser(bo.clone()), Path(last)).await.unwrap();
+        assert_eq!((asked_for.root.id, ids(asked_for.replies)), (asked, vec![replies[0], replies[1], last]));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
