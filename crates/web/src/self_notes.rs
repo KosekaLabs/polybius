@@ -199,7 +199,7 @@ pub fn notes(store: Store, channel_id: Id) -> View {
 fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy + 'static) -> View {
     let order = create_selector(move || {
         let me = store.me_id();
-        store.messages.with(|all| note_order(all, me))
+        store.conversation.messages.with(|all| note_order(all, me))
     });
     // The note whose menu is open, with its button; and the one just copied (its button shows a check a moment).
     let menu = create_signal(None::<(Id, web_sys::Element)>);
@@ -209,13 +209,13 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
     let more = move || {
         let Some(element) = scroller.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
         let left = element.scroll_height() - element.scroll_top() - element.client_height();
-        if left < NEAR_END_PX && store.more_before.get_untracked() {
+        if left < NEAR_END_PX && store.conversation.more_before.get_untracked() {
             store.load_older();
         }
     };
     create_effect(move || {
         order.track();
-        store.more_before.track();
+        store.conversation.more_before.track();
         // (Once the new cards are laid out.)
         Timeout::new(50, move || {
             if order.is_alive() {
@@ -252,7 +252,7 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
                     view! {}
                 })
                 div(class="notes-grid", role="list", aria-label=tr("Notes")) { (list) }
-                (if store.more_before.get() {
+                (if store.conversation.more_before.get() {
                     view! {
                         div(class="flex justify-center py-1") {
                             button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| store.load_older()) {
@@ -288,7 +288,8 @@ fn card(
     menu: Signal<Option<(Id, web_sys::Element)>>,
     copied: Signal<Option<Id>>,
 ) -> View {
-    let preview = create_selector(move || store.messages.with(|all| all.iter().find(|m| m.id == id).map(Preview::of)));
+    let shown = store.conversation.messages;
+    let preview = create_selector(move || shown.with(|all| all.iter().find(|m| m.id == id).map(Preview::of)));
     let open_it = move |_| crate::ui::cross_fade(move || open.set(Some(Opened::Note(id))));
     let open_menu = move |e: web_sys::MouseEvent| {
         if let Some(button) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
@@ -379,7 +380,7 @@ fn note_menu(
     ];
     let pick = move |action| match action {
         Action::Copy => {
-            let text = store.messages.with_untracked(|all| {
+            let text = store.conversation.messages.with_untracked(|all| {
                 all.iter().find(|m| m.id == id).map(|m| {
                     marks::replace(&m.body, |file| m.attachments.iter().find(|a| a.id == file).map(|a| a.name.clone()))
                 })
@@ -408,7 +409,7 @@ fn note_menu(
             if confirmed {
                 spawn_local(async move {
                     match api::delete::<()>(&format!("/api/messages/{id}")).await {
-                        Ok(()) => store.messages.update(|all| all.retain(|m| m.id != id)),
+                        Ok(()) => store.conversation.messages.update(|all| all.retain(|m| m.id != id)),
                         Err(e) => store.fail(e),
                     }
                 });
@@ -497,7 +498,7 @@ fn show(store: Store, message: &Message) {
     if store.current.get_untracked() != Some(message.channel_id) || message.thread_root.is_some() {
         return;
     }
-    store.messages.update(|all| match all.iter_mut().find(|m| m.id == message.id) {
+    store.conversation.messages.update(|all| match all.iter_mut().find(|m| m.id == message.id) {
         Some(known) => *known = message.clone(),
         None => {
             all.push(message.clone());
@@ -586,7 +587,7 @@ impl Doc {
             if doc.left.get() && doc.is_blank() {
                 if let Some(id) = doc.id.take() {
                     match api::delete::<()>(&format!("/api/messages/{id}")).await {
-                        Ok(()) => doc.store.messages.update(|all| all.retain(|m| m.id != id)),
+                        Ok(()) => doc.store.conversation.messages.update(|all| all.retain(|m| m.id != id)),
                         Err(e) if e.status == 404 => {}
                         Err(e) => doc.store.fail(e),
                     }
@@ -600,7 +601,7 @@ impl Doc {
     async fn save_once(&self) -> bool {
         // (A file already gone from the note, deleted from another device, is not asked for again.)
         if let Some(id) = self.id.get() {
-            let still = self.store.messages.with_untracked(|all| {
+            let still = self.store.conversation.messages.with_untracked(|all| {
                 all.iter().find(|m| m.id == id).map(|m| m.attachments.iter().map(|a| a.id).collect::<Vec<_>>())
             });
             let still = still.unwrap_or_else(|| self.carried.borrow().clone());
@@ -704,7 +705,7 @@ fn note_files(
 /// note.
 fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Opened>>) -> View {
     let message = match opened {
-        Opened::Note(id) => store.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
+        Opened::Note(id) => store.conversation.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
         Opened::New(_) => None,
     };
     let (title, text) = message.as_ref().map(|m| parse_note(&m.body)).unwrap_or_default();
@@ -842,7 +843,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
     // Its files and voice recordings, as the note's message carries them now.
     let current = create_selector(move || {
         let id = shown_id.get()?;
-        store.messages.with(|all| all.iter().find(|m| m.id == id).cloned())
+        store.conversation.messages.with(|all| all.iter().find(|m| m.id == id).cloned())
     });
     let file_ids =
         create_selector(move || current.with(|m| m.as_ref().map(|m| m.attachments.iter().map(|a| a.id).collect::<Vec<_>>())));

@@ -11,7 +11,7 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
-    PartyStatus, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Thread, User, Workspace,
+    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, User, Workspace,
     access::{self, Act, Standing},
 };
 use serde::{Deserialize, Serialize};
@@ -292,14 +292,10 @@ pub struct Store {
     pub invite: Signal<Option<(String, polybius_protocol::InviteInfo)>>,
     /// The conversation open.
     pub current: Signal<Option<Id>>,
-    /// Its messages (not the replies in threads), oldest first.
-    pub messages: Signal<Vec<Message>>,
-    /// Whether older messages may exist before the first one loaded.
-    pub more_before: Signal<bool>,
-    /// Whether a page of older messages is being loaded.
-    pub loading_older: Signal<bool>,
-    /// The thread open beside the conversation.
-    pub thread: Signal<Option<Thread>>,
+    /// What its pane shows: its messages outside threads.
+    pub conversation: Shown,
+    /// What the pane beside it shows: the thread open, if one is.
+    pub thread: Shown,
     /// Where the person stands in each of their conversations: what they read, and what others wrote (`reads.rs`).
     pub standing: Signal<crate::reads::Standing>,
     /// The conversations with messages new to the person, as `standing` says: the same on all their devices.
@@ -399,6 +395,66 @@ pub struct Store {
 
 const PAGE: usize = 50;
 
+/// What a pane shows of a place of the conversation open (`Place`): the conversation's pane shows it outside threads,
+/// the pane beside it a thread. Both are one thing, loaded through the same pages and kept up to date by the same
+/// events; a thread's first message is its first.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    /// Whether it is the thread's pane.
+    in_thread: bool,
+    /// The thread shown, by its first message: none in the conversation's pane, and in the thread's while it is closed.
+    /// (The first of `messages`, in the thread's pane: it is open while it shows something, so what it shows and
+    /// whether it is open change as one.)
+    pub root: ReadSignal<Option<Id>>,
+    /// The place's messages loaded so far, oldest first.
+    pub messages: Signal<Vec<Message>>,
+    /// Whether older messages may exist before the first one loaded.
+    pub more_before: Signal<bool>,
+    /// Whether a page of older messages is being loaded.
+    pub loading_older: Signal<bool>,
+}
+
+impl Shown {
+    fn new(in_thread: bool) -> Self {
+        let messages = create_signal(Vec::<Message>::new());
+        let root = match in_thread {
+            true => create_selector(move || messages.with(|m| m.first().map(|m| m.id))),
+            false => *create_signal(None),
+        };
+        Self { in_thread, root, messages, more_before: create_signal(false), loading_older: create_signal(false) }
+    }
+
+    /// Shows nothing any more (the thread's pane closes; another conversation opens).
+    pub fn close(self) {
+        self.more_before.set(false);
+        self.messages.set(Vec::new());
+    }
+
+    /// Shows the thread begun by the first of `messages`, whole.
+    fn show_thread(self, messages: Vec<Message>) {
+        if !messages.is_empty() {
+            self.more_before.set(false);
+            self.messages.set(messages);
+        }
+    }
+
+    /// The place it shows in the conversation `channel`, if it shows one.
+    fn place(self, channel: Id) -> Option<Place> {
+        match (self.in_thread, self.root.get_untracked()) {
+            (false, _) => Some((channel, None)),
+            (true, Some(root)) => Some((channel, Some(root))),
+            (true, None) => None,
+        }
+    }
+}
+
+/// A page of a place's messages, oldest first: its latest, or those before the message `before`.
+async fn page(place: Place, before: Option<Id>) -> api::ApiResult<Vec<Message>> {
+    let thread = place.1.map(|root| format!("&thread={root}")).unwrap_or_default();
+    let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
+    api::get(&format!("/api/channels/{}/messages?limit={PAGE}{thread}{before}", place.0)).await
+}
+
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
@@ -435,10 +491,8 @@ impl Store {
             dialog: create_signal(None),
             invite: create_signal(None),
             current: create_signal(None),
-            messages: create_signal(Vec::new()),
-            more_before: create_signal(false),
-            loading_older: create_signal(false),
-            thread: create_signal(None),
+            conversation: Shown::new(false),
+            thread: Shown::new(true),
             standing,
             unread: create_memo(move || standing.with(crate::reads::Standing::unread)),
             online: create_signal(false),
@@ -718,7 +772,7 @@ impl Store {
         match api::get::<Workspace>("/api/workspace").await {
             Ok(workspace) => {
                 self.take(workspace, false);
-                if let Some(root) = self.thread.with_untracked(|t| t.as_ref().map(|t| t.root.id)) {
+                if let Some(root) = self.thread.root.get_untracked() {
                     self.open_thread(root);
                 }
             }
@@ -753,10 +807,10 @@ impl Store {
     /// Fetches the latest messages of the conversation open and merges them with what is shown. If more were missed
     /// than a page holds, the page replaces what was shown (older messages load on demand), so no gap is left.
     fn refresh_conversation(self, id: Id) {
-        let newest_shown = self.messages.with_untracked(|m| m.last().map(|m| m.id));
+        let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
         self.load_reads(id);
         spawn_local(async move {
-            if let Ok(messages) = api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await
+            if let Ok(messages) = page((id, None), None).await
                 && self.current.get_untracked() == Some(id)
             {
                 let oldest_fetched = messages.first().map(|m| m.id);
@@ -764,13 +818,13 @@ impl Store {
                 if gap {
                     // The page, and any message that arrived live while it loaded.
                     let newest_fetched = messages.last().map_or(0, |m| m.id);
-                    self.more_before.set(true);
-                    self.messages.update(|shown| {
+                    self.conversation.more_before.set(true);
+                    self.conversation.messages.update(|shown| {
                         let live: Vec<Message> = shown.iter().filter(|m| m.id > newest_fetched).cloned().collect();
                         *shown = merge(messages, live);
                     });
                 } else {
-                    self.messages.update(|shown| *shown = merge(std::mem::take(shown), messages));
+                    self.conversation.messages.update(|shown| *shown = merge(std::mem::take(shown), messages));
                 }
             }
         });
@@ -799,10 +853,9 @@ impl Store {
     /// Opens a conversation and loads its latest messages.
     pub fn open(self, id: Id) {
         if self.current.get_untracked() != Some(id) {
-            self.thread.set(None);
+            self.thread.close();
             self.reads.set(Vec::new());
-            self.messages.set(Vec::new());
-            self.more_before.set(false);
+            self.conversation.close();
             self.tree.set(Vec::new());
             self.open_path.set(None);
             self.files_repo.set(false);
@@ -826,11 +879,11 @@ impl Store {
         }
         self.load_reads(id);
         spawn_local(async move {
-            match api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await {
+            match page((id, None), None).await {
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
-                    self.more_before.set(messages.len() == PAGE);
+                    self.conversation.more_before.set(messages.len() == PAGE);
                     // A message that arrived live while the page was loading is kept.
-                    self.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
+                    self.conversation.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
                 }
                 Ok(_) => {}
                 Err(e) => self.fail(e),
@@ -840,37 +893,36 @@ impl Store {
 
     /// Loads the page of messages before the first one shown (once at a time).
     pub fn load_older(self) {
-        let (Some(id), Some(first)) = (self.current.get_untracked(), self.messages.with_untracked(|m| m.first().map(|m| m.id)))
-        else {
+        let first = self.conversation.messages.with_untracked(|m| m.first().map(|m| m.id));
+        let (Some(id), Some(first)) = (self.current.get_untracked(), first) else {
             return;
         };
-        if self.loading_older.get_untracked() {
+        if self.conversation.loading_older.get_untracked() {
             return;
         }
-        self.loading_older.set(true);
+        self.conversation.loading_older.set(true);
         spawn_local(async move {
-            match api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?before={first}&limit={PAGE}")).await {
+            match page((id, None), Some(first)).await {
                 Ok(older) if self.current.get_untracked() == Some(id) => {
-                    self.more_before.set(older.len() == PAGE);
-                    self.messages.update(|shown| *shown = merge(std::mem::take(shown), older));
+                    self.conversation.more_before.set(older.len() == PAGE);
+                    self.conversation.messages.update(|shown| *shown = merge(std::mem::take(shown), older));
                 }
                 Ok(_) => {}
                 Err(e) => self.fail(e),
             }
-            self.loading_older.set(false);
+            self.conversation.loading_older.set(false);
         });
     }
 
-    /// Opens a thread of the conversation open beside it, if that conversation is still the one open when it arrives:
-    /// its messages, read as the conversation's are, a page at a time from the latest back to its first message.
+    /// Opens a thread of the conversation open (named by its first message, or by a reply in it) in the pane beside
+    /// it, if that conversation is still the one open when it arrives: its messages, read as the conversation's are,
+    /// a page at a time from the latest back to its first message (its pane shows it whole).
     pub fn open_thread(self, root: Id) {
         let Some(channel) = self.current.get_untracked() else { return };
         spawn_local(async move {
             let mut messages: Vec<Message> = Vec::new();
             loop {
-                let before = messages.first().map(|m| format!("&before={}", m.id)).unwrap_or_default();
-                let page = format!("/api/channels/{channel}/messages?thread={root}&limit={PAGE}{before}");
-                match api::get::<Vec<Message>>(&page).await {
+                match page((channel, Some(root)), messages.first().map(|m| m.id)).await {
                     Ok(older) => {
                         let last = older.len() < PAGE;
                         messages = merge(older, messages);
@@ -881,11 +933,22 @@ impl Store {
                     Err(e) => return self.fail(e),
                 }
             }
-            if self.current.get_untracked() == Some(channel) && !messages.is_empty() {
-                let root = messages.remove(0);
-                self.thread.set(Some(Thread { root, replies: messages }));
+            // (Its first message is the thread's.)
+            if self.current.get_untracked() == Some(channel) {
+                self.thread.show_thread(messages);
             }
         });
+    }
+
+    /// The panes: the conversation's, and the thread's beside it.
+    fn panes(self) -> [Shown; 2] {
+        [self.conversation, self.thread]
+    }
+
+    /// The panes that show a message now (the conversation's pane shows a thread's first message too).
+    pub fn showing(self, message: &Message) -> Vec<Shown> {
+        let Some(channel) = self.current.get_untracked() else { return Vec::new() };
+        self.panes().into_iter().filter(|pane| pane.place(channel).is_some_and(|place| message.shown_in(place))).collect()
     }
 
     fn upsert_message(list: &mut Vec<Message>, message: &Message) {
@@ -900,20 +963,13 @@ impl Store {
 
     /// Updates a message wherever it is shown (the conversation, the thread open), if it is.
     fn refresh(&self, message: &Message) {
-        self.messages.update(|list| {
-            if let Some(existing) = list.iter_mut().find(|m| m.id == message.id) {
-                *existing = message.clone();
-            }
-        });
-        self.thread.update(|thread| {
-            if let Some(t) = thread {
-                if t.root.id == message.id {
-                    t.root = message.clone();
-                } else if let Some(existing) = t.replies.iter_mut().find(|m| m.id == message.id) {
+        for pane in self.panes() {
+            pane.messages.update(|list| {
+                if let Some(existing) = list.iter_mut().find(|m| m.id == message.id) {
                     *existing = message.clone();
                 }
-            }
-        });
+            });
+        }
     }
 
     /// The draft for a conversation (and thread), as it is now.
@@ -971,19 +1027,16 @@ impl Store {
                 if message.anchor.is_some() && here {
                     self.comments_version.update(|v| *v += 1);
                 }
-                if let Some(root) = &root {
-                    self.refresh(root);
-                    self.thread.update(|thread| {
-                        if let Some(t) = thread.as_mut().filter(|t| t.root.id == root.id) {
-                            Self::upsert_message(&mut t.replies, &message);
-                        }
-                    });
-                } else if here {
+                match &root {
+                    // (A reply comes with its thread's first message, whose count of replies changed.)
+                    Some(root) => self.refresh(root),
                     // A push, or a new pull request: what shows the repository is read again.
-                    if message.push.is_some() || message.pull.is_some() {
-                        self.code_version.update(|v| *v += 1);
-                    }
-                    self.messages.update(|list| Self::upsert_message(list, &message));
+                    None if here && (message.push.is_some() || message.pull.is_some()) => self.code_version.update(|v| *v += 1),
+                    None => {}
+                }
+                // It comes into each pane that shows its place.
+                for pane in self.showing(&message) {
+                    pane.messages.update(|list| Self::upsert_message(list, &message));
                 }
             }
             Event::MessageEdited(message) => {
@@ -998,26 +1051,20 @@ impl Store {
             }
             Event::MessageDeleted { id, root, channel_id } => {
                 // A voice message of it playing stops at once.
-                let mut gone: Vec<Id> = self.messages.with_untracked(|list| {
-                    list.iter().filter(|m| m.id == id).flat_map(|m| m.attachments.iter().map(|a| a.id)).collect()
-                });
-                self.thread.with_untracked(|thread| {
-                    if let Some(t) = thread {
-                        for m in std::iter::once(&t.root).chain(t.replies.iter()).filter(|m| m.id == id) {
-                            gone.extend(m.attachments.iter().map(|a| a.id));
-                        }
-                    }
-                });
-                crate::player::message_gone(channel_id, &gone);
-                self.messages.update(|list| list.retain(|m| m.id != id));
-                if self.thread.with_untracked(|t| t.as_ref().is_some_and(|t| t.root.id == id)) {
-                    self.thread.set(None);
+                let mut gone: Vec<Id> = Vec::new();
+                for pane in self.panes() {
+                    pane.messages.with_untracked(|list| {
+                        gone.extend(list.iter().filter(|m| m.id == id).flat_map(|m| m.attachments.iter().map(|a| a.id)));
+                    });
                 }
-                self.thread.update(|thread| {
-                    if let Some(t) = thread {
-                        t.replies.retain(|m| m.id != id);
-                    }
-                });
+                crate::player::message_gone(channel_id, &gone);
+                // (A thread's first message deleted takes its thread with it.)
+                if self.thread.root.get_untracked() == Some(id) {
+                    self.thread.close();
+                }
+                for pane in self.panes() {
+                    pane.messages.update(|list| list.retain(|m| m.id != id));
+                }
                 if let Some(root) = root {
                     // A reply gone from a pull request's thread may have been a comment on a line.
                     if root.pull.is_some() {
@@ -1053,9 +1100,9 @@ impl Store {
                 self.shared_drafts.update(|all| all.retain(|d| d.channel_id != channel_id));
                 if self.current.get_untracked() == Some(channel_id) {
                     self.current.set(None);
-                    self.messages.set(Vec::new());
+                    self.conversation.close();
                     self.reads.set(Vec::new());
-                    self.thread.set(None);
+                    self.thread.close();
                     let next = self.channels.with_untracked(|cs| cs.first().map(|c| c.id));
                     if let Some(next) = next {
                         self.open(next);

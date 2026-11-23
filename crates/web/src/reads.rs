@@ -429,12 +429,15 @@ pub fn follow(store: Store) {
             return;
         }
         let Some(channel) = store.current.get() else { return };
-        let newest = store.messages.with(|m| m.last().filter(|m| m.channel_id == channel).map(|m| m.id));
+        let newest = store.conversation.messages.with(|m| m.last().filter(|m| m.channel_id == channel).map(|m| m.id));
         if let Some(newest) = newest {
             want(store, (channel, None), newest);
         }
-        let thread = store.thread.with(|t| {
-            t.as_ref().filter(|t| t.root.channel_id == channel).map(|t| (t.root.id, t.replies.last().unwrap_or(&t.root).id))
+        // (The thread open beside it, named by its first message, up to its newest reply, or to that first message
+        // while it has none.)
+        let thread = store.thread.messages.with(|m| match (m.first(), m.last()) {
+            (Some(first), Some(last)) if first.channel_id == channel => Some((first.id, last.id)),
+            _ => None,
         });
         if let Some((root, newest)) = thread {
             want(store, (channel, Some(root)), newest);

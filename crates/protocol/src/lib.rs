@@ -1715,13 +1715,6 @@ fn yes() -> bool {
     true
 }
 
-/// A thread: its first message and the replies, oldest first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Thread {
-    pub root: Message,
-    pub replies: Vec<Message>,
-}
-
 /// Something that went wrong in a place (a conversation, or a thread in it), as Polybius says it: how an agent's work
 /// there failed. Never a message: a bar at the bottom of the place, until it is closed or the agent answers there
 /// again; kept too in the workspace's error log, one file a day.

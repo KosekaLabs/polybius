@@ -327,8 +327,8 @@ fn close_on_escape(store: Store) {
         }
         if store.sidebar_open.get_untracked() {
             store.sidebar_open.set(false);
-        } else if store.thread.with_untracked(Option::is_some) {
-            store.thread.set(None);
+        } else if store.thread.root.get_untracked().is_some() {
+            store.thread.close();
         }
     });
     if let Some(window) = web_sys::window() {
@@ -422,7 +422,7 @@ pub fn App() -> View {
     crate::live::report_viewing(store);
     crate::reads::catch_up(store);
     let thread_open = create_selector(move || {
-        store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
+        store.thread.root.get().is_some() && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });
     // The veil behind the thread on a narrow window fades out as it goes.
     let (thread_veil, thread_veil_going) =
@@ -530,7 +530,7 @@ pub fn App() -> View {
                         view! {
                             div(
                                 class=move || if thread_veil_going.get() { "backdrop thread-backdrop leaving z-[44]" } else { "backdrop thread-backdrop z-[44]" },
-                                on:click=move |_| store.thread.set(None),
+                                on:click=move |_| store.thread.close(),
                             )
                         }
                     } else {

@@ -46,15 +46,11 @@ pub fn versions_view(store: Store, id: Id) -> View {
         }
     });
     let files: Vec<Attachment> = untrack(|| {
-        let in_list = store.messages.with(|list| list.iter().find(|m| m.id == id).map(|m| m.attachments.clone()));
-        in_list
-            .or_else(|| {
-                store.thread.with(|thread| {
-                    let thread = thread.as_ref()?;
-                    std::iter::once(&thread.root).chain(&thread.replies).find(|m| m.id == id).map(|m| m.attachments.clone())
-                })
-            })
-            .unwrap_or_default()
+        // (As the pane that shows it has it: the conversation's, else the thread's.)
+        let files_in = |pane: crate::store::Shown| {
+            pane.messages.with(|list| list.iter().find(|m| m.id == id).map(|m| m.attachments.clone()))
+        };
+        files_in(store.conversation).or_else(|| files_in(store.thread)).unwrap_or_default()
     });
     let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
     view! {
