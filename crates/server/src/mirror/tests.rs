@@ -238,7 +238,8 @@ async fn the_first_publication_is_confirmed_by_an_admin_then_it_goes_on_by_itsel
 
     assert!(publish(&state, &channel, true, None).await.unwrap_err().contains("off"));
     change(&state, 1, &standing(&state, ada).await, &EditMirror { on: Some(true), ..EditMirror::default() }).await.unwrap();
-    // A head who is no admin cannot make the first; an admin confirms it with the number of commits.
+    // Asked by no one who may confirm it, the first is refused; a head or an admin confirms it with the number of
+    // commits.
     assert!(publish(&state, &channel, false, None).await.unwrap_err().contains("admin"));
     assert!(publish(&state, &channel, true, None).await.unwrap_err().contains("it pushes 3 commits"));
     assert!(publish(&state, &channel, true, Some(9)).await.unwrap_err().contains("look at the dry run again"));
@@ -396,36 +397,40 @@ async fn twins_of_signed_commits_are_signed_again_and_verify() {
 }
 
 #[tokio::test]
-async fn only_heads_set_it_and_only_admins_turn_it_on() {
-    let (state, data, users, channel, _) = workspace("rights").await;
+async fn only_heads_set_it_and_a_head_or_an_admin_turns_it_on() {
+    let (state, data, users, _, _) = workspace("rights").await;
     let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
     state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = 3", ()).await.unwrap();
     let cy = &crate::auth::user_by_id(&state.db, cy.id).await.unwrap().unwrap();
     let github = EditMirror { remote: Some("git@github.com:Org/site.git".into()), ..EditMirror::default() };
-    // A member, or the agent, neither sees nor sets it.
+    let on = EditMirror { on: Some(true), ..EditMirror::default() };
+    // A member, or the agent, neither sees nor sets it, nor turns it on, nor makes its key.
     for who in [bo, claude] {
-        let as_them = Access { me: who.clone(), standing: standing(&state, who).await };
-        assert!(matches!(view(State(state.clone()), as_them, Path(1)).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(change(&state, 1, &standing(&state, who).await, &github).await, Err(ApiError::Forbidden(_))));
+        let as_them = || async { Access { me: who.clone(), standing: standing(&state, who).await } };
+        assert!(matches!(view(State(state.clone()), as_them().await, Path(1)).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(new_key(State(state.clone()), as_them().await, Path(1)).await, Err(ApiError::Forbidden(_))));
+        for form in [&github, &on] {
+            assert!(matches!(change(&state, 1, &standing(&state, who).await, form).await, Err(ApiError::Forbidden(_))));
+        }
     }
-    // A head sets where it goes and what is left out, never turns it on nor lets something through the scan.
+    // A head who is no admin sets where it goes and what is left out, and what was an admin's alone: lets something
+    // through the scan, gives a host key, makes the deploy key and turns it on.
     let head = standing(&state, cy).await;
+    assert!(!head.powers.admin);
     change(&state, 1, &head, &github).await.unwrap();
-    let as_cy = Access { me: cy.clone(), standing: head };
-    let Json(seen) = view(State(state.clone()), as_cy, Path(1)).await.unwrap();
-    assert!(seen.may_set && !seen.may_allow && seen.public_key.is_none() && !seen.settings.on);
+    let as_cy = || Access { me: cy.clone(), standing: head };
+    let Json(seen) = view(State(state.clone()), as_cy(), Path(1)).await.unwrap();
+    assert!(seen.may_set && seen.may_allow && seen.public_key.is_none() && !seen.settings.on);
     for form in [
-        EditMirror { on: Some(true), ..EditMirror::default() },
         EditMirror { allow: Some(vec!["x".into()]), ..EditMirror::default() },
         EditMirror { host_key: Some(String::new()), ..EditMirror::default() },
     ] {
-        assert!(matches!(change(&state, 1, &head, &form).await, Err(ApiError::Forbidden(_))));
+        change(&state, 1, &head, &form).await.unwrap();
     }
-    // An admin turns it on once the deploy key is made.
-    let admin = standing(&state, ada).await;
-    let on = EditMirror { on: Some(true), ..EditMirror::default() };
-    assert!(matches!(change(&state, 1, &admin, &on).await, Err(ApiError::BadRequest(p)) if p.english().contains("deploy key")));
-    let key = make_key(&state, &channel).await.unwrap();
+    // It is turned on once the deploy key is made.
+    assert!(matches!(change(&state, 1, &head, &on).await, Err(ApiError::BadRequest(p)) if p.english().contains("deploy key")));
+    let Json(seen) = new_key(State(state.clone()), as_cy(), Path(1)).await.unwrap();
+    let key = seen.public_key.unwrap();
     assert!(key.starts_with("ssh-ed25519 ") && key.ends_with(" polybius publishes site"), "{key}");
     #[cfg(unix)]
     {
@@ -433,9 +438,21 @@ async fn only_heads_set_it_and_only_admins_turn_it_on() {
         let mode = std::fs::metadata(deploy_key(&state.layout, 1)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+    change(&state, 1, &head, &on).await.unwrap();
+    assert!(settings_of(&state, 1).await.on);
+    // An admin who is no head still turns it on or off and sees its key, and still sets nothing a head sets.
+    state.db.conn().await.execute("INSERT INTO grants (user_id, power, granted_at) VALUES (2, 'admin', 0)", ()).await.unwrap();
+    let admin = standing(&state, bo).await;
+    assert!(admin.powers.admin && !admin.head());
+    let Json(seen) = view(State(state.clone()), Access { me: bo.clone(), standing: admin }, Path(1)).await.unwrap();
+    assert!(seen.settings.on && seen.may_allow && !seen.may_set && seen.public_key.as_deref() == Some(key.as_str()));
+    change(&state, 1, &admin, &EditMirror { on: Some(false), ..EditMirror::default() }).await.unwrap();
     change(&state, 1, &admin, &on).await.unwrap();
-    let Json(seen) = view(State(state.clone()), Access { me: ada.clone(), standing: admin }, Path(1)).await.unwrap();
-    assert!(seen.settings.on && seen.may_allow && seen.public_key.as_deref() == Some(key.as_str()));
+    assert!(matches!(change(&state, 1, &admin, &github).await, Err(ApiError::Forbidden(_))));
+    // Someone both, as before.
+    let both = standing(&state, ada).await;
+    let Json(seen) = view(State(state.clone()), Access { me: ada.clone(), standing: both }, Path(1)).await.unwrap();
+    assert!(seen.settings.on && seen.may_allow && seen.may_set);
     // What is refused as set.
     for form in [
         EditMirror { remote: Some("https://github.com/Org/site".into()), ..EditMirror::default() },
@@ -445,7 +462,7 @@ async fn only_heads_set_it_and_only_admins_turn_it_on() {
         EditMirror { fallback: Some("nobody".into()), ..EditMirror::default() },
         EditMirror { host_key: Some("just words".into()), ..EditMirror::default() },
     ] {
-        assert!(matches!(change(&state, 1, &admin, &form).await, Err(ApiError::BadRequest(_))), "{form:?}");
+        assert!(matches!(change(&state, 1, &both, &form).await, Err(ApiError::BadRequest(_))), "{form:?}");
     }
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
@@ -610,13 +627,406 @@ async fn what_a_branch_lets_through_the_scan_waits_for_an_admin_when_it_changes(
     assert!(said.contains(".mirror-exempt") && said.contains("an admin"), "{said}");
     let plan = dry_run(&state, &channel).await.unwrap();
     assert_eq!((plan.exempt.as_slice(), plan.exempt_new), (&["src/".to_owned()][..], true));
+    // (A member may not; a head who is no admin does, as an admin does.)
+    let member = access::may(&standing(&state, &users[1]).await, Act::AllowMirror, None);
+    assert!(!member && publish(&state, &channel, member, None).await.is_err());
     let cy = crate::auth::user_by_id(&state.db, users[2].id).await.unwrap().unwrap();
-    assert!(publish(&state, &channel, access::may(&standing(&state, &cy).await, Act::AllowMirror, None), None).await.is_err());
-    publish(&state, &channel, true, None).await.unwrap();
+    assert!(!standing(&state, &cy).await.powers.admin);
+    publish(&state, &channel, access::may(&standing(&state, &cy).await, Act::AllowMirror, None), None).await.unwrap();
     assert_ne!(run(&public, &["rev-parse", "dev"]), published);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&public);
+}
+
+/// A folder standing for an organisation's place on a git host, with an empty repository there for each of `names`:
+/// the folder, and its address as a base.
+fn place(data: &Path, tag: &str, names: &[&str]) -> (PathBuf, String) {
+    let path = std::env::temp_dir().join(format!(
+        "polybius-mirror-base-{}-{}-{tag}",
+        std::process::id(),
+        data.file_name().unwrap().to_string_lossy()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    for name in names {
+        run(&path, &["init", "--quiet", "--bare", &format!("{name}.git")]);
+    }
+    let address = format!("{}/", path.display());
+    (path, address)
+}
+
+/// What Ada, a head and an admin, sees of the channel's publication.
+async fn seen_by(state: &AppState, ada: &User) -> Mirror {
+    let access = Access { me: ada.clone(), standing: standing(state, ada).await };
+    view(State(state.clone()), access, Path(1)).await.unwrap().0
+}
+
+#[tokio::test]
+async fn a_base_is_checked_as_a_repository_s_address_is() {
+    let (state, data, _, _, _) = workspace("base-checked").await;
+    let layout = &state.layout;
+    // Up to where a repository's name starts: kept as given, a `/` added to one that ends in neither `/` nor `:`.
+    for (given, kept) in [
+        ("git@example.com:acme/", "git@example.com:acme/"),
+        ("  git@example.com:acme ", "git@example.com:acme/"),
+        ("ssh://git@example.com/acme/", "ssh://git@example.com/acme/"),
+        ("ssh://git@example.com:2222/acme", "ssh://git@example.com:2222/acme/"),
+        ("git@example.com:", "git@example.com:"),
+        ("/srv/git", "/srv/git/"),
+        ("", ""),
+    ] {
+        assert_eq!(clean_base(layout, given).unwrap(), kept, "{given}");
+        // What is kept reads the same again, and a channel under it has an address a repository may have.
+        assert_eq!(clean_base(layout, kept).unwrap(), kept);
+        if !kept.is_empty() {
+            assert_eq!(clean_remote(layout, &derived_remote(kept, "site")).unwrap(), format!("{kept}site.git"));
+        }
+    }
+    // Refused, as a repository's address would be: not over SSH, no host, a blank or a control character inside, one of
+    // Polybius's own folders; and one repository's address.
+    let own = data.join("published").to_string_lossy().into_owned();
+    for given in [
+        "https://example.com/acme/",
+        "example.com/acme",
+        "git@example.com",
+        "ssh:///acme/",
+        "git@example.com:acme team/",
+        "-oProxyCommand=x:acme/",
+        "ext::sh -c x/",
+        own.as_str(),
+        "git@example.com:acme/site.git",
+        "ssh://git@example.com/acme/site.git/",
+    ] {
+        assert!(clean_base(layout, given).is_err(), "{given}");
+    }
+    assert!(clean_base(layout, "git@example.com:acme/site.git").unwrap_err().english().contains("one repository's address"));
+    // Kept only when it is good.
+    assert!(matches!(set_base(&state, "https://example.com/acme/").await, Err(ApiError::BadRequest(_))));
+    assert_eq!(base_of(&state).await, "");
+    assert_eq!(set_base(&state, "git@example.com:acme").await.unwrap(), ("git@example.com:acme/".to_owned(), Vec::new()));
+    assert_eq!(base_of(&state).await, "git@example.com:acme/");
+    assert_eq!(crate::db::setting(&state.db, "mirror_base").await.unwrap().as_deref(), Some("git@example.com:acme/"));
+    // From the command line, the same: said, set, and none.
+    assert!(base_words(&state, None).await.unwrap().contains("git@example.com:acme/<its name>.git"));
+    assert!(base_words(&state, Some("https://example.com/acme/")).await.is_err());
+    assert_eq!(
+        base_words(&state, Some("ssh://git@example.com/acme/")).await.unwrap(),
+        "The workspace's base is ssh://git@example.com/acme/ now."
+    );
+    assert_eq!(base_words(&state, Some("none")).await.unwrap(), "The workspace has no base any more.");
+    assert_eq!(crate::db::setting(&state.db, "mirror_base").await.unwrap(), None);
+    assert!(base_words(&state, None).await.unwrap().starts_with("The workspace has no base"));
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn a_channel_without_an_address_goes_under_the_base_and_its_own_address_comes_first() {
+    let (state, data, users, channel, host) = workspace("base").await;
+    let ada = &users[0];
+    let head = standing(&state, ada).await;
+    let work = clone(&state, &data);
+    project(&work, &host);
+    push_in(&work, &["dev", "v1", "feature"]);
+    let on = EditMirror { on: Some(true), ..EditMirror::default() };
+    // Without a base or an address of its own, it goes nowhere, and cannot be turned on.
+    assert!(dry_run(&state, &channel).await.unwrap_err().contains("address first"));
+    assert!(matches!(change(&state, 1, &head, &on).await, Err(ApiError::BadRequest(_))));
+    let seen = seen_by(&state, ada).await;
+    assert_eq!((seen.default_remote.as_deref(), seen.destination()), (None, ""));
+
+    // With a base: the base, the channel's short name, `.git`. Nothing is kept in the channel's settings.
+    let (there, base) = place(&data, "one", &["site"]);
+    set_base(&state, &base).await.unwrap();
+    let site = format!("{base}site.git");
+    let seen = seen_by(&state, ada).await;
+    assert_eq!((seen.default_remote.as_deref(), seen.destination()), (Some(site.as_str()), site.as_str()));
+    assert_eq!(seen.settings.remote, "");
+    assert!(!seen.settings.on, "a base turns nothing on");
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!((plan.remote.as_str(), plan.first, plan.commits), (site.as_str(), true, 3));
+    // Everything a publication goes through, it goes through: off until turned on, the first confirmed, then by itself.
+    assert!(publish(&state, &channel, true, Some(3)).await.unwrap_err().contains("off"));
+    change(&state, 1, &head, &on).await.unwrap();
+    by_itself(&state, 1).await;
+    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains(&format!("first publication to {site}")));
+    assert_eq!(run(&there.join("site.git"), &["for-each-ref"]), "", "nothing went out yet");
+    let said = publish(&state, &channel, true, Some(3)).await.unwrap();
+    assert_eq!(said, format!("Published 3 commits to {site} (dev, v1)."));
+    assert_eq!(published_of(&state, 1).await.unwrap().remote, site);
+    let tip = run(&there.join("site.git"), &["rev-parse", "dev"]);
+    commit(&work, &[("README.md", Some("# Site\n\nMore.\n"))], "docs: more", ("Cy", &format!("cy@{host}")), None);
+    push_in(&work, &["dev"]);
+    by_itself(&state, 1).await;
+    assert_eq!(run(&there.join("site.git"), &["rev-parse", "dev~1"]), tip);
+    assert!(listing(&state).await.unwrap().contains(&format!("site (1): on, to {site}; published")));
+
+    // An address of its own comes first: a change of the repository, so it is off, and its first publication there is
+    // confirmed again. The base stays what it would go back to.
+    let own = remote(&data);
+    let own_address = own.to_string_lossy().into_owned();
+    change(&state, 1, &head, &EditMirror { remote: Some(own_address.clone()), ..EditMirror::default() }).await.unwrap();
+    let seen = seen_by(&state, ada).await;
+    assert_eq!((seen.destination(), seen.default_remote.as_deref()), (own_address.as_str(), Some(site.as_str())));
+    assert!(!seen.settings.on);
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!((plan.remote.as_str(), plan.first), (own_address.as_str(), true));
+    change(&state, 1, &head, &on).await.unwrap();
+    publish(&state, &channel, true, Some(plan.commits)).await.unwrap();
+    assert_eq!(run(&own, &["rev-parse", "dev~1"]), tip);
+    // A change of the base moves nothing of a channel with an address of its own.
+    let (elsewhere, other_base) = place(&data, "two", &["site"]);
+    assert_eq!(set_base(&state, &other_base).await.unwrap().1, Vec::<Id>::new());
+    assert!(settings_of(&state, 1).await.on);
+    assert_eq!(dry_run(&state, &channel).await.unwrap().remote, own_address);
+    set_base(&state, &base).await.unwrap();
+
+    // The address cleared, it goes back under the base: a change of the repository again.
+    change(&state, 1, &head, &EditMirror { remote: Some(String::new()), ..EditMirror::default() }).await.unwrap();
+    let seen = seen_by(&state, ada).await;
+    assert_eq!((seen.destination(), seen.settings.remote.as_str(), seen.settings.on), (site.as_str(), "", false));
+    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains("off"));
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!((plan.remote.as_str(), plan.first), (site.as_str(), true));
+    assert_eq!(run(&elsewhere.join("site.git"), &["for-each-ref"]), "", "nothing ever went to the other base");
+    drop(state);
+    for folder in [&data, &there, &own, &elsewhere] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_again() {
+    let (state, data, users, channel, host) = workspace("base-change").await;
+    let ada = &users[0];
+    let head = standing(&state, ada).await;
+    let work = clone(&state, &data);
+    project(&work, &host);
+    push_in(&work, &["dev", "v1", "feature"]);
+    let on = EditMirror { on: Some(true), ..EditMirror::default() };
+    // Another channel, published to an address of its own.
+    state
+        .db
+        .conn()
+        .await
+        .execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'docs', 1, 0)", ())
+        .await
+        .unwrap();
+    crate::repos::establish(&state, 2).await.unwrap();
+    let own = remote(&data);
+    let own_address = own.to_string_lossy().into_owned();
+    change(&state, 2, &head, &EditMirror { remote: Some(own_address.clone()), on: Some(true), ..EditMirror::default() })
+        .await
+        .unwrap();
+
+    let (first, first_base) = place(&data, "one", &["site"]);
+    let (second, second_base) = place(&data, "two", &["site"]);
+    set_base(&state, &first_base).await.unwrap();
+    change(&state, 1, &head, &on).await.unwrap();
+    publish(&state, &channel, true, Some(3)).await.unwrap();
+    let tip = run(&first.join("site.git"), &["rev-parse", "dev"]);
+    let Json(base) = base_view(State(state.clone()), Access { me: ada.clone(), standing: head }).await.unwrap();
+    assert_eq!((base.base.as_str(), base.channels.as_slice()), (first_base.as_str(), &[1][..]));
+    // The same base again changes nothing.
+    assert_eq!(set_base(&state, &first_base).await.unwrap().1, Vec::<Id>::new());
+    assert!(settings_of(&state, 1).await.on);
+
+    // Another base: the channel under it is turned off, the one with its own address is not.
+    let (kept, off) = set_base(&state, &second_base).await.unwrap();
+    assert_eq!((kept.as_str(), off.as_slice()), (second_base.as_str(), &[1][..]));
+    assert!(!settings_of(&state, 1).await.on && settings_of(&state, 2).await.on);
+    assert_eq!(settings_of(&state, 2).await.remote, own_address);
+    commit(&work, &[("README.md", Some("# Site\n\nMore.\n"))], "docs: more", ("Cy", &format!("cy@{host}")), None);
+    push_in(&work, &["dev"]);
+    by_itself(&state, 1).await;
+    assert!(read::<MirrorRun>(&state, &last_key(1)).await.unwrap().said.contains("off"));
+    // Turned on again, its first publication to the new place is still confirmed, with what a dry run says.
+    change(&state, 1, &head, &on).await.unwrap();
+    by_itself(&state, 1).await;
+    assert!(read::<MirrorRun>(&state, &last_key(1)).await.unwrap().said.contains("to confirm"));
+    let there = format!("{second_base}site.git");
+    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains(&format!("first publication to {there}")));
+    assert_eq!(run(&second.join("site.git"), &["for-each-ref"]), "", "nothing went to the new place by itself");
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!((plan.remote.as_str(), plan.first, plan.commits), (there.as_str(), true, 4));
+    publish(&state, &channel, true, Some(4)).await.unwrap();
+    assert_eq!(run(&second.join("site.git"), &["rev-list", "--count", "dev"]), "4");
+    assert_eq!(run(&first.join("site.git"), &["rev-parse", "dev"]), tip, "the place before is left as it was");
+
+    // Even a base changed where nothing turns the channels off (the setting itself, written by hand): nothing goes to
+    // a place by itself that was not published to last.
+    crate::db::set_setting(&state.db, BASE, Some(&first_base)).await.unwrap();
+    assert!(settings_of(&state, 1).await.on);
+    commit(&work, &[("README.md", Some("# Site\n\nEven more.\n"))], "docs: even more", ("Cy", &format!("cy@{host}")), None);
+    push_in(&work, &["dev"]);
+    by_itself(&state, 1).await;
+    assert!(read::<MirrorRun>(&state, &last_key(1)).await.unwrap().said.contains("to confirm"));
+    assert_eq!(run(&first.join("site.git"), &["rev-parse", "dev"]), tip);
+    assert_eq!(run(&second.join("site.git"), &["rev-list", "--count", "dev"]), "4");
+
+    // No base any more: the channel under it is off, and goes nowhere. The command line says which were turned off.
+    let said = base_words(&state, Some("none")).await.unwrap();
+    assert!(said.starts_with("The workspace has no base any more.\nTurned off, where they go having changed: site."), "{said}");
+    assert!(!settings_of(&state, 1).await.on && settings_of(&state, 2).await.on);
+    assert!(dry_run(&state, &channel).await.unwrap_err().contains("address first"));
+    assert!(matches!(change(&state, 1, &head, &on).await, Err(ApiError::BadRequest(_))));
+    drop(state);
+    for folder in [&data, &first, &second, &own] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[tokio::test]
+async fn the_workspace_s_key_pushes_only_for_the_channels_under_the_base() {
+    let (state, data, users, channel, _) = workspace("base-key").await;
+    let ada = &users[0];
+    let head = standing(&state, ada).await;
+    let on = EditMirror { on: Some(true), ..EditMirror::default() };
+    set_base(&state, "git@example.com:acme").await.unwrap();
+    // While the workspace has no key, a channel under the base pushes with its own deploy key, as ever.
+    assert_eq!(going(&state, &channel).await.key, Key::Channel);
+    assert!(seen_by(&state, ada).await.workspace_key.is_none());
+    assert!(matches!(change(&state, 1, &head, &on).await, Err(ApiError::BadRequest(p)) if p.english().contains("deploy key")));
+    // The workspace's key: made on request, kept as the deploy keys are, only its public half ever said.
+    let said = key_words(&state, false).await.unwrap();
+    let key = workspace_public_key(&state).unwrap();
+    assert!(key.starts_with("ssh-ed25519 "), "{key}");
+    assert!(key.ends_with(&format!(" polybius publishes for {}", state.workspace.slug)), "{key}");
+    assert!(said.ends_with(&key) && !said.contains("PRIVATE"), "{said}");
+    assert_eq!(workspace_key(&state).parent(), deploy_key(&state.layout, 1).parent());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(workspace_key(&state)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(key_words(&state, false).await.unwrap().ends_with(&key), "said again, not made again");
+    // The channel under the base pushes with it, and needs no deploy key of its own.
+    let under = going(&state, &channel).await;
+    assert_eq!((under.key, under.settings.remote.as_str()), (Key::Workspace, "git@example.com:acme/site.git"));
+    change(&state, 1, &head, &on).await.unwrap();
+    assert!(public_key(&state.layout, 1).is_none());
+    let seen = seen_by(&state, ada).await;
+    assert_eq!((seen.workspace_key.as_deref(), seen.public_key.as_deref()), (Some(key.as_str()), None));
+    let said = shown(&state, 1).await.unwrap();
+    assert!(said.contains(&format!("Workspace key (its account on the host writes to the repository): {key}")), "{said}");
+    assert!(public_key(&state.layout, 1).is_none(), "showing it made no deploy key");
+
+    // The host's key: no key is trusted that no one gave; the base's is trusted by the channels under it, with their
+    // own, and the command pushes with the workspace's key alone.
+    let with = workspace_key(&state);
+    assert!(ssh_with(&state.layout, 1, "example.com", &with, &under.settings.host_key).unwrap_err().contains("no host key"));
+    assert!(base_host_key_words(&state, Some("just words")).await.is_err());
+    base_host_key_words(&state, Some("example.com ssh-ed25519 AAAAbase")).await.unwrap();
+    change(
+        &state,
+        1,
+        &head,
+        &EditMirror { host_key: Some("example.com ssh-ed25519 AAAAown".into()), ..EditMirror::default() },
+    )
+    .await
+    .unwrap();
+    let under = going(&state, &channel).await;
+    assert_eq!(under.settings.host_key, "example.com ssh-ed25519 AAAAown\nexample.com ssh-ed25519 AAAAbase");
+    assert_eq!(settings_of(&state, 1).await.host_key, "example.com ssh-ed25519 AAAAown", "the base's is not kept as its own");
+    let command = ssh_with(&state.layout, 1, "example.com", &with, &under.settings.host_key).unwrap();
+    assert!(command.contains(&format!("-i '{}'", with.display())) && command.contains("-o IdentitiesOnly=yes"), "{command}");
+    let hosts = state.layout.mirror_keys().join("1.known_hosts");
+    assert_eq!(
+        std::fs::read_to_string(&hosts).unwrap(),
+        "example.com ssh-ed25519 AAAAown\nexample.com ssh-ed25519 AAAAbase\n"
+    );
+    // GitHub's pinned key, for a base there, as for a repository there.
+    ssh_with(&state.layout, 1, "github.com", &with, "").unwrap();
+    assert_eq!(std::fs::read_to_string(&hosts).unwrap(), format!("{GITHUB_HOST_KEY}\n"));
+
+    // A channel with an address of its own keeps its own deploy key and its own host key: neither the workspace's key
+    // nor the base's host key is its.
+    let own = EditMirror { remote: Some("git@other.example:ada/site.git".into()), ..EditMirror::default() };
+    change(&state, 1, &head, &own).await.unwrap();
+    let apart = going(&state, &channel).await;
+    assert_eq!((apart.key, apart.settings.remote.as_str()), (Key::Channel, "git@other.example:ada/site.git"));
+    assert_eq!(apart.settings.host_key, "example.com ssh-ed25519 AAAAown");
+    assert!(seen_by(&state, ada).await.workspace_key.is_none());
+    assert!(matches!(change(&state, 1, &head, &on).await, Err(ApiError::BadRequest(p)) if p.english().contains("deploy key")));
+    assert!(ssh_command(&state.layout, 1, "other.example", &apart.settings).unwrap_err().contains("deploy key"));
+    // A new key replaces the one before.
+    assert!(!key_words(&state, true).await.unwrap().ends_with(&key));
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn the_base_is_the_heads_and_a_head_publishes_by_hand() {
+    let (state, data, users, _, host) = workspace("base-rights").await;
+    let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = 3", ()).await.unwrap();
+    let cy = &crate::auth::user_by_id(&state.db, cy.id).await.unwrap().unwrap();
+    let work = clone(&state, &data);
+    project(&work, &host);
+    push_in(&work, &["dev", "v1", "feature"]);
+    let (there, base) = place(&data, "one", &["site"]);
+    let as_who = |who: &User| {
+        let (state, who) = (state.clone(), who.clone());
+        async move { Access { standing: standing(&state, &who).await, me: who } }
+    };
+    let set = || Json(EditMirrorBase { base: Some(base.clone()), ..EditMirrorBase::default() });
+    let confirmed = |commits| Json(PublishMirror { commits });
+    // A member, or the agent: nothing of the workspace's publishing, nor of a channel's.
+    for who in [bo, claude] {
+        assert!(matches!(base_view(State(state.clone()), as_who(who).await).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(edit_base(State(state.clone()), as_who(who).await, set()).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(new_base_key(State(state.clone()), as_who(who).await).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(dry_run_now(State(state.clone()), as_who(who).await, Path(1)).await, Err(ApiError::Forbidden(_))));
+        let published = publish_by_hand(State(state.clone()), as_who(who).await, Path(1), confirmed(Some(3))).await;
+        assert!(matches!(published, Err(ApiError::Forbidden(_))));
+    }
+    assert_eq!(base_of(&state).await, "");
+    assert!(workspace_public_key(&state).is_none());
+
+    // A head who is no admin: the base, its host key and the workspace's key; then a channel under it, turned on, its
+    // first publication confirmed, and published by hand again.
+    assert!(!standing(&state, cy).await.powers.admin);
+    let form = EditMirrorBase { base: Some(base.clone()), host_key: Some("example.com ssh-ed25519 AAAAbase".into()) };
+    let Json(seen) = edit_base(State(state.clone()), as_who(cy).await, Json(form)).await.unwrap();
+    assert_eq!((seen.base.as_str(), seen.host_key.as_str()), (base.as_str(), "example.com ssh-ed25519 AAAAbase"));
+    assert!(seen.public_key.is_none());
+    // (Neither changes when one of the two is refused.)
+    let bad = EditMirrorBase { base: Some("https://example.com/acme/".into()), host_key: Some(String::new()) };
+    assert!(matches!(edit_base(State(state.clone()), as_who(cy).await, Json(bad)).await, Err(ApiError::BadRequest(_))));
+    let Json(seen) = base_view(State(state.clone()), as_who(cy).await).await.unwrap();
+    assert_eq!((seen.base.as_str(), seen.host_key.as_str()), (base.as_str(), "example.com ssh-ed25519 AAAAbase"));
+    let Json(seen) = new_base_key(State(state.clone()), as_who(cy).await).await.unwrap();
+    assert!(seen.public_key.is_some_and(|k| k.starts_with("ssh-ed25519 ")));
+    let on = Json(EditMirror { on: Some(true), ..EditMirror::default() });
+    let Json(seen) = edit(State(state.clone()), as_who(cy).await, Path(1), on).await.unwrap();
+    assert!(seen.settings.on && seen.may_set && seen.may_allow);
+    let Json(plan) = dry_run_now(State(state.clone()), as_who(cy).await, Path(1)).await.unwrap();
+    assert_eq!((plan.remote, plan.first, plan.commits), (format!("{base}site.git"), true, 3));
+    let Json(seen) = publish_by_hand(State(state.clone()), as_who(cy).await, Path(1), confirmed(Some(3))).await.unwrap();
+    assert!(seen.last.is_some_and(|l| l.ok && l.said.starts_with("Published 3 commits")));
+    assert_eq!(run(&there.join("site.git"), &["rev-list", "--count", "dev"]), "3");
+    let Json(seen) = publish_by_hand(State(state.clone()), as_who(cy).await, Path(1), confirmed(None)).await.unwrap();
+    assert!(seen.last.is_some_and(|l| l.ok && l.said.starts_with("Nothing new to publish")));
+    let Json(seen) = base_view(State(state.clone()), as_who(cy).await).await.unwrap();
+    assert_eq!(seen.channels, [1]);
+
+    // An admin who is no head: a channel's publication still (on, off, by hand), never the workspace's base or key.
+    state.db.conn().await.execute("INSERT INTO grants (user_id, power, granted_at) VALUES (2, 'admin', 0)", ()).await.unwrap();
+    let admin = standing(&state, bo).await;
+    assert!(admin.powers.admin && !admin.head());
+    assert!(matches!(base_view(State(state.clone()), as_who(bo).await).await, Err(ApiError::Forbidden(_))));
+    assert!(matches!(edit_base(State(state.clone()), as_who(bo).await, set()).await, Err(ApiError::Forbidden(_))));
+    assert!(matches!(new_base_key(State(state.clone()), as_who(bo).await).await, Err(ApiError::Forbidden(_))));
+    let Json(seen) = publish_by_hand(State(state.clone()), as_who(bo).await, Path(1), confirmed(None)).await.unwrap();
+    assert!(seen.may_allow && !seen.may_set && seen.default_remote.is_some());
+    // Someone both, as before.
+    let Json(seen) = base_view(State(state.clone()), as_who(ada).await).await.unwrap();
+    assert_eq!(seen.base, base);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&there);
 }
 
 /// A dry run of a repository given, never pushed, said as `polybius mirror dry-run` says it: the bare repository
