@@ -6964,8 +6964,8 @@
 		pointer-events: none;
 	}
 
-	/* Where one is, at rest: whole, a touch larger, with a bar beside it. Something new: whole, its edge lit in the
-	   accent, a thin ring that is the picture's own outline. */
+	/* Where one is, at rest: whole, a touch larger, with a bar beside it. Something new: whole, a thin ring in the accent
+	   around it, clear of the picture, so that it shows on a picture of the accent's own colour too. */
 	.rail-item.current .rail-face {
 		transform: scale(0.5);
 		opacity: 1;
@@ -6989,13 +6989,12 @@
 	}
 
 	/* (Drawn by the picture, at its size under the finger, so it grows and moves with it through the wave and stays
-	   until the conversation is opened: the picture's own edge lit, with no gap, over its outermost 1.4px at rest
-	   (scale 0.4).) */
+	   until the conversation is opened: at rest (scale 0.4), a line of about 1.15px, 1px clear of the picture.) */
 	.rail-item.unread .rail-face::after {
 		content: "";
 		position: absolute;
-		inset: 0;
-		border: 3.5px solid rgb(var(--accent));
+		inset: -5.4px;
+		border: 2.9px solid rgb(var(--accent));
 		border-radius: 9999px;
 		pointer-events: none;
 	}
