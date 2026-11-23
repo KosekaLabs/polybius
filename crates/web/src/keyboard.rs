@@ -167,6 +167,28 @@ mod tests {
         assert!(!ISLAND.contains("suggestions") && !ISLAND.contains("corpus"));
     }
 
+    /// It came up and went down too abruptly: its curve was already at speed in its first frame.
+    #[test]
+    fn the_keyboard_moves_quickly_and_from_rest() {
+        let themes = include_str!("../themes.css");
+        let value = |name: &str| {
+            let (_, rest) = themes.split_once(name).expect("the token");
+            rest.split_once(';').expect("its end").0.trim().to_owned()
+        };
+        let slide: f64 = value("--keyboard-slide:").trim_end_matches('s').parse().expect("seconds");
+        assert!((0.25..=0.4).contains(&slide), "quick, and long enough to be seen: {slide}");
+        let curve = value("--keyboard-curve:");
+        let points: Vec<f64> = curve
+            .trim_start_matches("cubic-bezier(")
+            .trim_end_matches(')')
+            .split(',')
+            .map(|n| n.trim().parse().expect("a number"))
+            .collect();
+        assert_eq!(points.len(), 4);
+        assert!(points[0] > 0.0 && points[1] == 0.0, "it starts from rest: {curve}");
+        assert!(points[2] < 1.0 && points[3] == 1.0, "and settles softly: {curve}");
+    }
+
     #[test]
     fn the_page_loads_the_island_and_makes_way_for_it() {
         let html = include_str!("../index.html");
