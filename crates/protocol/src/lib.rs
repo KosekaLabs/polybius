@@ -1560,51 +1560,70 @@ pub struct ReadMark {
     pub at: Timestamp,
 }
 
-/// Where the person stands in one of their conversations (`GET /api/reads`, and with the workspace): outside threads,
-/// the newest message they have read there, and the newest someone else wrote there that is new to them (none: none
-/// is); and the threads there that are theirs with replies new to them. The conversation is unread while that one is
-/// past the one read, or one of those threads has a reply newer than the conversation as they last looked at it (its
-/// mark outside threads, which moves past a thread's replies as the conversation shows: what they glanced over shows
-/// as its thread's dot, not as the conversation unread). It is the person's, kept on the server, so each of
-/// their devices shows the same: their read marks move live on all of them (`Event::Read`).
-///
-/// A thread is the person's when it is in a direct conversation, they wrote its first message, they have read in it
-/// (opened it, or replied), or the reply mentions them.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadState {
+/// Where the person stands in one of their places (`Place`: a conversation outside threads, or a thread in it): the
+/// newest message they have read there (their read mark; none yet), and the newest message there that is new to them
+/// (not their own doing, past their mark, or with no mark, since they joined; none: none is).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceState {
     pub channel_id: Id,
+    #[serde(default)]
+    pub thread_root: Option<Id>,
     #[serde(default)]
     pub read: Option<Id>,
     #[serde(default)]
     pub newest: Option<Id>,
-    /// The person's threads there with replies new to them.
+}
+
+impl PlaceState {
+    /// The place it speaks of.
+    pub fn place(&self) -> Place {
+        (self.channel_id, self.thread_root)
+    }
+}
+
+/// Where the person stands (`GET /api/reads`, and with the workspace), place by place: each conversation they are in
+/// outside threads, and each thread there where they have a mark or something new to them. It is the person's, kept
+/// on the server, so each of their devices shows the same: their read marks move live on all of them (`Event::Read`).
+///
+/// Everyone in a conversation follows it outside threads. A thread is the person's (`follows_thread`) when it is in a
+/// direct conversation, they wrote its first message, or they have read in it (opened it, or replied: they have a
+/// mark there); in a thread that is not theirs, only a reply that mentions them is new to them.
+///
+/// A conversation is unread (`is_unread`) while something is new to them outside threads, or one of its threads has
+/// a reply new to them that is newer than the conversation as they last looked at it (its mark outside threads, which
+/// moves past a thread's replies as the conversation shows: what they glanced over shows as its thread's dot, not as
+/// the conversation unread).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadState {
     #[serde(default)]
-    pub threads: Vec<ThreadReadState>,
-    /// The threads there the person has read in (each one's first message): new replies there are theirs.
-    #[serde(default)]
-    pub read_threads: Vec<Id>,
-    /// The newest message in the workspace when this was said: a thread it does not list, the page knew nothing newer
-    /// of, has nothing new for the person.
+    pub places: Vec<PlaceState>,
+    /// The newest message in the workspace when this was said: a thread it lists nothing new in, of which the page
+    /// knew nothing newer, has nothing new for the person.
     #[serde(default)]
     pub upto: Option<Id>,
 }
 
 impl ReadState {
-    /// Whether something there is new to the person, outside threads or in one of their threads (a reply newer than
-    /// the conversation as they last looked at it).
-    pub fn is_unread(&self) -> bool {
-        self.newest.is_some() || self.threads.iter().any(|t| self.read.is_none_or(|read| t.newest > read))
+    /// Where the person stands in a place, if it is listed.
+    pub fn at(&self, place: Place) -> Option<&PlaceState> {
+        self.places.iter().find(|p| p.place() == place)
     }
-}
 
-/// One of the person's threads with replies new to them: its first message, the newest reply they read there (none
-/// yet), and the newest reply there not their own doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThreadReadState {
-    pub root: Id,
-    #[serde(default)]
-    pub read: Option<Id>,
-    pub newest: Id,
+    /// Whether something in the conversation is new to the person: outside threads, or in a thread (a reply newer than
+    /// the conversation as they last looked at it).
+    pub fn is_unread(&self, channel_id: Id) -> bool {
+        let read = self.at((channel_id, None)).and_then(|outside| outside.read);
+        self.places.iter().filter(|p| p.channel_id == channel_id).any(|p| match (p.thread_root, p.newest) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(_), Some(newest)) => read.is_none_or(|read| newest > read),
+        })
+    }
+
+    /// Whether any conversation is unread.
+    pub fn any_unread(&self) -> bool {
+        self.places.iter().any(|p| p.thread_root.is_none() && self.is_unread(p.channel_id))
+    }
 }
 
 /// What `POST /api/channels/{id}/reads` takes: the person has read the place (the conversation, or the thread in it)
@@ -1665,9 +1684,9 @@ pub struct Workspace {
     /// Whether an update of Polybius, or a newer version of it, is out: told only to those who may update.
     #[serde(default)]
     pub update_available: bool,
-    /// Where the person stands in each of their conversations: what is unread for them.
+    /// Where the person stands in each of their places: what is unread for them.
     #[serde(default)]
-    pub read_states: Vec<ReadState>,
+    pub read_state: ReadState,
     /// The language the person chose for the interface, on every device they use (`EditProfile::language`); none: the
     /// browser's, on each device.
     #[serde(default)]
