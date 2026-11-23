@@ -812,19 +812,11 @@ fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &J
 async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: String, attachments: Vec<Id>) -> api::ApiResult<()> {
     let form = NewMessage { body, thread_root, attachments, anchor: None };
     let message = api::post::<Message>(&format!("/api/channels/{channel_id}/messages"), &form).await?;
-    // The live event brings it too; showing it now covers a live connection that is down.
-    if thread_root.is_none() && store.current.get_untracked() == Some(channel_id) {
-        store.messages.update(|list| {
+    // The live event brings it too; showing it now, in the pane of its place, covers a live connection that is down.
+    for pane in store.showing(&message) {
+        pane.messages.update(|list| {
             if !list.iter().any(|m| m.id == message.id) {
-                list.push(message);
-            }
-        });
-    } else if let Some(root) = thread_root {
-        store.thread.update(|t| {
-            if let Some(t) = t.as_mut().filter(|t| t.root.id == root)
-                && !t.replies.iter().any(|m| m.id == message.id)
-            {
-                t.replies.push(message);
+                list.push(message.clone());
             }
         });
     }

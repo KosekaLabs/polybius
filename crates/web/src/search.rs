@@ -169,7 +169,7 @@ fn open_message(store: Store, message: &Message) {
             return;
         }
         // Not there yet: older messages, once the first page is in, while there are any.
-        if root.is_none() && tries.get().is_multiple_of(4) && store.more_before.get_untracked() {
+        if root.is_none() && tries.get().is_multiple_of(4) && store.conversation.more_before.get_untracked() {
             store.load_older();
         }
         if tries.get() > 80 {

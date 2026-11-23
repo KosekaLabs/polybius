@@ -414,17 +414,11 @@ struct Editing(Signal<Option<Id>>, Signal<String>);
 /// Who has read each of one's own messages in a list (a conversation or a thread), by message (`reads::receipts`).
 type Receipts = ReadSignal<HashMap<Id, Vec<ReadMark>>>;
 
-/// A message as it is now in the store (edits, reply counts, transcripts): from the thread open, or the conversation.
+/// A message as it is now in the store (edits, reply counts, transcripts), in the pane that shows it: the thread
+/// open, or the conversation.
 fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
-    if in_thread {
-        store.thread.with(|t| {
-            t.as_ref().and_then(|t| {
-                if t.root.id == id { Some(t.root.clone()) } else { t.replies.iter().find(|m| m.id == id).cloned() }
-            })
-        })
-    } else {
-        store.messages.with(|list| list.iter().find(|m| m.id == id).cloned())
-    }
+    let pane = if in_thread { store.thread } else { store.conversation };
+    pane.messages.with(|list| list.iter().find(|m| m.id == id).cloned())
 }
 
 /// One message, as a conversation or a thread shows it. `with_header` shows its author's picture, name and time (the
@@ -665,7 +659,7 @@ fn message_view(
                         .and_then(|w| w.match_media("(max-width: 1099px)").ok().flatten())
                         .is_some_and(|q| q.matches());
                     if narrow {
-                        store.thread.set(None);
+                        store.thread.close();
                     }
                 }
                 crate::code::open_code(store, crate::store::CodeView::Pull { id: pull_id }, None);
@@ -976,10 +970,11 @@ fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
     // How far from its end the list stood when the page was asked for, and the first message shown then.
     let held = create_signal(None::<(i32, Id)>);
     let ahead = move || {
-        if !store.more_before.get_untracked() || store.loading_older.get_untracked() {
+        if !store.conversation.more_before.get_untracked() || store.conversation.loading_older.get_untracked() {
             return;
         }
-        let (Some(element), Some(first)) = (element(), store.messages.with_untracked(|m| m.first().map(|m| m.id))) else {
+        let first = store.conversation.messages.with_untracked(|m| m.first().map(|m| m.id));
+        let (Some(element), Some(first)) = (element(), first) else {
             return;
         };
         if element.scroll_top() < element.client_height() * OLDER_AHEAD_SCREENS {
@@ -988,7 +983,7 @@ fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
         }
     };
     create_effect(move || {
-        let first = store.messages.with(|m| m.first().map(|m| m.id));
+        let first = store.conversation.messages.with(|m| m.first().map(|m| m.id));
         let Some((from_end, first_before)) = held.get_untracked() else { return };
         if first.is_some_and(|f| f < first_before) {
             held.set(None);
@@ -1006,9 +1001,9 @@ fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
     });
     // Once a page is shown, at the opening as after one loaded: another, if the list still stands near its top.
     create_effect(move || {
-        store.messages.with(Vec::len);
-        store.more_before.track();
-        store.loading_older.track();
+        store.conversation.messages.with(Vec::len);
+        store.conversation.more_before.track();
+        store.conversation.loading_older.track();
         let alive = create_signal(());
         Timeout::new(200, move || {
             if alive.is_alive() {
@@ -1356,12 +1351,12 @@ pub fn Conversation() -> View {
     let store = use_context::<Store>();
     let list = create_node_ref();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
-    let laid_out = create_memo(move || store.messages.with(|m| rows(m)));
+    let laid_out = create_memo(move || store.conversation.messages.with(|m| rows(m)));
     // Who has read one's messages here, outside threads; and the server hears how far the person reads.
     let receipts = create_memo(move || {
         let me = store.me_id();
         let members = store.current.get().and_then(|id| store.channel(id)).map(|c| c.members).unwrap_or_default();
-        let shown: Vec<(Id, Id)> = store.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
+        let shown: Vec<(Id, Id)> = store.conversation.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
         store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, None))
     });
     crate::reads::follow(store);
@@ -1371,12 +1366,12 @@ pub fn Conversation() -> View {
     // Older messages loaded above leave it where it stands: only a new last message counts.
     let last_seen = create_signal((0usize, None::<Id>));
     create_effect(move || {
-        let (count, last) = store.messages.with(|m| (m.len(), m.last().map(|m| m.id)));
+        let (count, last) = store.conversation.messages.with(|m| (m.len(), m.last().map(|m| m.id)));
         let (count_before, last_before) = last_seen.get_untracked();
         let grew_at_end = count > count_before && last != last_before;
         let opened = count_before == 0;
         last_seen.set((count, last));
-        let mine = store.messages.with(|m| m.last().is_some_and(|m| m.author_id == store.me_id()));
+        let mine = store.conversation.messages.with(|m| m.last().is_some_and(|m| m.author_id == store.me_id()));
         if opened {
             scroll_to_end(list);
         } else if grew_at_end && mine {
@@ -1545,7 +1540,8 @@ pub fn ThreadPanel() -> View {
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());
     create_effect(move || {
-        if let Some(laid) = store.thread.with(|t| t.as_ref().map(|t| rows(&t.replies))) {
+        // (The thread's messages, its first one aside: that one shows above them.)
+        if let Some(laid) = store.thread.messages.with(|m| m.split_first().map(|(_, replies)| rows(replies))) {
             replies.set(laid);
         }
     });
@@ -1553,13 +1549,11 @@ pub fn ThreadPanel() -> View {
     let receipts: Receipts = *read_marks;
     create_effect(move || {
         let me = store.me_id();
-        let read = store.thread.with(|t| {
-            let t = t.as_ref()?;
-            let members = store.channel(t.root.channel_id).map(|c| c.members).unwrap_or_default();
-            let shown: Vec<(Id, Id)> = std::iter::once(&t.root).chain(&t.replies).map(|m| (m.id, m.author_id)).collect();
-            Some(store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(t.root.id))))
-        });
-        if let Some(read) = read {
+        let shown: Vec<(Id, Id)> = store.thread.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
+        // (Its first message names the thread, and says its conversation.)
+        if let Some(place) = store.thread.messages.with(|m| m.first().map(Message::place)) {
+            let members = store.channel(place.0).map(|c| c.members).unwrap_or_default();
+            let read = store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(shown[0].0)));
             read_marks.set(read);
         }
     });
@@ -1578,7 +1572,7 @@ pub fn ThreadPanel() -> View {
     // A selector, not a memo: it notifies only when another thread opens, not on every reply.
     let root_id = create_selector(move || {
         if store.pane.get() == Pane::Chat && store.screen.get() == Screen::Chat {
-            store.thread.with(|t| t.as_ref().map(|t| t.root.id))
+            store.thread.root.get()
         } else {
             None
         }
@@ -1593,7 +1587,7 @@ pub fn ThreadPanel() -> View {
         let Some(root_id) = shown_root.get() else {
             return view! {};
         };
-        let Some(root) = store.thread.with_untracked(|t| t.as_ref().map(|t| t.root.clone())) else {
+        let Some(root) = store.thread.messages.with_untracked(|m| m.first().cloned()) else {
             return view! {};
         };
         let channel_id = root.channel_id;
@@ -1616,7 +1610,7 @@ pub fn ThreadPanel() -> View {
                             r#type="button",
                             class="btn btn-icon btn-small",
                             aria-label=tr("Close the thread"),
-                            on:click=move |_| store.thread.set(None),
+                            on:click=move |_| store.thread.close(),
                         ) { (icon("close-circle", "h-5 w-5")) }
                     }
                     div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
