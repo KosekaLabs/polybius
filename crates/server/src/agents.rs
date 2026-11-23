@@ -1780,7 +1780,6 @@ mod tests {
             display_name: "General".into(),
             topic: String::new(),
             members,
-            last_message_id: None,
             icon: None,
             created_by: 1,
             repository: None,

@@ -369,7 +369,6 @@ mod tests {
             display_name: "Plans".into(),
             topic: String::new(),
             members: members.to_vec(),
-            last_message_id: None,
             icon: None,
             created_by: 1,
             repository: None,

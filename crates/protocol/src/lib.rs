@@ -1169,9 +1169,6 @@ pub struct Channel {
     pub topic: String,
     /// Who is in it: the only ones who see it and may read it.
     pub members: Vec<Id>,
-    /// Its latest message outside threads, so a client can tell what it has not seen.
-    #[serde(default)]
-    pub last_message_id: Option<Id>,
     /// Its icon, a Solar icon as `style/name` (`linear/chat-round`), or none.
     #[serde(default)]
     pub icon: Option<String>,
