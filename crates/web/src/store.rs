@@ -816,7 +816,7 @@ impl Store {
         let channel = self.channel(id);
         let keeps = match self.pane.get_untracked() {
             Pane::Chat => true,
-            Pane::Folder => channel.as_ref().is_some_and(|c| c.has_folder || c.repository.is_some()),
+            Pane::Folder => channel.as_ref().is_some_and(|c| c.repository.is_some()),
         };
         if !keeps {
             self.pane.set(Pane::Chat);
@@ -1229,7 +1229,6 @@ mod tests {
             members: Vec::new(),
             last_message_id: None,
             icon: None,
-            has_folder: false,
             created_by: 1,
             repository: None,
             leads: Vec::new(),

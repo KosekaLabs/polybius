@@ -1175,9 +1175,6 @@ pub struct Channel {
     /// Its icon, a Solar icon as `style/name` (`linear/chat-round`), or none.
     #[serde(default)]
     pub icon: Option<String>,
-    /// Whether it has a project folder (notes, whiteboards, files): none until a member adds one.
-    #[serde(default)]
-    pub has_folder: bool,
     /// Who created it (and so led it first).
     #[serde(default)]
     pub created_by: Id,

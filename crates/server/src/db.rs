@@ -715,8 +715,9 @@ Expired: nobody answered in time.'
     // 43: what nothing reads any more goes. The tables the installation's accounts took over (the sessions, the
     // invites, the devices and the notification subscriptions: see `accounts`), and the fonts once uploaded to a
     // workspace; of a party, the hash of a password nobody signs in with, and what roles and powers replaced in
-    // migration 31 (`is_admin`, `may_deploy`, and a member's `may_manage`); of a repository, its kind and its address
-    // elsewhere: each is hosted here.
+    // migration 31 (`is_admin`, `may_deploy`, and a member's `may_manage`); of a channel, whether it has a folder (it
+    // has one when it has a repository, which its row in `repositories` says); of a repository, its kind and its
+    // address elsewhere: each is hosted here.
     "
     DROP TABLE sessions;
     DROP TABLE invites;
@@ -727,6 +728,7 @@ Expired: nobody answered in time.'
     ALTER TABLE users DROP COLUMN is_admin;
     ALTER TABLE users DROP COLUMN may_deploy;
     ALTER TABLE members DROP COLUMN may_manage;
+    ALTER TABLE channels DROP COLUMN has_folder;
     ALTER TABLE repositories DROP COLUMN kind;
     ALTER TABLE repositories DROP COLUMN remote;
     ",
@@ -915,7 +917,7 @@ mod tests {
         assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[1, 2][..]));
         assert_eq!(channel.leads, [1]);
         assert_eq!(channel.repository.map(|r| r.name).as_deref(), Some("plans"));
-        assert_eq!((channel.has_folder, channel.created_by, channel.archived_at), (true, 1, None));
+        assert_eq!((channel.created_by, channel.archived_at), (1, None));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM repositories WHERE created_by = 1 AND created_at = 3").await, 1);
         // What went is no longer there, and a repository's name is still its own alone.
         let gone = [
@@ -923,6 +925,7 @@ mod tests {
             "SELECT is_admin FROM users",
             "SELECT may_deploy FROM users",
             "SELECT may_manage FROM members",
+            "SELECT has_folder FROM channels",
             "SELECT kind FROM repositories",
             "SELECT remote FROM repositories",
             "SELECT COUNT(*) FROM sessions",

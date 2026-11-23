@@ -1195,17 +1195,11 @@ fn hold_bottom(list: NodeRef) {
 
 /// The panes a conversation offers, when it has more than its messages: a pill of segments, their names shown from
 /// tablets up (only their icons on a phone).
-fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
-    if !has_folder && !has_code {
+fn pane_switch(store: Store, has_code: bool) -> View {
+    if !has_code {
         return view! {};
     }
-    let mut panes = vec![(Pane::Chat, "chat-round-line", tr("Chat"))];
-    if has_folder {
-        panes.push((Pane::Folder, "folder-with-files", tr("Repo")));
-    }
-    if has_code && !has_folder {
-        panes.push((Pane::Folder, "folder-with-files", tr("Repo")));
-    }
+    let panes = [(Pane::Chat, "chat-round-line", tr("Chat")), (Pane::Folder, "folder-with-files", tr("Repo"))];
     let segments = panes
         .into_iter()
         .map(|(pane, glyph, label)| {
@@ -1241,7 +1235,7 @@ fn conversation_header(store: Store) -> View {
                 store.title(&c),
                 c.topic.clone(),
                 (c.picture, c.icon.clone()),
-                (c.has_folder, code),
+                code,
                 c.members.clone(),
                 other,
                 c.leads.clone(),
@@ -1254,7 +1248,7 @@ fn conversation_header(store: Store) -> View {
             // gap; its last button as far in from the other edge.)
             div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 px-[var(--msg-inset)]") {
                 (match shown.get_clone() {
-                    Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other, leads)) => {
+                    Some((id, kind, title, topic, channel_icon, has_code, members, other, leads)) => {
                         let lead = match other {
                             Some(user) => crate::parties::face(store, user, "h-9 w-9 text-xs"),
                             None => channel_face(id, channel_icon.0, channel_icon.1, "h-9 w-9", "h-[18px] w-[18px]"),
@@ -1325,7 +1319,7 @@ fn conversation_header(store: Store) -> View {
                                     None => store.dialog.set(Some(Dialog::Channel(id))),
                                 },
                             ) { (lines) }
-                            (pane_switch(store, has_folder, has_code))
+                            (pane_switch(store, has_code))
                             (profile_button)
                             (if kind == ChannelKind::Channel {
                                 view! {

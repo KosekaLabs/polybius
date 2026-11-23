@@ -1120,7 +1120,6 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
             }
         }
     }
-    state.db.conn().await.execute("UPDATE channels SET has_folder = 1 WHERE id = ?1 AND has_folder = 0", [id]).await?;
     state.git.place(id, &channel.name);
     let path = state.git.path_of(id);
     if !path.exists() {
