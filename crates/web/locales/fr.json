@@ -54,7 +54,7 @@
 	"A direct conversation has no files.": "Une conversation directe n’a pas de fichiers.",
 	"A direct conversation has no name, icon or members to change.": "Une conversation directe n’a ni nom, ni icône, ni membres à modifier.",
 	"A direct conversation has no repository.": "Une conversation directe n’a pas de dépôt.",
-	"A direct message, a mention, or a reply in a thread you took part in reaches your devices when Polybius is not open in front of you.": "Un message direct, une mention ou une réponse dans un fil auquel vous avez participé arrive sur vos appareils quand Polybius n’est pas ouvert devant vous.",
+	"Every message of a direct conversation, and any message that mentions you in a channel, reaches your devices when Polybius is not open in front of you.": "Chaque message d’une conversation directe, et tout message qui vous mentionne dans un canal, arrive sur vos appareils quand Polybius n’est pas ouvert devant vous.",
 	"A few words about it…": "Quelques mots sur cet agent…",
 	"A few words about you…": "Quelques mots sur vous…",
 	"A file is at most {size} MB.": "Un fichier fait {size} Mo au plus.",
