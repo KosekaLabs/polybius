@@ -753,7 +753,7 @@ mod tests {
             (channel.name.as_str(), channel.display_name.as_str(), channel.topic.as_str(), channel.icon.as_deref()),
             ("polybius", "Polybius", "The app", Some("linear/code"))
         );
-        assert_eq!((channel.has_folder, channel.picture, channel.created_by, channel.archived_at), (true, Some(7), 1, None));
+        assert_eq!((channel.picture, channel.created_by, channel.archived_at), (Some(7), 1, None));
         let (mut members, mut leads) = (channel.members.clone(), channel.leads.clone());
         members.sort_unstable();
         leads.sort_unstable();

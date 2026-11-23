@@ -1292,7 +1292,6 @@ mod tests {
             members: members.to_vec(),
             last_message_id: None,
             icon: None,
-            has_folder: false,
             created_by: 1,
             repository: None,
             leads: leads.to_vec(),
