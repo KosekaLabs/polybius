@@ -373,7 +373,7 @@ const SWIPE_FLICK_MIN = 32
 const SWIPE_AWAY = 64
 const SWIPE_FLICK = 0.45
 // How long the keyboard takes to come and go, unless the page says (`--keyboard-slide`, themes.css).
-const SLIDE_MS = 420
+const SLIDE_MS = 340
 // The bar above the keyboard: how far a finger goes before its way counts (pixels), how far up sends, and how strong
 // the tint grows when there is nothing to send.
 const GRIP_START = 6
