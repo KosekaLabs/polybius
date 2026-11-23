@@ -3951,8 +3951,10 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&second.path).unwrap();
         let third = made().await;
         assert_eq!(lanes_of(&third).await, ["dev", "lane-a"]);
+        // (The worktree first, whose folder is gone: git deletes no branch a worktree's record still names.)
+        copy_git(&state, &third.path, None, &["worktree", "prune"], &[]).await.unwrap();
+        assert!(!third.path.join(".git/worktrees").exists());
         copy_git(&state, &third.path, None, &["branch", "-D", "lane-a"], &[]).await.unwrap();
-        std::fs::remove_dir_all(third.path.join(".git/worktrees")).unwrap();
         lanes::keep(&state, &third).await;
         assert!(!state.layout.agent().join("lanes").join(channel.id.to_string()).exists());
         drop(state);
@@ -4000,8 +4002,8 @@ pub(crate) mod tests {
         assert_eq!(lanes_of(&quiet).await, ["dev", "ws-kernels", "ws-wake"]);
         assert!(quiet.path.join(".git/worktrees/wt-eps/HEAD").is_file());
         assert!(lanes::told(std::slice::from_ref(&quiet)).is_some());
-        copy_git(&state, &quiet.path, None, &["branch", "-D", "ws-kernels", "ws-wake"], &[]).await.unwrap();
         std::fs::remove_dir_all(quiet.path.join(".git/worktrees")).unwrap();
+        copy_git(&state, &quiet.path, None, &["branch", "-D", "ws-kernels", "ws-wake"], &[]).await.unwrap();
         // (That one began with them, came back, and deleted them: they go. Its note says so.)
         lanes::keep(&state, &quiet).await;
         std::fs::remove_dir_all(&quiet.path).unwrap();
