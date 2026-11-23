@@ -251,9 +251,17 @@ fn set_size(fd: RawFd, cols: u16, rows: u16) {
     unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, std::ptr::from_ref(&size)) };
 }
 
+/// The signals a terminal sends what runs in it (Ctrl-C, Ctrl-\, Ctrl-Z, a hang-up, a stop for reading or writing from
+/// the background), and the one that asks a program to end: a shell starts with none of them ignored (see `spawn`).
+const TERMINAL_SIGNALS: [libc::c_int; 7] =
+    [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
+
 /// Starts `shell` in a new pseudo-terminal (`inputrc`: its line editor's settings, see `environment`): its own session,
-/// the terminal its controlling one. Answers the terminal's side (non-blocking) and the shell. Both sides are closed on
-/// exec, so nothing else the server starts inherits them.
+/// the terminal its controlling one, and no signal of a terminal's ignored, whatever the server was started ignoring (a
+/// script that starts it in the background leaves it Ctrl-C and Ctrl-\ ignored, `nohup` a hang-up: a shell gives the
+/// programs it starts the signals as it got them, so they would ignore them too, and a Ctrl-C would end none). Answers
+/// the terminal's side (non-blocking) and the shell. Both sides are closed on exec, so nothing else the server starts
+/// inherits them.
 fn spawn(shell: &Shell, inputrc: Option<&FsPath>, cols: u16, rows: u16) -> io::Result<(OwnedFd, tokio::process::Child)> {
     // SAFETY: open answers a new descriptor (or -1), owned from here on.
     let master = unsafe { libc::open(c"/dev/ptmx".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -293,10 +301,14 @@ fn spawn(shell: &Shell, inputrc: Option<&FsPath>, cols: u16, rows: u16) -> io::R
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
-    // SAFETY: between fork and exec the child only makes two system calls, both async-signal-safe: a session of its
-    // own, and the terminal (its standard input by then) as that session's controlling terminal.
+    // SAFETY: between fork and exec the child only makes system calls that are async-signal-safe: the terminal's
+    // signals as the system has them, a session of its own, and the terminal (its standard input by then) as that
+    // session's controlling terminal.
     unsafe {
         command.pre_exec(|| {
+            for signal in TERMINAL_SIGNALS {
+                libc::signal(signal, libc::SIG_DFL);
+            }
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1967,6 +1979,16 @@ mod tests {
         String::from_utf8_lossy(&lock(&terminal.screen).scrollback.contents()).into_owned()
     }
 
+    /// Whether the program `name` itself runs in front of the terminal's shell. (Its group is in front a moment before
+    /// it does: the shell's copy that becomes it, which still takes a Ctrl-C as the shell does, and the program then
+    /// never gets it.)
+    fn runs_in_front(terminal: &Terminal, name: &str) -> bool {
+        // SAFETY: this only reads the descriptor.
+        let front = unsafe { libc::tcgetpgrp(terminal.master.as_raw_fd()) };
+        let running = std::fs::read_to_string(format!("/proc/{front}/comm")).unwrap_or_default();
+        front != terminal.pid && running.trim_end() == name
+    }
+
     #[test]
     fn the_shells_line_editor_reads_its_settings_and_highlights_no_paste() {
         let folder = std::env::temp_dir().join(format!("polybius-inputrc-{}", std::process::id()));
@@ -2248,13 +2270,36 @@ mod tests {
         assert_eq!(listed(&terminals).folder.as_deref(), Some("/"));
         // A program running in front of the shell: not ready, until it ends.
         assert!(terminal.run("sleep 30").await.unwrap());
-        until("the sleep in front", || !terminal.shell_in_front()).await;
+        until("the sleep in front", || runs_in_front(&terminal, "sleep")).await;
         assert!(!listed(&terminals).ready);
         terminal.type_in(vec![0x03]);
         until("the prompt after it", || listed(&terminals).ready).await;
         terminal.hang_up();
         until("the hang-up", || terminal.ended()).await;
         assert!(!terminal.ready());
+    }
+
+    #[tokio::test]
+    async fn a_terminals_programs_ignore_no_signal_the_server_was_started_ignoring() {
+        // What a program the shell starts ignores, as the system says it.
+        let args = vec!["-c".into(), "grep SigIgn: /proc/self/status".into()];
+        let shell = Shell { program: "/bin/sh".into(), args, home: std::env::temp_dir(), user: "polybius".into() };
+        let terminals = Arc::new(Terminals::new(true, shell));
+        // The server ignores a Ctrl-C, as one started in the background by a script does (for as long as the shell takes
+        // to start: the tests' own process is the server here).
+        // SAFETY: these only change what the process does at an interrupt, and put it back.
+        let was = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let terminal = terminals.open("ada");
+        unsafe { libc::signal(libc::SIGINT, was) };
+        let terminal = terminal.unwrap();
+        until("what it ignores", || printed(&terminal).contains("SigIgn:")).await;
+        let said = printed(&terminal);
+        let ignored = said.split("SigIgn:").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap();
+        let ignored = u64::from_str_radix(ignored, 16).unwrap();
+        for signal in TERMINAL_SIGNALS {
+            assert_eq!(ignored & (1 << (signal - 1)), 0, "signal {signal} is ignored ({said})");
+        }
+        until("its end", || terminal.ended()).await;
     }
 
     #[test]
@@ -2565,15 +2610,15 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-terminal-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         let far = now() + 60_000_000;
         state
             .db
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0), ('claude', 'Claude', '!', 'agent', 1, 0);
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';",
             )
             .await

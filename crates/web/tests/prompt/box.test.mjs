@@ -169,20 +169,31 @@ await test("arrows on a line without a chip are the browser's", () => {
 	assert.equal(b.key("Home"), false)
 })
 
-await test("Backspace and Delete take a chip as one character, and undo brings it back", () => {
+await test("Backspace and Delete step over a chip beside the caret, deleting nothing; picked, it goes, and undo brings it back", () => {
 	const b = mount(linux, "ab@Fcd")
 	b.place(3)
 	b.remove("deleteContentBackward")
-	assert.equal(b.content(), "abcd")
-	assert.equal(b.at(), 2)
-	b.key("z", {ctrlKey: true})
 	assert.equal(b.content(), "ab@Fcd")
-	b.place(2)
-	b.remove("deleteContentForward")
-	assert.equal(b.content(), "abcd")
+	assert.equal(b.at(), 2, "the caret stepped over it")
+	b.remove("deleteContentBackward")
+	assert.equal(b.content(), "a@Fcd", "then the text before it goes")
+	const c = mount(linux, "ab@Fcd")
+	c.place(2)
+	c.remove("deleteContentForward")
+	assert.equal(c.content(), "ab@Fcd")
+	assert.equal(c.at(), 3)
+	// Clicked, it is picked (its outline shows); Backspace then takes it.
+	const chip = c.editor.querySelector(".pbx-chip")
+	c.editor.dispatch("click", {target: chip, ctrlKey: false, metaKey: false})
+	assert.deepEqual(c.caret(), {anchor: 2, focus: 3})
+	assert.ok(chip.hasAttribute("data-sel"))
+	c.remove("deleteContentBackward")
+	assert.equal(c.content(), "abcd")
+	c.key("z", {ctrlKey: true})
+	assert.equal(c.content(), "ab@Fcd")
 })
 
-await test("Backspace before a chip starting a line joins the lines; Delete there takes the chip", () => {
+await test("Backspace before a chip starting a line joins the lines; Delete there steps over the chip", () => {
 	const b = mount(linux, "x\n@Fy")
 	b.place(2)
 	b.remove("deleteContentBackward")
@@ -191,7 +202,8 @@ await test("Backspace before a chip starting a line joins the lines; Delete ther
 	const c = mount(linux, "x\n@Fy")
 	c.place(2)
 	c.remove("deleteContentForward")
-	assert.equal(c.content(), "x\ny")
+	assert.equal(c.content(), "x\n@Fy")
+	assert.equal(c.at(), 3)
 })
 
 await test("deleting at the very start or end next to a chip", () => {
@@ -203,7 +215,8 @@ await test("deleting at the very start or end next to a chip", () => {
 	b.remove("deleteContentForward")
 	assert.equal(b.content(), "@F")
 	b.remove("deleteContentBackward")
-	assert.equal(b.content(), "")
+	assert.equal(b.content(), "@F")
+	assert.equal(b.at(), 0)
 })
 
 await test("Shift and the arrows select across a chip; typing replaces the selection", () => {
@@ -332,26 +345,26 @@ await test("an @ typed beside a chip lists the parties", () => {
 	b.place(1)
 	b.type("@")
 	b.type("c")
-	const list = b.editor.parentNode.querySelector(".pbx-mentions")
+	const list = b.editor.closest(".pbx").querySelector(".pbx-mentions")
 	assert.equal(list.hidden, false)
 	b.key("Enter")
 	assert.equal(b.content(), "@F@claude ")
 })
 
-await test("a chip has no ×; a tap shows its preview and a second hides it, neither moving the caret", () => {
+await test("a chip has no ×; a tap picks it and shows its preview, and a second hides it", () => {
 	const b = mount(linux, "ab@Fcd")
 	b.place(1)
 	const chip = b.editor.querySelector(".pbx-chip")
 	assert.equal(chip.querySelector(".pbx-chip-x"), null)
-	const preview = b.editor.parentNode.querySelector(".pbx-preview")
+	const preview = b.editor.closest(".pbx").querySelector(".pbx-preview")
 	const tap = () => {
 		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
 		return b.editor.dispatch("touchend", {target: chip, touches: []})
 	}
-	assert.ok(tap().defaultPrevented, "its lift does nothing else: no caret moved, no keyboard raised")
+	assert.ok(tap().defaultPrevented, "its lift does nothing else: no keyboard raised")
 	assert.equal(preview.hidden, false)
 	assert.ok(chip.hasAttribute("data-previewed"))
-	assert.equal(b.at(), 1)
+	assert.deepEqual(b.caret(), {anchor: 2, focus: 3}, "it is picked: selected alone, so Delete takes it")
 	tap()
 	assert.equal(preview.hidden, true)
 	assert.ok(!chip.hasAttribute("data-previewed"))
@@ -634,11 +647,15 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	// A press in the menu keeps it (to scroll it, or to type in it).
 	document.dispatch("pointerdown", {target: text, pointerType: "mouse", button: 0})
 	assert.equal(preview.hidden, false)
-	// Typed, then Enter: kept, and handed to the host; the menu stays.
+	// Enter starts a new line (a transcript has paragraphs): nothing kept yet.
 	text.focus()
-	text.textContent = "hello, there"
 	const enter = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
-	assert.ok(enter.defaultPrevented, "Enter adds no line")
+	assert.ok(!enter.defaultPrevented, "Enter adds a line")
+	assert.equal(corrections.length, 0)
+	// Typed, then ⌘/Ctrl+Enter: kept, and handed to the host; the menu stays.
+	text.textContent = "hello, there"
+	const keep = preview.dispatch("keydown", {target: text, key: "Enter", ctrlKey: true, stopPropagation() {}})
+	assert.ok(keep.defaultPrevented, "Ctrl+Enter adds no line")
 	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
 	assert.equal(preview.hidden, false)
 	// Saved by the host: the menu shows the new one.
@@ -679,8 +696,12 @@ await test("a recording shows in the text where the caret was, the box staying t
 	b.box.setRecording({state: "recording", label: "0:00"})
 	const chip = b.editor.querySelector(".pbx-rec-chip")
 	assert.ok(chip, "its chip is in the text")
-	// Its time and throw it away: no stop of its own, the record button stops it.
-	assert.deepEqual(b.parts(chip), ["time", "discard"])
+	// The same element as the voice message it will be: its time where play will be, its bars, the speed's room
+	// (unseen) and its transcript's button; no stop and no × of its own (the record button stops it, Delete throws it
+	// away).
+	assert.deepEqual(b.parts(chip), ["time", "text"])
+	assert.equal(chip.querySelector(".pbx-voice-line").children.length, 28, "its 28 bars")
+	assert.ok(chip.querySelector(".pbx-rec-speed"), "the speed's room")
 	// Its time on its left, in a pill where play will be once it is a voice message, before its bars.
 	const clock = chip.firstElementChild.firstElementChild
 	assert.ok(clock.classList.contains("pbx-rec-clock"))
@@ -730,7 +751,8 @@ await test("a recording whose chip is deleted is thrown away: it stops, and undo
 	b.place(5)
 	b.box.setRecording({state: "recording", label: "0:02"})
 	assert.ok(b.editor.querySelector(".pbx-rec-chip"))
-	// Backspace after it takes it, as any chip.
+	// Picked, Backspace takes it, as any chip.
+	b.click(b.editor.querySelector(".pbx-rec-chip"))
 	b.editor.dispatch("beforeinput", {inputType: "deleteContentBackward", isComposing: false, getTargetRanges: () => []})
 	b.flush()
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
@@ -784,8 +806,8 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	// (The record button stopped it.)
 	b.box.setRecording({state: "idle", label: ""})
 	assert.ok(chip.hasAttribute("data-finishing"), "it waits for its voice message")
-	b.click(b.part(chip, "discard"))
-	assert.equal(b.named("onDiscard").length, 0, "waiting, it does nothing")
+	b.click(chip)
+	assert.equal(b.named("onDiscard").length, 0, "waiting, a click throws nothing away")
 	// Its voice message comes (uploading), and takes its place.
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
@@ -812,12 +834,53 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	b.box.destroy()
 })
 
+await test("what is heard of a recording shows in its transcript's menu as it grows, and stays until its transcript is made", () => {
+	const b = mountVoice(linux, "hello", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:20"})
+	const chip = b.editor.querySelector(".pbx-rec-chip")
+	b.click(b.part(chip, "text"))
+	const preview = b.host.querySelector(".pbx-preview")
+	assert.equal(preview.hidden, false, "its menu shows")
+	assert.equal(preview.querySelector(".voice-said-text").textContent, "No transcript yet.")
+	b.box.setRecordingTranscript("First words")
+	assert.equal(preview.querySelector(".voice-said-text").textContent, "First words", "in the menu as it shows")
+	b.box.setRecordingTranscript("First words and more")
+	assert.equal(preview.querySelector(".voice-said-text").textContent, "First words and more")
+	// Stopped, its voice message takes its place, what was heard still shown until its transcript comes.
+	b.box.setRecording({state: "idle", label: ""})
+	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 20000, pending: true})
+	b.box.updateFile("u1", {id: 21, pending: false})
+	// (Its menu stays open, on the same element.)
+	assert.equal(preview.querySelector(".voice-said-text").textContent, "First words and more")
+	b.box.updateFile("u1", {transcript: "First words, and more."})
+	assert.equal(preview.querySelector(".voice-said-text").textContent, "First words, and more.", "the transcript, once made, as it shows")
+	b.box.destroy()
+})
+
+await test("a recording stopped in a box without focus gives it focus, the caret after one space", () => {
+	const b = mountVoice(linux, "hello", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:02"})
+	// (One space before it, as before any file, and one after it.)
+	assert.equal(b.shown(), "hello  ", "a space after it as it records")
+	b.editor.blur()
+	b.box.setRecording({state: "idle", label: ""})
+	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 2000, pending: true})
+	assert.equal(b.shown(), "hello @F ", "one space after it, never two")
+	assert.equal(document.activeElement, b.editor, "the box has focus")
+	b.box.destroy()
+})
+
 await test("a recording thrown away goes with its chip, for good", () => {
 	const b = mountVoice(linux, "hello world", [])
 	b.place(11)
 	b.box.setRecording({state: "recording", label: "0:02"})
-	assert.equal(b.shown(), "hello world ")
-	b.tap(b.part(b.editor.querySelector(".pbx-rec-chip"), "discard"))
+	// (A space before it, and one after it, the caret after that, to write on beside it.)
+	assert.equal(b.shown(), "hello world  ")
+	b.click(b.editor.querySelector(".pbx-rec-chip"))
+	b.editor.dispatch("beforeinput", {inputType: "deleteContentBackward", isComposing: false, getTargetRanges: () => []})
+	b.flush()
 	assert.equal(b.named("onDiscard").length, 1)
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
 	b.box.setRecording({state: "idle", label: ""})

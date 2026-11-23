@@ -27,11 +27,13 @@ mod contributions;
 mod db;
 mod deploy;
 mod devices;
+mod due;
 mod downloads;
 mod drafts;
 mod edits;
 mod ended;
 mod error;
+mod faults;
 mod files;
 mod folders;
 mod gateway;
@@ -46,6 +48,7 @@ mod keeper;
 mod languages;
 mod layout;
 mod live;
+mod logbook;
 mod memory;
 mod message_edits;
 mod mirror;
@@ -136,31 +139,6 @@ pub struct AppState {
     pub workspace: std::sync::Arc<workspaces::Here>,
     /// The installation, with every workspace it serves.
     pub install: std::sync::Arc<workspaces::Installation>,
-}
-
-impl AppState {
-    /// The state of the workspace that numbered `id` (a channel, a message, a file: see `accounts::ID_SPAN`), if the
-    /// installation serves it; else this one.
-    pub fn in_workspace_of(&self, id: polybius_protocol::Id) -> AppState {
-        match self.install.of_channel(id) {
-            Some(state) => state,
-            None => self.clone(),
-        }
-    }
-}
-
-/// Removes the temporary files an interrupted run left in the project folders (hidden `.*.part` files).
-fn remove_leftovers(dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
-            remove_leftovers(&path);
-        } else if name.starts_with('.') && name.ends_with(".part") {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
 }
 
 /// The origin (`scheme://host[:port]`) of a URL.
@@ -270,7 +248,7 @@ fn api() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/version", get(deploy::current))
-        .route("/session", get(auth::me).post(auth::sign_in).delete(auth::sign_out))
+        .route("/session", get(auth::me).delete(auth::sign_out))
         .route("/sessions", delete(auth::sign_out_everywhere))
         .route("/users", post(auth::sign_up))
         .route("/users/{id}/recovery", post(passkeys::make_recovery))
@@ -286,7 +264,6 @@ fn api() -> Router<AppState> {
         .route("/me/passkeys/{id}", delete(passkeys::remove))
         .route("/users/{id}/avatar", get(profile::avatar))
         .route("/me", patch(profile::edit))
-        .route("/me/password", post(profile::change_password))
         .route("/me/github", put(profile::link_github).delete(profile::unlink_github))
         .route("/me/commits", get(signing::get).patch(signing::edit))
         .route("/me/commits/key", post(signing::rotate))
@@ -331,8 +308,6 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/members", post(chat::invite_member))
         .route("/channels/{id}/members/{user_id}", delete(chat::remove_member))
         .route("/channels/{id}/leads/{user_id}", put(access::grant_lead).delete(access::revoke_lead))
-        // (Where the release before let someone manage a channel: its pages still ask there.)
-        .route("/channels/{id}/managers/{user_id}", put(access::grant_lead).delete(access::revoke_lead))
         .route(
             "/channels/{id}/picture",
             get(chat::picture)
@@ -347,6 +322,8 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/mirror/key", post(mirror::new_key))
         .route("/channels/{id}/mirror/dry-run", post(mirror::dry_run_now))
         .route("/channels/{id}/mirror/publish", post(mirror::publish_by_hand))
+        .route("/mirror", get(mirror::base_view).patch(mirror::edit_base))
+        .route("/mirror/key", post(mirror::new_base_key))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/search", get(search::search))
@@ -367,19 +344,14 @@ fn api() -> Router<AppState> {
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/conduct", get(conduct::view).put(conduct::edit).delete(conduct::reset_to_default))
         .route("/address", get(address::view).put(address::edit))
-        .route("/updates", get(updates::view).put(updates::edit).post(updates::update_now))
+        .route("/updates", get(updates::view).put(updates::edit))
         .route("/updates/check", post(updates::check_now))
-        .route("/updates/rollback", post(updates::rollback))
         .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/previews", get(previews::view))
         .route("/previews/{name}", post(previews::build_now).delete(previews::remove))
-        .route("/agent", get(agents::view).put(agents::edit))
         .route("/providers", get(providers::list).post(providers::create))
         .route("/providers/{id}", put(providers::edit).delete(providers::remove))
         .route("/providers/{id}/models", get(providers::models))
-        .route("/agent/sign-in", post(agents::sign_in).delete(agents::cancel_sign_in))
-        .route("/agent/sign-in/code", post(agents::sign_in_code))
-        .route("/agent/sign-out", post(agents::sign_out))
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
@@ -425,14 +397,16 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/voice-positions", get(voice::positions))
         .route("/directs", post(chat::open_direct))
         .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
-        .route("/messages/{id}/thread", get(chat::thread))
         .route("/messages/{id}/edits", get(message_edits::versions))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
         .route(
             "/voice/live/{key}/{seq}",
             put(transcribe::live::piece).layer(DefaultBodyLimit::max(transcribe::live::MOST_PIECE)),
         )
-        .route("/voice/live/{key}", delete(transcribe::live::discard))
+        .route("/voice/live/{key}", get(transcribe::live::heard).delete(transcribe::live::discard))
+        .route("/faults", get(faults::showing))
+        .route("/faults/{id}", delete(faults::close))
+        .route("/errors", get(faults::day))
         .route("/files/{id}", get(files::serve))
         .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))
@@ -480,7 +454,7 @@ pub fn lock_workspace(layout: &Layout) -> Result<WorkspaceLock> {
 }
 
 /// Opens the workspace laid out as `layout` says: its folders made, its database migrated, the installation's accounts
-/// opened beside it (the workspace adopted into them at their first start: see `accounts`), git found. What the server
+/// opened beside it (the workspace their first, at their first start: see `accounts`), git found. What the server
 /// and the command line share; the caller holds the workspace's lock.
 pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     let (layout, db) = open_database(layout).await?;
@@ -499,8 +473,8 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
     if let Err(problem) = crate::layout::guard(&layout) {
         mabe::bail!("{problem}");
     }
-    let (files, folders, avatars, people) = (layout.files(), layout.folders(), layout.avatars(), layout.people_avatars());
-    for dir in [&files, &folders, &avatars, &people] {
+    let (files, avatars, people) = (layout.files(), layout.avatars(), layout.people_avatars());
+    for dir in [&files, &avatars, &people] {
         std::fs::create_dir_all(dir).context(format!("Could not create the data folder {}.", dir.display()))?;
     }
     // The data folder ignores itself, so a workspace's data can never be committed by mistake when it lives inside a
@@ -519,10 +493,9 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
             }
         }
     }
-    remove_leftovers(&folders);
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
-    crate::layout::note_established(&layout).context("Could not note the new layout in the data folder.")?;
+    crate::layout::note_established(&layout).context("Could not note the workspace in the data folder.")?;
     Ok((layout, db))
 }
 
@@ -558,8 +531,6 @@ pub async fn open_in(
         tracing::error!("Could not tell where the channels' repositories are: {e:?}");
     }
     git.clear_leftovers();
-    // What earlier versions noted of the agent's copies by their paths, named by their channels.
-    work::settle_asked_for(&db).await;
     let state = AppState {
         db,
         layout,
@@ -575,18 +546,14 @@ pub async fn open_in(
     };
     // What always holds of roles and powers: a head, a lead in each channel.
     access::settle(&state).await.context("Could not settle the workspace's roles.")?;
-    // The branch new repositories start on, what the agent reads and from when messages are unread, at the first start
-    // with none (before any repository is made), then every channel is a repository: those made before are made so,
-    // and their folders brought in.
-    repos::settle_default_branch(&state).await;
-    // What the database still says of the folders the workspace moved from, if it moved.
-    layout::migrate::settle(&state).await;
-    space::settle_agent_reading(&state.db).await;
-    reads::settle_unread_since(&state.db).await;
+    // Every channel has its repository on disk.
     repos::establish_all(&state).await.context("Could not make the channels' repositories.")?;
-    folders::bring_in_folders(&state).await;
     // Drafts the server left when it stopped are committed now.
     folders::flush_all_drafts(&state).await;
+    // The workspace's log says Polybius started.
+    let version = deploy::COMMIT.map_or_else(|| "a build of its own".to_owned(), |c| c.chars().take(8).collect());
+    let started = logbook::Entry::new(logbook::kind::SERVER, "Polybius", format!("Started ({version})."));
+    logbook::write_workspace(&state, started).await;
     install.register(state.clone());
     Ok(state)
 }
@@ -595,8 +562,6 @@ pub async fn open_in(
 /// and the command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the
 /// old one stops taking connections (those open finish).
 pub async fn serve(layout: Layout) -> Result<()> {
-    // (A move to the new folders cut short goes on, and one asked for is made: the server then restarts into them.)
-    let layout = layout::migrate::at_start(layout).await?;
     let data = layout.data();
     layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
@@ -670,8 +635,6 @@ pub async fn serve(layout: Layout) -> Result<()> {
         }
     }
     deploy::started(&state);
-    // A workspace in the legacy layout moves to the new one once this version has served a while (see `migrate`).
-    layout::migrate::schedule(&state);
     // What was asked of each agent and not answered when the server stopped runs again.
     for workspace in install.all() {
         pending::resume(&workspace);

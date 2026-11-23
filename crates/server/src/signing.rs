@@ -450,12 +450,33 @@ pub async fn listing(state: &AppState) -> Result<String, String> {
     Ok(if lines.is_empty() { "No one is here yet.".to_owned() } else { lines.join("\n") })
 }
 
+/// The name and address each person's commits carry (`polybius commits`).
+pub async fn identities(state: &AppState) -> Result<String, String> {
+    let users = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
+    let mut lines = Vec::new();
+    for user in users.iter().filter(|u| !u.is_agent) {
+        let Identity { name, address } = choices(state, user).await.identity;
+        lines.push(format!("@{}: {name} <{address}>", user.username));
+    }
+    Ok(if lines.is_empty() { "No one is here yet.".to_owned() } else { lines.join("\n") })
+}
+
+/// Sets the name and address on a person's commits (`sudo polybius commits USERNAME NAME ADDRESS`), as they would in
+/// their own settings: the server's admin, for someone who has not yet.
+pub async fn set_identity(state: &AppState, username: &str, name: &str, address: &str) -> Result<String, String> {
+    let person = crate::access::person_named(state, username).await.map_err(|e| e.to_string())?;
+    let form = EditCommits { name: Some(name.to_owned()), email: Some(address.to_owned()), ..EditCommits::default() };
+    keep(state, &person, &form).await.map_err(|e| e.to_string())?;
+    let Identity { name, address } = choices(state, &person).await.identity;
+    Ok(format!("@{}'s commits carry {name} <{address}> from now on.", person.username))
+}
+
 /// One person's or agent's public signing key (`polybius keys show USERNAME`), made first for an agent, or for a
 /// person who signs, if they have none yet.
 pub async fn shown(state: &AppState, username: &str) -> Result<String, String> {
     let username = username.trim().trim_start_matches('@').to_lowercase();
     let found = crate::auth::user_where(&state.db, "username = ?1", username.as_str()).await.map_err(|e| e.to_string())?;
-    let Some((user, _)) = found else { return Err(format!("No one in the workspace is called @{username}.")) };
+    let Some(user) = found else { return Err(format!("No one in the workspace is called @{username}.")) };
     if let Some(key) = public_key(&state.layout, user.id) {
         return Ok(key);
     }
@@ -471,6 +492,20 @@ pub(crate) mod tests {
     use super::*;
 
     /// Keeps a person's choices, as their settings do.
+    #[tokio::test]
+    async fn the_server_admin_sets_the_name_and_address_on_someones_commits() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("commit-identities").await;
+        let said = set_identity(&state, "@Bo", "Bo Brown", "bo@koseka.example").await.unwrap();
+        assert_eq!(said, "@bo's commits carry Bo Brown <bo@koseka.example> from now on.");
+        let listed = identities(&state).await.unwrap();
+        assert!(listed.contains("@bo: Bo Brown <bo@koseka.example>"), "{listed}");
+        assert!(!listed.contains("@claude"), "{listed}");
+        assert!(set_identity(&state, "bo", "Bo", "not an address").await.is_err());
+        assert!(set_identity(&state, "claude", "Claude", "claude@koseka.example").await.is_err());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     pub(crate) async fn keep_for_tests(state: &AppState, user: &User, form: &EditCommits) {
         keep(state, user, form).await.unwrap();
     }

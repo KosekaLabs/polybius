@@ -712,6 +712,61 @@ Expired: nobody answered in time.'
     );
     CREATE INDEX agent_jobs_by_agent ON agent_jobs(agent_id, ended_at);
     ",
+    // 43: what nothing reads any more goes. The tables the installation's accounts took over (the sessions, the
+    // invites, the devices and the notification subscriptions: see `accounts`), and the fonts once uploaded to a
+    // workspace; of a party, the hash of a password nobody signs in with, and what roles and powers replaced in
+    // migration 31 (`is_admin`, `may_deploy`, and a member's `may_manage`); of a channel, whether it has a folder (it
+    // has one when it has a repository, which its row in `repositories` says); of a repository, its kind and its
+    // address elsewhere: each is hosted here.
+    "
+    DROP TABLE sessions;
+    DROP TABLE invites;
+    DROP TABLE devices;
+    DROP TABLE push_subscriptions;
+    DROP TABLE fonts;
+    ALTER TABLE users DROP COLUMN password_hash;
+    ALTER TABLE users DROP COLUMN is_admin;
+    ALTER TABLE users DROP COLUMN may_deploy;
+    ALTER TABLE members DROP COLUMN may_manage;
+    ALTER TABLE channels DROP COLUMN has_folder;
+    ALTER TABLE repositories DROP COLUMN kind;
+    ALTER TABLE repositories DROP COLUMN remote;
+    ",
+    // 44: what is unread is said by the read marks alone, the same in every place. Two settings said from when
+    // messages counted where a person had no mark (`unread_since`, outside threads) and from when a thread's replies
+    // counted at all (`unread_threads_since`): the first starts of the versions that began counting them. What the
+    // later of the two still kept from being new becomes marks: for each person and each thread that is theirs (in a
+    // direct conversation, one they began, one they have a mark in, or a reply that mentions them) with a reply not
+    // their own doing from before that time, past their mark there, their mark moves to the thread's newest reply from
+    // before it, read at that time. Then the two settings go. (Outside threads a mark already counted alone; the
+    // agents never counted from those times.)
+    "
+    INSERT OR REPLACE INTO reads (user_id, channel_id, thread_root, message_id, read_at)
+    SELECT mb.user_id, mb.channel_id, m.thread_root,
+           (SELECT MAX(x.id) FROM messages x
+             WHERE x.thread_root = m.thread_root
+               AND x.created_at < MAX(mb.joined_at,
+                     MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_since'), 0),
+                         COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_threads_since'), 0)))),
+           MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_since'), 0),
+               COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_threads_since'), 0))
+    FROM members mb
+    JOIN users me ON me.id = mb.user_id AND me.is_agent = 0
+    JOIN channels c ON c.id = mb.channel_id
+    JOIN messages m ON m.channel_id = mb.channel_id AND m.thread_root IS NOT NULL
+    JOIN messages root ON root.id = m.thread_root
+    LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
+    WHERE m.created_at >= mb.joined_at
+      AND m.created_at < MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_since'), 0),
+                             COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'unread_threads_since'), 0))
+      AND m.id > COALESCE(r.message_id, 0)
+      AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius'
+           OR COALESCE(json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id) <> mb.user_id)
+      AND (c.kind = 'direct' OR root.author_id = mb.user_id OR r.message_id IS NOT NULL
+           OR instr(lower(m.body), '@' || lower(me.username)) > 0)
+    GROUP BY mb.user_id, mb.channel_id, m.thread_root;
+    DELETE FROM settings WHERE key IN ('unread_since', 'unread_threads_since');
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
@@ -791,6 +846,28 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// A time a tool is given, in UTC, as the tools show them (`2026-11-16 22:51`, seconds optional): in milliseconds.
+pub fn parse_utc(given: &str) -> Option<i64> {
+    let given = given.trim().trim_end_matches("UTC").trim();
+    let (date, clock) = given.split_once([' ', 'T']).unwrap_or((given, "00:00"));
+    let mut date = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let mut clock = clock.split(':').map(str::parse::<i64>);
+    let (hour, minute) = (clock.next()?.ok()?, clock.next().unwrap_or(Ok(0)).ok()?);
+    let second = clock.next().unwrap_or(Ok(0)).ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm, as `db::utc` reads them back).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000)
+}
+
 /// A moment as people read it, in UTC: `2026-11-13 03:00:00`.
 pub fn utc(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);
@@ -826,4 +903,80 @@ pub async fn set_setting(db: &Db, key: &str, value: Option<&str>) -> crate::erro
         None => conn.execute("DELETE FROM settings WHERE key = ?1", [key]).await?,
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a query counting rows answers.
+    async fn count(db: &Db, sql: &str) -> i64 {
+        let conn = db.conn().await;
+        let mut rows = conn.query(sql, ()).await.unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_nothing_reads_goes_and_the_rest_stays() {
+        let folder = std::env::temp_dir().join(format!("polybius-unused-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
+        // A workspace from before migration 43: its people, a channel with its members and its repository, and a row
+        // in two of the tables that go.
+        let older = Db::open_before(&path, 43).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, may_deploy, role, created_at)
+                 VALUES ('ada', 'Ada', '!', 1, 0, 'head', 1), ('bo', 'Bo', '!', 0, 1, 'member', 2);
+                 INSERT INTO channels (kind, name, display_name, has_folder, created_by, created_at)
+                 VALUES ('channel', 'plans', 'Plans', 1, 1, 3);
+                 INSERT INTO members (channel_id, user_id, joined_at, may_manage, role)
+                 VALUES (1, 1, 3, 1, 'lead'), (1, 2, 4, 0, 'member');
+                 INSERT INTO repositories (channel_id, kind, name, remote, created_by, created_at)
+                 VALUES (1, 'hosted', 'plans', NULL, 1, 3);
+                 INSERT INTO fonts (name, mime, size, uploaded_by, created_at) VALUES ('one', 'font/woff2', 1, 1, 0);
+                 INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('hash', 1, 0, 0);",
+            )
+            .await
+            .unwrap();
+        drop(older);
+        let db = Db::open(&path).await.unwrap();
+        // The people, the channel, who is in it and its repository are as they were.
+        let people = crate::auth::all_users(&db).await.unwrap();
+        let roles: Vec<_> = people.iter().map(|u| (u.username.as_str(), u.role)).collect();
+        assert_eq!(roles, [("ada", polybius_protocol::Role::Head), ("bo", polybius_protocol::Role::Member)]);
+        let channel = crate::chat::channel_by_id(&db, 1).await.unwrap().unwrap();
+        assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[1, 2][..]));
+        assert_eq!(channel.leads, [1]);
+        assert_eq!(channel.repository.map(|r| r.name).as_deref(), Some("plans"));
+        assert_eq!((channel.created_by, channel.archived_at), (1, None));
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM repositories WHERE created_by = 1 AND created_at = 3").await, 1);
+        // What went is no longer there, and a repository's name is still its own alone.
+        let gone = [
+            "SELECT password_hash FROM users",
+            "SELECT is_admin FROM users",
+            "SELECT may_deploy FROM users",
+            "SELECT may_manage FROM members",
+            "SELECT has_folder FROM channels",
+            "SELECT kind FROM repositories",
+            "SELECT remote FROM repositories",
+            "SELECT COUNT(*) FROM sessions",
+            "SELECT COUNT(*) FROM invites",
+            "SELECT COUNT(*) FROM devices",
+            "SELECT COUNT(*) FROM push_subscriptions",
+            "SELECT COUNT(*) FROM fonts",
+        ];
+        let conn = db.conn().await;
+        for sql in gone {
+            assert!(conn.query(sql, ()).await.is_err(), "{sql}");
+        }
+        let twice = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (2, 'plans', 1, 4)";
+        assert!(conn.execute(twice, ()).await.is_err());
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

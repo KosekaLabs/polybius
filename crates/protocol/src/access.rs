@@ -14,7 +14,8 @@
 //! lets someone who is not an admin update Polybius. Watching the server is an admin's alone.
 //!
 //! Every act has a scope: the installation's acts take a power, the workspace's take a head, a channel's take one of its
-//! leads or a head. An agent never holds a role above its own, nor admin; what it does for someone is checked against
+//! leads or a head. One act of the installation is a head's too, in their own workspace: publishing its channels' code
+//! (`AllowMirror`). An agent never holds a role above its own, nor admin; what it does for someone is checked against
 //! that person.
 //!
 //! What each check of the server is (the file, the act, who may):
@@ -36,7 +37,7 @@
 //! | `channel_data.rs` `view` (the folder's path on the server) | `SeeServerPaths` | admins |
 //! | `monitor.rs` view, live, still watching | `WatchServer` | admins |
 //! | `conduct.rs` view, edit, reset (the agents' conduct, installation-wide); `cli.rs` `conduct` | `SetAgentConduct` | admins (the command line: the server's holder) |
-//! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication; `cli.rs` `mirror` | `AllowMirror` | admins (the command line: the server's holder) |
+//! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication, publishing by hand; `cli.rs` `mirror` | `AllowMirror` | the workspace's heads, and admins (the command line: the server's holder) |
 //! | `workspaces.rs` make a workspace; `cli.rs` `workspace create` | `CreateWorkspace` | admins (the command line: the server's holder) |
 //! | `providers.rs` adding, changing or removing a provider every workspace shares | `ShareProviders` | admins |
 //! | `transcribe.rs` view, choose the speech-to-text model | `SetTranscription` | admins |
@@ -46,7 +47,7 @@
 //! | `access.rs` make or unmake a head; `cli.rs` `workspace head/unhead` | `MakeHead` | heads (the command line: the server's holder) |
 //! | `chat.rs` `create_channel` | `CreateChannel` | heads |
 //! | `order.rs` `reorder` | `OrderChannels` | heads |
-//! | `mirror.rs` view, the settings, a dry run, publishing again once published | `SetMirror` | heads |
+//! | `mirror.rs` view, the settings, a dry run; the workspace's base, its host key and its key | `SetMirror` | heads |
 //! | `providers.rs` the list, adding, changing or removing the workspace's own providers, listing a provider's models | `ManageProviders` | heads |
 //! | `archive.rs` list, unarchive | `SeeArchived`, `UnarchiveChannel` | heads |
 //! | `archive.rs` delete | `DeleteChannel` | heads |
@@ -250,7 +251,7 @@ impl Act {
             SeeServerPaths => words("see where things are on the server"),
             WatchServer => words("watch the server"),
             SetAgentConduct => words("set the agents' conduct"),
-            AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it for the first time"),
+            AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it by hand"),
             CreateWorkspace => words("make a workspace"),
             ShareProviders => words("add or change the model providers every workspace shares"),
             SetTranscription => words("choose how voice messages are transcribed"),
@@ -291,6 +292,8 @@ pub fn may(standing: &Standing, act: Act, channel: Option<&Channel>) -> bool {
     match act.scope() {
         Scope::Installation => match act {
             Act::Update => powers.admin || powers.may_update,
+            // (A workspace's head publishes its channels' code; an admin, any workspace's.)
+            Act::AllowMirror => powers.admin || standing.head(),
             _ => powers.admin,
         },
         Scope::Workspace => standing.head(),
@@ -302,6 +305,7 @@ pub fn may(standing: &Standing, act: Act, channel: Option<&Channel>) -> bool {
 pub fn refusal(act: Act) -> Words {
     let said = match act {
         Act::Update => words("Only an admin, and those an admin lets, can {what}."),
+        Act::AllowMirror => words("Only the workspace's heads and the admins can {what}."),
         _ => match act.scope() {
             Scope::Installation => words("Only an admin can {what}."),
             Scope::Workspace => words("Only a head can {what}."),
@@ -365,9 +369,7 @@ mod tests {
             display_name: "Plans".into(),
             topic: String::new(),
             members: members.to_vec(),
-            last_message_id: None,
             icon: None,
-            has_folder: false,
             created_by: 1,
             repository: None,
             leads: leads.to_vec(),
@@ -424,12 +426,15 @@ mod tests {
     #[test]
     fn the_installation_takes_a_power() {
         let admin = Powers { admin: true, ..Powers::default() };
-        // A head is no admin, a member who is an admin is one: roles and powers are apart.
+        // A head is no admin, a member who is an admin is one: roles and powers are apart. (But for publishing a
+        // channel's code, which a head does in their workspace as an admin does.)
         let head = Standing::new(&party(1, Role::Head), Powers::default());
         let member_admin = Standing::new(&party(2, Role::Member), admin);
+        let member = Standing::new(&party(6, Role::Member), Powers::default());
         for act in INSTALLATION {
-            assert!(!may(&head, act, None), "{act:?}");
+            assert_eq!(may(&head, act, None), act == Act::AllowMirror, "{act:?}");
             assert!(may(&member_admin, act, None), "{act:?}");
+            assert!(!may(&member, act, None), "{act:?}");
         }
         // Updating takes its own grant; watching the server is an admin's alone.
         let updater = Standing::new(&party(3, Role::Member), Powers { may_update: true, ..Powers::default() });
@@ -507,17 +512,11 @@ mod tests {
     }
 
     #[test]
-    fn a_party_still_says_is_admin_to_the_pages_before_roles() {
+    fn a_party_says_its_role_and_a_session_its_powers() {
         let sent = serde_json::to_value(party(1, Role::Head)).unwrap();
-        assert_eq!((sent["role"].as_str(), sent["is_admin"].as_bool()), (Some("head"), Some(true)));
-        assert_eq!(serde_json::to_value(party(2, Role::Member)).unwrap()["is_admin"], false);
-        // Read back, it counts for nothing; a party from before roles reads as a member.
-        let read: User =
-            serde_json::from_value(serde_json::json!({ "id": 3, "username": "u3", "display_name": "U3", "is_admin": true }))
-                .unwrap();
-        assert_eq!(read.role, Role::Member);
+        assert_eq!(sent["role"].as_str(), Some("head"));
         assert_eq!(serde_json::from_value::<User>(sent).unwrap(), party(1, Role::Head));
-        // And a session says who it is and its powers side by side.
+        // A session says who it is and its powers side by side.
         let session = crate::Session {
             me: party(1, Role::Head),
             powers: Powers { admin: true, ..Powers::default() },
@@ -532,6 +531,11 @@ mod tests {
     fn a_refusal_says_who_may() {
         assert_eq!(refusal(Act::UseTerminal).english(), "Only an admin can use a terminal on the server.");
         assert_eq!(refusal(Act::CreateChannel).english(), "Only a head can make a channel.");
+        assert_eq!(
+            refusal(Act::AllowMirror).english(),
+            "Only the workspace's heads and the admins can turn publishing a channel's code on or off, hold its key, or \
+             publish it by hand."
+        );
         assert_eq!(
             refusal(Act::EditChannel).english(),
             "Only the channel's leads and the workspace's heads can change this channel."

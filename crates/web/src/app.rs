@@ -327,8 +327,8 @@ fn close_on_escape(store: Store) {
         }
         if store.sidebar_open.get_untracked() {
             store.sidebar_open.set(false);
-        } else if store.thread.with_untracked(Option::is_some) {
-            store.thread.set(None);
+        } else if store.thread.root.get_untracked().is_some() {
+            store.thread.close();
         }
     });
     if let Some(window) = web_sys::window() {
@@ -422,7 +422,7 @@ pub fn App() -> View {
     crate::live::report_viewing(store);
     crate::reads::catch_up(store);
     let thread_open = create_selector(move || {
-        store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
+        store.thread.root.get().is_some() && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });
     // The veil behind the thread on a narrow window fades out as it goes.
     let (thread_veil, thread_veil_going) =
@@ -482,17 +482,16 @@ pub fn App() -> View {
     view! {
         (match phase.get() {
             Phase::Loading => view! {
-                div(class="app-root grid place-items-center") {
-                    div(class="flex flex-col items-center gap-1 text-sm text-faint") {
-                        span(class="glass grid h-14 w-14 place-items-center rounded-full") { img(src="/icons/mark.svg", alt="", class="polybius-mark h-7 w-7") }
-                        (tr("Connecting…"))
+                // (The same mark, in the same place, as index.html's while the app loaded: the words show under it.)
+                div(class="boot") {
+                    div(class="boot-mark") {
+                        img(src="/icons/mark.svg", alt="", class="polybius-mark")
+                        span(class="boot-note text-faint") { (tr("Connecting…")) }
                     }
                 }
             },
             Phase::SignedOut => view! { Welcome() },
             Phase::Ready => view! {
-                // (An account from before passkeys makes its passkey first.)
-                crate::passkeys::MakePasskey()
                 div(class="app-root") {
                     // On a phone the sidebar slides in over the conversation, over a blur that follows it in and out
                     // (a finger dragging it included); from md up it stays.
@@ -533,7 +532,7 @@ pub fn App() -> View {
                         view! {
                             div(
                                 class=move || if thread_veil_going.get() { "backdrop thread-backdrop leaving z-[44]" } else { "backdrop thread-backdrop z-[44]" },
-                                on:click=move |_| store.thread.set(None),
+                                on:click=move |_| store.thread.close(),
                             )
                         }
                     } else {

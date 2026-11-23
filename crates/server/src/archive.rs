@@ -247,9 +247,6 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
                 "DELETE FROM members WHERE channel_id = ?1".into(),
                 "DELETE FROM former_members WHERE channel_id = ?1".into(),
                 "DELETE FROM repositories WHERE channel_id = ?1".into(),
-                "DELETE FROM settings WHERE key IN ('agent_schedule_look_' || ?1, 'agent_schedule_thread_' || ?1)
-                    OR (key IN ('home_channel', 'deploy_channel') AND value = CAST(?1 AS TEXT))"
-                    .into(),
                 "DELETE FROM channels WHERE id = ?1".into(),
             ] {
                 conn.execute(&statement, [id]).await?;
@@ -261,8 +258,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         drop(conn);
         forget_in_access(&state.db, id).await;
         crate::agent_access::forget_channel(state, id).await;
-        // Its repository, with the drafts and icons kept beside it in its folder; its picture; a folder from before
-        // repositories, if one is left.
+        // Its repository, with the drafts and icons kept beside it in its folder; its picture.
         let repository = state.git.path_of(id);
         if repository.exists()
             && let Err(e) = tokio::fs::remove_dir_all(&repository).await
@@ -270,7 +266,6 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
             tracing::error!("The repository of the deleted channel {id} could not be removed: {e}");
         }
         let _ = tokio::fs::remove_file(crate::chat::picture_path(state, id)).await;
-        let _ = tokio::fs::remove_dir_all(state.layout.folders().join(id.to_string())).await;
         channel
     };
     crate::order::take_out(&state.db, id).await;
@@ -653,27 +648,27 @@ mod tests {
                 .await
                 .unwrap();
         }
-        crate::db::set_setting(&state.db, "home_channel", Some(&id.to_string())).await.unwrap();
-        crate::db::set_setting(&state.db, &format!("agent_schedule_thread_{id}"), Some("1")).await.unwrap();
-        // The agent's copies of it, beside those of the other channel (and of one named much like it).
-        let copy = |root: &str| data.join(root);
+        // The agents' copies of it, and the agent's inbox and sessions there, beside those of the other channel.
+        let root = state.layout.root().to_owned();
+        let copy = |inside: &str| root.join(inside);
         let gone = [
-            "agent/work/design".to_owned(),
-            "agent/work/design-kept-12".to_owned(),
-            "agent-sessions-work/9-0/design".to_owned(),
-            "agent-sessions-work/aside/9-0-design-kept-12".to_owned(),
-            "agent-targets/design".to_owned(),
-            format!("agent-inbox/{id}-0"),
-            format!("agent-sessions/{id}-{id}"),
+            "channels/design/copies/claude".to_owned(),
+            "channels/design/copies/claude@kept-12".to_owned(),
+            "channels/design/copies/claude@9-0".to_owned(),
+            "channels/design/copies/claude@cache".to_owned(),
+            "channels/design/copies/aria".to_owned(),
+            format!("agents/claude/inbox/{id}-0"),
+            format!("agents/claude/sessions/{id}-{id}"),
         ];
         let stays = [
-            "agent/work/general",
-            "agent/work/my-design-kept-12",
-            "agent-sessions-work/9-0/general",
-            "agent-sessions-work/aside/9-0-my-design-kept-12",
-            "agent-targets/general",
+            "channels/general/copies/claude".to_owned(),
+            "channels/general/copies/claude@kept-12".to_owned(),
+            "channels/general/copies/claude@9-0".to_owned(),
+            "channels/general/copies/claude@cache".to_owned(),
+            format!("agents/claude/inbox/{}-0", kept.id),
+            format!("agents/claude/sessions/{}-{id}", kept.id),
         ];
-        for folder in gone.iter().map(String::as_str).chain(stays) {
+        for folder in gone.iter().chain(&stays) {
             std::fs::create_dir_all(copy(folder)).unwrap();
         }
 
@@ -691,8 +686,6 @@ mod tests {
             assert_eq!(count(&state, table, id).await, 0, "{table}");
         }
         assert!(!state.git.path_of(id).exists());
-        assert_eq!(crate::db::setting(&state.db, "home_channel").await.unwrap(), None);
-        assert_eq!(crate::db::setting(&state.db, &format!("agent_schedule_thread_{id}")).await.unwrap(), None);
         for folder in &gone {
             assert!(!copy(folder).exists(), "{folder}");
         }
@@ -703,7 +696,7 @@ mod tests {
             assert_eq!(count(&state, table, kept.id).await, rows, "{table}");
         }
         assert!(state.git.path_of(kept.id).is_dir());
-        for folder in stays {
+        for folder in &stays {
             assert!(copy(folder).exists(), "{folder}");
         }
         assert_eq!(listed(&state, bo).await, [kept.id]);
@@ -736,7 +729,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-archive-migration-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("polybius.db").to_string_lossy().into_owned();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
         {
             let db = Db::open_before(&path, 27).await.unwrap();
             db.conn()
@@ -760,7 +753,7 @@ mod tests {
             (channel.name.as_str(), channel.display_name.as_str(), channel.topic.as_str(), channel.icon.as_deref()),
             ("polybius", "Polybius", "The app", Some("linear/code"))
         );
-        assert_eq!((channel.has_folder, channel.picture, channel.created_by, channel.archived_at), (true, Some(7), 1, None));
+        assert_eq!((channel.picture, channel.created_by, channel.archived_at), (Some(7), 1, None));
         let (mut members, mut leads) = (channel.members.clone(), channel.leads.clone());
         members.sort_unstable();
         leads.sort_unstable();

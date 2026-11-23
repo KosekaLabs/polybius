@@ -1,14 +1,9 @@
-//! Accounts: invites, sign-up, sign-in and sessions. Polybius keeps its own accounts (a username and a password,
-//! hashed with Argon2id), and joining takes an invite. A session is a random token in an HTTP-only cookie; the database
+//! Accounts: invites, sign-up and sessions. Polybius keeps its own accounts (a username, and the passkeys that sign
+//! it in: `passkeys.rs`), and joining takes an invite. A session is a random token in an HTTP-only cookie; the database
 //! keeps only its SHA-256, so a stolen database opens no session.
 
 use polybius_protocol::words::words;
-use std::sync::OnceLock;
 
-use argon2::{
-    Argon2,
-    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
-};
 use axum::{
     Json,
     extract::{FromRef, FromRequestParts, State},
@@ -16,7 +11,7 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use polybius_protocol::{Event, Id, Invite, Role, Session, SignIn, SignUp, User, access::Act};
+use polybius_protocol::{Event, Id, Invite, Role, Session, SignUp, User, access::Act};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -62,55 +57,6 @@ pub async fn session_person(state: &AppState, hash: &str) -> ApiResult<Option<Us
 /// What the database keeps of a token.
 pub fn token_hash(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
-}
-
-/// How many passwords are hashed or checked at once. Each takes about 19 MB and a core for a moment, so anonymous
-/// sign-in attempts queue here instead of exhausting the server's memory.
-/// The permit goes into the blocking work itself, so a client that hangs up does not free a slot while Argon2 still runs.
-fn hashing() -> std::sync::Arc<tokio::sync::Semaphore> {
-    static HASHING: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    std::sync::Arc::clone(HASHING.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2))))
-}
-
-/// The longest password accepted, in characters.
-pub const MAX_PASSWORD: usize = 1_000;
-
-/// Hashes a password with Argon2id (on a blocking thread: it is slow on purpose).
-pub async fn hash_password(password: String) -> ApiResult<String> {
-    let permit = hashing().acquire_owned().await.map_err(|_| ApiError::Internal)?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        Argon2::default().hash_password(password.as_bytes()).map(|h| h.to_string())
-    })
-    .await
-    .map_err(|_| ApiError::Internal)?
-    .map_err(|e| {
-        tracing::error!("Could not hash a password: {e}");
-        ApiError::Internal
-    })
-}
-
-/// A hash of no one's password, checked when the username is unknown so that a wrong username takes as long as a
-/// wrong password.
-fn decoy_hash() -> &'static str {
-    static DECOY: OnceLock<String> = OnceLock::new();
-    DECOY.get_or_init(|| Argon2::default().hash_password(b"polybius-decoy-password").map(|h| h.to_string()).unwrap_or_default())
-}
-
-/// Whether `password` matches `hash` (the decoy when there is no account, so that both take as long).
-pub async fn verify_password(password: String, hash: Option<String>) -> bool {
-    let Ok(permit) = hashing().acquire_owned().await else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let hash = hash.unwrap_or_else(|| decoy_hash().to_owned());
-        PasswordHash::new(&hash)
-            .map(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false)
 }
 
 /// A username is 2 to 32 characters among lowercase letters, digits, dots, hyphens and underscores.
@@ -160,9 +106,6 @@ pub const USER_COLUMNS: &str = "id, username, display_name, role, is_agent, avat
     (SELECT COUNT(*) FROM grants g WHERE g.user_id = users.id AND g.power IN ('admin', 'update')),
     github_login, github_id, bio, removed_at IS NOT NULL";
 
-/// How many columns `USER_COLUMNS` names.
-const USER_COLUMN_COUNT: usize = 11;
-
 /// A user from a row that starts with `USER_COLUMNS`. An admin always may update Polybius; an agent is never an admin,
 /// whatever was kept.
 pub fn user_from(row: &turso::Row) -> turso::Result<User> {
@@ -189,21 +132,19 @@ pub fn user_from(row: &turso::Row) -> turso::Result<User> {
     })
 }
 
-/// Reads one user, and their password's hash, by a condition on the `users` table (`WHERE` clause with one
-/// parameter).
-pub async fn user_where(db: &Db, condition: &str, param: impl turso::params::IntoValue) -> ApiResult<Option<(User, String)>> {
+/// Reads one user by a condition on the `users` table (`WHERE` clause with one parameter).
+pub async fn user_where(db: &Db, condition: &str, param: impl turso::params::IntoValue) -> ApiResult<Option<User>> {
     let conn = db.conn().await;
-    let mut rows =
-        conn.query(format!("SELECT {USER_COLUMNS}, password_hash FROM users WHERE {condition}"), [param.into_value()?]).await?;
+    let mut rows = conn.query(format!("SELECT {USER_COLUMNS} FROM users WHERE {condition}"), [param.into_value()?]).await?;
     let Some(row) = rows.next().await? else {
         return Ok(None);
     };
-    Ok(Some((user_from(&row)?, row.get(USER_COLUMN_COUNT)?)))
+    Ok(Some(user_from(&row)?))
 }
 
 /// One user by id.
 pub async fn user_by_id(db: &Db, id: Id) -> ApiResult<Option<User>> {
-    Ok(user_where(db, "id = ?1", id).await?.map(|(user, _)| user))
+    user_where(db, "id = ?1", id).await
 }
 
 /// Every account, in the order they joined.
@@ -244,30 +185,6 @@ pub async fn me(State(state): State<AppState>, access: crate::access::Access) ->
     Ok(Json(Session { me: access.me, powers: access.standing.powers, workspaces }))
 }
 
-/// `POST /api/session`: signs in.
-pub async fn sign_in(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    Json(form): Json<SignIn>,
-) -> ApiResult<(CookieJar, Json<User>)> {
-    let wrong = || ApiError::Unauthorized;
-    if form.password.chars().count() > MAX_PASSWORD {
-        return Err(wrong());
-    }
-    let found = crate::accounts::person_by_username(&state.accounts, &form.username.trim().to_lowercase()).await?;
-    let hash = found.as_ref().map(|(_, hash)| hash.clone());
-    let matches = verify_password(form.password, hash).await;
-    let Some((id, _)) = found.filter(|_| matches) else {
-        return Err(wrong());
-    };
-    let user = match user_by_id(&state.db, id).await? {
-        Some(user) => user,
-        None => crate::accounts::user(&state.accounts, None, id).await?.ok_or(ApiError::Internal)?,
-    };
-    let cookie = open_session(&state.accounts, user.id, state.secure_cookies).await?;
-    Ok((jar.add(cookie), Json(user)))
-}
-
 /// `DELETE /api/session`: signs out.
 pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResult<CookieJar> {
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
@@ -302,11 +219,11 @@ pub async fn sign_up(
 ) -> ApiResult<(CookieJar, Json<User>)> {
     to_completion(async move {
         let username = clean_username(&form.username)?;
-        // An account is made with its passkey (Polybius has no passwords for new accounts).
+        // An account is made with its passkey.
         let Some(answer) = form.passkey.take() else {
             return Err(ApiError::BadRequest("An account is made with a passkey.".into()));
         };
-        // A cheap check before the slow hashing (it is checked again, under the lock, before the account is created).
+        // A first check (it is checked again, under the lock, before the account is created).
         let Some(workspace) = crate::accounts::open_invite(&state.accounts, &token_hash(form.invite.trim())).await? else {
             return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
         };
@@ -389,7 +306,7 @@ async fn create_account(
         conn.execute("BEGIN", ()).await?;
         let created_user = async {
             let role = if first_here { Role::Head } else { Role::Member };
-            let id = crate::accounts::add_person(&conn, username, display_name, "", workspace, role, created).await?;
+            let id = crate::accounts::add_person(&conn, username, display_name, workspace, role, created).await?;
             conn.execute("UPDATE invites SET used_by = ?1 WHERE token_hash = ?2", (id, invite_hash)).await?;
             if let Some((handle, made, name)) = passkey {
                 crate::passkeys::keep_sign_up(&conn, id, handle, made, name).await?;
@@ -480,7 +397,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        (Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap(), folder)
+        (Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap(), folder)
     }
 
     async fn add(db: &Db, username: &str, admin: bool, agent: bool) -> turso::Result<u64> {
@@ -506,7 +423,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-no-channel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
         let db = state.db.clone();
         // The first account is the admin's, with no channel made for it; the other invite the server printed is spent.
         let printed = [create_invite(&state, None).await.unwrap(), create_invite(&state, None).await.unwrap()];
@@ -556,7 +473,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-everywhere-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
         let first = create_invite(&state, None).await.unwrap();
         let ada = create_account(&state, "ada", "Ada", None, &token_hash(&first.token)).await.unwrap();
         let other = create_invite(&state, Some(ada.id)).await.unwrap();
@@ -594,19 +511,19 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-signup-commits-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         let invite = create_invite(&state, None).await.unwrap();
-        // A client from before these were asked: the defaults (signed, the agents committing in one's name).
-        let mut older: SignUp = serde_json::from_value(serde_json::json!({
-            "invite": invite.token, "username": "ada", "display_name": "Ada", "password": "",
+        // A form that says none of these: the defaults (signed, the agents committing in one's name).
+        let mut plain: SignUp = serde_json::from_value(serde_json::json!({
+            "invite": invite.token, "username": "ada", "display_name": "Ada",
         }))
         .unwrap();
-        assert!(older.sign_commits && older.agents_commit && older.commit_name.is_empty() && older.language.is_empty());
+        assert!(plain.sign_commits && plain.agents_commit && plain.commit_name.is_empty() && plain.language.is_empty());
         // (No account without its passkey.)
-        let without = sign_up(State(state.clone()), CookieJar::new(), Json(older.clone())).await;
+        let without = sign_up(State(state.clone()), CookieJar::new(), Json(plain.clone())).await;
         assert!(matches!(without, Err(ApiError::BadRequest(_))));
-        crate::passkeys::device::passkey_for(&state, &mut older, &crate::passkeys::device::Device::new(1)).await;
-        let (_, Json(ada)) = sign_up(State(state.clone()), CookieJar::new(), Json(older)).await.unwrap();
+        crate::passkeys::device::passkey_for(&state, &mut plain, &crate::passkeys::device::Device::new(1)).await;
+        let (_, Json(ada)) = sign_up(State(state.clone()), CookieJar::new(), Json(plain)).await.unwrap();
         let settings = crate::signing::get(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0;
         let derived = crate::repos::Identity::of(&ada, &state.public_origin);
         assert_eq!((settings.name, settings.email), (derived.name, derived.address));
@@ -619,7 +536,6 @@ mod tests {
             invite: invite.token,
             username: "bo".into(),
             display_name: "Bo".into(),
-            password: String::new(),
             commit_name: "Bo B.".into(),
             commit_email: "bo@example.com".into(),
             sign_commits: false,
@@ -647,7 +563,7 @@ mod tests {
         assert_eq!(rotated.retired_keys.len(), 1);
         let invite = create_invite(&state, Some(ada.id)).await.unwrap();
         let refused: SignUp = serde_json::from_value(serde_json::json!({
-            "invite": invite.token, "username": "cy", "display_name": "Cy", "password": "",
+            "invite": invite.token, "username": "cy", "display_name": "Cy",
             "commit_email": "not an address",
         }))
         .unwrap();
@@ -668,15 +584,15 @@ mod tests {
         add(&db, "ada", true, false).await.unwrap();
         drop(db);
         let db = Db::open(&path).await.unwrap();
-        let (ada, hash) = user_where(&db, "username = ?1", "ada").await.unwrap().unwrap();
-        assert_eq!((ada.github_login, ada.github_id, hash.as_str()), (None, None, "!"));
+        let ada = user_where(&db, "username = ?1", "ada").await.unwrap().unwrap();
+        assert_eq!((ada.github_login, ada.github_id), (None, None));
         db.conn()
             .await
             .execute("UPDATE users SET github_login = 'AdaL', github_id = 1234567 WHERE id = ?1", [ada.id])
             .await
             .unwrap();
-        let (ada, hash) = user_where(&db, "id = ?1", ada.id).await.unwrap().unwrap();
-        assert_eq!((ada.github_login.as_deref(), ada.github_id, hash.as_str()), (Some("AdaL"), Some(1_234_567), "!"));
+        let ada = user_where(&db, "id = ?1", ada.id).await.unwrap().unwrap();
+        assert_eq!((ada.github_login.as_deref(), ada.github_id), (Some("AdaL"), Some(1_234_567)));
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }

@@ -407,7 +407,7 @@ mod tests {
     }
 
     fn uploading(key: &str) -> DraftFile {
-        DraftFile::Uploading(Upload { key: key.into(), name: "big.pdf".into(), mime: "".into(), size: 9, voice_ms: None })
+        DraftFile::Uploading(Upload { key: key.into(), name: "big.pdf".into(), mime: "".into(), size: 9, voice_ms: None, live: None })
     }
 
     fn backup(text: &str, files: Vec<DraftFile>, at: f64, told: bool) -> Backup {
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_recording_keeps_what_it_is_sent_with() {
-        // A note from before: nothing sent with it.
+        // A recording sent alone: nothing with it.
         let old: RecordingNote = serde_json::from_str(r#"{"id":7,"mime":"audio/webm","ms":1200,"at":5.0}"#).unwrap();
         assert!(!old.left && old.with.is_none());
         assert!(!serde_json::to_string(&old).unwrap().contains("with"));

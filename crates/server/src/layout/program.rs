@@ -1,12 +1,12 @@
-//! The program's folder in the new layout (`~/.polybius`): the binary in `bin/`, its web client in `web/`, its
+//! The program's folder (`~/.polybius`): the binary in `bin/`, its web client in `web/`, its
 //! environment file `env` (which the binary reads itself, for what its environment does not set), its keys in `keys/`,
 //! its logs in `logs/`, where it builds its updates in `build/`, its sockets and the build slot's lock in `run/`, the
 //! build slot's programs in `build-slot/`, the admins' terminals in `terminals/`, and the file that marks it as one,
 //! `polybius-home`.
 //!
 //! Which folder it is: `POLYBIUS_HOME`; else, for a binary in `<folder>/bin/` beside that mark, `<folder>`; else none (a
-//! program not installed there, a development checkout's: the new layout then keeps it in the data folder, in
-//! `.polybius`, so neither development nor the tests ever touch an installed one's).
+//! program not installed there, a development checkout's: the layout then keeps it in the data folder, in `.polybius`,
+//! so neither development nor the tests ever touch an installed one's).
 
 use std::path::{Path, PathBuf};
 
@@ -105,37 +105,6 @@ pub fn load_env() {
     }
 }
 
-/// An environment file's text with some variables changed (`set`: each name with its new value, or none to remove it),
-/// every other line kept as it is; a variable set that was not there is added at the end.
-pub fn rewrite_env(text: &str, set: &[(&str, Option<String>)]) -> String {
-    let mut out = String::new();
-    let mut done: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let changed = env_line(line).and_then(|(name, _)| set.iter().find(|(n, _)| *n == name));
-        match changed {
-            Some((name, Some(value))) => {
-                if !done.contains(name) {
-                    out.push_str(&format!("{name}={value}\n"));
-                    done.push(name);
-                }
-            }
-            Some((_, None)) => {}
-            None => {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-    }
-    for (name, value) in set {
-        if let Some(value) = value
-            && !done.contains(name)
-        {
-            out.push_str(&format!("{name}={value}\n"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,16 +122,6 @@ mod tests {
                 ("POLYBIUS_EMPTY".to_owned(), String::new()),
             ]
         );
-    }
-
-    #[test]
-    fn environment_files_are_rewritten_line_by_line() {
-        let text = "# Polybius\nPOLYBIUS_DATA=/old\nPOLYBIUS_WEB=/old/web\nPOLYBIUS_TERMINAL=1\n";
-        let rewritten = rewrite_env(
-            text,
-            &[("POLYBIUS_DATA", Some("/new".into())), ("POLYBIUS_WEB", None), ("POLYBIUS_HOME", Some("/home".into()))],
-        );
-        assert_eq!(rewritten, "# Polybius\nPOLYBIUS_DATA=/new\nPOLYBIUS_TERMINAL=1\nPOLYBIUS_HOME=/home\n");
     }
 
     #[test]

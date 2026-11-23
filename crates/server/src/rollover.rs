@@ -559,6 +559,17 @@ pub async fn rolled(state: &AppState, seat: Seat) -> Option<Rolling> {
     crate::jobs::forget(&state.db, seat.place, seat.agent).await;
     seeds().insert(seat);
     tracing::info!("The agent's session in channel {} rolled over ({rolling:?})", seat.place.0);
+    let agent = crate::auth::user_by_id(&state.db, seat.agent).await.ok().flatten();
+    if let (Some(agent), Ok(Some(channel))) = (agent, crate::chat::channel_by_id(&state.db, seat.place.0).await) {
+        let why = match rolling {
+            Some(Rolling::Forced) => "Its session rolled over (its context was full, or a turn found no room).",
+            Some(Rolling::Asked { .. }) => "Its session rolled over, as it asked.",
+            Some(Rolling::Idle) => "Its session rolled over (idle, its context past its mark).",
+            None => "Its session rolled over.",
+        };
+        let entry = crate::logbook::Entry::new(crate::logbook::kind::SESSION, &agent.display_name, why);
+        crate::logbook::write_in(state, &channel, seat.place.1, entry).await;
+    }
     rolling
 }
 

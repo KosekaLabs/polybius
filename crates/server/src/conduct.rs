@@ -138,6 +138,8 @@ pub async fn edit(
     let before = text(&state.accounts).await;
     let conduct = set(&state.accounts, &form).await?;
     tracing::info!("{} set the agents' conduct ({:?})", access.me.username, conduct.mode);
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &access.me.display_name, "Set the agents' conduct.");
+    crate::logbook::write_workspace(&state, entry).await;
     tell_if_changed(&state.accounts, before).await;
     Ok(Json(conduct))
 }
@@ -148,6 +150,9 @@ pub async fn reset_to_default(State(state): State<AppState>, access: Access) -> 
     let before = text(&state.accounts).await;
     let conduct = reset(&state.accounts).await?;
     tracing::info!("{} reset the agents' conduct to the default", access.me.username);
+    let entry =
+        crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &access.me.display_name, "Set the agents' conduct back to the default.");
+    crate::logbook::write_workspace(&state, entry).await;
     tell_if_changed(&state.accounts, before).await;
     Ok(Json(conduct))
 }

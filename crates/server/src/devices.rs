@@ -62,7 +62,7 @@ pub fn valid_key(key: &str) -> bool {
 }
 
 impl Seen {
-    /// What a page said as it connected, if it named its device (a page too old to do so names none).
+    /// What a page said as it connected, if it named its device.
     pub fn from_opening(
         key: Option<&str>,
         kind: Device,
@@ -141,7 +141,7 @@ async fn row(db: &Db, user: Id, id: Id) -> ApiResult<Option<Row>> {
 }
 
 /// The device a browser's id (`key`) is of, if it is known: by its id among the browsers, or as a device's own id
-/// (kept from before browsers were, or adopted from a workspace), which is then noted among its browsers.
+/// (kept from before browsers were), which is then noted among its browsers.
 async fn device_of_key(conn: &turso::Connection, user: Id, key: &str, now: Timestamp) -> ApiResult<Option<Id>> {
     let mut found = conn.query("SELECT device_id FROM device_keys WHERE user_id = ?1 AND key = ?2", (user, key)).await?;
     let noted = match found.next().await? {

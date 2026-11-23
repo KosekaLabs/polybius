@@ -248,9 +248,10 @@ class Page {
 		)
 	}
 
-	async key(key, code, keyCode) {
+	// (`modifiers`: Alt 1, Control 2, Meta 4, Shift 8, added.)
+	async key(key, code, keyCode, modifiers = 0) {
 		for (const type of ["keyDown", "keyUp"]) {
-			await this.send("Input.dispatchKeyEvent", {type, key, code, windowsVirtualKeyCode: keyCode, text: type === "keyDown" && key === "Enter" ? "\r" : undefined})
+			await this.send("Input.dispatchKeyEvent", {type, key, code, modifiers, windowsVirtualKeyCode: keyCode, text: type === "keyDown" && key === "Enter" ? "\r" : undefined})
 		}
 	}
 }
@@ -633,21 +634,25 @@ async function steps(page) {
 		await page.click(`${chip} .pbx-voice-text`)
 		await page.until(`!!document.querySelector(${JSON.stringify(said)})`, "the transcript made, to correct", 30_000)
 		assert.equal(await page.eval(`document.querySelector(".voice-said-text").textContent`), HEARD)
-		// Pressed into, its words chosen and typed over, then Enter: it is kept.
+		// Pressed into, its words chosen and typed over in two paragraphs (Enter starts a new line), then Ctrl+Enter:
+		// it is kept.
 		await page.click(said)
 		await page.until(`document.activeElement === document.querySelector(${JSON.stringify(said)})`, "the transcript focused")
 		await page.eval(`(() => { const said = document.querySelector(${JSON.stringify(said)}); const range = document.createRange();
 			range.selectNodeContents(said); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) })()`)
-		const corrected = "Hello from a corrected transcript"
-		await page.send("Input.insertText", {text: corrected})
+		const corrected = "Hello from a corrected\ntranscript"
+		await page.send("Input.insertText", {text: "Hello from a corrected"})
 		await page.key("Enter", "Enter", 13)
+		await page.until(`document.activeElement === document.querySelector(${JSON.stringify(said)})`, "a new line, still correcting")
+		await page.send("Input.insertText", {text: "transcript"})
+		await page.key("Enter", "Enter", 13, 2)
 		await page.until(`document.activeElement !== document.querySelector(${JSON.stringify(said)})`, "the correction done")
 		// The server keeps it, and the box shows it.
 		await page.until(
 			`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json()).then((a) => a.transcript === ${JSON.stringify(corrected)})`,
 			"the corrected transcript kept"
 		)
-		await page.until(`document.querySelector(".voice-said-text")?.textContent === ${JSON.stringify(corrected)}`, "the corrected transcript in its menu")
+		await page.until(`document.querySelector(".voice-said-text")?.innerText.trim() === ${JSON.stringify(corrected)}`, "the corrected transcript in its menu")
 		await page.click(`${chip} .pbx-voice-text`)
 		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "its menu closed")
 	})

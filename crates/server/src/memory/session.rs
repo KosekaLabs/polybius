@@ -268,7 +268,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-memory-{}-older", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let path = data.join("polybius.db");
+        let path = data.join("workspace.db");
         let older = crate::db::Db::open_before(path.to_str().unwrap(), 34).await.unwrap();
         older
             .conn()

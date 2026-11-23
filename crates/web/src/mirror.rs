@@ -1,16 +1,20 @@
 //! A channel's publication, in its settings: its code, without the team's notes, pushed to a public repository (see
 //! the server's `mirror`). The workspace's heads see it and set where it goes, which branches, what is left out, how
-//! addresses are rewritten, the texts replaced and the words that must not go out; an admin turns it on, makes the
-//! deploy key (shown with Copy and the step on GitHub) and sets what the scan lets through. A dry run shows exactly what
-//! would go out (the commits, the files at the tip, what the branches' `.mirror-exempt` lets through, the scan); the
-//! first publication to a repository is an admin's, confirmed with the number of commits it pushes.
+//! addresses are rewritten, the texts replaced and the words that must not go out; a head, or an admin, turns it on,
+//! makes the deploy key (shown with Copy and the step on GitHub) and sets what the scan lets through. A dry run shows
+//! exactly what would go out (the commits, the files at the tip, what the branches' `.mirror-exempt` lets through, the
+//! scan); the first publication to a repository is confirmed with the number of commits it pushes.
+//!
+//! The workspace's own part is in the settings (`workspace_card`, its heads): the base its channels' repositories are
+//! under on a git host, the host key trusted there, and the workspace's key. A channel with no address of its own shows
+//! where the base sends it, as what its address is when left empty, and which key it pushes with.
 
 use polybius_protocol::{
-    ChannelKind, Id, RepositoryKind,
+    ChannelKind, Id,
     access::Act,
     mirror::{
-        AddressRewrite, EXEMPT_FILE, EditMirror, Finding, FindingKind, GITHUB, Mirror, MirrorPlan, MirrorSettings,
-        PublishMirror, Replacement,
+        AddressRewrite, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding, FindingKind, GITHUB, Mirror, MirrorBase, MirrorPlan,
+        MirrorSettings, PublishMirror, Replacement,
     },
 };
 use sycamore::prelude::*;
@@ -178,6 +182,26 @@ fn field(label: &'static str, hint: &'static str, value: Signal<String>, rows: O
     }
 }
 
+/// Where the publication goes: the repository's own address; left empty, under the workspace's base (`default`, shown
+/// in its place), if it has one.
+fn repository_field(value: Signal<String>, default: Option<String>, locked: bool) -> View {
+    let hint = match &default {
+        Some(address) => trf(
+            "Left empty, it goes under the workspace's base, to {address}. An address written here comes first.",
+            &[("address", address)],
+        ),
+        None => tr("Its SSH address, such as git@github.com:Org/repo.git.").to_owned(),
+    };
+    let placeholder = default.unwrap_or_default();
+    view! {
+        label(class="block") {
+            span(class="label") { (tr("Repository")) }
+            input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", placeholder=placeholder, readonly=locked, bind:value=value)
+            p(class="hint") { (hint) }
+        }
+    }
+}
+
 /// A finding, in words.
 fn finding_row(finding: Finding) -> View {
     let kind = match finding.kind {
@@ -214,7 +238,7 @@ fn plan_view(plan: MirrorPlan) -> View {
         )
     };
     let first = if plan.first && !plan.branches.is_empty() {
-        view! { p(class="hint mt-0") { (tr("The first publication there: an admin confirms it.")) } }
+        view! { p(class="hint mt-0") { (tr("The first publication there: a head or an admin confirms it.")) } }
     } else {
         view! {}
     };
@@ -289,7 +313,7 @@ fn plan_view(plan: MirrorPlan) -> View {
         let rows: Vec<View> =
             plan.exempt.into_iter().map(|r| view! { li(class="truncate font-mono text-xs") { (r) } }).collect();
         let changed = if plan.exempt_new {
-            view! { p(class="hint mt-0") { (tr("It changed since an admin last published: nothing goes out by itself until an admin publishes by hand.")) } }
+            view! { p(class="hint mt-0") { (tr("It changed since it was last published by hand: nothing goes out by itself until a head or an admin publishes by hand.")) } }
         } else {
             view! {}
         };
@@ -333,19 +357,62 @@ fn plan_view(plan: MirrorPlan) -> View {
     }
 }
 
-/// The deploy key's part (an admin): its public half with Copy and the step on GitHub, or the button that makes it.
-fn key_view(store: Store, channel: Id, key: Option<String>, info: Signal<Option<Mirror>>) -> View {
+/// A key's public half, to copy, with what to do with it; `more` stands beside Copy.
+fn key_shown(store: Store, key: String, label: &'static str, hint: &'static str, copied: &'static str, more: View) -> View {
+    let copy = key.clone();
+    view! {
+        input(
+            class="field font-mono text-xs",
+            readonly=true,
+            aria-label=label,
+            value=key,
+            on:focus=|e: web_sys::FocusEvent| {
+                if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                    input.select();
+                }
+            },
+        )
+        p(class="hint") { (hint) }
+        div(class="flex flex-wrap gap-1") {
+            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::code::copy(store, copy.clone(), copied)) {
+                (icon("copy", "h-4 w-4")) (tr("Copy"))
+            }
+            (more)
+        }
+    }
+}
+
+/// Whether the person agrees to `question` (asked only if `ask`).
+fn agreed(ask: bool, question: &str) -> bool {
+    !ask || web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false)
+}
+
+/// The deploy key's part (a head or an admin): its public half with Copy and the step on GitHub, or the button that
+/// makes it. A channel that pushes with the workspace's key shows that one instead, made in the workspace's settings.
+fn key_view(
+    store: Store,
+    channel: Id,
+    key: Option<String>,
+    workspace_key: Option<String>,
+    info: Signal<Option<Mirror>>,
+) -> View {
+    if let Some(key) = workspace_key {
+        let hint = tr(
+            "This channel goes under the workspace's base, and is pushed with the workspace's key: its account on the host needs write access to the repository. The key is made in the workspace's settings.",
+        );
+        let shown = key_shown(store, key, tr("Workspace key"), hint, tr("The workspace's key is copied."), view! {});
+        return view! {
+            div(class="space-y-1/2") {
+                span(class="label") { (tr("Workspace key")) }
+                (shown)
+            }
+        };
+    }
     let busy = create_signal(false);
     let make = move |_| {
-        if info.with_untracked(|i| i.as_ref().is_some_and(|i| i.public_key.is_some())) {
-            let sure = web_sys::window()
-                .and_then(|w| {
-                    w.confirm_with_message(tr("The repository needs the new key, and the old one stops working.")).ok()
-                })
-                .unwrap_or(false);
-            if !sure {
-                return;
-            }
+        let replaces = info.with_untracked(|i| i.as_ref().is_some_and(|i| i.public_key.is_some()));
+        if !agreed(replaces, tr("The repository needs the new key, and the old one stops working.")) {
+            return;
         }
         busy.set(true);
         spawn_local(async move {
@@ -362,31 +429,15 @@ fn key_view(store: Store, channel: Id, key: Option<String>, info: Signal<Option<
     };
     let shown = match key {
         Some(key) => {
-            let copied = key.clone();
-            view! {
-                input(
-                    class="field font-mono text-xs",
-                    readonly=true,
-                    aria-label=tr("Deploy key"),
-                    value=key,
-                    on:focus=|e: web_sys::FocusEvent| {
-                        if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
-                            input.select();
-                        }
-                    },
-                )
-                p(class="hint") {
-                    (tr("Add it to the repository with write access: on GitHub, Settings, Deploy keys, Add deploy key, Allow write access."))
+            let again = view! {
+                button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=make) {
+                    (icon("refresh", "h-4 w-4")) (if busy.get() { tr("Making it…") } else { tr("Make a new key") })
                 }
-                div(class="flex flex-wrap gap-1") {
-                    button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::code::copy(store, copied.clone(), tr("The deploy key is copied."))) {
-                        (icon("copy", "h-4 w-4")) (tr("Copy"))
-                    }
-                    button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=make) {
-                        (icon("refresh", "h-4 w-4")) (if busy.get() { tr("Making it…") } else { tr("Make a new key") })
-                    }
-                }
-            }
+            };
+            let hint = tr(
+                "Add it to the repository with write access: on GitHub, Settings, Deploy keys, Add deploy key, Allow write access.",
+            );
+            key_shown(store, key, tr("Deploy key"), hint, tr("The deploy key is copied."), again)
         }
         None => view! {
             button(r#type="button", class="btn btn-small btn-glass w-fit", disabled=move || busy.get(), on:click=make) {
@@ -463,7 +514,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
     };
     let publish = move |commits: Option<u64>| {
         if let Some(n) = commits {
-            let remote = saved.with_untracked(|s| s.as_ref().map(|s| s.remote.clone()).unwrap_or_default());
+            let remote = info.with_untracked(|i| i.as_ref().map(|i| i.destination().to_owned()).unwrap_or_default());
             let question = pluralf(
                 n,
                 "This pushes {n} commit to {remote}, for everyone to see. Publish it?",
@@ -503,9 +554,10 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         let state = if mirror.settings.on {
             tr("On: each change to a branch it publishes goes out by itself, once a scan finds nothing that must not go out.")
         } else {
-            tr("Off: nothing leaves the server until an admin turns it on.")
+            tr("Off: nothing leaves the server until a head or an admin turns it on.")
         };
-        let published = match mirror.published.filter(|p| p.remote == mirror.settings.remote && !p.remote.is_empty()) {
+        let destination = mirror.destination().to_owned();
+        let published = match mirror.published.filter(|p| p.remote == destination && !p.remote.is_empty()) {
             Some(p) => trf("Published {when} to {remote}.", &[("when", &crate::updates::moment(p.at)), ("remote", &p.remote)]),
             None => tr("Never published to this repository.").to_owned(),
         };
@@ -519,8 +571,10 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         }
     };
     let locked = !may_set;
+    let default_remote = info.with_untracked(|i| i.as_ref().and_then(|i| i.default_remote.clone()));
+    let repository = repository_field(form.remote, default_remote, locked);
     let fields = view! {
-        (field(tr("Repository"), tr("Its SSH address, such as git@github.com:Org/repo.git."), form.remote, None, locked))
+        (repository)
         (field(
             tr("Branches"),
             tr("One a line, by name or pattern: dev and the version branches by default. No other branch goes out, and no tag."),
@@ -562,7 +616,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         view! {
             (field(
                 tr("Not searched for secrets"),
-                tr("Files made to look like keys or tokens (test data), one pattern a line. Only an admin sets them."),
+                tr("Files made to look like keys or tokens (test data), one pattern a line. A head or an admin sets them."),
                 form.allow,
                 Some("2"),
                 false,
@@ -577,7 +631,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
             div(class="setting-row") {
                 span {
                     span(class="block") { (tr("Publishing")) }
-                    span(class="block text-xs text-faint") { (tr("Off until an admin turns it on.")) }
+                    span(class="block text-xs text-faint") { (tr("Off until a head or an admin turns it on.")) }
                 }
                 (crate::ui::switch(move || on.get(), set_on, tr("Publishing")))
             }
@@ -589,15 +643,16 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         if !may_allow {
             return view! {};
         }
-        let key = info.with(|i| i.as_ref().and_then(|i| i.public_key.clone()));
-        untrack(|| key_view(store, channel, key, info))
+        let (key, workspace_key) =
+            info.with(|i| i.as_ref().map_or((None, None), |i| (i.public_key.clone(), i.workspace_key.clone())));
+        untrack(|| key_view(store, channel, key, workspace_key, info))
     };
     let actions = move || {
         let first =
-            info.with(|i| i.as_ref().is_none_or(|i| i.published.as_ref().is_none_or(|p| p.remote != i.settings.remote)));
+            info.with(|i| i.as_ref().is_none_or(|i| i.published.as_ref().is_none_or(|p| p.remote != i.destination())));
         let ready = plan.with(|p| p.as_ref().map(|p| (p.commits, p.findings_total == 0 && !p.branches.is_empty())));
         let publish_button = match (on.get(), first, ready) {
-            // The first: an admin, after a dry run that found nothing.
+            // The first: a head or an admin, after a dry run that found nothing.
             (true, true, Some((n, true))) if may_allow => view! {
                 button(r#type="button", class="btn btn-small btn-primary", disabled=move || running.get(), on:click=move |_| publish(Some(n))) {
                     (icon("cloud-upload", "h-4 w-4")) (plural(n, "Publish {n} commit", "Publish {n} commits"))
@@ -651,7 +706,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
 pub fn settings_row(store: Store, channel: Id) -> View {
     let hosted = untrack(|| {
         store.channel(channel).is_some_and(|c| {
-            c.kind == ChannelKind::Channel && c.repository.as_ref().is_some_and(|r| r.kind == RepositoryKind::Hosted)
+            c.kind == ChannelKind::Channel && c.repository.is_some()
         })
     });
     let may = untrack(|| store.may(Act::SetMirror) || store.may(Act::AllowMirror));
@@ -692,6 +747,145 @@ pub fn settings_row(store: Store, channel: Id) -> View {
             })
         }
     }
+}
+
+/// The workspace's publishing, in its settings (its heads): the base its channels' repositories are under on a git host,
+/// the host key trusted there, and the workspace's key (its public half with Copy, or the button that makes it).
+pub fn workspace_card(store: Store) -> View {
+    let info = create_signal(None::<MirrorBase>);
+    let base = create_signal(String::new());
+    let host_key = create_signal(String::new());
+    let busy = create_signal(false);
+    // (What the server keeps goes into the fields when it is read, and when it is saved.)
+    let show = move |got: MirrorBase| {
+        base.set(got.base.clone());
+        host_key.set(got.host_key.clone());
+        info.set(Some(got));
+    };
+    spawn_local(async move {
+        match api::get::<MirrorBase>("/api/mirror").await {
+            Ok(got) if info.is_alive() => show(got),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    let changed = create_memo(move || {
+        let Some(saved) = info.get_clone() else { return false };
+        base.with(|b| b.trim() != saved.base) || host_key.with(|k| k.trim() != saved.host_key.trim())
+    });
+    let save = move |_| {
+        let Some(saved) = info.get_clone_untracked() else { return };
+        let (new_base, new_host_key) = (base.get_clone_untracked(), host_key.get_clone_untracked());
+        let moves = new_base.trim() != saved.base;
+        let question = plural(
+            saved.channels.len(),
+            "Changing the base turns publishing off for the {n} channel published under it, until it is turned on again and its first publication to the new repository confirmed. Change it?",
+            "Changing the base turns publishing off for the {n} channels published under it, until each is turned on again and its first publication to the new repository confirmed. Change it?",
+        );
+        if !agreed(moves && !saved.channels.is_empty(), &question) {
+            return;
+        }
+        let form = EditMirrorBase {
+            base: moves.then_some(new_base),
+            host_key: Some(new_host_key).filter(|k| k.trim() != saved.host_key.trim()),
+        };
+        spawn_local(async move {
+            match api::patch::<MirrorBase>("/api/mirror", &form).await {
+                Ok(got) if info.is_alive() => show(got),
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let undo = move |_| {
+        if let Some(saved) = info.get_clone_untracked() {
+            show(saved);
+        }
+    };
+    let make = move |_| {
+        let replaces = info.with_untracked(|i| i.as_ref().is_some_and(|i| i.public_key.is_some()));
+        if !agreed(replaces, tr("The account on the host needs the new key, and the old one stops working.")) {
+            return;
+        }
+        busy.set(true);
+        spawn_local(async move {
+            let made = api::post::<MirrorBase>("/api/mirror/key", &()).await;
+            if !busy.is_alive() {
+                return;
+            }
+            busy.set(false);
+            match made {
+                // (Only the key changed: what is being written in the fields stays.)
+                Ok(got) => info.set(Some(got)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let under = move || match info.with(|i| i.as_ref().map_or(0, |i| i.channels.len())) {
+        0 => view! {},
+        n => {
+            let said = plural(n, "{n} channel is published under it now.", "{n} channels are published under it now.");
+            view! { p(class="hint") { (said) } }
+        }
+    };
+    let key = move || {
+        let key = info.with(|i| i.as_ref().and_then(|i| i.public_key.clone()));
+        untrack(|| match key {
+            Some(key) => {
+                let again = view! {
+                    button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=make) {
+                        (icon("refresh", "h-4 w-4")) (if busy.get() { tr("Making it…") } else { tr("Make a new key") })
+                    }
+                };
+                let hint = tr(
+                    "Give it to an account on the git host that may write to the workspace's repositories (a machine account, say). The channels under the base are pushed with it; without it, each with its own deploy key.",
+                );
+                key_shown(store, key, tr("Workspace key"), hint, tr("The workspace's key is copied."), again)
+            }
+            None => view! {
+                button(r#type="button", class="btn btn-small btn-glass w-fit", disabled=move || busy.get(), on:click=make) {
+                    (icon("key", "h-4 w-4")) (if busy.get() { tr("Making it…") } else { tr("Make the workspace's key") })
+                }
+                p(class="hint") {
+                    (tr("One key for an account on the git host that may write to the workspace's repositories. Without it, each channel under the base is pushed with its own deploy key."))
+                }
+            },
+        })
+    };
+    let content = view! {
+        div {
+            label(class="block") {
+                span(class="label") { (tr("Base")) }
+                input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", placeholder="git@example.com:acme/", bind:value=base)
+            }
+            p(class="hint") {
+                (tr("Where the workspace's repositories are on its git host, up to a repository's name. A channel with no repository address of its own is published there under its own name: the base, the channel's name, then .git. Each channel is still turned on, and its first publication confirmed, in its own settings."))
+            }
+            (under)
+        }
+        (field(
+            tr("Host key"),
+            tr("For a host other than GitHub: its line of known_hosts. The channels published under the base trust it."),
+            host_key,
+            Some("1"),
+            false,
+        ))
+        (move || if changed.get() {
+            view! {
+                div(class="flex justify-end gap-1") {
+                    button(r#type="button", class="btn", on:click=undo) { (tr("Undo")) }
+                    button(r#type="button", class="btn btn-primary", on:click=save) { (tr("Save")) }
+                }
+            }
+        } else {
+            view! {}
+        })
+        div(class="space-y-1/2") {
+            span(class="label") { (tr("Workspace key")) }
+            (key)
+        }
+    };
+    crate::settings::card(tr("Publishing"), tr("Where the channels' code is published. Only the heads see this."), content)
 }
 
 #[cfg(test)]

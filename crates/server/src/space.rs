@@ -3,8 +3,8 @@
 //! channels of the person asking (`agent_reads_own_channels`). Its icon is
 //! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
 //! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
-//! workspace no longer uploads any. A workspace that did keeps its `fonts` table, its `space_font` setting and the
-//! files in its data folder's `fonts/`, all unused.
+//! workspace no longer uploads any. A workspace that did keeps its `space_font` setting and the files in its data
+//! folder's `fonts/`, both unused.
 
 use axum::{Json, body::Body, extract::State, response::Response};
 use polybius_protocol::words::words;
@@ -20,8 +20,7 @@ use crate::{
 /// The setting that holds the version of the workspace's icon.
 const ICON_SETTING: &str = "space_icon";
 
-/// The workspace's name until an admin sets one, unless `POLYBIUS_WORKSPACE_NAME` (or, as it was first called,
-/// `POLYBIUS_SPACE_NAME`) says otherwise.
+/// The workspace's name until an admin sets one, unless `POLYBIUS_WORKSPACE_NAME` says otherwise.
 const DEFAULT_NAME: &str = "Polybius";
 
 /// A name: trimmed, 1 to `max` characters, no control characters.
@@ -38,7 +37,6 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     let name = match setting(db, "space_name").await? {
         Some(name) => name,
         None => std::env::var("POLYBIUS_WORKSPACE_NAME")
-            .or_else(|_| std::env::var("POLYBIUS_SPACE_NAME"))
             .ok()
             .and_then(|n| clean_name(&n, 64, words("A workspace's name")).ok())
             .unwrap_or_else(|| DEFAULT_NAME.to_owned()),
@@ -56,24 +54,6 @@ pub const AGENT_READS_OWN: &str = "agent_reads_own_channels";
 /// turned it off.
 pub async fn agent_reads_own(db: &Db) -> bool {
     !matches!(setting(db, AGENT_READS_OWN).await, Ok(Some(value)) if value == "0")
-}
-
-/// Gives the workspace its rule for what the agent reads at its first start with none: on for a new workspace (no one
-/// has an account yet); off for one from before the setting, where the agent read every channel, so it goes on so.
-pub async fn settle_agent_reading(db: &Db) {
-    if !matches!(setting(db, AGENT_READS_OWN).await, Ok(None)) {
-        return;
-    }
-    let existing = match crate::auth::all_users(db).await {
-        Ok(users) => !users.is_empty(),
-        Err(e) => {
-            tracing::error!("Could not tell whether the workspace is new: {e:?}");
-            return;
-        }
-    };
-    if let Err(e) = set_setting(db, AGENT_READS_OWN, Some(if existing { "0" } else { "1" })).await {
-        tracing::error!("Could not keep what the agent reads: {e:?}");
-    }
 }
 
 /// Tells everyone the space changed, and returns it.
@@ -197,38 +177,5 @@ mod tests {
         assert!(matches!(icon(State(state.clone()), CurrentUser(bo.clone())).await, Err(ApiError::NotFound(_))));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn fonts_uploaded_before_are_left_unused() {
-        // A workspace from before, with a font uploaded and made its default.
-        let folder = std::env::temp_dir().join(format!("polybius-fonts-unused-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let db = Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
-        {
-            let conn = db.conn().await;
-            conn.execute(
-                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 'head', 0, 0)",
-                (),
-            )
-            .await
-            .unwrap();
-            conn.execute(
-                "INSERT INTO fonts (name, mime, size, uploaded_by, created_at) VALUES ('Sans', 'font/woff2', 4, 1, 0)",
-                (),
-            )
-            .await
-            .unwrap();
-        }
-        set_setting(&db, "space_name", Some("Team")).await.unwrap();
-        set_setting(&db, "space_font", Some("1")).await.unwrap();
-
-        // The space reads as before, without them; they stay where they are.
-        assert_eq!(space(&db).await.unwrap().name, "Team");
-        assert_eq!(setting(&db, "space_font").await.unwrap().as_deref(), Some("1"));
-        drop(db);
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

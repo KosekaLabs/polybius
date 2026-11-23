@@ -1,6 +1,7 @@
 //! The record key: on a computer, two quick taps of the right Option key (a Mac) or the right Alt key (AltGr on
 //! Windows and Linux) start a voice message in the message box being written in (else the open conversation's), and
-//! one tap puts the recording under way in its message box, as its record button does. Only taps count: the key
+//! one tap puts the recording under way in its message box, as its record button does. A first tap opens the microphone
+//! ahead (once it is granted), so the second records from the first word. Only taps count: the key
 //! held down, or pressed with another key (AltGr+E for €, an Option shortcut), does nothing, nor does a single tap
 //! while nothing records. The page hears keys only while it has focus. On Windows, a lone Alt tap would open the
 //! browser's menu: the record key's never does. The record button says the key on hover, as this device has it.
@@ -158,6 +159,7 @@ pub fn install(store: Store, recorder: Recorder) {
     let Some(window) = web_sys::window() else { return };
     let taps = Rc::new(RefCell::new(Taps::default()));
     let scope = use_current_scope();
+    crate::attachments::learn_microphone_granted();
 
     let on_down = {
         let taps = taps.clone();
@@ -181,6 +183,9 @@ pub fn install(store: Store, recorder: Recorder) {
                     recorder.keep();
                 } else if tap == Tap::Double {
                     crate::composer::record_with_key(store);
+                } else {
+                    // (A first tap: the microphone opens now, so the second records from the first word.)
+                    crate::attachments::warm_microphone();
                 }
             });
         })

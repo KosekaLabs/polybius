@@ -117,10 +117,10 @@ mod tests {
         );
         assert_eq!(problem.words.map(|w| w.key).as_deref(), Some("{path} does not exist."));
         // A sentence without: its English is its key.
-        let (_, problem) = answered(ApiError::Forbidden("That password is wrong.".into())).await;
+        let (_, problem) = answered(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into())).await;
         assert_eq!(
             (problem.code.as_str(), problem.error.as_str(), problem.words),
-            ("forbidden", "That password is wrong.", None)
+            ("forbidden", "This invite is not valid: it was used, or it expired.", None)
         );
         let (status, problem) = answered(ApiError::Internal).await;
         assert_eq!((status, problem.code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal"));

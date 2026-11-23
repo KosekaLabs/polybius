@@ -71,6 +71,10 @@ pub async fn all_joined(state: &AppState) -> Result<Vec<(Id, i64, Option<Inviter
 /// already).
 pub async fn joined(state: &AppState, user: Id) {
     let at = crate::db::now();
+    if let Ok(Some(person)) = crate::auth::user_by_id(&state.db, user).await {
+        let text = format!("{} (@{}) joined the workspace.", person.display_name, person.username);
+        crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::PEOPLE, &person.display_name, text)).await;
+    }
     if let Err(e) = crate::db::set_setting(&state.db, &untold_key(user), Some(&at.to_string())).await {
         tracing::warn!("The agents will not be told that party {user} joined: {e:?}");
         return;
