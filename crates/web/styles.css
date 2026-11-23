@@ -7010,6 +7010,51 @@
 			opacity 0.16s var(--ease-out);
 	}
 
+	/* The ⋮ above the column, out of its rows (a wider place for a finger than it shows). */
+	.rail-more {
+		position: absolute;
+		bottom: 100%;
+		left: 50%;
+		display: grid;
+		place-items: center;
+		width: 24px;
+		height: 24px;
+		margin: 0 0 6px -12px;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+		cursor: pointer;
+		touch-action: manipulation;
+		transition: opacity 0.2s var(--ease-soft);
+	}
+
+	.rail-more::after {
+		content: "";
+		position: absolute;
+		inset: -8px -3px;
+	}
+
+	.rail.sweeping .rail-more {
+		opacity: 0;
+		pointer-events: none;
+	}
+
+	/* A channel in the panel that shows how the rail would be edited. */
+	.rail-edit-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		min-height: 3rem;
+	}
+
+	.rail-edit-grip {
+		display: grid;
+		flex: none;
+		place-items: center;
+		width: 1.5rem;
+		color: rgb(var(--muted));
+		cursor: grab;
+	}
+
 	/* The finger's mark on the edge, and the name of the picture picked. */
 	.rail-thumb {
 		position: absolute;
