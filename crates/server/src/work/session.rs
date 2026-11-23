@@ -283,7 +283,9 @@ fn with_waiting(words: &[String], input: &str) -> String {
 /// the next input it receives anyway (a notice, a look, a note), so no turn begins for it alone. A session that closes
 /// before then is never told: the next one begins with what changed. Answers how many sessions it reaches.
 pub(super) async fn tell_all(text: &str) -> usize {
-    tell_among(|_| true, text).await
+    // (None in the tests: they run at once in one process, each a server of its own, so the sessions live there are
+    // other tests' too, which what one test changes is not for. They tell through `tell_among`.)
+    tell_among(|_| !cfg!(test), text).await
 }
 
 /// `tell_all`, among the places `among` takes.
