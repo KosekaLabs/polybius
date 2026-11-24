@@ -127,16 +127,14 @@
  * The text.
  * ---------------------------------------------------------------------------------------------------------------- */
 
-/* The text and what is drawn over it (the placeholder, the bands, the caret), in a layer of their own above the glass,
-   as large as the box (so they stand where they would in the box itself). Its `filter` (which changes nothing drawn)
-   makes it a backdrop root: the bands' blur takes in what the layer holds, the box's own text, and never the
-   conversation passing behind the box, which its own gradient blur and the glass already treat. It is its own block
-   too, as the box is, for the text's margins. */
+/* The text and what is drawn over it (the placeholder, the caret), in a layer of their own above the glass, as large as
+   the box, and cut at its edges: the sharp text never shows past them. Past them, only its blurred echo goes on (the
+   bands, below). It is its own block too, as the box is, for the text's margins. */
 .pbx-layer {
 	position: relative;
 	z-index: 1;
 	display: flow-root;
-	filter: blur(0);
+	overflow: clip;
 }
 
 .pbx .pbx-editor {
@@ -173,10 +171,9 @@
 }
 
 /* Its text is never masked or faded, and stays sharp up to the box's edge. While it scrolls (`data-overflows`), the
-   text reaches past the edge, out of the box, by `--pbx-fade-depth` (prompt.js): it goes on there under a gradient
-   blur, the one under the app's header and at the sidebar's ends (the bands, below), growing from nothing at the edge
-   until the text is gone. (A mask also made WebKit leave parts of a text it was editing unpainted.) The text's
-   place on screen stays where it was: the margin takes back what the padding adds. */
+   text reaches past the edge by `--pbx-fade-depth` (prompt.js), where the layer cuts it, and its echo in the bands
+   (below) goes on there, blurred more and more until it is gone. (A mask also made WebKit leave parts of a text it was
+   editing unpainted.) The text's place on screen stays where it was: the margin takes back what the padding adds. */
 .pbx[data-overflows] .pbx-editor {
 	max-height: calc(var(--pbx-max) + 2 * var(--pbx-fade-depth, 0px));
 	margin-block: calc(-1 * var(--pbx-fade-depth, 0px));
@@ -909,26 +906,26 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The bands just outside the box, above and below it: a blur growing from nothing at the box's edge to its full
- * strength where the text ends, then waning again (paintRamp, the same stacked layers as blur.js's), never a fade and
- * never a tint. Always there, as the header's, over the text that goes on past the edge, and over it alone: they are in
- * the text's layer (`.pbx-layer`), whose backdrop holds nothing of the conversation passing behind. On the bubble, only
- * while its text scrolls.
+ * The bands just outside the box, above and below it, while its text scrolls: the text going on past the edge, blurred
+ * from nothing at the edge to the glass's full blur where it ends, then gone (paintEcho, prompt.js). Never a fade and
+ * never a tint, and nothing of the conversation passing behind: each band holds copies of the text (its echo), each
+ * blurred by a step more (`filter`) and shown over its own stretch, the next coming in as it goes. (A backdrop blur of
+ * the text alone, over nothing, added a blurred copy over the sharp text at each layer, and the copies piled up into a
+ * glow.)
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx-band {
 	position: absolute;
-	z-index: 2;
+	z-index: 1;
 	left: 0;
 	right: 0;
-	/* As deep again as the text reaches past the edge: the blur wanes again beyond the text's end (paintRamp). */
+	/* As deep again as the text reaches past the edge: the most blurred copy spreads past the text's end. */
 	height: calc(2 * var(--pbx-fade-depth, var(--pbx-scroll-blur)));
 	pointer-events: none;
 }
 
-/* (Hidden rather than faded: an opacity on the band would leave its layers' blurs nothing to see.) */
-.pbx[data-look="bubble"]:not([data-overflows]) .pbx-band {
-	visibility: hidden;
+.pbx:not([data-overflows]) .pbx-band {
+	display: none;
 }
 
 .pbx-band-top {
@@ -939,9 +936,45 @@
 	top: 100%;
 }
 
-.pbx-ramp {
+/* A step of blur, masked to its stretch (prompt.js); in it, the window where the text goes on past the edge, cut where
+   the text is (as deep as it reaches), and blurred whole. */
+.pbx-echo-step {
 	position: absolute;
 	inset: 0;
+}
+
+.pbx-echo-window {
+	position: absolute;
+	left: 0;
+	right: 0;
+	height: var(--pbx-fade-depth, var(--pbx-scroll-blur));
+	overflow: hidden;
+}
+
+.pbx-band-top .pbx-echo-window {
+	bottom: 0;
+}
+
+.pbx-band-bottom .pbx-echo-window {
+	top: 0;
+}
+
+/* The copy, set as the text is (its padding and width read from the editor, its place following the text's scroll). */
+.pbx-echo {
+	position: absolute;
+	top: 0;
+	left: 0;
+	margin: 0;
+	color: var(--pbx-prompt-text);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font-variant-ligatures: none;
+	font-feature-settings:
+		"liga" 0,
+		"calt" 0,
+		"clig" 0;
+	-webkit-user-select: none;
+	user-select: none;
 	pointer-events: none;
 }
 
@@ -1480,6 +1513,7 @@
 
 /* Disabled, the parts dim and the glass stays: dimming the box itself would leave its blur nothing to see. */
 .pbx[data-disabled] .pbx-editor,
+.pbx[data-disabled] .pbx-band,
 .pbx[data-disabled] .pbx-placeholder,
 .pbx[data-disabled] .pbx-round,
 .pbx[data-disabled] .pbx-rec {

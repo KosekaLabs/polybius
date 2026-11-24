@@ -1243,7 +1243,7 @@ function lineEndOf(text, offset) {
 }
 
 // ====================================================================================================================
-// A blur that grows toward an edge, from stacked masked layers (the bands over the text's edges).
+// The text's blurred echo past the box's edges (the bands).
 // ====================================================================================================================
 
 function cssNumber(style, name, fallback) {
@@ -1256,43 +1256,49 @@ function setPrefixed(node, property, value) {
 	node.style.setProperty(property, value)
 }
 
-// A band past one of the box's edges, `reach` px deep up to where the text ends there, and as much again beyond: the
-// blur grows from nothing at the box's edge to its full strength where the text ends (`direction`: away from the
-// box), then wanes to nothing again over the rest, so that the text's own end is blurred away and no line shows where
-// the blur stops. The band only ever blurs the box's text (it is in the text's layer, `.pbx-layer`). Stacked layers as blur.js's: each
-// masked to come in over its own stretch, and to go out again over the same stretch mirrored.
-function paintRamp(band, state, direction, reach, style) {
+// The steps of blur of a band, as shares of the glass's full blur: the first sharp, as the text is at the edge.
+const ECHO_STEPS = [0, 0.15, 0.35, 0.62, 1]
+
+// Where each step of a band shows, in px from the box's edge (`direction`: away from the box), the text going on
+// `reach` px past it: the blur grows by `slope` px a px from the edge up to `cap`, each step shown whole where the blur
+// is its own, and crossing into the next on the way to the next's. The last stays on to the band's end, past the text's.
+function echoPlan(reach, cap, slope) {
+	const at = ECHO_STEPS.map((share) => Math.min((share * cap) / slope, reach))
+	const px = (value) => `${value.toFixed(2)}px`
+	return ECHO_STEPS.map((share, index) => {
+		const before = at[index - 1]
+		const after = at[index + 1]
+		let stops
+		if (index === 0) stops = `#000 0px, transparent ${px(after)}`
+		else if (after === undefined) stops = `transparent ${px(before)}, #000 ${px(at[index])}`
+		else stops = `transparent ${px(before)}, #000 ${px(at[index])}, transparent ${px(after)}`
+		return {radius: share * cap, stops}
+	})
+}
+
+// A band's steps, each a copy of the text in its window, blurred and masked to its stretch (prompt.css, `.pbx-echo`).
+function buildEcho(band) {
+	return ECHO_STEPS.map(() => {
+		const step = element("div", "pbx-echo-step")
+		const pane = element("div", "pbx-echo-window")
+		const copy = element("div", "pbx-echo")
+		pane.append(copy)
+		step.append(pane)
+		band.append(step)
+		return {step, pane, copy}
+	})
+}
+
+// Paints a band for text going on `reach` px past the edge: each step's blur and its stretch.
+function paintEcho(state, reach, style) {
 	if (reach === state.reach) return
 	state.reach = reach
 	const cap = cssNumber(style, "--blur-radius", 8)
-	const slope = cssNumber(style, "--blur-slope-tight", 0.2)
-	const step = cssNumber(style, "--blur-step-fine", 0.6)
-	const plan = []
-	let reached = 0
-	while (reach > 0 && slope > 0 && step > 0 && reached < cap) {
-		const from = reached / slope
-		if (from >= reach - 0.01) break
-		const target = Math.min(reached + step, cap)
-		plan.push({radius: Math.sqrt(target * target - reached * reached), from, to: Math.min(target / slope, reach)})
-		reached = target
-	}
-	while (state.layers.length < plan.length) {
-		const layer = element("div", "pbx-ramp")
-		band.append(layer)
-		state.layers.push(layer)
-	}
-	const far = 2 * reach
-	state.layers.forEach((layer, index) => {
-		const part = plan[index]
-		layer.style.display = part ? "" : "none"
-		if (!part) return
-		setPrefixed(layer, "backdrop-filter", `blur(${part.radius.toFixed(3)}px)`)
-		const at = (px) => `${px.toFixed(2)}px`
-		setPrefixed(
-			layer,
-			"mask-image",
-			`linear-gradient(${direction}, transparent ${at(part.from)}, #000 ${at(part.to)}, #000 ${at(far - part.to)}, transparent ${at(far - part.from)})`
-		)
+	const slope = Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
+	echoPlan(reach, cap, slope).forEach((part, index) => {
+		const {step, pane} = state.steps[index]
+		pane.style.filter = part.radius > 0 ? `blur(${part.radius.toFixed(2)}px)` : ""
+		setPrefixed(step, "mask-image", `linear-gradient(${state.direction}, ${part.stops})`)
 	})
 }
 
@@ -1361,6 +1367,7 @@ function mount(host, options) {
 
 	placeholder.textContent = placeholderText
 	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
+	for (const band of [bandTop, bandBottom]) band.inert = true
 	recording.type = "button"
 	recording.hidden = true
 	recording.append(recordingGlyph, recordingTime)
@@ -1384,13 +1391,15 @@ function mount(host, options) {
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
-	// The text and what is drawn over it, apart from the glass (prompt.css's `.pbx-layer`): the bands' blur takes in the
-	// box's own text only, never the conversation passing behind.
+	// The text and what is drawn over it, apart from the glass and cut at the box's edges (prompt.css's `.pbx-layer`);
+	// past them, the bands show the text's blurred echo, never the conversation passing behind.
 	const layer = element("div", "pbx-layer")
-	layer.append(editor, placeholder, bandTop, bandBottom, caret)
+	layer.append(editor, placeholder, caret)
 	root.append(
 		glass,
 		layer,
+		bandTop,
+		bandBottom,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,
@@ -1448,10 +1457,14 @@ function mount(host, options) {
 	// How far the text reaches past the box's edges now: past it, it is under the bands' blur.
 	const reach = () => (root.hasAttribute("data-overflows") ? depthPx : 0)
 
+	// The bands' echo of the text: where each band's window starts, from the editor's top (`offset`, measured at each
+	// layout), whether the copies want the text again (`echoStale`), and the frame that brings it.
 	const bandStates = [
-		{band: bandTop, direction: "to top", layers: [], reach: -1},
-		{band: bandBottom, direction: "to bottom", layers: [], reach: -1},
+		{band: bandTop, direction: "to top", steps: buildEcho(bandTop), reach: -1, offset: 0},
+		{band: bandBottom, direction: "to bottom", steps: buildEcho(bandBottom), reach: -1, offset: 0},
 	]
+	let echoStale = true
+	let echoFrame = 0
 
 	const cleanups = []
 	const listen = (target, type, handler, capture = false) => {
@@ -2435,7 +2448,10 @@ function mount(host, options) {
 	// the bands' blur (prompt.css).
 	function markOverflow() {
 		const overflows = editor.scrollHeight > editor.clientHeight + 1
-		if (overflows !== root.hasAttribute("data-overflows")) scrollEdge = null
+		if (overflows !== root.hasAttribute("data-overflows")) {
+			scrollEdge = null
+			scheduleEcho()
+		}
 		root.toggleAttribute("data-overflows", overflows)
 	}
 
@@ -2610,6 +2626,67 @@ function mount(host, options) {
 
 	listen(window, "polybius-keyboard", applyInputMode)
 
+	// ---- The bands' echo: the text again in each step, set as the editor sets it, following its scroll ------------
+
+	// Where each band's window stands from the editor's top, and the editor's padding and width on every copy: read at
+	// each layout, and whenever the text changed (its height may have).
+	function measureEcho() {
+		const box = root.getBoundingClientRect()
+		const text = editor.getBoundingClientRect()
+		const top = text.top - box.top - root.clientTop
+		// The top band's window ends at the box's top edge, as deep as the text reaches; the bottom one's starts at its
+		// bottom edge.
+		bandStates[0].offset = top + depthPx
+		bandStates[1].offset = top - root.clientHeight
+		const style = getComputedStyle(editor)
+		const padding = `${style.paddingTop} ${style.paddingRight} ${style.paddingBottom} ${style.paddingLeft}`
+		const width = `${editor.offsetWidth}px`
+		for (const state of bandStates) {
+			for (const {copy} of state.steps) {
+				if (copy.style.padding !== padding) copy.style.padding = padding
+				if (copy.style.width !== width) copy.style.width = width
+			}
+		}
+	}
+
+	// Each copy where the text is now, as it scrolls (in the scroll's own event, so that it keeps up with it).
+	function placeEcho() {
+		const scrolled = editor.scrollTop
+		for (const state of bandStates) {
+			const shift = `translateY(${(state.offset - scrolled).toFixed(2)}px)`
+			for (const {copy} of state.steps) copy.style.transform = shift
+		}
+	}
+
+	// The echo brought up to date: only while the text scrolls past the edges (the bands show nothing otherwise).
+	function refreshEcho() {
+		if (destroyed || !root.hasAttribute("data-overflows")) return
+		if (echoStale) {
+			echoStale = false
+			const html = editor.innerHTML
+			for (const state of bandStates) for (const {copy} of state.steps) copy.innerHTML = html
+		}
+		measureEcho()
+		placeEcho()
+	}
+
+	function scheduleEcho() {
+		if (echoFrame || destroyed) return
+		echoFrame = requestAnimationFrame(() => {
+			echoFrame = 0
+			refreshEcho()
+		})
+	}
+
+	if (typeof MutationObserver === "function") {
+		const changes = new MutationObserver(() => {
+			echoStale = true
+			scheduleEcho()
+		})
+		changes.observe(editor, {childList: true, subtree: true, characterData: true, attributes: true})
+		cleanups.push(() => changes.disconnect())
+	}
+
 	// ---- Layout: the text's insets, the bands and the caret follow every change of size, in the same frame ---------
 
 	function layout() {
@@ -2633,8 +2710,9 @@ function mount(host, options) {
 		}
 		for (const state of bandStates) {
 			state.band.hidden = flat
-			if (!flat) paintRamp(state.band, state, state.direction, depthPx, style)
+			if (!flat) paintEcho(state, depthPx, style)
 		}
+		refreshEcho()
 		placeCaret(false)
 		placeMentions()
 		placePreview()
@@ -3331,6 +3409,7 @@ function mount(host, options) {
 	listen(editor, "scroll", () => {
 		hidePreview()
 		scheduleCaret(false)
+		if (root.hasAttribute("data-overflows")) placeEcho()
 	})
 	listen(window, "resize", () => {
 		scrollEdge = null
@@ -3901,6 +3980,7 @@ function mount(host, options) {
 		hidePreview()
 		endLift()
 		cancelAnimationFrame(caretFrame)
+		cancelAnimationFrame(echoFrame)
 		clearTimeout(typingTimer)
 		clearTimeout(swallowTimer)
 		clearTimeout(finishTimer)
