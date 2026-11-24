@@ -1,0 +1,274 @@
+// Calls: the browser's side (WebRTC), for the app (Rust, `calls.rs`) to drive. The page in a call holds its own sound
+// and camera, and one peer connection to each other page in the call (every page to every other). What the pages say to
+// find each other (offers, answers, candidates) goes through the app's live connection: the app gives it to `onSend`,
+// and hands what comes back to `signal`. The page that joins offers to those already there; the others answer. Every
+// connection carries one sound and one picture from the start, so the camera turns on and off by changing the picture
+// sent, never by negotiating again. The app shows each page of the call in a tile with a video element, which it
+// registers here (`attach`): the stream goes into it as soon as both are there.
+
+const state = {
+	leg: null,
+	ice: [],
+	local: null, // MediaStream: the microphone, and the camera while on
+	audio: true,
+	video: false,
+	peers: new Map(), // leg -> {pc, stream, pending: candidates waiting for the description}
+	elements: new Map(), // leg ("me" for this page) -> video element
+	onSend: null,
+	onFail: null,
+	ringing: null,
+}
+
+function fail(reason) {
+	if (state.onFail) state.onFail(String(reason))
+}
+
+function send(to, message) {
+	if (state.onSend) state.onSend(to, JSON.stringify(message))
+}
+
+function audioTrack() {
+	return state.local?.getAudioTracks()[0] || null
+}
+
+function videoTrack() {
+	return state.local?.getVideoTracks()[0] || null
+}
+
+// Puts a stream into the element shown for a leg, when both are there.
+function show(leg) {
+	const element = state.elements.get(leg)
+	if (!element) return
+	const stream = leg === "me" ? state.local : state.peers.get(leg)?.stream
+	if (!stream) return
+	// (This page's own sound is never played back to it.)
+	if (leg === "me") element.muted = true
+	if (element.srcObject !== stream) element.srcObject = stream
+	const playing = element.play()
+	if (playing && playing.catch) playing.catch(() => {})
+}
+
+function peer(leg) {
+	let entry = state.peers.get(leg)
+	if (entry) return entry
+	const pc = new RTCPeerConnection({iceServers: state.ice})
+	entry = {pc, stream: new MediaStream(), pending: []}
+	state.peers.set(leg, entry)
+	pc.onicecandidate = (event) => {
+		if (event.candidate) send(leg, {candidate: event.candidate.toJSON()})
+	}
+	pc.ontrack = (event) => {
+		if (!entry.stream.getTracks().includes(event.track)) entry.stream.addTrack(event.track)
+		show(leg)
+	}
+	pc.onconnectionstatechange = () => {
+		if (pc.connectionState === "failed" && pc.restartIce) pc.restartIce()
+	}
+	return entry
+}
+
+// The sound and the picture this page sends on a connection: one transceiver each, made by the side that offers, and
+// taken over by the side that answers.
+function sendOn(pc) {
+	const kinds = {audio: audioTrack(), video: state.video ? videoTrack() : null}
+	for (const kind of ["audio", "video"]) {
+		const transceiver = pc.getTransceivers().find((t) => t.receiver.track?.kind === kind)
+		if (transceiver) {
+			transceiver.direction = "sendrecv"
+			transceiver.sender.replaceTrack(kinds[kind]).catch(() => {})
+		} else {
+			const added = pc.addTransceiver(kind, {direction: "sendrecv"})
+			added.sender.replaceTrack(kinds[kind]).catch(() => {})
+		}
+	}
+}
+
+async function offerTo(leg) {
+	const {pc} = peer(leg)
+	sendOn(pc)
+	try {
+		await pc.setLocalDescription(await pc.createOffer())
+		send(leg, {description: pc.localDescription.toJSON()})
+	} catch (e) {
+		fail(e)
+	}
+}
+
+async function heard(from, message) {
+	const entry = peer(from)
+	const {pc} = entry
+	try {
+		if (message.description) {
+			await pc.setRemoteDescription(message.description)
+			for (const candidate of entry.pending.splice(0)) await pc.addIceCandidate(candidate).catch(() => {})
+			if (message.description.type === "offer") {
+				sendOn(pc)
+				await pc.setLocalDescription(await pc.createAnswer())
+				send(from, {description: pc.localDescription.toJSON()})
+			}
+		} else if (message.candidate) {
+			if (pc.remoteDescription) await pc.addIceCandidate(message.candidate).catch(() => {})
+			else entry.pending.push(message.candidate)
+		}
+	} catch (e) {
+		fail(e)
+	}
+}
+
+function drop(leg) {
+	const entry = state.peers.get(leg)
+	if (!entry) return
+	entry.pc.close()
+	state.peers.delete(leg)
+}
+
+function stopLocal() {
+	for (const track of state.local?.getTracks() || []) track.stop()
+	state.local = null
+}
+
+// The ring: two short tones, again and again, while a call rings this page.
+function ringOn() {
+	if (state.ringing) return
+	let context
+	try {
+		context = new (window.AudioContext || window.webkitAudioContext)()
+	} catch {
+		return
+	}
+	const tone = (at, frequency) => {
+		const oscillator = context.createOscillator()
+		const gain = context.createGain()
+		oscillator.frequency.value = frequency
+		gain.gain.setValueAtTime(0, at)
+		gain.gain.linearRampToValueAtTime(0.12, at + 0.02)
+		gain.gain.setValueAtTime(0.12, at + 0.35)
+		gain.gain.linearRampToValueAtTime(0, at + 0.4)
+		oscillator.connect(gain).connect(context.destination)
+		oscillator.start(at)
+		oscillator.stop(at + 0.42)
+	}
+	const ring = () => {
+		const now = context.currentTime
+		tone(now, 660)
+		tone(now + 0.5, 880)
+		if (navigator.vibrate) navigator.vibrate([300, 200, 300])
+	}
+	ring()
+	state.ringing = {context, timer: setInterval(ring, 2600)}
+}
+
+function ringOff() {
+	if (!state.ringing) return
+	clearInterval(state.ringing.timer)
+	state.ringing.context.close().catch(() => {})
+	state.ringing = null
+}
+
+window.polybiusCall = {
+	// Where what the page says goes (`(to, data)`), and its problems (`(reason)`).
+	listen(onSend, onFail) {
+		state.onSend = onSend
+		state.onFail = onFail
+	},
+	// Takes the microphone, and the camera if asked, with the servers to find a way through (`{iceServers}`); resolves
+	// to whether the camera is on (a page may refuse the camera and keep the call with sound alone), rejects when the
+	// microphone is refused.
+	async prepare(video, setup) {
+		state.ice = (setup && setup.iceServers) || []
+		ringOff()
+		if (!navigator.mediaDevices?.getUserMedia) throw new Error("unsupported")
+		stopLocal()
+		const camera = {facingMode: "user", width: {ideal: 1280}, height: {ideal: 720}}
+		try {
+			state.local = await navigator.mediaDevices.getUserMedia({audio: true, video: video ? camera : false})
+		} catch (e) {
+			if (!video) throw e
+			state.local = await navigator.mediaDevices.getUserMedia({audio: true, video: false})
+		}
+		state.audio = true
+		state.video = Boolean(videoTrack())
+		show("me")
+		return state.video
+	},
+	// This page is in the call as `leg`: it offers to each of the `others`.
+	joined(leg, others) {
+		state.leg = leg
+		for (const other of others) offerTo(other)
+	},
+	// The legs in the call now: connections to those gone are closed.
+	legs(legs) {
+		const present = new Set(legs)
+		for (const leg of [...state.peers.keys()]) if (!present.has(leg)) drop(leg)
+	},
+	// What another page said.
+	signal(from, data) {
+		let message
+		try {
+			message = JSON.parse(data)
+		} catch {
+			return
+		}
+		heard(from, message)
+	},
+	setAudio(on) {
+		state.audio = on
+		const track = audioTrack()
+		if (track) track.enabled = on
+	},
+	// Turns the camera on or off; resolves to whether it is on.
+	async setVideo(on) {
+		if (on && !videoTrack()) {
+			try {
+				const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: "user"}})
+				const track = stream.getVideoTracks()[0]
+				if (!state.local) state.local = new MediaStream()
+				state.local.addTrack(track)
+			} catch (e) {
+				fail(e)
+				return false
+			}
+		}
+		if (!on) {
+			const track = videoTrack()
+			if (track) {
+				track.stop()
+				state.local.removeTrack(track)
+			}
+		}
+		state.video = on
+		for (const {pc} of state.peers.values()) {
+			const sender = pc.getTransceivers().find((t) => t.receiver.track?.kind === "video")?.sender
+			if (sender) sender.replaceTrack(on ? videoTrack() : null).catch(() => {})
+		}
+		const element = state.elements.get("me")
+		if (element) element.srcObject = null
+		show("me")
+		return on
+	},
+	// The connections are gone (the live connection dropped): the page joins again, keeping its sound and camera.
+	resetPeers() {
+		for (const leg of [...state.peers.keys()]) drop(leg)
+		state.leg = null
+	},
+	// Leaves: every connection closed, the microphone and the camera let go.
+	hangUp() {
+		for (const leg of [...state.peers.keys()]) drop(leg)
+		stopLocal()
+		state.leg = null
+		for (const element of state.elements.values()) element.srcObject = null
+	},
+	// The element that shows a leg (`"me"` for this page), or none.
+	attach(leg, element) {
+		if (element) {
+			state.elements.set(leg, element)
+			show(leg)
+		} else {
+			state.elements.delete(leg)
+		}
+	},
+	ring(on) {
+		if (on) ringOn()
+		else ringOff()
+	},
+}

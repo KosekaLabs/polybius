@@ -1388,6 +1388,12 @@ fn conversation_header(store: Store) -> View {
                                 },
                             ) { (lines) }
                             (pane_switch(store, has_code))
+                            // A call to its people: the other person, or the channel's (never in one's notes to self).
+                            (if kind == ChannelKind::Channel || profile_of.is_some_and(|u| store.user(u).is_some_and(|u| !u.is_agent)) {
+                                crate::calls::header_button(store, id, kind)
+                            } else {
+                                view! {}
+                            })
                             (profile_button)
                             (if kind == ChannelKind::Channel {
                                 view! {

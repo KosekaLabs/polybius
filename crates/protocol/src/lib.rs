@@ -910,6 +910,57 @@ pub struct TimeConnected {
     pub desktop: u64,
 }
 
+/// A call in a conversation (a direct one, or a channel), as its members see it: who started it, who is in it (each
+/// of their devices apart, a leg: one page's live connection) and who is rung and has not answered yet. Its sound and
+/// pictures go straight between the pages in it (WebRTC, every page to every other); the server only carries what they
+/// say to find each other (`CallAction::Relay`). A call ends when no one is left in it, or in a direct conversation,
+/// when one of its two people leaves, or the one called declines or does not answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    pub channel_id: Id,
+    pub started_by: Id,
+    pub started_at: Timestamp,
+    pub legs: Vec<CallLeg>,
+    /// Who is rung: the conversation's people (never an agent) not in it, until they answer, decline, or a while
+    /// passes.
+    pub ringing: Vec<Id>,
+}
+
+/// One device in a call: its leg (its page's live connection, unique while the server runs), whose it is, and
+/// whether its sound and its camera are on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallLeg {
+    pub leg: u64,
+    pub user_id: Id,
+    pub audio: bool,
+    pub video: bool,
+}
+
+/// What a page does about a call, over its live connection (`{"call": {"do": "start", "channel_id": 4, "video":
+/// false}}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallSignal {
+    pub call: CallAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum CallAction {
+    /// Calls the conversation's people (or joins its call, if one is under way), with sound, and the camera on or not.
+    Start { channel_id: Id, video: bool },
+    /// Joins the conversation's call under way (answering it).
+    Join { channel_id: Id, video: bool },
+    /// Leaves the call (hangs up).
+    Leave { channel_id: Id },
+    /// Declines a call one is rung for, on all of one's devices.
+    Decline { channel_id: Id },
+    /// Turns one's sound or camera on or off.
+    Media { channel_id: Id, audio: bool, video: bool },
+    /// Passes what a page says to another leg of the call (a WebRTC offer, answer or candidate), as it is.
+    Relay { channel_id: Id, to: u64, data: String },
+}
+
 /// What a client says over its live connection when the conversation its page shows changes (`{"viewing": 12}`, or
 /// `{"viewing": null}` for none), so time connected is kept per conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1839,6 +1890,26 @@ pub enum Event {
     /// may watch them, who read the agent's list again if they show it).
     BrowserTabsChanged {
         agent: Id,
+    },
+    /// A call began or changed in a conversation (sent to its people, and to each page as its live connection opens,
+    /// for the calls under way in its person's conversations).
+    CallChanged(Call),
+    /// A conversation's call ended (sent to its people).
+    CallEnded {
+        channel_id: Id,
+    },
+    /// This page is in the conversation's call now, as `leg` (sent to that page alone): it offers to connect to each of
+    /// the `others` already there; those who come after offer to it.
+    CallJoined {
+        channel_id: Id,
+        leg: u64,
+        others: Vec<u64>,
+    },
+    /// What another leg of a call said to this page (sent to it alone): a WebRTC offer, answer or candidate, as sent.
+    CallRelay {
+        channel_id: Id,
+        from: u64,
+        data: String,
     },
 }
 

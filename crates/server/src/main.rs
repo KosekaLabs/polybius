@@ -17,6 +17,7 @@ mod backups;
 mod bash_gate;
 mod browser;
 mod builds;
+mod calls;
 mod channel_data;
 mod chat;
 mod cli;
@@ -425,6 +426,7 @@ fn api() -> Router<AppState> {
         )
         .route("/channels/{id}/archive", get(folders::archive))
         .route("/live", get(live::connect))
+        .route("/calls/ice", get(calls::ice))
         .merge(terminal::routes(terminal::shared()))
         .merge(monitor::routes())
         .merge(browser::watching::routes())

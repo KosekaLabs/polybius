@@ -6859,3 +6859,142 @@
 	inherits: false;
 	initial-value: 0px;
 }
+
+/* Calls (calls.rs): the cards of calls ringing, at the window's top, over everything; and the panel of the call one is
+   in, a card of glass at the right, under the conversation's header (on a phone, across), or over the whole window. */
+@layer components {
+	.call-rings {
+		position: fixed;
+		z-index: 65;
+		top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		left: 50%;
+		transform: translateX(-50%);
+		width: min(26rem, calc(100% - 2 * var(--space)));
+		display: flex;
+		flex-direction: column;
+		gap: var(--space);
+		pointer-events: none;
+	}
+
+	.call-ring {
+		display: flex;
+		align-items: center;
+		gap: var(--space);
+		padding: var(--space);
+		border-radius: 9999px;
+		pointer-events: auto;
+		animation: call-ring-in 240ms ease-out;
+	}
+
+	@keyframes call-ring-in {
+		from {
+			opacity: 0;
+			transform: translateY(-0.75rem) scale(0.98);
+		}
+	}
+
+	.call-panel {
+		position: fixed;
+		z-index: 55;
+		top: calc(4.75rem + env(safe-area-inset-top, 0px));
+		right: calc(var(--space) + env(safe-area-inset-right, 0px));
+		width: min(22rem, calc(100% - 2 * var(--space)));
+		display: flex;
+		flex-direction: column;
+		gap: var(--space);
+		padding: var(--space);
+		border-radius: 1.5rem;
+	}
+
+	.call-panel.large {
+		inset: calc(var(--space) + env(safe-area-inset-top, 0px)) calc(var(--space) + env(safe-area-inset-right, 0px))
+			calc(var(--space) + env(safe-area-inset-bottom, 0px)) calc(var(--space) + env(safe-area-inset-left, 0px));
+		width: auto;
+	}
+
+	.call-head {
+		padding: 0 calc(var(--space) / 2);
+		min-width: 0;
+	}
+
+	.call-tiles {
+		display: grid;
+		grid-template-columns: 1fr;
+		gap: calc(var(--space) / 2);
+	}
+
+	.call-panel.many .call-tiles {
+		grid-template-columns: 1fr 1fr;
+	}
+
+	.call-panel.large .call-tiles {
+		flex: 1;
+		min-height: 0;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+		grid-auto-rows: 1fr;
+	}
+
+	.call-tile {
+		position: relative;
+		overflow: hidden;
+		aspect-ratio: 16 / 9;
+		border-radius: 1rem;
+		background-color: color-mix(in srgb, rgb(var(--surface)) 70%, transparent);
+	}
+
+	.call-panel.large .call-tile {
+		aspect-ratio: auto;
+		min-height: 0;
+	}
+
+	.call-video {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+	}
+
+	.call-panel.large .call-video {
+		object-fit: contain;
+	}
+
+	.call-video.mirrored {
+		transform: scaleX(-1);
+	}
+
+	/* A camera off: its element stays (it carries the sound), unseen. */
+	.call-video.off {
+		opacity: 0;
+	}
+
+	.call-face {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.call-name {
+		position: absolute;
+		left: calc(var(--space) / 2);
+		bottom: calc(var(--space) / 2);
+		max-width: calc(100% - var(--space));
+		display: flex;
+		align-items: center;
+		gap: 0.25rem;
+		padding: 0.125rem 0.5rem;
+		border-radius: 9999px;
+		background-color: var(--glass);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		font-size: 0.75rem;
+	}
+
+	.call-buttons {
+		display: flex;
+		justify-content: center;
+		gap: var(--space);
+	}
+}
