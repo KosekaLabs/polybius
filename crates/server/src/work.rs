@@ -541,8 +541,10 @@ pub(crate) fn browser(chrome: &FsPath, profile: &FsPath) -> Result<tokio::proces
 
 /// The whole app tried in a real browser before an update installs it (`test`, the build's
 /// `crates/web/tests/e2e/app.test.mjs`): Node (`node`, its folder), the agents' headless browser (`chrome`), the new
-/// server (`binary`) and web client (`site`), all read only, contained without the network (the test's server and
-/// browser speak over the container's own loopback), with a private `/tmp` for their data and what a failure shows.
+/// server (`binary`) and web client (`site`), all read only, contained with a private `/tmp` for their data and what a
+/// failure shows. With the network: the test's call joins two pages by WebRTC, which never uses the loopback (Chrome
+/// leaves it out of the networks it looks through), so without a network the pages find no way to each other. (Its
+/// server listens on the loopback alone, and is given no ICE servers.)
 pub(crate) fn browser_test(
     node: &FsPath,
     chrome: &FsPath,
@@ -551,7 +553,7 @@ pub(crate) fn browser_test(
     site: &FsPath,
 ) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
-    let mut command = jail(&bwrap, false);
+    let mut command = jail(&bwrap, true);
     for folder in [Some(node), chrome.parent(), test.parent(), binary.parent(), Some(site)].into_iter().flatten() {
         command.arg("--ro-bind").arg(folder.as_os_str()).arg(folder.as_os_str());
     }
@@ -4883,5 +4885,19 @@ pub(crate) mod tests {
         drop(quiet);
         assert!(!paused() && !GATE.borrow().cut);
         std::fs::remove_dir_all(folder("cap")).unwrap();
+    }
+
+    /// The update's browser test calls between two pages: WebRTC never looks through the loopback, so its container
+    /// keeps the network (an update to calls failed in it, the pages finding no way to each other).
+    #[test]
+    fn the_browser_test_keeps_the_network_for_its_call() {
+        if bubblewrap().is_none() {
+            return;
+        }
+        let at = FsPath::new("/opt/x/bin");
+        let command = browser_test(at, &at.join("chrome"), &at.join("app.test.mjs"), &at.join("polybius"), at).unwrap();
+        let args: Vec<_> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--share-net"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--unshare-all"), "{args:?}");
     }
 }
