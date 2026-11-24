@@ -1173,15 +1173,22 @@ test("a page's field of text types with it: no capital by itself where it starts
 	tap("Delete")
 })
 
-test("a terminal's field keeps the system's keyboard; a dialog's field raises the keyboard over the dialogs", () => {
+test("a terminal's field types with Polybius's keyboard, sending what each key sends; a dialog's field raises the keyboard over the dialogs", () => {
 	const terminal = new FakeElement("div")
 	terminal.className = "xterm"
 	const {input: helper} = field()
 	terminal.append(helper)
+	const sent = []
+	helper.polybiusType = (data) => sent.push(data)
 	helper.focus()
 	flush()
-	assert.equal(helper.getAttribute("inputmode"), null, "the terminal reads its own keys")
+	assert.equal(helper.getAttribute("inputmode"), "none", "never the system's keyboard")
 	assert.ok(!panel.hasAttribute("data-raised"))
+	tap("l")
+	tap("Delete")
+	assert.deepEqual(sent, ["l", "\x7f"], "the terminal gets the keys, the shell keeps the text")
+	assert.equal(helper.value, "")
+	fakeDocument.dispatch("focusout", {target: helper})
 	const frame = new FakeElement("div")
 	frame.className = "dialog-frame"
 	const {input} = field()
