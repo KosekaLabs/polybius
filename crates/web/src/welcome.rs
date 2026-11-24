@@ -79,11 +79,6 @@ fn switch_row(label: &'static str, hint: &'static str, on: Signal<bool>) -> View
     }
 }
 
-/// The host people open Polybius at, which the address Polybius gives a person's commits ends with.
-fn host() -> String {
-    web_sys::window().and_then(|w| w.location().hostname().ok()).filter(|h| !h.is_empty()).unwrap_or_else(|| "polybius".into())
-}
-
 /// What a new account chose besides itself, done once it is made (signed in): its picture and its GitHub account. What
 /// fails is said, and the account stays: the settings can do it again.
 async fn after_sign_up(store: Store, picture: Option<web_sys::File>, github: String) {
@@ -304,7 +299,7 @@ pub fn Welcome() -> View {
                     Step::SignIn | Step::Recover => view! {},
                 })
                 (if step.get() == Step::SignUp {
-                    commits_part(display_name, username, commit_name, commit_email, sign_commits, agents_commit)
+                    commits_part(display_name, commit_name, commit_email, sign_commits, agents_commit)
                 } else {
                     view! {}
                 })
@@ -347,24 +342,40 @@ pub fn Welcome() -> View {
     }
 }
 
-/// The sign-up's part on the agents' commits for the person: by whom, signed, in whose name.
+/// The sign-up's part on the agents' commits for the person: the name and the address they carry (both required; the
+/// name follows the one shown until it is changed), signed, in whose name.
 fn commits_part(
     display_name: Signal<String>,
-    username: Signal<String>,
     commit_name: Signal<String>,
     commit_email: Signal<String>,
     sign_commits: Signal<bool>,
     agents_commit: Signal<bool>,
 ) -> View {
-    // What each field is when left empty: the name shown, and the username at this host.
-    let name_then = move || {
+    // (The name on commits is the one shown until the person writes another.)
+    let followed = create_signal(display_name.get_clone_untracked());
+    create_effect(move || {
         let shown = display_name.get_clone();
-        if shown.trim().is_empty() { username.get_clone() } else { shown.trim().to_owned() }
-    };
-    let email_then = move || {
-        let user = username.get_clone();
-        let user = if user.trim().is_empty() { tr("username").to_owned() } else { user.trim().to_lowercase() };
-        format!("{user}@{}", host())
+        if commit_name.with_untracked(|name| *name == followed.get_clone_untracked()) {
+            commit_name.set(shown.clone());
+        }
+        followed.set(shown);
+    });
+    let required = |label: &'static str, kind: &'static str, value: Signal<String>, name: &'static str, example: &'static str| {
+        view! {
+            label(class="block") {
+                span(class="label") { (label) }
+                input(
+                    class="field",
+                    r#type=kind,
+                    name=name,
+                    required=true,
+                    autocomplete=if kind == "email" { "email" } else { "off" },
+                    autocapitalize=if kind == "email" { "off" } else { "words" },
+                    placeholder=example,
+                    bind:value=value,
+                )
+            }
+        }
     };
     view! {
         div(class="space-y-2") {
@@ -372,10 +383,10 @@ fn commits_part(
                 h2(class="text-base font-semibold tracking-tight") { (tr("Your commits")) }
                 p(class="text-sm text-muted") { (tr("The commits the agents make for you carry these.")) }
             }
-            (field_or(tr("Name on commits"), "text", commit_name, "name", name_then))
-            (field_or(tr("Address on commits"), "email", commit_email, "email", email_then))
+            (required(tr("Name on commits"), "text", commit_name, "commit-name", "Ada Lovelace"))
+            (required(tr("Address on commits"), "email", commit_email, "commit-email", "ada@example.com"))
             p(class="hint") {
-                (tr("Empty, it is the one shown, or GitHub's own address for you once you link your GitHub account. GitHub verifies a signed commit only if its address is your GitHub account's."))
+                (tr("Both are required. The address need not receive mail, but GitHub verifies a signed commit only if its address is your GitHub account's."))
             }
             (switch_row(
                 tr("Sign my commits"),

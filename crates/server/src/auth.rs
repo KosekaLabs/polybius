@@ -513,20 +513,29 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
         let invite = create_invite(&state, None).await.unwrap();
-        // A form that says none of these: the defaults (signed, the agents committing in one's name).
+        // The name and the address on one's commits are required: a form without them is refused, before any passkey.
+        for missing in [serde_json::json!({}), serde_json::json!({ "commit_name": "Ada" }), serde_json::json!({ "commit_email": "ada@example.com" })] {
+            let mut form = serde_json::json!({ "invite": invite.token, "username": "ada", "display_name": "Ada" });
+            form.as_object_mut().unwrap().extend(missing.as_object().unwrap().clone());
+            let form: SignUp = serde_json::from_value(form).unwrap();
+            let asked = crate::passkeys::sign_up_start(State(state.clone()), axum::http::HeaderMap::new(), Json(form.clone())).await;
+            assert!(matches!(asked, Err(ApiError::BadRequest(_))), "{missing}");
+            assert!(matches!(sign_up(State(state.clone()), CookieJar::new(), Json(form)).await, Err(ApiError::BadRequest(_))));
+        }
+        // A form that says only those: the other defaults (signed, the agents committing in one's name).
         let mut plain: SignUp = serde_json::from_value(serde_json::json!({
             "invite": invite.token, "username": "ada", "display_name": "Ada",
+            "commit_name": " Ada L. ", "commit_email": "ada@example.com",
         }))
         .unwrap();
-        assert!(plain.sign_commits && plain.agents_commit && plain.commit_name.is_empty() && plain.language.is_empty());
+        assert!(plain.sign_commits && plain.agents_commit && plain.language.is_empty());
         // (No account without its passkey.)
         let without = sign_up(State(state.clone()), CookieJar::new(), Json(plain.clone())).await;
         assert!(matches!(without, Err(ApiError::BadRequest(_))));
         crate::passkeys::device::passkey_for(&state, &mut plain, &crate::passkeys::device::Device::new(1)).await;
         let (_, Json(ada)) = sign_up(State(state.clone()), CookieJar::new(), Json(plain)).await.unwrap();
         let settings = crate::signing::get(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0;
-        let derived = crate::repos::Identity::of(&ada, &state.public_origin);
-        assert_eq!((settings.name, settings.email), (derived.name, derived.address));
+        assert_eq!((settings.name.as_str(), settings.email.as_str()), ("Ada L.", "ada@example.com"));
         assert!(settings.sign && settings.agents_commit && settings.public_key.is_some());
         assert!(crate::db::setting(&state.accounts, &crate::profile::language_key(ada.id)).await.unwrap().is_none());
 
@@ -564,7 +573,7 @@ mod tests {
         let invite = create_invite(&state, Some(ada.id)).await.unwrap();
         let refused: SignUp = serde_json::from_value(serde_json::json!({
             "invite": invite.token, "username": "cy", "display_name": "Cy",
-            "commit_email": "not an address",
+            "commit_name": "Cy", "commit_email": "not an address",
         }))
         .unwrap();
         // (Refused before its passkey is even asked for.)

@@ -597,6 +597,13 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::subagents::limit_stepper(store, id),
     );
+    let archiving = right(
+        tr("Archive files and folders"),
+        tr(
+            "Gives it a tool that moves a file or a folder of a channel's repository into the server's archive, for the people who may change that channel.",
+        ),
+        crate::agent_access::archiving_switch(store, id),
+    );
     let foreground = right(
         tr("Foreground commands"),
         tr(
@@ -690,7 +697,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (subagents) (foreground) (session) (context) (idle) }
+                ul(class="divide-y divide-border text-sm") { (updates) (subagents) (archiving) (foreground) (session) (context) (idle) }
             }
             div {
                 span(class="label") { (tr("Wake-ups")) }

@@ -12,6 +12,7 @@ mod agents;
 mod announce;
 mod approvals;
 mod archive;
+mod archiving;
 mod auth;
 mod backups;
 mod bash_gate;
@@ -46,6 +47,7 @@ mod internal_words;
 mod jobs;
 mod joined;
 mod keeper;
+mod kept_folder;
 mod languages;
 mod layout;
 mod live;
@@ -341,6 +343,7 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}", get(pulls::view).patch(pulls::edit))
         .route("/pulls/{id}/reviews", post(pulls::review))
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
+        .route("/archive-folder", get(archiving::view).put(archiving::edit))
         .route("/transcription", get(transcribe::view).put(transcribe::edit))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/conduct", get(conduct::view).put(conduct::edit).delete(conduct::reset_to_default))
@@ -377,6 +380,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
+        .route("/agents/{id}/archiving", get(archiving::view_agent).put(archiving::edit_agent))
         .route("/agents/{id}/server", get(server_read::view).put(server_read::edit))
         .route("/agents/{id}/memory", get(memory::api::list).delete(memory::api::erase_all))
         .route("/agents/{id}/memory/core", get(memory::api::core))
@@ -420,6 +424,7 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/move", post(folders::move_entry))
         .route("/channels/{id}/icon", put(folders::set_icon))
         .route("/channels/{id}/entry", delete(folders::delete_entry))
+        .route("/channels/{id}/entry/archive", post(folders::archive_entry))
         .route(
             "/channels/{id}/raw",
             get(folders::raw).post(folders::upload_raw).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)),

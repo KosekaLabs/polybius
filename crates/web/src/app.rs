@@ -419,6 +419,7 @@ pub fn App() -> View {
     close_on_escape(store);
     swipe_for_sidebar(store);
     crate::version::watch(store);
+    crate::stillness::watch();
     crate::live::report_viewing(store);
     crate::reads::catch_up(store);
     let thread_open = create_selector(move || {

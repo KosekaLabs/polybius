@@ -1006,6 +1006,10 @@ pub struct Space {
     /// repositories are given to it, listed and read. Off, it reads every channel, whoever asks.
     #[serde(default)]
     pub agent_reads_own_channels: bool,
+    /// Whether the server has an archive (an admin chose its folder): the Repo pane then offers to archive files and
+    /// folders.
+    #[serde(default)]
+    pub archive: bool,
 }
 
 fn main_branch() -> String {
@@ -1076,17 +1080,17 @@ pub struct RecoveryInfo {
 }
 
 /// What `POST /api/users` takes to create an account with an invite: the account, and how the commits made for the
-/// person are made (see `CommitSettings`), with the language of their interface if they chose one. What is not said
-/// takes its default.
+/// person are made (see `CommitSettings`: the name and the address they carry are required), with the language of
+/// their interface if they chose one. What else is not said takes its default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignUp {
     pub invite: String,
     pub username: String,
     pub display_name: String,
-    /// The name on the commits made for the person (empty: the name shown, as `CommitSettings::suggested_name`).
+    /// The name on the commits made for the person (required: an empty one is refused).
     #[serde(default)]
     pub commit_name: String,
-    /// The address on them (empty: the one Polybius gives them, as `CommitSettings::suggested_email`).
+    /// The address on them (required, though it need not receive mail: an empty one is refused).
     #[serde(default)]
     pub commit_email: String,
     /// Whether Polybius signs them (on unless said).
@@ -2575,6 +2579,29 @@ pub struct EditBackups {
     pub folder: Option<String>,
     #[serde(default)]
     pub keep: Option<i64>,
+}
+
+/// Where the archive is (`GET` and `PUT /api/archive-folder`, admins only): the folder of Polybius's own that files and
+/// folders taken out of a channel's repository are kept in (none: no archive, and nothing can be archived).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveFolder {
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+/// What `POST /api/channels/{id}/entry/archive?path=` answers: the path taken out of the repository, and where it is
+/// kept in the archive, on the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Archived {
+    pub path: String,
+    pub kept: String,
+}
+
+/// Whether an agent may archive files and folders of the channels its asker may change (`GET` and `PUT
+/// /api/agents/{id}/archiving`, the heads; off until a head turns it on): its `archive` tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentArchiving {
+    pub on: bool,
 }
 
 /// One of the build folders Polybius cleans (only those it builds in itself, each a Cargo target folder): its name (the

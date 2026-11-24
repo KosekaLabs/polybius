@@ -766,6 +766,82 @@ pub async fn delete_entry(
     .await
 }
 
+/// `POST /api/channels/{id}/entry/archive?path=`: archives a file or a folder (see `archive_path`).
+pub async fn archive_entry(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<Json<polybius_protocol::Archived>> {
+    to_completion(async move {
+        let (channel, repo) = files_of(&state, id, &me).await?;
+        let kept = archive_path(&state, &channel, &repo, &query.path, &me, None).await?;
+        Ok(Json(polybius_protocol::Archived { path: clean_path(&query.path)?, kept: kept.to_string_lossy().into_owned() }))
+    })
+    .await
+}
+
+/// Archives a file or a folder of `channel`'s repository, `repo`: copies it as the main branch holds it into the
+/// archive (`archiving`), then takes it out of the branch in a commit by `who` (an agent says for whom, `for_whom`, in
+/// the commit's message), and says so in the channel's log. Answers where it is kept. Nothing is taken out unless the
+/// copy is whole; a copy whose path could not be taken out is dropped.
+pub async fn archive_path(
+    state: &AppState,
+    channel: &Channel,
+    repo: &FsPath,
+    raw: &str,
+    who: &User,
+    for_whom: Option<&User>,
+) -> ApiResult<PathBuf> {
+    let path = clean_path(raw)?;
+    let empty = state.git.write_blob(repo, Vec::new()).await?;
+    let _lock = locked(state, channel.id).await?;
+    flush_drafts(state, channel.id, repo).await?;
+    let (branch, tip) = main_branch(&state.git, repo).await?;
+    let all = items(&state.git, repo, tip.as_deref()).await?;
+    let not_found = || ApiError::NotFound(words("{path} does not exist.").with("path", raw));
+    let (Some(found), Some(tip)) = (all.get(&path), tip.as_deref()) else { return Err(not_found()) };
+    let under = format!("{path}/");
+    let removed: Vec<&String> = if found.kind == "tree" {
+        all.iter().filter(|(p, i)| p.starts_with(&under) && i.kind != "tree").map(|(p, _)| p).collect()
+    } else {
+        all.get_key_value(&path).map(|(p, _)| p).into_iter().collect()
+    };
+    // (What git keeps of a submodule is only a commit's id: there is no file to copy.)
+    let files: Vec<&String> = removed.iter().copied().filter(|p| all.get(*p).is_some_and(|i| i.kind == "blob")).collect();
+    let copy = crate::archiving::copy(state, channel, repo, tip, &files).await?;
+    let keeps = keeps_needed(&all, &removed, &[], Some(&path));
+    let added: Vec<(String, String, &String)> = keeps.iter().map(|k| ("100644".to_owned(), empty.clone(), k)).collect();
+    let author = for_whom.unwrap_or(who);
+    let identity = Identity::of(author, &state.public_origin);
+    let message = match for_whom {
+        Some(asker) => format!("Archive {path}\n\nArchived by {} for {}.", who.display_name, asker.display_name),
+        None => format!("Archive {path}"),
+    };
+    let committed = commit_change(&state.git, repo, &branch, Some(tip), &removed, &added, &message, &identity).await;
+    let commit = match committed {
+        Ok(commit) => commit,
+        Err(e) => {
+            copy.drop_it().await;
+            return Err(e);
+        }
+    };
+    let kept = copy.done(channel, &path, tip, &commit, who, for_whom).await?;
+    follow_icons(repo, &path, None).await;
+    // (The notes' order lets it go by itself: see `notes_order`.)
+    changed(state, channel, &path, false);
+    let by = match for_whom {
+        Some(asker) => format!("{} for {}", who.display_name, asker.display_name),
+        None => who.display_name.clone(),
+    };
+    let short = &commit[..commit.len().min(8)];
+    let text = format!("**Archived `{path}`**\n\nTaken out of the repository in {short}, kept in the archive at `{}`.", kept.display());
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::NOTE, &by, text);
+    crate::logbook::write(state, &crate::logbook::Book::Channel(channel.clone()), entry).await;
+    tracing::info!("{by} archived {path} of channel {} into {}", channel.id, kept.display());
+    Ok(kept)
+}
+
 /// `GET /api/channels/{id}/raw?path=&download=`: a file as committed. Images show in the page and PDFs in the
 /// browser's own viewer; anything else (or anything asked with `download`) downloads, so no stored page runs on our
 /// origin.
@@ -1110,5 +1186,111 @@ mod tests {
         // a/b deleted itself: a, left empty, keeps one.
         let moved = "elsewhere.md".to_owned();
         assert_eq!(keeps_needed(&all, &[&one, &two], &[&moved], Some("a/b")), vec!["a/.keep".to_owned()]);
+    }
+
+    /// The files of `repo`'s main branch, by path, with their text.
+    async fn files_in(state: &AppState, repo: &FsPath) -> BTreeMap<String, String> {
+        let (_, tip) = main_branch(&state.git, repo).await.unwrap();
+        let mut found = BTreeMap::new();
+        for (path, item) in items(&state.git, repo, tip.as_deref()).await.unwrap() {
+            if item.kind == "blob" {
+                let ran = state.git.run(repo, &["cat-file", "blob", &item.object], None, 1 << 20).await.unwrap();
+                found.insert(path, ran.text());
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_path_archived_is_kept_whole_outside_then_taken_out_of_the_repository() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("archive-path").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        crate::repos::establish(&state, general.id).await.unwrap();
+        let repo = state.git.path_of(general.id);
+        // Four files, one of them in a folder inside another.
+        let seeded = [
+            (".polybius/Old plan.md", "the old plan"),
+            ("drafts/a.txt", "a"),
+            ("drafts/deep/b.txt", "b"),
+            ("keep.md", "stays"),
+        ];
+        let mut added = Vec::new();
+        let paths: Vec<String> = seeded.iter().map(|(p, _)| (*p).to_owned()).collect();
+        for ((_, text), path) in seeded.iter().zip(&paths) {
+            let blob = state.git.write_blob(&repo, text.as_bytes().to_vec()).await.unwrap();
+            added.push(("100644".to_owned(), blob, path));
+        }
+        let (branch, tip) = main_branch(&state.git, &repo).await.unwrap();
+        let identity = Identity::of(ada, &state.public_origin);
+        commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, "Seed", &identity).await.unwrap();
+
+        // No archive yet: refused, nothing taken out.
+        let refused = archive_path(&state, &general, &repo, "drafts", bo, None).await.unwrap_err();
+        assert!(matches!(refused, ApiError::BadRequest(_)), "{refused:?}");
+        assert_eq!(files_in(&state, &repo).await.len(), 4);
+
+        // The archive's folder must be Polybius's own: a full path, empty at first.
+        let archive = std::env::temp_dir().join(format!("polybius-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&archive);
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("someone's.txt"), "not ours").unwrap();
+        assert!(crate::archiving::set(&state, &archive.to_string_lossy()).await.is_err());
+        assert!(crate::archiving::set(&state, "relative/archive").await.is_err());
+        assert!(crate::archiving::set(&state, &data.join("inside").to_string_lossy()).await.is_err());
+        std::fs::remove_file(archive.join("someone's.txt")).unwrap();
+        let chosen = crate::archiving::set(&state, &archive.to_string_lossy()).await.unwrap().unwrap();
+        assert!(crate::space::shown(&state).await.unwrap().archive);
+
+        // A folder archived: copied whole, with what it was beside it, then gone from the branch, the rest kept.
+        let kept = archive_path(&state, &general, &repo, "drafts/", bo, None).await.unwrap();
+        assert!(kept.starts_with(chosen.join(state.layout.workspace()).join("general")), "{}", kept.display());
+        assert_eq!(std::fs::read_to_string(kept.join("drafts/a.txt")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(kept.join("drafts/deep/b.txt")).unwrap(), "b");
+        let about: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(kept.with_extension("json")).unwrap()).unwrap();
+        assert_eq!((about["path"].as_str(), about["by"].as_str()), (Some("drafts"), Some("bo")));
+        let left: Vec<String> = files_in(&state, &repo).await.into_keys().collect();
+        assert_eq!(left, [".polybius/Old plan.md", "keep.md"]);
+        let said = state.git.run(&repo, &["log", "-1", "--format=%an|%s"], None, 4096).await.unwrap().text();
+        assert_eq!(said.trim(), "Bo|Archive drafts");
+        // (Nothing half made is left beside it.)
+        let beside: Vec<String> = std::fs::read_dir(kept.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(beside.is_empty(), "{beside:?}");
+
+        // What is not there any more is not found.
+        assert!(matches!(archive_path(&state, &general, &repo, "drafts", bo, None).await, Err(ApiError::NotFound(_))));
+
+        // The agent's tool: only once a head lets it, and only for someone who may change the channel.
+        let call = |asker: usize, args: serde_json::Value| {
+            let state = state.clone();
+            let caller = crate::agent_tools::tests::caller(&users, asker);
+            async move {
+                crate::agent_tools::call(&state, &caller, &crate::agent_tools::Calls::default(), "archive", &args).await
+            }
+        };
+        let note = serde_json::json!({ "channel": "#general", "path": ".polybius/Old plan.md" });
+        assert!(call(1, note.clone()).await.unwrap_err().contains("heads have not let you"));
+        crate::db::set_setting(&state.db, &format!("agent_archiving_{}", claude.id), Some("1")).await.unwrap();
+        assert!(crate::archiving::agent_may(&state, claude.id).await);
+        assert!(!crate::access::may_change_channel(cy, &general));
+        assert!(call(2, note.clone()).await.unwrap_err().contains("may not change #general"));
+        let done = call(1, note).await.unwrap();
+        assert_eq!(done["archived"], ".polybius/Old plan.md");
+        let kept = PathBuf::from(done["kept"].as_str().unwrap());
+        assert_eq!(std::fs::read_to_string(kept.join(".polybius/Old plan.md")).unwrap(), "the old plan");
+        let said = state.git.run(&repo, &["log", "-1", "--format=%an|%B"], None, 4096).await.unwrap().text();
+        assert_eq!(said.trim(), "Bo|Archive .polybius/Old plan.md\n\nArchived by Claude for Bo.");
+        let left: Vec<String> = files_in(&state, &repo).await.into_keys().collect();
+        assert_eq!(left, ["keep.md"]);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&archive);
     }
 }

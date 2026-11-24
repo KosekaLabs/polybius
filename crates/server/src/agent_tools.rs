@@ -579,6 +579,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "version" => version(state, caller).await,
         "logs" => logs(state, caller, arguments).await,
         "log" => log(state, caller, arguments).await,
+        "archive" => archive(state, caller, arguments).await,
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
@@ -1020,6 +1021,37 @@ async fn log(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, S
     let at = format!("{} UTC", crate::db::utc(entry.at));
     crate::logbook::write(state, &crate::logbook::Book::Channel(channel.clone()), entry).await;
     Ok(json!({ "written": true, "log": format!("#{}", channel.name), "at": at }))
+}
+
+/// `archive`: takes a file or a folder out of a channel's repository into the archive (see `folders::archive_path`),
+/// when the heads let the agent archive, for someone who may change that channel.
+async fn archive(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
+    let agent = as_now(state, &caller.agent).await?;
+    let asker = as_now(state, &caller.asker).await?;
+    if !crate::archiving::agent_may(state, agent.id).await {
+        return Err("The heads have not let you archive (Settings, Agents, your Rights): ask one of them.".into());
+    }
+    let Some(place) = args["channel"].as_str().map(str::trim).filter(|c| !c.is_empty()) else {
+        return Err("Say whose repository (`channel`, `#name`).".into());
+    };
+    let channel = match target(state, place).await? {
+        Target::Channel(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => channel,
+        _ => return Err("Only a channel's repository has files to archive (`#name`).".into()),
+    };
+    if !crate::access::may_change_channel(&asker, &channel) {
+        let (name, channel) = (&asker.display_name, &channel.name);
+        return Err(format!("{name} may not change #{channel}, so you cannot archive in it for them."));
+    }
+    let Some(path) = args["path"].as_str().filter(|p| !p.trim().is_empty()) else {
+        return Err("Say what to archive (`path`, in the repository: `old/notes.md`, `drafts`).".into());
+    };
+    state.git.available().map_err(failed)?;
+    let repo = state.git.path_of(channel.id);
+    if !repo.exists() {
+        return Err(format!("#{} has no repository yet.", channel.name));
+    }
+    let kept = crate::folders::archive_path(state, &channel, &repo, path, &agent, Some(&asker)).await.map_err(failed)?;
+    Ok(json!({ "archived": path.trim().trim_matches('/'), "channel": format!("#{}", channel.name), "kept": kept.to_string_lossy() }))
 }
 
 /// Which version of Polybius runs: with what is not in it yet and how updates go, for an agent that may update or
@@ -1679,6 +1711,23 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "archive",
+            "description": "Takes a file or a folder out of a channel's repository and keeps it in the server's \
+                archive, outside the workspace, when the heads let you archive and the person you work for may change \
+                that channel: it is copied as the channel's main branch holds it (commit what you changed first), then \
+                removed in a commit, and the channel's log says where it is kept. For what is done with but worth \
+                keeping (old notes, a folder replaced); delete what is not. Your copy follows once your work comes in.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "The channel, `#name`." },
+                    "path": { "type": "string", "description": "The file or folder, as a path in the repository \
+                        (`.polybius/Old plan.md`, `drafts`)." },
+                },
+                "required": ["channel", "path"],
+            },
+        },
+        {
             "name": "seen",
             "description": "Who has read a message, in a conversation you may read (as with `read`): each of its parties \
                 whose read mark there is at or past it, with when their mark last moved, and those who have not read it \
@@ -2239,6 +2288,7 @@ pub(crate) mod tests {
                 "version",
                 "logs",
                 "log",
+                "archive",
                 "seen",
                 "downloads",
                 "presence",

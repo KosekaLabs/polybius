@@ -44,7 +44,14 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
     let default_branch = crate::repos::default_branch(db).await;
     let agent_reads_own_channels = agent_reads_own(db).await;
-    Ok(Space { name, icon, default_branch, agent_reads_own_channels })
+    Ok(Space { name, icon, default_branch, agent_reads_own_channels, archive: false })
+}
+
+/// The workspace as its people are shown it: with whether the server has an archive.
+pub async fn shown(state: &AppState) -> ApiResult<Space> {
+    let mut space = space(&state.db).await?;
+    space.archive = crate::archiving::folder(state).await?.is_some();
+    Ok(space)
 }
 
 /// The setting that says whether the agent reads only the channels of the person asking (`1`) or every channel (`0`).
@@ -57,8 +64,8 @@ pub async fn agent_reads_own(db: &Db) -> bool {
 }
 
 /// Tells everyone the space changed, and returns it.
-async fn updated(state: &AppState) -> ApiResult<Space> {
-    let space = space(&state.db).await?;
+pub async fn updated(state: &AppState) -> ApiResult<Space> {
+    let space = shown(state).await?;
     state.live.send_all(Event::SpaceUpdated(space.clone()));
     Ok(space)
 }

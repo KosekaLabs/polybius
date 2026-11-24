@@ -1014,6 +1014,12 @@
 	animation-name: pbx-breathe-b;
 }
 
+/* Nothing typed or touched for a while (`stillness.rs`): the caret stops breathing, shown whole, so the page under the
+   glass has nothing left to draw. */
+html[data-caret-rests] .pbx-caret[data-shown] {
+	animation: none;
+}
+
 .pbx-caret[data-shown][data-typing] {
 	animation: none;
 }

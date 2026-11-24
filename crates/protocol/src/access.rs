@@ -28,6 +28,7 @@
 //! | `updates.rs` `may_update`, view, apply, check, rollback; the agent's `update` tool | `Update` | admins, and those granted it (an agent: it and its asker) |
 //! | `updates.rs` `set_grant`, `cli.rs` `update allow/deny` | `GrantUpdate` | admins (the command line: the server's holder) |
 //! | `backups.rs` | `SetBackups` | admins |
+//! | `archiving.rs` the archive's folder | `SetArchive` | admins |
 //! | `builds.rs` | `CleanBuilds` | admins |
 //! | `address.rs` | `SetAddress` | admins |
 //! | `access.rs` admins list; `cli.rs` `admin` | `GrantAdmin` | admins (making or unmaking one: root on the server alone, `sudo polybius admin grant`) |
@@ -51,7 +52,7 @@
 //! | `providers.rs` the list, adding, changing or removing the workspace's own providers, listing a provider's models | `ManageProviders` | heads |
 //! | `archive.rs` list, unarchive | `SeeArchived`, `UnarchiveChannel` | heads |
 //! | `archive.rs` delete | `DeleteChannel` | heads |
-//! | `parties.rs` an agent's name and picture; `agents.rs` view, edit; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
+//! | `parties.rs` an agent's name and picture; `agents.rs` view, edit, archiving; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
 //! | `jobs.rs` stop, work, stop an agent; `running.rs` view, stop | `StopAgentWork` | heads |
 //! | `approvals.rs` decide (instructions, held commits, requests for heads), `post`, `hold_commits`; `work.rs` the prompt | `DecideForHeads` | heads |
 //! | `profiles.rs`; `agent_tools.rs` channels and `read`; `work.rs` copies and the asker's channels; `archive.rs` archived reading; `drafting.rs`; `work/unmerged.rs`; `agent_access.rs` mounts; `approvals.rs` decide outside one's channels; `updates.rs` the announcing channel | `ReachEveryChannel` | heads |
@@ -169,6 +170,7 @@ pub enum Act {
     Update,
     GrantUpdate,
     SetBackups,
+    SetArchive,
     CleanBuilds,
     SetAddress,
     GrantAdmin,
@@ -215,6 +217,7 @@ impl Act {
             | Update
             | GrantUpdate
             | SetBackups
+            | SetArchive
             | CleanBuilds
             | SetAddress
             | GrantAdmin
@@ -243,6 +246,7 @@ impl Act {
             Update => words("update Polybius"),
             GrantUpdate => words("let someone update Polybius"),
             SetBackups => words("see and set the backups"),
+            SetArchive => words("see and set where the archive is"),
             CleanBuilds => words("see and clean the build folders"),
             SetAddress => words("change Polybius's address"),
             GrantAdmin => words("see who is an admin"),
@@ -378,12 +382,13 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 17] = [
+    const INSTALLATION: [Act; 18] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
         Act::GrantUpdate,
         Act::SetBackups,
+        Act::SetArchive,
         Act::CleanBuilds,
         Act::SetAddress,
         Act::GrantAdmin,

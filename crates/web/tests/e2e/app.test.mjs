@@ -364,8 +364,9 @@ async function person(invite, alone = false, speaks = false) {
 // An account made on `page` (opened on an invite) with its passkey.
 async function signUp(page, name, username) {
 	await page.until(`!!document.querySelector('input[autocomplete="username"]')`, "the sign-up form")
-	for (const [field, value] of [["name", name], ["username", username]]) {
-		await page.eval(`(() => { const input = document.querySelector('input[autocomplete="${field}"]');
+	// (The name on commits follows the name shown; the address on them is asked for.)
+	for (const [field, value] of [['[autocomplete="name"]', name], ['[autocomplete="username"]', username], ['[name="commit-email"]', `${username}@example.com`]]) {
+		await page.eval(`(() => { const input = document.querySelector('input${field}');
 			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
 			input.dispatchEvent(new Event("input", {bubbles: true})) })()`)
 	}

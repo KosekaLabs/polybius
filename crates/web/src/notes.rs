@@ -331,6 +331,7 @@ enum RowAction {
     Download,
     Rename,
     Icon,
+    Archive,
     Delete,
     MoveInto(String),
 }
@@ -645,6 +646,33 @@ pub fn Folder() -> View {
             }
         });
     };
+    // Archived: copied into the server's archive, then taken out of the repository (its history keeps it too).
+    let archive = move |path: String| {
+        let Some(channel_id) = current.get() else { return };
+        if busy_with(&path) {
+            store.notice.set(Some(tr("The note open is still saving. Try again in a moment.").into()));
+            return;
+        }
+        if !confirm(&trf("Archive {path}? It leaves the repository and is kept in the server's archive.", &[("path", &path)])) {
+            return;
+        }
+        spawn_local(async move {
+            let url = format!("/api/channels/{channel_id}/entry/archive?path={}", markdown::encode(&path));
+            match api::post::<polybius_protocol::Archived>(&url, &()).await {
+                Ok(_) => {
+                    if store.open_path.get_clone().as_deref().is_some_and(|open| within(open, &path)) {
+                        store.open_path.set(None);
+                    }
+                    if opened.is_alive() {
+                        opened.update(|o| o.retain(|p| !within(p, &path)));
+                    }
+                    store.notice.set(Some(trf("{path} is archived.", &[("path", &path)]).into()));
+                    load_tree(store, channel_id);
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
 
     let visible = move || {
         let open = opened.get_clone();
@@ -881,7 +909,8 @@ pub fn Folder() -> View {
             }
         }
     };
-    // The ⋯ menu of the row it was opened from: download, rename, change the icon, delete, or move into another folder.
+    // The ⋯ menu of the row it was opened from: download, rename, change the icon, archive, delete, or move into another
+    // folder.
     let row_menu = move || {
         let Some((path, anchor)) = menu_for.get_clone() else { return view! {} };
         let everything = show_all.get_untracked();
@@ -900,6 +929,10 @@ pub fn Folder() -> View {
             Choice::new(RowAction::Icon, tr("Change the icon")).with_icon("palette"),
             Choice::new(RowAction::Delete, tr("Delete")).with_icon("trash-bin-minimalistic"),
         ];
+        // (Only once the server has an archive.)
+        if store.space.with_untracked(|space| space.archive) {
+            choices.insert(3, Choice::new(RowAction::Archive, tr("Archive")).with_icon("archive"));
+        }
         let top = base();
         let places = std::iter::once(top.clone()).chain(folders).filter(|folder| can_move_into(&path, folder));
         choices.extend(places.map(|folder| {
@@ -915,6 +948,7 @@ pub fn Folder() -> View {
             RowAction::Rename => rename(path.clone()),
             RowAction::Icon => choose_icon(path.clone()),
             RowAction::Delete => delete(path.clone()),
+            RowAction::Archive => archive(path.clone()),
             RowAction::MoveInto(folder) => move_into(path.clone(), folder),
         };
         crate::menu::anchored(anchor, tr("Actions on the file"), choices, 0, pick, move || menu_for.set(None))
