@@ -18,7 +18,7 @@
 import assert from "node:assert/strict"
 import {spawn, execFileSync} from "node:child_process"
 import {existsSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
-import {tmpdir} from "node:os"
+import {tmpdir, networkInterfaces} from "node:os"
 import {join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
 import net from "node:net"
@@ -672,8 +672,14 @@ async function steps(page) {
 			await bo.click('.call-ring button[aria-label="Answer with the camera on"]')
 			await bo.until(`!document.querySelector(".call-ring") && document.querySelectorAll(".call-panel .call-tile").length === 2`, "the call, on Bo's page")
 			await page.until(`document.querySelectorAll(".call-panel .call-tile").length === 2`, "Bo in the call, on Ada's page")
-			await page.until(receives, "Bo's sound and picture, on Ada's page")
-			await bo.until(receives, "Ada's sound and picture, on Bo's page")
+			// (WebRTC never goes through the loopback alone: in a container with no other network, as an update's test
+			// once ran, the pages find no way to each other, and the rest of the call is tried without their sound.)
+			if (Object.values(networkInterfaces()).flat().some((i) => !i.internal)) {
+				await page.until(receives, "Bo's sound and picture, on Ada's page")
+				await bo.until(receives, "Ada's sound and picture, on Bo's page")
+			} else {
+				console.log("  (no network but the loopback: the call's sound and pictures are not tried)")
+			}
 			// Bo turns his camera off: Ada sees his picture go.
 			await bo.click('.call-panel button[aria-label="Turn the camera off"]')
 			await page.until(`document.querySelector(".call-panel .call-tile:nth-child(2) video").classList.contains("off")`, "Bo's camera off, on Ada's page")
