@@ -10,11 +10,10 @@
 //! The view stays in the page while another shows (as the conversation stays under the settings), so the terminals go
 //! on, drawn and connected; the stats' live connection is open only while it shows.
 //!
-//! The server button sits in one's own element at the sidebar's foot, left of the gear, for whoever has the view. Where
-//! the page's live connection to the server stands is said to everyone under the workspace's name, at the sidebar's
-//! top: a small light and a word or two (`status_line`): connected, connecting, reconnecting, or offline when the device
-//! itself has no network. While it is down the view says so too, with the time of the last contact, and the stats and
-//! the terminals come back by themselves with it.
+//! The server button sits in one's own element at the sidebar's foot, left of the gear, for whoever has the view. While
+//! the page's live connection to the server is down the view says so, with the time of the last contact, and the stats
+//! and the terminals come back by themselves with it. (Nothing says the connection is up: the main area's connecting
+//! screen, with the mark, is the only sign that the page is still reaching the server.)
 
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
@@ -64,23 +63,6 @@ fn link(store: Store) -> Link {
     }
 }
 
-fn link_words(link: Link) -> &'static str {
-    match link {
-        Link::Up => tr("Connected"),
-        Link::Down => tr("Reconnecting…"),
-        Link::Connecting => tr("Connecting…"),
-        Link::Offline => tr("Offline"),
-    }
-}
-
-fn link_light(link: Link) -> &'static str {
-    match link {
-        Link::Up => "link-light",
-        Link::Down | Link::Connecting => "link-light waiting",
-        Link::Offline => "link-light down",
-    }
-}
-
 /// Keeps `device_online` as the browser says, listening once for the page's life.
 fn watch_device(store: Store) {
     thread_local!(static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -92,18 +74,6 @@ fn watch_device(store: Store) {
         let listener = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || store.device_online.set(up));
         let _ = window.add_event_listener_with_callback(kind, listener.as_ref().unchecked_ref());
         listener.forget();
-    }
-}
-
-/// Where the connection stands, under the workspace's name: a light, then a word or two. For everyone.
-pub fn status_line(store: Store) -> View {
-    watch_device(store);
-    let state = create_selector(move || link(store));
-    view! {
-        span(class="link-status", role="status", aria-live="polite") {
-            span(class=move || link_light(state.get()), aria-hidden="true")
-            span(class="truncate") { (move || link_words(state.get())) }
-        }
     }
 }
 
@@ -425,6 +395,7 @@ pub fn ServerView() -> View {
             }
         })
     };
+    watch_device(store);
     let state = create_selector(move || link(store));
     let height = create_signal(
         storage()
@@ -507,21 +478,5 @@ pub fn ServerView() -> View {
             }
             (down)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_connection_in_words() {
-        assert_eq!(link_words(Link::Up), "Connected");
-        assert_eq!(link_words(Link::Down), "Reconnecting…");
-        assert_eq!(link_words(Link::Offline), "Offline");
-        assert_eq!(link_light(Link::Up), "link-light");
-        assert_eq!(link_light(Link::Down), "link-light waiting");
-        assert_eq!(link_light(Link::Connecting), "link-light waiting");
-        assert_eq!(link_light(Link::Offline), "link-light down");
     }
 }
