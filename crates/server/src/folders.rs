@@ -1287,7 +1287,7 @@ mod tests {
         let said = state.git.run(&repo, &["log", "-1", "--format=%an|%B"], None, 4096).await.unwrap().text();
         assert_eq!(said.trim(), "Bo|Archive .polybius/Old plan.md\n\nArchived by Claude for Bo.");
         let left: Vec<String> = files_in(&state, &repo).await.into_keys().collect();
-        assert_eq!(left, [".gitignore", "keep.md"]);
+        assert_eq!(left, [".gitignore", ".polybius/.keep", "keep.md"]);
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
