@@ -627,7 +627,6 @@
 	"Conflicts: resolve them from the pull request once it is open, or merge the target into this branch with git.": "Conflits : résolvez-les depuis la pull request une fois ouverte, ou fusionnez la cible dans cette branche avec git.",
 	"Conflicts: resolve them here, or merge {into} into {from} on your machine, then push.": "Conflits : résolvez-les ici, ou fusionnez {into} dans {from} sur votre machine, puis poussez.",
 	"conflict|Change": "Changer",
-	"Connected": "Connecté",
 	"Connecting…": "Connexion…",
 	"Context window": "Fenêtre de contexte",
 	"Continue editing": "Continuer à modifier",

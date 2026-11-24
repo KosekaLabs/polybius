@@ -3779,8 +3779,8 @@
 
 	/* The switcher (workspaces.rs): the workspace's picture and name at the top of the sidebar, the same pill as one's
 	   own at its bottom (`.row-pill`, `.side-row`), search at its end where the gear is in one's own; it lights under the
-	   pointer and opens the menu of one's workspaces. The name a step above an entry's, and a step below a title, so
-	   the connection's line under it has room. */
+	   pointer and opens the menu of one's workspaces. The name alone beside the picture, as large as a title and centred
+	   on it: no chevron, no word of the connection. */
 	.workspace-switch {
 		color: rgb(var(--text));
 	}
@@ -3798,21 +3798,10 @@
 	.workspace-name {
 		min-width: 0;
 		color: rgb(var(--text));
-		font-size: 0.9375rem;
+		font-size: 1.125rem;
 		font-weight: 600;
-		letter-spacing: -0.01em;
+		letter-spacing: -0.025em;
 		line-height: 1.25;
-	}
-
-	.workspace-switch .link-status {
-		margin-top: 2px;
-	}
-
-	.workspace-chevron {
-		display: inline-grid;
-		flex: none;
-		place-items: center;
-		color: rgb(var(--muted));
 	}
 
 	/* Something unread in another workspace: the "new" marker on the switcher's picture, at its upper right. */
@@ -5368,44 +5357,6 @@
 		}
 	}
 
-	/* Where the page's connection to the server stands, under the workspace's name, for everyone: a light (green while
-	 * connected, amber and breathing while connecting or reconnecting, red while the device has no network) and a word
-	 * or two. A light that is not a dot on a button: a dot means something new, in Polybius. */
-	.link-status {
-		display: flex;
-		min-width: 0;
-		align-items: center;
-		gap: var(--space-1-3);
-		color: rgb(var(--muted));
-		font-size: 0.75rem;
-		font-weight: 450;
-		line-height: 1.2;
-	}
-
-	.link-light {
-		flex: none;
-		width: 0.4375rem;
-		height: 0.4375rem;
-		border-radius: 9999px;
-		background-color: var(--ready);
-		box-shadow: 0 0 0 2px color-mix(in srgb, var(--ready) 22%, transparent);
-		transition:
-			background-color var(--mid) var(--ease),
-			box-shadow var(--mid) var(--ease);
-	}
-
-	.link-light.waiting {
-		--link-wait: #d59a35;
-		background-color: var(--link-wait);
-		box-shadow: 0 0 0 2px color-mix(in srgb, var(--link-wait) 24%, transparent);
-		animation: blink 2s ease-in-out infinite;
-	}
-
-	.link-light.down {
-		background-color: rgb(var(--record));
-		box-shadow: 0 0 0 2px rgb(var(--record) / 0.22);
-	}
-
 	/* (The Server view's own "Reconnecting…" line, and a browser tab's.) */
 	.link-dot {
 		width: 0.5rem;
@@ -5423,7 +5374,6 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.link-light.waiting,
 		.link-dot.down {
 			animation: none;
 		}

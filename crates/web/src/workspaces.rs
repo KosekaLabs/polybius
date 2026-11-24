@@ -88,7 +88,9 @@ pub fn switcher(store: Store) -> View {
         )
     };
     // The same element as one's own at the sidebar's bottom (`chat::Sidebar`): a pill as tall, the picture in the same
-    // place and of the same size, the name a step smaller than a title, so the connection's line under it has room.
+    // place and of the same size, the name alone beside it, as large as a title and centred on it. Nothing else: no
+    // chevron (the pill itself opens the menu), and no word of the connection (the main area's connecting screen is the
+    // only sign of it).
     view! {
         (if offers.get() {
             view! {
@@ -105,23 +107,14 @@ pub fn switcher(store: Store) -> View {
                         (crate::ui::workspace_icon(store, "h-9 w-9", "h-5 w-5"))
                         (if unread_elsewhere.get() { view! { span(class="workspace-dot", aria-hidden="true") } } else { view! {} })
                     }
-                    span(class="min-w-0 flex-1 leading-tight") {
-                        span(class="flex min-w-0 items-center gap-1/2") {
-                            span(class="workspace-name truncate") { (name.get_clone()) }
-                            span(class="workspace-chevron") { (icon("alt-arrow-down", "h-3.5 w-3.5")) }
-                        }
-                        (crate::server::status_line(store))
-                    }
+                    span(class="workspace-name min-w-0 flex-1 truncate") { (name.get_clone()) }
                 }
             }
         } else {
             view! {
                 div(class="row-pill side-row has-action workspace-switch still") {
                     span(class="relative inline-flex flex-none") { (crate::ui::workspace_icon(store, "h-9 w-9", "h-5 w-5")) }
-                    span(class="min-w-0 flex-1 leading-tight") {
-                        h2(class="workspace-name truncate") { (name.get_clone()) }
-                        (crate::server::status_line(store))
-                    }
+                    h2(class="workspace-name min-w-0 flex-1 truncate") { (name.get_clone()) }
                 }
             }
         })
