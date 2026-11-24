@@ -649,9 +649,11 @@ async function steps(page) {
 		}
 	})
 
-	// A call in the direct conversation: Ada calls Bo with her camera on, his page rings, he answers with his; each page
+	// A call in the direct conversation: Ada calls Bo (one button: a call, never a "video call") and turns her camera on;
+	// his page rings, and on its card he chooses his camera on and his microphone off before answering; each page
 	// receives the other's sound and picture (straight between the pages, the server carrying only what they say to
-	// find each other); Bo turns his camera off and Ada sees it; Ada hangs up, and the call ends on both pages.
+	// find each other), Ada sees Bo's microphone off; Bo turns the call's sound off and on; Bo turns his camera off and
+	// Ada sees it; Ada hangs up, and the call ends on both pages.
 	await test(page, "a call: rung, answered, heard and seen both ways, hung up", async () => {
 		// (The other page's tile: its video, playing a stream with sound and picture.)
 		const receives = `(() => { const v = document.querySelector(".call-panel .call-tile:nth-child(2) video");
@@ -661,17 +663,27 @@ async function steps(page) {
 			await page.click('[data-e2e="bo"]')
 			await page.until(`!!document.querySelector('[data-e2e="bo"][aria-current="page"]')`, "the conversation with Bo")
 			await page.click('.main-head button[aria-label="Call"]')
-			await page.until(
-				`(() => { const r = [...document.querySelectorAll('[role="menuitem"]')].find((r) => r.textContent.includes("Video call"));
-					if (!r) return null; r.setAttribute("data-e2e", "video-call"); return true })()`,
-				"the call's menu"
-			)
-			await page.click('[data-e2e="video-call"]')
-			await page.until(`!!document.querySelector(".call-panel")`, "the call's panel, on Ada's page")
+			await page.until(`!!document.querySelector(".call-panel") && !document.querySelector('[role="menu"]')`, "the call's panel at once, on Ada's page")
+			await page.until(`!!document.querySelector('.call-panel button[aria-label="Turn the camera on"]')`, "her camera off at first")
+			await page.click('.call-panel button[aria-label="Turn the camera on"]')
+			await page.until(`!!document.querySelector('.call-panel button[aria-label="Turn the camera off"]')`, "her camera on")
 			await bo.until(`!!document.querySelector(".call-ring")`, "the call ringing, on Bo's page")
-			await bo.click('.call-ring button[aria-label="Answer with the camera on"]')
+			// (On the card: the microphone, the call's sound and the camera, chosen before answering.)
+			for (const label of ["Turn the microphone off", "Turn the call's sound off", "Turn the camera on"]) {
+				await bo.until(`!!document.querySelector(${JSON.stringify(`.call-ring button[aria-label="${label}"]`)})`, `"${label}" on the ringing card`)
+			}
+			await bo.click('.call-ring button[aria-label="Turn the camera on"]')
+			await bo.until(`!!document.querySelector('.call-ring button[aria-label="Turn the camera off"]')`, "his camera chosen on, on the card")
+			await bo.click('.call-ring button[aria-label="Turn the microphone off"]')
+			await bo.until(`!!document.querySelector('.call-ring button[aria-label="Turn the microphone on"]')`, "his microphone chosen off, on the card")
+			await bo.click('.call-ring button[aria-label="Answer"]')
 			await bo.until(`!document.querySelector(".call-ring") && document.querySelectorAll(".call-panel .call-tile").length === 2`, "the call, on Bo's page")
+			await bo.until(
+				`!!document.querySelector('.call-panel button[aria-label="Turn the microphone on"]') && !!document.querySelector('.call-panel button[aria-label="Turn the camera off"]')`,
+				"his choices kept in the call, on Bo's page"
+			)
 			await page.until(`document.querySelectorAll(".call-panel .call-tile").length === 2`, "Bo in the call, on Ada's page")
+			await page.until(`!!document.querySelector(".call-panel .call-tile:nth-child(2) .call-name .icon")`, "Bo's microphone off, on Ada's page")
 			// (WebRTC never goes through the loopback alone: in a container with no other network, as an update's test
 			// once ran, the pages find no way to each other, and the rest of the call is tried without their sound.)
 			if (Object.values(networkInterfaces()).flat().some((i) => !i.internal)) {
@@ -680,6 +692,13 @@ async function steps(page) {
 			} else {
 				console.log("  (no network but the loopback: the call's sound and pictures are not tried)")
 			}
+			// Bo turns the call's sound off, on his page alone, and on again.
+			const muted = `document.querySelector(".call-panel .call-tile:nth-child(2) video").muted`
+			assert.equal(await bo.eval(muted), false, "Ada heard on Bo's page")
+			await bo.click(`.call-panel button[aria-label="Turn the call's sound off"]`)
+			await bo.until(muted, "Ada's sound off, on Bo's page")
+			await bo.click(`.call-panel button[aria-label="Turn the call's sound on"]`)
+			await bo.until(`!${muted}`, "Ada's sound on again, on Bo's page")
 			// Bo turns his camera off: Ada sees his picture go.
 			await bo.click('.call-panel button[aria-label="Turn the camera off"]')
 			await page.until(`document.querySelector(".call-panel .call-tile:nth-child(2) video").classList.contains("off")`, "Bo's camera off, on Ada's page")

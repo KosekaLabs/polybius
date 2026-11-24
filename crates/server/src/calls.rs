@@ -50,7 +50,7 @@ pub enum Out {
     /// To one page: what another said to it.
     Relay { to: u64, channel_id: Id, from: u64, data: String },
     /// A call began: ring these people's devices, and stop ringing after `RING` (`serial` names the call).
-    Ring { channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id, video: bool },
+    Ring { channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id },
 }
 
 /// A conversation, as a call needs it.
@@ -101,7 +101,7 @@ impl Calls {
             Out::Changed { members: place.members.clone(), call },
         ];
         if !rung.is_empty() {
-            out.push(Out::Ring { channel_id: place.channel_id, serial, rung, caller: me, video });
+            out.push(Out::Ring { channel_id: place.channel_id, serial, rung, caller: me });
         }
         out
     }
@@ -256,8 +256,8 @@ pub async fn gone(state: &AppState, leg: u64) {
 /// Sends what a change asks.
 async fn send(state: &AppState, out: Vec<Out>) {
     for ring_out in tell(state, out) {
-        if let Out::Ring { channel_id, serial, rung, caller, video } = ring_out {
-            ring(state, channel_id, serial, rung, caller, video).await;
+        if let Out::Ring { channel_id, serial, rung, caller } = ring_out {
+            ring(state, channel_id, serial, rung, caller).await;
         }
     }
 }
@@ -282,16 +282,15 @@ fn tell(state: &AppState, out: Vec<Out>) -> Vec<Out> {
 }
 
 /// Rings `rung`'s devices through a notification (their pages ring by themselves), and stops ringing after `RING`.
-async fn ring(state: &AppState, channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id, video: bool) {
+async fn ring(state: &AppState, channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id) {
     let name = crate::auth::user_by_id(&state.db, caller).await.ok().flatten().map(|u| u.display_name).unwrap_or_default();
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
     let in_channel =
         channel.as_ref().filter(|c| c.kind == polybius_protocol::ChannelKind::Channel).map(|c| c.shown_name().to_owned());
-    let title = match (&in_channel, video) {
-        (Some(_), true) => polybius_protocol::words::words("{name} starts a video call in {channel}"),
-        (Some(_), false) => polybius_protocol::words::words("{name} starts a call in {channel}"),
-        (None, true) => polybius_protocol::words::words("{name} is video calling you"),
-        (None, false) => polybius_protocol::words::words("{name} is calling you"),
+    // (A call is a call, camera or not: each chooses theirs as they answer.)
+    let title = match &in_channel {
+        Some(_) => polybius_protocol::words::words("{name} starts a call in {channel}"),
+        None => polybius_protocol::words::words("{name} is calling you"),
     };
     let title = title.with("name", &name).with("channel", in_channel.as_deref().unwrap_or_default());
     crate::push::alert(state, rung, move |language| {

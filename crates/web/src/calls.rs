@@ -1,8 +1,10 @@
-//! Calls: a button in a conversation's header calls its people (a direct conversation's other person, or every person
-//! of a channel), with sound alone or the camera on, or joins the call under way there. Those called hear it ring on
-//! every page they have open, with a card to answer (with sound, or the camera on) or decline; their devices are told
-//! by a notification too (the server's `calls.rs`). In a call, a panel shows each page in it (its picture, or its
-//! person's when their camera is off), with buttons for the microphone, the camera, a larger view and hanging up.
+//! Calls: one button in a conversation's header calls its people (a direct conversation's other person, or every person
+//! of a channel), or joins the call under way there. A call is a call, never a "video call": each page chooses what it
+//! gives and takes. Those called hear it ring on every page they have open, with a card that floats above wherever they
+//! go: the microphone, the call's sound and the camera to choose before answering, and buttons to answer or decline;
+//! their devices are told by a notification too (the server's `calls.rs`). In a call, a panel shows each page in it
+//! (its picture, or its person's when their camera is off), with the same choices, the screen to share in the camera's
+//! stead, a larger view and hanging up.
 //!
 //! The browser's side (sound, camera, the connections between the pages) is `public/call/call.js`
 //! (`window.polybiusCall`); this side says what the person does over the live connection (`CallSignal`) and hands the
@@ -17,7 +19,6 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     i18n::{plural, tr, trf},
-    menu::Choice,
     store::Store,
     ui::{avatar, icon},
 };
@@ -31,6 +32,10 @@ pub struct InCall {
     pub leg: Option<u64>,
     pub audio: bool,
     pub video: bool,
+    /// The others' sound played here.
+    pub sound: bool,
+    /// The screen shared, in the camera's stead.
+    pub screen: bool,
     /// Shown over the whole window, rather than as a card.
     pub large: bool,
     /// When it began here (milliseconds).
@@ -64,9 +69,24 @@ fn legs_value(legs: &[u64]) -> JsValue {
     legs.into()
 }
 
-/// Calls the conversation's people (or joins its call), with the camera on or not: takes the microphone first. `answer`:
-/// joins only (a call one is rung for, which may have ended meanwhile).
-pub fn start(store: Store, channel_id: Id, video: bool, answer: bool) {
+/// What a page gives and takes in a call, as it joins: its microphone, the call's sound, its camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choices {
+    pub audio: bool,
+    pub sound: bool,
+    pub video: bool,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self { audio: true, sound: true, video: false }
+    }
+}
+
+/// Calls the conversation's people (or joins its call), as `choices` says: takes the microphone first (even off, to
+/// turn it on later). `answer`: joins only (a call one is rung for, which may have ended meanwhile).
+pub fn start(store: Store, channel_id: Id, choices: Choices, answer: bool) {
+    let Choices { audio, sound, video } = choices;
     if let Some(current) = store.in_call.get_untracked() {
         if current.channel_id == channel_id {
             return;
@@ -74,7 +94,16 @@ pub fn start(store: Store, channel_id: Id, video: bool, answer: bool) {
         hang_up(store);
     }
     listen(store);
-    store.in_call.set(Some(InCall { channel_id, leg: None, audio: true, video, large: false, since: js_sys::Date::now() }));
+    store.in_call.set(Some(InCall {
+        channel_id,
+        leg: None,
+        audio,
+        video,
+        sound,
+        screen: false,
+        large: false,
+        since: js_sys::Date::now(),
+    }));
     spawn_local(async move {
         let setup = crate::api::get::<serde_json::Value>("/api/calls/ice").await.unwrap_or_default();
         let setup = js_sys::JSON::parse(&setup.to_string()).unwrap_or(JsValue::NULL);
@@ -93,6 +122,8 @@ pub fn start(store: Store, channel_id: Id, video: bool, answer: bool) {
         match prepared {
             Ok(camera) => {
                 let video = camera.as_bool().unwrap_or(false);
+                let _ = run("setAudio", &[JsValue::from_bool(audio)]);
+                let _ = run("setSound", &[JsValue::from_bool(sound)]);
                 store.in_call.update(|c| {
                     if let Some(c) = c {
                         c.video = video;
@@ -123,24 +154,57 @@ fn decline(channel_id: Id) {
 fn set_audio(store: Store, on: bool) {
     let Some(current) = store.in_call.get_untracked() else { return };
     let _ = run("setAudio", &[JsValue::from_bool(on)]);
-    store.in_call.set(Some(InCall { audio: on, ..current }));
-    say(CallAction::Media { channel_id: current.channel_id, audio: on, video: current.video });
+    let now = InCall { audio: on, ..current };
+    store.in_call.set(Some(now));
+    say_media(now);
+}
+
+/// Plays the others' sound on this page, or not (theirs alone: the others are not told).
+fn set_sound(store: Store, on: bool) {
+    let Some(current) = store.in_call.get_untracked() else { return };
+    let _ = run("setSound", &[JsValue::from_bool(on)]);
+    store.in_call.set(Some(InCall { sound: on, ..current }));
+}
+
+/// Says what this page sends now: its picture is the camera's or the screen's.
+fn say_media(call: InCall) {
+    if call.leg.is_some() {
+        say(CallAction::Media { channel_id: call.channel_id, audio: call.audio, video: call.video || call.screen });
+    }
+}
+
+/// Runs one of the script's functions that resolves to whether it is on.
+async fn resolved(name: &str, on: bool) -> bool {
+    match run(name, &[JsValue::from_bool(on)]) {
+        Some(promise) => JsFuture::from(js_sys::Promise::from(promise)).await.ok().and_then(|v| v.as_bool()).unwrap_or(false),
+        None => false,
+    }
 }
 
 fn set_video(store: Store, on: bool) {
     let Some(current) = store.in_call.get_untracked() else { return };
     spawn_local(async move {
-        let done = match run("setVideo", &[JsValue::from_bool(on)]) {
-            Some(promise) => JsFuture::from(js_sys::Promise::from(promise)).await.ok().and_then(|v| v.as_bool()),
-            None => None,
-        };
-        let video = done.unwrap_or(false);
+        let video = resolved("setVideo", on).await;
         let Some(now) = store.in_call.get_untracked().filter(|c| c.channel_id == current.channel_id) else { return };
-        store.in_call.set(Some(InCall { video, ..now }));
-        say(CallAction::Media { channel_id: now.channel_id, audio: now.audio, video });
+        // (The camera on stops the screen's sharing.)
+        let now = InCall { video, screen: now.screen && !on, ..now };
+        store.in_call.set(Some(now));
+        say_media(now);
         if on && !video {
             store.notice.set(Some(tr("Polybius could not use your camera.").into()));
         }
+    });
+}
+
+/// Shares the screen in the camera's stead (the camera turned off), or stops.
+fn set_screen(store: Store, on: bool) {
+    let Some(current) = store.in_call.get_untracked() else { return };
+    spawn_local(async move {
+        let screen = resolved("setScreen", on).await;
+        let Some(now) = store.in_call.get_untracked().filter(|c| c.channel_id == current.channel_id) else { return };
+        let now = InCall { screen, video: now.video && !screen, ..now };
+        store.in_call.set(Some(now));
+        say_media(now);
     });
 }
 
@@ -181,9 +245,14 @@ pub fn ended(store: Store, channel_id: Id) {
 pub fn joined(store: Store, channel_id: Id, leg: u64, others: &[u64]) {
     match store.in_call.get_untracked() {
         Some(current) if current.channel_id == channel_id => {
-            store.in_call.set(Some(InCall { leg: Some(leg), ..current }));
+            let current = InCall { leg: Some(leg), ..current };
+            store.in_call.set(Some(current));
             #[allow(clippy::cast_precision_loss)]
             let _ = run("joined", &[JsValue::from_f64(leg as f64), legs_value(others)]);
+            // (It joins with its microphone on, as the server counts it: told when it is off, or a screen shared.)
+            if !current.audio || current.screen {
+                say_media(current);
+            }
         }
         // (It hung up meanwhile.)
         _ => say(CallAction::Leave { channel_id }),
@@ -234,9 +303,17 @@ fn listen(store: Store) {
     let on_fail = Closure::<dyn FnMut(String)>::new(|reason: String| {
         web_sys::console::warn_1(&JsValue::from_str(&format!("call: {reason}")));
     });
-    let _ = run("listen", &[on_send.as_ref().clone(), on_fail.as_ref().clone()]);
+    // (The screen's sharing stopped from the browser's own bar.)
+    let on_screen_end = Closure::<dyn FnMut(bool)>::new(move |camera: bool| {
+        let Some(current) = store.in_call.get_untracked() else { return };
+        let now = InCall { screen: false, video: camera, ..current };
+        store.in_call.set(Some(now));
+        say_media(now);
+    });
+    let _ = run("listen", &[on_send.as_ref().clone(), on_fail.as_ref().clone(), on_screen_end.as_ref().clone()]);
     on_send.forget(); // lives as long as the page
     on_fail.forget();
+    on_screen_end.forget();
 }
 
 /// What a call is said to be: its conversation's name, for a channel; the person, for a direct one.
@@ -244,33 +321,12 @@ fn call_title(store: Store, channel_id: Id) -> String {
     store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default()
 }
 
-/// The button in a conversation's header that calls its people, or joins the call under way there: a menu offers the
-/// call with sound alone or with the camera on. While this page is in the call, it brings its panel back.
+/// The button in a conversation's header that calls its people, or joins the call under way there (the microphone and
+/// the call's sound on, the camera off: each turned on or off in the call). While this page is in the call, it brings
+/// its panel back.
 pub fn header_button(store: Store, channel_id: Id, kind: ChannelKind) -> View {
-    let open = create_signal(None::<web_sys::Element>);
     let running = create_selector(move || store.calls.with(|calls| calls.get(&channel_id).map(|c| c.legs.len())));
     let mine = create_selector(move || store.in_call.with(|c| c.is_some_and(|c| c.channel_id == channel_id)));
-    let list = move || {
-        open.get_clone().map_or_else(
-            || view! {},
-            |button| {
-                let joining = running.get_untracked().is_some();
-                let choices = vec![
-                    Choice::new(false, if joining { tr("Join with sound") } else { tr("Call") }).with_icon("phone"),
-                    Choice::new(true, if joining { tr("Join with the camera on") } else { tr("Video call") })
-                        .with_icon("videocamera"),
-                ];
-                crate::menu::anchored(
-                    button,
-                    tr("Call"),
-                    choices,
-                    0,
-                    move |video| start(store, channel_id, video, false),
-                    move || open.set(None),
-                )
-            },
-        )
-    };
     let label = move || match (mine.get(), running.get(), kind) {
         (true, _, _) => tr("Show the call").to_owned(),
         (false, Some(_), _) => tr("Join the call").to_owned(),
@@ -283,10 +339,9 @@ pub fn header_button(store: Store, channel_id: Id, kind: ChannelKind) -> View {
             class=move || {
                 if mine.get() || running.get().is_some() { "btn btn-icon btn-primary h-10 w-10" } else { "btn btn-icon btn-glass h-10 w-10" }
             },
-            aria-haspopup="menu",
             aria-label=label,
             title=label,
-            on:click=move |e: web_sys::MouseEvent| {
+            on:click=move |_| {
                 if mine.get_untracked() {
                     store.in_call.update(|c| {
                         if let Some(c) = c {
@@ -295,14 +350,67 @@ pub fn header_button(store: Store, channel_id: Id, kind: ChannelKind) -> View {
                     });
                     return;
                 }
-                let Some(button) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
-                open.set(Some(button));
+                start(store, channel_id, Choices::default(), false);
             },
         ) {
             (move || if running.get().is_some() && !mine.get() { icon("phone-calling", "h-5 w-5") } else { icon("phone", "h-5 w-5") })
         }
-        (list)
     }
+}
+
+/// A button that turns something of a call on or off, saying what a click does (`label`); `alarming`: shown loud while
+/// off (the microphone, the call's sound), else muted.
+fn toggle(
+    on: bool,
+    alarming: bool,
+    label: &'static str,
+    icon_name: &'static str,
+    size: &'static str,
+    act: impl Fn() + 'static,
+) -> View {
+    let class = match (on, alarming) {
+        (true, _) => format!("btn btn-icon btn-glass {size}"),
+        (false, true) => format!("btn btn-icon btn-primary {size}"),
+        (false, false) => format!("btn btn-icon btn-glass text-muted {size}"),
+    };
+    let pressed = if on { "true" } else { "false" };
+    view! {
+        button(r#type="button", class=class, aria-label=label, aria-pressed=pressed, title=label, on:click=move |_| act()) {
+            (icon(icon_name, "h-5 w-5"))
+        }
+    }
+}
+
+/// The buttons that turn the microphone, the call's sound and the camera on or off: the ring's card and the call's panel
+/// show the same.
+fn toggles(choices: Choices, size: &'static str, set: impl Fn(Choices) + Copy + 'static) -> View {
+    let Choices { audio, sound, video } = choices;
+    View::from(vec![
+        toggle(
+            audio,
+            true,
+            if audio { tr("Turn the microphone off") } else { tr("Turn the microphone on") },
+            if audio { "microphone" } else { "microphone-off" },
+            size,
+            move || set(Choices { audio: !audio, ..choices }),
+        ),
+        toggle(
+            sound,
+            true,
+            if sound { tr("Turn the call's sound off") } else { tr("Turn the call's sound on") },
+            if sound { "volume-loud" } else { "volume-cross" },
+            size,
+            move || set(Choices { sound: !sound, ..choices }),
+        ),
+        toggle(
+            video,
+            false,
+            if video { tr("Turn the camera off") } else { tr("Turn the camera on") },
+            if video { "videocamera" } else { "videocamera-off" },
+            size,
+            move || set(Choices { video: !video, ..choices }),
+        ),
+    ])
 }
 
 /// One page in the call, as its tile shows it.
@@ -318,7 +426,7 @@ struct Tile {
 fn tile(store: Store, tile: Tile) -> View {
     let node = create_node_ref();
     let shown = create_selector(move || match tile.leg {
-        None => store.in_call.with(|c| c.map_or((true, false), |c| (c.audio, c.video))),
+        None => store.in_call.with(|c| c.map_or((true, false), |c| (c.audio, c.video || c.screen))),
         Some(leg) => store.calls.with(|calls| {
             calls.values().flat_map(|c| c.legs.iter()).find(|l| l.leg == leg).map_or((true, false), |l| (l.audio, l.video))
         }),
@@ -335,10 +443,12 @@ fn tile(store: Store, tile: Tile) -> View {
     });
     let name = store.user(tile.user_id).map(|u| u.display_name).unwrap_or_default();
     let name = if tile.leg.is_none() { tr("You").to_owned() } else { name };
-    let mirrored = if tile.leg.is_none() { "call-video mirrored" } else { "call-video" };
+    // (This page's own camera is shown as in a mirror; its screen shared, as it is.)
+    let screen = create_selector(move || store.in_call.with(|c| c.is_some_and(|c| c.screen)));
+    let mirrored = move || if tile.leg.is_none() && !screen.get() { "call-video mirrored" } else { "call-video" };
     view! {
         div(class="call-tile") {
-            video(r#ref=node, class=move || if shown.get().1 { mirrored.to_owned() } else { format!("{mirrored} off") })
+            video(r#ref=node, class=move || if shown.get().1 { mirrored().to_owned() } else { format!("{} off", mirrored()) })
             (move || if shown.get().1 { view! {} } else {
                 view! { div(class="call-face") { (avatar(store, tile.user_id, "h-16 w-16 text-lg")) } }
             })
@@ -396,23 +506,35 @@ fn panel(store: Store) -> View {
     };
     let buttons = move || {
         let Some(call) = current.get() else { return view! {} };
-        let (audio, video, large) = (call.audio, call.video, call.large);
+        let (screen, large) = (call.screen, call.large);
+        let choices = Choices { audio: call.audio, sound: call.sound, video: call.video };
+        let set = move |chosen: Choices| {
+            if chosen.audio != choices.audio {
+                set_audio(store, chosen.audio);
+            }
+            if chosen.sound != choices.sound {
+                set_sound(store, chosen.sound);
+            }
+            if chosen.video != choices.video {
+                set_video(store, chosen.video);
+            }
+        };
+        let can_share = run("canShare", &[]).and_then(|v| v.as_bool()).unwrap_or(false);
         view! {
             div(class="call-buttons") {
-                button(
-                    r#type="button",
-                    class=if audio { "btn btn-icon btn-glass h-11 w-11" } else { "btn btn-icon btn-primary h-11 w-11" },
-                    aria-label=if audio { tr("Turn the microphone off") } else { tr("Turn the microphone on") },
-                    title=if audio { tr("Turn the microphone off") } else { tr("Turn the microphone on") },
-                    on:click=move |_| set_audio(store, !audio),
-                ) { (icon(if audio { "microphone" } else { "microphone-off" }, "h-5 w-5")) }
-                button(
-                    r#type="button",
-                    class=if video { "btn btn-icon btn-glass h-11 w-11" } else { "btn btn-icon btn-glass h-11 w-11 text-muted" },
-                    aria-label=if video { tr("Turn the camera off") } else { tr("Turn the camera on") },
-                    title=if video { tr("Turn the camera off") } else { tr("Turn the camera on") },
-                    on:click=move |_| set_video(store, !video),
-                ) { (icon(if video { "videocamera" } else { "videocamera-off" }, "h-5 w-5")) }
+                (toggles(choices, "h-11 w-11", set))
+                (if can_share {
+                    toggle(
+                        screen,
+                        false,
+                        if screen { tr("Stop sharing your screen") } else { tr("Share your screen") },
+                        "screen-share",
+                        "h-11 w-11",
+                        move || set_screen(store, !screen),
+                    )
+                } else {
+                    view! {}
+                })
                 button(
                     r#type="button",
                     class="btn btn-icon btn-glass h-11 w-11",
@@ -462,11 +584,11 @@ fn rings(store: Store) -> View {
     let ringing = create_memo(move || {
         let me = store.me_id();
         let here = store.in_call.with(|c| c.map(|c| c.channel_id));
-        let mut calls: Vec<(Id, Id, bool)> = store.calls.with(|calls| {
+        let mut calls: Vec<(Id, Id)> = store.calls.with(|calls| {
             calls
                 .values()
                 .filter(|c| c.ringing.contains(&me) && Some(c.channel_id) != here)
-                .map(|c| (c.channel_id, c.started_by, c.legs.first().is_some_and(|l| l.video)))
+                .map(|c| (c.channel_id, c.started_by))
                 .collect()
         });
         calls.sort_unstable();
@@ -480,43 +602,43 @@ fn rings(store: Store) -> View {
     on_cleanup(|| {
         let _ = run("ring", &[JsValue::from_bool(false)]);
     });
-    let card = move |(channel_id, caller, video): (Id, Id, bool)| {
+    let card = move |(channel_id, caller): (Id, Id)| {
         let name = store.user(caller).map(|u| u.display_name).unwrap_or_default();
         let direct = store.channel(channel_id).is_some_and(|c| c.kind == ChannelKind::Direct);
-        let line = match (direct, video) {
-            (true, true) => tr("Video call").to_owned(),
-            (true, false) => tr("Call").to_owned(),
-            (false, _) => trf("Call in {channel}", &[("channel", &call_title(store, channel_id))]),
+        let line = if direct {
+            tr("Call").to_owned()
+        } else {
+            trf("Call in {channel}", &[("channel", &call_title(store, channel_id))])
         };
         let label = trf("{name} is calling", &[("name", &name)]);
+        // (What this page gives and takes once it answers, chosen before.)
+        let choices = create_signal(Choices::default());
         view! {
             div(class="call-ring glass", role="alertdialog", aria-label=label) {
-                (avatar(store, caller, "h-11 w-11 text-sm"))
-                div(class="min-w-0 flex-1") {
-                    p(class="truncate text-sm font-semibold") { (name) }
-                    p(class="truncate text-xs text-muted") { (line) }
+                div(class="call-ring-head") {
+                    (avatar(store, caller, "h-11 w-11 text-sm"))
+                    div(class="min-w-0 flex-1") {
+                        p(class="truncate text-sm font-semibold") { (name) }
+                        p(class="truncate text-xs text-muted") { (line) }
+                    }
+                    button(
+                        r#type="button",
+                        class="btn btn-icon btn-primary destroy h-10 w-10",
+                        aria-label=tr("Decline"),
+                        title=tr("Decline"),
+                        on:click=move |_| decline(channel_id),
+                    ) { (icon("end-call", "h-5 w-5")) }
+                    button(
+                        r#type="button",
+                        class="btn btn-icon btn-primary h-10 w-10",
+                        aria-label=tr("Answer"),
+                        title=tr("Answer"),
+                        on:click=move |_| start(store, channel_id, choices.get(), true),
+                    ) { (icon("phone", "h-5 w-5")) }
                 }
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-primary destroy h-10 w-10",
-                    aria-label=tr("Decline"),
-                    title=tr("Decline"),
-                    on:click=move |_| decline(channel_id),
-                ) { (icon("end-call", "h-5 w-5")) }
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-primary h-10 w-10",
-                    aria-label=tr("Answer with the camera on"),
-                    title=tr("Answer with the camera on"),
-                    on:click=move |_| start(store, channel_id, true, true),
-                ) { (icon("videocamera", "h-5 w-5")) }
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-primary h-10 w-10",
-                    aria-label=tr("Answer"),
-                    title=tr("Answer"),
-                    on:click=move |_| start(store, channel_id, false, true),
-                ) { (icon("phone", "h-5 w-5")) }
+                div(class="call-ring-choices") {
+                    (move || toggles(choices.get(), "h-9 w-9", move |chosen| choices.set(chosen)))
+                }
             }
         }
     };
