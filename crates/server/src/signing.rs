@@ -425,9 +425,16 @@ pub async fn signed_up(state: &AppState, user: &User, form: &SignUp) {
     }
 }
 
-/// Checks a sign-up's choices about commits before the account is made, so a bad name or address is refused first.
+/// Checks a sign-up's choices about commits before the account is made, so a missing or bad name or address is
+/// refused first: every account says the name and the address its commits carry (the address need not receive mail).
 pub fn check_sign_up(form: &SignUp) -> ApiResult<()> {
     let bad = |problem: &'static str| ApiError::BadRequest(problem.into());
+    if form.commit_name.trim().is_empty() {
+        return Err(bad("Give the name your commits will carry."));
+    }
+    if form.commit_email.trim().is_empty() {
+        return Err(bad("Give the address your commits will carry (it need not receive mail)."));
+    }
     polybius_protocol::clean_commit_name(&form.commit_name).map_err(bad)?;
     polybius_protocol::clean_commit_email(&form.commit_email).map_err(bad)?;
     Ok(())

@@ -1853,6 +1853,9 @@ async fn set_up_with(
             if reads_server {
                 told.push_str(crate::server_read::TOLD);
             }
+            if crate::archiving::agent_may(state, me.id).await {
+                told.push_str(crate::archiving::TOLD);
+            }
             if crate::terminal::shared().enabled() && crate::server_read::reads_terminals_for(state, me, asker).await {
                 told.push_str(crate::server_read::TOLD_TERMINALS);
             }

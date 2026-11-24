@@ -8,7 +8,7 @@
 //! address, only the address on one's commits, which it suggests.
 
 use polybius_protocol::{
-    Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, EditAddress, EditAgent, EditBackups,
+    Address, AgentCode, AgentSetup, AgentSignIn, ArchiveFolder, Backup, Backups, EditAddress, EditAgent, EditBackups,
     EditProfile, EditSpace, Invite, LinkGithub, Mode, Space, Theme, User, access::Act,
 };
 use sycamore::prelude::*;
@@ -890,6 +890,55 @@ fn backups_card(store: Store) -> View {
     card(tr("Backups"), "", content)
 }
 
+/// Where the archive is (admins): the folder of Polybius's own that files and folders taken out of the channels'
+/// repositories are kept in.
+fn archive_card(store: Store) -> View {
+    let info = create_signal(None::<ArchiveFolder>);
+    let folder = create_signal(String::new());
+    let show = move |got: ArchiveFolder| {
+        folder.set(got.folder.clone().unwrap_or_default());
+        info.set(Some(got));
+    };
+    spawn_local(async move {
+        match api::get::<ArchiveFolder>("/api/archive-folder").await {
+            Ok(got) if info.is_alive() => show(got),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    let save = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = ArchiveFolder { folder: Some(folder.get_clone()) };
+        spawn_local(async move {
+            match api::put::<ArchiveFolder>("/api/archive-folder", &form).await {
+                Ok(got) if info.is_alive() => show(got),
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let changed = move || {
+        info.with(|i| i.as_ref().is_some_and(|i| folder.with(|f| f.trim() != i.folder.as_deref().unwrap_or_default())))
+    };
+    let content = view! {
+        form(class="space-y-1", on:submit=save) {
+            div(class="flex items-end gap-1") {
+                label(class="block min-w-0 flex-1") {
+                    span(class="label") { (tr("Folder")) }
+                    input(class="field", placeholder="/archive/polybius", bind:value=folder)
+                }
+                (if changed() {
+                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
+                } else {
+                    view! {}
+                })
+            }
+            p(class="hint") { (tr("Where files and folders archived from a channel's repository are kept, outside the workspace: by workspace, channel and moment, each with who archived it. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your archives' folder, say); leave it empty for no archive.")) }
+        }
+    };
+    card(tr("Archive"), "", content)
+}
+
 /// An agent's setup, in its row of the Agents card (heads; signing it in to its own Claude account, admins): the
 /// harness it works through (Claude Code; OpenCode is shown as coming), the model it answers with and how hard it
 /// thinks, chosen among the backend's, and whether it can work in the workspace.
@@ -1343,13 +1392,14 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-pub(crate) const SERVER_ACTS: [Act; 12] = [
+pub(crate) const SERVER_ACTS: [Act; 13] = [
     Act::Update,
     Act::CreateWorkspace,
     Act::ManageProviders,
     Act::ShareProviders,
     Act::GrantAdmin,
     Act::SetBackups,
+    Act::SetArchive,
     Act::CleanBuilds,
     Act::SetAgentConduct,
     Act::SetTranscription,
@@ -1376,6 +1426,7 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::ManageProviders) || may(Act::ShareProviders), &|| crate::providers::providers_card(store)),
         shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)),
         shown(may(Act::SetBackups), &|| backups_card(store)),
+        shown(may(Act::SetArchive), &|| archive_card(store)),
         shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)),
         shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)),
         shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),

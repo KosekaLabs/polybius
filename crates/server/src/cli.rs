@@ -19,6 +19,9 @@ Usage: polybius [--data DIR] [COMMAND]
 
 Commands:
   serve                        Runs the server (what `polybius` alone does).
+  link                         Puts the command line where every PATH finds it, sudo's too: /usr/local/bin/polybius,
+                               a link to the installed binary that follows its updates (as root, once:
+                               `sudo ~/.polybius/bin/polybius link`).
   invite                       Prints a link that makes one account (valid a week), or brings someone who has one
                                into the workspace.
   admin                        Lists the admins: those with access to the server from the web app (its terminal,
@@ -50,6 +53,9 @@ Commands:
   backups                      Lists the backups, and where they go.
   backups folder DIR|none      Sets where backups go (none: no backups).
   backups keep N               Sets how many backups are kept.
+  archive                      Says where the archive is: the folder files and folders taken out of the channels'
+                               repositories are kept in.
+  archive folder DIR|none      Sets where the archive is, a folder of Polybius's own (none: no archive).
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
                                set aside in the workspace's folder first.
   transcription                Says whether voice messages are transcribed (Whisper large v3 turbo, on a graphics
@@ -204,6 +210,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     match words.first().map(String::as_str) {
         None | Some("serve") => crate::serve(layout).await,
         Some("restore") => restore(&layout, &words[1..]).await,
+        Some("link") => link(&words[1..]),
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
             // (Which workspace, said apart from the command's own words while they are read here, then passed on.)
@@ -810,6 +817,19 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 None => Ok("No more backups.".into()),
             }
         }
+        ("archive", []) => match crate::archiving::folder(state).await.map_err(said)? {
+            Some(folder) => Ok(format!("The archive is in {}.", folder.display())),
+            None => Ok("There is no archive yet: choose its folder with `polybius archive folder DIR`.".into()),
+        },
+        ("archive", ["folder", dir]) => {
+            let dir = if dir.eq_ignore_ascii_case("none") { "" } else { dir };
+            let now = crate::archiving::set(state, dir).await.map_err(said)?;
+            crate::space::updated(state).await.map_err(said)?;
+            match now {
+                Some(folder) => Ok(format!("The archive is in {} from now on.", folder.display())),
+                None => Ok("No more archive: nothing can be archived until a folder is chosen.".into()),
+            }
+        }
         ("backups", ["keep", count]) => {
             let count: i64 = count.parse().map_err(|_| "Keep a number of backups (1 to 365).")?;
             backups::set(state, None, Some(count)).await.map_err(said)?;
@@ -1168,6 +1188,45 @@ async fn agent_sign_in(layout: &Layout, words: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Where the command line is linked for everyone, sudo included (its `secure_path` holds `/usr/local/bin`).
+const LINKED: &str = "/usr/local/bin/polybius";
+
+/// `polybius link`, as root: makes `LINKED` a link to the installed binary (`~/.polybius/bin/polybius`), which every
+/// update replaces in place, so `polybius` and `sudo polybius` both run the binary installed now. A link there already
+/// is replaced; anything else there is someone else's, and left.
+fn link(rest: &[String]) -> Result<()> {
+    if !rest.is_empty() {
+        bail!("`polybius link` takes nothing more.");
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("Linking the command line takes root on the server: sudo ~/.polybius/bin/polybius link");
+    }
+    let Some(home) = crate::layout::program::home_given() else {
+        bail!("This binary is not an installed Polybius's (in ~/.polybius/bin): there is nothing to link.");
+    };
+    let binary = home.join("bin").join("polybius");
+    linked_at(&binary, Path::new(LINKED))?;
+    println!("{LINKED} runs {} now, for everyone and with sudo.", binary.display());
+    Ok(())
+}
+
+/// Makes `at` a link to `binary` (replacing a link, never anything else), in one step.
+fn linked_at(binary: &Path, at: &Path) -> Result<()> {
+    if let Ok(found) = std::fs::symlink_metadata(at)
+        && !found.file_type().is_symlink()
+    {
+        bail!("{} is there already and is not a link: it is someone else's, so it is left.", at.display());
+    }
+    let folder = at.parent().context("The link has no folder.")?;
+    std::fs::create_dir_all(folder).context(format!("Could not make {}.", folder.display()))?;
+    let part = folder.join(".polybius.link");
+    let _ = std::fs::remove_file(&part);
+    std::os::unix::fs::symlink(binary, &part).context(format!("Could not link {}.", at.display()))?;
+    std::fs::rename(&part, at).context(format!("Could not link {}.", at.display()))?;
+    Ok(())
+}
+
 /// Puts a backup back (`polybius restore NAME|PATH`): by its name in the backups' folder, or its path. The server must
 /// be stopped: the workspace's lock says so.
 async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
@@ -1307,6 +1366,25 @@ mod tests {
         assert!(run(&["channel", "archive", "design"]).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_command_line_is_linked_and_never_over_someone_else_s_file() {
+        let folder = std::env::temp_dir().join(format!("polybius-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (one, two) = (folder.join("one"), folder.join("two"));
+        let at = folder.join("bin/polybius");
+        linked_at(&one, &at).unwrap();
+        assert_eq!(std::fs::read_link(&at).unwrap(), one);
+        // (A link of before is replaced.)
+        linked_at(&two, &at).unwrap();
+        assert_eq!(std::fs::read_link(&at).unwrap(), two);
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, "someone's").unwrap();
+        assert!(linked_at(&one, &at).is_err());
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "someone's");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[tokio::test]

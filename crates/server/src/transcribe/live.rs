@@ -265,7 +265,7 @@ async fn next_part(
     .map_err(|e| e.to_string())?;
     // (Not decodable yet, a recording's first seconds, is no fault.)
     let Ok(Some(cut)) = cut else { return Ok(None) };
-    let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut), language };
+    let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut), language, ..Ask::default() };
     match super::part(state, ask, true).await? {
         Some(heard) => Ok(Some((cut, heard))),
         None => Ok(None),
@@ -327,7 +327,7 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
     if entry.broken || entry.working || (entry.texts.is_empty() && entry.done == 0.0) {
         return None;
     }
-    let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None, language: entry.language };
+    let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None, language: entry.language, ..Ask::default() };
     Some(joined(entry.texts, super::part(state, ask, false).await))
 }
 

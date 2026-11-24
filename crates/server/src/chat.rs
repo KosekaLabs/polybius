@@ -326,7 +326,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     )
     .await?;
     let channel_order = crate::order::order_for(&state.db, me.id).await?;
-    let space = crate::space::space(&state.db).await?;
+    let space = crate::space::shown(&state).await?;
     let powers = crate::access::powers(&state.db, &me).await?;
     let terminal = crate::terminal::offered(&Standing::new(&me, powers));
     let now = crate::db::now();

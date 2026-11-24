@@ -3,7 +3,7 @@
 //! channel), and the server's graphics cards. Each change is saved at once, and applies from the agent's next piece of
 //! work; the server refuses a folder no agent may be given, and says why.
 
-use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, ChannelKind, Id};
+use polybius_protocol::{AgentArchiving, AgentFolder, AgentFolders, AgentGpu, ChannelKind, Id};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -212,6 +212,44 @@ pub fn gpu_switch(store: Store, agent: Id) -> View {
             (switch)
         }
     }
+}
+
+/// The agent `agent`'s "Archive files and folders" switch (the heads): its `archive` tool, for the channels whoever it
+/// works for may change.
+pub fn archiving_switch(store: Store, agent: Id) -> View {
+    let archiving = create_signal(None::<AgentArchiving>);
+    let path = move || format!("/api/agents/{agent}/archiving");
+    spawn_local(async move {
+        match api::get::<AgentArchiving>(&path()).await {
+            Ok(got) if archiving.is_alive() => archiving.set(Some(got)),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    // Shown at once, saved; the server's answer (or, if it refuses, what it keeps) follows.
+    let set = move |on: bool| {
+        let Some(before) = archiving.get_untracked() else { return };
+        if before.on == on {
+            return;
+        }
+        archiving.set(Some(AgentArchiving { on }));
+        spawn_local(async move {
+            match api::put::<AgentArchiving>(&path(), &AgentArchiving { on }).await {
+                Ok(saved) if archiving.is_alive() => archiving.set(Some(saved)),
+                Ok(_) => {}
+                Err(e) => {
+                    store.fail(e);
+                    if archiving.is_alive() {
+                        archiving.set(Some(before));
+                    }
+                }
+            }
+        });
+    };
+    let label = create_selector(move || {
+        store.user(agent).map(|u| trf("{name} may archive files and folders", &[("name", &u.display_name)])).unwrap_or_default()
+    });
+    crate::ui::switch(move || archiving.with(|a| a.is_some_and(|a| a.on)), set, move || label.get_clone())
 }
 
 #[cfg(test)]

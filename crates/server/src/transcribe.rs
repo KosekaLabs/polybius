@@ -49,6 +49,10 @@ const SIZE: u64 = 1_618_000_000;
 const SETTING: &str = "transcription";
 /// The most tokens a 30-second window gives (Whisper's text context is 448: half for the text, as its own code does).
 const MOST_TOKENS: usize = 224;
+/// The most tokens of a prompt (the rest of the context, less the prompt's own token and the four that start a window).
+const MOST_PROMPT: usize = 448 - MOST_TOKENS - 5;
+/// The token before a prompt.
+const PREVIOUS: &str = "<|startofprev|>";
 /// Past this likelihood of no speech in a window, it gives nothing (Whisper's own threshold).
 const NO_SPEECH: f64 = m::NO_SPEECH_THRESHOLD;
 
@@ -201,11 +205,43 @@ pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>
 
 /// The transcript of what `ask` names (a part of a recording), by the model on the card: if it is not there now, none,
 /// unless `wait`, which waits for it (`card::WAIT` at most).
-async fn part(state: &AppState, ask: card::Ask, wait: bool) -> Result<Option<Heard>, String> {
+async fn part(state: &AppState, mut ask: card::Ask, wait: bool) -> Result<Option<Heard>, String> {
     if !on(state).await {
         return Err("transcription is off".into());
     }
+    ask.prompt = names(state).await;
     card::transcribe(state, &ask, wait).await
+}
+
+/// The names a voice message may say, as they are spelt, read anew for each transcription (it costs next to nothing,
+/// so a channel made or a person who joined a moment ago is heard right): the workspace's name, its people's and
+/// agents' names and handles, its channels' names (archived ones left out). Whisper is told them before it listens.
+pub async fn names(state: &AppState) -> String {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            names.push(name.to_owned());
+        }
+    };
+    if let Ok(space) = crate::space::space(&state.db).await {
+        add(&space.name);
+    }
+    let mut users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    users.retain(|u| !u.removed);
+    // (People first, then agents: what is cut, if anything, is the end.)
+    users.sort_by_key(|u| u.is_agent);
+    for user in &users {
+        add(&user.display_name);
+        add(&user.username);
+    }
+    for channel in crate::chat::all_channels(&state.db).await.unwrap_or_default() {
+        if channel.kind == polybius_protocol::ChannelKind::Channel && channel.archived_at.is_none() {
+            add(&channel.display_name);
+            add(&channel.name);
+        }
+    }
+    if names.is_empty() { String::new() } else { format!("{}.", names.join(", ")) }
 }
 
 /// Where transcription stands now.
@@ -468,6 +504,12 @@ fn mel_filters(mels: usize, n_fft: usize, rate: f64) -> Vec<f32> {
 struct Tokens {
     bytes: HashMap<u32, Vec<u8>>,
     special: HashMap<String, u32>,
+    /// Each text token's id by its GPT-2 characters, and each merge's rank (the earlier, the sooner it is made), to
+    /// write a text as tokens (`encode`).
+    ids: HashMap<String, u32>,
+    merges: HashMap<(String, String), usize>,
+    /// GPT-2's printable character for each byte.
+    char_of: [char; 256],
 }
 
 impl Tokens {
@@ -475,6 +517,7 @@ impl Tokens {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
         // GPT-2's map of bytes to printable characters, read backwards.
         let mut byte_of = HashMap::new();
+        let mut char_of = ['\0'; 256];
         let mut shifted = 0;
         for byte in 0..=255_u32 {
             let printable = (33..=126).contains(&byte) || (161..=172).contains(&byte) || (174..=255).contains(&byte);
@@ -486,13 +529,31 @@ impl Tokens {
             };
             if let Some(c) = char::from_u32(shown) {
                 byte_of.insert(c, byte as u8);
+                char_of[byte as usize] = c;
             }
         }
         let vocab = value["model"]["vocab"].as_object().ok_or("the tokenizer has no vocabulary")?;
         let mut bytes = HashMap::with_capacity(vocab.len());
+        let mut ids = HashMap::with_capacity(vocab.len());
         for (token, id) in vocab {
             let Some(id) = id.as_u64().and_then(|i| u32::try_from(i).ok()) else { continue };
             bytes.insert(id, token.chars().filter_map(|c| byte_of.get(&c).copied()).collect());
+            ids.insert(token.clone(), id);
+        }
+        // (Written `"a b"`, or `["a", "b"]` in newer tokenizers.)
+        let mut merges = HashMap::new();
+        for (rank, merge) in value["model"]["merges"].as_array().into_iter().flatten().enumerate() {
+            let pair = match merge {
+                serde_json::Value::String(both) => both.split_once(' ').map(|(a, b)| (a.to_owned(), b.to_owned())),
+                serde_json::Value::Array(both) => match (both.first().and_then(|a| a.as_str()), both.get(1).and_then(|b| b.as_str())) {
+                    (Some(a), Some(b)) => Some((a.to_owned(), b.to_owned())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(pair) = pair {
+                merges.entry(pair).or_insert(rank);
+            }
         }
         let mut special = HashMap::new();
         for token in value["added_tokens"].as_array().ok_or("the tokenizer has no special tokens")? {
@@ -502,7 +563,7 @@ impl Tokens {
                 special.insert(name.to_owned(), id);
             }
         }
-        Ok(Self { bytes, special })
+        Ok(Self { bytes, special, ids, merges, char_of })
     }
 
     fn id(&self, name: &str) -> Result<u32, String> {
@@ -532,6 +593,69 @@ impl Tokens {
         let bytes: Vec<u8> = ids.iter().filter_map(|id| self.bytes.get(id)).flatten().copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    /// `text` as tokens, as Whisper's own tokenizer writes it: cut into words (each with the space before it), each
+    /// word's bytes merged pair by pair, the earliest merge first (GPT-2's byte-level BPE).
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for word in words_of(text) {
+            let mut parts: Vec<String> = word.bytes().map(|b| self.char_of[b as usize].to_string()).collect();
+            loop {
+                let best = parts
+                    .windows(2)
+                    .enumerate()
+                    .filter_map(|(at, pair)| self.merges.get(&(pair[0].clone(), pair[1].clone())).map(|rank| (*rank, at)))
+                    .min();
+                let Some((_, at)) = best else { break };
+                let joined = format!("{}{}", parts[at], parts[at + 1]);
+                parts.splice(at..at + 2, [joined]);
+            }
+            out.extend(parts.iter().filter_map(|part| self.ids.get(part)));
+        }
+        out
+    }
+}
+
+/// A text cut into words as GPT-2 cuts it before its merges: a run of letters, of digits, or of other signs, each with
+/// the one space before it if there is one; and the spaces left between.
+fn words_of(text: &str) -> Vec<&str> {
+    #[derive(PartialEq)]
+    enum Kind {
+        Letter,
+        Digit,
+        Sign,
+        Space,
+    }
+    let kind = |c: char| match c {
+        c if c.is_whitespace() => Kind::Space,
+        c if c.is_alphabetic() => Kind::Letter,
+        c if c.is_numeric() => Kind::Digit,
+        _ => Kind::Sign,
+    };
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let begin = chars[at].0;
+        let mut next = at;
+        // (One space joins the word after it.)
+        if chars[at].1 == ' ' && chars.get(at + 1).is_some_and(|(_, c)| kind(*c) != Kind::Space) {
+            next += 1;
+        }
+        let first = kind(chars[next].1);
+        next += 1;
+        while next < chars.len() && kind(chars[next].1) == first {
+            // (A run of spaces leaves its last one to the word after it.)
+            if first == Kind::Space && chars[next].1 == ' ' && chars.get(next + 1).is_some_and(|(_, c)| kind(*c) != Kind::Space) {
+                break;
+            }
+            next += 1;
+        }
+        let end = chars.get(next).map_or(text.len(), |(i, _)| *i);
+        words.push(&text[begin..end]);
+        at = next;
+    }
+    words
 }
 
 // ---- The model -----------------------------------------------------------------------------------------------------
@@ -553,6 +677,8 @@ struct Engine {
     start: u32,
     transcribe: u32,
     no_timestamps: u32,
+    /// What comes before a prompt (`<|startofprev|>`): the words a window is told to expect.
+    previous: Option<u32>,
     end: u32,
     no_speech: Option<u32>,
     languages: Vec<u32>,
@@ -585,6 +711,7 @@ impl Engine {
             dtype,
             languages: tokens.languages(start, transcribe),
             no_speech: m::NO_SPEECH_TOKENS.iter().find_map(|name| tokens.id(name).ok()),
+            previous: tokens.id(PREVIOUS).ok(),
             end: tokens.id(m::EOT_TOKEN)?,
             suppress,
             filters: mel_filters(config.num_mel_bins, m::N_FFT, m::SAMPLE_RATE as f64),
@@ -609,9 +736,22 @@ impl Engine {
             .ok_or_else(|| format!("Whisper knows no language `{code}`: name it as Whisper does (`en`, `fr`, `nl`…)"))
     }
 
+    /// `prompt` as the tokens a window is told to expect, its first `MOST_PROMPT` at most (none if the model has no way
+    /// to be told).
+    fn prompt(&self, prompt: &str) -> Vec<u32> {
+        if self.previous.is_none() || prompt.trim().is_empty() {
+            return Vec::new();
+        }
+        // (A prompt is read as what was said just before: with the space a word has after another.)
+        let tokens = self.tokens.encode(&format!(" {}", prompt.trim()));
+        tokens.into_iter().take(MOST_PROMPT).collect()
+    }
+
     /// The text of a recording (mono, 16 kHz), window by window, in `forced` if given (a language's token), and the
-    /// language its first window was heard in.
-    fn transcribe(&mut self, audio: &[f32], forced: Option<u32>) -> candle_core::Result<Heard> {
+    /// language its first window was heard in. Each window is told `prompt` first: the names it may hear (see
+    /// `names`), so it writes them as they are spelt.
+    fn transcribe(&mut self, audio: &[f32], forced: Option<u32>, prompt: &str) -> candle_core::Result<Heard> {
+        let prompt = self.prompt(prompt);
         let device = self.device.clone();
         let mels = self.config.num_mel_bins;
         let mel = m::audio::pcm_to_mel(&self.config, audio, &self.filters);
@@ -626,7 +766,7 @@ impl Engine {
             let len = (frames - seek).min(m::N_FRAMES);
             let window = mel.narrow(2, seek, len)?;
             let window = if len < m::N_FRAMES { window.pad_with_zeros(2, 0, m::N_FRAMES - len)? } else { window };
-            let (words, said_in) = self.window(&window, forced)?;
+            let (words, said_in) = self.window(&window, forced, &prompt)?;
             if !words.is_empty() {
                 text.push(words);
                 language = language.or(said_in);
@@ -637,8 +777,8 @@ impl Engine {
     }
 
     /// The text of one 30-second window's mel spectrogram, or nothing if it holds no speech, in `forced` if given (a
-    /// language's token), else the language the model hears there, with that language.
-    fn window(&mut self, mel: &Tensor, forced: Option<u32>) -> candle_core::Result<(String, Option<u32>)> {
+    /// language's token), else the language the model hears there, with that language; told `prompt` (tokens) first.
+    fn window(&mut self, mel: &Tensor, forced: Option<u32>, prompt: &[u32]) -> candle_core::Result<(String, Option<u32>)> {
         let device = self.device.clone();
         let features = self.encoder.forward(mel)?;
         // The language: the likeliest after the start; and how likely no speech is there.
@@ -658,10 +798,18 @@ impl Engine {
                 self.languages.get(best as usize).copied().unwrap_or(self.languages[0])
             }
         };
-        // (Each next token is worked out from what the decoder kept of those before: the start, already given.)
-        let mut sequence = vec![self.start, language, self.transcribe, self.no_timestamps];
+        // (Each next token is worked out from what the decoder kept of those before: the start, already given; or, told
+        // a prompt, everything from the beginning again, the prompt first.)
+        let mut sequence = match (self.previous, prompt.is_empty()) {
+            (Some(previous), false) => {
+                self.decoder.start();
+                [&[previous], prompt, &[self.start, language, self.transcribe, self.no_timestamps]].concat()
+            }
+            _ => vec![self.start, language, self.transcribe, self.no_timestamps],
+        };
+        let given = if sequence[0] == self.start { 1 } else { 0 };
         let prompt = sequence.len();
-        let mut logits = self.decoder.next(&sequence[1..], &features)?;
+        let mut logits = self.decoder.next(&sequence[given..], &features)?;
         for _ in 0..MOST_TOKENS {
             let next = crate::whisper::likeliest(&logits.broadcast_add(&self.suppress)?)?;
             if next == self.end {
@@ -677,14 +825,21 @@ impl Engine {
         Ok((self.tokens.text(&sequence[prompt..]).trim().to_owned(), Some(language)))
     }
 
-    /// Works through the most a window can ask of its device: a whole window heard, and the longest text written after
-    /// it (whatever its tokens), so that all a voice message will ever need of it is taken once, now.
+    /// Works through the most a window can ask of its device: a whole window heard, the longest prompt, and the longest
+    /// text written after them (whatever its tokens), so that all a voice message will ever need of it is taken once, now.
     fn warm_up(&mut self) -> candle_core::Result<()> {
         let mel = Tensor::zeros((1, self.config.num_mel_bins, m::N_FRAMES), self.dtype, &self.device)?;
         let features = self.encoder.forward(&mel)?;
         self.decoder.start();
         let language = self.languages.first().copied().unwrap_or(self.start);
-        let mut logits = self.decoder.next(&[self.start, language, self.transcribe, self.no_timestamps], &features)?;
+        // (With the longest prompt before it.)
+        let mut given = Vec::with_capacity(MOST_PROMPT + 5);
+        if let Some(previous) = self.previous {
+            given.push(previous);
+            given.extend(std::iter::repeat_n(self.end, MOST_PROMPT));
+        }
+        given.extend([self.start, language, self.transcribe, self.no_timestamps]);
+        let mut logits = self.decoder.next(&given, &features)?;
         for _ in 0..MOST_TOKENS {
             crate::whisper::likeliest(&logits.broadcast_add(&self.suppress)?)?;
             logits = self.decoder.next(&[self.end], &features)?;
@@ -706,6 +861,49 @@ fn looping(tokens: &[u32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_cut_into_words_as_gpt_2_cuts_it() {
+        assert_eq!(words_of("Koseka Labs, Amon, qualia-os 42."), ["Koseka", " Labs", ",", " Amon", ",", " qualia", "-", "os", " 42", "."]);
+        assert_eq!(words_of("a  b"), ["a", " ", " b"]);
+        assert_eq!(words_of(" Æsir"), [" Æsir"]);
+    }
+
+    #[test]
+    fn a_text_is_written_as_the_tokenizer_s_tokens() {
+        // A tokenizer of its own: bytes `a`, `b`, `Ġ` (a space), merged into `ab`, then `Ġab`.
+        let json = r#"{"model": {"vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġab": 4, ",": 5},
+            "merges": ["a b", ["Ġ", "ab"]]}, "added_tokens": [{"content": "<|endoftext|>", "id": 6}]}"#;
+        let tokens = Tokens::parse(json).unwrap();
+        assert_eq!(tokens.encode("ab, ab"), [3, 5, 4]);
+        assert_eq!(tokens.text(&tokens.encode("ab, ab")), "ab, ab");
+        // (A merge never made leaves the bytes as they are.)
+        assert_eq!(tokens.encode("ba"), [1, 0]);
+    }
+
+    #[tokio::test]
+    async fn whisper_is_told_the_workspace_s_names_as_they_are_now() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("whisper-names").await;
+        let names = names(&state).await;
+        assert!(names.ends_with('.'), "{names}");
+        for name in ["Ada", "Bo", "Cy", "Claude", "general", "design", "team"] {
+            assert!(names.contains(name), "{name} in {names}");
+        }
+        // (Each once, whatever its case: `claude` is Claude's handle.)
+        assert_eq!(names.matches("laude").count(), 1, "{names}");
+        // A channel made a moment ago is in the next one.
+        state
+            .db
+            .conn()
+            .await
+            .execute("INSERT INTO channels (kind, name, display_name, created_by, created_at) VALUES ('channel', 'qualia-os', 'QualiaOS', 1, 0)", ())
+            .await
+            .unwrap();
+        let names = super::names(&state).await;
+        assert!(names.contains("QualiaOS") && names.contains("qualia-os"), "{names}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn the_mel_filters_are_whisper_s_own() {
@@ -823,11 +1021,11 @@ mod tests {
         let dir = PathBuf::from(std::env::var("POLYBIUS_WHISPER_TEST").expect("POLYBIUS_WHISPER_TEST"));
         let mut engine = Engine::load(&dir, Device::Cpu).unwrap();
         let audio = decode(&dir.join("sample.wav")).unwrap();
-        let heard = engine.transcribe(&audio, None).unwrap();
+        let heard = engine.transcribe(&audio, None, "").unwrap();
         let text = heard.text;
         // Said in the language it was heard in, the same as when that language is given.
         let language = heard.language.expect("a language");
-        let forced = engine.transcribe(&audio, Some(engine.language(&language).unwrap())).unwrap();
+        let forced = engine.transcribe(&audio, Some(engine.language(&language).unwrap()), "").unwrap();
         assert_eq!((forced.text.as_str(), forced.language.as_deref()), (text.as_str(), Some(language.as_str())));
         assert!(engine.language("xx").is_err() && engine.language("<|en|>").is_err() && engine.language("transcribe").is_err());
         let expected = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
