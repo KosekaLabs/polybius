@@ -2634,9 +2634,9 @@ function mount(host, options) {
 		const box = root.getBoundingClientRect()
 		const text = editor.getBoundingClientRect()
 		const top = text.top - box.top - root.clientTop
-		// The top band's window ends at the box's top edge, as deep as the text reaches; the bottom one's starts at its
-		// bottom edge.
-		bandStates[0].offset = top + depthPx
+		// The top band's window ends at the box's top edge, as deep as the band; the bottom one's starts at its bottom
+		// edge.
+		bandStates[0].offset = top + (bandStates[0].steps[0]?.pane.offsetHeight || 2 * depthPx)
 		bandStates[1].offset = top - root.clientHeight
 		const style = getComputedStyle(editor)
 		const padding = `${style.paddingTop} ${style.paddingRight} ${style.paddingBottom} ${style.paddingLeft}`
@@ -2698,11 +2698,11 @@ function mount(host, options) {
 		// (Its size changed: whether its text scrolls may have too, its stylesheet just in, say.)
 		markOverflow()
 		const style = getComputedStyle(root)
-		// How far the text goes on past the box's edges, under the bands' blur: a line and a half, and never less than
-		// the blur needs to grow to its full strength, so that the text is gone where it ends.
+		// How far the text goes on past the box's edges: two lines, and never less than the blur needs to grow to its
+		// full strength. Its echo in the bands goes on twice as far, melting into the conversation (prompt.css).
 		const full = cssNumber(style, "--blur-radius", 8) / Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
 		const line = parseFloat(getComputedStyle(editor).lineHeight) || 24
-		depthPx = Math.max(Math.round(line * 1.5), Math.ceil(full) + 4)
+		depthPx = Math.max(Math.round(line * 2), Math.ceil(full) + 4)
 		const depth = `${depthPx}px`
 		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
 			root.style.setProperty("--pbx-fade-depth", depth)

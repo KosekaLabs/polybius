@@ -145,7 +145,7 @@
 	min-height: var(--pbx-line);
 	max-height: var(--pbx-max);
 	margin: 0;
-	padding: var(--pbx-s) calc(var(--pbx-inset) + 32px + var(--pbx-s)) var(--pbx-s)
+	padding: var(--pbx-s) calc(var(--pbx-inset) + 32px + var(--pbx-s)) calc(var(--pbx-s) + var(--pbx-bar, 0px))
 		calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + var(--pbx-s));
 	overflow-x: hidden;
 	overflow-y: auto;
@@ -177,7 +177,8 @@
 .pbx[data-overflows] .pbx-editor {
 	max-height: calc(var(--pbx-max) + 2 * var(--pbx-fade-depth, 0px));
 	margin-block: calc(-1 * var(--pbx-fade-depth, 0px));
-	padding-block: calc(var(--pbx-s) + var(--pbx-fade-depth, 0px));
+	padding-top: calc(var(--pbx-s) + var(--pbx-fade-depth, 0px));
+	padding-bottom: calc(var(--pbx-s) + var(--pbx-bar, 0px) + var(--pbx-fade-depth, 0px));
 }
 
 .pbx .pbx-editor:focus,
@@ -907,11 +908,11 @@
 
 /* ------------------------------------------------------------------------------------------------------------------
  * The bands just outside the box, above and below it, while its text scrolls: the text going on past the edge, blurred
- * from nothing at the edge to the glass's full blur where it ends, then gone (paintEcho, prompt.js). Never a fade and
- * never a tint, and nothing of the conversation passing behind: each band holds copies of the text (its echo), each
- * blurred by a step more (`filter`) and shown over its own stretch, the next coming in as it goes. (A backdrop blur of
- * the text alone, over nothing, added a blurred copy over the sharp text at each layer, and the copies piled up into a
- * glow.)
+ * from nothing at the edge to the glass's full blur (paintEcho, prompt.js), and melting into the conversation as it goes:
+ * the band itself fades out to its far end, so the conversation behind shows through more and more, and nothing ends at
+ * a line. Never a tint: each band holds copies of the text (its echo), each blurred by a step more (`filter`) and shown
+ * over its own stretch, the next coming in as it goes. (A backdrop blur of the text alone, over nothing, added a blurred
+ * copy over the sharp text at each layer, and the copies piled up into a glow.)
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx-band {
@@ -919,9 +920,12 @@
 	z-index: 1;
 	left: 0;
 	right: 0;
-	/* As deep again as the text reaches past the edge: the most blurred copy spreads past the text's end. */
+	/* Twice as deep as the text reaches past the box's edge inside it. */
 	height: calc(2 * var(--pbx-fade-depth, var(--pbx-scroll-blur)));
 	pointer-events: none;
+	/* Its echo fades out as it goes, eased, to nothing at its far end (where its most blurred copy's spread is gone too). */
+	--pbx-melt: #000 0%, rgb(0 0 0 / 0.92) 14%, rgb(0 0 0 / 0.72) 32%, rgb(0 0 0 / 0.46) 52%, rgb(0 0 0 / 0.22) 72%,
+		rgb(0 0 0 / 0.07) 88%, transparent 100%;
 }
 
 .pbx:not([data-overflows]) .pbx-band {
@@ -930,14 +934,18 @@
 
 .pbx-band-top {
 	bottom: 100%;
+	-webkit-mask-image: linear-gradient(to top, var(--pbx-melt));
+	mask-image: linear-gradient(to top, var(--pbx-melt));
 }
 
 .pbx-band-bottom {
 	top: 100%;
+	-webkit-mask-image: linear-gradient(to bottom, var(--pbx-melt));
+	mask-image: linear-gradient(to bottom, var(--pbx-melt));
 }
 
-/* A step of blur, masked to its stretch (prompt.js); in it, the window where the text goes on past the edge, cut where
-   the text is (as deep as it reaches), and blurred whole. */
+/* A step of blur, masked to its stretch (prompt.js); in it, the window where the text goes on past the edge, as deep as
+   the band, and blurred whole. */
 .pbx-echo-step {
 	position: absolute;
 	inset: 0;
@@ -947,7 +955,7 @@
 	position: absolute;
 	left: 0;
 	right: 0;
-	height: var(--pbx-fade-depth, var(--pbx-scroll-blur));
+	height: 100%;
 	overflow: hidden;
 }
 
@@ -1386,11 +1394,12 @@
 }
 
 .pbx[data-look="bubble"] .pbx-editor {
-	padding: var(--pbx-pad) var(--pbx-end) var(--pbx-pad) var(--pbx-start);
+	padding: var(--pbx-pad) var(--pbx-end) calc(var(--pbx-pad) + var(--pbx-bar, 0px)) var(--pbx-start);
 }
 
 .pbx[data-look="bubble"][data-overflows] .pbx-editor {
-	padding-block: calc(var(--pbx-pad) + var(--pbx-fade-depth, 0px));
+	padding-top: calc(var(--pbx-pad) + var(--pbx-fade-depth, 0px));
+	padding-bottom: calc(var(--pbx-pad) + var(--pbx-bar, 0px) + var(--pbx-fade-depth, 0px));
 }
 
 .pbx[data-look="bubble"] .pbx-placeholder {
@@ -1422,16 +1431,17 @@
 	color: rgb(var(--pbx-record-rgb));
 }
 
-/* The send bar, on a touch screen, under the text: shown while there is something to send and Polybius's keyboard is
-   not up (its own bar sends then). A thin line, as a phone's home indicator; swiped up it rises (`data-armed`) and the
-   message goes as it is let go. The round buttons stay on the text's last line, above it. */
+/* The send bar, on a touch screen, at the bottom of the text: shown while there is something to send and Polybius's
+   keyboard is not up (its own bar sends then). It is the thin strip alone, as a phone's home indicator, nothing around
+   it: what one touches is the strip. The text scrolls on behind it, and the strip, a little see-through, blurs what
+   passes there; at rest, the text's last line stands just above it (the text's room below, `--pbx-bar`). Swiped up it
+   rises (`data-armed`) and the message goes as it is let go. The round buttons stay on the text's last line. */
 .pbx-sendbar {
 	display: none;
 }
 
 .pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus]) {
-	--pbx-bar: 22px;
-	padding-bottom: var(--pbx-bar);
+	--pbx-bar: 14px;
 }
 
 .pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus]) .pbx-round {
@@ -1442,12 +1452,18 @@
 	position: absolute;
 	z-index: 4;
 	right: 0;
-	bottom: 0;
+	bottom: 7px;
 	left: 0;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	height: var(--pbx-bar);
+	display: block;
+	width: 34%;
+	max-width: 140px;
+	height: 6px;
+	margin-inline: auto;
+	border-radius: 9999px;
+	overflow: hidden;
+	-webkit-backdrop-filter: blur(6px);
+	backdrop-filter: blur(6px);
+	transition: transform 0.2s var(--pbx-ease);
 	cursor: pointer;
 	touch-action: none;
 	-webkit-tap-highlight-color: transparent;
@@ -1457,20 +1473,20 @@
 }
 
 .pbx-sendbar-line {
-	width: 34%;
-	max-width: 140px;
-	height: 5px;
-	border-radius: 9999px;
+	display: block;
+	width: 100%;
+	height: 100%;
 	background-color: var(--pbx-text);
-	opacity: 0.32;
-	transition:
-		opacity 0.2s var(--pbx-ease),
-		transform 0.2s var(--pbx-ease);
+	opacity: 0.45;
+	transition: opacity 0.2s var(--pbx-ease);
+}
+
+.pbx-sendbar[data-armed] {
+	transform: translateY(-4px) scaleX(1.12);
 }
 
 .pbx-sendbar[data-armed] .pbx-sendbar-line {
 	opacity: 0.85;
-	transform: translateY(-4px) scaleX(1.12);
 }
 
 /* Polybius's own keyboard types here (keyboard.js): while it is up (the box has the focus), a box with its tools has
