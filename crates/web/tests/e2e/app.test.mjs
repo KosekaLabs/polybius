@@ -983,6 +983,59 @@ async function steps(page) {
 		}
 		assert.deepEqual(wrong, [], "each message stands whole above the box and its blur")
 	})
+
+	// (Tapped, a transcript brought up the system's keyboard; a terminal kept it on purpose.)
+	await test(page, "on a phone, a transcript and a terminal type with Polybius's keyboard", async () => {
+		const chip = ".pbx-editor .pbx-chip[data-voice]"
+		const said = ".pbx-preview .voice-said-text[data-editable]"
+		const text = `document.querySelector(${JSON.stringify(said)}).textContent`
+		await page.tap(".pbx-record")
+		await page.until(`!!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+		await sleep(1500)
+		await page.tap(".pbx-rec:not([hidden]), .pbx-record")
+		await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "the voice message in the box", 30_000)
+		await page.tap(`${chip} .pbx-voice-text`)
+		await page.until(`!!document.querySelector(${JSON.stringify(said)})`, "its transcript", 30_000)
+		await page.tap(said)
+		await page.until(
+			`(() => {
+				const field = document.querySelector(${JSON.stringify(said)})
+				return document.activeElement === field && field.getAttribute("inputmode") === "none" &&
+					document.documentElement.classList.contains("own-keyboard-up")
+			})()`,
+			"Polybius's keyboard on the transcript"
+		)
+		const before = await page.eval(`${text}.length`)
+		await page.tap('.pkb-key[aria-label="x"], .pkb-key[aria-label="X"]')
+		await page.until(`${text}.length === ${before + 1} && /x/i.test(${text})`, "the key typed into the transcript")
+		page.healthy()
+		await page.eval(`(() => {
+			const script = document.createElement("script")
+			script.src = "/vendor/xterm/xterm.js"
+			document.head.append(script)
+		})()`)
+		await page.until(`!!window.Terminal`, "xterm.js")
+		await page.eval(`(() => {
+			const host = document.createElement("div")
+			host.id = "e2e-terminal"
+			host.style = "position:fixed;inset:0 0 auto 0;height:120px;z-index:1"
+			document.body.append(host)
+			const terminal = new (window.Terminal.Terminal || window.Terminal)()
+			terminal.open(host)
+			const field = host.querySelector("textarea")
+			window.e2eTyped = ""
+			field.polybiusType = (data) => { window.e2eTyped += data }
+			field.focus()
+		})()`)
+		await page.until(
+			`document.querySelector("#e2e-terminal textarea").getAttribute("inputmode") === "none" &&
+				document.activeElement === document.querySelector("#e2e-terminal textarea")`,
+			"Polybius's keyboard on the terminal"
+		)
+		for (const letter of ["a", "b"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
+		await page.until(`window.e2eTyped.toLowerCase() === "ab"`, "the keys sent to the terminal")
+		await page.eval(`document.querySelector("#e2e-terminal").remove()`)
+	})
 }
 
 try {

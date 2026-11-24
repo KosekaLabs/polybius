@@ -1757,11 +1757,12 @@ function onResize() {
 // ---- Fields: every field of text in the app ------------------------------------------------------------------------
 //
 // Besides the message box, every field of text of the page (an input of text, a search, an address, a number, a
-// password, or a text area) types with this keyboard on a phone, never with the system's: it asks the browser for none
+// password, a text area, a text one edits in place such as a voice message's transcript, or a terminal) types with this
+// keyboard on a phone, never with the system's: it asks the browser for none
 // (`inputmode="none"`, set as it comes into the page, so that the system's never shows even for a moment), and the
-// keyboard comes as it takes the focus and goes as it loses it (or leaves the page). Only a terminal's field
-// (`.xterm`, which reads keys of its own) and one marked `data-system-keyboard` keep the system's. It types into the
-// field as a person would (the browser's `input` event follows each change, so the page sees it); new line presses
+// keyboard comes as it takes the focus and goes as it loses it (or leaves the page). Only a field marked
+// `data-system-keyboard` keeps the system's. A terminal gets what each key sends (`polybiusType`, set by terminal.rs). It
+// types into the field as a person would (the browser's `input` event follows each change, so the page sees it); new line presses
 // Enter (the field's form is sent, unless the page took the key), tab goes to the next field, and the bar above the
 // keyboard sends the field's form. A field whose words start no sentence (`autocapitalize="off"`, an input unless it
 // says otherwise, an address, a password) gets no capital by itself and no ". " from two spaces.
@@ -1780,8 +1781,10 @@ const FIELDS = [
 	'input[type="password"]',
 	'input[type="number"]',
 	"textarea",
+	// (The message box's own text goes through the box: `show(hooks)`.)
+	'[contenteditable]:not([contenteditable="false"]):not(.pbx-editor)',
 ].join(", ")
-const KEPT = '.xterm, [data-system-keyboard]'
+const KEPT = "[data-system-keyboard]"
 const SET_MODE = "data-pkb-inputmode" // (the field's own `inputmode`, while the keyboard's stands in its place)
 const fieldHooks = new WeakMap()
 let fieldWatch = null
@@ -1857,6 +1860,11 @@ function capitalizes(field) {
 function hooksOf(field) {
 	let hooks = fieldHooks.get(field)
 	if (hooks) return hooks
+	if (field.closest?.(".xterm") || field.isContentEditable) {
+		hooks = field.closest?.(".xterm") ? terminalHooks(field) : editableHooks(field)
+		fieldHooks.set(field, hooks)
+		return hooks
+	}
 	const span = () => {
 		const end = field.value.length
 		try {
@@ -1940,6 +1948,123 @@ function hooksOf(field) {
 	return hooks
 }
 
+// What the keyboard needs of a terminal: each key is what a terminal's keyboard sends (`polybiusType`, terminal.rs),
+// and the shell keeps the text. Its words start no sentence.
+function terminalHooks(field) {
+	const type = (data) => field.polybiusType?.(data)
+	return {
+		root: field,
+		editor: field,
+		field: true,
+		text: () => ({before: "", after: "", code: true}),
+		insert: (text) => type(text.replace(/\r?\n/g, "\r")),
+		backspace: (byWord) => type(byWord ? "\x17" : "\x7f"),
+		enter: () => type("\r"),
+		tab: () => type("\t"),
+		replace: (before, _after, text) => type("\x7f".repeat(before) + text),
+		move(steps) {
+			if (!steps) return false
+			type((steps > 0 ? "\x1b[C" : "\x1b[D").repeat(Math.abs(steps)))
+			return true
+		},
+		blur: () => field.blur(),
+		ready: () => false,
+		send() {},
+	}
+}
+
+// What the keyboard needs of a text edited in place (a voice message's transcript): its plain text, as one piece.
+function editableHooks(field) {
+	const words = () => field.textContent
+	const offset = (node, at) => {
+		const before = document.createRange()
+		before.selectNodeContents(field)
+		before.setEnd(node, at)
+		return before.toString().length
+	}
+	const span = () => {
+		const end = words().length
+		const selection = getSelection()
+		if (!selection?.rangeCount || !field.contains(selection.anchorNode)) return [end, end]
+		const range = selection.getRangeAt(0)
+		return [offset(range.startContainer, range.startOffset), offset(range.endContainer, range.endOffset)]
+	}
+	// The caret at `at`, kept in sight in what scrolls the text (clear of a header over its top).
+	const place = (at) => {
+		const node = field.firstChild
+		const selection = getSelection()
+		if (node?.nodeType === 3) selection?.collapse(node, Math.min(at, node.length))
+		else selection?.collapse(field, 0)
+		const scroller = field.parentElement
+		if (!scroller) return
+		if (at >= words().length) {
+			scroller.scrollTop = scroller.scrollHeight
+			return
+		}
+		const caret = selection?.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : null
+		if (!caret?.height) return
+		const box = scroller.getBoundingClientRect()
+		const margin = 40
+		if (caret.bottom > box.bottom - margin) scroller.scrollTop += caret.bottom - box.bottom + margin
+		else if (caret.top < box.top + margin) scroller.scrollTop -= box.top + margin - caret.top
+	}
+	const put = (start, end, text) => {
+		if (!text && start === end) return
+		const now = words()
+		const next = now.slice(0, start) + text + now.slice(end)
+		field.textContent = next
+		// (A last new line shows as a line only with something after it.)
+		if (next.endsWith("\n")) field.append(document.createElement("br"))
+		place(start + text.length)
+		const init = {bubbles: true, inputType: text ? "insertText" : "deleteContentBackward", data: text || null}
+		field.dispatchEvent(new InputEvent("input", init))
+	}
+	const hooks = {
+		root: field,
+		editor: field,
+		field: true,
+		text() {
+			const [start, end] = span()
+			const now = words()
+			return {before: now.slice(0, start), after: now.slice(end), code: false}
+		},
+		insert(text) {
+			const [start, end] = span()
+			put(start, end, text)
+		},
+		backspace(byWord) {
+			const [start, end] = span()
+			if (start !== end) put(start, end, "")
+			else if (start > 0) put(deleteFrom(words(), start, byWord), start, "")
+		},
+		enter() {
+			const init = {key: "Enter", code: "Enter", bubbles: true, cancelable: true}
+			if (field.dispatchEvent(new KeyboardEvent("keydown", init))) hooks.insert("\n")
+		},
+		tab() {
+			hooks.insert("\t")
+		},
+		replace(before, after, text) {
+			const [start, end] = span()
+			put(Math.max(0, start - before), Math.min(words().length, end + after), text)
+		},
+		move(steps) {
+			field.normalize()
+			const [start] = span()
+			const to = clampTo(start + steps, 0, words().length)
+			if (to === start) return false
+			place(to)
+			return true
+		},
+		blur() {
+			field.blur()
+		},
+		ready: () => false,
+		send() {},
+	}
+	return hooks
+}
+
 // A field took the focus: the keyboard types into it, and the field stays in view above it once it is up.
 function onFieldFocus(event) {
 	const field = event.target
@@ -1950,6 +2075,11 @@ function onFieldFocus(event) {
 		field.setAttribute("inputmode", "none")
 	}
 	show(hooksOf(field))
+	// (A terminal is fitted above the keyboard instead: keyboard.css.)
+	if (field.closest?.(".xterm")) {
+		makeRoom(null)
+		return
+	}
 	makeRoom(field)
 	setTimeout(() => {
 		if (shown?.editor === field && typeof field.scrollIntoView === "function") field.scrollIntoView({block: "nearest", behavior: "smooth"})

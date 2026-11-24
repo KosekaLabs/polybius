@@ -309,6 +309,11 @@
 	padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
 }
 
+/* A terminal the keyboard types into is fitted above it (terminal.rs follows its size): the prompt stays in sight. */
+:root.own-keyboard-up:has(.xterm-helper-textarea:focus) .terminal-body {
+	margin-bottom: calc(var(--term-gap) + var(--own-keyboard, 0px));
+}
+
 @media (prefers-reduced-motion: reduce) {
 	[data-keyboard-room],
 	.dialog-frame {

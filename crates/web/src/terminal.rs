@@ -680,6 +680,10 @@ impl Terminals {
             send_size(id, read("cols") as u32, read("rows") as u32);
         });
         terminal.on_data(typed.as_ref().unchecked_ref());
+        // (Polybius's keyboard on a phone sends its keys through this: `keyboard.js`.)
+        if let Ok(Some(field)) = host.query_selector("textarea") {
+            let _ = js_sys::Reflect::set(&field, &JsValue::from_str("polybiusType"), typed.as_ref());
+        }
         terminal.on_binary(binary.as_ref().unchecked_ref());
         terminal.on_resize(resized.as_ref().unchecked_ref());
         LIVE.with_borrow_mut(|live| {
