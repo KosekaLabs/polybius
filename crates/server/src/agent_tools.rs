@@ -2338,7 +2338,7 @@ pub(crate) mod tests {
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[52..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[53..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
