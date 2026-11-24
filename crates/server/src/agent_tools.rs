@@ -2333,7 +2333,7 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[49..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[50..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
