@@ -872,7 +872,7 @@ fn backups_card(store: Store) -> View {
                     view! {}
                 })
             }
-            p(class="hint") { (tr("A copy of the whole workspace, once a day: its conversations, files and repositories. Unchanged files are shared between copies, so each takes little room. A full path on the server; leave it empty for no backups.")) }
+            p(class="hint") { (tr("A copy of the whole workspace, once a day: its conversations, files and repositories. Unchanged files are shared between copies, so each takes little room. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your backups' folder, say); leave it empty for no backups.")) }
         }
         div(class="space-y-1") {
             (listing)

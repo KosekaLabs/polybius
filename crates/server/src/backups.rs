@@ -5,8 +5,8 @@
 //! place is set (by `POLYBIUS_BACKUPS`, set at installation, or by an admin in the settings), and one whenever it is
 //! asked (the settings, or `polybius backup`); it keeps the last few, fourteen unless told otherwise.
 //!
-//! The folder chosen (`/var/backups`, say) holds them in `polybius-backup/`, each a mirror of the program's folder and
-//! the data folder (see `layout`): `.polybius/` (its `env` and `keys/`) and `polybius/` (its `layout.json` and
+//! The folder chosen is Polybius's own, empty at first (`polybius` in the server's folder for backups: `/backup/polybius`,
+//! say), and holds them directly, each a mirror of the program's folder and the data folder (see `layout`): `.polybius/` (its `env` and `keys/`) and `polybius/` (its `layout.json` and
 //! `workspaces/<ws>/`, as there, without the agent's copies, build caches or sessions). A build cache in a channel's
 //! data folder or the agent's home is left out: any folder that says it is one with a `CACHEDIR.TAG` (the cache
 //! directories' convention, which Cargo follows in every `target`).
@@ -70,8 +70,9 @@ pub fn is_backup_name(name: &str) -> bool {
         && bytes.iter().enumerate().all(|(at, b)| if matches!(at, 4 | 7 | 10) { *b == b'-' } else { b.is_ascii_digit() })
 }
 
-/// The folder that holds Polybius's backups in the folder chosen for them.
-pub const MIRROR: &str = "polybius-backup";
+/// The folder that held Polybius's backups in the folder chosen for them, once: a folder of its own is chosen now (see
+/// `adopt_old_folder`).
+const OLD_MIRROR: &str = "polybius-backup";
 /// The program's folder in a backup, and the data folder there.
 const PROGRAM: &str = ".polybius";
 const DATA: &str = "polybius";
@@ -81,24 +82,52 @@ pub async fn folder(state: &AppState) -> ApiResult<Option<PathBuf>> {
     folder_in(&state.accounts).await
 }
 
-/// Where backups go, from the database alone (for a restore, the server stopped): `polybius-backup/` in the folder
-/// chosen for them (see `chosen_in`).
+/// Where backups go, from the database alone (for a restore, the server stopped): the folder an admin chose (empty:
+/// none), else `POLYBIUS_BACKUPS`, else none.
 pub async fn folder_in(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
-    Ok(chosen_in(db).await?.map(|chosen| within(&chosen)))
-}
-
-/// Where the backups are in the folder chosen for them (see `folder_in`).
-pub fn within(chosen: &FsPath) -> PathBuf {
-    chosen.join(MIRROR)
-}
-
-/// The folder chosen for backups: the setting an admin chose (empty: none), else `POLYBIUS_BACKUPS`, else none.
-pub async fn chosen_in(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
     let chosen = match setting(db, "backup_folder").await? {
         Some(chosen) => chosen,
         None => std::env::var("POLYBIUS_BACKUPS").unwrap_or_default(),
     };
     Ok(Some(chosen.trim().to_owned()).filter(|f| !f.is_empty()).map(PathBuf::from))
+}
+
+/// Backups were once kept in a `polybius-backup/` that Polybius made in the folder chosen (`/backup`); now the folder
+/// chosen is Polybius's own and holds them directly. Run once at start: that `polybius-backup/` becomes `polybius/`
+/// beside it (`/backup/polybius`: renamed, on the same disk, the backups and their links kept) and is chosen in its
+/// stead. Where `polybius/` is taken already, nothing is moved and no folder stays chosen (backups would otherwise go
+/// into the shared folder itself): the admins are told to choose one. Answers the folder chosen now, if it changed.
+pub async fn adopt_old_folder(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
+    let Some(chosen) = folder_in(db).await? else { return Ok(None) };
+    let old = chosen.join(OLD_MIRROR);
+    if !old.is_dir() {
+        return Ok(None);
+    }
+    let own = chosen.join("polybius");
+    let moved = crate::layout::empty_or_absent(&own)
+        && (!own.exists() || std::fs::remove_dir(&own).is_ok())
+        && std::fs::rename(&old, &own)
+            .map_err(|e| tracing::error!("backups: {} could not become {}: {e}", old.display(), own.display()))
+            .is_ok();
+    if moved {
+        set_setting(db, "backup_folder", Some(&own.to_string_lossy())).await?;
+        tracing::info!("backups: {} is now {}, the folder chosen for them", old.display(), own.display());
+        Ok(Some(own))
+    } else {
+        set_setting(db, "backup_folder", Some("")).await?;
+        tracing::error!(
+            "backups: {} could not become {} (taken): no folder is chosen for backups now",
+            old.display(),
+            own.display()
+        );
+        Err(ApiError::BadRequest(
+            words(
+                "Backups stopped: their old folder {old} could not become {own}. Choose a folder of Polybius's own for them.",
+            )
+            .with("old", old.to_string_lossy().as_ref())
+            .with("own", own.to_string_lossy().as_ref()),
+        ))
+    }
 }
 
 async fn keep(state: &AppState) -> ApiResult<i64> {
@@ -584,6 +613,9 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
 /// Makes the day's backup whenever it is due, as long as the server runs.
 pub fn schedule(state: AppState) {
     tokio::spawn(async move {
+        if let Err(problem) = adopt_old_folder(&state.accounts).await {
+            alert_admins(&state, problem).await;
+        }
         loop {
             tokio::time::sleep(CHECK).await;
             if_due(&state).await;
@@ -591,8 +623,9 @@ pub fn schedule(state: AppState) {
     });
 }
 
-/// A place for backups, checked: absolute, outside the workspace's own folder, and one Polybius can write in (with its
-/// `polybius-backup/` made in it).
+/// A place for backups, checked: absolute, outside the workspace's own folder, Polybius's own (empty, or holding only its
+/// backups: they are kept in it directly, and the oldest removed), and one Polybius can write in (made if it is not
+/// there).
 async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
     use std::path::Component;
     let folder = PathBuf::from(raw.trim());
@@ -619,6 +652,9 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
         return Err(ApiError::BadRequest("Backups cannot go where the web client is served from.".into()));
     }
     let made = !resolved.exists();
+    if !made && !resolved.is_dir() {
+        return Err(ApiError::BadRequest("This folder cannot be used.".into()));
+    }
     tokio::fs::create_dir_all(&resolved)
         .await
         .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", resolved.display()).into()))?;
@@ -626,21 +662,27 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let _ = tokio::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(0o700)).await;
     }
-    let folder = resolved;
-    let backups = within(&folder);
-    if !backups.exists() {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::create_dir_all(&backups)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", backups.display()).into()))?;
-        let _ = tokio::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700)).await;
+    if !holds_only_backups(&resolved) {
+        return Err(ApiError::BadRequest(
+            "Choose a folder of Polybius's own, empty at first: make a polybius folder in your backups' folder (/var/backups/polybius, say).".into(),
+        ));
     }
-    let probe = backups.join(".polybius-probe");
+    let folder = resolved;
+    let probe = folder.join(".polybius-probe");
     tokio::fs::write(&probe, b"")
         .await
         .map_err(|e| ApiError::BadRequest(format!("Polybius cannot write in {}: {e}.", folder.display()).into()))?;
     let _ = tokio::fs::remove_file(&probe).await;
     Ok(folder)
+}
+
+/// Whether a folder holds nothing but Polybius's backups (made or being made), or nothing: one it may keep them in.
+fn holds_only_backups(folder: &FsPath) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    entries.flatten().all(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        is_backup_name(name.strip_suffix(".partial").unwrap_or(&name)) || name == ".polybius-probe"
+    })
 }
 
 async fn overview(state: &AppState) -> ApiResult<Backups> {
@@ -658,10 +700,8 @@ async fn overview(state: &AppState) -> ApiResult<Backups> {
         .as_ref()
         .filter(|(made_in, _)| folder.as_ref() == Some(made_in))
         .map(|(_, problem)| problem.clone());
-    // (The folder as chosen: the backups are in its `polybius-backup/`.)
-    let chosen = chosen_in(&state.accounts).await?;
     Ok(Backups {
-        folder: chosen.map(|f| f.to_string_lossy().into_owned()),
+        folder: folder.map(|f| f.to_string_lossy().into_owned()),
         keep: keep(state).await?,
         backups,
         running: RUNNING.try_lock().is_err(),
@@ -1184,8 +1224,8 @@ mod tests {
         std::fs::create_dir_all(layout.session((1, None))).unwrap();
         std::fs::write(layout.session((1, None)).join("transcript"), b"chat").unwrap();
         // An earlier backup, beside: what did not change is linked to it.
-        let chosen = root.join("backups");
-        let place = within(&chosen);
+        let chosen = root.join("backups/polybius");
+        let place = chosen.clone();
         let earlier = place.join("2026-11-01-000000");
         let earlier_log = earlier.join("polybius/workspaces/atlas/channels/general/data/runs/loss.log");
         std::fs::create_dir_all(earlier_log.parent().unwrap()).unwrap();
@@ -1195,7 +1235,7 @@ mod tests {
         let modified = std::fs::metadata(&log).unwrap().modified().unwrap();
         std::fs::File::open(&earlier_log).unwrap().set_modified(modified).unwrap();
         crate::db::set_setting(&state.accounts, "backup_folder", Some(&chosen.to_string_lossy())).await.unwrap();
-        assert_eq!(folder(&state).await.unwrap(), Some(chosen.join("polybius-backup")));
+        assert_eq!(folder(&state).await.unwrap(), Some(chosen.clone()));
         let made = made(&state, &place).await;
         let backup = place.join(&made.name);
         let ws = backup.join("polybius/workspaces/atlas");
@@ -1246,7 +1286,7 @@ mod tests {
         std::fs::write(w.join("channels/general/data/model.bin"), b"weights").unwrap();
         std::fs::create_dir_all(from.layout.signing_keys()).unwrap();
         std::fs::write(from.layout.signing_keys().join("1"), b"key").unwrap();
-        let place = within(&from_root.join("backups"));
+        let place = from_root.join("backups/polybius");
         std::fs::create_dir_all(&place).unwrap();
         let backup = made(&from, &place).await;
         let push = std::fs::read(from.layout.push_key()).unwrap();
@@ -1274,5 +1314,52 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(&from_root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Backups once went into `polybius-backup/` in the folder chosen (`/backup`): that folder becomes Polybius's own
+    /// beside it (`/backup/polybius`), chosen in its stead, the backups in it as they were.
+    #[tokio::test]
+    async fn the_old_backups_folder_becomes_polybius_s_own() {
+        let (state, root) = new_workspace("adopt").await;
+        let chosen = root.join("backup");
+        let old = chosen.join("polybius-backup/2026-11-01-000000");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("backup.json"), br#"{"made_at":0,"version":"0","size":0}"#).unwrap();
+        crate::db::set_setting(&state.accounts, "backup_folder", Some(&chosen.to_string_lossy())).await.unwrap();
+        let own = chosen.join("polybius");
+        assert_eq!(adopt_old_folder(&state.accounts).await.unwrap(), Some(own.clone()));
+        assert_eq!(folder(&state).await.unwrap(), Some(own.clone()));
+        assert!(own.join("2026-11-01-000000/backup.json").is_file());
+        assert!(!chosen.join("polybius-backup").exists());
+        assert_eq!(list(&own).len(), 1);
+        // (Once is enough: nothing more to adopt.)
+        assert_eq!(adopt_old_folder(&state.accounts).await.unwrap(), None);
+        let (state, root) = new_workspace("adopt-taken").await;
+        let chosen = root.join("backup");
+        std::fs::create_dir_all(chosen.join("polybius-backup/2026-11-01-000000")).unwrap();
+        std::fs::create_dir_all(chosen.join("polybius")).unwrap();
+        std::fs::write(chosen.join("polybius/someone-else.txt"), b"theirs").unwrap();
+        crate::db::set_setting(&state.accounts, "backup_folder", Some(&chosen.to_string_lossy())).await.unwrap();
+        // Where `polybius` is taken, nothing moves, and no folder stays chosen (not the shared one).
+        assert!(adopt_old_folder(&state.accounts).await.is_err());
+        assert_eq!(folder(&state).await.unwrap(), None);
+        assert!(chosen.join("polybius-backup/2026-11-01-000000").is_dir());
+        assert!(chosen.join("polybius/someone-else.txt").is_file());
+    }
+
+    /// The folder chosen for backups is Polybius's own: empty, or holding only its backups.
+    #[tokio::test]
+    async fn backups_go_only_into_a_folder_of_polybius_s_own() {
+        let (state, root) = new_workspace("own-folder").await;
+        let shared = root.join("backup");
+        std::fs::create_dir_all(shared.join("lost+found")).unwrap();
+        assert!(set(&state, Some(&shared.to_string_lossy()), None).await.is_err());
+        let own = shared.join("polybius");
+        assert_eq!(set(&state, Some(&own.to_string_lossy()), None).await.unwrap(), Some(own.clone()));
+        std::fs::create_dir_all(own.join("2026-11-01-000000")).unwrap();
+        std::fs::create_dir_all(own.join("2026-11-02-000000.partial")).unwrap();
+        assert_eq!(set(&state, Some(&own.to_string_lossy()), None).await.unwrap(), Some(own.clone()));
+        std::fs::write(own.join("notes.txt"), b"mine").unwrap();
+        assert!(set(&state, Some(&own.to_string_lossy()), None).await.is_err());
     }
 }

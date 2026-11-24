@@ -1192,7 +1192,7 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
         }
         let folder = chosen.or_else(|| {
             let given = std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty())?;
-            Some(backups::within(Path::new(given.trim())))
+            Some(PathBuf::from(given.trim()))
         });
         let Some(folder) = folder else { bail!("Where the backups are is not known: give the backup's path.") };
         folder.join(given)
