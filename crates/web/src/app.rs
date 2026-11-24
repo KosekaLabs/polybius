@@ -539,6 +539,7 @@ pub fn App() -> View {
                     ThreadPanel()
                     (if terminal.get() { view! { crate::terminal::RunMenu() } } else { view! {} })
                     Dialogs()
+                    crate::calls::CallLayer()
                 }
             },
         })

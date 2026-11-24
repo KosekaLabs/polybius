@@ -339,6 +339,10 @@ pub struct Store {
     pub terminals_version: Signal<u32>,
     /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
     pub browser_tabs_version: Signal<(Id, u32)>,
+    /// The calls under way in one's conversations, by conversation (`calls.rs`).
+    pub calls: Signal<HashMap<Id, polybius_protocol::Call>>,
+    /// The call this page is in, if any.
+    pub in_call: Signal<Option<crate::calls::InCall>>,
     /// The person whose devices changed last, and how many changes there were: what lists their devices reads them again.
     pub devices_changed: Signal<(Id, u32)>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
@@ -521,6 +525,8 @@ impl Store {
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
             browser_tabs_version: create_signal((0, 0)),
+            calls: create_signal(HashMap::new()),
+            in_call: create_signal(None),
             devices_changed: create_signal((0, 0)),
             code_focus: create_signal(None),
             review_drafts: create_signal(HashMap::new()),
@@ -1171,6 +1177,10 @@ impl Store {
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
+            Event::CallChanged(call) => crate::calls::changed(*self, call),
+            Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),
+            Event::CallJoined { channel_id, leg, others } => crate::calls::joined(*self, channel_id, leg, &others),
+            Event::CallRelay { channel_id, from, data } => crate::calls::relayed(*self, channel_id, from, &data),
             Event::UpdateAvailable { available } => self.update_available.set(available),
             Event::Fault(fault) => self.faults.update(|f| {
                 f.retain(|o| (o.channel_id, o.thread_root) != (fault.channel_id, fault.thread_root));

@@ -1,7 +1,7 @@
 // The whole app in a real browser: a server of its own (a data folder of its own, on a port of its own), the web client
 // as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
 // with its passkey (a virtual one), a channel made, a message written and sent, then edited, a thread replied in, one
-// deleted, a second person invited who sees a mention of them come live and talks in private, a voice message recorded
+// deleted, a second person invited who sees a mention of them come live and talks in private, then calls (camera on, a fake one), a voice message recorded
 // (a fake microphone), its transcript corrected in the box, sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and
 // a canvas made and kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and
 // sending on a phone's screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash
@@ -316,7 +316,7 @@ async function main() {
 	const server = await run(
 		serverProgram,
 		[],
-		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, POLYBIUS_TRANSCRIBE: transcriber, RUST_LOG: "info"},
+		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, POLYBIUS_TRANSCRIBE: transcriber, POLYBIUS_ICE_SERVERS: "", RUST_LOG: "info"},
 		/\?invite=([A-Za-z0-9_-]+)/,
 		"the server"
 	)
@@ -643,6 +643,47 @@ async function steps(page) {
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread after a reload")
 		} catch (e) {
 			// (Bo's page too, to see what Bo saw.)
+			const shot = await bo.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
+			if (shot) writeFileSync(join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure-bo.png"), Buffer.from(shot.data, "base64"))
+			throw e
+		}
+	})
+
+	// A call in the direct conversation: Ada calls Bo with her camera on, his page rings, he answers with his; each page
+	// receives the other's sound and picture (straight between the pages, the server carrying only what they say to
+	// find each other); Bo turns his camera off and Ada sees it; Ada hangs up, and the call ends on both pages.
+	await test(page, "a call: rung, answered, heard and seen both ways, hung up", async () => {
+		// (The other page's tile: its video, playing a stream with sound and picture.)
+		const receives = `(() => { const v = document.querySelector(".call-panel .call-tile:nth-child(2) video");
+			const s = v && v.srcObject; return !!s && s.getAudioTracks().length > 0 && s.getVideoTracks().length > 0 && v.readyState >= 2 && v.videoWidth > 0 })()`
+		try {
+			await partyRow(page, "Bo Builder", "bo")
+			await page.click('[data-e2e="bo"]')
+			await page.until(`!!document.querySelector('[data-e2e="bo"][aria-current="page"]')`, "the conversation with Bo")
+			await page.click('.main-head button[aria-label="Call"]')
+			await page.until(
+				`(() => { const r = [...document.querySelectorAll('[role="menuitem"]')].find((r) => r.textContent.includes("Video call"));
+					if (!r) return null; r.setAttribute("data-e2e", "video-call"); return true })()`,
+				"the call's menu"
+			)
+			await page.click('[data-e2e="video-call"]')
+			await page.until(`!!document.querySelector(".call-panel")`, "the call's panel, on Ada's page")
+			await bo.until(`!!document.querySelector(".call-ring")`, "the call ringing, on Bo's page")
+			await bo.click('.call-ring button[aria-label="Answer with the camera on"]')
+			await bo.until(`!document.querySelector(".call-ring") && document.querySelectorAll(".call-panel .call-tile").length === 2`, "the call, on Bo's page")
+			await page.until(`document.querySelectorAll(".call-panel .call-tile").length === 2`, "Bo in the call, on Ada's page")
+			await page.until(receives, "Bo's sound and picture, on Ada's page")
+			await bo.until(receives, "Ada's sound and picture, on Bo's page")
+			// Bo turns his camera off: Ada sees his picture go.
+			await bo.click('.call-panel button[aria-label="Turn the camera off"]')
+			await page.until(`document.querySelector(".call-panel .call-tile:nth-child(2) video").classList.contains("off")`, "Bo's camera off, on Ada's page")
+			// Ada hangs up: the call ends on both pages, and the camera and the microphone are let go.
+			await page.click('.call-panel button[aria-label="Hang up"]')
+			await page.until(`!document.querySelector(".call-panel")`, "the call gone, on Ada's page")
+			await bo.until(`!document.querySelector(".call-panel")`, "the call ended, on Bo's page")
+			const gone = await page.eval(`fetch("/api/calls/ice").then((r) => r.status)`)
+			assert.equal(gone, 200, "the call's servers are asked for")
+		} catch (e) {
 			const shot = await bo.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
 			if (shot) writeFileSync(join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure-bo.png"), Buffer.from(shot.data, "base64"))
 			throw e
