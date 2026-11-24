@@ -6876,14 +6876,27 @@
 		pointer-events: none;
 	}
 
+	/* Who calls, with decline and answer; beneath, what to give and take once answered. */
 	.call-ring {
+		display: flex;
+		flex-direction: column;
+		gap: calc(var(--space) / 2);
+		padding: var(--space);
+		border-radius: 1.75rem;
+		pointer-events: auto;
+		animation: call-ring-in 240ms ease-out;
+	}
+
+	.call-ring-head {
 		display: flex;
 		align-items: center;
 		gap: var(--space);
-		padding: var(--space);
-		border-radius: 9999px;
-		pointer-events: auto;
-		animation: call-ring-in 240ms ease-out;
+	}
+
+	.call-ring-choices {
+		display: flex;
+		justify-content: center;
+		gap: calc(var(--space) / 2);
 	}
 
 	@keyframes call-ring-in {
@@ -6994,7 +7007,8 @@
 
 	.call-buttons {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: center;
-		gap: var(--space);
+		gap: calc(var(--space) / 2);
 	}
 }

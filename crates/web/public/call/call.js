@@ -3,7 +3,8 @@
 // find each other (offers, answers, candidates) goes through the app's live connection: the app gives it to `onSend`,
 // and hands what comes back to `signal`. The page that joins offers to those already there; the others answer. Every
 // connection carries one sound and one picture from the start, so the camera turns on and off by changing the picture
-// sent, never by negotiating again. The app shows each page of the call in a tile with a video element, which it
+// sent (the camera's, the screen shared, or none), never by negotiating again. The call's sound may be turned off on
+// this page alone (its elements muted). The app shows each page of the call in a tile with a video element, which it
 // registers here (`attach`): the stream goes into it as soon as both are there.
 
 const state = {
@@ -12,10 +13,13 @@ const state = {
 	local: null, // MediaStream: the microphone, and the camera while on
 	audio: true,
 	video: false,
+	sound: true, // the others' sound played here
+	screen: null, // {track, stream}: the screen shared, sent in the camera's stead
 	peers: new Map(), // leg -> {pc, stream, pending: candidates waiting for the description}
 	elements: new Map(), // leg ("me" for this page) -> video element
 	onSend: null,
 	onFail: null,
+	onScreenEnd: null,
 	ringing: null,
 }
 
@@ -35,14 +39,26 @@ function videoTrack() {
 	return state.local?.getVideoTracks()[0] || null
 }
 
+// The picture sent: the screen shared, else the camera while on, else none.
+function sentVideo() {
+	return state.screen?.track || (state.video ? videoTrack() : null)
+}
+
+function sendVideo() {
+	for (const {pc} of state.peers.values()) {
+		const sender = pc.getTransceivers().find((t) => t.receiver.track?.kind === "video")?.sender
+		if (sender) sender.replaceTrack(sentVideo()).catch(() => {})
+	}
+}
+
 // Puts a stream into the element shown for a leg, when both are there.
 function show(leg) {
 	const element = state.elements.get(leg)
 	if (!element) return
-	const stream = leg === "me" ? state.local : state.peers.get(leg)?.stream
+	const stream = leg === "me" ? state.screen?.stream || state.local : state.peers.get(leg)?.stream
 	if (!stream) return
-	// (This page's own sound is never played back to it.)
-	if (leg === "me") element.muted = true
+	// (This page's own sound is never played back to it; the others' only while the call's sound is on.)
+	element.muted = leg === "me" || !state.sound
 	if (element.srcObject !== stream) element.srcObject = stream
 	const playing = element.play()
 	if (playing && playing.catch) playing.catch(() => {})
@@ -70,7 +86,7 @@ function peer(leg) {
 // The sound and the picture this page sends on a connection: one transceiver each, made by the side that offers, and
 // taken over by the side that answers.
 function sendOn(pc) {
-	const kinds = {audio: audioTrack(), video: state.video ? videoTrack() : null}
+	const kinds = {audio: audioTrack(), video: sentVideo()}
 	for (const kind of ["audio", "video"]) {
 		const transceiver = pc.getTransceivers().find((t) => t.receiver.track?.kind === kind)
 		if (transceiver) {
@@ -122,7 +138,15 @@ function drop(leg) {
 	state.peers.delete(leg)
 }
 
+function stopScreen() {
+	if (!state.screen) return
+	state.screen.track.onended = null
+	state.screen.track.stop()
+	state.screen = null
+}
+
 function stopLocal() {
+	stopScreen()
 	for (const track of state.local?.getTracks() || []) track.stop()
 	state.local = null
 }
@@ -166,10 +190,12 @@ function ringOff() {
 }
 
 window.polybiusCall = {
-	// Where what the page says goes (`(to, data)`), and its problems (`(reason)`).
-	listen(onSend, onFail) {
+	// Where what the page says goes (`(to, data)`), its problems (`(reason)`), and the end of its screen's sharing
+	// stopped from the browser (`(camera)`: whether the camera is sent again).
+	listen(onSend, onFail, onScreenEnd) {
 		state.onSend = onSend
 		state.onFail = onFail
+		state.onScreenEnd = onScreenEnd || null
 	},
 	// Takes the microphone, and the camera if asked, with the servers to find a way through (`{iceServers}`); resolves
 	// to whether the camera is on (a page may refuse the camera and keep the call with sound alone), rejects when the
@@ -211,13 +237,59 @@ window.polybiusCall = {
 		}
 		heard(from, message)
 	},
+	// Plays the others' sound here, or not.
+	setSound(on) {
+		state.sound = on
+		for (const [leg, element] of state.elements) if (leg !== "me") element.muted = !on
+	},
+	// Whether this browser can share a screen.
+	canShare() {
+		return Boolean(navigator.mediaDevices?.getDisplayMedia)
+	},
+	// Shares the screen in the camera's stead (the camera let go), or stops; resolves to whether it is shared.
+	async setScreen(on) {
+		if (on && !state.screen) {
+			let track
+			try {
+				track = (await navigator.mediaDevices.getDisplayMedia({video: true, audio: false})).getVideoTracks()[0]
+			} catch (e) {
+				fail(e)
+				return false
+			}
+			if (!track) return false
+			const camera = videoTrack()
+			if (camera) {
+				camera.stop()
+				state.local?.removeTrack(camera)
+			}
+			state.video = false
+			state.screen = {track, stream: new MediaStream([track])}
+			// (Stopped from the browser's own bar.)
+			track.onended = () => {
+				stopScreen()
+				sendVideo()
+				const element = state.elements.get("me")
+				if (element) element.srcObject = null
+				show("me")
+				if (state.onScreenEnd) state.onScreenEnd(false)
+			}
+		} else if (!on) {
+			stopScreen()
+		}
+		sendVideo()
+		const element = state.elements.get("me")
+		if (element) element.srcObject = null
+		show("me")
+		return Boolean(state.screen)
+	},
 	setAudio(on) {
 		state.audio = on
 		const track = audioTrack()
 		if (track) track.enabled = on
 	},
-	// Turns the camera on or off; resolves to whether it is on.
+	// Turns the camera on (the screen's sharing stopped) or off; resolves to whether it is on.
 	async setVideo(on) {
+		if (on) stopScreen()
 		if (on && !videoTrack()) {
 			try {
 				const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: "user"}})
@@ -237,10 +309,7 @@ window.polybiusCall = {
 			}
 		}
 		state.video = on
-		for (const {pc} of state.peers.values()) {
-			const sender = pc.getTransceivers().find((t) => t.receiver.track?.kind === "video")?.sender
-			if (sender) sender.replaceTrack(on ? videoTrack() : null).catch(() => {})
-		}
+		sendVideo()
 		const element = state.elements.get("me")
 		if (element) element.srcObject = null
 		show("me")
@@ -255,6 +324,7 @@ window.polybiusCall = {
 	hangUp() {
 		for (const leg of [...state.peers.keys()]) drop(leg)
 		stopLocal()
+		state.sound = true
 		state.leg = null
 		for (const element of state.elements.values()) element.srcObject = null
 	},
