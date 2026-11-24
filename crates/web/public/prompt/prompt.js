@@ -3271,6 +3271,8 @@ function mount(host, options) {
 			if (chip && chip === previewed && (event.pointerType !== "mouse" || partAt(event.target, chip) === "text")) return
 			// (A press in the preview itself: its transcript scrolled, or pressed into to correct it.)
 			if (preview.contains(event.target)) return
+			// (A key of Polybius's keyboard, typing into the transcript.)
+			if (event.target.closest?.(".pkb") && preview.contains(document.activeElement)) return
 			hidePreview()
 		},
 		true
