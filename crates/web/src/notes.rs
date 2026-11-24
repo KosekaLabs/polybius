@@ -666,7 +666,7 @@ pub fn Folder() -> View {
                     if opened.is_alive() {
                         opened.update(|o| o.retain(|p| !within(p, &path)));
                     }
-                    store.notice.set(Some(trf("{path} is archived.", &[("path", &path)]).into()));
+                    store.notice.set(Some(trf("{path} is archived.", &[("path", &path)])));
                     load_tree(store, channel_id);
                 }
                 Err(e) => store.fail(e),

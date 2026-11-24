@@ -440,6 +440,50 @@ pub fn runnable(lang: &str) -> bool {
     matches!(lang, "sh" | "bash" | "shell" | "zsh" | "console" | "terminal" | "shell-session")
 }
 
+/// The programs a line of commands commonly starts with, for a block whose language is not written (see `as_commands`).
+const COMMANDS: &str = "apt apt-get brew bun cargo cat cd chmod chown cp curl docker dnf echo export find git go grep \
+                        journalctl kill ln ls make mkdir mv nano nice node npm npx pacman pip pip3 pnpm podman polybius \
+                        python python3 rm rmdir rsync rustup scp sed snap ssh sudo systemctl tail tailscale tar touch trunk \
+                        uv vim wget which yarn";
+
+/// The language a block written without one may be run in, if it reads as commands: every line a comment, a
+/// command a console's `$ ` prompt comes before (`console`), or one that starts with a program commonly run from a
+/// shell, a path to one (`./x`, `~/x`, `/x`) or a variable set for it (`NAME=value x`); and at least one command, a
+/// few dozen lines at most. Otherwise none: code in some language, a program's output, a listing.
+fn as_commands(code: &str) -> Option<&'static str> {
+    let lines: Vec<&str> = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() > 40 {
+        return None;
+    }
+    let (mut commands, mut prompted) = (0, false);
+    for line in lines {
+        let line = match line.strip_prefix("$ ") {
+            Some(rest) => {
+                prompted = true;
+                rest.trim_start()
+            }
+            None if line.starts_with('#') => continue,
+            None => line,
+        };
+        // (Variables set before the program are passed over.)
+        let program = line
+            .split_whitespace()
+            .find(|word| {
+                !word
+                    .split_once('=')
+                    .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            })
+            .unwrap_or_default();
+        let path = ["./", "~/", "/"].iter().any(|p| program.starts_with(p)) && program.len() > 2;
+        // (A line of code in some language ends as code does.)
+        if !(COMMANDS.split_whitespace().any(|c| c == program) || path) || line.ends_with(';') || line.ends_with('{') {
+            return None;
+        }
+        commands += 1;
+    }
+    (commands > 0).then_some(if prompted { "console" } else { "sh" })
+}
+
 /// A button of a code block's actions: what it does (`data-code`), its label (in the language shown) and its Solar icon.
 fn code_action(action: &str, label: &str, glyph: &str, extra: &str) -> String {
     let label = escape(label);
@@ -463,6 +507,8 @@ fn code_block(info: Option<&str>, code: &str) -> String {
         .and_then(|i| i.split(|c: char| c.is_whitespace() || c == ',' || c == '{').next())
         .map(str::to_ascii_lowercase)
         .filter(|t| !t.is_empty());
+    // (A block written without a language may still be commands, to be run as a shell's.)
+    let tag = tag.or_else(|| info.is_none_or(|i| i.trim().is_empty()).then(|| as_commands(code)).flatten().map(str::to_owned));
     let mut actions = code_action("copy", crate::i18n::tr("Copy"), "copy", "");
     if tag.as_deref().is_some_and(runnable) {
         actions.push_str(&code_action("run", crate::i18n::tr("Run in a terminal"), "play", " code-run"));
@@ -779,7 +825,7 @@ mod tests {
             format!("<div class=\"code-block one-line\"><pre><code>let x;\n</code></pre>{COPY}</div></div>\n")
         );
         // A block of several lines keeps its buttons in its corner.
-        assert!(render("```\nls\ncd ..\n```", &[], None).starts_with("<div class=\"code-block\"><pre>"));
+        assert!(render("```\nx\ny\n```", &[], None).starts_with("<div class=\"code-block\"><pre>"));
     }
 
     #[test]
@@ -790,8 +836,27 @@ mod tests {
             assert!(html.contains(r#"data-code="run""#) && !html.contains("data-code=\"choose\""), "{lang}");
             assert!(html.contains(&format!(r#"data-lang="{}""#, lang.to_ascii_lowercase())));
         }
-        for source in ["```rust\nfn x() {}\n```", "```\nls\n```", "    ls\n", "```powershell\nls\n```"] {
+        for source in [
+            "```rust\nfn x() {}\n```",
+            "```powershell\nls\n```",
+            "```\nlet x = 1;\n```",
+            "```\nfile.txt\nnotes/\n```",
+            "```\ncd {\n```",
+            "```\n# only a comment\n```",
+            "```\nsudo apt update\nHit:1 http://archive.example.com\n```",
+        ] {
             assert!(!render(source, &[], None).contains("data-code=\"run\""), "{source}");
+        }
+        // A block written without a language runs if it reads as commands: as a shell's, or a console's with prompts.
+        for (source, lang) in [
+            ("```\nls\n```", "sh"),
+            ("    ls\n", "sh"),
+            ("```\n# update\nsudo ~/.polybius/bin/polybius link\nrm ~/.local/bin/polybius\n```", "sh"),
+            ("```\nRUST_LOG=debug ./target/release/x --port 3\n```", "sh"),
+            ("```\n$ cd /srv\n$ ls\n```", "console"),
+        ] {
+            let html = render(source, &[], None);
+            assert!(html.contains(r#"data-code="run""#) && html.contains(&format!(r#"data-lang="{lang}""#)), "{source}");
         }
         // A console's commands are the lines after its prompts; any other block's, all of it.
         assert_eq!(commands("console", "$ cd /srv\nfile.txt\n# systemctl restart x\n$\n"), "cd /srv\nsystemctl restart x");

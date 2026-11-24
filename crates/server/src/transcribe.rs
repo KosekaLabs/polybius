@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn a_text_is_cut_into_words_as_gpt_2_cuts_it() {
-        assert_eq!(words_of("Koseka Labs, Amon, qualia-os 42."), ["Koseka", " Labs", ",", " Amon", ",", " qualia", "-", "os", " 42", "."]);
+        assert_eq!(words_of("Atlas Labs, Ada, garden-os 42."), ["Atlas", " Labs", ",", " Ada", ",", " garden", "-", "os", " 42", "."]);
         assert_eq!(words_of("a  b"), ["a", " ", " b"]);
         assert_eq!(words_of(" Æsir"), [" Æsir"]);
     }

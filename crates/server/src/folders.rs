@@ -1228,7 +1228,7 @@ mod tests {
         // No archive yet: refused, nothing taken out.
         let refused = archive_path(&state, &general, &repo, "drafts", bo, None).await.unwrap_err();
         assert!(matches!(refused, ApiError::BadRequest(_)), "{refused:?}");
-        assert_eq!(files_in(&state, &repo).await.len(), 4);
+        assert_eq!(files_in(&state, &repo).await.len(), 5, "the four seeded, and the .gitignore a channel starts with");
 
         // The archive's folder must be Polybius's own: a full path, empty at first.
         let archive = std::env::temp_dir().join(format!("polybius-archive-{}", std::process::id()));
@@ -1251,7 +1251,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(kept.with_extension("json")).unwrap()).unwrap();
         assert_eq!((about["path"].as_str(), about["by"].as_str()), (Some("drafts"), Some("bo")));
         let left: Vec<String> = files_in(&state, &repo).await.into_keys().collect();
-        assert_eq!(left, [".polybius/Old plan.md", "keep.md"]);
+        assert_eq!(left, [".gitignore", ".polybius/Old plan.md", "keep.md"]);
         let said = state.git.run(&repo, &["log", "-1", "--format=%an|%s"], None, 4096).await.unwrap().text();
         assert_eq!(said.trim(), "Bo|Archive drafts");
         // (Nothing half made is left beside it.)
@@ -1287,7 +1287,7 @@ mod tests {
         let said = state.git.run(&repo, &["log", "-1", "--format=%an|%B"], None, 4096).await.unwrap().text();
         assert_eq!(said.trim(), "Bo|Archive .polybius/Old plan.md\n\nArchived by Claude for Bo.");
         let left: Vec<String> = files_in(&state, &repo).await.into_keys().collect();
-        assert_eq!(left, ["keep.md"]);
+        assert_eq!(left, [".gitignore", "keep.md"]);
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

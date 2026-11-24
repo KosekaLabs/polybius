@@ -502,13 +502,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_server_admin_sets_the_name_and_address_on_someones_commits() {
         let (state, data, _) = crate::agent_tools::tests::workspace("commit-identities").await;
-        let said = set_identity(&state, "@Bo", "Bo Brown", "bo@koseka.example").await.unwrap();
-        assert_eq!(said, "@bo's commits carry Bo Brown <bo@koseka.example> from now on.");
+        let said = set_identity(&state, "@Bo", "Bo Brown", "bo@example.com").await.unwrap();
+        assert_eq!(said, "@bo's commits carry Bo Brown <bo@example.com> from now on.");
         let listed = identities(&state).await.unwrap();
-        assert!(listed.contains("@bo: Bo Brown <bo@koseka.example>"), "{listed}");
+        assert!(listed.contains("@bo: Bo Brown <bo@example.com>"), "{listed}");
         assert!(!listed.contains("@claude"), "{listed}");
         assert!(set_identity(&state, "bo", "Bo", "not an address").await.is_err());
-        assert!(set_identity(&state, "claude", "Claude", "claude@koseka.example").await.is_err());
+        assert!(set_identity(&state, "claude", "Claude", "claude@example.com").await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

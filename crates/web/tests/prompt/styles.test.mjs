@@ -45,7 +45,7 @@ test("the send bar shows on a touch screen, with something to send, unless Polyb
 	assert.match(rule(`${shown} .pbx-round`), /bottom:\s*calc\(var\(--pbx-inset\) \+ var\(--pbx-bar\)\)/)
 })
 
-// (Amon, 2026-11-24: the bar was a full-width band holding the strip, which cut the text above it at a line.)
+// (2026-11-24: the bar was a full-width band holding the strip, which cut the text above it at a line.)
 test("the send bar is the strip alone, see-through and blurring the text that scrolls behind it", () => {
 	const shown = '.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus])'
 	const bar = rule(`${shown} .pbx-sendbar`)
@@ -61,7 +61,7 @@ test("the send bar is the strip alone, see-through and blurring the text that sc
 	assert.match(rule('.pbx[data-look="bubble"][data-overflows] .pbx-editor'), /padding-bottom:\s*calc\(var\(--pbx-pad\) \+ var\(--pbx-bar, 0px\) \+ var\(--pbx-fade-depth, 0px\)\)/)
 })
 
-// (Amon, 2026-11-24: the blurred echo past the box's edges stopped at a line instead of melting into the conversation.)
+// (2026-11-24: the blurred echo past the box's edges stopped at a line instead of melting into the conversation.)
 test("the echo past the box's edges melts into the conversation, to nothing at the bands' far ends", () => {
 	const melt = rule(".pbx-band").match(/--pbx-melt:\s*([^;]+);/)
 	assert.ok(melt, "the bands fade")
