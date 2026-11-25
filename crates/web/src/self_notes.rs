@@ -418,7 +418,11 @@ fn grid(
             on:scroll=move |_| more(),
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
-                h2(class="notes-heading") { (heading()) }
+                // A folder's name has the folders' icon before it (Quick notes, none): one sees one is in a folder.
+                h2(class="notes-heading") {
+                    (if shelf.with(Option::is_some) { icon("folders", "notes-heading-icon") } else { view! {} })
+                    span(class="min-w-0") { (heading()) }
+                }
                 (if order.with(Vec::is_empty) {
                     let (said, under) = if shelf.with(Option::is_some) {
                         (tr("No notes in this folder"), tr("Write one with the +, or move a note here from its menu."))

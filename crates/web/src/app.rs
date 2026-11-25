@@ -191,7 +191,7 @@ fn swipe_for_sidebar(store: Store) {
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
                 .and_then(|el| {
                     el.closest(
-                        "input, textarea, select, [contenteditable], .pbx, .pkb, [role='slider'], pre, table, .spark, .terminal-body",
+                        "input, textarea, select, [contenteditable], .pbx, .pkb, [role='slider'], pre, table, .spark, .terminal-body, .notes-shelf",
                     )
                     .ok()
                     .flatten()

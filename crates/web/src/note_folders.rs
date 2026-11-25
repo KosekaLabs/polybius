@@ -583,12 +583,30 @@ pub fn sheet_view(
                 class="folders-scroll pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             ) {
                 div(class="mx-auto w-full max-w-[60rem]") {
+                    div(class=move || if editing.get() { "folders-grid editing" } else { "folders-grid" }, role="list", aria-label=tr("Folders")) {
+                        (list)
+                        (adding)
+                    }
+                    (if found.with(Vec::is_empty) && naming.with(Option::is_none) {
+                        view! { p(class="py-2 text-center text-sm text-muted") { (tr("No folder by that name")) } }
+                    } else {
+                        view! {}
+                    })
+                }
+            }
+            // The handle and the search float at the top, over a blur that the folders pass under (styles.css).
+            div(class="folders-blur", data-blur="to top", aria-hidden="true")
+            div(
+                class="folders-top pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                data-size-var="--folders-top",
+            ) {
+                div(class="mx-auto w-full max-w-[60rem]") {
                     button(r#type="button", class="folders-handle", aria-label=tr("Back to the notes"), on:click=move |_| down()) {
                         span {}
                     }
                     div(class="folders-bar") {
                         label(class="folders-search") {
-                            (icon("magnifier", "h-[18px] w-[18px] flex-none"))
+                            (icon("magnifier", "h-5 w-5 flex-none text-muted"))
                             input(
                                 r#type="search",
                                 placeholder=tr("Search"),
@@ -618,15 +636,6 @@ pub fn sheet_view(
                             }
                         })
                     }
-                    div(class=move || if editing.get() { "folders-grid editing" } else { "folders-grid" }, role="list", aria-label=tr("Folders")) {
-                        (list)
-                        (adding)
-                    }
-                    (if found.with(Vec::is_empty) && naming.with(Option::is_none) {
-                        view! { p(class="py-2 text-center text-sm text-muted") { (tr("No folder by that name")) } }
-                    } else {
-                        view! {}
-                    })
                 }
             }
         }

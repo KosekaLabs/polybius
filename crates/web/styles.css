@@ -1427,6 +1427,12 @@
 		padding-bottom: var(--space-1-2);
 	}
 
+	/* The first section's title rises a little into the top bar's blur, close under the workspace's name (its + keeps
+	   its own room above its circle, so neither passes into the blur's thick). */
+	.under-bars > .side-heading:first-child {
+		margin-top: calc(-1 * var(--space));
+	}
+
 	/* What ends a line of the sidebar on the right (a section's +), centred on the axis. */
 	.side-add {
 		margin-right: calc(var(--side-axis) - 1.125rem);
@@ -6325,13 +6331,30 @@
 	/* One's notes to self (self_notes.rs), Quick notes or a folder's ("barre-icones" preview): its name, large, then
 	   a grid of tiles, three across a phone, more on a wider pane, the latest changed first. */
 	.notes-heading {
-		margin: var(--space-1-2) 0.125rem var(--space);
+		display: flex;
+		align-items: center;
+		gap: var(--space);
+		margin: 0 0.125rem var(--space-2);
 		color: rgb(var(--text));
 		font-size: 1.75rem;
 		font-weight: 700;
 		line-height: 1.15;
 		letter-spacing: -0.02em;
 		overflow-wrap: anywhere;
+	}
+
+	/* (A folder's icon, as tall as the name's capitals and a little more, in the name's colour.) */
+	.notes-heading-icon {
+		flex: none;
+		width: 1.5rem;
+		height: 1.5rem;
+	}
+
+	/* Over the notes, the header's blur reaches less far than over a conversation's messages, so their name sits
+	   close under the header. */
+	.notes-shell,
+	section:has(.notes-shell) > .menu-blur.upper {
+		--header-ramp: var(--space-2);
 	}
 
 	.notes-grid {
@@ -6781,7 +6804,7 @@
 		z-index: 45;
 		overflow: hidden;
 		visibility: hidden;
-		border-radius: 1.75rem 1.75rem 0 0;
+		/* (Square, so that up it covers the whole screen, nothing of the notes showing at its corners.) */
 		background-color: var(--glass);
 		background-image: var(--glass-sheen);
 		box-shadow:
@@ -6792,7 +6815,6 @@
 		transform: translateY(calc((1 - var(--sheet)) * 100%));
 		transition:
 			transform 0.46s var(--ease-out),
-			border-radius 0.46s var(--ease-out),
 			visibility 0s linear 0.46s;
 	}
 
@@ -6800,7 +6822,6 @@
 		visibility: visible;
 		transition:
 			transform 0.46s var(--ease-out),
-			border-radius 0.46s var(--ease-out),
 			visibility 0s;
 	}
 
@@ -6831,8 +6852,28 @@
 		overflow-x: hidden;
 		overflow-y: auto;
 		overscroll-behavior: contain;
-		padding-top: calc(var(--top-edge, 0px) + var(--top-inset, 0px));
+		padding-top: calc(var(--folders-top, 7.5rem) + var(--space));
 		padding-bottom: calc(var(--safe-bottom, 0px) + 2.5rem);
+	}
+
+	/* Its handle and its search float at its top, the folders passing under them through a blur gradient. */
+	.folders-top {
+		position: absolute;
+		top: 0;
+		left: 0;
+		right: 0;
+		z-index: 2;
+		padding-top: calc(var(--top-edge, 0px) + var(--top-inset, 0px));
+	}
+
+	.folders-blur {
+		position: absolute;
+		top: 0;
+		left: 0;
+		right: 0;
+		z-index: 1;
+		height: calc(var(--folders-top, 7.5rem) + var(--header-ramp));
+		pointer-events: none;
 	}
 
 	/* Its handle, at the top: a tap (as a swipe down) takes it away. */
@@ -6856,23 +6897,18 @@
 		display: flex;
 		align-items: center;
 		gap: 0.625rem;
-		margin-bottom: 1.75rem;
+		padding-bottom: var(--space);
 	}
 
+	/* (Drawn as the quick search's field: its words straight on the blur, no pill.) */
 	.folders-search {
 		display: flex;
 		flex: 1;
 		align-items: center;
-		gap: 0.5rem;
+		gap: var(--space-1-2);
 		min-width: 0;
 		height: 2.75rem;
-		padding: 0 1rem;
-		border-radius: 9999px;
-		background-color: var(--glass);
-		background-image: var(--glass-sheen);
-		box-shadow:
-			0 0 0 1px var(--glass-edge),
-			var(--glass-light);
+		padding: 0 var(--space-1-2);
 		color: rgb(var(--muted));
 		cursor: text;
 	}
@@ -6887,7 +6923,7 @@
 	}
 
 	.folders-search > input::placeholder {
-		color: rgb(var(--faint));
+		color: rgb(var(--muted));
 	}
 
 	.folders-search > input::-webkit-search-cancel-button {
@@ -7785,33 +7821,41 @@
  * the top over a blur, the channels and the parties under it.
  * ----------------------------------------------------------------------------------------------------------------- */
 @layer components {
-	/* It comes and goes in one motion, from rest and settling softly: the veil, the field from the top, the rows, and the
-	   blurs from their edges. (The blurs only ever move: an opacity on them would leave their layers nothing to blur.) */
+	/* It comes and goes in one motion: the veil, the field from the top, the rows, and the blurs from their edges. It
+	   comes in a long, gentle settle (the veil first, the rows a beat after it, so they never show over the sharp
+	   conversation), and goes a little quicker, starting softly. (The blurs only ever move: an opacity on them would
+	   leave their layers nothing to blur.) */
 	.quick-search {
-		--quick-search-time: 0.42s;
-		--quick-search-curve: var(--ease-soft);
+		--quick-search-time: 0.56s;
+		--quick-search-curve: cubic-bezier(0.22, 1, 0.36, 1);
 		position: fixed;
 		inset: 0;
 		z-index: 60;
 	}
 
+	.quick-search.leaving {
+		--quick-search-time: 0.4s;
+		--quick-search-curve: cubic-bezier(0.45, 0, 0.25, 1);
+	}
+
+	/* (The veil fades whole, on the compositor, rather than its blur growing, which a phone redraws at every frame.) */
 	.quick-search-veil {
 		position: absolute;
 		inset: 0;
-		animation: veil-in var(--quick-search-time) var(--quick-search-curve) both;
+		animation: quick-search-veil-in var(--quick-search-time) var(--ease-soft) both;
 	}
 
 	.quick-search.leaving .quick-search-veil {
-		animation: veil-out var(--quick-search-time) var(--quick-search-curve) both;
+		animation: quick-search-veil-out var(--quick-search-time) var(--quick-search-curve) both;
 	}
 
 	/* The conversation's header gives its place to the field, and takes it back as the field goes. */
 	:root.quick-searching .main-head > * {
-		animation: quick-search-head-out 0.2s var(--ease-soft) both;
+		animation: quick-search-head-out 0.32s var(--ease-soft) both;
 	}
 
 	:root.quick-search-leaving .main-head > * {
-		animation: quick-search-head-in 0.34s var(--ease-soft) 0.08s both;
+		animation: quick-search-head-in 0.4s var(--ease-soft) 0.1s both;
 	}
 
 	/* The field in the header's place, drawn as the message box is: its words straight on the blur under it, no pill. */
@@ -7866,7 +7910,7 @@
 			calc(env(safe-area-inset-left, 0px) + var(--space));
 		scroll-padding-top: calc(var(--top-edge) + 3rem + var(--space));
 		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--header-ramp));
-		animation: quick-search-rise var(--quick-search-time) var(--quick-search-curve) both;
+		animation: quick-search-rise var(--quick-search-time) var(--quick-search-curve) 0.06s both;
 	}
 
 	.quick-search.leaving .quick-search-results {
@@ -7922,31 +7966,45 @@
 		margin-top: var(--space);
 	}
 
+	@keyframes quick-search-veil-in {
+		from {
+			opacity: 0;
+		}
+	}
+
+	@keyframes quick-search-veil-out {
+		to {
+			opacity: 0;
+		}
+	}
+
 	@keyframes quick-search-drop {
 		from {
 			opacity: 0;
-			translate: 0 -140%;
+			translate: 0 -70%;
 		}
 	}
 
 	@keyframes quick-search-lift {
 		to {
 			opacity: 0;
-			translate: 0 -140%;
+			translate: 0 -70%;
 		}
 	}
 
 	@keyframes quick-search-rise {
 		from {
 			opacity: 0;
-			translate: 0 14px;
+			translate: 0 28px;
+			scale: 0.985;
 		}
 	}
 
 	@keyframes quick-search-sink {
 		to {
 			opacity: 0;
-			translate: 0 14px;
+			translate: 0 20px;
+			scale: 0.985;
 		}
 	}
 
