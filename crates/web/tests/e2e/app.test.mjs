@@ -22,6 +22,7 @@ import {tmpdir, networkInterfaces} from "node:os"
 import {join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
 import net from "node:net"
+import http from "node:http"
 
 const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
@@ -842,6 +843,41 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message thrown away")
 		await page.key("Backspace", "Backspace", 8)
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
+	})
+
+	// (A head turns on the suggestions with a provider on the loopback; its words show grey in the box left empty, are
+	// typed over and taken with Tab.)
+	await test(page, "suggestions show in the box, followed as typed and taken with Tab", async () => {
+		const provider = http.createServer((request, response) => {
+			request.resume()
+			request.on("end", () => {
+				response.setHeader("content-type", "application/json")
+				response.end(JSON.stringify({choices: [{message: {role: "assistant", content: "Shall we meet at noon?"}}], usage: {prompt_tokens: 10, completion_tokens: 5}}))
+			})
+		})
+		await new Promise((done) => provider.listen(0, "127.0.0.1", done))
+		const url = `http://127.0.0.1:${provider.address().port}/v1`
+		try {
+			const call = (method, path, body) =>
+				page.eval(`fetch(${JSON.stringify(path)}, {method: ${JSON.stringify(method)}, headers: {"content-type": "application/json", "x-polybius": "1"}, body: ${JSON.stringify(JSON.stringify(body))}}).then((r) => r.ok ? r.json() : r.text().then((t) => { throw new Error(t) }))`)
+			const added = await call("POST", "/api/providers", {kind: "llama-cpp", name: "Loopback", url, shared: false})
+			const id = String(added.providers.find((p) => p.name === "Loopback").id)
+			await call("PUT", "/api/suggestions", {provider: id, model: "small", on: true})
+			await page.until(`document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent === "Shall we meet at noon?"`, "the suggestion in the empty box")
+			// (The box may still hold the space a voice message left: the words follow it, and are typed after it.)
+			await page.click(".pbx-editor")
+			await page.key("End", "End", 35)
+			await page.send("Input.insertText", {text: "Sha"})
+			await page.until(`document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent === "ll we meet at noon?"`, "the rest of it, as typed")
+			await page.key("Tab", "Tab", 9)
+			await page.until(`document.querySelector(".pbx-editor").textContent.trim() === "Shall we meet at noon?"`, "the suggestion taken")
+			await call("PUT", "/api/suggestions", {on: false})
+			await page.until(`!document.querySelector(".pbx-ghost:not([hidden])")`, "no suggestion once off")
+			for (let i = 0; i < 30 && (await page.eval(`document.querySelector(".pbx-editor").textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
+			await page.until(`document.querySelector(".pbx-editor").textContent === ""`, "the box emptied")
+		} finally {
+			provider.close()
+		}
 	})
 
 	await test(page, "a picture is attached, and sent with words", async () => {

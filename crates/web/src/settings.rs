@@ -1484,6 +1484,7 @@ pub fn Settings() -> View {
     let appearance = appearance_card();
     let previews = crate::previews::previews_card(store);
     let keyboard = crate::keyboard::keyboard_card();
+    let suggestions = crate::suggestions::own_card(store);
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
     let passkeys_card = crate::passkeys::passkeys_card(store);
@@ -1496,7 +1497,7 @@ pub fn Settings() -> View {
     };
     // One's own settings, then the workspace's by one's role (its heads'). The server's are in the Server view; a
     // channel's own settings are in its dialog.
-    let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SetAgentConduct, Act::SeeParties, Act::SeeArchived]
+    let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SetAgentConduct, Act::SetSuggestions, Act::SeeParties, Act::SeeArchived]
         .iter()
         .any(|act| may(*act))
     {
@@ -1510,6 +1511,7 @@ pub fn Settings() -> View {
         (shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)))
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
         (shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)))
+        (shown(may(Act::SetSuggestions), &|| crate::suggestions::suggestions_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
         (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
     };
@@ -1541,6 +1543,7 @@ pub fn Settings() -> View {
                     (appearance)
                     (previews)
                     (keyboard)
+                    (suggestions)
                     (devices)
                     (notifications)
                     (passkeys_card)

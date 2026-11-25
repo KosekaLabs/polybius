@@ -83,6 +83,7 @@ mod server_read;
 mod session_limit;
 mod signing;
 mod space;
+mod suggest;
 mod speaking;
 mod subagents;
 mod terminal;
@@ -357,6 +358,7 @@ fn api() -> Router<AppState> {
         .route("/providers", get(providers::list).post(providers::create))
         .route("/providers/{id}", put(providers::edit).delete(providers::remove))
         .route("/providers/{id}/models", get(providers::models))
+        .route("/suggestions", get(suggest::view).put(suggest::edit))
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
@@ -398,6 +400,7 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/conflicts", get(conflicts::list))
         .route("/pulls/{id}/resolve", post(conflicts::resolve).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/channels/{id}/messages", get(chat::list_messages).post(chat::post_message))
+        .route("/channels/{id}/suggest", post(suggest::suggest))
         .route("/channels/{id}/reads", get(reads::list).post(reads::read))
         .route("/reads", get(reads::mine))
         .route("/channels/{id}/voice-positions", get(voice::positions))

@@ -1010,6 +1010,9 @@ pub struct Space {
     /// folders.
     #[serde(default)]
     pub archive: bool,
+    /// Whether a head turned on the suggestions in the message box (each person may still turn them off for themselves).
+    #[serde(default)]
+    pub suggestions: bool,
 }
 
 fn main_branch() -> String {
@@ -2935,6 +2938,60 @@ pub struct ProviderUsage {
     pub requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// What the suggestions in the message box asked for this person (`agent` is then their handle), not an agent.
+    #[serde(default)]
+    pub suggestions: bool,
+}
+
+/// The suggestions in the message box (`GET /api/suggestions`): whether a head turned them on for the workspace, with
+/// which provider and model, whether the person asking turned them off for themselves, and, for a head, the providers
+/// to choose from and why the provider cannot be used, if it cannot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suggestions {
+    /// On for the workspace (a provider and a model chosen).
+    pub on: bool,
+    /// Turned off by the person asking, for themselves.
+    pub off_for_me: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Whether the person asking may change the workspace's choice (a head), and then the providers.
+    #[serde(default)]
+    pub manage: bool,
+    #[serde(default)]
+    pub providers: Vec<Choice>,
+}
+
+/// What `PUT /api/suggestions` changes, each if given: the workspace's (a head: on or off, the provider, the model) or
+/// one's own (off for oneself).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditSuggestions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_for_me: Option<bool>,
+}
+
+/// What `POST /api/channels/{id}/suggest` takes: the place (a thread's first message, else the conversation), what is
+/// written so far (up to the caret, which is at its end), and the language the person's Polybius is shown in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestFor {
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// What comes next, as suggested: the words to add after the text as they are (empty: nothing to suggest).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub text: String,
 }
 
 /// What `GET /api/providers` answers (heads and admins): the providers, the kinds, whether the asker may add or change

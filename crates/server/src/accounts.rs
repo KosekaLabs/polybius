@@ -229,6 +229,20 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE users DROP COLUMN password_hash;
     ",
+    // 6: what the suggestions in the message box (see `suggest`) asked of each provider for each person, in each
+    // workspace, by day (requests, tokens in and out).
+    "
+    CREATE TABLE suggestion_usage (
+        workspace_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        provider_id INTEGER NOT NULL,
+        day INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (workspace_id, user_id, provider_id, day)
+    );
+    ",
 ];
 
 /// The powers over the server, kept here.

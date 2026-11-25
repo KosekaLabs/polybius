@@ -1237,5 +1237,84 @@ await test("a recording stays where it records", () => {
 	}
 })
 
+await test("a suggestion is asked in a pause, shown at the end, followed as typed and taken with Tab", async () => {
+	const host = new FakeElement("div")
+	const asked = []
+	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: "", files: []}, onSuggest: (text) => asked.push(text)})
+	const editor = host.querySelector(".pbx-editor")
+	const ghost = host.querySelector(".pbx-ghost")
+	const shown = () => (ghost.hidden ? null : ghost.querySelector(".pbx-ghost-text")?.textContent)
+	try {
+		// An empty box, not even focused: asked after the pause.
+		box.setSuggesting(true)
+		await new Promise((done) => setTimeout(done, 520))
+		assert.deepEqual(asked, [""])
+		box.offerSuggestion("", "Shall we meet?")
+		assert.equal(shown(), "Shall we meet?")
+		// Typed as it says: the rest stays; Tab takes it.
+		box.focus()
+		const typedIn = (data) => {
+			const event = editor.dispatch("beforeinput", {inputType: "insertText", data, isComposing: false, getTargetRanges: () => []})
+			if (!event.defaultPrevented) {
+				let node = selection.focusNode
+				let offset = selection.focusOffset
+				if (node.nodeType !== 3) {
+					const fresh = new FakeText("")
+					node.insertBefore(fresh, node.childNodes[offset] ?? null)
+					node = fresh
+					offset = 0
+				}
+				node.data = node.data.slice(0, offset) + data + node.data.slice(offset)
+				selection.collapse(node, offset + data.length)
+				editor.dispatch("input", {isComposing: false})
+			}
+			document.dispatch("selectionchange")
+		}
+		typedIn("Sh")
+		assert.equal(shown(), "all we meet?")
+		const tab = editor.dispatch("keydown", {key: "Tab", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 9})
+		assert.ok(tab.defaultPrevented)
+		assert.equal(box.getContent().text, "Shall we meet?")
+		assert.equal(shown(), null)
+		// Something else typed: the words go, and are asked again after the pause.
+		box.offerSuggestion("Shall we meet?", " At noon.")
+		assert.equal(shown(), " At noon.")
+		typedIn("!")
+		assert.equal(shown(), null)
+		await new Promise((done) => setTimeout(done, 520))
+		assert.equal(asked.at(-1), "Shall we meet?!")
+		// A late answer for an older text that no longer fits is dropped; Escape puts the words away.
+		box.offerSuggestion("Shall we", " go?")
+		assert.equal(shown(), null)
+		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
+		assert.equal(shown(), " Tomorrow?")
+		const escape = editor.dispatch("keydown", {key: "Escape", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 27})
+		assert.ok(escape.defaultPrevented)
+		assert.equal(shown(), null)
+		// Off: nothing shows.
+		box.setSuggesting(false)
+		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
+		assert.equal(shown(), null)
+	} finally {
+		box.destroy()
+	}
+})
+
+await test("a box holding only spaces is asked for a suggestion as an empty one", async () => {
+	const host = new FakeElement("div")
+	const asked = []
+	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: " ", files: []}, onSuggest: (text) => asked.push(text)})
+	const ghost = host.querySelector(".pbx-ghost")
+	try {
+		box.setSuggesting(true)
+		await new Promise((done) => setTimeout(done, 520))
+		assert.deepEqual(asked, [" "])
+		box.offerSuggestion(" ", "Good morning!")
+		assert.equal(ghost.hidden ? null : ghost.querySelector(".pbx-ghost-text")?.textContent, "Good morning!")
+	} finally {
+		box.destroy()
+	}
+})
+
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)

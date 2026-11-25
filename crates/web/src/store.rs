@@ -284,6 +284,8 @@ pub struct Store {
     pub channel_order: Signal<Vec<Id>>,
     /// The space: its name and its icon.
     pub space: Signal<Space>,
+    /// Whether the person turned the suggestions in the message box off for themselves (`suggest`).
+    pub suggestions_off: Signal<bool>,
     /// The workspaces one is in (this one among them), for the switcher.
     pub workspaces: Signal<Vec<polybius_protocol::WorkspaceEntry>>,
     /// The dialog open over the app, if any.
@@ -493,6 +495,7 @@ impl Store {
             channels: create_signal(Vec::new()),
             channel_order: create_signal(Vec::new()),
             space: create_signal(Space::default()),
+            suggestions_off: create_signal(false),
             workspaces: create_signal(Vec::new()),
             dialog: create_signal(None),
             invite: create_signal(None),
@@ -718,6 +721,12 @@ impl Store {
         self.channel_order.set(workspace.channel_order);
         self.channels.set(channels);
         self.space.set(workspace.space);
+        let off = self.suggestions_off;
+        spawn_local(async move {
+            if let Ok(suggestions) = api::get::<polybius_protocol::Suggestions>("/api/suggestions").await {
+                off.set(suggestions.off_for_me);
+            }
+        });
         // (The workspace the server answered is the one this page shows from now on, and the address says so.)
         if !workspace.slug.is_empty() {
             crate::api::set_workspace(&workspace.slug);
