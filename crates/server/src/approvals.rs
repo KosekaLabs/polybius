@@ -699,7 +699,7 @@ pub async fn propose(
 }
 
 /// Posts a card proposing a new version of the agents' conduct (`base`: the text given now, none if none; `content`:
-/// the whole new version), for an admin to decide, whenever one does (see `conduct`).
+/// the whole new version), for a head to decide, whenever one does (see `conduct`).
 pub async fn propose_conduct(
     state: &AppState,
     place: &Place,
@@ -714,7 +714,7 @@ pub async fn propose_conduct(
         tool: "Agents' conduct",
         action: "Change the agents' conduct",
         summary: &diff.text,
-        deciders: THE_ADMINS,
+        deciders: THE_HEADS,
         shown,
         proposal: Some((base, content)),
         by_polybius: false,
@@ -1373,7 +1373,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
 
-/// An admin (`me`, checked already) decides a proposal for the agents' conduct, whenever. Approved, it becomes the text
+/// A head (`me`, checked already) decides a proposal for the agents' conduct, whenever. Approved, it becomes the text
 /// given (merged with what changed since, or outdated if the two clash: see `conduct::apply`), and the agent is told;
 /// denied, nothing changes.
 async fn decide_conduct(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
@@ -1396,7 +1396,7 @@ async fn decide_conduct(state: &AppState, id: Id, me: &User, allow: bool) -> Api
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
     }
-    let applied = if allow { crate::conduct::apply(&state.accounts, base.as_deref(), &content).await? } else { None };
+    let applied = if allow { crate::conduct::apply(&state.db, base.as_deref(), &content).await? } else { None };
     let outcome = match (allow, applied) {
         (false, _) => "denied",
         (true, Some(_)) => "allowed",
@@ -1802,7 +1802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_an_admin_decides_a_proposal_for_the_conduct() {
+    async fn only_a_head_decides_a_proposal_for_the_conduct() {
         let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-conduct-proposal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -1826,13 +1826,13 @@ mod tests {
         let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         let place = Place { channel, thread_root: None, asker: bo.clone(), agent: claude.clone() };
         let given = || {
-            let accounts = state.accounts.clone();
-            async move { crate::conduct::text(&accounts).await.unwrap_or_default() }
+            let db = state.db.clone();
+            async move { crate::conduct::text(&db).await.unwrap_or_default() }
         };
         let edit = |text: &str| {
-            let accounts = state.accounts.clone();
+            let db = state.db.clone();
             let form = polybius_protocol::EditConduct { mode: None, text: Some(text.to_owned()) };
-            async move { crate::conduct::set(&accounts, &form).await.unwrap() }
+            async move { crate::conduct::set(&db, &form).await.unwrap() }
         };
         let proposed = |base: String, content: &'static str| {
             let (state, place) = (state.clone(), place.clone());
@@ -1851,9 +1851,9 @@ mod tests {
         assert!(matches!(decide_as(&bo, id, true).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(decide_as(&claude, id, true).await, Err(ApiError::Forbidden(_))));
         assert_eq!(given().await, "One.\nTwo.\nThree.\nFour.\nFive.\n");
-        // An admin approves: it is the text given.
+        // A head approves: it is the text given.
         let card = decide_as(&ada, id, true).await.unwrap().0;
-        assert_eq!((card.state.as_str(), card.deciders.as_str(), card.tool.as_str()), ("allowed", "admin", "Agents' conduct"));
+        assert_eq!((card.state.as_str(), card.deciders.as_str(), card.tool.as_str()), ("allowed", "heads", "Agents' conduct"));
         assert_eq!(given().await, "One.\nTwo.\nThree.\nFour.\nFive.\nSix.\n");
         // Denied: nothing changes.
         let id = proposed(given().await, "Nothing.\n").await;

@@ -520,18 +520,22 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
     });
 }
 
-/// How long a voice message in a message box waits for its transcript (the server makes it as it is uploaded), and how
-/// often it asks, in milliseconds.
-const TRANSCRIPT_WAIT_MS: u32 = 120_000;
+/// How long a voice message in a message box waits for its transcript at most (the server makes it as it is uploaded:
+/// a long one, or one behind others on the card, can take minutes), and how often it asks, in milliseconds: often at
+/// first, then less.
+const TRANSCRIPT_WAIT_MS: u32 = 30 * 60_000;
 const TRANSCRIPT_EVERY_MS: u32 = 2_000;
+const TRANSCRIPT_LATER_EVERY_MS: u32 = 5_000;
+const TRANSCRIPT_SOON_MS: u32 = 120_000;
 
 /// Asks for the transcript of the voice message `id` in a place's draft until it is made, then gives it to its chip
-/// (shown in its preview) and to the draft: while it is still there, a couple of minutes at most.
+/// (shown in its preview, where it may then be corrected) and to the draft: as long as it is still there.
 async fn await_transcript(store: Store, key: DraftKey, id: Id) {
     let mut waited = 0;
     while waited < TRANSCRIPT_WAIT_MS {
-        TimeoutFuture::new(TRANSCRIPT_EVERY_MS).await;
-        waited += TRANSCRIPT_EVERY_MS;
+        let every = if waited < TRANSCRIPT_SOON_MS { TRANSCRIPT_EVERY_MS } else { TRANSCRIPT_LATER_EVERY_MS };
+        TimeoutFuture::new(every).await;
+        waited += every;
         let held = store.draft(key).files.iter().any(|f| matches!(f, DraftFile::Uploaded(a) if a.id == id));
         if !held && prompt_of(key).is_none_or(|prompt| !content(&prompt).files.iter().any(|f| f.id == Some(id))) {
             return;

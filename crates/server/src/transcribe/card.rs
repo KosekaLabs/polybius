@@ -535,10 +535,9 @@ fn pool_size(_card: usize) -> u64 {
 
 /// What `ask` names, transcribed by `engine`.
 fn heard(engine: &mut Engine, ask: &Ask) -> Result<Heard, String> {
-    let audio = super::decode(Path::new(&ask.audio))?;
-    let audio = super::between(&audio, ask.from, ask.to);
+    let audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
     let forced = ask.language.as_deref().map(|code| engine.language(code)).transpose()?;
-    engine.transcribe(audio, forced, &ask.prompt).map_err(|e| e.to_string())
+    engine.transcribe(&audio, forced, &ask.prompt).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -575,7 +574,7 @@ mod tests {
         let Ok(dir) = std::env::var("POLYBIUS_WHISPER_TEST") else { return };
         let dir = Path::new(&dir);
         let Ok(device) = Device::new_cuda(0) else { return };
-        let audio = super::super::decode(&dir.join("sample.wav")).unwrap();
+        let audio = super::super::decode(&dir.join("sample.wav"), 0.0, None).unwrap();
         let on_card = Engine::load(dir, device).unwrap().transcribe(&audio, None, "").unwrap();
         let on_cpu = Engine::load(dir, Device::Cpu).unwrap().transcribe(&audio, None, "").unwrap();
         assert_eq!(on_card.text, on_cpu.text);

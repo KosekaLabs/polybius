@@ -1,7 +1,7 @@
-//! The Agents' conduct card of the settings (the admins only): the rules every agent of this Polybius gets first, before
-//! its workspace's own instructions, in every workspace. Polybius's default, read here as it is; the admins' own text,
+//! The Agents' conduct card of the workspace's settings (the heads only): the rules every agent of the workspace gets
+//! first, before the workspace's own instructions. Polybius's default, read here as it is; the heads' own text,
 //! written in the editor and saved; or none. Which one is given is saved as it is picked; the text when Save is pressed.
-//! Reset to the default forgets the admins' text, once confirmed. It applies from each agent's next session.
+//! Reset to the default forgets the heads' text, once confirmed. It applies from each agent's next session.
 
 use polybius_protocol::{AgentConduct, ConductMode, EditConduct, MAX_CONDUCT};
 use sycamore::prelude::*;
@@ -17,15 +17,15 @@ use crate::{
 
 const PATH: &str = "/api/conduct";
 
-/// Whether there is something to reset: a text of the admins' own, or another choice than the default.
+/// Whether there is something to reset: a text of the heads' own, or another choice than the default.
 fn resettable(conduct: &AgentConduct) -> bool {
     conduct.mode != ConductMode::Default || conduct.text != conduct.default
 }
 
-/// The Agents' conduct card (the admins only).
+/// The Agents' conduct card (the heads only).
 pub fn conduct_card(store: Store) -> View {
     let info = create_signal(None::<AgentConduct>);
-    // What the editor holds: the admins' text as last saved, and what is typed over it.
+    // What the editor holds: the heads' text as last saved, and what is typed over it.
     let text = create_signal(String::new());
     let busy = create_signal(false);
     let took = move |conduct: AgentConduct| {
@@ -100,7 +100,7 @@ pub fn conduct_card(store: Store) -> View {
     let choice = segmented(segments, move || mode.get(), pick, "glass-chip shrink-0", tr("Agents' conduct"));
     let changed = create_selector(move || info.with(|i| i.as_ref().is_some_and(|i| text.with(|t| *t != i.text))));
     let can_reset = create_selector(move || info.with(|i| i.as_ref().is_some_and(resettable)));
-    // The editor: the default, to read, while it is given; the admins' own, to write, while they edit; nothing when
+    // The editor: the default, to read, while it is given; the heads' own, to write, while they edit; nothing when
     // there is none.
     let editor = move || match mode.get() {
         None => view! { p(class="hint mt-0") { (tr("Loading…")) } },
@@ -149,7 +149,7 @@ pub fn conduct_card(store: Store) -> View {
     };
     card(
         tr("Agents' conduct"),
-        tr("The rules every agent gets first, before its workspace's own instructions, in every workspace here."),
+        tr("The rules every agent of this workspace gets first, before its own instructions."),
         content,
     )
 }

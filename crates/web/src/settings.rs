@@ -1392,7 +1392,7 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-pub(crate) const SERVER_ACTS: [Act; 13] = [
+pub(crate) const SERVER_ACTS: [Act; 12] = [
     Act::Update,
     Act::CreateWorkspace,
     Act::ManageProviders,
@@ -1401,7 +1401,6 @@ pub(crate) const SERVER_ACTS: [Act; 13] = [
     Act::SetBackups,
     Act::SetArchive,
     Act::CleanBuilds,
-    Act::SetAgentConduct,
     Act::SetTranscription,
     Act::SetAddress,
     Act::GiveAgentServerAccess,
@@ -1428,7 +1427,6 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::SetBackups), &|| backups_card(store)),
         shown(may(Act::SetArchive), &|| archive_card(store)),
         shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)),
-        shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)),
         shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),
         shown(may(Act::SetAddress), &|| address_card(store)),
         shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
@@ -1498,7 +1496,10 @@ pub fn Settings() -> View {
     };
     // One's own settings, then the workspace's by one's role (its heads'). The server's are in the Server view; a
     // channel's own settings are in its dialog.
-    let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SeeParties, Act::SeeArchived].iter().any(|act| may(*act)) {
+    let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SetAgentConduct, Act::SeeParties, Act::SeeArchived]
+        .iter()
+        .any(|act| may(*act))
+    {
         view! { h2(class="settings-group") { (tr("Workspace")) } }
     } else {
         view! {}
@@ -1508,6 +1509,7 @@ pub fn Settings() -> View {
         (shown(may(Act::EditWorkspace), &|| space_card(store)))
         (shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)))
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
+        (shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
         (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
     };

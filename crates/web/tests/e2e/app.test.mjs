@@ -819,6 +819,31 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
 	})
 
+	// (On a computer, a voice message started with the record key, from anywhere on the page, is picked in the box
+	// while it records and stays picked once it is in: Delete throws it away at once.)
+	await test(page, "the record key records a voice message, picked from start to end", async () => {
+		const tap = async () => {
+			await page.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
+			await sleep(40)
+			await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
+		}
+		// (The focus elsewhere: on the conversation.)
+		await page.eval(`document.activeElement?.blur()`)
+		await tap()
+		await sleep(120)
+		await tap()
+		await page.until(`!!document.querySelector(".pbx-editor .pbx-rec-chip[data-sel]")`, "the recording picked as it starts")
+		await page.until(`document.activeElement === document.querySelector(".pbx-editor")`, "the box focused")
+		await sleep(1500)
+		await tap()
+		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice][data-sel]")`, "the voice message in, still picked", 30_000)
+		// Delete, while it is picked, throws it away at once.
+		await page.key("Backspace", "Backspace", 8)
+		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message thrown away")
+		await page.key("Backspace", "Backspace", 8)
+		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
+	})
+
 	await test(page, "a picture is attached, and sent with words", async () => {
 		const {root} = await page.send("DOM.getDocument", {depth: 0})
 		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})

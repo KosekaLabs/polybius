@@ -582,6 +582,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     for workspace in install.all() {
         instructions::recover(&workspace.layout);
     }
+    // (The agents' conduct, once the installation's, is each workspace's.)
+    conduct::move_to_workspaces(&install).await.context("Could not give each workspace the agents' conduct.")?;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;

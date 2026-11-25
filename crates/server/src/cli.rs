@@ -69,8 +69,8 @@ Commands:
                                hold, and the last clean.
   builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's
                                limit, goes in whole pieces (--dry-run: only says what would go).
-  conduct                      Shows the agents' conduct: the rules every agent gets first, before its workspace's
-                               own instructions (Polybius's default, the admins' own text, or none).
+  conduct                      Shows the workspace's agents' conduct: the rules every agent gets first, before the
+                               workspace's own instructions (Polybius's default, the heads' own text, or none).
   conduct edit FILE            Gives the agents the conduct written in FILE instead of the default.
   conduct reset                Gives them Polybius's default again (the text given before is forgotten).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
@@ -148,8 +148,8 @@ Commands:
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
 the commands go through it. A server with several workspaces is told which one a workspace's command is for with
---workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror); with one, it is that
-one.
+--workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror, conduct); with one, it
+is that one.
 ";
 
 /// What a command answers: whether it worked, and what to say.
@@ -360,6 +360,8 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
     crate::workspaces::open_others(&state.install, &state.layout).await;
+    // (As the server does as it starts: the agents' conduct, once the installation's, is each workspace's.)
+    crate::conduct::move_to_workspaces(&state.install).await.context("Could not give each workspace the agents' conduct.")?;
     Ok(match execute_as(&state, words, false, root).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
