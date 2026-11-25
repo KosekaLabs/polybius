@@ -26,11 +26,13 @@ pub struct Choice<T> {
     pub detail: Option<String>,
     /// In a menu of actions, a "new" marker after its words (a workspace with something unread).
     pub dot: bool,
+    /// In a menu of actions, a round swatch of this colour (r g b) before its words (a folder's colour).
+    pub swatch: Option<&'static str>,
 }
 
 impl<T> Choice<T> {
     pub fn new(value: T, label: impl Into<String>) -> Self {
-        Self { value, label: label.into(), group: None, icon: None, detail: None, dot: false }
+        Self { value, label: label.into(), group: None, icon: None, detail: None, dot: false, swatch: None }
     }
 
     /// The same choice, with a "new" marker (in a menu of actions).
@@ -48,6 +50,12 @@ impl<T> Choice<T> {
     /// The same choice, under a heading.
     pub fn under(mut self, group: &'static str) -> Self {
         self.group = Some(group);
+        self
+    }
+
+    /// The same choice, with a swatch of its colour (r g b) before its words (its icon, if any, after them).
+    pub fn with_swatch(mut self, rgb: &'static str) -> Self {
+        self.swatch = Some(rgb);
         self
     }
 
@@ -369,8 +377,19 @@ fn floating<T: Clone + 'static>(
                 }
             },
             Kind::Actions => {
-                let glyph =
-                    choice.icon.map_or_else(|| view! {}, |name| view! { span(class="menu-icon") { (icon(name, "h-4 w-4")) } });
+                let glyph = match (choice.swatch, choice.icon) {
+                    (Some(rgb), _) => {
+                        let style = format!("--swatch: {rgb}");
+                        view! { span(class="menu-swatch", style=style, aria-hidden="true") }
+                    }
+                    (None, Some(name)) => view! { span(class="menu-icon") { (icon(name, "h-4 w-4")) } },
+                    (None, None) => view! {},
+                };
+                // (With a swatch, its icon, a check say, ends the line.)
+                let after = match (choice.swatch, choice.icon) {
+                    (Some(_), Some(name)) => view! { span(class="menu-icon") { (icon(name, "h-4 w-4")) } },
+                    _ => view! {},
+                };
                 let detail =
                     choice.detail.clone().map_or_else(|| view! {}, |detail| view! { span(class="menu-detail") { (detail) } });
                 let dot = if choice.dot {
@@ -384,6 +403,7 @@ fn floating<T: Clone + 'static>(
                         span(class="min-w-0 flex-1 truncate") { (label) }
                         (dot)
                         (detail)
+                        (after)
                     }
                 }
             }
