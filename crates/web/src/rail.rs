@@ -8,16 +8,21 @@
 //! A ⋮ above the column opens what an admin will do with it: make a channel, or move, rename and delete them. For now
 //! these only show, to see how they would look: nothing in them acts.
 //!
+//! A party's picture says, quietly, what goes on in one's direct conversation with them: small dots in an arc at its
+//! left, one, two or three for as many messages new from them (three: three or more), or the three blinking while they
+//! write to one (their draft, a file or a voice message under way, or an agent working on its answer).
+//!
 //! The wave is laid out here, on each move, straight on the pictures' styles (no signal changes while the finger
 //! moves): each picture is moved away from the focus as a lens would (the column stretches around the focus), out from
 //! the edge and grown by how near it is (a cosine bell, wide of `REACH`).
 
-use std::{cell::RefCell, f64::consts::PI, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, f64::consts::PI, rc::Rc};
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::Id;
+use polybius_protocol::{Id, Message};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     i18n::tr,
@@ -36,6 +41,9 @@ const STRETCH: f64 = 1.1;
 const REST: f64 = 0.4;
 /// How long a picture rests under the finger before its conversation opens, in ms (a sweep through opens none).
 const SETTLE_MS: u32 = 90;
+
+/// How many dots say what is new from a party, at most (the last: that many or more).
+const MOST_DOTS: u8 = 3;
 
 /// One entry of the rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,6 +94,31 @@ struct Sweep {
     pointer: i32,
 }
 
+/// How many of a conversation's latest messages (outside threads) are new to the person `me`, at most `MOST_DOTS`:
+/// those past what they read there (`read`) that are not their own doing.
+fn new_count(messages: &[Message], me: Id, read: impl Fn(Id) -> bool) -> u8 {
+    let new = messages.iter().filter(|m| !m.is_own(me) && !read(m.id)).count();
+    new.min(usize::from(MOST_DOTS)) as u8
+}
+
+/// What a party's dots say: nothing, as many messages new from them (1 to `MOST_DOTS`), or that they write to one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dots {
+    None,
+    New(u8),
+    Writing,
+}
+
+impl Dots {
+    fn class(self) -> String {
+        match self {
+            Dots::None => "rail-dots".into(),
+            Dots::New(n) => format!("rail-dots n{n}"),
+            Dots::Writing => "rail-dots writing".into(),
+        }
+    }
+}
+
 fn style(element: &web_sys::HtmlElement, name: &str, value: &str) {
     let _ = element.style().set_property(name, value);
 }
@@ -123,7 +156,10 @@ pub fn Rail() -> View {
             let scale = REST + (1.0 - REST) * near;
             style(picture, "transform", &format!("translate({:.1}px, {dy:.1}px) scale({scale:.3})", -OUT_PX * near));
             // (Something new stays whole, its ring with it, as the wave goes by.)
-            let new = picture.parent_element().is_some_and(|item| item.class_list().contains("unread"));
+            let new = picture.parent_element().is_some_and(|item| {
+                let list = item.class_list();
+                list.contains("unread") || list.contains("writing")
+            });
             let opacity = if new { 1.0 } else { 0.55 + 0.45 * near.max(0.0) };
             style(picture, "opacity", &format!("{opacity:.2}"));
             if nearest.is_none_or(|(_, d)| distance.abs() < d) {
@@ -137,7 +173,7 @@ pub fn Rail() -> View {
         if let (Some((index, _)), Some(label)) = (nearest, element(label)) {
             let rest = (index as f64 + 0.5) * sweep.pitch;
             let y = rest + stretched(rest - focus, reach);
-            style(&label, "transform", &format!("translate(calc(-100% - {:.0}px), {y:.1}px) translateY(-50%)", OUT_PX + 28.0));
+            style(&label, "transform", &format!("translate(calc(-100% - {:.0}px), {y:.1}px) translateY(-50%)", OUT_PX + 44.0));
         }
         nearest.map(|(index, _)| index)
     };
@@ -279,6 +315,58 @@ pub fn Rail() -> View {
         })
     };
 
+    // How many messages are new in each direct conversation unread, by its newest message then: asked of the server
+    // (its latest few) each time something new comes there.
+    let counts = create_signal(HashMap::<Id, (Id, u8)>::new());
+    create_effect(move || {
+        let me = store.me_id();
+        let directs: Vec<Id> = entries.with(|all| {
+            all.iter()
+                .filter(|entry| matches!(entry, Entry::Party(_)))
+                .filter_map(|entry| target(store, *entry))
+                .collect()
+        });
+        for id in directs {
+            if !store.unread.with(|u| u.contains(&id)) {
+                continue;
+            }
+            let Some(newest) = store.standing.with(|s| s.newest((id, None))) else { continue };
+            let known = counts.with_untracked(|c| c.get(&id).copied());
+            if known.is_some_and(|(at, _)| at == newest) {
+                continue;
+            }
+            // (Asked once for it: what it showed stays meanwhile.)
+            counts.update(|c| {
+                c.insert(id, (newest, known.map_or(1, |(_, n)| n)));
+            });
+            spawn_local(async move {
+                let path = format!("/api/channels/{id}/messages?limit={}", MOST_DOTS + 1);
+                if let Ok(messages) = crate::api::get::<Vec<Message>>(&path).await {
+                    let n = store.standing.with_untracked(|s| new_count(&messages, me, |m| s.has_read((id, None), m)));
+                    counts.update(|c| {
+                        if c.get(&id).is_some_and(|(at, _)| *at == newest) {
+                            c.insert(id, (newest, n));
+                        }
+                    });
+                }
+            });
+        }
+    });
+    let dots_of = move |entry: Entry| {
+        let Entry::Party(user) = entry else { return Dots::None };
+        let Some(id) = target(store, entry) else { return Dots::None };
+        let writing = store.shared_drafts.with(|all| all.iter().any(|d| d.channel_id == id && d.user_id == user))
+            || store.activities.with(|all| all.iter().any(|a| a.channel_id == id && a.user_id == user))
+            || store.jobs.with(|all| all.iter().any(|j| j.channel_id == id && j.user_id == user && !j.waiting));
+        if writing {
+            Dots::Writing
+        } else if unread_of(entry) {
+            Dots::New(counts.with(|c| c.get(&id).map_or(1, |(_, n)| *n)).clamp(1, MOST_DOTS))
+        } else {
+            Dots::None
+        }
+    };
+
     view! {
         div(class=move || if on.get() { "rail-veil on" } else { "rail-veil" }, data-blur="to right", aria-hidden="true")
         nav(
@@ -328,12 +416,19 @@ pub fn Rail() -> View {
                         if unread_of(entry) {
                             class.push_str(" unread");
                         }
+                        if dots_of(entry) == Dots::Writing {
+                            class.push_str(" writing");
+                        }
                         class
                     };
+                    let dots = move || dots_of(entry).class();
                     let title = name.clone();
                     view! {
                         div(class=class, title=title, aria-label=name) {
-                            span(class="rail-face") { (face) }
+                            span(class="rail-face") {
+                                (face)
+                                span(class=dots, aria-hidden="true") { i() i() i() }
+                            }
                         }
                     }
                 },
@@ -416,6 +511,27 @@ pub fn edit_preview(store: Store, close: impl Fn() + Copy + 'static) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(id: Id, author: Id) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": 9, "author_id": author, "thread_root": null, "body": "", "created_at": 0,
+            "edited_at": null, "reply_count": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_dots_count_what_is_new_from_others_up_to_three() {
+        let me = 1;
+        let messages = [message(10, 2), message(11, me), message(12, 2), message(13, 2), message(14, 2)];
+        // Read up to 12: 13 and 14 are new.
+        assert_eq!(new_count(&messages, me, |m| m <= 12), 2);
+        // One's own messages never count.
+        assert_eq!(new_count(&messages[..2], me, |m| m <= 9), 1);
+        // Past three, three: "three or more".
+        assert_eq!(new_count(&messages, me, |_| false), MOST_DOTS);
+        assert_eq!(new_count(&messages, me, |_| true), 0);
+    }
 
     #[test]
     fn the_wave_is_whole_at_the_focus_and_gone_past_its_reach() {
