@@ -1188,7 +1188,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         let Some(prompt) = handle.get_clone() else { return };
         let shown = content(&prompt);
         let draft = store.draft(key);
-        if shown.is_empty() {
+        // (Only a box holding nothing at all: a space typed, or a recording under way, is something.)
+        if shown.text.is_empty() && shown.files.is_empty() && shown.voice_at.is_none() {
             if !text.is_empty() || !draft.files.is_empty() {
                 call(&prompt, "setContent", &[to_js(&content_of(&draft))]);
             }
