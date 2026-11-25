@@ -42,7 +42,7 @@ use crate::{
 /// Where a file sits in the text.
 const OBJECT: char = '\u{FFFC}';
 /// The image types shown as pictures (the server's list).
-const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 
 /// A file in the prompt, as the island describes it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -480,6 +480,18 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
     spawn_local(async move {
         let result = upload_retrying(store, key, &upload, &blob).await;
         crate::activity::end_attaching(key);
+        // A voice message the server refused stays: in its message box, and its bytes on this device, so that it is
+        // tried again when Polybius opens next. A recording is never lost to an upload that failed.
+        if upload.voice_ms.is_some()
+            && let Some(Err(e)) = &result
+            && e.status != 401
+        {
+            store.notice.set(Some(trf(
+                "The voice message could not be uploaded ({problem}). It stays in the message box and on this device, and is tried again when Polybius opens next.",
+                &[("problem", &e.message)],
+            )));
+            return;
+        }
         crate::keep::forget_upload(&upload.key);
         if let Some(url) = PREVIEWS.with(|p| p.borrow_mut().remove(&upload.key)) {
             // The miniature switches to the uploaded picture first, so the preview is not needed past this point.
@@ -639,7 +651,9 @@ pub fn resume(store: Store, mut uploads: Vec<(DraftKey, Upload)>) {
             }
         }
         if came_back {
-            store.notice.set(Some(tr("A message was still being sent when the page closed. It waits in its message box.").into()));
+            store
+                .notice
+                .set(Some(tr("A message was still being sent when the page closed. It waits in its message box.").into()));
         }
         for left in &recordings {
             if let Some(with) = left.with.as_ref().filter(|_| store.channel(left.key.0).is_some()) {
@@ -1262,9 +1276,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 /// a bar over its message box with its time, until it is closed (for everyone there) or the agent answers there again.
 /// (Over the box's blur past its top edge, as the line saying who is writing.)
 fn fault_bar(store: Store, key: DraftKey) -> View {
-    let fault = create_selector(move || {
-        store.faults.with(|f| f.iter().find(|f| (f.channel_id, f.thread_root) == key).cloned())
-    });
+    let fault =
+        create_selector(move || store.faults.with(|f| f.iter().find(|f| (f.channel_id, f.thread_root) == key).cloned()));
     view! {
         (match fault.get_clone() {
             Some(fault) => {

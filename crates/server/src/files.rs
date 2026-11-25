@@ -32,8 +32,12 @@ use crate::{
 /// The largest upload accepted.
 pub const MAX_UPLOAD: usize = 100 * 1024 * 1024;
 
-/// The image types shown in the conversation (never SVG, which can carry scripts).
-const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+/// The image types shown in the conversation. SVG too: it can carry scripts, but they never run, in a page as a picture
+/// (`<img>`) or opened on its own (the `SANDBOX` policy every stored file is sent with).
+const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
+/// How much of a file's start is read to tell what it is (an SVG's `<svg` may come after its XML declaration and a
+/// comment).
+const HEAD: usize = 1024;
 /// The audio types a voice message may have (what browsers record, and common recordings).
 const VOICE_TYPES: &[&str] =
     &["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/aac", "audio/wav", "audio/x-wav", "audio/x-m4a"];
@@ -157,9 +161,22 @@ fn sniff_image(head: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if at(4..8) == b"ftyp" && matches!(at(8..12), b"avif" | b"avis") {
         Some("image/avif")
+    } else if is_svg(head) {
+        Some("image/svg+xml")
     } else {
         None
     }
+}
+
+/// Whether a file's start is an SVG picture's: `<svg` first (after a byte order mark and blanks), or after an XML
+/// declaration, a comment or a document type.
+fn is_svg(head: &[u8]) -> bool {
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let text = text.trim_start();
+    text.starts_with("<svg")
+        || ((text.starts_with("<?xml") || text.starts_with("<!--") || text.starts_with("<!doctype svg"))
+            && text.contains("<svg"))
 }
 
 /// Stores a file an agent attaches to its draft, read from `source` (which the caller opened safely), as an upload of
@@ -179,7 +196,7 @@ pub async fn store_from(
         let mut out = std::fs::File::create(&path)?;
         let size = std::io::copy(&mut source.take(limit as u64 + 1), &mut out)?;
         out.flush()?;
-        let mut head = vec![0u8; 12];
+        let mut head = vec![0u8; HEAD];
         let read = std::fs::File::open(&path)?.read(&mut head)?;
         head.truncate(read);
         Ok((size, head))
@@ -435,7 +452,23 @@ pub async fn upload(
 ) -> ApiResult<(StatusCode, Json<Attachment>)> {
     let name = clean_name(&query.name);
     let declared = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(essence).unwrap_or_default();
-    let (stored, temporary) = store_body(body, &state.layout.files().join(temporary_name("upload")), MAX_UPLOAD).await?;
+    let (mut stored, mut temporary) =
+        store_body(body, &state.layout.files().join(temporary_name("upload")), MAX_UPLOAD).await?;
+    // A voice message that came empty or unreadable (Safari's recordings sometimes do), while it came live as it was
+    // recorded: it is what came live (never lost for its file alone).
+    let voice = query.kind.as_deref() == Some("voice");
+    let unreadable =
+        voice && (stored == 0 || (!VOICE_TYPES.contains(&declared.as_str()) && sniff_audio(temporary.path()).await.is_none()));
+    if unreadable && let Some(key) = query.live.as_deref() {
+        let path = state.layout.files().join(temporary_name("upload"));
+        let copy = TempFile { path, kept: false };
+        if let Some(size) = crate::transcribe::live::copy_of(me.id, key, copy.path()).await {
+            tracing::warn!("A voice message came unreadable ({stored} bytes): it is the recording that came live instead");
+            stored = usize::try_from(size).unwrap_or(usize::MAX);
+            temporary = copy;
+        }
+    }
+    let declared = if unreadable && stored > 0 { String::new() } else { declared };
     if stored == 0 {
         return Err(ApiError::BadRequest("The file is empty.".into()));
     }
@@ -630,4 +663,23 @@ pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiRe
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_svg_is_told_by_its_start_and_shown_as_a_picture() {
+        let svg = |text: &str| sniff_image(text.as_bytes());
+        assert_eq!(svg(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#), Some("image/svg+xml"));
+        assert_eq!(svg("\u{feff}  \n<SVG viewBox='0 0 1 1'></SVG>"), Some("image/svg+xml"));
+        assert_eq!(svg("<?xml version=\"1.0\"?>\n<!-- drawn -->\n<svg></svg>"), Some("image/svg+xml"));
+        assert_eq!(svg("<?xml version=\"1.0\"?><note/>"), None, "XML that is no picture");
+        assert_eq!(svg("<html><svg></svg></html>"), None, "a page holding one");
+        assert_eq!(svg("plain words"), None);
+        assert!(IMAGE_TYPES.contains(&"image/svg+xml"));
+        // Whatever it is, a stored file runs nothing: no script, nothing loaded from elsewhere.
+        assert!(SANDBOX.starts_with("sandbox;") && SANDBOX.contains("default-src 'none'"));
+    }
 }
