@@ -626,7 +626,7 @@ pub fn sheet_view(
                             view! {
                                 button(
                                     r#type="button",
-                                    class="btn btn-icon btn-glass folders-more",
+                                    class="btn btn-icon folders-more",
                                     aria-label=tr("Make or edit folders"),
                                     title=tr("Make or edit folders"),
                                     on:click=move |e: web_sys::MouseEvent| {
