@@ -69,6 +69,7 @@ mod sidebar_width;
 mod stillness;
 mod store;
 mod subagents;
+mod suggestions;
 mod terminal;
 mod time;
 mod transition;

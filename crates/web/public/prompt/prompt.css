@@ -222,6 +222,34 @@
 	opacity: 1;
 }
 
+/* A suggestion: its words after the text's end, grey, set exactly as the text is (an unseen copy of it before them,
+   in the editor's own font, padding and width: `drawGhost`). Only the words take a click or a tap (to take them). */
+.pbx-ghost {
+	position: absolute;
+	z-index: 2;
+	margin: 0;
+	box-sizing: border-box;
+	pointer-events: none;
+	overflow: visible;
+}
+
+.pbx-ghost[hidden] {
+	display: none;
+}
+
+.pbx-ghost-unseen {
+	visibility: hidden;
+}
+
+.pbx-ghost-text {
+	color: var(--pbx-muted);
+	text-shadow: var(--pbx-halo);
+	pointer-events: auto;
+	cursor: pointer;
+	-webkit-user-select: none;
+	user-select: none;
+}
+
 /* The text lifting away as it is sent. */
 .pbx .pbx-editor.pbx-lifting {
 	animation: pbx-lift 0.17s ease-in forwards;

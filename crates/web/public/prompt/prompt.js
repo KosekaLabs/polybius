@@ -11,7 +11,7 @@
 //                                                  onSeek, onEscape})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
-//   box.destroy()
+//   box.setSuggesting(flag)  box.offerSuggestion(text, rest)  box.destroy()
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start, the send button at its
 // end) or "bubble", for a box that is a bubble of a conversation: no glass of its own, the attach button always at its
@@ -44,6 +44,11 @@
 // it. It is no file of the content: while it records, `voiceAt` says where it is (in characters
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
 // which takes its place as it comes (`insertFile`), a space after it unless one follows already (`spaceAfter`).
+//
+// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end, or in an empty box, the box
+// asks the host how the message goes on (`onSuggest(text)`); the host answers with the words to add
+// (`offerSuggestion(text, rest)`), which show grey after the caret until taken (Tab, →, a click or a tap on them),
+// typed over or put away (Escape).
 //
 // Parties are [{username, name, role, picture, initials, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else the initials on gradient
@@ -1407,7 +1412,11 @@ function mount(host, options) {
 	// The text and what is drawn over it, apart from the glass and cut at the box's edges (prompt.css's `.pbx-layer`);
 	// past them, the bands show the text's blurred echo, never the conversation passing behind.
 	const layer = element("div", "pbx-layer")
-	layer.append(editor, placeholder, caret)
+	// A suggestion: grey words after the caret, at the text's end (`offerSuggestion`).
+	const ghost = element("div", "pbx-ghost")
+	ghost.setAttribute("aria-hidden", "true")
+	ghost.hidden = true
+	layer.append(editor, placeholder, caret, ghost)
 	root.append(
 		glass,
 		layer,
@@ -1616,6 +1625,7 @@ function mount(host, options) {
 			notify("onDiscard")
 		}
 		notify("onChange", getContent())
+		suggestionFollows()
 	}
 
 	// ---- History ---------------------------------------------------------------------------------------------------
@@ -2735,6 +2745,208 @@ function mount(host, options) {
 	const sizes = new ResizeObserver(layout)
 	for (const watched of [root, editor, tools]) sizes.observe(watched)
 
+	// ---- Suggestions -----------------------------------------------------------------------------------------------
+
+	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, rest)`),
+	// grey words show after the caret while it is at the text's end: Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their
+	// first word, Escape puts them away, a click or a tap on them takes them. In an empty box they show in the
+	// placeholder's place, focused or not. Typing what they say keeps the rest; anything else asks again, after a pause.
+	let suggesting = false // the host suggests (`setSuggesting`)
+	let suggestion = null // {text: the text it follows, rest: the words it adds}
+	let suggestTimer = 0
+	let askedFor = null // the text last asked about
+	let ghostMinHeight = "" // the editor's height while the words need more lines than the text
+	// How long a pause in typing is before asking.
+	const SUGGEST_PAUSE = 450
+
+	// The caret, collapsed at the text's end (or, the box without focus, an empty box). A box holding only spaces (the
+	// one left after a voice message, say) is empty: the words show after them, wherever the caret stands.
+	function caretAtEnd() {
+		if (model.text.trim() === "" && !model.files.length) return true
+		if (!focused()) return false
+		const range = readSelection()
+		return !!range && range.start === range.end && range.end === model.text.length
+	}
+
+	function suggestionWanted() {
+		return (
+			suggesting &&
+			!destroyed &&
+			!disabled &&
+			!lifting &&
+			!composing &&
+			mentions.hidden &&
+			!move &&
+			recordingState === "idle" &&
+			model.text.length <= 4000 &&
+			caretAtEnd()
+		)
+	}
+
+	function ghostShown() {
+		return !ghost.hidden
+	}
+
+	// After a change of the text or the caret: the words follow what was typed of them, else go, and are asked again.
+	function suggestionFollows() {
+		if (!suggesting) return
+		if (suggestion && suggestion.text !== model.text) {
+			const typed = model.text.startsWith(suggestion.text) ? model.text.slice(suggestion.text.length) : null
+			if (typed !== null && typed && suggestion.rest.startsWith(typed) && typed.length < suggestion.rest.length) {
+				suggestion = {text: model.text, rest: suggestion.rest.slice(typed.length)}
+			} else suggestion = null
+		}
+		drawGhost()
+		if (!suggestion) askSoon(SUGGEST_PAUSE)
+	}
+
+	function askSoon(delay) {
+		clearTimeout(suggestTimer)
+		if (!suggestionWanted()) return
+		suggestTimer = setTimeout(() => {
+			if (!suggestionWanted() || suggestion || askedFor === model.text) return
+			askedFor = model.text
+			notify("onSuggest", model.text)
+		}, delay)
+	}
+
+	// The host's words for `text`: shown if the text is still that, or went on as they say.
+	function offerSuggestion(text, rest) {
+		if (destroyed || !suggesting || typeof text !== "string" || typeof rest !== "string") return
+		if (askedFor === text) askedFor = null
+		rest = rest.split(OBJECT).join("").replace(/\r\n?/g, "\n")
+		if (!rest.trim()) return
+		let at = text
+		if (model.text !== text) {
+			const typed = model.text.startsWith(text) ? model.text.slice(text.length) : null
+			if (typed === null || !rest.startsWith(typed) || typed.length >= rest.length) return
+			rest = rest.slice(typed.length)
+			at = model.text
+		}
+		suggestion = {text: at, rest}
+		drawGhost()
+	}
+
+	function hideGhost() {
+		if (!ghost.hidden) {
+			ghost.hidden = true
+			ghost.replaceChildren()
+		}
+		if (ghostMinHeight) {
+			ghostMinHeight = ""
+			editor.style.removeProperty("min-height")
+		}
+		placeholder.style.removeProperty("visibility")
+	}
+
+	// The words drawn after the text: a copy of the text, unseen, set as the editor sets it, then the words.
+	function drawGhost() {
+		if (!suggestion || suggestion.text !== model.text || !suggestionWanted()) {
+			hideGhost()
+			return
+		}
+		const style = getComputedStyle(editor)
+		const copy = [
+			"fontFamily",
+			"fontSize",
+			"fontWeight",
+			"fontStyle",
+			"fontStretch",
+			"fontFeatureSettings",
+			"fontVariationSettings",
+			"letterSpacing",
+			"wordSpacing",
+			"lineHeight",
+			"whiteSpace",
+			"overflowWrap",
+			"wordBreak",
+			"tabSize",
+			"paddingTop",
+			"paddingRight",
+			"paddingBottom",
+			"paddingLeft",
+			"textAlign",
+			"direction",
+		]
+		for (const name of copy) ghost.style[name] = style[name]
+		ghost.style.top = `${editor.offsetTop}px`
+		ghost.style.left = `${editor.offsetLeft}px`
+		ghost.style.width = `${editor.offsetWidth}px`
+		const text = document.createElement("span")
+		text.className = "pbx-ghost-text"
+		text.textContent = suggestion.rest
+		const unseen = document.createElement("span")
+		unseen.className = "pbx-ghost-unseen"
+		for (const node of editor.childNodes) {
+			const clone = node.cloneNode(true)
+			if (clone.nodeType === Node.ELEMENT_NODE) {
+				clone.removeAttribute("id")
+				for (const inner of clone.querySelectorAll("[id]")) inner.removeAttribute("id")
+			}
+			unseen.append(clone)
+		}
+		ghost.replaceChildren(unseen, text)
+		ghost.hidden = false
+		placeholder.style.visibility = "hidden"
+		// (Words running onto more lines than the text: the box grows for them, up to its height.)
+		const needed = ghost.offsetHeight
+		if (needed > editor.offsetHeight + 1) {
+			ghostMinHeight = `${needed}px`
+			editor.style.minHeight = ghostMinHeight
+		} else if (ghostMinHeight && needed < parseFloat(ghostMinHeight) - 1) {
+			ghostMinHeight = ""
+			editor.style.removeProperty("min-height")
+		}
+		ghost.style.transform = `translateY(${-editor.scrollTop}px)`
+	}
+
+	// Takes the words (or, `word`, their first word and the spaces before it), as if typed.
+	function takeSuggestion(word) {
+		if (!suggestion || suggestion.text !== model.text) return false
+		let taken = suggestion.rest
+		if (word) {
+			const match = /^\s*[^\s]+/.exec(taken)
+			taken = match ? match[0] : taken
+		}
+		const rest = suggestion.rest.slice(taken.length)
+		if (!focused()) takeFocusAt(atEnd())
+		const end = atEnd()
+		edit(end.start, end.end, taken, [], "type", collapsed(end.start + taken.length))
+		suggestion = rest.trim() ? {text: model.text, rest} : null
+		askedFor = null
+		drawGhost()
+		scheduleCaret(true)
+		if (!suggestion) askSoon(SUGGEST_PAUSE)
+		return true
+	}
+
+	function dropSuggestion() {
+		suggestion = null
+		askedFor = model.text
+		clearTimeout(suggestTimer)
+		hideGhost()
+	}
+
+	function setSuggesting(flag) {
+		if (destroyed) return
+		suggesting = !!flag
+		if (!suggesting) {
+			suggestion = null
+			askedFor = null
+			clearTimeout(suggestTimer)
+			hideGhost()
+			return
+		}
+		askSoon(SUGGEST_PAUSE)
+	}
+
+	// A click or a tap on the words takes them (the box's focus kept, on a phone its keyboard raised as a tap does).
+	listen(ghost, "pointerdown", (event) => {
+		if (!event.target.closest?.(".pbx-ghost-text")) return
+		event.preventDefault()
+		takeSuggestion(false)
+	})
+
 	// ---- Events: the editor ----------------------------------------------------------------------------------------
 
 	listen(editor, "keydown", (event) => {
@@ -2802,6 +3014,21 @@ function mount(host, options) {
 				event.preventDefault()
 				dismissed = mention ? mention.start : -1
 				hideMentions()
+				return
+			}
+		}
+		// The suggestion's words: Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their first word, Escape puts them away.
+		if (ghostShown()) {
+			const bare = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
+			const byWord = key === "ArrowRight" && !event.shiftKey && !event.metaKey && (APPLE ? event.altKey && !event.ctrlKey : event.ctrlKey && !event.altKey)
+			if (((key === "Tab" || key === "ArrowRight") && bare) || byWord) {
+				event.preventDefault()
+				takeSuggestion(byWord)
+				return
+			}
+			if (key === "Escape" && bare) {
+				event.preventDefault()
+				dropSuggestion()
 				return
 			}
 		}
@@ -3412,6 +3639,7 @@ function mount(host, options) {
 
 	listen(editor, "focus", () => {
 		root.setAttribute("data-focus", "")
+		if (suggesting) suggestionFollows()
 		scheduleCaret(false)
 		if (keyboardWanted()) ownKeyboard().show(keyboardHooks)
 	})
@@ -3423,6 +3651,7 @@ function mount(host, options) {
 		dismissed = -1
 		hideMentions()
 		ownKeyboard()?.hide?.(keyboardHooks)
+		if (suggesting) drawGhost()
 	})
 
 	listen(editor, "scroll", () => {
@@ -3436,6 +3665,7 @@ function mount(host, options) {
 		}
 		scheduleCaret(false)
 		if (root.hasAttribute("data-overflows")) placeEcho()
+		if (!ghost.hidden) ghost.style.transform = `translateY(${-editor.scrollTop}px)`
 	})
 	listen(window, "resize", () => {
 		scrollEdge = null
@@ -3457,6 +3687,10 @@ function mount(host, options) {
 		// the drawn one is: under them it went out of sight.
 		if (isTouch() && !drawsCaret && focused() && !composing && !lifting && selectionInEditor()?.isCollapsed) revealCaret()
 		updateMentions(false)
+		if (suggesting) {
+			drawGhost()
+			if (!suggestion) askSoon(SUGGEST_PAUSE)
+		}
 	})
 
 	listen(coarsePointer, "change", () => {
@@ -3932,6 +4166,8 @@ function mount(host, options) {
 		const showing = !lifting && editor.firstChild !== null
 		model = {text: "", files: []}
 		remembered = null
+		// (What is suggested in an empty box may differ now: the message just sent is among the latest.)
+		askedFor = null
 		resetHistory()
 		if (showing) {
 			lifting = true
@@ -4052,6 +4288,7 @@ function mount(host, options) {
 		clearTimeout(typingTimer)
 		clearTimeout(swallowTimer)
 		clearTimeout(finishTimer)
+		clearTimeout(suggestTimer)
 		stopWaiting()
 		sizes.disconnect()
 		for (const cleanup of cleanups.splice(0)) cleanup()
@@ -4090,6 +4327,8 @@ function mount(host, options) {
 		setRecordingTranscript,
 		setDisabled,
 		setParties,
+		setSuggesting,
+		offerSuggestion,
 		destroy,
 	}
 }

@@ -243,16 +243,20 @@ pub fn providers_card(store: Store) -> View {
                 .map(|u| {
                     let provider = providers.providers.iter().find(|p| p.id == u.provider).map_or("?", |p| p.name.as_str());
                     let requests = plural(u32::try_from(u.requests).unwrap_or(u32::MAX), "{n} request", "{n} requests");
-                    let line = trf(
-                        "@{agent} with {provider}: {requests}, {input} tokens in, {output} out",
-                        &[
-                            ("agent", &u.agent),
-                            ("provider", &provider),
-                            ("requests", &requests),
-                            ("input", &crate::i18n::compact(u.input_tokens)),
-                            ("output", &crate::i18n::compact(u.output_tokens)),
-                        ],
-                    );
+                    let input = crate::i18n::compact(u.input_tokens);
+                    let output = crate::i18n::compact(u.output_tokens);
+                    let values: [(&str, &dyn std::fmt::Display); 5] = [
+                        ("agent", &u.agent),
+                        ("provider", &provider),
+                        ("requests", &requests),
+                        ("input", &input),
+                        ("output", &output),
+                    ];
+                    let line = if u.suggestions {
+                        trf("Suggestions for @{agent} with {provider}: {requests}, {input} tokens in, {output} out", &values)
+                    } else {
+                        trf("@{agent} with {provider}: {requests}, {input} tokens in, {output} out", &values)
+                    };
                     view! { li(class="text-sm text-muted") { (line) } }
                 })
                 .collect::<Vec<_>>();

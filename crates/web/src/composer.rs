@@ -1147,7 +1147,27 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             set("onSpeed", &on_speed.into_js_value());
             set("onSeek", &on_seek.into_js_value());
             set("onDiscard", &on_discard.into_js_value());
+            // The box asks how the message goes on (suggestions on): the server's words, given back for that text.
+            let on_suggest = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                let Some(text) = value.as_string() else { return };
+                let form = polybius_protocol::SuggestFor {
+                    thread_root,
+                    text: text.clone(),
+                    language: Some(crate::i18n::locale()),
+                };
+                spawn_local(async move {
+                    let path = format!("/api/channels/{channel_id}/suggest");
+                    let Ok(suggestion) = api::post::<polybius_protocol::Suggestion>(&path, &form).await else { return };
+                    if suggestion.text.is_empty() || !handle.is_alive() {
+                        return;
+                    }
+                    if let Some(prompt) = handle.get_clone_untracked() {
+                        call(&prompt, "offerSuggestion", &[JsValue::from_str(&text), JsValue::from_str(&suggestion.text)]);
+                    }
+                });
+            });
             set("onCorrect", &on_correct.into_js_value());
+            set("onSuggest", &on_suggest.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
@@ -1197,6 +1217,14 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
         for file in draft.files.iter().filter(|f| !shown.files.iter().any(|s| s.shows(f))) {
             call(&prompt, "insertFile", &[to_js(&FileRef::of_file(file))]);
+        }
+    });
+
+    // Suggestions as one writes, while a head has them on and the person has not turned them off.
+    create_effect(move || {
+        let on = store.space.with(|s| s.suggestions) && !store.suggestions_off.get();
+        if let Some(prompt) = handle.get_clone() {
+            call(&prompt, "setSuggesting", &[JsValue::from_bool(on)]);
         }
     });
 
