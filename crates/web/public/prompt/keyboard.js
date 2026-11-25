@@ -27,8 +27,8 @@
 // tones. Shift, twice quickly for capitals; the delete key repeats while held, then by words; two spaces end a
 // sentence; held and slid, the space bar moves the caret. A sentence starts with a capital. New line breaks the line
 // and tab writes a tab (either chooses in the list of parties an @ opened, as Enter and Tab do). It suggests nothing.
-// A finger on its keys never moves it, however it slides: only the bar takes it down. A tap outside it and the box puts
-// it away too. It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
+// A finger on its keys never moves it, however it slides: only the bar takes it down (a tap elsewhere never does, and a
+// control tapped takes no focus from the box). It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
 // Swiped down from the bar, the keyboard follows the finger and goes past a distance, else springs back; swiped up, a
 // tint and a blur rise over everything behind the keyboard, stronger as the finger goes, and let go past a distance the
 // message is sent (the box's `send()`; with nothing to send, the tint stays faint and nothing goes). A flick counts
@@ -416,7 +416,6 @@ let gripLifted = 0 // when a finger last left the bar (its click sends nothing m
 let gripTapped = 0 // when a finger last tapped the bar (a second tap soon after sends)
 let gripTouched = 0 // when a finger last came down on the bar, whatever it then did (a tap on it never sends)
 let slide = {up: false, timer: 0, room: 0}
-let tap = null // a finger down outside the keyboard and the box: {x, y, time, target}
 let refreshFrame = 0
 let strip = null // the strip shown: {layer, columns, el, room, track, pool: [{el, k, keys}], pos (columns), glide}
 const stripAt = {symbols: 0, emoji: 0} // where each section's strip stood
@@ -1700,31 +1699,18 @@ function onBandDown(event) {
 	if (inBand(point.clientX, point.clientY)) event.preventDefault()
 }
 
-// A tap outside the keyboard and the box, on what takes no focus of its own (a message's text, the background), puts
-// the keyboard away, as the system's goes; a finger that scrolls, or holds, leaves it. Never in the keyboard's band
-// (`inBand`): a finger beside or under the keyboard missed a key.
-function onOutsideDown(event) {
-	// (The sidebar's veil only closes the sidebar: the keyboard stays.)
-	if (
-		!shown ||
-		panel.contains(event.target) ||
-		shown.root.contains(event.target) ||
-		event.target.closest?.(".sidebar-veil") ||
-		inBand(event.clientX, event.clientY)
-	) {
-		tap = null
-		return
-	}
-	tap = {x: event.clientX, y: event.clientY, time: Date.now(), target: event.target}
-}
+// The keyboard goes only when its person puts it away (its bar), never for a tap elsewhere: a control tapped outside it
+// and the box (a voice message's transcript button, a link, a menu's entry) does what it does, and takes no focus from
+// what the keyboard types into, which a browser gives it as its press begins (its `mousedown`); what is typed into
+// takes the focus, and the keyboard types there. (Put away under a control as it was pressed, the page moved as the
+// keyboard went, and the control's own doing was undone: a transcript's menu shown, then closed by that move.)
+const FOCUSING = 'button, a[href], summary, [tabindex]:not([tabindex="-1"]), [role="button"], [role="slider"], [role="menuitem"], [role="tab"]'
 
-function onOutsideUp(event) {
-	const was = tap
-	tap = null
-	if (!was || !shown || event.target !== was.target) return
-	if (Math.hypot(event.clientX - was.x, event.clientY - was.y) > 10 || Date.now() - was.time > 350) return
-	if (was.target.closest?.('input, textarea, select, button, a, label, [contenteditable], [tabindex], [role="button"]')) return
-	shown.blur()
+function onOutsideMouseDown(event) {
+	if (!shown || !event.cancelable || panel?.contains(event.target) || shown.root.contains(event.target)) return
+	const target = event.target
+	if (!target?.closest?.(FOCUSING) || target.closest(FIELDS) || target.closest(".xterm, label, select")) return
+	event.preventDefault()
 }
 
 let watching = false
@@ -1732,8 +1718,7 @@ function watchOutside(on) {
 	if (on === watching) return
 	watching = on
 	const method = on ? "addEventListener" : "removeEventListener"
-	document[method]("pointerdown", onOutsideDown, true)
-	document[method]("pointerup", onOutsideUp, true)
+	document[method]("mousedown", onOutsideMouseDown, true)
 	for (const type of ["pointerdown", "mousedown", "touchstart"]) document[method](type, onBandDown, {capture: true, passive: false})
 	document[method]("pointerup", onPageUp, true)
 	document[method]("pointercancel", onPageUp, true)

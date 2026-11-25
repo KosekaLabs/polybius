@@ -78,8 +78,9 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
 /// view, Settings) brings the sidebar in, as its button does, and one swiped from right to left across the sidebar puts
 /// it away; the sidebar follows the finger, and once it lifts, goes the rest of the way (a third of the way, or a quick
 /// flick) or back. Not where a swipe means something else: the message box, a field, a voice message's bar, a code
-/// block or a table (which scroll sideways), a chart (whose point follows the finger), the terminal, a dialog (a
-/// whiteboard and a page are frames of their own, whose touches the page never sees).
+/// block, a table or anything else that scrolls sideways (whichever way the finger goes, even at its start), a chart
+/// (whose point follows the finger), the terminal, a dialog (a whiteboard and a page are frames of their own, whose
+/// touches the page never sees).
 /// How the sidebar settles once a finger lets it go: in how long, and how fast it starts (the curve's first control
 /// point's height, its first being at 0.22 of the time).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +102,33 @@ fn settle(left: f64, toward: f64, travel: f64) -> Settle {
     // The start's slope, as the share of the way per share of the time: the finger's speed, scaled to the motion.
     let start = if left > 0.5 { toward.max(0.0) * ms / left } else { 0.0 };
     Settle { ms, lift: (start * 0.22).clamp(0.0, 1.0) }
+}
+
+/// Whether `element` or what holds it scrolls sideways (a tab strip, a list of chips, a wide table): a finger swiped
+/// across it is its own, whichever way, and never the sidebar's. (More than a few pixels wider than it shows: a list
+/// that scrolls up and down scrolls sideways too as far as CSS goes, and a pixel past its edge is no reason to take
+/// its swipe. The page itself is no such thing.)
+fn scrolls_sideways(element: &web_sys::Element) -> bool {
+    const SLACK_PX: i32 = 8;
+    let Some(window) = web_sys::window() else { return false };
+    let mut at = Some(element.clone());
+    while let Some(element) = at {
+        if matches!(element.tag_name().as_str(), "BODY" | "HTML") {
+            return false;
+        }
+        if element.scroll_width() > element.client_width() + SLACK_PX
+            && window
+                .get_computed_style(&element)
+                .ok()
+                .flatten()
+                .and_then(|style| style.get_property_value("overflow-x").ok())
+                .is_some_and(|overflow| matches!(overflow.as_str(), "auto" | "scroll" | "overlay"))
+        {
+            return true;
+        }
+        at = element.parent_element();
+    }
+    false
 }
 
 fn swipe_for_sidebar(store: Store) {
@@ -199,7 +227,12 @@ fn swipe_for_sidebar(store: Store) {
                 .is_some();
             let open = store.sidebar_open.get_untracked();
             let in_a_view = store.dialog.with_untracked(Option::is_none);
-            let usable = crate::store::narrow() && !several && !elsewhere && (open || in_a_view);
+            // (Read last, only for a touch that may move it: it lays the page out.)
+            let usable = crate::store::narrow()
+                && !several
+                && !elsewhere
+                && (open || in_a_view)
+                && !e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|el| scrolls_sideways(&el));
             // The way it travels: the pane's width and the gap it hides into past the window's edge. (Read only for a
             // touch that may move it: reading it lays the page out, which a key of Polybius's keyboard paid for at
             // every press.)
