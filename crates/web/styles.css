@@ -7685,6 +7685,17 @@
 		pointer-events: none;
 	}
 
+	/* A party's dot (online, idle, ready) lies over the ring, which gives way around it as the picture does, as in the
+	   sidebar (`.face.present`): the dot's centre 3px in from the picture's corner, so 8.4px in from the ring's. */
+	.rail-face .presence {
+		z-index: 1;
+	}
+
+	.rail-item.unread .rail-face:has(.face.present)::after {
+		-webkit-mask: radial-gradient(circle 6.75px at calc(100% - 8.4px) calc(100% - 8.4px), #0000 6.25px, #000 6.75px);
+		mask: radial-gradient(circle 6.75px at calc(100% - 8.4px) calc(100% - 8.4px), #0000 6.25px, #000 6.75px);
+	}
+
 	.rail.sweeping .rail-item::after {
 		opacity: 0;
 	}
