@@ -12,9 +12,9 @@
 //! writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an agent ("Grinding…"), an
 //! agent to another ("Huddling…"), to another person ("Chatting…"), or in a channel ("Collaborating…"). Each entry opens its party's
 //! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (A head stops
-//! an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
-//! one's editable bubble, unless their live draft shows it; an agent's work never does. A direct conversation's header
-//! shows its other party as their entry does (`party_lines`), and says there what they do, in place of the bubble.
+//! an agent's work in the settings, Agents: `manage.rs`.) In a conversation, whoever writes there shows at its
+//! bottom, as a bubble of three blinking dots beside their picture, unless their live draft shows it (`drafts.rs`). A
+//! direct conversation's header shows its other party as their entry does (`party_lines`), and says there what they do.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
@@ -654,50 +654,6 @@ pub fn new_conversation(store: Store) -> View {
     }
 }
 
-/// Whether what others do in a place shows above its editable bubble: everywhere but in a direct conversation itself,
-/// whose header says it (its other party's line, `line_in_header`). A thread's pane, which covers the header on a
-/// phone, still shows it.
-pub fn shown_above_bubble(kind: ChannelKind, thread_root: Option<Id>) -> bool {
-    kind != ChannelKind::Direct || thread_root.is_some()
-}
-
-/// What others are doing in a place (a conversation, or a thread in it), above its editable bubble: those whose draft
-/// shows there say it themselves, in their own bubble. Nothing in a direct conversation itself (`shown_above_bubble`).
-pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
-    let kind = untrack(|| store.channel(channel_id).map(|c| c.kind));
-    if kind.is_some_and(|kind| !shown_above_bubble(kind, thread_root)) {
-        return view! {};
-    }
-    let words = create_selector(move || {
-        let me = store.me_id();
-        let drafting = store.shared_drafts.with(|all| crate::drafts::writers_in(all, channel_id, thread_root, me));
-        let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
-            all.iter()
-                .filter(|a| a.channel_id == channel_id && a.thread_root == thread_root && a.user_id != me)
-                .filter(|a| !drafting.contains(&a.user_id))
-                .map(|a| (a.user_id, a.activity))
-                .collect()
-        });
-        let named: Vec<(String, Activity)> =
-            doing.into_iter().filter_map(|(id, activity)| store.user(id).map(|u| (u.display_name, activity))).collect();
-        describe(&named)
-    });
-    // (Over the message box's blur past its top edge, which would blur it: `prompt.css`, `.pbx-band`.)
-    view! {
-        div(class="relative z-[3]", aria-live="polite") {
-            (match words.get_clone() {
-                Some(text) => view! {
-                    div(class="spawn mb-1/2 flex items-center gap-1/2 pl-2 text-xs text-muted") {
-                        span(class="thinking-dots shrink-0", aria-hidden="true") { i() i() i() }
-                        span(class="truncate") { (text) }
-                    }
-                },
-                None => view! {},
-            })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,15 +842,6 @@ mod tests {
         assert_eq!(line_in_header(None, "ada", now, 0), "@ada · Offline");
         assert_eq!(doing_words(Some(&online)), None);
         assert_eq!(doing_words(None), None);
-    }
-
-    #[test]
-    fn what_others_do_shows_above_the_bubble_but_in_a_direct_conversation() {
-        assert!(shown_above_bubble(ChannelKind::Channel, None));
-        assert!(shown_above_bubble(ChannelKind::Channel, Some(7)));
-        // A direct conversation's header says it; its thread's pane, which may cover the header, still does.
-        assert!(!shown_above_bubble(ChannelKind::Direct, None));
-        assert!(shown_above_bubble(ChannelKind::Direct, Some(7)));
     }
 
     fn on(devices: &[(Device, &str)]) -> Vec<OnDevice> {

@@ -16,8 +16,8 @@
 //! given (a file still uploading sits in the draft too, its bytes kept on this device until it is in, so a reload or a
 //! restart of the server only delays it), and posts the message. It also tells the island who may be mentioned there,
 //! for the list an `@` opens, tells
-//! the conversation's members when its person records or attaches a file (`activity.rs`), and shows above the bubble
-//! what the others there are doing when their drafts do not show.
+//! the conversation's members when its person records or attaches a file (`activity.rs`). What the others there are
+//! doing shows in the conversation itself (`drafts::live_bubbles`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -1229,8 +1229,6 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         });
     });
 
-    // What the others are doing here, when their drafts do not show.
-    let here = crate::parties::here(store, channel_id, thread_root);
     // What went wrong here, if anything: a bar over the box, never a message.
     let fault = fault_bar(store, key);
 
@@ -1243,7 +1241,6 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (fault)
-                (here)
                 div(class="draft-bubble px-1 pt-1") {
                     // (A voice message being recorded shows in the message box, where the caret was: its time and
                     // throw it away; the record button stops it. The box stays, to write beside it; its send sends it
