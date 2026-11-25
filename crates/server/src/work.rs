@@ -1225,11 +1225,20 @@ async fn prepare_in(
         // The copy knows no remote: the agent reads the repository itself, and never pushes.
         copy_git(state, &path, None, &["remote", "remove", "origin"], &[]).await?;
         reset(state, &copy, &repo, &copy.base).await?;
-        lanes::restore(state, &copy).await;
     }
-    // What lanes it begins with, so that those it deletes are kept no more, and those it never had are (see `lanes`).
+    // The lanes its agent's other sessions kept come into it, made anew or not (see `lanes`); then what lanes it begins
+    // with is noted, so that those it deletes are kept no more, and those it never had are.
+    lanes::restore(state, &copy).await;
     lanes::began(state, &copy).await;
     Ok(Some(copy))
+}
+
+/// Keeps the lanes of a piece of work's copies, which stay, for the agent's next sessions (see `lanes`): a session's own
+/// copies keep theirs as it closes.
+async fn keep_lanes(state: &AppState, copies: &[Copy]) {
+    for copy in copies.iter().filter(|c| c.writable) {
+        lanes::keep(state, copy).await;
+    }
 }
 
 /// Puts a copy back on its main branch, at the commit `to`, with git's own files in it as git makes them (a hook, a
@@ -2251,7 +2260,9 @@ pub async fn work(
     let Some(run) = run else {
         // (Cut short by a restart: it stays under way, and is carried on once the server is back.)
         under_way.keep();
-        return Ok(cut(state, &copies, me, &asker, channel, job).await);
+        let done = cut(state, &copies, me, &asker, channel, job).await;
+        keep_lanes(state, &copies).await;
+        return Ok(done);
     };
     let answer = run.answer(&limit_words);
     let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
@@ -2281,6 +2292,7 @@ pub async fn work(
             changes.extend(designs::bring_in(state, copy, me, Some(&asker)).await);
         }
     }
+    keep_lanes(state, &copies).await;
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
     crate::conduct::offer(state, channel, job.place().1, &asker, me).await;
@@ -4023,6 +4035,68 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&blank.path).unwrap();
         let last = made(17).await;
         assert_eq!(lanes_of(&last).await, ["dev", "ws-metarl"], "a session that never had a lane drops none");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_stays_gets_the_lanes_kept_and_keeps_its_own() {
+        let (state, data) = landing_workspace("lanes-stay").await;
+        // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
+        ready_folders(&state.layout).unwrap();
+        let (channel, _, _, _) = channel_with(&state, "lanes-stay", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let own = async |thread: Id| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        };
+        let shared = async || prepare(&state, &claude, channel.clone(), true).await.unwrap().unwrap();
+        let at = async |copy: &Copy, lane: &str| {
+            copy_git(&state, &copy.path, None, &["rev-parse", &format!("refs/heads/{lane}")], &[]).await.ok()
+        };
+        let commit_on = async |copy: &Copy, lane: &str, file: &str| {
+            copy_git(&state, &copy.path, None, &["checkout", "--quiet", lane], &[]).await.unwrap();
+            std::fs::write(copy.path.join(file), "x\n").unwrap();
+            copy_git(&state, &copy.path, None, &["add", file], &[]).await.unwrap();
+            let commit = ["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", file];
+            copy_git(&state, &copy.path, None, &commit, &[]).await.unwrap();
+            copy_git(&state, &copy.path, None, &["checkout", "--quiet", "dev"], &[]).await.unwrap();
+        };
+        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
+        if let Err(problem) = prepare(&state, &claude, channel.clone(), true).await {
+            assert!(problem.contains("namespace"), "{problem}");
+            eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+            return;
+        }
+        // The shared copy, a piece of work's, has a lane; a session's own copy, made later, has the same lane further on,
+        // and a lane of its own, and closes.
+        let first = shared().await;
+        copy_git(&state, &first.path, None, &["branch", "ws-a"], &[]).await.unwrap();
+        lanes::keep(&state, &first).await;
+        let talk = own(7).await;
+        assert!(lanes::told(std::slice::from_ref(&talk)).is_some());
+        commit_on(&talk, "ws-a", "a.md").await;
+        copy_git(&state, &talk.path, None, &["branch", "ws-b"], &[]).await.unwrap();
+        let (a, b) = (at(&talk, "ws-a").await.unwrap(), at(&talk, "ws-b").await.unwrap());
+        lanes::keep(&state, &talk).await;
+        std::fs::remove_dir_all(&talk.path).unwrap();
+        // The shared copy, made ready again (it stays: it is not made anew), gets both, its lane moved on.
+        let again = shared().await;
+        assert_eq!(at(&again, "ws-a").await.as_deref(), Some(a.as_str()));
+        assert_eq!(at(&again, "ws-b").await.as_deref(), Some(b.as_str()));
+        let told = lanes::told(std::slice::from_ref(&again)).unwrap();
+        assert!(told.contains("ws-b") && told.contains("ws-a (moved on to"), "{told}");
+        // The two go different ways on one lane: neither commit is dropped.
+        let wake = own(9).await;
+        commit_on(&again, "ws-a", "shared.md").await;
+        commit_on(&wake, "ws-a", "wake.md").await;
+        let (theirs, ours) = (at(&wake, "ws-a").await.unwrap(), at(&again, "ws-a").await.unwrap());
+        lanes::keep(&state, &wake).await;
+        std::fs::remove_dir_all(&wake.path).unwrap();
+        lanes::keep(&state, &again).await;
+        let last = own(11).await;
+        assert_eq!(at(&last, "ws-a").await.as_deref(), Some(ours.as_str()), "the last kept wins the name");
+        let beside = format!("ws-a@{}", &theirs[..8]);
+        assert_eq!(at(&last, &beside).await.as_deref(), Some(theirs.as_str()), "the other is kept beside it");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
