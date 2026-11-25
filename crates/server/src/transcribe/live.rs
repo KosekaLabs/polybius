@@ -191,6 +191,16 @@ pub async fn piece(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A copy at `to` of the recording `key` of `owner` as it came live, second by second, if anything came: for a voice
+/// message whose own file reached the server empty or unreadable. Answers its size.
+pub async fn copy_of(owner: Id, key: &str, to: &std::path::Path) -> Option<u64> {
+    if !valid(key) {
+        return None;
+    }
+    let file = live().get(&slot(owner, key)).filter(|l| l.size > 0).map(|l| l.file.clone())?;
+    tokio::fs::copy(&file, to).await.ok().filter(|size| *size > 0)
+}
+
 /// `DELETE /api/voice/live/{key}`: the recording was thrown away.
 pub async fn discard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> ApiResult<StatusCode> {
     let gone = if valid(&key) { live().remove(&slot(me.id, &key)) } else { None };
@@ -327,7 +337,13 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
     if entry.broken || entry.working || (entry.texts.is_empty() && entry.done == 0.0) {
         return None;
     }
-    let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None, language: entry.language, ..Ask::default() };
+    let ask = Ask {
+        audio: path.to_string_lossy().into_owned(),
+        from: entry.done,
+        to: None,
+        language: entry.language,
+        ..Ask::default()
+    };
     Some(joined(entry.texts, super::part(state, ask, false).await))
 }
 
@@ -344,6 +360,40 @@ fn joined(mut texts: Vec<String>, rest: Result<Option<super::Heard>, String>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A regression (2026-11-25): a voice message that reached the server empty was refused, and the message box let
+    // it go; what had come live is it.
+    #[tokio::test]
+    async fn what_came_live_stands_for_a_voice_message_come_empty() {
+        let dir = std::env::temp_dir().join(format!("polybius-live-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rec.part");
+        std::fs::write(&file, b"OggS and the rest").unwrap();
+        let fresh = |file: PathBuf, size: u64| Live {
+            owner: 7,
+            file,
+            size,
+            next: 3,
+            early: BTreeMap::new(),
+            done: 0.0,
+            texts: Vec::new(),
+            language: None,
+            working: false,
+            broken: false,
+            touched: Instant::now(),
+        };
+        live().insert(slot(7, "rec-copy"), fresh(file.clone(), 17));
+        live().insert(slot(7, "rec-none"), fresh(dir.join("none.part"), 0));
+        let to = dir.join("copy");
+        assert_eq!(copy_of(7, "rec-copy", &to).await, Some(17));
+        assert_eq!(std::fs::read(&to).unwrap(), b"OggS and the rest");
+        assert_eq!(copy_of(8, "rec-copy", &dir.join("theirs")).await, None, "another's recording");
+        assert_eq!(copy_of(7, "rec-none", &dir.join("none")).await, None, "nothing came");
+        assert_eq!(copy_of(7, "../x", &dir.join("odd")).await, None);
+        live().remove(&slot(7, "rec-copy"));
+        live().remove(&slot(7, "rec-none"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // A regression (2026-11-22): a silence after the last part, heard as nothing, threw away the whole transcript.
     #[test]

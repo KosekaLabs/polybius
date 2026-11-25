@@ -767,6 +767,9 @@ Expired: nobody answered in time.'
     GROUP BY mb.user_id, mb.channel_id, m.thread_root;
     DELETE FROM settings WHERE key IN ('unread_since', 'unread_threads_since');
     ",
+    // SVG pictures are shown as pictures (their scripts never run, see `files::SANDBOX`): those sent as files to
+    // download until now become pictures too.
+    "UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

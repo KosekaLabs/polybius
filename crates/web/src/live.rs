@@ -181,7 +181,7 @@ fn screen_words(window: &web_sys::Window) -> Option<String> {
 }
 
 /// Whether the page runs added to the home screen (its own window, without the browser's bars).
-fn on_home_screen(window: &web_sys::Window) -> bool {
+pub(crate) fn on_home_screen(window: &web_sys::Window) -> bool {
     let standalone = window.match_media("(display-mode: standalone)").ok().flatten().is_some_and(|query| query.matches());
     // (Safari on an iPhone says so its own way.)
     standalone

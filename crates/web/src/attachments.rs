@@ -436,14 +436,16 @@ fn hide_preview_soon() {
     .forget();
 }
 
-/// Opens a chip's file as a click on it would: a picture in a tab of its own, another file downloaded.
+/// Opens a chip's file as a click on it would: a picture in a tab of its own, another file downloaded. On the home
+/// screen, any file opens over the app (on an iPhone, in a sheet with its Done button): a file opened in the app's own
+/// window took its place, with no way back.
 fn open_chip(chip: &web_sys::Element) {
     let Some(window) = web_sys::window() else { return };
     let href = chip.get_attribute("href").unwrap_or_default();
     if href.is_empty() {
         return;
     }
-    if chip.has_attribute("data-image") {
+    if chip.has_attribute("data-image") || crate::live::on_home_screen(&window) {
         let _ = window.open_with_url_and_target_and_features(&href, "_blank", "noopener");
         return;
     }
@@ -508,9 +510,13 @@ pub fn listen_for_chips() {
             }
             return;
         }
-        // A click with a mouse, or from the keyboard, opens the file as a link does.
+        // A click with a mouse, or from the keyboard, opens the file as a link does (over the app, on the home screen).
         if mouse || e.detail() == 0 {
             hide_preview();
+            if web_sys::window().is_some_and(|w| crate::live::on_home_screen(&w)) {
+                e.prevent_default();
+                open_chip(&chip);
+            }
             return;
         }
         e.prevent_default();
@@ -1025,7 +1031,8 @@ impl Recorder {
             let clock = Rc::clone(&clock);
             let recorder = recorder.clone();
             Closure::<dyn FnMut(web_sys::BlobEvent)>::new(move |e: web_sys::BlobEvent| {
-                let Some(data) = e.data() else { return };
+                // (An empty piece, as Safari gives while the microphone is taken from it, is no piece.)
+                let Some(data) = e.data().filter(|d| d.size() > 0.0) else { return };
                 let seq = u32::try_from(chunks.borrow().len()).unwrap_or(u32::MAX);
                 let mime = recorded_type(&recorder, Some(&data));
                 #[allow(clippy::cast_possible_truncation)]
@@ -1262,7 +1269,12 @@ mod tests {
         assert_eq!(parts, ["play", "left", "bars", "speed", "text"]);
         assert!(html.contains(r#"data-part="left" aria-hidden="true">1:16</span></button>"#), "{html}");
         assert!(html.contains(">1×</button>"), "{html}");
-        assert!(html.contains(r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play" title="Play"><span"#), "{html}");
+        assert!(
+            html.contains(
+                r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play" title="Play"><span"#
+            ),
+            "{html}"
+        );
         assert!(html.contains(r#"aria-haspopup="dialog""#));
         // Its bars: two lines of all of them, the same rhythm as its message's before.
         assert_eq!(html.matches(r#"<span style="height:"#).count(), 2 * VOICE_BARS);
