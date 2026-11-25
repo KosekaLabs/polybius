@@ -15,7 +15,10 @@
 //! - **Rolling over.** `rollover` (or the safety net) ends the session once its turn ends: it takes no new messages
 //!   meanwhile, its subagents still running have the session's overtime to finish (they live in its process, and end
 //!   with it) unless a message waits for it to close (then it closes as soon as its turn ends), and the place's kept
-//!   session is forgotten. Its agent shows "Regrouping…" meanwhile, and at work while a message waits. The next input
+//!   session is forgotten. The commands it left running in the background never end with it: it is drained (see
+//!   `drain`), its harness ended and its container kept while they run, and the place's next session is told of them
+//!   first (`carried`), then of each as it ends (a watch on its mark). Its agent shows "Regrouping…" meanwhile, and at
+//!   work while a message waits. The next input
 //!   there starts a fresh session, seeded with the memory's core (written for every session) and the handoff (`seed`);
 //!   or at once, when the agent said work is in progress (`go_on`), as a piece of work of its own that carries it on.
 //! - **Idle, past its agent's mark** (each turn reads the whole context again, so a long one costs on every message):
@@ -136,6 +139,10 @@ fn tokens_in_words(tokens: u64) -> String {
     out
 }
 
+/// What the notice says of the work left running as a session rolls over.
+const CARRIED_WORDS: &str = "Commands you run in the background go on through the rollover, and your next session is \
+    told as each ends: never stop them for it. Subagents end with this session: let them finish first.";
+
 /// The notice, in Polybius's voice (`polybius_memory`: the agent's memory is Polybius's, with its tools).
 pub fn notice_words(tokens: u64, window: u64, polybius_memory: bool) -> String {
     let (holds, of, at) = (tokens_in_words(tokens), tokens_in_words(window), tokens_in_words(safety_at(window)));
@@ -143,12 +150,13 @@ pub fn notice_words(tokens: u64, window: u64, polybius_memory: bool) -> String {
         format!(
             "Your context holds about {holds} of {of} tokens. Save what matters with `remember` (episodes, facts, \
              skills), write a short handoff with `remember` kind `episode`, key `handoff` (Polybius keeps it for this \
-             place), then call `rollover`. Polybius rolls over by itself at {at} tokens, once a turn ends."
+             place), then call `rollover`. Polybius rolls over by itself at {at} tokens, once a turn ends. {CARRIED_WORDS}"
         )
     } else {
         format!(
             "Your context holds about {holds} of {of} tokens. Save what matters in your memory file, then call \
-             `rollover` with a short handoff. Polybius rolls over by itself at {at} tokens, once a turn ends."
+             `rollover` with a short handoff. Polybius rolls over by itself at {at} tokens, once a turn ends. \
+             {CARRIED_WORDS}"
         )
     }
 }
@@ -162,7 +170,10 @@ pub fn idle_words(tokens: u64, polybius_memory: bool) -> String {
         "keep your memory file and a handoff current (the handoff goes in `rollover`'s `handoff`, or is the last you gave)"
     };
     format!(
-        "Your context holds about {holds} tokens, and every turn reads it all again. From now on, {save}: the first time a          turn of yours here ends with nothing left running (no background task, no subagent), Polybius rolls this          session over by itself, and the next message here starts a fresh one from your memory and that handoff. Work          under way goes on as it is."
+        "Your context holds about {holds} tokens, and every turn reads it all again. From now on, {save}: the first \
+         time a turn of yours here ends with nothing left running (no background task, no subagent), Polybius rolls this \
+         session over by itself, and the next message here starts a fresh one from your memory and that handoff. Work \
+         under way goes on as it is."
     )
 }
 
@@ -674,6 +685,15 @@ pub async fn latest_handoff(state: &AppState, agent: Id, asker: &User, place: Pl
 
 /// What a fresh session after a rollover in `place` is given first (`agent` working for `asker`): that it rolled over,
 /// where its memory is, and the latest handoff.
+/// What the next session in each seat is told of what its session before left going (see `carried`).
+static CARRIED: LazyLock<Mutex<HashMap<Seat, String>>> = LazyLock::new(Default::default);
+
+/// The next session in `seat` is told `text` with its handoff, of what its session before left going through the
+/// rollover (its background commands, drained: see `drain`).
+pub fn carried(seat: Seat, text: String) {
+    CARRIED.lock().unwrap_or_else(PoisonError::into_inner).insert(seat, text);
+}
+
 pub async fn seed(state: &AppState, agent: &User, asker: &User, place: Place) -> String {
     let memory = if crate::memory::session::polybius(state, agent.id).await {
         "Your memory's core is in your instructions (`recall` finds the rest)."
@@ -688,9 +708,11 @@ pub async fn seed(state: &AppState, agent: &User, asker: &User, place: Place) ->
         ),
         None => "The session before left no handoff here: `recall` what happened here lately.".to_owned(),
     };
+    let carried = CARRIED.lock().unwrap_or_else(PoisonError::into_inner).remove(&Seat::new(place, agent.id));
+    let carried = carried.map(|text| format!("\n\n{text}")).unwrap_or_default();
     format!(
         "A note from Polybius: your session here rolled over (its context was nearly full), so this is a fresh session. \
-         {memory} Read the last messages here with `read` if you need them.\n\n{handoff}"
+         {memory} Read the last messages here with `read` if you need them.\n\n{handoff}{carried}"
     )
 }
 

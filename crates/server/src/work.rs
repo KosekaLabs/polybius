@@ -1426,6 +1426,11 @@ fn contained(
     if let Some(agent_tools) = agent_tools {
         agent_tools.bind(&mut command);
     }
+    // A resident session's harness runs under this program's supervisor, which keeps the commands it left running in
+    // the background going through a rollover (see `drain`).
+    if resident && program.is_some() {
+        command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
+    }
     command.arg(harness.program.as_os_str()).args(&harness.args);
     command
 }

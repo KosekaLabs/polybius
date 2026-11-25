@@ -11,7 +11,7 @@
 //! - A watch (`watch`) waits for a path its container shows to appear, change, disappear or contain a text; when it
 //!   does, the session in the place it was set from is told, as for a job. It is looked at every few seconds by the
 //!   server (the path as the server has it, never through a link out of the folder bound), fires once, and ends unfired
-//!   after its time (24 hours unless the agent says otherwise), told quietly.
+//!   after its time (24 hours unless the agent says otherwise), its session woken to be told so.
 //!
 //! Both are kept in the workspace's database (`agent_jobs`, migration 42), so the server back from a restart takes them
 //! again: a job's keeper says how it ended if it did meanwhile.
@@ -716,6 +716,32 @@ pub(crate) async fn watch(
     }))
 }
 
+/// A watch Polybius sets for the agent, in `place`, for `asker`: for a path on the server (`host`, in the folder bound
+/// `root`, which its container shows as `shown`) to appear, telling `note` then; for `hours` at most. Answers its
+/// number. (Its watches' limit does not hold for these.)
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn watch_for(
+    state: &AppState,
+    agent: Id,
+    place: Place,
+    asker: Id,
+    shown: PathBuf,
+    host: PathBuf,
+    root: PathBuf,
+    note: String,
+    hours: f64,
+) -> Result<i64, String> {
+    let spec = WatchSpec { path: shown, host, root, until: Until::Appears, text: None, note: Some(note), baseline: None };
+    let ends_at = crate::db::now() + hours_ms(hours.clamp(0.0, HOURS_MAX));
+    let spec = Spec::Watch(spec);
+    let id = insert(state, agent, place, asker, &spec, ends_at).await?;
+    let standing =
+        Standing { id, agent, place, asker, spec, started_at: crate::db::now(), ends_at, ended_at: None, outcome: None };
+    live().insert((agent, id), Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
+    poll_watches();
+    Ok(id)
+}
+
 /// What happened to a watch's path, if what it waits for did (`seen`: the path as last looked at, for a text, so a
 /// file not changed since is not read again): its words.
 fn fired(spec: &WatchSpec, seen: Option<Option<Stamp>>) -> Option<String> {
@@ -795,7 +821,8 @@ async fn look_at_watches() {
                 spec.until.name(),
                 lasted(now - standing.started_at)
             );
-            tell(&state, &standing, text, "watch", false).await;
+            // (What it waited for never came: worth a turn, so nothing waits on it unseen.)
+            tell(&state, &standing, text, "watch", true).await;
         } else if let Some(live) = live().get_mut(&key) {
             live.seen = Some(stamp_now);
         }
