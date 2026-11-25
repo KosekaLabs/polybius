@@ -21,6 +21,7 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     process::Stdio,
     sync::{
         Arc, LazyLock, Mutex,
@@ -308,6 +309,19 @@ impl Output {
         }
     }
 
+    /// Lets its process go on as it is, never killed for it (it is drained, see `drain`): its own child waited for in the
+    /// background, or its keeper left to hold it.
+    fn let_go(self) {
+        match self {
+            Output::Pipe { mut child, .. } => {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+            Output::Kept { .. } => {}
+        }
+    }
+
     /// Kills its process.
     fn kill(&mut self) {
         match self {
@@ -377,6 +391,9 @@ struct Session {
     protocol: Mutex<Box<dyn Protocol>>,
     /// Its protocol has events of its own making (a turn begun as a message was written, see `Protocol::noted`).
     noted: Notify,
+    /// Its harness runs under the supervisor that drains it (see `drain`): where a drain's folders go, as its container
+    /// shows them and on the server (see `supervised`).
+    drains_to: Mutex<Option<(PathBuf, PathBuf)>>,
 }
 
 impl Session {
@@ -418,8 +435,30 @@ impl Session {
     /// Whether a session asked to roll over closes now: once its turn has ended, at once if it has nothing else to do,
     /// else once its overtime is over (its background tasks end with it then).
     fn rolled(&self, state: &State, now: Instant) -> Option<Why> {
+        // (Its background commands go on through the rollover, drained, once no subagent of its runs: it need not
+        // wait for them.)
+        if !state.running && state.pending == 0 && self.drains() && crate::subagents::at_work_in(self.seat) == 0 {
+            return Some(Why::Rolled);
+        }
         let mut wrapped = self.wrapped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         rolled(state, &mut wrapped, now, self.limits().overtime, self.awaited.load(Ordering::SeqCst))
+    }
+
+    /// Where it would be drained (see `drain`), with the background commands it has running: none if it is not
+    /// supervised, or has none.
+    fn drain_of(&self) -> Option<((PathBuf, PathBuf), Vec<crate::harness::BackgroundTask>)> {
+        let to = self.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+        let commands: Vec<crate::harness::BackgroundTask> = crate::subagents::tasks_in(self.seat)
+            .into_iter()
+            .map(|(task, _)| task)
+            .filter(|t| t.kind == "local_bash")
+            .collect();
+        (!commands.is_empty()).then_some((to, commands))
+    }
+
+    /// Whether, closing now, it would be drained.
+    fn drains(&self) -> bool {
+        self.drain_of().is_some()
     }
 
     /// Whether a ping to keep its context warm is due now (see `warm_due`): marked as asked for if so. Never while it
@@ -557,6 +596,41 @@ pub async fn adopt(
     attach(seat, asker, protocol, events, limits, socket, state, true).await
 }
 
+/// A session's background commands that went on through its rollover (see `drain`): where their outputs and marks go
+/// (as its container showed it, and on the server), and what each was.
+#[derive(Debug, Clone)]
+pub struct Drained {
+    pub shown: PathBuf,
+    pub host: PathBuf,
+    pub commands: Vec<crate::harness::BackgroundTask>,
+    /// The keeper that holds it on, if one does.
+    pub keeper: Option<u32>,
+}
+
+/// The sessions drained as they rolled over, by seat, until their next session takes them (see `take_drained`).
+static DRAINED: LazyLock<Mutex<HashMap<Seat, Drained>>> = LazyLock::new(Default::default);
+
+/// A place's session runs under the supervisor that drains it (see `drain`): its drains' folders go in `shown` (as its
+/// container shows it), which is `host` on the server.
+pub fn supervised(seat: Seat, shown: PathBuf, host: PathBuf) {
+    if let Some(session) = find(seat) {
+        *session.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((shown, host));
+    }
+}
+
+/// Where a place's live session would be drained to, if it is supervised (see `supervised`).
+pub fn drains_to(seat: Seat) -> Option<(PathBuf, PathBuf)> {
+    find(seat).and_then(|session| session.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
+}
+
+/// What a place's last session left running as it was drained, if it was (taken: once).
+pub fn take_drained(seat: Seat) -> Option<Drained> {
+    DRAINED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&seat)
+}
+
+/// How long a drained session's commands may go on, at most.
+pub const DRAIN_HOURS: f64 = 24.0;
+
 /// Whom a place's live session works for now.
 pub fn asker(seat: Seat) -> Option<Id> {
     find(seat).map(|session| session.asker.load(Ordering::SeqCst))
@@ -684,6 +758,7 @@ fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol
         tools: Mutex::new(OwnTools::default()),
         protocol: Mutex::new(protocol),
         noted: Notify::new(),
+        drains_to: Mutex::new(None),
     })
 }
 
@@ -1240,6 +1315,39 @@ async fn run(
             break (Some(why), stdin.take());
         }
     };
+    // Rolled over with commands still running in the background: drained, the harness goes and they go on (see `drain`),
+    // its container let go as it is.
+    let mut stdin = stdin;
+    if why == Some(Why::Rolled)
+        && let Some(((shown, host), commands)) = session.drain_of()
+        && let Some(input) = stdin.as_mut()
+    {
+        let name = format!("{}-{}-{}", seat.place.0, seat.place.1.unwrap_or(0), crate::db::now());
+        let (shown, host) = (shown.join(&name), host.join(&name));
+        let ids: Vec<String> = commands.iter().map(|c| c.id.clone()).collect();
+        if input.send(crate::drain::line(&shown, &ids, DRAIN_HOURS).as_bytes()).await.is_ok() {
+            tracing::info!(
+                "The agent's session in channel {} rolled over with {} command(s) running: drained, they go on",
+                seat.place.0,
+                commands.len()
+            );
+            output.let_go();
+            DRAINED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(seat, Drained { shown, host, commands, keeper: session.keeper });
+            {
+                let mut live = live();
+                if live.get(&seat).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                    live.remove(&seat);
+                }
+            }
+            crate::subagents::ended(seat);
+            session.phase.send_replace(Phase::Closed);
+            let _ = events.send((seat, Happening::Closed { why }));
+            return;
+        }
+    }
     // Closing its input asks it to end. It has a while to answer what it was given and exit, its output still read;
     // then it is killed.
     if let Some(stdin) = stdin {

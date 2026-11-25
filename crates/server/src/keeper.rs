@@ -203,8 +203,19 @@ async fn keep(spec: Spec, mut ready: std::fs::File) {
     };
     let _ = writeln!(ready, "ready {}", child.id().unwrap_or(0));
     drop(ready);
+    let own = socket_id(&socket);
     serve(listener, child).await;
-    let _ = std::fs::remove_file(&socket);
+    // (Only its own: a session drained as it rolled over goes on after the next one there took the socket's name, see
+    // `drain`.)
+    if own.is_some() && socket_id(&socket) == own {
+        let _ = std::fs::remove_file(&socket);
+    }
+}
+
+/// Which file a socket's name is now (its device and inode), if it is there.
+fn socket_id(socket: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(socket).ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// Listens on `socket`, which only the server's own user may reach.

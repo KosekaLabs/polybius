@@ -80,6 +80,10 @@ pub(in crate::work) struct Record {
     /// It was to roll over (see `rollover`), and whether a fresh session then carries the work on at once: the server
     /// back from the restart rolls it over all the same.
     pub rolling: Option<bool>,
+    /// Its harness runs under the supervisor that drains it as it rolls over (see `crate::drain`): where the drains'
+    /// folders go, as its container shows it and on the server. (None for a session started without one.)
+    #[serde(default)]
+    pub supervised: Option<(PathBuf, PathBuf)>,
 }
 
 /// What a session's workspace tools were made with.
@@ -191,6 +195,7 @@ mod tests {
             under_way: true,
             subagents: Value::Array(Vec::new()),
             rolling: None,
+            supervised: None,
         };
         keep(&state.db, agent, (5, Some(6)), &record).await;
         keep(&state.db, agent, (7, None), &record).await;

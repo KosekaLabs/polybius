@@ -2040,7 +2040,7 @@ fn workspace_listing() -> Value {
                 folders, your home) to appear, change, disappear, or contain a text, and tells the session here once \
                 it does, waking it if idle or starting one: instead of polling it with a background command. Polybius \
                 looks every few seconds; a watch fires once, and ends unfired after 24 hours unless you say (`hours`, \
-                7 days at most), told quietly. What already holds is said at once, and nothing is set.",
+                7 days at most), and you are told then too. What already holds is said at once, and nothing is set.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
