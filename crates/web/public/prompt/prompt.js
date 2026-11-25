@@ -1258,11 +1258,11 @@ function setPrefixed(node, property, value) {
 
 // The steps of blur of a band, as shares of the glass's full blur: the first sharp, as the text is at the edge, and
 // finer ones near it, where the eye sees a step most.
-const ECHO_STEPS = [0, 0.03, 0.09, 0.2, 0.36, 0.58, 0.8, 1]
+const ECHO_STEPS = [0, 0.02, 0.07, 0.16, 0.3, 0.5, 0.75, 1]
 // The blur grows slowly from the edge, then faster (its share of the full blur is the distance's share to this power),
 // over a ramp this many times the plain one (the glass's full blur over the tight slope), so it starts all but unseen.
-const ECHO_EASE = 1.8
-const ECHO_STRETCH = 1.6
+const ECHO_EASE = 2.4
+const ECHO_STRETCH = 2
 
 // How far from the edge the blur reaches its full strength, in px.
 function echoRamp(style) {
