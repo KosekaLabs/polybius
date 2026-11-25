@@ -151,6 +151,17 @@
 	--swatch-bg: rgb(var(--bg));
 }
 
+/* Firefox (and the browsers made from it, Zen among them) draws backdrop blurs slowly: a field's stack of layers was
+   drawn again at every key typed, every move of the caret and every frame of a scroll, and typing lagged on a computer
+   (Amon, 2026-11-25). There, each layer takes a larger step of blur, so a field is two or three layers rather than five
+   or six: the same reach and the same full blur, in coarser steps. */
+@supports (-moz-appearance: none) {
+	:root {
+		--blur-step: 4px;
+		--blur-step-fine: 1.2px;
+	}
+}
+
 :root.keyboard {
 	--home-bar: 0px;
 	--safe-bottom: 0px;
@@ -163,14 +174,15 @@
 	--keyboard-lift: var(--own-keyboard, 0px);
 }
 
-/* On a phone the row sits in the pane's top corner as a picture sits in a pill, concentric with it: a 36px picture
-   centred in it is a space from the pane's top, as from its side. The panes stand a space below the safe area's edge,
+/* On a phone the workspace's 36px picture stands as far from the pane's top as from its side: the bar's space and
+   the row's half space (`.pane-head`'s px-1, `.side-row`), the row centring the picture in its height. The panes
+   stand a space below the safe area's edge,
    as on a computer: in a home-screen app iOS 26 draws a blur of its own under its status bar, reaching a little below
    it, over the page, which no style reaches (a band of the app's background behind the clock was tried: iOS blurs over
    it all the same); a space lower, the top line is clear of it. */
 @media (max-width: 767px) {
 	:root {
-		--top-inset: calc(var(--radius) - var(--entry-height) / 2);
+		--top-inset: calc(var(--space) + var(--space-1-2) - (var(--entry-height) - 2.25rem) / 2);
 	}
 }
 

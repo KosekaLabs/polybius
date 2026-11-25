@@ -972,7 +972,7 @@ fn instructions(
          agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
          {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
          asked to approve it when your work ends. The agents' conduct (the rules given before it, above) is the same: to \
-         change it, write its whole new version to {conduct}; an admin is asked to approve it when your work ends, and \
+         change it, write its whole new version to {conduct}; a head is asked to approve it when your work ends, and \
          nothing changes until one does. Each channel you are given is there under its repository's name: `<name>` is \
          your copy of it, on its own main branch (named below), where you work; `<name>.git`, beside it, is the \
          repository itself, all its branches and history, read only; and `<name>.data` is the channel's data folder, when \
@@ -1999,12 +1999,12 @@ fn to_post(speaks: bool, at: crate::jobs::Seat, answer: Result<String, String>) 
     })
 }
 
-/// The system prompt the agent is given, after its harness's own: the agents' conduct first, as the admins set it (see
+/// The system prompt the agent is given, after its harness's own: the agents' conduct first, as the heads set it (see
 /// `conduct`), then what Polybius tells it of the workspace and of this piece of work (`told`), then how its sessions go
 /// on. (Read as a session starts: a change to the conduct applies from the next one.)
 async fn system_prompt(state: &AppState, told: String) -> String {
     let told = format!("{told}\n\n{}", crate::jobs::CONTINUING);
-    crate::conduct::first(crate::conduct::text(&state.accounts).await.as_deref(), &told)
+    crate::conduct::first(crate::conduct::text(&state.db).await.as_deref(), &told)
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -4696,11 +4696,11 @@ pub(crate) mod tests {
         assert!(system.ends_with(crate::jobs::CONTINUING), "{system}");
         // The admins' own, in its place; none at all when it is off.
         let mine = polybius_protocol::EditConduct { mode: None, text: Some("Sing your answers.".into()) };
-        crate::conduct::set(&state.accounts, &mine).await.unwrap();
+        crate::conduct::set(&state.db, &mine).await.unwrap();
         let system = system_prompt(&state, told.clone()).await;
         assert!(system.contains("Sing your answers.") && !system.contains("# How you work here"), "{system}");
         let off = polybius_protocol::EditConduct { mode: Some(polybius_protocol::ConductMode::Off), text: None };
-        crate::conduct::set(&state.accounts, &off).await.unwrap();
+        crate::conduct::set(&state.db, &off).await.unwrap();
         assert_eq!(system_prompt(&state, told.clone()).await, format!("{told}\n\n{}", crate::jobs::CONTINUING));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

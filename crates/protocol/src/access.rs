@@ -37,12 +37,12 @@
 //! | `agents.rs` `claude_bin`, sign-in, sign-out | `SignInAgent` | admins |
 //! | `channel_data.rs` `view` (the folder's path on the server) | `SeeServerPaths` | admins |
 //! | `monitor.rs` view, live, still watching | `WatchServer` | admins |
-//! | `conduct.rs` view, edit, reset (the agents' conduct, installation-wide); `cli.rs` `conduct` | `SetAgentConduct` | admins (the command line: the server's holder) |
 //! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication, publishing by hand; `cli.rs` `mirror` | `AllowMirror` | the workspace's heads, and admins (the command line: the server's holder) |
 //! | `workspaces.rs` make a workspace; `cli.rs` `workspace create` | `CreateWorkspace` | admins (the command line: the server's holder) |
 //! | `providers.rs` adding, changing or removing a provider every workspace shares | `ShareProviders` | admins |
 //! | `transcribe.rs` view, choose the speech-to-text model | `SetTranscription` | admins |
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
+//! | `conduct.rs` view, edit, reset (the agents' conduct, the workspace's own); `cli.rs` `conduct` | `SetAgentConduct` | heads (the command line: the server's holder) |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
 //! | `access.rs` make or unmake a head; `cli.rs` `workspace head/unhead` | `MakeHead` | heads (the command line: the server's holder) |
@@ -225,14 +225,14 @@ impl Act {
             | SignInAgent
             | SeeServerPaths
             | WatchServer
-            | SetAgentConduct
             | AllowMirror
             | CreateWorkspace
             | ShareProviders
             | SetTranscription => Scope::Installation,
             EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
             | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel | SetMirror
-            | ManageProviders => Scope::Workspace,
+            | ManageProviders
+            | SetAgentConduct => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
         }
     }
@@ -382,7 +382,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 18] = [
+    const INSTALLATION: [Act; 17] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -396,13 +396,12 @@ mod tests {
         Act::SignInAgent,
         Act::SeeServerPaths,
         Act::WatchServer,
-        Act::SetAgentConduct,
         Act::AllowMirror,
         Act::CreateWorkspace,
         Act::ShareProviders,
         Act::SetTranscription,
     ];
-    const WORKSPACE: [Act; 15] = [
+    const WORKSPACE: [Act; 16] = [
         Act::EditWorkspace,
         Act::Invite,
         Act::SeeParties,
@@ -418,6 +417,7 @@ mod tests {
         Act::ReachEveryChannel,
         Act::SetMirror,
         Act::ManageProviders,
+        Act::SetAgentConduct,
     ];
     const CHANNEL: [Act; 5] = [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate];
 

@@ -1257,8 +1257,10 @@ function setPrefixed(node, property, value) {
 }
 
 // The steps of blur of a band, as shares of the glass's full blur: the first sharp, as the text is at the edge, and
-// finer ones near it, where the eye sees a step most.
-const ECHO_STEPS = [0, 0.02, 0.07, 0.16, 0.3, 0.5, 0.75, 1]
+// finer ones near it, where the eye sees a step most. Fewer in Firefox and the browsers made from it, which draw a
+// blurred copy slowly: each step is a copy of the whole text, laid out and blurred again at every key typed.
+const GECKO = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("-moz-appearance", "none")
+const ECHO_STEPS = GECKO ? [0, 0.07, 0.3, 1] : [0, 0.02, 0.07, 0.16, 0.3, 0.5, 0.75, 1]
 // The blur grows slowly from the edge, then faster (its share of the full blur is the distance's share to this power),
 // over a ramp this many times the plain one (the glass's full blur over the tight slope), so it starts all but unseen.
 const ECHO_EASE = 2.4
@@ -1450,6 +1452,7 @@ function mount(host, options) {
 	let touch = null // a finger on a chip: {chip, x, y, shown, part} (shown: its preview showed as the finger came down)
 	let scrub = null // a voice message's bars being dragged: {chip, bars, pointer}
 	let recordingFile = null // the voice message being recorded, in the text: while it records, and until it is in
+	let justRecorded = null // the voice message last recorded here, once in: picked as it came, typing goes after it
 	let finishTimer = 0 // a recording stopped: how long its chip waits for its voice message
 	let pointerHeld = false // a mouse button or a finger is down on the text: the browser is placing the caret
 
@@ -3650,6 +3653,10 @@ function mount(host, options) {
 		// The voice message just recorded takes its recording's place.
 		if (isVoice(description) && recordingFile && recordingFile.finishing && model.files.includes(recordingFile)) {
 			const file = recordingFile
+			// (Picked as it stopped, it stays picked once in: Delete throws it away at once.)
+			const range = (focused() && readSelection()) || remembered
+			const picked = !!range && range.end - range.start === 1 && model.text[range.start] === OBJECT &&
+				model.files[countObjects(model.text, 0, range.start)] === file
 			recordingFile = null
 			clearTimeout(finishTimer)
 			const heard = file.heard
@@ -3664,6 +3671,7 @@ function mount(host, options) {
 			refresh()
 			emit()
 			spaceAfter(file)
+			if (picked) pickFile(file)
 			return
 		}
 		const file = copyFile(description)
@@ -3671,6 +3679,26 @@ function mount(host, options) {
 		// On touch, focusing would raise the keyboard unasked.
 		if (!disabled && !isTouch() && !focused()) editor.focus({preventScroll: true})
 		edit(offset, offset, insert, [file], "file", collapsed(offset + insert.length))
+	}
+
+	// The file `file` picked alone, the box taking focus on a computer; and, a voice message just recorded, what is
+	// typed while it is picked goes after it (`recordingPicked`).
+	function pickFile(file) {
+		const index = model.files.indexOf(file)
+		if (index < 0) return
+		let at = -1
+		for (let i = 0, seen = -1; i < model.text.length; i++) {
+			if (model.text[i] !== OBJECT || ++seen !== index) continue
+			at = i
+			break
+		}
+		if (at < 0) return
+		justRecorded = file
+		const range = {start: at, end: at + 1, backward: false}
+		remembered = range
+		if (!focused() && !isTouch() && !disabled && !lifting) editor.focus({preventScroll: true})
+		if (focused()) writeSelection(range)
+		refresh()
 	}
 
 	// A space after a voice message just recorded, unless one follows it already (put there as it started recording,
@@ -3741,15 +3769,18 @@ function mount(host, options) {
 		// it, never over it: `recordingPicked`.)
 		const at = offset + insert.indexOf(OBJECT)
 		edit(offset, offset, spaced ? insert : `${insert} `, [recordingFile], "file", {start: at, end: at + 1, backward: false})
-		if (!focused() && lastPointer === "mouse") editor.focus({preventScroll: true})
+		// (On a computer, however it started, the record key from anywhere included: picked in a box with focus.)
+		if (!focused() && (lastPointer === "mouse" || !isTouch()) && !disabled) editor.focus({preventScroll: true})
 		if (focused()) writeSelection(remembered)
 		refresh()
 	}
 
 	// The voice message being recorded, when it is picked alone (as it starts): the selection, else nothing.
+	// (So is one finishing, and the voice message just recorded while it is still picked, as it comes picked: what is
+	// typed never takes its place, only Delete does.)
 	function recordingPicked() {
-		const file = recordingFile
-		if (!file || file.finishing || !model.files.includes(file)) return null
+		const file = recordingFile || justRecorded
+		if (!file || !model.files.includes(file)) return null
 		const range = (focused() && readSelection()) || remembered
 		if (!range || range.end - range.start !== 1 || model.text[range.start] !== OBJECT) return null
 		return model.files[countObjects(model.text, 0, range.start)] === file ? range : null

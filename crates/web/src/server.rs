@@ -108,6 +108,19 @@ enum Side {
     Settings,
 }
 
+/// A choice in the header: the resources (on a phone, their stats alone, or the terminals alone, when there are both),
+/// or the admin's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Resources,
+    Stats,
+    Terminal,
+    Admin,
+}
+
+/// The admin's settings' icon: a shield with a keyhole, never the gear of one's own settings.
+const ADMIN_ICON: &str = "shield-keyhole-minimalistic";
+
 /// Opens the Server view (cross-faded, unless the sidebar slides away over it on a phone).
 pub fn open(store: Store) {
     if store.screen.get_untracked() == Screen::Server {
@@ -306,37 +319,63 @@ fn header(
             view! { p(class="truncate text-xs text-muted") { (tr("Your terminals on the server")) } }
         }
     };
-    // The resources or the settings, for whoever has both.
+    // What the view shows. On a computer: the resources (the stats and the terminals, side by side) or the admin's
+    // settings, for whoever has both. On a phone, where the stats and the terminals take turns, one choice among all
+    // that shows: the resources, the terminals, the admin's settings.
     let choose = move || {
-        if !sides.get() {
-            return view! {};
-        }
+        let configures = sides.get();
+        let parts = both.get();
         untrack(|| {
-            let segments = [(Side::Resources, "chart-2", tr("Resources")), (Side::Settings, "settings-minimalistic", tr("Settings"))]
-                .into_iter()
-                .map(|(value, glyph, label)| {
-                    let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
-                    Segment::new(value, content).named(label).with_tip(label)
+            let mut phone = Vec::new();
+            if parts {
+                phone.push((Tab::Stats, "chart-2", tr("Resources")));
+                phone.push((Tab::Terminal, "programming", tr("Terminal")));
+            } else if configures {
+                phone.push((Tab::Resources, "chart-2", tr("Resources")));
+            }
+            if configures {
+                phone.push((Tab::Admin, ADMIN_ICON, tr("Admin")));
+            }
+            let computer = if configures {
+                vec![(Tab::Resources, "chart-2", tr("Resources")), (Tab::Admin, ADMIN_ICON, tr("Admin"))]
+            } else {
+                Vec::new()
+            };
+            let segments = |tabs: Vec<(Tab, &'static str, &'static str)>| {
+                tabs.into_iter()
+                    .map(|(value, glyph, label)| {
+                        let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
+                        Segment::new(value, content).named(label).with_tip(label)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let show = move |tab: Tab| {
+                crate::ui::cross_fade(move || match tab {
+                    Tab::Admin => side.set(Side::Settings),
+                    Tab::Resources => side.set(Side::Resources),
+                    Tab::Stats | Tab::Terminal => {
+                        side.set(Side::Resources);
+                        terminals.part.set(if tab == Tab::Stats { Part::Stats } else { Part::Terminal });
+                    }
                 })
-                .collect::<Vec<_>>();
-            let show = move |value| crate::ui::cross_fade(move || side.set(value));
-            segmented(segments, move || Some(side.get()), show, "glass-chip shrink-0", tr("Show"))
-        })
-    };
-    let parts = move || {
-        if !both.get() || side.get() == Side::Settings {
-            return view! {};
-        }
-        untrack(|| {
-            let segments = [(Part::Stats, "chart-2", tr("Stats")), (Part::Terminal, "programming", tr("Terminal"))]
-                .into_iter()
-                .map(|(part, glyph, label)| {
-                    let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
-                    Segment::new(part, content).named(label).with_tip(label)
-                })
-                .collect::<Vec<_>>();
-            let show = move |part| crate::ui::cross_fade(move || terminals.part.set(part));
-            segmented(segments, move || Some(terminals.part.get()), show, "glass-chip shrink-0 md:hidden", tr("Parts"))
+            };
+            let chosen = move |phone: bool| {
+                if side.get() == Side::Settings {
+                    Tab::Admin
+                } else if phone && both.get() {
+                    if terminals.part.get() == Part::Terminal { Tab::Terminal } else { Tab::Stats }
+                } else {
+                    Tab::Resources
+                }
+            };
+            let phone = (phone.len() > 1).then(|| {
+                segmented(segments(phone), move || Some(chosen(true)), show, "glass-chip shrink-0 md:hidden", tr("Show"))
+            });
+            let computer = (computer.len() > 1).then(|| {
+                segmented(segments(computer), move || Some(chosen(false)), show, "glass-chip shrink-0 hidden md:inline-flex", tr("Show"))
+            });
+            let (phone, computer) = (phone.unwrap_or_default(), computer.unwrap_or_default());
+            view! { (phone) (computer) }
         })
     };
     view! {
@@ -347,7 +386,6 @@ fn header(
                     h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (tr("Server")) }
                     (subtitle)
                 }
-                (parts)
                 (choose)
             }
         }
@@ -473,6 +511,9 @@ pub fn ServerView() -> View {
                 (terminals_pane)
             }
             div(class="server-settings-layer", "inert"=move || crate::ui::inert(side.get() != Side::Settings)) {
+                // (The cards pass under the header through its blur gradient, as the settings' do, on a computer as on
+                // a phone.)
+                div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
                 (settings)
                 div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
             }

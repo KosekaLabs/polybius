@@ -350,17 +350,25 @@ fn in_words(standing: &Standing) -> String {
 
 // ---- The audio -----------------------------------------------------------------------------------------------------
 
-/// A recording decoded, mono at Whisper's 16 kHz.
-fn decode(path: &Path) -> Result<Vec<f32>, String> {
+/// The part of a recording from `from` seconds to `to` (its end if none), decoded, mono at Whisper's 16 kHz. (Only that
+/// part is resampled: a part of a long recording heard as it is recorded costs what the part does, not the whole.)
+fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<Vec<f32>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
     let (samples, rate) = decode_from(Box::new(file)).map_err(|e| format!("Could not decode the recording: {e}"))?;
-    Ok(resample(&samples, rate, m::SAMPLE_RATE as u32))
+    let target = m::SAMPLE_RATE as u32;
+    // (A little more on each side, so the filter has what it weighs at the part's edges; cut off once resampled.)
+    let margin = 0.05;
+    let wider = between(&samples, rate, from - margin, to.map(|to| to + margin));
+    let before = from.min(margin);
+    let resampled = resample(wider, rate, target);
+    let length = to.map(|to| (to - from).max(0.0));
+    Ok(between(&resampled, target, before, length.map(|length| before + length)).to_vec())
 }
 
-/// The part of `audio` (mono, 16 kHz) from `from` seconds to `to` (its end if none).
-fn between(audio: &[f32], from: f64, to: Option<f64>) -> &[f32] {
+/// The part of `audio` (mono, at `rate` Hz) from `from` seconds to `to` (its end if none).
+fn between(audio: &[f32], rate: u32, from: f64, to: Option<f64>) -> &[f32] {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let at = |seconds: f64| ((seconds.max(0.0) * f64::from(m::SAMPLE_RATE as u32)) as usize).min(audio.len());
+    let at = |seconds: f64| ((seconds.max(0.0) * f64::from(rate)) as usize).min(audio.len());
     let start = at(from);
     let end = to.map_or(audio.len(), at).max(start);
     &audio[start..end]
@@ -440,32 +448,75 @@ fn walk(source: Box<dyn symphonia::core::io::MediaSource>, mut each: impl FnMut(
     Ok(rate)
 }
 
-/// Resamples from `from` Hz to `to` Hz, with a windowed sinc that cuts what the lower rate cannot hold.
+/// Resamples from `from` Hz to `to` Hz, with a windowed sinc that cuts what the lower rate cannot hold. The sinc's
+/// weights depend only on where an output sample falls between two input ones, which repeats every `to / gcd` samples:
+/// they are worked out once for each such place, not for each sample (a long recording is millions of them).
 fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() || from == 0 {
         return input.to_vec();
     }
     let ratio = f64::from(to) / f64::from(from);
-    let cutoff = ratio.min(1.0) * 0.95;
-    let half = 16.0 / cutoff;
+    let half = 16.0 / (ratio.min(1.0) * 0.95);
     let n = (input.len() as f64 * ratio).floor() as usize;
-    let pi = std::f64::consts::PI;
+    let common = gcd(from, to);
+    let (phases, step) = (u64::from(to / common), u64::from(from / common));
+    // (Rates that share almost nothing would need a table for nearly each sample: those are worked out one by one.)
+    if phases > 4096 {
+        return (0..n).map(|i| resampled(input, i as f64 / ratio, ratio, half)).collect();
+    }
+    // For each place between two input samples (its phase): the first input sample weighed, after the one before the
+    // output's centre, and the weights, summing to one.
+    let tables: Vec<(i64, Vec<f64>)> = (0..phases)
+        .map(|phase| {
+            let offset = phase as f64 / phases as f64;
+            let lo = (offset - half).ceil() as i64;
+            let hi = (offset + half).floor() as i64;
+            let weights: Vec<f64> = (lo..=hi).map(|k| weight(k as f64 - offset, ratio, half)).collect();
+            let total: f64 = weights.iter().sum();
+            (lo, weights.into_iter().map(|w| if total == 0.0 { 0.0 } else { w / total }).collect())
+        })
+        .collect();
     (0..n)
         .map(|i| {
-            let center = i as f64 / ratio;
-            let lo = (center - half).ceil().max(0.0) as usize;
-            let hi = ((center + half).floor() as usize).min(input.len() - 1);
-            let (mut sum, mut weights) = (0.0, 0.0);
-            for (j, sample) in input.iter().enumerate().take(hi + 1).skip(lo) {
-                let x = j as f64 - center;
-                let sinc = if x == 0.0 { 1.0 } else { (pi * x * cutoff).sin() / (pi * x * cutoff) };
-                let weight = sinc * (0.5 + 0.5 * (pi * x / half).cos());
-                sum += f64::from(*sample) * weight;
-                weights += weight;
+            let at = i as u64 * step;
+            let (base, phase) = ((at / phases) as i64, (at % phases) as usize);
+            let (lo, weights) = &tables[phase];
+            let first = base + lo;
+            let last = first + weights.len() as i64 - 1;
+            // (Near either end, some of its weights fall outside: it is weighed with those inside alone.)
+            if first < 0 || last >= input.len() as i64 {
+                return resampled(input, i as f64 / ratio, ratio, half);
             }
-            if weights == 0.0 { 0.0 } else { (sum / weights) as f32 }
+            let first = first as usize;
+            let sum: f64 = input[first..first + weights.len()].iter().zip(weights).map(|(s, w)| f64::from(*s) * w).sum();
+            sum as f32
         })
         .collect()
+}
+
+/// One output sample, centred `center` input samples in, weighed from the input samples within `half` of it.
+fn resampled(input: &[f32], center: f64, ratio: f64, half: f64) -> f32 {
+    let lo = (center - half).ceil().max(0.0) as usize;
+    let hi = ((center + half).floor() as usize).min(input.len() - 1);
+    let (mut sum, mut weights) = (0.0, 0.0);
+    for (j, sample) in input.iter().enumerate().take(hi + 1).skip(lo) {
+        let w = weight(j as f64 - center, ratio, half);
+        sum += f64::from(*sample) * w;
+        weights += w;
+    }
+    if weights == 0.0 { 0.0 } else { (sum / weights) as f32 }
+}
+
+/// The windowed sinc's weight `x` input samples from an output sample's centre.
+fn weight(x: f64, ratio: f64, half: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let cutoff = ratio.min(1.0) * 0.95;
+    let sinc = if x == 0.0 { 1.0 } else { (pi * x * cutoff).sin() / (pi * x * cutoff) };
+    sinc * (0.5 + 0.5 * (pi * x / half).cos())
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// The mel filters Whisper was trained with (librosa's, Slaney's scale and norm): `mels` rows of `n_fft / 2 + 1`.
@@ -798,18 +849,32 @@ impl Engine {
                 self.languages.get(best as usize).copied().unwrap_or(self.languages[0])
             }
         };
-        // (Each next token is worked out from what the decoder kept of those before: the start, already given; or, told
-        // a prompt, everything from the beginning again, the prompt first.)
+        // (A window told the names it may hear can fall into saying one of them over and over, the rest of what was
+        // said lost: it is heard again untold; and if it loops even so, what it repeated is kept once, not four times.)
+        let (mut text, mut looped) = self.decode(&features, language, prompt)?;
+        if looped.is_some() && !prompt.is_empty() {
+            (text, looped) = self.decode(&features, language, &[])?;
+        }
+        if let Some(run) = looped {
+            text.truncate(text.len() - run * (LOOP - 1));
+        }
+        Ok((self.tokens.text(&text).trim().to_owned(), Some(language)))
+    }
+
+    /// The tokens a window's `features` say, in `language`, told `prompt` (tokens) first; and the length of the run
+    /// they ended repeating, if the model fell into a loop.
+    fn decode(&mut self, features: &Tensor, language: u32, prompt: &[u32]) -> candle_core::Result<(Vec<u32>, Option<usize>)> {
+        // (Each next token is worked out from what the decoder kept of those before: everything from the beginning,
+        // the prompt first if any.)
+        self.decoder.start();
         let mut sequence = match (self.previous, prompt.is_empty()) {
             (Some(previous), false) => {
-                self.decoder.start();
                 [&[previous], prompt, &[self.start, language, self.transcribe, self.no_timestamps]].concat()
             }
             _ => vec![self.start, language, self.transcribe, self.no_timestamps],
         };
-        let given = if sequence[0] == self.start { 1 } else { 0 };
-        let prompt = sequence.len();
-        let mut logits = self.decoder.next(&sequence[given..], &features)?;
+        let given = sequence.len();
+        let mut logits = self.decoder.next(&sequence, features)?;
         for _ in 0..MOST_TOKENS {
             let next = crate::whisper::likeliest(&logits.broadcast_add(&self.suppress)?)?;
             if next == self.end {
@@ -817,12 +882,12 @@ impl Engine {
             }
             sequence.push(next);
             // (A model caught in a loop says the same few tokens over and over: it stops there.)
-            if looping(&sequence[prompt..]) {
-                break;
+            if let Some(run) = looping(&sequence[given..]) {
+                return Ok((sequence.split_off(given), Some(run)));
             }
-            logits = self.decoder.next(&[next], &features)?;
+            logits = self.decoder.next(&[next], features)?;
         }
-        Ok((self.tokens.text(&sequence[prompt..]).trim().to_owned(), Some(language)))
+        Ok((sequence.split_off(given), None))
     }
 
     /// Works through the most a window can ask of its device: a whole window heard, the longest prompt, and the longest
@@ -848,11 +913,14 @@ impl Engine {
     }
 }
 
-/// Whether the last tokens repeat a short run of them, four times over (a model's loop).
-fn looping(tokens: &[u32]) -> bool {
-    (1..=8).any(|run| {
-        tokens.len() >= run * 4 && {
-            let tail = &tokens[tokens.len() - run * 4..];
+/// How many times over a run of tokens repeated at the end makes a loop.
+const LOOP: usize = 4;
+
+/// The length of the short run of tokens the last ones repeat, `LOOP` times over (a model's loop), if they do.
+fn looping(tokens: &[u32]) -> Option<usize> {
+    (1..=12).find(|&run| {
+        tokens.len() >= run * LOOP && {
+            let tail = &tokens[tokens.len() - run * LOOP..];
             tail.chunks(run).all(|c| c == &tail[..run])
         }
     })
@@ -916,6 +984,57 @@ mod tests {
             assert!((filters[at] - value).abs() < 1e-7, "{at}: {}", filters[at]);
         }
         assert!(filters[0].abs() < 1e-9);
+    }
+
+    #[test]
+    fn resampling_by_tables_weighs_each_sample_as_one_by_one() {
+        // (Noise, at the rates recordings come in: each output sample as the sinc worked out for it alone gives it.)
+        let mut seed = 7_u64;
+        let noise: Vec<f32> = (0..20_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (seed >> 40) as f32 / (1 << 24) as f32 - 0.5
+            })
+            .collect();
+        for from in [48_000, 44_100, 22_050, 8_000] {
+            let out = resample(&noise, from, 16_000);
+            let ratio = 16_000.0 / f64::from(from);
+            let half = 16.0 / (ratio.min(1.0) * 0.95);
+            for (i, sample) in out.iter().enumerate().step_by(37) {
+                let alone = resampled(&noise, i as f64 / ratio, ratio, half);
+                assert!((sample - alone).abs() < 1e-5, "{from} Hz, sample {i}: {sample} against {alone}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_part_asked_is_decoded_and_resampled() {
+        let dir = std::env::temp_dir().join(format!("polybius-part-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Three seconds at 48 kHz: silence, a 1 kHz tone, silence.
+        let samples: Vec<i16> = (0..144_000)
+            .map(|i| if (48_000..96_000).contains(&i) { ((2.0 * std::f32::consts::PI * i as f32 / 48.0).sin() * 8000.0) as i16 } else { 0 })
+            .collect();
+        let mut wav = Vec::new();
+        let bytes = (samples.len() * 2) as u32;
+        for chunk in [&b"RIFF"[..], &(36 + bytes).to_le_bytes(), b"WAVEfmt ", &16_u32.to_le_bytes(), &1_u16.to_le_bytes(),
+            &1_u16.to_le_bytes(), &48_000_u32.to_le_bytes(), &96_000_u32.to_le_bytes(), &2_u16.to_le_bytes(), &16_u16.to_le_bytes(),
+            b"data", &bytes.to_le_bytes()] {
+            wav.extend_from_slice(chunk);
+        }
+        wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        let path = dir.join("part.wav");
+        std::fs::write(&path, wav).unwrap();
+        let whole = decode(&path, 0.0, None).unwrap();
+        assert_eq!(whole.len(), 48_000);
+        let part = decode(&path, 1.0, Some(2.0)).unwrap();
+        assert_eq!(part.len(), 16_000);
+        // (The same samples as the whole one's, but at its edges.)
+        for i in (100..15_900).step_by(50) {
+            assert!((part[i] - whole[16_000 + i]).abs() < 1e-3, "{i}: {} against {}", part[i], whole[16_000 + i]);
+        }
+        assert_eq!(decode(&path, 2.5, None).unwrap().len(), 8_000);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -991,10 +1110,10 @@ mod tests {
 
     #[test]
     fn a_loop_is_caught() {
-        assert!(looping(&[5, 1, 2, 1, 2, 1, 2, 1, 2]));
-        assert!(looping(&[7, 7, 7, 7]));
-        assert!(!looping(&[1, 2, 3, 1, 2, 3, 1, 2, 3]));
-        assert!(!looping(&[1, 2, 3, 4, 5, 6]));
+        assert_eq!(looping(&[5, 1, 2, 1, 2, 1, 2, 1, 2]), Some(2));
+        assert_eq!(looping(&[7, 7, 7, 7]), Some(1));
+        assert_eq!(looping(&[1, 2, 3, 1, 2, 3, 1, 2, 3]), None);
+        assert_eq!(looping(&[1, 2, 3, 4, 5, 6]), None);
     }
 
     #[test]
@@ -1020,7 +1139,7 @@ mod tests {
     fn a_recording_is_transcribed() {
         let dir = PathBuf::from(std::env::var("POLYBIUS_WHISPER_TEST").expect("POLYBIUS_WHISPER_TEST"));
         let mut engine = Engine::load(&dir, Device::Cpu).unwrap();
-        let audio = decode(&dir.join("sample.wav")).unwrap();
+        let audio = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
         let heard = engine.transcribe(&audio, None, "").unwrap();
         let text = heard.text;
         // Said in the language it was heard in, the same as when that language is given.
