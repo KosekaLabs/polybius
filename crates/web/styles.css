@@ -5548,6 +5548,7 @@
 	   gap more put it twice as far from the right edge as from the top.) */
 	.terminal-new {
 		position: sticky;
+		z-index: 2;
 		right: 0;
 		display: grid;
 		flex: none;
@@ -5581,9 +5582,11 @@
 		transform: scale(0.94);
 	}
 
-	/* (A pixel short of the pane's top, its glass's lit rim: .pane-blur.) */
+	/* (A pixel short of the pane's top, its glass's lit rim: .pane-blur. Over the tabs, icons included: an icon is
+	   masked, and a masked box is painted as a positioned one, over a blur coming before it with no order of its own.) */
 	.terminal-tabs-blur {
 		position: absolute;
+		z-index: 1;
 		top: 1px;
 		bottom: 0;
 		width: calc(var(--term-gap) + 2.25rem + var(--bar-ramp));
