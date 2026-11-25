@@ -2251,5 +2251,22 @@
 	"Not while {path} is there.": "Pas tant que {path} est là.",
 	"Where voice messages are transcribed:": "Où les messages vocaux sont transcrits :",
 	"Set on the server: polybius transcription device auto|card|processor.": "Se règle sur le serveur : polybius transcription device auto|card|processor.",
-	"Suggestions": "Suggestions"
+	"Suggestions": "Suggestions",
+	"Quick notes": "Quick notes",
+	"Folders": "Dossiers",
+	"Folder name": "Nom du dossier",
+	"Delete the folder": "Supprimer le dossier",
+	"Delete the folder {name}? Its notes go back to Quick notes.": "Supprimer le dossier {name} ? Ses notes retournent dans Quick notes.",
+	"The folder's actions": "Les actions du dossier",
+	"Move to a folder": "Déplacer dans un dossier",
+	"No notes in this folder": "Aucune note dans ce dossier",
+	"Write one with the +, or move a note here from its menu.": "Écrivez-en une avec le +, ou déplacez une note ici depuis son menu.",
+	"1 note": "1 note",
+	"{count} notes": "{count} notes",
+	"Edit the folders": "Modifier les dossiers",
+	"Search the folders": "Rechercher un dossier",
+	"Make or edit folders": "Créer ou modifier des dossiers",
+	"Back to the notes": "Retour aux notes",
+	"No folder by that name": "Aucun dossier de ce nom",
+	"All the folders": "Tous les dossiers"
 }

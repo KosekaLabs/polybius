@@ -178,6 +178,9 @@ fn length_text(ms: i64) -> String {
 /// One's notes to self, in the conversation's pane in place of its messages.
 pub fn notes(store: Store, channel_id: Id) -> View {
     let open = create_signal(None::<Opened>);
+    // The folders, and the one shown (none: the quick notes, in no folder).
+    let folders = create_signal(crate::note_folders::read(store));
+    let shelf = create_signal(None::<String>);
     let next_new = create_signal(0u32);
     // What was being written when the page last went (a note not yet saved), and what the message box held here
     // before notes were shown so (a voice recording left behind by a reload lands there too), become notes.
@@ -200,6 +203,8 @@ pub fn notes(store: Store, channel_id: Id) -> View {
         }
         untrack(|| {
             store.note_wanted.set(None);
+            // (The sidebar lists the quick notes: what it asks for is one of them, or a new one.)
+            shelf.set(None);
             match wanted {
                 NoteWanted::Note(id) => open.set(Some(Opened::Note(id))),
                 NoteWanted::New => {
@@ -211,9 +216,9 @@ pub fn notes(store: Store, channel_id: Id) -> View {
         });
     });
     let grid_shown = move || open.with(Option::is_none);
-    let grid_view = grid(store, open, new_note);
+    let grid_view = grid(store, open, new_note, folders, shelf);
     let opened_view = move || match open.get() {
-        Some(opened) => untrack(|| editor(store, channel_id, opened, open)),
+        Some(opened) => untrack(|| editor(store, channel_id, opened, open, shelf.get_clone(), folders)),
         None => view! {},
     };
     view! {
@@ -249,9 +254,13 @@ pub fn sidebar_notes(store: Store) -> View {
     });
     let rows = create_selector(move || {
         let live = notes_id.get().is_some() && store.current.get() == notes_id.get();
+        // Only the quick notes (in no folder) show here.
+        store.note_folders_changed.track();
+        let folders = crate::note_folders::read(store);
         let list = |all: &Vec<Message>| {
             note_order(all, me)
                 .into_iter()
+                .filter(|id| folders.folder_of(*id).is_none())
                 .filter_map(|id| all.iter().find(|m| m.id == id))
                 .map(|m| {
                     let shown = Preview::of(m);
@@ -273,7 +282,7 @@ pub fn sidebar_notes(store: Store) -> View {
     };
     view! {
         div(class="side-heading") {
-            span(class="section-label") { (tr("Notes")) (crate::chat::section_count(move || rows.with(Vec::len))) }
+            span(class="section-label") { (tr("Quick notes")) (crate::chat::section_count(move || rows.with(Vec::len))) }
             button(
                 r#type="button",
                 class="btn btn-icon side-add",
@@ -282,7 +291,7 @@ pub fn sidebar_notes(store: Store) -> View {
                 on:click=move |_| want(NoteWanted::New),
             ) { (icon("add-circle", "h-5 w-5")) }
         }
-        div(class="space-y-1/5", role="list", aria-label=tr("Notes")) {
+        div(class="space-y-1/5", role="list", aria-label=tr("Quick notes")) {
             Keyed(
                 list=rows,
                 view=move |(id, name, line, at)| {
@@ -316,14 +325,25 @@ pub fn sidebar_notes(store: Store) -> View {
     }
 }
 
-/// The grid of note cards, the latest changed first, and the pill that writes a new one.
-fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy + 'static) -> View {
+/// The notes of the folder shown (`shelf`; none: the quick notes, in no folder) as a grid of tiles, three across a
+/// phone, under the folder's name; at the foot, the strip of folders and, above its end, the + that writes a new note
+/// there. A tile held (or right-clicked) opens its menu.
+fn grid(
+    store: Store,
+    open: Signal<Option<Opened>>,
+    new_note: impl Fn() + Copy + 'static,
+    folders: Signal<crate::note_folders::Folders>,
+    shelf: Signal<Option<String>>,
+) -> View {
     let order = create_selector(move || {
         let me = store.me_id();
-        store.conversation.messages.with(|all| note_order(all, me))
+        let all = store.conversation.messages.with(|all| note_order(all, me));
+        let shown = shelf.get_clone();
+        folders.with(|f| all.into_iter().filter(|id| f.folder_of(*id) == shown.as_deref()).collect::<Vec<_>>())
     });
-    // The note whose menu is open, with its button; and the one just copied (its button shows a check a moment).
+    // The note whose menu is open, with what it is anchored to; and the one just copied (its tile shows a check).
     let menu = create_signal(None::<(Id, web_sys::Element)>);
+    let moving = create_signal(None::<(Id, web_sys::Element)>);
     let copied = create_signal(None::<Id>);
     let scroller = create_node_ref();
     // Older notes load as the grid nears its end, and at once while it does not fill the pane.
@@ -345,34 +365,78 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
         })
         .forget();
     });
+    // Another folder shows from its top.
+    create_effect(move || {
+        shelf.track();
+        if let Some(element) = scroller.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+            element.set_scroll_top(0);
+        }
+    });
     let list = view! {
         Keyed(list=order, view=move |id| card(store, id, open, menu, copied), key=|id| *id)
     };
     let actions = move || match menu.get_clone() {
-        Some((id, anchor)) => untrack(|| note_menu(store, id, anchor, menu, copied)),
+        Some((id, anchor)) => untrack(|| note_menu(store, id, anchor, menu, moving, copied)),
         None => view! {},
     };
+    let move_to = move || match moving.get_clone() {
+        Some((id, anchor)) => untrack(|| folder_menu(store, id, anchor, moving, folders)),
+        None => view! {},
+    };
+    let heading = move || shelf.get_clone().unwrap_or_else(|| tr("Quick notes").to_owned());
+    // The folders' view, pulled up from the strip: each folder, how many notes it holds and the start of its latest.
+    let sheet = crate::note_folders::Sheet::new();
+    let cards = create_memo(move || {
+        let me = store.me_id();
+        let notes: Vec<(Id, String)> = store.conversation.messages.with(|all| {
+            note_order(all, me)
+                .into_iter()
+                .filter_map(|id| all.iter().find(|m| m.id == id).map(|m| (id, Preview::of(m).name())))
+                .collect()
+        });
+        folders.with(|f| {
+            std::iter::once(None)
+                .chain(f.names.iter().cloned().map(Some))
+                .map(|name| {
+                    let inside: Vec<&String> =
+                        notes.iter().filter(|(id, _)| f.folder_of(*id) == name.as_deref()).map(|(_, peek)| peek).collect();
+                    let peeks = inside.iter().take(2).map(|peek| peek.chars().take(60).collect()).collect();
+                    crate::note_folders::Card { name, count: inside.len(), peeks }
+                })
+                .collect::<Vec<_>>()
+        })
+    });
     view! {
         div(
+            class=move || if sheet.pull.with(Option::is_some) { "notes-shell pulled" } else { "notes-shell" },
+            style=move || format!("--sheet: {:.4}", sheet.progress()),
+        ) {
+        div(
             r#ref=scroller,
-            class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+            class="notes-under absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space));",
             on:scroll=move |_| more(),
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
+                h2(class="notes-heading") { (heading()) }
                 (if order.with(Vec::is_empty) {
+                    let (said, under) = if shelf.with(Option::is_some) {
+                        (tr("No notes in this folder"), tr("Write one with the +, or move a note here from its menu."))
+                    } else {
+                        (tr("No notes yet"), tr("Notes to yourself: only you see them."))
+                    };
                     view! {
                         div(class="grid min-h-[40vh] place-items-center text-center") {
                             div(class="space-y-1/3") {
-                                p(class="text-base font-semibold tracking-tight") { (tr("No notes yet")) }
-                                p(class="text-sm text-muted") { (tr("Notes to yourself: only you see them.")) }
+                                p(class="text-base font-semibold tracking-tight") { (said) }
+                                p(class="text-sm text-muted") { (under) }
                             }
                         }
                     }
                 } else {
                     view! {}
                 })
-                div(class="notes-grid", role="list", aria-label=tr("Notes")) { (list) }
+                div(class="notes-grid", role="list", aria-label=move || heading()) { (list) }
                 (if store.conversation.more_before.get() {
                     view! {
                         div(class="flex justify-center py-1") {
@@ -387,7 +451,9 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
             }
         }
         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
-        div(class="notes-foot", data-size-var="--composer-height") {
+        // (The strip of folders stands over a blur of its own, so the notes passing behind it fall back.)
+        div(class="shelf-band", aria-hidden="true") { span {} span {} span {} }
+        div(class="notes-foot notes-shelf", data-size-var="--composer-height") {
             button(
                 r#type="button",
                 class="btn btn-icon btn-glass notes-new",
@@ -395,13 +461,18 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
                 title=tr("New note"),
                 on:click=move |_| new_note(),
             ) { (icon("add", "h-5 w-5")) }
+            (crate::note_folders::strip(store, folders, shelf, sheet))
+        }
+        (crate::note_folders::sheet_view(store, folders, shelf, cards, sheet))
         }
         (actions)
+        (move_to)
     }
 }
 
-/// A note's card: its title, the start of its text fading under a blur that grows downwards, its voice recordings and
-/// files, then the day it was written (or last changed) and its menu. A tap opens it.
+/// A note's tile: the start of its text fading under a blur that grows downwards (its voice recordings and files
+/// first), then under the tile its title (else the start of its text) and the day it was written or last changed. A
+/// tap opens it; held, or right-clicked, its menu.
 fn card(
     store: Store,
     id: Id,
@@ -413,18 +484,24 @@ fn card(
     let preview = create_selector(move || shown.with(|all| all.iter().find(|m| m.id == id).map(Preview::of)));
     let open_it = move |_| crate::ui::cross_fade(move || open.set(Some(Opened::Note(id))));
     let open_menu = move |e: web_sys::MouseEvent| {
-        if let Some(button) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
-            menu.set(Some((id, button)));
+        e.prevent_default();
+        let card = e
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|t| t.closest(".note-card").ok().flatten());
+        if let Some(card) = card {
+            menu.set(Some((id, card)));
         }
     };
     let face = move || {
         let Some(shown) = preview.get_clone() else { return view! {} };
         let label = trf("{name}, {day}", &[("name", &shown.name()), ("day", &time::short_day(shown.at))]);
         let day = time::short_day(shown.at);
-        let title = match shown.title.clone() {
-            Some(title) => view! { h3(class="note-title") { (title) } },
-            None => view! {},
+        let caption = match shown.title.clone() {
+            Some(title) => title,
+            None => shown.name(),
         };
+        // (The text under a title; a note without one shows its text in the tile and its start under it.)
         let words = if shown.text.is_empty() {
             view! {}
         } else {
@@ -436,10 +513,10 @@ fn card(
             .iter()
             .map(|ms| {
                 let said = match ms {
-                    Some(ms) => format!("{} · {}", tr("Voice note"), length_text(*ms)),
+                    Some(ms) => length_text(*ms),
                     None => tr("Voice note").to_owned(),
                 };
-                view! { p(class="note-extra") { (icon("microphone", "h-3.5 w-3.5 flex-none")) span(class="truncate") { (said) } } }
+                view! { p(class="note-extra") { (icon("microphone", "h-3 w-3 flex-none")) span(class="truncate") { (said) } } }
             })
             .collect::<Vec<_>>();
         let files = shown
@@ -447,32 +524,26 @@ fn card(
             .iter()
             .map(|name| {
                 let name = name.clone();
-                view! { p(class="note-extra") { (icon("paperclip", "h-3.5 w-3.5 flex-none")) span(class="truncate") { (name) } } }
+                view! { p(class="note-extra") { (icon("paperclip", "h-3 w-3 flex-none")) span(class="truncate") { (name) } } }
             })
             .collect::<Vec<_>>();
         view! {
-            // The whole card opens the note; its menu's button sits over it.
-            button(r#type="button", class="note-open", aria-label=label, on:click=open_it)
-            div(class="note-face", aria-hidden="true") {
-                (title)
+            // The whole card (its tile and what is under it) opens the note.
+            button(r#type="button", class="note-open", aria-label=label, on:click=open_it, on:contextmenu=open_menu)
+            div(class="note-tile", aria-hidden="true") {
                 div(class="note-body") {
                     div(class="note-fade") { (voices) (files) (words) }
                     div(class="note-fog") { span {} span {} span {} span {} }
                 }
-                div(class="note-foot") {
-                    span(class="note-date") { (day) }
-                }
+                (if copied.get() == Some(id) {
+                    view! { span(class="note-copied") { (icon("check-circle", "h-5 w-5")) } }
+                } else {
+                    view! {}
+                })
             }
-            button(
-                r#type="button",
-                class="btn btn-icon btn-small note-more",
-                aria-label=move || if copied.get() == Some(id) { tr("Copied") } else { tr("The note's actions") },
-                title=tr("The note's actions"),
-                aria-haspopup="menu",
-                aria-expanded=move || menu.with(|m| m.as_ref().is_some_and(|(open, _)| *open == id)).to_string(),
-                on:click=open_menu,
-            ) {
-                (if copied.get() == Some(id) { icon("check-circle", "h-5 w-5") } else { icon("bold/menu-dots", "h-5 w-5") })
+            div(class="note-caption", aria-hidden="true") {
+                h3(class="note-title") { (caption) }
+                span(class="note-date") { (day) }
             }
         }
     };
@@ -483,22 +554,26 @@ fn card(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Copy,
+    Move,
     Delete,
 }
 
-/// A note's menu, from its card's button: copy it (its text as written, each file by its name), or delete it (once
-/// the person says so).
+/// A note's menu, from its tile held: copy it (its text as written, each file by its name), move it to a folder, or
+/// delete it (once the person says so).
 fn note_menu(
     store: Store,
     id: Id,
     anchor: web_sys::Element,
     menu: Signal<Option<(Id, web_sys::Element)>>,
+    moving: Signal<Option<(Id, web_sys::Element)>>,
     copied: Signal<Option<Id>>,
 ) -> View {
     let choices = vec![
         Choice::new(Action::Copy, tr("Copy")).with_icon("copy"),
+        Choice::new(Action::Move, tr("Move to a folder")).with_icon("folder"),
         Choice::new(Action::Delete, tr("Delete")).with_icon("trash-bin-minimalistic"),
     ];
+    let on = anchor.clone();
     let pick = move |action| match action {
         Action::Copy => {
             let text = store.conversation.messages.with_untracked(|all| {
@@ -524,6 +599,16 @@ fn note_menu(
                 .forget();
             });
         }
+        // (Once this menu has gone.)
+        Action::Move => {
+            let on = on.clone();
+            Timeout::new(0, move || {
+                if moving.is_alive() {
+                    moving.set(Some((id, on)));
+                }
+            })
+            .forget();
+        }
         Action::Delete => {
             let confirmed =
                 web_sys::window().and_then(|w| w.confirm_with_message(tr("Delete this note?")).ok()).unwrap_or(false);
@@ -538,6 +623,22 @@ fn note_menu(
         }
     };
     crate::menu::anchored(anchor, tr("The note's actions"), choices, 0, pick, move || menu.set(None))
+}
+
+/// Where a note can go: the quick notes, or a folder, the one it is in lit.
+fn folder_menu(
+    store: Store,
+    id: Id,
+    anchor: web_sys::Element,
+    moving: Signal<Option<(Id, web_sys::Element)>>,
+    folders: Signal<crate::note_folders::Folders>,
+) -> View {
+    let (names, now) = folders.with_untracked(|f| (f.names.clone(), f.folder_of(id).map(str::to_owned)));
+    let mut choices = vec![Choice::new(None::<String>, tr("Quick notes")).with_icon("notes-minimalistic")];
+    choices.extend(names.into_iter().map(|n| Choice::new(Some(n.clone()), n).with_icon("folder")));
+    let lit = choices.iter().position(|c| c.value == now).unwrap_or(0);
+    let pick = move |to: Option<String>| crate::note_folders::put_kept(store, id, to.as_deref(), Some(folders));
+    crate::menu::anchored(anchor, tr("Move to a folder"), choices, lit, pick, move || moving.set(None))
 }
 
 // ====================================================================================================================
@@ -572,6 +673,9 @@ struct Doc {
     /// What its view shows while it saves, and the note's message once there is one (while the view is there).
     shown_saving: Signal<bool>,
     shown_id: Signal<Option<Id>>,
+    /// The folder a new note goes into once the server has it (none: a quick note), and the folders shown.
+    folder: Option<String>,
+    folders: Signal<crate::note_folders::Folders>,
 }
 
 /// What is kept on this device of the note being written, until the server has it.
@@ -746,6 +850,10 @@ impl Doc {
         };
         match result {
             Ok(message) => {
+                // A new note goes into the folder it was written in.
+                if self.id.get().is_none() && self.folder.is_some() {
+                    crate::note_folders::put_kept(self.store, message.id, self.folder.as_deref(), Some(self.folders));
+                }
                 self.id.set(Some(message.id));
                 *self.saved.borrow_mut() = now;
                 self.files.borrow_mut().retain(|f| !files.contains(f));
@@ -824,7 +932,14 @@ fn note_files(
 /// A note open, over the grid: a way back, its title and its text written in place, its files and voice recordings
 /// after them (each of which can be deleted from it), and at the bottom the recorder, whose recordings go into the
 /// note.
-fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Opened>>) -> View {
+fn editor(
+    store: Store,
+    channel_id: Id,
+    opened: Opened,
+    open: Signal<Option<Opened>>,
+    folder: Option<String>,
+    folders: Signal<crate::note_folders::Folders>,
+) -> View {
     let message = match opened {
         Opened::Note(id) => store.conversation.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
         Opened::New(_) => None,
@@ -849,6 +964,8 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
         left: Cell::new(false),
         shown_saving,
         shown_id,
+        folder: folder.clone(),
+        folders,
     });
     let title_field = create_signal(title);
     let text_field = create_signal(text);
@@ -934,6 +1051,12 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
         }
     });
     let back = move || crate::ui::cross_fade(move || open.set(None));
+    // The way back names where it goes: the folder the note is in, else the quick notes.
+    let back_to = match opened {
+        Opened::Note(id) => folders.with_untracked(|f| f.folder_of(id).map(str::to_owned)),
+        Opened::New(_) => folder.clone(),
+    }
+    .unwrap_or_else(|| tr("Quick notes").to_owned());
     let on_key = move |e: web_sys::KeyboardEvent| {
         if e.key() == "Escape" {
             e.prevent_default();
@@ -1177,7 +1300,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                         on:click=move |_| back(),
                     ) {
                         (icon("alt-arrow-left", "h-5 w-5"))
-                        (tr("Notes"))
+                        (back_to.clone())
                     }
                     span(
                         class=move || if said.with(String::is_empty) { "note-when invisible" } else { "note-when glass-chip" },

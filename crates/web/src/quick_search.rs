@@ -39,12 +39,12 @@ fn field(of: &JsValue, name: &str) -> Option<JsValue> {
     js_sys::Reflect::get(of, &JsValue::from_str(name)).ok()
 }
 
-fn spot(e: &web_sys::TouchEvent) -> Option<(f64, f64)> {
+pub fn spot(e: &web_sys::TouchEvent) -> Option<(f64, f64)> {
     let first = field(e, "touches").and_then(|t| field(&t, "0")).filter(JsValue::is_object)?;
     Some((field(&first, "clientX")?.as_f64()?, field(&first, "clientY")?.as_f64()?))
 }
 
-fn fingers(e: &web_sys::TouchEvent) -> Option<f64> {
+pub fn fingers(e: &web_sys::TouchEvent) -> Option<f64> {
     field(e, "touches").and_then(|t| field(&t, "length")).and_then(|n| n.as_f64())
 }
 

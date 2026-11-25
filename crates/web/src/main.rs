@@ -40,6 +40,7 @@ mod menu;
 mod message_history;
 mod mirror;
 mod monitor;
+mod note_folders;
 mod notes;
 mod notify;
 mod open_folders;
