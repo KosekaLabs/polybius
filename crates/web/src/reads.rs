@@ -161,11 +161,6 @@ impl Standing {
         *newest = (*newest).max(message);
     }
 
-    /// The newest message in `place` that may be new to the person, as far as the page knows.
-    pub fn newest(&self, place: Place) -> Option<Id> {
-        self.newest.get(&place).copied()
-    }
-
     /// Whether something new to the person came to `place` past what they read there (a thread with it shows a dot on
     /// its reply count).
     pub fn is_place_unread(&self, place: Place) -> bool {
