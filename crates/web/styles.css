@@ -6322,47 +6322,83 @@
 		line-height: 1.45;
 	}
 
-	/* One's notes to self (self_notes.rs): a grid of even tiles, two across a phone, more on a wider pane, the latest
-	   changed first. */
+	/* One's notes to self (self_notes.rs), Quick notes or a folder's ("barre-icones" preview): its name, large, then
+	   a grid of tiles, three across a phone, more on a wider pane, the latest changed first. */
+	.notes-heading {
+		margin: var(--space-1-2) 0.125rem var(--space);
+		color: rgb(var(--text));
+		font-size: 1.75rem;
+		font-weight: 700;
+		line-height: 1.15;
+		letter-spacing: -0.02em;
+		overflow-wrap: anywhere;
+	}
+
 	.notes-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
-		gap: var(--space);
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 1.25rem 0.75rem;
 	}
 
 	@media (min-width: 640px) {
 		.notes-grid {
-			grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+			grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+			gap: 1.5rem 1rem;
 		}
 	}
 
-	/* A note's card: a tile of the theme's glass, without a blur of its own (as the settings' cards: many of them
-	   scroll), its whole face a button that opens the note, its menu's button over that. */
+	/* (The rail stands at the pane's right edge: the tiles keep clear of it.) */
+	:root:has(.rail) .notes-grid {
+		padding-right: 1.875rem;
+	}
+
+	/* A note: a square tile of the theme's glass holding the start of its text (without a blur of its own, as the
+	   settings' cards: many of them scroll), then under it its title and its day. The whole is one button that
+	   opens it; held, it opens its menu (so a long press selects nothing and calls no menu of the phone's own). */
 	.note-card {
 		position: relative;
-		height: 14rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+		-webkit-touch-callout: none;
+		-webkit-user-select: none;
+		user-select: none;
+		animation: spawn var(--spawn) var(--ease-out) backwards;
+	}
+
+	.note-open {
+		position: absolute;
+		inset: 0;
+		z-index: 1;
+		border-radius: 1.25rem;
+		cursor: pointer;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	.note-open:focus-visible {
+		outline: none;
+	}
+
+	.note-tile {
+		position: relative;
+		aspect-ratio: 1;
 		overflow: hidden;
-		border-radius: 1.5rem;
+		padding: 0.75rem 0.75rem 0;
+		border-radius: 1.25rem;
 		background-color: var(--glass);
 		background-image: var(--glass-sheen);
 		box-shadow:
 			0 0 0 1px var(--glass-edge),
 			var(--glass-light),
 			var(--glass-lift);
+		pointer-events: none;
 		transition:
 			box-shadow var(--fast) var(--ease),
 			transform var(--fast) var(--ease);
-		animation: spawn var(--spawn) var(--ease-out) backwards;
-	}
-
-	@media (min-width: 640px) {
-		.note-card {
-			height: 15rem;
-		}
 	}
 
 	@media (hover: hover) {
-		.note-card:hover {
+		.note-card:hover > .note-tile {
 			box-shadow:
 				0 0 0 1px var(--glass-edge),
 				var(--glass-light),
@@ -6370,47 +6406,19 @@
 		}
 	}
 
-	.note-card:has(.note-open:active) {
-		transform: scale(0.98);
+	.note-card:has(.note-open:active) > .note-tile {
+		transform: scale(0.97);
 	}
 
-	.note-open {
-		position: absolute;
-		inset: 0;
-		border-radius: inherit;
-		cursor: pointer;
+	.note-card:has(.note-open:focus-visible) > .note-tile {
+		box-shadow:
+			inset 0 0 0 1.5px rgb(var(--accent) / 0.55),
+			var(--glass-light),
+			var(--glass-lift);
 	}
 
-	.note-open:focus-visible {
-		outline: none;
-		box-shadow: inset 0 0 0 1.5px rgb(var(--accent) / 0.55);
-	}
-
-	/* What the card shows, over its button and letting clicks through to it: the title, the start of the text, then
-	   the day on the last line. */
-	.note-face {
-		position: relative;
-		display: flex;
-		flex-direction: column;
+	.note-tile > .note-body {
 		height: 100%;
-		padding: 1rem 1.125rem 0.75rem;
-		pointer-events: none;
-	}
-
-	.note-title {
-		display: -webkit-box;
-		flex: none;
-		margin-bottom: 0.375rem;
-		overflow: hidden;
-		color: rgb(var(--text));
-		font-size: 1.125rem;
-		font-weight: 650;
-		line-height: 1.25;
-		letter-spacing: -0.01em;
-		overflow-wrap: anywhere;
-		-webkit-box-orient: vertical;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
 	}
 
 	.note-body {
@@ -6418,6 +6426,15 @@
 		flex: 1;
 		min-height: 0;
 		overflow: hidden;
+	}
+
+	/* A note just copied: a check at its tile's corner, a moment. */
+	.note-copied {
+		position: absolute;
+		top: 0.5rem;
+		right: 0.5rem;
+		color: rgb(var(--accent));
+		animation: spawn var(--spawn) var(--ease-out) backwards;
 	}
 
 	/* The text fades out towards the foot on an eased curve, measured on what shows (on the whole text, which a long
@@ -6450,8 +6467,8 @@
 
 	.note-words {
 		color: rgb(var(--muted));
-		font-size: 0.75rem;
-		line-height: 1.5;
+		font-size: 0.625rem;
+		line-height: 1.45;
 		white-space: pre-line;
 		overflow-wrap: anywhere;
 	}
@@ -6459,11 +6476,11 @@
 	.note-extra {
 		display: flex;
 		align-items: center;
-		gap: var(--space-1-2);
+		gap: var(--space-1-3);
 		min-width: 0;
 		margin-bottom: var(--space-1-3);
 		color: rgb(var(--muted));
-		font-size: 0.75rem;
+		font-size: 0.625rem;
 		font-weight: 500;
 	}
 
@@ -6472,7 +6489,7 @@
 	   what overflows), so that no edge of a blur shows either. Where a backdrop cannot be blurred, the fading alone. */
 	.note-fog {
 		position: absolute;
-		inset: 48% -1.125rem -0.75rem;
+		inset: 48% -0.75rem 0;
 		pointer-events: none;
 	}
 
@@ -6515,32 +6532,41 @@
 		}
 	}
 
-	/* The last line: the day, in small capitals, level with the menu's button at the card's corner. */
-	.note-foot {
+	/* Under the tile: the title (else the start of the text), centred, on two lines at most, then the day. */
+	.note-caption {
 		display: flex;
-		flex: none;
+		flex-direction: column;
 		align-items: center;
-		height: 1.875rem;
-		margin-top: var(--space-1-2);
-		padding-right: 2rem;
+		gap: 0.125rem;
+		min-width: 0;
+		padding-inline: 0.125rem;
+		text-align: center;
+		pointer-events: none;
+	}
+
+	.note-title {
+		display: -webkit-box;
+		max-width: 100%;
+		overflow: hidden;
+		color: rgb(var(--text));
+		font-size: 0.875rem;
+		font-weight: 650;
+		line-height: 1.25;
+		letter-spacing: -0.01em;
+		overflow-wrap: anywhere;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
 	}
 
 	.note-date {
+		max-width: 100%;
 		overflow: hidden;
 		color: rgb(var(--muted));
 		font-size: 0.6875rem;
-		font-weight: 600;
-		letter-spacing: 0.08em;
-		text-transform: uppercase;
+		font-variant-numeric: tabular-nums;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-
-	.note-more {
-		position: absolute;
-		right: 0.625rem;
-		bottom: 0.75rem;
-		z-index: 1;
 	}
 
 	/* What floats at the notes' foot (the pill that writes a new note; in a note, its recorder): centred on the foot
@@ -6560,6 +6586,561 @@
 
 	.notes-foot > * {
 		pointer-events: auto;
+	}
+
+	/* The notes' foot ("barre-icones" preview): the + that writes a note, at the end, above the strip of folders, which
+	   stands where the message box's buttons do. */
+	.notes-foot.notes-shelf {
+		flex-direction: column;
+		align-items: stretch;
+		gap: var(--space-1-2);
+		padding-bottom: calc(var(--foot-axis) + var(--safe-bottom) - 1.25rem);
+	}
+
+	.notes-shelf > .notes-new {
+		align-self: flex-end;
+		width: 3rem;
+		height: 3rem;
+		margin-right: var(--edge-right, var(--space));
+	}
+
+	/* The folders: Quick notes first, the one shown underlined; a + at the end makes one. They scroll sideways when
+	   they do not fit, and an end with more past it fades out under a blur that grows towards the edge. */
+	.note-folders {
+		position: relative;
+		pointer-events: auto;
+		touch-action: pan-x;
+	}
+
+	.note-folders-scroll {
+		--fade-left: 0px;
+		--fade-right: 0px;
+		display: flex;
+		align-items: center;
+		gap: 1.375rem;
+		height: 2.5rem;
+		overflow-x: auto;
+		overflow-y: hidden;
+		overscroll-behavior-x: contain;
+		padding-inline: calc(var(--edge-left, var(--space)) + 0.25rem) calc(var(--edge-right, var(--space)) + 0.25rem);
+		scroll-padding-inline: 3rem;
+		scrollbar-width: none;
+		-webkit-mask-image: linear-gradient(
+			to right,
+			transparent 0,
+			#000 var(--fade-left),
+			#000 calc(100% - var(--fade-right)),
+			transparent 100%
+		);
+		mask-image: linear-gradient(
+			to right,
+			transparent 0,
+			#000 var(--fade-left),
+			#000 calc(100% - var(--fade-right)),
+			transparent 100%
+		);
+	}
+
+	.note-folders-scroll::-webkit-scrollbar {
+		display: none;
+	}
+
+	.note-folders.more-left > .note-folders-scroll {
+		--fade-left: 2.5rem;
+	}
+
+	.note-folders.more-right > .note-folders-scroll {
+		--fade-right: 3.5rem;
+	}
+
+	.note-folder {
+		position: relative;
+		flex: none;
+		height: 100%;
+		color: rgb(var(--muted));
+		font-size: 0.9375rem;
+		font-weight: 550;
+		white-space: nowrap;
+		-webkit-touch-callout: none;
+		-webkit-user-select: none;
+		user-select: none;
+		-webkit-tap-highlight-color: transparent;
+		transition: color var(--fast) var(--ease);
+	}
+
+	.note-folder[aria-selected="true"] {
+		color: rgb(var(--text));
+		font-weight: 650;
+	}
+
+	.note-folder::after {
+		content: "";
+		position: absolute;
+		inset-inline: 0;
+		bottom: 0.3125rem;
+		height: 2px;
+		border-radius: 1px;
+		background-color: currentColor;
+		transform: scaleX(0);
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.note-folder[aria-selected="true"]::after {
+		transform: scaleX(1);
+	}
+
+	.note-folder:focus-visible {
+		outline: none;
+		color: rgb(var(--accent));
+	}
+
+	.note-folder-add {
+		display: grid;
+		flex: none;
+		place-items: center;
+		width: 1.75rem;
+		height: 1.75rem;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+		box-shadow: 0 0 0 1px var(--glass-edge);
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	.note-folder-field {
+		flex: none;
+		width: 9rem;
+		height: 1.875rem;
+		padding: 0 0.75rem;
+		border-radius: 9999px;
+		background-color: var(--glass);
+		box-shadow: 0 0 0 1px var(--glass-edge);
+		color: rgb(var(--text));
+		font-size: 1rem;
+		outline: none;
+	}
+
+	/* Behind the strip of folders, a blur of its own that grows towards the screen's foot, over a glass that gathers
+	   there too: the notes passing behind it fall back, and the folders' names stand out. */
+	.shelf-band {
+		position: absolute;
+		left: calc(-1 * var(--reach-left, 0px));
+		right: calc(-1 * var(--reach-right, 0px));
+		bottom: 0;
+		z-index: 9;
+		height: calc(var(--foot-axis) + var(--safe-bottom) + 3rem);
+		pointer-events: none;
+	}
+
+	.shelf-band > span {
+		position: absolute;
+		inset: 0;
+	}
+
+	.shelf-band > span:nth-child(1) {
+		-webkit-backdrop-filter: blur(2px);
+		backdrop-filter: blur(2px);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 35%);
+		mask-image: linear-gradient(to bottom, transparent 0%, #000 35%);
+	}
+
+	.shelf-band > span:nth-child(2) {
+		-webkit-backdrop-filter: blur(7px);
+		backdrop-filter: blur(7px);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 22%, #000 62%);
+		mask-image: linear-gradient(to bottom, transparent 22%, #000 62%);
+	}
+
+	.shelf-band > span:nth-child(3) {
+		background-image: linear-gradient(to bottom, transparent, var(--glass) 70%);
+		-webkit-backdrop-filter: blur(16px) saturate(1.2);
+		backdrop-filter: blur(16px) saturate(1.2);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 40%, #000 88%);
+		mask-image: linear-gradient(to bottom, transparent 40%, #000 88%);
+	}
+
+	/* The notes and the folders' view over them. As the view comes up (`--sheet`, 0 to 1: it follows a finger, then
+	   settles), the notes fall back. */
+	.notes-shell {
+		position: absolute;
+		inset: 0;
+		--sheet: 0;
+	}
+
+	.notes-under {
+		opacity: calc(1 - var(--sheet) * 0.45);
+		transform: scale(calc(1 - var(--sheet) * 0.035));
+		transform-origin: 50% 0;
+		transition:
+			opacity 0.46s var(--ease-out),
+			transform 0.46s var(--ease-out);
+	}
+
+	.folders-sheet {
+		position: absolute;
+		inset: 0;
+		z-index: 45;
+		overflow: hidden;
+		visibility: hidden;
+		border-radius: 1.75rem 1.75rem 0 0;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			0 -12px 40px rgb(0 0 0 / 0.1);
+		-webkit-backdrop-filter: blur(28px) saturate(1.4);
+		backdrop-filter: blur(28px) saturate(1.4);
+		transform: translateY(calc((1 - var(--sheet)) * 100%));
+		transition:
+			transform 0.46s var(--ease-out),
+			border-radius 0.46s var(--ease-out),
+			visibility 0s linear 0.46s;
+	}
+
+	.folders-sheet.shown {
+		visibility: visible;
+		transition:
+			transform 0.46s var(--ease-out),
+			border-radius 0.46s var(--ease-out),
+			visibility 0s;
+	}
+
+	.notes-shell.pulled .folders-sheet,
+	.notes-shell.pulled .notes-under {
+		transition: none;
+	}
+
+	/* While it is up, the conversation's header and the rail give way to it. */
+	section:has(.folders-sheet.shown) > .main-head,
+	:root:has(.folders-sheet.shown) .rail {
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 0.3s var(--ease-out);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.folders-sheet,
+		.folders-sheet.shown,
+		.notes-under {
+			transition: none;
+		}
+	}
+
+	.folders-scroll {
+		position: absolute;
+		inset: 0;
+		overflow-x: hidden;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding-top: calc(var(--top-edge, 0px) + var(--top-inset, 0px));
+		padding-bottom: calc(var(--safe-bottom, 0px) + 2.5rem);
+	}
+
+	/* Its handle, at the top: a tap (as a swipe down) takes it away. */
+	.folders-handle {
+		display: flex;
+		justify-content: center;
+		width: 100%;
+		padding: 0.625rem 0 0.875rem;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	.folders-handle > span {
+		width: 2.5rem;
+		height: 0.3125rem;
+		border-radius: 9999px;
+		background-color: rgb(var(--faint) / 0.55);
+	}
+
+	/* The search, and the ⋮ that makes or edits the folders, at its right. */
+	.folders-bar {
+		display: flex;
+		align-items: center;
+		gap: 0.625rem;
+		margin-bottom: 1.75rem;
+	}
+
+	.folders-search {
+		display: flex;
+		flex: 1;
+		align-items: center;
+		gap: 0.5rem;
+		min-width: 0;
+		height: 2.75rem;
+		padding: 0 1rem;
+		border-radius: 9999px;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			var(--glass-light);
+		color: rgb(var(--muted));
+		cursor: text;
+	}
+
+	.folders-search > input {
+		flex: 1;
+		min-width: 0;
+		background: transparent;
+		color: rgb(var(--text));
+		font-size: 1rem;
+		outline: none;
+	}
+
+	.folders-search > input::placeholder {
+		color: rgb(var(--faint));
+	}
+
+	.folders-search > input::-webkit-search-cancel-button {
+		display: none;
+	}
+
+	.btn.folders-more {
+		flex: none;
+		width: 2.75rem;
+		height: 2.75rem;
+	}
+
+	.folders-done {
+		flex: none;
+	}
+
+	/* The folders, three across a phone, more on a wider pane. */
+	.folders-grid {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 1.75rem 0.875rem;
+	}
+
+	@media (min-width: 640px) {
+		.folders-grid {
+			grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+			gap: 2rem 1.25rem;
+		}
+	}
+
+	.folder-card {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 0.625rem;
+		min-width: 0;
+		-webkit-touch-callout: none;
+		-webkit-user-select: none;
+		user-select: none;
+		animation: spawn var(--spawn) var(--ease-out) backwards;
+	}
+
+	.folder-open {
+		position: absolute;
+		inset: 0;
+		z-index: 1;
+		border-radius: 1rem;
+		cursor: pointer;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	.folder-open:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 1.5px rgb(var(--accent) / 0.55);
+	}
+
+	.folders-grid.editing .folder-open {
+		cursor: default;
+	}
+
+	/* A folder: its back in its tint, with its tab; its latest notes, as papers standing out of it; then its front, of
+	   frosted glass over them, tinted too, catching the light along its top edge. A soft glow of its tint beneath. */
+	.folder-art {
+		position: relative;
+		width: 100%;
+		aspect-ratio: 1.15;
+		pointer-events: none;
+		filter: drop-shadow(0 10px 16px rgb(var(--tint) / 0.5));
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.folder-card:has(.folder-open:active) .folder-art {
+		transform: scale(0.95);
+	}
+
+	.folder-back {
+		position: absolute;
+		inset: 13% 4% 4%;
+		border-radius: 0.875rem;
+		background-image: linear-gradient(to bottom, rgb(var(--tint)), rgb(var(--tint) / 0.82));
+	}
+
+	.folder-back::before {
+		content: "";
+		position: absolute;
+		top: -11%;
+		left: 0;
+		width: 44%;
+		height: 26%;
+		border-radius: 0.625rem 0.875rem 0 0;
+		background-color: rgb(var(--tint));
+	}
+
+	.folder-paper {
+		position: absolute;
+		top: 5%;
+		width: 47%;
+		height: 52%;
+		padding: 0.375rem 0.4375rem;
+		overflow: hidden;
+		border-radius: 0.4375rem;
+		background-color: #fff;
+		box-shadow: 0 1px 3px rgb(0 0 0 / 0.16);
+		color: rgb(58 58 64);
+		font-size: 0.4375rem;
+		font-weight: 600;
+		line-height: 1.3;
+		text-align: left;
+		overflow-wrap: anywhere;
+	}
+
+	.folder-paper.one {
+		left: 12%;
+		transform: rotate(-8deg);
+	}
+
+	.folder-paper.two {
+		top: 8%;
+		right: 11%;
+		transform: rotate(7deg);
+	}
+
+	.folder-front {
+		position: absolute;
+		inset: 37% 0 4%;
+		border-radius: 0.875rem;
+		background-image: linear-gradient(to bottom, rgb(255 255 255 / 0.6), rgb(var(--tint) / 0.55));
+		box-shadow:
+			inset 0 1px 0 rgb(255 255 255 / 0.85),
+			inset 0 0 0 1px rgb(255 255 255 / 0.38);
+		-webkit-backdrop-filter: blur(6px) saturate(1.4);
+		backdrop-filter: blur(6px) saturate(1.4);
+	}
+
+	.folder-front::after {
+		content: "";
+		position: absolute;
+		right: 11%;
+		bottom: 12%;
+		left: 11%;
+		height: 2px;
+		border-radius: 1px;
+		background-color: rgb(255 255 255 / 0.6);
+	}
+
+	/* Under it, its name, then how many notes it holds, on a pill. */
+	.folder-caption {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 0.375rem;
+		max-width: 100%;
+		text-align: center;
+		pointer-events: none;
+	}
+
+	.folder-caption > .note-folder-field {
+		position: relative;
+		z-index: 2;
+		width: 100%;
+		pointer-events: auto;
+	}
+
+	.folder-name {
+		max-width: 100%;
+		overflow: hidden;
+		color: rgb(var(--text));
+		font-size: 0.9375rem;
+		font-weight: 650;
+		letter-spacing: -0.01em;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.folder-count {
+		padding: 0.125rem 0.5rem;
+		border-radius: 9999px;
+		background-color: rgb(var(--faint) / 0.16);
+		color: rgb(var(--muted));
+		font-size: 0.6875rem;
+		font-weight: 550;
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* Being edited: a pencil and a bin over each folder's corner. */
+	.folder-tools {
+		position: absolute;
+		top: -0.375rem;
+		right: -0.25rem;
+		z-index: 2;
+		display: flex;
+		gap: 0.25rem;
+		animation: spawn var(--spawn) var(--ease-out) backwards;
+	}
+
+
+	.note-folders-fog {
+		position: absolute;
+		inset-block: 0;
+		width: 3.5rem;
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity var(--fast) var(--ease);
+	}
+
+	.note-folders-fog.left {
+		left: 0;
+		width: 2.5rem;
+	}
+
+	.note-folders-fog.right {
+		right: 0;
+	}
+
+	.note-folders.more-left > .note-folders-fog.left,
+	.note-folders.more-right > .note-folders-fog.right {
+		opacity: 1;
+	}
+
+	.note-folders-fog > span {
+		position: absolute;
+		inset: 0;
+	}
+
+	.note-folders-fog > span:nth-child(1) {
+		-webkit-backdrop-filter: blur(1px);
+		backdrop-filter: blur(1px);
+	}
+
+	.note-folders-fog > span:nth-child(2) {
+		-webkit-backdrop-filter: blur(3px);
+		backdrop-filter: blur(3px);
+	}
+
+	.note-folders-fog.right > span:nth-child(1) {
+		-webkit-mask-image: linear-gradient(to right, transparent, #000 60%);
+		mask-image: linear-gradient(to right, transparent, #000 60%);
+	}
+
+	.note-folders-fog.right > span:nth-child(2) {
+		-webkit-mask-image: linear-gradient(to right, transparent 40%, #000);
+		mask-image: linear-gradient(to right, transparent 40%, #000);
+	}
+
+	.note-folders-fog.left > span:nth-child(1) {
+		-webkit-mask-image: linear-gradient(to left, transparent, #000 60%);
+		mask-image: linear-gradient(to left, transparent, #000 60%);
+	}
+
+	.note-folders-fog.left > span:nth-child(2) {
+		-webkit-mask-image: linear-gradient(to left, transparent 40%, #000);
+		mask-image: linear-gradient(to left, transparent 40%, #000);
 	}
 
 	/* "New note": a plain + on a round of glass, as the button that opens the menu. */
