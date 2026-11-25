@@ -325,6 +325,23 @@ pub(super) fn place_lock(at: Seat) -> Arc<tokio::sync::Mutex<()>> {
     all.entry(at).or_default().clone()
 }
 
+/// Each seat's own copies, held by the session that works in them from before they are made ready until its task has
+/// finished with them (its lanes kept, the copies removed): a session that follows it in that seat (a rollover carrying
+/// the work on at once, a message that came as it closed) waits for it, rather than make its copies ready in folders
+/// the session before is still keeping and removing (its new branches were lost so: the lanes kept from a copy half
+/// removed).
+static OWN_COPIES: LazyLock<Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+/// Holds `at`'s own copies for a session there, once the session before has finished with them (see `OWN_COPIES`).
+pub(super) async fn hold_own_copies(at: Seat) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut all = OWN_COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, lock| Arc::strong_count(lock) > 1);
+        all.entry(at).or_default().clone()
+    };
+    lock.lock_owned().await
+}
+
 /// The agent's live session in a place (its seat), whoever it works for. (Each agent has its own there, beside other
 /// agents': two agents asked in one thread, or talking in their own direct conversation, never end each other's.)
 fn ours(at: Seat) -> Option<Arc<Handle>> {
@@ -803,6 +820,7 @@ async fn start_with(
     let at = job.seat();
     job.step("Getting the repositories ready");
     ready_folders(&state.layout)?;
+    let own_copies = hold_own_copies(at).await;
     let copies = session_copies(state, me, asker, at.place).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
@@ -942,6 +960,7 @@ async fn start_with(
         subagents: None,
         adopted: false,
         sockets,
+        own_copies: Some(own_copies),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
@@ -1465,6 +1484,8 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
         subagents: record.under_way.then(|| crate::under_way::running_in(at)),
         adopted: true,
         sockets,
+        // (Taken back before any other session there starts: none holds them.)
+        own_copies: Some(hold_own_copies(at).await),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // A session another version kept renews itself once it has nothing to do: what it reaches of the update (its
@@ -1508,6 +1529,8 @@ struct Task {
     adopted: bool,
     /// Its folder of sockets (see `Layout::session_sockets`): where its keeper listens, if one holds it.
     sockets: PathBuf,
+    /// Its own copies, held until it has finished with them (see `OWN_COPIES`): let go as it ends.
+    own_copies: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// What wakes a session's task.
@@ -1742,6 +1765,8 @@ impl Task {
                 tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", self.at.place.0);
             }
         }
+        // Done with its copies: a session following it there may make its own ready now.
+        drop(self.own_copies.take());
         {
             let mut handles = handles();
             if handles.get(&self.at).is_some_and(|h| Arc::ptr_eq(h, &self.handle)) {
@@ -2482,7 +2507,25 @@ mod tests {
             subagents: None,
             adopted: false,
             sockets: PathBuf::new(),
+            own_copies: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_following_another_in_its_seat_waits_until_it_has_finished_with_its_copies() {
+        // (As at a rollover that carries the work on at once: the fresh session started while the one before still kept
+        // its lanes and removed its copies, and the lanes kept from a copy half removed lost the newest branches.)
+        let at = Seat::new((9481, None), 7);
+        let before = hold_own_copies(at).await;
+        let next = tokio::spawn(hold_own_copies(at));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!next.is_finished(), "the next session waits while the one before holds its copies");
+        // Another seat (another agent there, or the same agent elsewhere) never waits for it.
+        let other = Seat::new((9481, None), 8);
+        tokio::time::timeout(Duration::from_secs(1), hold_own_copies(other)).await.expect("another seat never waits");
+        drop(before);
+        let held = tokio::time::timeout(Duration::from_secs(1), next).await.expect("once it has finished, the next goes on");
+        drop(held.unwrap());
     }
 
     #[tokio::test]
