@@ -10,7 +10,7 @@
 //!
 //! A party's picture says, quietly, when they write to one (their draft, a file or a voice message under way in one's
 //! direct conversation; an agent working there, or anywhere on what one asked of it): three small dots in an arc at its
-//! left, blinking.
+//! left, blinking. Not while that conversation is open: it shows it itself.
 //!
 //! The wave is laid out here, on each move, straight on the pictures' styles (no signal changes while the finger
 //! moves): each picture is moved away from the focus as a lens would (the column stretches around the focus), out from
@@ -351,7 +351,8 @@ pub fn Rail() -> View {
                         if unread_of(entry) {
                             class.push_str(" unread");
                         }
-                        if writing_of(entry) {
+                        // (Not on the conversation open, which shows it itself; kept while the wave goes by.)
+                        if writing_of(entry) && (!current_of(entry) || store.sweeping.get()) {
                             class.push_str(" writing");
                         }
                         class
