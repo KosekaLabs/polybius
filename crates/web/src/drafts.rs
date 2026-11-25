@@ -8,14 +8,15 @@
 //!
 //! The agents' drafts show at the bottom of the conversation or thread, as faded bubbles in the order they began, each
 //! with its writer's picture and name, "Writing…", its text as it will read once sent and its files: that is how people
-//! watch an answer being written.
+//! watch an answer being written. Whoever writes there whose draft does not show (a person, or an agent still working
+//! before its first word) shows there too, as a small bubble of three blinking dots beside their picture.
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
 };
 
-use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, Id};
+use polybius_protocol::{AgentJob, Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, Id, PlaceActivity};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 
@@ -350,6 +351,53 @@ pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id
     here.into_iter().map(|d| d.user_id).collect()
 }
 
+/// Those who write in a place (a conversation, or a thread in it) whose draft does not show there, in order: the others
+/// doing something there (writing, attaching a file, recording), then the agents working there (not waiting their turn),
+/// each once, but for one's own and those whose drafts show (`writers_in`).
+pub fn answering(
+    drafts: &[SharedDraft],
+    activities: &[PlaceActivity],
+    jobs: &[AgentJob],
+    channel_id: Id,
+    thread_root: Option<Id>,
+    me: Id,
+) -> Vec<Id> {
+    let drafting = writers_in(drafts, channel_id, thread_root, me);
+    let doing = activities.iter().filter(|a| a.channel_id == channel_id && a.thread_root == thread_root).map(|a| a.user_id);
+    let working =
+        jobs.iter().filter(|j| j.channel_id == channel_id && j.thread_root == thread_root && !j.waiting).map(|j| j.user_id);
+    let mut all: Vec<Id> = Vec::new();
+    for user in doing.chain(working) {
+        if user != me && !drafting.contains(&user) && !all.contains(&user) {
+            all.push(user);
+        }
+    }
+    all
+}
+
+/// Someone writing in a place whose draft does not show: their picture, and beside it a small bubble of three blinking
+/// dots (what they do, in words, for a screen reader).
+fn dots_bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) -> View {
+    let words = create_selector(move || {
+        let name = store.user(user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
+        let activity = store.activities.with(|all| {
+            all.iter()
+                .find(|a| a.user_id == user_id && a.channel_id == channel_id && a.thread_root == thread_root)
+                .map(|a| a.activity)
+        });
+        crate::parties::describe(&[(name, activity.unwrap_or(polybius_protocol::Activity::Typing))]).unwrap_or_default()
+    });
+    let picture = avatar(store, user_id, "h-9 w-9 text-xs");
+    view! {
+        div(class="typing-live spawn", role="status", aria-label=move || words.get_clone()) {
+            div(class="flex-none") { (picture) }
+            span(class="typing-bubble", aria-hidden="true") {
+                span(class="thinking-dots") { i() i() i() }
+            }
+        }
+    }
+}
+
 /// One of the others' drafts, live: faded, with its writer's picture, name and role, "Writing…" (or "Recording…"), its
 /// text as it will read once sent, and its files.
 fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) -> View {
@@ -450,8 +498,17 @@ pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: Id) -> Vi
 pub fn live_bubbles(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
     let writers =
         create_selector(move || store.shared_drafts.with(|all| writers_in(all, channel_id, thread_root, store.me_id())));
+    let dotted = create_selector(move || {
+        let me = store.me_id();
+        store.shared_drafts.with(|drafts| {
+            store.activities.with(|activities| {
+                store.jobs.with(|jobs| answering(drafts, activities, jobs, channel_id, thread_root, me))
+            })
+        })
+    });
     view! {
         Keyed(list=writers, view=move |user_id| bubble(store, channel_id, thread_root, user_id), key=|id| *id)
+        Keyed(list=dotted, view=move |user_id| dots_bubble(store, channel_id, thread_root, user_id), key=|id| *id)
     }
 }
 
@@ -557,6 +614,38 @@ mod tests {
         assert_eq!(writers_in(&all, 4, None, 2), vec![1, 3]);
         assert_eq!(writers_in(&all, 4, Some(8), 2), vec![5]);
         assert!(writers_in(&all, 9, None, 2).is_empty());
+    }
+
+    #[test]
+    fn whoever_writes_with_no_draft_shown_has_dots() {
+        use polybius_protocol::Activity;
+        let draft = |user_id| SharedDraft {
+            user_id,
+            channel_id: 4,
+            thread_root: None,
+            body: "x".into(),
+            attachments: Vec::new(),
+            recording: false,
+            started_at: 0,
+            updated_at: 0,
+        };
+        let doing = |user_id, thread_root| PlaceActivity { channel_id: 4, thread_root, user_id, activity: Activity::Typing };
+        let job = |user_id: Id, waiting: bool| -> AgentJob {
+            serde_json::from_value(serde_json::json!({
+                "id": user_id, "channel_id": 4, "thread_root": null, "user_id": user_id, "asker_id": 1,
+                "started_at": 0, "step": "", "waiting": waiting,
+            }))
+            .unwrap()
+        };
+        let (me, bo, cy, agent, other_agent, drafting_agent) = (1, 2, 3, 7, 8, 9);
+        let activities = [doing(bo, None), doing(me, None), doing(cy, Some(5)), doing(drafting_agent, None)];
+        let jobs = [job(agent, false), job(other_agent, true), job(drafting_agent, false), job(bo, false)];
+        let drafts = [draft(drafting_agent)];
+        // Bo writing, the agent working: each once; one's own, a thread's, an agent waiting its turn and one whose
+        // draft shows already, not.
+        assert_eq!(answering(&drafts, &activities, &jobs, 4, None, me), vec![bo, agent]);
+        assert_eq!(answering(&drafts, &activities, &jobs, 4, Some(5), me), vec![cy]);
+        assert!(answering(&drafts, &activities, &jobs, 6, None, me).is_empty());
     }
 
     #[test]
