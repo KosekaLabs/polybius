@@ -594,16 +594,20 @@ pub fn sheet_view(
                     })
                 }
             }
-            // The handle and the search float at the top, over a blur that the folders pass under (styles.css).
-            div(class="folders-blur", data-blur="to top", aria-hidden="true")
+            // The handle floats at the top, and the search at the foot, each over a blur that the folders pass under
+            // (styles.css).
+            div(class="folders-blur upper", data-blur="to top", aria-hidden="true")
+            div(class="folders-top", data-size-var="--folders-top") {
+                button(r#type="button", class="folders-handle", aria-label=tr("Back to the notes"), on:click=move |_| down()) {
+                    span {}
+                }
+            }
+            div(class="folders-blur lower", data-blur="to bottom", aria-hidden="true")
             div(
-                class="folders-top pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                data-size-var="--folders-top",
+                class="folders-foot pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                data-size-var="--folders-foot",
             ) {
                 div(class="mx-auto w-full max-w-[60rem]") {
-                    button(r#type="button", class="folders-handle", aria-label=tr("Back to the notes"), on:click=move |_| down()) {
-                        span {}
-                    }
                     div(class="folders-bar") {
                         label(class="folders-search") {
                             (icon("magnifier", "h-5 w-5 flex-none text-muted"))
