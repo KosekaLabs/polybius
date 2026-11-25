@@ -923,9 +923,10 @@
 	/* Twice as deep as the text reaches past the box's edge inside it. */
 	height: calc(2 * var(--pbx-fade-depth, var(--pbx-scroll-blur)));
 	pointer-events: none;
-	/* Its echo fades out as it goes, eased, to nothing at its far end (where its most blurred copy's spread is gone too). */
-	--pbx-melt: #000 0%, rgb(0 0 0 / 0.92) 14%, rgb(0 0 0 / 0.72) 32%, rgb(0 0 0 / 0.46) 52%, rgb(0 0 0 / 0.22) 72%,
-		rgb(0 0 0 / 0.07) 88%, transparent 100%;
+	/* Its echo fades out as it goes, eased in and out, to nothing at its far end (where its most blurred copy's spread is
+	   gone too): hardly at all near the box, so nothing starts at its edge. */
+	--pbx-melt: #000 0%, rgb(0 0 0 / 0.98) 12%, rgb(0 0 0 / 0.92) 24%, rgb(0 0 0 / 0.8) 36%, rgb(0 0 0 / 0.62) 48%,
+		rgb(0 0 0 / 0.42) 60%, rgb(0 0 0 / 0.24) 72%, rgb(0 0 0 / 0.1) 84%, rgb(0 0 0 / 0.03) 93%, transparent 100%;
 }
 
 .pbx:not([data-overflows]) .pbx-band {

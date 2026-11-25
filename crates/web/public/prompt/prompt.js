@@ -1256,14 +1256,26 @@ function setPrefixed(node, property, value) {
 	node.style.setProperty(property, value)
 }
 
-// The steps of blur of a band, as shares of the glass's full blur: the first sharp, as the text is at the edge.
-const ECHO_STEPS = [0, 0.15, 0.35, 0.62, 1]
+// The steps of blur of a band, as shares of the glass's full blur: the first sharp, as the text is at the edge, and
+// finer ones near it, where the eye sees a step most.
+const ECHO_STEPS = [0, 0.03, 0.09, 0.2, 0.36, 0.58, 0.8, 1]
+// The blur grows slowly from the edge, then faster (its share of the full blur is the distance's share to this power),
+// over a ramp this many times the plain one (the glass's full blur over the tight slope), so it starts all but unseen.
+const ECHO_EASE = 1.8
+const ECHO_STRETCH = 1.6
+
+// How far from the edge the blur reaches its full strength, in px.
+function echoRamp(style) {
+	const cap = cssNumber(style, "--blur-radius", 8)
+	const slope = Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
+	return (cap / slope) * ECHO_STRETCH
+}
 
 // Where each step of a band shows, in px from the box's edge (`direction`: away from the box), the text going on
-// `reach` px past it: the blur grows by `slope` px a px from the edge up to `cap`, each step shown whole where the blur
-// is its own, and crossing into the next on the way to the next's. The last stays on to the band's end, past the text's.
-function echoPlan(reach, cap, slope) {
-	const at = ECHO_STEPS.map((share) => Math.min((share * cap) / slope, reach))
+// `reach` px past it: the blur grows along the eased ramp up to `cap`, each step shown whole where the blur is its own,
+// and crossing into the next on the way to the next's. The last stays on to the band's end, past the text's.
+function echoPlan(reach, cap, ramp) {
+	const at = ECHO_STEPS.map((share) => Math.min(ramp * share ** (1 / ECHO_EASE), reach))
 	const px = (value) => `${value.toFixed(2)}px`
 	return ECHO_STEPS.map((share, index) => {
 		const before = at[index - 1]
@@ -1294,8 +1306,7 @@ function paintEcho(state, reach, style) {
 	if (reach === state.reach) return
 	state.reach = reach
 	const cap = cssNumber(style, "--blur-radius", 8)
-	const slope = Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
-	echoPlan(reach, cap, slope).forEach((part, index) => {
+	echoPlan(reach, cap, echoRamp(style)).forEach((part, index) => {
 		const {step, pane} = state.steps[index]
 		pane.style.filter = part.radius > 0 ? `blur(${part.radius.toFixed(2)}px)` : ""
 		setPrefixed(step, "mask-image", `linear-gradient(${state.direction}, ${part.stops})`)
@@ -2700,7 +2711,7 @@ function mount(host, options) {
 		const style = getComputedStyle(root)
 		// How far the text goes on past the box's edges: two lines, and never less than the blur needs to grow to its
 		// full strength. Its echo in the bands goes on twice as far, melting into the conversation (prompt.css).
-		const full = cssNumber(style, "--blur-radius", 8) / Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
+		const full = echoRamp(style)
 		const line = parseFloat(getComputedStyle(editor).lineHeight) || 24
 		depthPx = Math.max(Math.round(line * 2), Math.ceil(full) + 4)
 		const depth = `${depthPx}px`
