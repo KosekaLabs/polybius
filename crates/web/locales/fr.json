@@ -2268,5 +2268,17 @@
 	"Make or edit folders": "Créer ou modifier des dossiers",
 	"Back to the notes": "Retour aux notes",
 	"No folder by that name": "Aucun dossier de ce nom",
-	"All the folders": "Tous les dossiers"
+	"All the folders": "Tous les dossiers",
+	"Colour": "Couleur",
+	"The folder's colour": "La couleur du dossier",
+	"Pink": "Rose",
+	"Red": "Rouge",
+	"Peach": "Pêche",
+	"Yellow": "Jaune",
+	"Sand": "Sable",
+	"Green": "Vert",
+	"Teal": "Turquoise",
+	"Blue": "Bleu",
+	"Lavender": "Lavande",
+	"Grey": "Gris"
 }

@@ -27,7 +27,24 @@ pub struct Folders {
     pub names: Vec<String>,
     /// Each note's folder, by the note's id.
     pub of: BTreeMap<Id, String>,
+    /// The colour chosen for a folder (a key of `COLORS`), by its name; a folder with none has one from its name.
+    #[serde(default)]
+    pub colors: BTreeMap<String, String>,
 }
+
+/// The colours a folder may be given: a key (kept), the name shown in its menu, and the colour (r g b).
+pub const COLORS: [(&str, &str, &str); 10] = [
+    ("pink", "Pink", "236 186 214"),
+    ("red", "Red", "238 170 166"),
+    ("peach", "Peach", "240 196 168"),
+    ("yellow", "Yellow", "238 220 150"),
+    ("sand", "Sand", "226 210 170"),
+    ("green", "Green", "178 208 180"),
+    ("teal", "Teal", "164 212 208"),
+    ("blue", "Blue", "170 200 236"),
+    ("lavender", "Lavender", "200 186 236"),
+    ("grey", "Grey", "196 198 206"),
+];
 
 impl Folders {
     /// The folder a note is in, if any.
@@ -53,6 +70,9 @@ impl Folders {
         }
         let Some(at) = self.names.iter().position(|n| n == from) else { return false };
         self.names[at] = to.to_owned();
+        if let Some(color) = self.colors.remove(from) {
+            self.colors.insert(to.to_owned(), color);
+        }
         for folder in self.of.values_mut() {
             if folder == from {
                 *folder = to.to_owned();
@@ -65,6 +85,20 @@ impl Folders {
     pub fn delete(&mut self, name: &str) {
         self.names.retain(|n| n != name);
         self.of.retain(|_, folder| folder != name);
+        self.colors.remove(name);
+    }
+
+    /// Gives a folder one of the `COLORS` (by its key).
+    pub fn paint(&mut self, name: &str, color: &str) {
+        if self.names.iter().any(|n| n == name) && COLORS.iter().any(|(key, ..)| *key == color) {
+            self.colors.insert(name.to_owned(), color.to_owned());
+        }
+    }
+
+    /// A folder's colour (r g b): the one chosen for it, else one from its name; Quick notes' (`None`), a grey.
+    pub fn tint(&self, name: Option<&str>) -> &'static str {
+        let chosen = name.and_then(|n| self.colors.get(n)).and_then(|c| COLORS.iter().find(|(key, ..)| key == c));
+        chosen.map_or_else(|| tint(name), |(.., rgb)| *rgb)
     }
 
     /// Puts a note in a folder, or in none (a quick note).
@@ -117,8 +151,12 @@ pub fn put_kept(store: Store, note: Id, folder: Option<&str>, shown: Option<Sign
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Rename,
+    Color,
     Delete,
 }
+
+/// A folder held, whose colour is being chosen: its name, and the element its menu stands by.
+type Coloring = Signal<Option<(String, web_sys::Element)>>;
 
 /// The name being written: a new folder's, or a folder's new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,23 +247,51 @@ fn name_field(value: String, done: impl Fn(Option<String>) + Clone + 'static) ->
     }
 }
 
-/// A folder's menu (rename, delete), from the folder held or right-clicked.
+/// A folder's menu (rename, colour, delete), from the folder held or right-clicked.
 fn folder_actions(
     anchor: web_sys::Element,
     name: String,
     naming: Signal<Option<Naming>>,
     menu: Signal<Option<(String, web_sys::Element)>>,
+    coloring: Coloring,
     delete: impl Fn(&str) + 'static,
 ) -> View {
     let choices = vec![
         Choice::new(Action::Rename, tr("Rename")).with_icon("pen"),
+        Choice::new(Action::Color, tr("Colour")).with_icon("palette"),
         Choice::new(Action::Delete, tr("Delete the folder")).with_icon("trash-bin-minimalistic"),
     ];
+    let held = anchor.clone();
     let pick = move |action| match action {
         Action::Rename => naming.set(Some(Naming::Rename(name.clone()))),
+        Action::Color => coloring.set(Some((name.clone(), held.clone()))),
         Action::Delete => delete(&name),
     };
     crate::menu::anchored(anchor, tr("The folder's actions"), choices, 0, pick, move || menu.set(None))
+}
+
+/// The colours a folder may be given, each with its swatch, the folder's own checked; one picked is kept.
+fn color_menu(store: Store, folders: Signal<Folders>, coloring: Coloring) -> View {
+    let Some((name, anchor)) = coloring.get_clone() else { return view! {} };
+    untrack(|| {
+        let tint = folders.with_untracked(|f| f.tint(Some(&name)));
+        let lit = COLORS.iter().position(|(.., rgb)| *rgb == tint).unwrap_or(0);
+        let choices = COLORS
+            .iter()
+            .enumerate()
+            .map(|(i, (key, label, rgb))| {
+                let choice = Choice::new(*key, tr(label)).with_swatch(rgb);
+                if i == lit { choice.with_icon("check") } else { choice }
+            })
+            .collect();
+        let pick = move |key: &'static str| {
+            let mut next = folders.get_clone_untracked();
+            next.paint(&name, key);
+            write(store, &next);
+            folders.set(next);
+        };
+        crate::menu::anchored(anchor, tr("The folder's colour"), choices, lit, pick, move || coloring.set(None))
+    })
 }
 
 // ====================================================================================================================
@@ -395,7 +461,10 @@ pub fn sheet_view(
     let card = move |card: Card| {
         let name = card.name.clone();
         let label = name.clone().unwrap_or_else(|| tr("Quick notes").to_owned());
-        let style = format!("--tint: {}", tint(name.as_deref()));
+        let style = {
+            let name = name.clone();
+            move || format!("--tint: {}", folders.with(|f| f.tint(name.as_deref())))
+        };
         let papers: Vec<View> = card
             .peeks
             .iter()
@@ -550,10 +619,12 @@ pub fn sheet_view(
         }),
         None => view! {},
     };
+    let coloring: Coloring = create_signal(None);
     let actions = move || match menu.get_clone() {
-        Some((name, anchor)) => untrack(|| folder_actions(anchor, name, naming, menu, delete)),
+        Some((name, anchor)) => untrack(|| folder_actions(anchor, name, naming, menu, coloring, delete)),
         None => view! {},
     };
+    let colors = move || color_menu(store, folders, coloring);
     let on_key = move |e: web_sys::KeyboardEvent| {
         if e.key() == "Escape" && naming.with_untracked(Option::is_none) {
             e.prevent_default();
@@ -645,6 +716,7 @@ pub fn sheet_view(
         }
         (more_menu)
         (actions)
+        (colors)
     }
 }
 
@@ -766,12 +838,14 @@ pub fn strip(store: Store, folders: Signal<Folders>, shown: Signal<Option<String
         views.extend(names.into_iter().map(|n| tab(Some(n))));
         View::from(views)
     };
+    let coloring: Coloring = create_signal(None);
     let actions = move || match menu.get_clone() {
-        Some((name, anchor)) => {
-            untrack(|| folder_actions(anchor, name, naming, menu, move |name| delete_asked(store, folders, shown, name)))
-        }
+        Some((name, anchor)) => untrack(|| {
+            folder_actions(anchor, name, naming, menu, coloring, move |name| delete_asked(store, folders, shown, name))
+        }),
         None => view! {},
     };
+    let colors = move || color_menu(store, folders, coloring);
     view! {
         div(
             class=move || {
@@ -797,6 +871,7 @@ pub fn strip(store: Store, folders: Signal<Folders>, shown: Signal<Option<String
             span(class="note-folders-fog right", aria-hidden="true") { span {} span {} }
         }
         (actions)
+        (colors)
     }
 }
 
@@ -824,5 +899,28 @@ mod tests {
         f.put(9, Some("Idées"));
         f.put(9, None);
         assert_eq!(f.folder_of(9), None);
+    }
+
+    #[test]
+    fn a_folder_keeps_the_colour_given_it_through_a_rename_and_loses_it_deleted() {
+        let mut f = Folders::default();
+        assert!(f.make("Polybius"));
+        let own = f.tint(Some("Polybius"));
+        f.paint("Polybius", "teal");
+        assert_eq!(f.tint(Some("Polybius")), "164 212 208");
+        f.paint("Polybius", "no such colour");
+        f.paint("Nowhere", "red");
+        assert_eq!(f.tint(Some("Polybius")), "164 212 208");
+        assert!(!f.colors.contains_key("Nowhere"));
+        assert!(f.rename("Polybius", "Qualia"));
+        assert_eq!(f.tint(Some("Qualia")), "164 212 208");
+        f.delete("Qualia");
+        assert!(f.colors.is_empty());
+        assert!(f.make("Polybius"));
+        assert_eq!(f.tint(Some("Polybius")), own, "made again, it has its own colour back");
+        assert!(COLORS.len() >= 8);
+        // (What a device kept before colours were chosen still reads.)
+        let old: Folders = serde_json::from_str(r#"{"names":["A"],"of":{}}"#).unwrap();
+        assert!(old.colors.is_empty());
     }
 }
