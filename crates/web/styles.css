@@ -7663,6 +7663,76 @@
 			opacity 0.16s var(--ease-out);
 	}
 
+	/* A party's dots, in an arc at its picture's left, clear of the ring (rail.rs, `Dots`): one, two or three in the
+	   accent for as many messages new from them (three: three or more); the three blinking, as an agent's thinking does,
+	   while they write to one. Drawn by the picture, at its size under the finger, so they go with it through the wave:
+	   at rest (scale 0.4), dots of about 2.6px, 2.5px clear of the ring. */
+	.rail-dots {
+		position: absolute;
+		inset: 0;
+		pointer-events: none;
+	}
+
+	.rail-dots > i {
+		--at: 0deg;
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		width: 6.5px;
+		height: 6.5px;
+		margin: -3.25px 0 0 -3.25px;
+		border-radius: 9999px;
+		background: rgb(var(--accent));
+		opacity: 0;
+		transform: rotate(var(--at)) translateX(-32px) scale(0.4);
+		transition:
+			opacity 0.3s var(--ease-out),
+			transform 0.42s var(--ease-out);
+	}
+
+	.rail-dots > :nth-child(1) {
+		--at: 30deg;
+	}
+
+	.rail-dots > :nth-child(3) {
+		--at: -30deg;
+	}
+
+	.rail-dots.n1 > :nth-child(2),
+	.rail-dots.n2 > :nth-child(-n + 2),
+	.rail-dots.n3 > *,
+	.rail-dots.writing > * {
+		opacity: 1;
+		transform: rotate(var(--at)) translateX(-32px);
+	}
+
+	.rail-dots.n2 > :nth-child(1) {
+		--at: 15deg;
+	}
+
+	.rail-dots.n2 > :nth-child(2) {
+		--at: -15deg;
+	}
+
+	.rail-dots.writing > * {
+		background: linear-gradient(135deg, var(--pulse-a), var(--pulse-b));
+		animation: blink 1.2s ease-in-out infinite;
+	}
+
+	.rail-dots.writing > :nth-child(2) {
+		animation-delay: 0.2s;
+	}
+
+	.rail-dots.writing > :nth-child(3) {
+		animation-delay: 0.4s;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.rail-dots.writing > * {
+			animation: none;
+		}
+	}
+
 	/* The ⋮ above the column, out of its rows (a wider place for a finger than it shows). */
 	.rail-more {
 		position: absolute;
