@@ -942,6 +942,11 @@ async fn start_with(
         None => resident::spawn(at, asker.id, command, harness.protocol(true), events, limits),
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
+    // (Its harness runs under the supervisor that drains it, when this program is in its container: see `drain`.)
+    if tools.is_some() || desk.is_some() {
+        let shown = view.home().join("tmp").join(crate::drain::FOLDER);
+        resident::supervised(at, shown, state.layout.agent_tmp().join(crate::drain::FOLDER));
+    }
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
     let task = Task {
@@ -1321,10 +1326,14 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
 /// workspace took its sessions back after a restart (their folders of sockets may be shared), before any other starts.
 /// Answers how many it ended.
 pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
-    let keep = resident::keepers();
+    let mut keep = resident::keepers();
     let mut folders = Vec::new();
     for agent in crate::agents::all(state).await {
-        let sockets = crate::agents::state_for(state, agent.id).await.layout.request_sockets();
+        let own = crate::agents::state_for(state, agent.id).await;
+        // (And those holding sessions drained as they rolled over, whose commands still run: see `drain`.)
+        let drains = own.layout.agent_tmp().join(crate::drain::FOLDER);
+        keep.extend(crate::drain::under_way(&drains, crate::db::now()).iter().filter_map(|d| d.keeper));
+        let sockets = own.layout.request_sockets();
         if !folders.contains(&sockets) {
             folders.push(sockets);
         }
@@ -1457,6 +1466,9 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
         .await
         .map_err(|e| format!("its keeper could not be reached: {e}"))?;
     crate::subagents::restore(at, &record.subagents);
+    if let Some((shown, host)) = record.supervised.clone() {
+        resident::supervised(at, shown, host);
+    }
     // Its context is measured anew from its next request (see `rollover`).
     if let Some(session) = crate::jobs::session(&state.db, at.place, me.id).await {
         crate::rollover::begin(state, at, &session.id, agent.backend.chosen().0).await;
@@ -1663,6 +1675,10 @@ impl Task {
                     break;
                 }
                 Wake::Happened(Some(Happening::Closed { why })) => {
+                    // Drained as it rolled over: what it left running goes on, and its next session is told of it.
+                    if let Some(drained) = resident::take_drained(self.at) {
+                        self.drained(drained).await;
+                    }
                     if began {
                         self.closed(why, stopped.take()).await;
                     }
@@ -1749,7 +1765,11 @@ impl Task {
         }
         // (Not while a job it started still runs: its container shows them, and removing them would pull its folder
         // from under it. The next session here takes them up as they are, and the last to close removes them.)
-        let job_runs = crate::agent_jobs::runs_from(self.at.agent, self.at.place);
+        let drains = self.state.layout.agent_tmp().join(crate::drain::FOLDER);
+        let drained = crate::drain::under_way(&drains, crate::db::now())
+            .iter()
+            .any(|d| (d.channel, d.thread) == (self.at.place.0, self.at.place.1));
+        let job_runs = crate::agent_jobs::runs_from(self.at.agent, self.at.place) || drained;
         if job_runs && !self.kept {
             tracing::info!("The agent's own copies in channel {} stay: a job of its still runs there", self.at.place.0);
         }
@@ -1870,7 +1890,64 @@ impl Task {
                 crate::rollover::Rolling::Asked { go_on } => go_on,
                 crate::rollover::Rolling::Forced | crate::rollover::Rolling::Idle => false,
             }),
+            supervised: resident::drains_to(self.at),
         })
+    }
+
+    /// The session was drained as it rolled over (see `drain`): its commands left running go on, noted in their folder
+    /// (so the server back from a restart keeps their keeper), each watched for its end, which tells the place's session
+    /// then; and its next session is told of them first.
+    async fn drained(&self, drained: resident::Drained) {
+        let asker = self.handle.asker();
+        let hours = resident::DRAIN_HOURS;
+        let ends_at = crate::db::now() + (hours * 3_600_000.0) as i64;
+        let noted = crate::drain::Noted {
+            channel: self.at.place.0,
+            thread: self.at.place.1,
+            keeper: drained.keeper,
+            ends_at,
+            commands: drained.commands.iter().map(|c| (c.id.clone(), c.description.clone())).collect(),
+            since: crate::db::now(),
+        };
+        crate::drain::note(&drained.host, &noted);
+        let root = self.state.layout.agent_home();
+        let mut listed = Vec::new();
+        for command in &drained.commands {
+            let output = drained.shown.join(format!("{}.output", command.id));
+            let mark = format!("{}.ended", command.id);
+            let what = if command.description.trim().is_empty() { command.id.clone() } else { command.description.clone() };
+            let note = format!(
+                "the background command “{what}” your session before its rollover left running went on through it, and has \
+                 now ended. How it ended (its exit code) is in {}, its whole output in {}.",
+                drained.shown.join(&mark).display(),
+                output.display()
+            );
+            let set = crate::agent_jobs::watch_for(
+                &self.state,
+                self.me.id,
+                self.at.place,
+                asker.id,
+                drained.shown.join(&mark),
+                drained.host.join(&mark),
+                root.clone(),
+                note,
+                hours,
+            );
+            if let Err(problem) = set.await {
+                tracing::warn!("The end of a drained command in channel {} will not be told: {problem}", self.at.place.0);
+            }
+            listed.push(format!("- “{what}”: its output will be in {}", output.display()));
+        }
+        tracing::info!("{}'s session in channel {} drained {} command(s)", self.me.username, self.at.place.0, listed.len());
+        crate::rollover::carried(
+            self.at,
+            format!(
+                "Your session before this one rolled over while background commands it started still ran. They were not \
+                 stopped: they go on, and you are told as each ends (a watch for each, which `watches` lists). Don't start \
+                 them again (a head can stop one in Settings → Agents → What runs).\n{}",
+                listed.join("\n")
+            ),
+        );
     }
 
     /// Keeps what a server back from a restart needs to take it again, if its keeper holds it (see `kept`).
