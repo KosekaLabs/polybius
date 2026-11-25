@@ -3360,6 +3360,10 @@ function mount(host, options) {
 			if (chip && chip === previewed && (event.pointerType !== "mouse" || partAt(event.target, chip) === "text")) return
 			// (A press in the preview itself: its transcript scrolled, or pressed into to correct it.)
 			if (preview.contains(event.target)) return
+			// (The record button, or the recording's pill, stopping the recording whose transcript shows: its menu stays,
+			// and goes on to show the voice message's transcript once it is made.)
+			if (previewed && isRecording(previewed[FILE]) && (recordButton.contains(event.target) || recording.contains(event.target)))
+				return
 			// (A key of Polybius's keyboard, typing into the transcript.)
 			if (event.target.closest?.(".pkb") && preview.contains(document.activeElement)) return
 			hidePreview()
@@ -3418,7 +3422,14 @@ function mount(host, options) {
 	})
 
 	listen(editor, "scroll", () => {
-		hidePreview()
+		// (A preview follows its chip while the chip stays in sight in the box, as its text moves under a change of
+		// size, a chip drawn again; scrolled out of sight, it goes.)
+		if (previewed) {
+			const box = root.getBoundingClientRect()
+			const chip = previewed.getBoundingClientRect()
+			if (chip.bottom > box.top && chip.top < box.bottom) placePreview()
+			else hidePreview()
+		}
 		scheduleCaret(false)
 		if (root.hasAttribute("data-overflows")) placeEcho()
 	})
@@ -3647,6 +3658,8 @@ function mount(host, options) {
 			// (What was heard as it recorded shows in its menu until its transcript is made.)
 			if (typeof heard === "string" && heard && !file.transcript) file.heard = heard
 			for (const chip of editor.querySelectorAll(".pbx-chip")) if (chip[FILE] === file) drawChip(chip, file)
+			// (Its menu, if it shows, is the voice message's now.)
+			if (previewed && previewed[FILE] === file) showPreview(previewed)
 			refresh()
 			emit()
 			spaceAfter(file)

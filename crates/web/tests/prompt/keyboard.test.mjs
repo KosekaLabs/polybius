@@ -1068,14 +1068,20 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 		assert.deepEqual(fingerDown(conversation, 200, 796), [true, true, true], "under")
 		// Above its top, the page is the page's.
 		assert.deepEqual(fingerDown(conversation, 200, 470), [false, false, false], "above")
-		// The sidebar over the keyboard: its settings' button takes the tap wherever it lies, on the band or the keys.
+		// The sidebar over the keyboard: its settings' button takes the tap wherever it lies, on the band or the keys
+		// (its press takes no focus from the box: the browser's `mousedown` is refused, its click is not).
 		fakeDocument.elementFromPoint = () => settings
 		for (const [x, y] of [[40, 760], [4, 600], [200, 796], [200, 500]]) {
-			assert.deepEqual(fingerDown(settings, x, y), [false, false, false], `the settings at ${x},${y}`)
+			assert.deepEqual(fingerDown(settings, x, y), [false, true, false], `the settings at ${x},${y}`)
 			fakeDocument.dispatch("pointerdown", {target: settings, clientX: x, clientY: y})
 			fakeDocument.dispatch("pointerup", {target: settings, clientX: x, clientY: y})
 		}
 		assert.equal(blurred.length, 0, "a button tapped is the button's: the keyboard is not put away for it")
+		// Nor is it for a tap on what is no control (a message's text): only its bar puts it away.
+		fakeDocument.elementFromPoint = () => conversation
+		fakeDocument.dispatch("pointerdown", {target: conversation, clientX: 200, clientY: 300})
+		fakeDocument.dispatch("pointerup", {target: conversation, clientX: 200, clientY: 300})
+		assert.equal(blurred.length, 0, "a tap on a message's text leaves the keyboard up")
 		// A dialog or a menu over the keyboard: the same.
 		const dialog = new FakeElement("div")
 		fakeDocument.body.append(dialog)
@@ -1086,7 +1092,7 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 		const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
 		panel.dispatch("pointerdown", {target: bar, pointerId: 90, clientX: 100, clientY: 500})
 		panel.dispatch("pointermove", {target: panel, pointerId: 90, clientX: 100, clientY: 540})
-		assert.deepEqual(fingerDown(settings, 40, 760), [false, false, false], "while dragged")
+		assert.deepEqual(fingerDown(settings, 40, 760), [false, true, false], "while dragged")
 		panel.dispatch("pointerup", {target: panel, pointerId: 90, clientX: 100, clientY: 540})
 		flush()
 	} finally {

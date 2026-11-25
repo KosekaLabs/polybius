@@ -731,8 +731,19 @@ async function steps(page) {
 		await page.until(`!!document.querySelector(".pbx-chip, .pbx-rec:not([hidden])")`, "the recording to start")
 		await sleep(1500)
 		page.healthy()
+		// Its transcript's menu, opened while it records (nothing heard yet), stays open as it stops and is uploaded,
+		// and shows its transcript once it is made, without being opened again.
+		await page.click(".pbx-rec-chip .pbx-voice-text")
+		await page.until(`!!document.querySelector(".pbx-preview .voice-said-text")`, "the recording's transcript menu")
 		await page.click(".pbx-rec:not([hidden]), .pbx-record")
 		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message in the box")
+		await page.until(
+			`document.querySelector(".pbx-preview:not([hidden]) .voice-said-text")?.textContent === ${JSON.stringify(HEARD)}`,
+			"the transcript in the menu left open",
+			30_000
+		)
+		await page.click(".pbx-editor .pbx-chip[data-voice] .pbx-voice-text")
+		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "its menu closed")
 	})
 
 	await test(page, "the voice message's transcript is corrected in the box, before it is sent", async () => {
