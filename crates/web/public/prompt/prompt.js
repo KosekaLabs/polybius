@@ -3402,8 +3402,9 @@ function mount(host, options) {
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || (event.relatedTarget && chip.contains(event.relatedTarget))) return
 		clearTimeout(previewTimer)
-		// (A voice message's transcript, a menu, stays until a press elsewhere.)
-		if (previewed === chip && !isVoice(chip[FILE])) hidePreview()
+		// (A voice message's transcript, a menu, stays until a press elsewhere; so does a recording's, the mouse going
+		// to the record button to stop it.)
+		if (previewed === chip && !isVoice(chip[FILE]) && !isRecording(chip[FILE])) hidePreview()
 	})
 
 	listen(editor, "focus", () => {
