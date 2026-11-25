@@ -32,6 +32,7 @@ mod devices;
 mod due;
 mod downloads;
 mod drafts;
+mod drain;
 mod edits;
 mod ended;
 mod error;
@@ -744,6 +745,9 @@ fn main() -> Result<()> {
         Some("tool-time") => return whereabouts::tool_time(),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
         Some("session-keeper") => return keeper::main(args.get(1)),
+        // What runs a resident session's harness in its container, and keeps its background commands going through a
+        // rollover (see `drain`).
+        Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
         // One voice message transcribed on the graphics card, in a process of its own (see `transcribe`).
         Some("whisper-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}
