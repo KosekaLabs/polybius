@@ -3771,7 +3771,19 @@ function mount(host, options) {
 		edit(offset, offset, spaced ? insert : `${insert} `, [recordingFile], "file", {start: at, end: at + 1, backward: false})
 		// (On a computer, however it started, the record key from anywhere included: picked in a box with focus.)
 		if (!focused() && (lastPointer === "mouse" || !isTouch()) && !disabled) editor.focus({preventScroll: true})
-		if (focused()) writeSelection(remembered)
+		// (Picked where its chip is now: what the host did as it changed may have moved it.)
+		const index = model.files.indexOf(recordingFile)
+		if (index >= 0) {
+			let chipAt = -1
+			for (let i = 0, seen = -1; i < model.text.length; i++) {
+				if (model.text[i] === OBJECT && ++seen === index) {
+					chipAt = i
+					break
+				}
+			}
+			if (chipAt >= 0) remembered = {start: chipAt, end: chipAt + 1, backward: false}
+		}
+		if (focused() && remembered) writeSelection(remembered)
 		refresh()
 	}
 
