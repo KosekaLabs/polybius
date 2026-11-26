@@ -580,6 +580,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "logs" => logs(state, caller, arguments).await,
         "log" => log(state, caller, arguments).await,
         "archive" => archive(state, caller, arguments).await,
+        "release" => release(state, caller, arguments).await,
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
@@ -1052,6 +1053,42 @@ async fn archive(state: &AppState, caller: &Caller, args: &Value) -> Result<Valu
     }
     let kept = crate::folders::archive_path(state, &channel, &repo, path, &agent, Some(&asker)).await.map_err(failed)?;
     Ok(json!({ "archived": path.trim().trim_matches('/'), "channel": format!("#{}", channel.name), "kept": kept.to_string_lossy() }))
+}
+
+/// `release`: cuts a release of a channel's repository by its versioning scheme (see `versioning`), for someone who may
+/// change that channel.
+async fn release(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
+    let agent = as_now(state, &caller.agent).await?;
+    let asker = as_now(state, &caller.asker).await?;
+    let Some(place) = args["channel"].as_str().map(str::trim).filter(|c| !c.is_empty()) else {
+        return Err("Say whose repository (`channel`, `#name`).".into());
+    };
+    let channel = match target(state, place).await? {
+        Target::Channel(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => channel,
+        _ => return Err("Only a channel's repository has versions (`#name`).".into()),
+    };
+    if !crate::access::may_change_channel(&asker, &channel) {
+        let (name, channel) = (&asker.display_name, &channel.name);
+        return Err(format!("{name} may not change #{channel}, so you cannot release it for them."));
+    }
+    let step = crate::versioning::Step::parse(
+        args["action"].as_str().unwrap_or_default(),
+        args["name"].as_str(),
+        args["number"].as_u64(),
+        args["branch"].as_str(),
+    )?;
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+    state.git.available().map_err(failed)?;
+    let repo = state.git.path_of(channel.id);
+    if !repo.exists() {
+        return Err(format!("#{} has no repository yet.", channel.name));
+    }
+    let released =
+        crate::versioning::release(state, &channel, &repo, step, dry_run, &agent, Some(&asker)).await.map_err(failed)?;
+    let mut answer = serde_json::to_value(&released).map_err(|e| e.to_string())?;
+    answer["channel"] = json!(format!("#{}", channel.name));
+    answer["versioning"] = json!(crate::versioning::scheme_name(channel.versioning));
+    Ok(answer)
 }
 
 /// Which version of Polybius runs: with what is not in it yet and how updates go, for an agent that may update or
@@ -1728,6 +1765,30 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "release",
+            "description": "Cuts a release of a channel's repository by the versioning its channel follows, for \
+                someone who may change that channel; never write a version or a version tag by hand. Phased \
+                Versioning (the default): `generation` cuts the next version branch (v1, v2…) from the main branch; \
+                `phase` with a `name` tags a version branch's last commit vN-name.0 (the name's first letter follows \
+                the last phase's: a first, after z a again); `revision` tags it vN-phase.i+1. Semantic Versioning: \
+                `major`, `minor`, `patch` tag the main branch's last commit vX.Y.Z. Before tagging, it sets the \
+                version in the root Cargo.toml (and Cargo.lock) and in the files .oyo.toml lists (`version-files`), \
+                in a commit on that branch. Merge what the release holds onto the branch first; `dry_run` says what \
+                it would make, making nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "The channel, `#name`." },
+                    "action": { "type": "string", "enum": ["generation", "phase", "revision", "major", "minor", "patch"] },
+                    "name": { "type": "string", "description": "The new phase's name (`phase`): lowercase letters." },
+                    "number": { "type": "integer", "description": "The generation's number (`generation`), if not the next." },
+                    "branch": { "type": "string", "description": "The version branch (`phase`, `revision`): its latest if not given." },
+                    "dry_run": { "type": "boolean", "description": "true: only say what it would make." },
+                },
+                "required": ["channel", "action"],
+            },
+        },
+        {
             "name": "seen",
             "description": "Who has read a message, in a conversation you may read (as with `read`): each of its parties \
                 whose read mark there is at or past it, with when their mark last moved, and those who have not read it \
@@ -2289,6 +2350,7 @@ pub(crate) mod tests {
                 "logs",
                 "log",
                 "archive",
+                "release",
                 "seen",
                 "downloads",
                 "presence",
@@ -2333,12 +2395,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[50..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[51..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[53..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[54..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();

@@ -7,7 +7,8 @@
 //! + (`parties.rs`).
 
 use polybius_protocol::{
-    AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, Role, access::Act, channel_display_name,
+    AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, Role, Versioning, access::Act,
+    channel_display_name,
 };
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
@@ -19,7 +20,7 @@ use crate::{
     parties::{face, role_tag_in, role_tag_of},
     settings::{picked_file, square_picture},
     store::{Dialog, Pane, Store},
-    ui::{channel_badge, channel_face, dialog, icon, with_code},
+    ui::{Segment, channel_badge, channel_face, dialog, icon, segmented, with_code},
 };
 
 /// Someone to choose (to invite, to talk with): a pill with their picture, names and role.
@@ -142,6 +143,22 @@ fn identity_fields(
     }
 }
 
+/// How a channel's repository is versioned: Phased Versioning (the default) or Semantic Versioning.
+fn versioning_field(chosen: impl Fn() -> Option<Versioning> + 'static, pick: impl Fn(Versioning) + 'static) -> View {
+    let segments = vec![
+        Segment::new(Versioning::Phased, tr("Phased Versioning")),
+        Segment::new(Versioning::Semantic, tr("Semantic Versioning")),
+    ];
+    let control = segmented(segments, chosen, pick, "glass-chip", tr("Versioning"));
+    view! {
+        div {
+            span(class="label") { (tr("Versioning")) }
+            (control)
+            p(class="hint") { (tr("How its repository's versions are written: its agents cut releases by these rules (vN-phase.i, or vX.Y.Z).")) }
+        }
+    }
+}
+
 /// Creating a channel.
 fn new_channel(store: Store) -> View {
     let name = create_signal(String::new());
@@ -149,6 +166,7 @@ fn new_channel(store: Store) -> View {
     let chosen_icon = create_signal(Some("linear/chat-round-dots".to_owned()));
     let picking = create_signal(false);
     let invited = create_signal(Vec::<Id>::new());
+    let versioning = create_signal(Versioning::default());
     let busy = create_signal(false);
     let me = store.me_id();
     let others: Vec<View> = store
@@ -183,6 +201,7 @@ fn new_channel(store: Store) -> View {
             topic: topic.get_clone(),
             icon: chosen_icon.get_clone(),
             members: invited.get_clone(),
+            versioning: versioning.get(),
         };
         spawn_local(async move {
             match api::post::<Channel>("/api/channels", &form).await {
@@ -230,6 +249,7 @@ fn new_channel(store: Store) -> View {
                 div(class="space-y-1/5") { (others) }
                 (agent_hint)
             }
+            (versioning_field(move || Some(versioning.get()), move |v| versioning.set(v)))
             div(class="flex justify-end gap-1 pt-1/3") {
                 button(r#type="button", class="btn", on:click=move |_| store.dialog.set(None)) { (tr("Cancel")) }
                 button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || name.with(|n| channel_display_name(n).is_err())) {
@@ -419,6 +439,7 @@ fn channel_settings(store: Store, id: Id) -> View {
             display_name: Some(name.get_clone()),
             topic: Some(topic.get_clone()),
             icon: icon_changed().then(|| chosen_icon.get_clone().unwrap_or_default()),
+            versioning: None,
         };
         spawn_local(async move {
             match api::patch::<Channel>(&format!("/api/channels/{id}"), &form).await {
@@ -504,6 +525,26 @@ fn channel_settings(store: Store, id: Id) -> View {
                 }
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { (tr("Open")) }
             }
+            (if may_manage {
+                versioning_field(
+                    move || store.channel(id).map(|c| c.versioning),
+                    move |v| {
+                        let form = EditChannel { versioning: Some(v), ..EditChannel::default() };
+                        spawn_local(async move {
+                            match api::patch::<Channel>(&format!("/api/channels/{id}"), &form).await {
+                                Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
+                                Err(e) => store.fail(e),
+                            }
+                        });
+                    },
+                )
+            } else {
+                let said = match untrack(|| store.channel(id).map(|c| c.versioning)).unwrap_or_default() {
+                    Versioning::Phased => tr("Its repository follows Phased Versioning."),
+                    Versioning::Semantic => tr("Its repository follows Semantic Versioning."),
+                };
+                view! { p(class="hint") { (said) } }
+            })
             (crate::data_folder::settings_row(store, id))
             (crate::memory::channel_section(store, id))
             (crate::mirror::settings_row(store, id))

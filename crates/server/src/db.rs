@@ -770,6 +770,8 @@ Expired: nobody answered in time.'
     // SVG pictures are shown as pictures (their scripts never run, see `files::SANDBOX`): those sent as files to
     // download until now become pictures too.
     "UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';",
+    // How each channel's repository is versioned: Phased Versioning unless chosen.
+    "ALTER TABLE channels ADD COLUMN versioning TEXT NOT NULL DEFAULT 'phased';",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

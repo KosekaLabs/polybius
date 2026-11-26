@@ -31,6 +31,8 @@ candle-transformers = "0.11.1"
 cookie = "0.18"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
+# The first page of a PDF sent, drawn for its miniature (`files::page`).
+hayro = { version = "0.9.0", features = ["embed-fonts"] }
 hkdf = "0.12.4"
 # Each person's time, in their time zone (its rules bundled, so a server without them still has them).
 jiff = { version = "1.0.1", features = ["tzdb-bundle-always"] }

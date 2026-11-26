@@ -1250,6 +1250,36 @@ pub struct Channel {
     /// one sees it listed, until a head brings it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
+    /// How its repository's versions are written and cut (see `Versioning`).
+    #[serde(default)]
+    pub versioning: Versioning,
+}
+
+/// How a channel's repository is versioned, chosen as the channel is made and changed by those who run it: Polybius
+/// cuts its releases by its rules (its agents' `release` tool).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Versioning {
+    /// Phased Versioning (`vN-phase.i`): version branches `v1`, `v2`… cut from `dev`, phases and revisions tagged on them.
+    #[default]
+    Phased,
+    /// Semantic Versioning (`vX.Y.Z`), tagged on the main branch.
+    Semantic,
+}
+
+impl Versioning {
+    /// As kept in the database.
+    pub fn id(self) -> &'static str {
+        match self {
+            Versioning::Phased => "phased",
+            Versioning::Semantic => "semantic",
+        }
+    }
+
+    /// From the database (anything else: the default).
+    pub fn from_id(id: &str) -> Self {
+        if id == "semantic" { Versioning::Semantic } else { Versioning::Phased }
+    }
 }
 
 impl Channel {
@@ -1292,6 +1322,9 @@ pub struct NewChannel {
     pub icon: Option<String>,
     #[serde(default)]
     pub members: Vec<Id>,
+    /// How its repository is versioned (Phased Versioning unless chosen).
+    #[serde(default)]
+    pub versioning: Versioning,
 }
 
 /// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it; an icon chosen
@@ -1301,6 +1334,8 @@ pub struct EditChannel {
     pub display_name: Option<String>,
     pub topic: Option<String>,
     pub icon: Option<String>,
+    #[serde(default)]
+    pub versioning: Option<Versioning>,
 }
 
 /// What `POST /api/channels/{id}/members` takes: someone invited into the channel.

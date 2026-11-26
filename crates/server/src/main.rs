@@ -93,6 +93,7 @@ mod transcribe;
 mod under_way;
 mod updates;
 mod usage;
+mod versioning;
 mod voice;
 mod wake;
 mod wakeups;
@@ -418,6 +419,7 @@ fn api() -> Router<AppState> {
         .route("/faults/{id}", delete(faults::close))
         .route("/errors", get(faults::day))
         .route("/files/{id}", get(files::serve))
+        .route("/files/{id}/page", get(files::page))
         .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))
         .route("/channels/{id}/tree", get(folders::tree))

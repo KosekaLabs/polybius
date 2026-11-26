@@ -1296,6 +1296,7 @@ mod tests {
             leads: leads.to_vec(),
             picture: None,
             archived_at: None,
+            versioning: Default::default(),
         };
         // (Only the channels the one looking is in are given.)
         let mine =

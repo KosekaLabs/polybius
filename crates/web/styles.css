@@ -3027,6 +3027,81 @@
 		display: none;
 	}
 
+	/* A document (Markdown, `attachments::chip_html`) stands as a picture's miniature does, as a small page: its
+	   beginning, rendered small on the page's paper, fading out at its foot, its type in a corner. */
+	a.file-chip[data-page] {
+		float: left;
+		height: var(--shot, 13em);
+		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
+		padding: 0;
+		border-radius: 0.7em;
+		background-image: none;
+		line-height: normal;
+		vertical-align: bottom;
+	}
+
+	a.file-chip[data-page] .file-chip-face {
+		display: block;
+		width: calc(var(--shot, 13em) * 0.72);
+		height: 100%;
+		margin: 0;
+		border-radius: 0;
+	}
+
+	.file-page {
+		display: block;
+		width: 100%;
+		height: 100%;
+		overflow: hidden;
+		background-color: rgb(var(--bg));
+		-webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
+		mask-image: linear-gradient(to bottom, #000 70%, transparent);
+	}
+
+	.message-body .file-page-text,
+	.file-page-text {
+		display: block;
+		padding: 1.4em 1.6em;
+		color: rgb(var(--text));
+		font-size: calc(var(--shot, 13em) * 0.034);
+		line-height: 1.5;
+		white-space: normal;
+		pointer-events: none;
+		user-select: none;
+	}
+
+	.file-page-text img {
+		max-width: 100%;
+	}
+
+	a.file-chip[data-page] .file-chip-type {
+		position: absolute;
+		right: 0.45em;
+		bottom: 0.35em;
+		padding: 0 0.45em;
+		border-radius: 9999px;
+		background-color: color-mix(in srgb, rgb(var(--muted)) 16%, var(--glass));
+		line-height: 1.6;
+	}
+
+	/* Its preview: the document's beginning, to read, fading out at its foot. */
+	.file-preview:has(> .file-preview-page) {
+		width: min(360px, calc(100vw - var(--space-2)));
+	}
+
+	.file-preview-page {
+		max-height: min(360px, 50vh);
+		overflow: hidden;
+		padding: var(--space-1-2) var(--space);
+		border-radius: calc(min(var(--radius), 20px) - var(--space-1-2));
+		background-color: var(--hover);
+		color: rgb(var(--text));
+		font-size: 0.8125rem;
+		line-height: 1.5;
+		-webkit-mask-image: linear-gradient(to bottom, #000 80%, transparent);
+		mask-image: linear-gradient(to bottom, #000 80%, transparent);
+	}
+
 	/* A document's chip says its name (a file's says its type): in the text's colour, cut short with an ellipsis (its
 	   margins counted, so that a long one stays within its line). */
 	a.doc-chip {

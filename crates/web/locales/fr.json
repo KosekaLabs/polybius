@@ -2308,5 +2308,11 @@
 	"Checks every {minutes} min.": "Vérifie toutes les {minutes} min.",
 	"Installs updates by itself, restarting once no call is under way.": "Installe les mises à jour de lui-même, en redémarrant une fois qu’aucun appel n’est en cours.",
 	"Installs an update only when someone asks, from the server.": "N’installe une mise à jour que si quelqu’un le demande, depuis le serveur.",
-	"Waiting for the calls under way to end": "Attente de la fin des appels en cours"
+	"Waiting for the calls under way to end": "Attente de la fin des appels en cours",
+	"Phased Versioning": "Phased Versioning",
+	"Semantic Versioning": "Semantic Versioning",
+	"Versioning": "Versionnage",
+	"How its repository's versions are written: its agents cut releases by these rules (vN-phase.i, or vX.Y.Z).": "Comment les versions de son dépôt s’écrivent : ses agents publient les versions selon ces règles (vN-phase.i, ou vX.Y.Z).",
+	"Its repository follows Phased Versioning.": "Son dépôt suit Phased Versioning.",
+	"Its repository follows Semantic Versioning.": "Son dépôt suit Semantic Versioning."
 }
