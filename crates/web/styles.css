@@ -3058,6 +3058,40 @@
 		mask-image: linear-gradient(to bottom, #000 70%, transparent);
 	}
 
+	/* A PDF's: its first page, drawn on white paper, whole (no fading foot); its icon under it, shown when it could
+	   not be drawn. */
+	.file-page-pdf {
+		position: relative;
+		display: grid;
+		place-items: center;
+		-webkit-mask-image: none;
+		mask-image: none;
+	}
+
+	.file-page-pdf > img {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		object-position: top;
+		background-color: #fff;
+	}
+
+	.file-page-pdf > .icon {
+		width: 32%;
+		height: auto;
+		aspect-ratio: 1;
+	}
+
+	.file-page-pdf > img[data-failed] {
+		display: none;
+	}
+
+	.file-preview-pdf {
+		background-color: #fff;
+	}
+
 	.message-body .file-page-text,
 	.file-page-text {
 		display: block;

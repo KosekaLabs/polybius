@@ -190,7 +190,7 @@ pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value
     // (Which workspace it is from, so a tap on it opens that one.)
     let mut payload = payload.clone();
     if let Some(fields) = payload.as_object_mut() {
-        fields.insert("workspace".into(), serde_json::Value::String(state.workspace.slug.clone()));
+        fields.insert("workspace".into(), serde_json::Value::String(state.workspace.slug()));
     }
     let plaintext = payload.to_string();
     // The push services want a contact for the server: its address when it has a public one, else a placeholder.

@@ -55,6 +55,8 @@ export function load(file, platform = "Linux x86_64") {
 		URL,
 		matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
 		structuredClone,
+		// (The host's, which a test may stand in for.)
+		fetch: (...args) => globalThis.fetch(...args),
 		console,
 	})
 	vm.runInContext(source, context, {filename: file})

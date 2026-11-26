@@ -855,7 +855,7 @@ mod tests {
             workspaces(&state.accounts).await.unwrap(),
             [WorkspaceRow { id: 1, slug: "atlas".into(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
         );
-        assert_eq!(*state.workspace, crate::workspaces::Here { id: 1, slug: "atlas".into(), id_base: 0 });
+        assert_eq!((state.workspace.id, state.workspace.slug(), state.workspace.id_base), (1, "atlas".to_owned(), 0));
         // A second start makes none again.
         drop(state);
         let state = crate::open_workspace(layout).await.unwrap();

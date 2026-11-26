@@ -30,19 +30,37 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// Which workspace a state is: its number, its slug (fixed), and the first of its own ids.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Which workspace a state is: its number, its slug (which follows its name: see `follow_name`), and the first of its
+/// own ids.
+#[derive(Clone, Debug)]
 pub struct Here {
     pub id: Id,
-    pub slug: String,
+    slug: Arc<std::sync::RwLock<String>>,
     pub id_base: Id,
 }
 
 impl Here {
     pub fn of(row: &WorkspaceRow) -> Self {
-        Here { id: row.id, slug: row.slug.clone(), id_base: row.id_base }
+        Here { id: row.id, slug: Arc::new(std::sync::RwLock::new(row.slug.clone())), id_base: row.id_base }
+    }
+
+    /// Its slug, as its addresses have it now (`/api/w/<slug>/`, `?w=<slug>`).
+    pub fn slug(&self) -> String {
+        self.slug.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn set_slug(&self, slug: &str) {
+        *self.slug.write().unwrap_or_else(std::sync::PoisonError::into_inner) = slug.to_owned();
     }
 }
+
+impl PartialEq for Here {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.slug(), self.id_base) == (other.id, other.slug(), other.id_base)
+    }
+}
+
+impl Eq for Here {}
 
 /// A workspace the installation serves: its state, and its router.
 #[derive(Clone)]
@@ -93,11 +111,11 @@ impl Installation {
 
     /// A workspace served, by its slug.
     pub fn by_slug(&self, slug: &str) -> Option<AppState> {
-        self.served().into_iter().find(|s| s.state.workspace.slug == slug).map(|s| s.state)
+        self.served().into_iter().find(|s| s.state.workspace.slug() == slug).map(|s| s.state)
     }
 
     fn router_of(&self, slug: &str) -> Option<Router> {
-        self.served().into_iter().find(|s| s.state.workspace.slug == slug).map(|s| s.router)
+        self.served().into_iter().find(|s| s.state.workspace.slug() == slug).map(|s| s.router)
     }
 
     fn router_by_id(&self, id: Id) -> Option<Router> {
@@ -255,25 +273,16 @@ pub async fn start(state: &AppState) {
 /// Makes a workspace of the installation `install`, beside the first workspace's folders: its row
 /// in the accounts, its own range of ids, its folder in `workspaces/`, its name, and `by` (if anyone: the command line
 /// makes it with no one) its first head. It is served at once, its loops started. Answers its state.
-pub async fn create(
-    install: &Arc<Installation>,
-    by: Option<&polybius_protocol::User>,
-    slug: &str,
-    name: &str,
-) -> ApiResult<AppState> {
-    let slug = polybius_protocol::clean_workspace_slug(slug).map_err(|problem| ApiError::BadRequest(problem.into()))?;
+pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::User>, name: &str) -> ApiResult<AppState> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest("A workspace's name is 1 to 64 characters.".into()));
     }
     let first = install.first().ok_or(ApiError::Internal)?;
-    if accounts::workspaces(&install.accounts).await?.iter().any(|w| w.slug == slug || w.folder == slug) {
-        return Err(ApiError::Conflict(words("There is a workspace called {slug} already.").with("slug", slug)));
-    }
-    let folder = first.layout.data().join("workspaces").join(&slug);
-    if !crate::layout::empty_or_absent(&folder) {
-        return Err(ApiError::Conflict(format!("{} has something in it already.", folder.display()).into()));
-    }
+    // Its slug, from its name; its folder, named as its slug is at first (and kept as it is when it is renamed).
+    let workspaces = first.layout.data().join("workspaces");
+    let rows = accounts::workspaces(&install.accounts).await?;
+    let slug = free_slug(&rows, name, None, |slug| crate::layout::empty_or_absent(&workspaces.join(slug)))?;
     // Its row: its number, then its ids' range from it.
     let row = {
         let conn = install.accounts.conn().await;
@@ -315,6 +324,121 @@ pub async fn create(
         tell_workspaces(install, by.id).await;
     }
     Ok(state)
+}
+
+/// The slug a workspace's name makes: its letters (their accents taken off) and digits in lowercase, with one hyphen for
+/// each run of anything else, 2 to 32 of them (`Koseka Labs` makes `koseka-labs`; `workspace` when it makes too few).
+pub fn slug_of(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let plain = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => "a",
+            'ç' | 'ć' | 'č' => "c",
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' => "e",
+            'ì' | 'í' | 'î' | 'ï' | 'ī' => "i",
+            'ñ' | 'ń' => "n",
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => "o",
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' => "u",
+            'ý' | 'ÿ' => "y",
+            'ś' | 'š' => "s",
+            'ź' | 'ż' | 'ž' => "z",
+            'ł' => "l",
+            'œ' => "oe",
+            'æ' => "ae",
+            'ß' => "ss",
+            c if c.is_ascii_alphanumeric() => {
+                slug.push(c);
+                continue;
+            }
+            _ => "",
+        };
+        if plain.is_empty() {
+            if !slug.is_empty() && !slug.ends_with('-') {
+                slug.push('-');
+            }
+        } else {
+            slug.push_str(plain);
+        }
+    }
+    let slug: String = slug.trim_end_matches('-').chars().take(32).collect();
+    let slug = slug.trim_end_matches('-');
+    if slug.len() < 2 { "workspace".to_owned() } else { slug.to_owned() }
+}
+
+/// A workspace's slug, from its name: the one it makes, else with a number after it, when another workspace (but
+/// `except`, the one renamed) goes by it or has it as its folder, or when `free` says it may not be taken.
+fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>, free: impl Fn(&str) -> bool) -> ApiResult<String> {
+    let slug = slug_of(name);
+    let taken = |candidate: &str| {
+        rows.iter().any(|w| Some(w.id) != except && (w.slug == candidate || w.folder == candidate)) || !free(candidate)
+    };
+    for n in 1..1000 {
+        let candidate = if n == 1 {
+            slug.clone()
+        } else {
+            let end = format!("-{n}");
+            format!("{}{end}", slug.chars().take(32 - end.len()).collect::<String>().trim_end_matches('-'))
+        };
+        if !taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(ApiError::Conflict(words("Too many workspaces are called {name}.").with("name", name)))
+}
+
+/// The workspace `state` was given the name `name`: its slug follows (its addresses, `/api/w/<slug>/` and `?w=<slug>`;
+/// its folder keeps its name), and so do the addresses of its documents written out in every workspace's messages,
+/// message boxes and agents' memories (`?w=<slug>&…`); its people's apps are told, and go by the new one. Answers its
+/// new slug, if it changed.
+pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<String>> {
+    let install = &state.install;
+    let rows = accounts::workspaces(&install.accounts).await?;
+    let from = state.workspace.slug();
+    let to = free_slug(&rows, name, Some(state.workspace.id), |_| true)?;
+    install
+        .accounts
+        .conn()
+        .await
+        .execute("UPDATE workspaces SET slug = ?1, name = ?2 WHERE id = ?3", (to.as_str(), name, state.workspace.id))
+        .await?;
+    if to == from {
+        return Ok(None);
+    }
+    state.workspace.set_slug(&to);
+    tracing::info!("The workspace {from} is {to} now");
+    let (old, new) = (format!("?w={from}&"), format!("?w={to}&"));
+    for other in install.all() {
+        if let Err(e) = readdress(&other, &old, &new).await {
+            tracing::error!("Could not readdress the links of workspace {}: {e:?}", other.workspace.id);
+        }
+    }
+    for user in crate::auth::all_users(&state.db).await? {
+        tell_workspaces(install, user.id).await;
+    }
+    Ok(Some(to))
+}
+
+/// In a workspace, the messages, message boxes and agents' memories holding `old` (a workspace's addresses) hold `new`.
+async fn readdress(state: &AppState, old: &str, new: &str) -> ApiResult<()> {
+    let mut messages: Vec<Id> = Vec::new();
+    {
+        let conn = state.db.conn().await;
+        let mut rows = conn.query("SELECT id FROM messages WHERE instr(body, ?1) > 0", [old]).await?;
+        while let Some(row) = rows.next().await? {
+            messages.push(row.get(0)?);
+        }
+        conn.execute("UPDATE messages SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
+        conn.execute("UPDATE drafts SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
+        conn.execute(
+            "UPDATE memories SET text = replace(text, ?1, ?2) WHERE status != 'forgotten' AND instr(text, ?1) > 0",
+            (old, new),
+        )
+        .await?;
+    }
+    for id in messages {
+        let _ = crate::chat::retell(state, id).await;
+    }
+    Ok(())
 }
 
 /// Puts a person with an account in the workspace `state` with `role` (a member, unless they make it): the workspace's
@@ -374,7 +498,7 @@ pub async fn make(
 ) -> ApiResult<(StatusCode, Json<polybius_protocol::WorkspaceEntry>)> {
     access.require(polybius_protocol::access::Act::CreateWorkspace)?;
     crate::error::to_completion(async move {
-        let made = create(&state.install, Some(&access.me), &form.slug, &form.name).await?;
+        let made = create(&state.install, Some(&access.me), &form.name).await?;
         let entries = entries_for(&state.install, access.me.id).await?;
         let entry = entries.into_iter().find(|e| e.id == made.workspace.id).ok_or(ApiError::Internal)?;
         Ok((StatusCode::CREATED, Json(entry)))
@@ -400,7 +524,7 @@ pub async fn invite_info(
     let target = state.install.by_id(workspace).ok_or_else(|| ApiError::NotFound("This invite is not valid.".into()))?;
     let space = crate::space::space(&target.db).await?;
     let valid = accounts::open_invite(&state.accounts, &hash).await?.is_some();
-    Ok(Json(polybius_protocol::InviteInfo { slug: target.workspace.slug.clone(), name: space.name, icon: space.icon, valid }))
+    Ok(Json(polybius_protocol::InviteInfo { slug: target.workspace.slug(), name: space.name, icon: space.icon, valid }))
 }
 
 /// `POST /api/invites/accept`: someone signed in joins the workspace an invite is to (spending it). Answers that
@@ -497,7 +621,7 @@ pub(crate) mod tests {
         install.mirror_grants().await.unwrap();
         let users = crate::auth::all_users(&first.db).await.unwrap();
         let (ada, bo) = (users[0].clone(), users[1].clone());
-        let second = create(&install, Some(&ada), "second", "Second").await.unwrap();
+        let second = create(&install, Some(&ada), "Second").await.unwrap();
         // Cy signs up with an invite to the second workspace (through the first's router, as a page that names no
         // workspace does).
         let invite = crate::auth::create_invite(&second, Some(ada.id)).await.unwrap();
@@ -608,9 +732,51 @@ pub(crate) mod tests {
             entries.iter().map(|e| (e.slug.as_str(), e.name.as_str(), e.unread)).collect::<Vec<_>>(),
             [("first", "Polybius", false), ("second", "Second", true)]
         );
-        // A slug is one workspace's.
-        assert!(matches!(create(&two.install, Some(&ada), "second", "Again").await, Err(ApiError::Conflict(_))));
-        assert!(matches!(create(&two.install, Some(&ada), "No Way", "Bad").await, Err(ApiError::BadRequest(_))));
+        // A slug is one workspace's: another called the same takes a number after it.
+        let again = create(&two.install, Some(&ada), "Second").await.unwrap();
+        assert_eq!(again.workspace.slug(), "second-2");
+        assert!(matches!(create(&two.install, Some(&ada), "  ").await, Err(ApiError::BadRequest(_))));
+    }
+
+    #[test]
+    fn a_workspaces_slug_is_made_from_its_name() {
+        assert_eq!(slug_of("Koseka Labs"), "koseka-labs");
+        assert_eq!(slug_of("  Équipe 2 — R&D!  "), "equipe-2-r-d");
+        assert_eq!(slug_of("---"), "workspace");
+        assert_eq!(slug_of("Q"), "workspace");
+        let long = slug_of("A team with a very long name indeed, longer than that");
+        assert!(long.len() <= 32 && !long.ends_with('-'), "{long}");
+    }
+
+    #[tokio::test]
+    async fn a_workspaces_slug_follows_its_name_and_so_do_the_links_to_it() {
+        let two = two("renamed").await;
+        let lab = two.lab;
+        // A link to a document of the second workspace, written out in a message of the first.
+        let body = "See https://chat.example.com/?w=second&c=lab&file=Base.md and ?w=secondary&c=x&file=y".to_owned();
+        let posted = {
+            let conn = two.first.db.conn().await;
+            conn.execute(
+                "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, 0)",
+                (two.ada.id, body.as_str()),
+            )
+            .await
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // Renamed, it goes by its new slug: its router, its people's switchers, the links to it.
+        assert_eq!(follow_name(&two.second, "Atlas").await.unwrap().as_deref(), Some("atlas"));
+        assert_eq!(two.second.workspace.slug(), "atlas");
+        assert!(two.install.by_slug("second").is_none() && two.install.by_slug("atlas").is_some());
+        let entries = entries_for(&two.install, two.ada.id).await.unwrap();
+        assert!(entries.iter().any(|e| e.slug == "atlas" && e.id == two.second.workspace.id));
+        let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
+        assert_eq!(message.body, "See https://chat.example.com/?w=atlas&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
+        let (status, _) = two.ask("ada", "GET", &format!("/api/w/atlas/channels/{lab}/messages"), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(two.ask("ada", "GET", &format!("/api/w/second/channels/{lab}/messages"), None).await.0, 404);
+        // Named the same again, nothing changes.
+        assert_eq!(follow_name(&two.second, "atlas").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -699,7 +865,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn only_an_admin_makes_a_workspace_and_it_is_theirs_to_head() {
         let two = two("make").await;
-        let form = serde_json::json!({ "slug": "third", "name": "Third" });
+        let form = serde_json::json!({ "name": "Third" });
         assert_eq!(two.ask("cy", "POST", "/api/w/second/workspaces", Some(form.clone())).await.0, 403);
         let (status, body) = two.ask("ada", "POST", "/api/w/second/workspaces", Some(form)).await;
         assert_eq!(status, 201, "{body}");

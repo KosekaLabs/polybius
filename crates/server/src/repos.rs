@@ -1075,7 +1075,9 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
     for name in candidates {
         let taken = {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT 1 FROM repositories WHERE name = ?1", [name.as_str()]).await?;
+            let mut rows = conn
+                .query("SELECT 1 FROM repositories WHERE name = ?1 AND channel_id != ?2", (name.as_str(), channel.id))
+                .await?;
             rows.next().await?.is_some()
         };
         if !taken {
@@ -1083,6 +1085,19 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
         }
     }
     Err(ApiError::Internal)
+}
+
+/// A channel renamed: its repository's name follows (see `slugs`).
+pub async fn rename_repository(state: &AppState, channel: &Channel) {
+    let renamed = async {
+        let name = repository_name(state, channel).await?;
+        state.db.conn().await.execute("UPDATE repositories SET name = ?1 WHERE channel_id = ?2", (name.as_str(), channel.id)).await?;
+        Ok::<_, ApiError>(())
+    }
+    .await;
+    if let Err(e) = renamed {
+        tracing::error!("Could not rename #{}'s repository: {e:?}", channel.name);
+    }
 }
 
 /// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on the

@@ -1048,6 +1048,34 @@ await test("a picture in the text stands as a miniature, another file as a pill"
 	b.box.destroy()
 })
 
+await test("a Markdown document or a PDF, once uploaded, stands as a small page", async () => {
+	const fetched = []
+	const kept = globalThis.fetch
+	globalThis.fetch = async (url) => {
+		fetched.push(url)
+		return {ok: true, text: async () => "# Plan\nFirst steps"}
+	}
+	try {
+		const pdf = {key: "a1", id: 1, name: "deck.pdf", mime: "application/pdf", size: 9, kind: "file", page: "/api/files/1/page"}
+		const md = {key: "a2", id: 2, name: "Plan.md", mime: "text/markdown", size: 9, kind: "file", page: "/api/files/2/page"}
+		const uploading = {key: "u3", name: "Draft.md", mime: "text/markdown", size: 9, kind: "file", pending: true}
+		const b = mountVoice(linux, "a @F b @F c @F", [pdf, md, uploading])
+		const [first, second, third] = b.editor.querySelectorAll(".pbx-chip")
+		assert.ok(first.classList.contains("pbx-shot") && first.classList.contains("pbx-page"))
+		assert.ok(first.querySelector(".pbx-page-pdf"))
+		assert.equal(first.querySelector("img").src, "/api/files/1/page")
+		assert.ok(first.querySelector(".pbx-icon"), "its icon under it, in case it cannot be drawn")
+		assert.ok(second.classList.contains("pbx-page"))
+		await sleep(0)
+		assert.equal(second.querySelector(".pbx-page-text").textContent, "# Plan\nFirst steps")
+		assert.deepEqual(fetched, ["/api/files/2/page"])
+		assert.ok(!third.classList.contains("pbx-page") && !third.classList.contains("pbx-shot"), "a pill while it uploads")
+		b.box.destroy()
+	} finally {
+		globalThis.fetch = kept
+	}
+})
+
 await test("a mouse moves a file in the text: pressed, dragged, the text flowing around it live, let go there", () => {
 	const b = mountVoice(linux, "ab @F cd ef", [imageOf(1)])
 	const forget = screenOf(linux, b.editor)

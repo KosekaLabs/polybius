@@ -86,6 +86,21 @@ fn extension_of(name: &str) -> String {
     }
 }
 
+/// Whether a file is a PDF, shown as a page: its first page, drawn by the server (`GET /api/files/{id}/page`).
+fn is_pdf(attachment: &Attachment) -> bool {
+    attachment.mime.to_ascii_lowercase().starts_with("application/pdf") || extension_of(&attachment.name) == "pdf"
+}
+
+/// The address of a PDF's first page, drawn.
+pub fn page_url(id: Id) -> String {
+    api::ws_path(&format!("/api/files/{id}/page"))
+}
+
+/// Whether a file shows as a page (a Markdown document or a PDF), not a picture.
+pub fn shows_page(attachment: &Attachment) -> bool {
+    !is_picture(attachment) && (is_pdf(attachment) || is_markdown(attachment))
+}
+
 /// Whether a file is a Markdown document, shown as a page: its miniature, and its beginning in its preview.
 fn is_markdown(attachment: &Attachment) -> bool {
     let mime = attachment.mime.to_ascii_lowercase();
@@ -108,7 +123,7 @@ fn page_of(attachment: &Attachment) -> Option<String> {
         return known;
     }
     PAGES.with_borrow_mut(|pages| pages.insert(id, None));
-    let path = format!("/api/files/{id}");
+    let path = format!("/api/files/{id}/page");
     spawn_local(async move {
         let Ok(bytes) = api::get_bytes(&path).await else {
             PAGES.with_borrow_mut(|pages| pages.remove(&id));
@@ -206,9 +221,17 @@ pub fn chip_html(attachment: &Attachment) -> String {
     let picture = is_picture(attachment);
     let url = if picture { file_url(attachment) } else { download_url(attachment) };
     let name = escape(&attachment.name);
-    let page = !picture && is_markdown(attachment);
+    let pdf = !picture && is_pdf(attachment);
+    let page = !picture && (pdf || is_markdown(attachment));
     let face = if picture {
         format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#)
+    } else if pdf {
+        // A page: the PDF's first page, drawn; its icon under it, in case it cannot be (`listen_for_chips`).
+        format!(
+            r#"<span class="file-page file-page-pdf"><span class="icon" style="--i:url({})"></span><img src="{}" alt="" loading="lazy" draggable="false"></span>"#,
+            crate::ui::icon_url(icon_name(attachment)),
+            page_url(attachment.id),
+        )
     } else if page {
         // A page: the document's beginning, small, standing as a picture's miniature does.
         format!(
@@ -423,8 +446,16 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     let size = read("data-size");
     let size = if size.is_empty() { String::new() } else { format!(r#"<span class="file-preview-size">{size}</span>"#) };
     let page = chip.query_selector("[data-page-of]").ok().flatten().map(|p| p.inner_html()).filter(|p| !p.is_empty());
+    let drawn = chip
+        .query_selector(".file-page-pdf img:not([data-failed])")
+        .ok()
+        .flatten()
+        .and_then(|img| img.get_attribute("src"));
     let shown = if chip.has_attribute("data-image") {
         format!(r#"<img class="file-preview-picture" src="{}" alt="" draggable="false">"#, read("href"))
+    } else if let Some(drawn) = drawn {
+        // A PDF's first page, larger.
+        format!(r#"<img class="file-preview-picture file-preview-pdf" src="{}" alt="" draggable="false">"#, escape(&drawn))
     } else if let Some(page) = page {
         // A Markdown document's beginning, to read.
         format!(r#"<div class="file-preview-page message-body">{page}</div>"#)
@@ -542,6 +573,15 @@ pub fn listen_for_chips() {
     });
     let _ = document.add_event_listener_with_callback_and_bool("pointerdown", on_press.as_ref().unchecked_ref(), true);
     on_press.forget(); // lives as long as the page
+    // A PDF whose first page could not be drawn shows its icon instead (under it, `chip_html`).
+    let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
+        let Some(img) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+        if img.tag_name().eq_ignore_ascii_case("img") && img.closest(".file-page-pdf").ok().flatten().is_some() {
+            let _ = img.set_attribute("data-failed", "");
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool("error", on_error.as_ref().unchecked_ref(), true);
+    on_error.forget(); // lives as long as the page
     // (After the conversation's own: a press that held a message, or a tap that closed its actions, comes no further.)
     let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
         if e.default_prevented() {

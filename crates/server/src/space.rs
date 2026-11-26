@@ -89,6 +89,8 @@ pub async fn edit(
         let _gate = state.writes.lock().await;
         if let Some(name) = &name {
             set_setting(&state.db, "space_name", Some(name)).await?;
+            // Its slug follows its name.
+            crate::workspaces::follow_name(&state, name).await?;
         }
         if let Some(branch) = branch {
             set_setting(&state.db, crate::repos::DEFAULT_BRANCH, Some(branch)).await?;

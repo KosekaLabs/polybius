@@ -1220,7 +1220,16 @@ impl Store {
             Event::DevicesChanged { user_id } => {
                 self.devices_changed.update(|(who, n)| (*who, *n) = (user_id, n.wrapping_add(1)))
             }
-            Event::WorkspacesChanged(list) => self.workspaces.set(list),
+            Event::WorkspacesChanged(list) => {
+                // The workspace this page shows, renamed: its slug follows its name, and so does the page's address.
+                if let Some(here) = crate::api::workspace() {
+                    let id = self.workspaces.with_untracked(|known| known.iter().find(|w| w.slug == here).map(|w| w.id));
+                    if let Some(renamed) = id.and_then(|id| list.iter().find(|w| w.id == id)).filter(|w| w.slug != here) {
+                        crate::api::set_workspace(&renamed.slug);
+                    }
+                }
+                self.workspaces.set(list)
+            }
         }
     }
 

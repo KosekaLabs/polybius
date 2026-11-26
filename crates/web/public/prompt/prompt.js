@@ -242,6 +242,34 @@ function isImage(file) {
 	)
 }
 
+// Whether a file shows as a page (a Markdown document or a PDF, once uploaded: its page's address, `file.page`).
+const isPage = (file) => typeof file.page === "string" && file.page !== "" && !isImage(file)
+
+// Whether a file is a PDF (its page a picture, drawn by the server; a Markdown document's, its beginning as text).
+const isPdf = (file) => String(file.mime || "").toLowerCase().startsWith("application/pdf") || extensionOf(file) === "pdf"
+
+// The Markdown documents' beginnings, by their page's address (a promise while fetched).
+const pageTexts = new Map()
+
+// Fills a Markdown document's page with its beginning, fetched once.
+function fillPageText(node, url) {
+	let text = pageTexts.get(url)
+	if (text === undefined) {
+		text = fetch(url, { credentials: "same-origin" })
+			.then((response) => (response.ok ? response.text() : ""))
+			.catch(() => "")
+		pageTexts.set(url, text)
+	}
+	if (typeof text === "string") {
+		node.textContent = text
+		return
+	}
+	text.then((done) => {
+		pageTexts.set(url, done)
+		if (node.dataset.page === url) node.textContent = done
+	})
+}
+
 // The extension of a file's name, in lower case ("" if it has none).
 function extensionOf(file) {
 	const found = /\.([a-z0-9]{1,8})$/i.exec(typeof file.name === "string" ? file.name : "")
@@ -782,7 +810,8 @@ function drawChip(chip, file) {
 	}
 	chip.classList.remove("pbx-voice", "pbx-rec-chip")
 	// (A picture stands as a miniature, taller than a line; another file as a pill with its icon and type.)
-	chip.classList.toggle("pbx-shot", isImage(file))
+	chip.classList.toggle("pbx-shot", isImage(file) || isPage(file))
+	chip.classList.toggle("pbx-page", isPage(file))
 	chip.removeAttribute("data-finishing")
 	chip.setAttribute("role", "img")
 	delete chip.dataset.voice
@@ -804,6 +833,23 @@ function drawChip(chip, file) {
 			picture.src = file.url
 			face.replaceChildren(picture)
 		}
+	} else if (isPage(file)) {
+		// A document as a small page (as its message shows it, `attachments::chip_html`): a PDF's first page, drawn,
+		// its icon under it in case it cannot be; a Markdown document's beginning.
+		if (shown && shown.dataset.page === file.page) return
+		const page = element("span", isPdf(file) ? "pbx-page-face pbx-page-pdf" : "pbx-page-face pbx-page-text")
+		page.dataset.page = file.page
+		if (isPdf(file)) {
+			const drawn = element("img")
+			drawn.alt = ""
+			drawn.draggable = false
+			drawn.addEventListener("error", () => drawn.setAttribute("data-failed", ""))
+			drawn.src = file.page
+			page.append(icon(iconFor(file)), drawn)
+		} else {
+			fillPageText(page, file.page)
+		}
+		face.replaceChildren(page)
 	} else {
 		const name = iconFor(file)
 		if (!shown || shown.dataset.icon !== name) face.replaceChildren(icon(name))

@@ -2,8 +2,8 @@
 //! settings, a dialog over the whole app: its display name, picture or icon and topic, who leads it, its people
 //! (inviting, removing, leaving), its files, its data folder and its repository. Its leads and the workspace's heads
 //! change them (`access`); the others see them. A channel keeps one lead at least, who leaves only once someone else
-//! leads it (or archives it, `archive.rs`), and only a head takes a head out. A channel keeps its slug, its fixed name,
-//! whatever its display name becomes. A direct conversation opens from its party in the sidebar, or from the parties'
+//! leads it (or archives it, `archive.rs`), and only a head takes a head out. A channel's slug follows its display name
+//! (the server moves everything that goes by it). A direct conversation opens from its party in the sidebar, or from the parties'
 //! + (`parties.rs`).
 
 use polybius_protocol::{
@@ -20,7 +20,7 @@ use crate::{
     parties::{face, role_tag_in, role_tag_of},
     settings::{picked_file, square_picture},
     store::{Dialog, Pane, Store},
-    ui::{Segment, channel_badge, channel_face, dialog, icon, segmented, with_code},
+    ui::{Segment, channel_badge, channel_face, dialog, icon, segmented},
 };
 
 /// Someone to choose (to invite, to talk with): a pill with their picture, names and role.
@@ -427,7 +427,6 @@ fn channel_settings(store: Store, id: Id) -> View {
     });
     let i_am_head = untrack(|| store.role_of(me, None) == Some(Role::Head));
     let creator = channel.created_by;
-    let slug = channel.name.clone();
 
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
@@ -489,9 +488,7 @@ fn channel_settings(store: Store, id: Id) -> View {
         Some(version) => channel_face(id, Some(version), None, "h-11 w-11", "h-5 w-5"),
         None => channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
     };
-    let fixed_name = with_code(tr("Its fixed name, which never changes, is {slug}."), &[("slug", format!("#{slug}"))]);
     let under_name = view! {
-        p(class="hint") { (fixed_name) }
         (if may_manage { picture_buttons(store, id, has_picture) } else { view! {} })
     };
     let identity = identity_fields(name, topic, chosen_icon, picking, !may_manage, shown_face, under_name);

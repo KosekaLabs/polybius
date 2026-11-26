@@ -171,11 +171,10 @@ pub struct WorkspaceEntry {
     pub unread: bool,
 }
 
-/// What `POST /api/workspaces` takes (an admin): a new workspace's slug (fixed: lowercase letters, digits and hyphens)
-/// and its name. Whoever makes it is its first head.
+/// What `POST /api/workspaces` takes (an admin): a new workspace's name (its slug, in its address, follows it). Whoever
+/// makes it is its first head.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewWorkspace {
-    pub slug: String,
     pub name: String,
 }
 
@@ -194,17 +193,6 @@ pub struct InviteInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcceptInvite {
     pub invite: String,
-}
-
-/// A workspace's slug as it is kept, or why it cannot be one: 2 to 32 lowercase letters, digits and hyphens, a letter or
-/// a digit at each end.
-pub fn clean_workspace_slug(raw: &str) -> Result<String, &'static str> {
-    let slug = raw.trim().to_lowercase();
-    let fits = (2..=32).contains(&slug.len())
-        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !slug.starts_with('-')
-        && !slug.ends_with('-');
-    if fits { Ok(slug) } else { Err("A workspace's short name is 2 to 32 lowercase letters, digits and hyphens.") }
 }
 
 /// Whether a party is here, by one rule for people and agents alike. A party is connected while a Polybius page of theirs
@@ -1219,8 +1207,8 @@ pub enum ChannelKind {
 pub struct Channel {
     pub id: Id,
     pub kind: ChannelKind,
-    /// The channel's slug: its fixed name (`#name` for the agent), made once from its first display name and never
-    /// changed; empty for a direct conversation.
+    /// The channel's slug (`#name` for the agent, `[[#name/path]]` in a link to its documents), made from its display
+    /// name and following it as it is renamed; empty for a direct conversation.
     pub name: String,
     /// The name people see, which those who manage the channel change freely (`channel_display_name` says what it may
     /// hold); empty for a direct conversation.
@@ -1328,7 +1316,7 @@ pub struct NewChannel {
 }
 
 /// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it; an icon chosen
-/// takes the place of the picture). The slug never changes.
+/// takes the place of the picture). The slug follows the display name.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditChannel {
     pub display_name: Option<String>,

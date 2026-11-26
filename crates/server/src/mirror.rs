@@ -206,8 +206,8 @@ pub async fn make_key(state: &AppState, channel: &Channel) -> Result<String, Str
 /// Answers its public half.
 pub async fn make_workspace_key(state: &AppState) -> Result<String, String> {
     let key = workspace_key(state);
-    make_key_at(state, &key, &format!("polybius publishes for {}", state.workspace.slug)).await?;
-    tracing::info!("Made the key the workspace {} publishes with", state.workspace.slug);
+    make_key_at(state, &key, &format!("polybius publishes for {}", state.workspace.slug())).await?;
+    tracing::info!("Made the key the workspace {} publishes with", state.workspace.slug());
     workspace_public_key(state).ok_or_else(|| "the new key is not where it should be".to_owned())
 }
 
@@ -335,7 +335,8 @@ async fn workspace_base(state: &AppState) -> Base {
 }
 
 /// Where a channel with no address of its own is published under the base `base`: the base, then the channel's name as
-/// its folder has it (its short name, which a rename never changes), then `.git`.
+/// its folder has it (its short name, which follows its name: a rename turns its publication off, see `renamed`), then
+/// `.git`.
 fn under(base: &str, channel: &Channel) -> String {
     derived_remote(base, &crate::layout::channel_folder_name(channel.id, &channel.name))
 }
@@ -1137,6 +1138,21 @@ async fn under_the_base(state: &AppState) -> Result<Vec<Id>, String> {
         }
     }
     Ok(under)
+}
+
+/// The channel `id` changed its name (and its folder's): one published under the workspace's base goes elsewhere now,
+/// which is a change of its repository, so it is turned off (as a change of the base turns it off), to be turned on
+/// again once its first publication there is confirmed. Answers whether it was.
+pub async fn renamed(state: &AppState, id: Id) -> ApiResult<bool> {
+    let _one = CHANGES.lock().await;
+    let mut settings = settings_of(state, id).await;
+    if !(settings.on && settings.remote.is_empty() && !base_of(state).await.is_empty()) {
+        return Ok(false);
+    }
+    settings.on = false;
+    write(state, &settings_key(id), &settings).await?;
+    tracing::info!("Channel {id} was renamed: its publication under the workspace's base is turned off");
+    Ok(true)
 }
 
 /// Sets the workspace's base (empty: none), checked. Where every channel under the base goes changes with it, which is
