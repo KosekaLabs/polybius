@@ -2844,6 +2844,13 @@ pub struct Updates {
     pub previous: Option<String>,
     pub can_roll_back: bool,
     pub problem: Option<String>,
+    /// Whether Polybius installs an update by itself once a check finds it (restarting once no call is under way), and
+    /// how often it checks, in minutes: both set from a terminal on the server (`polybius update auto`, `polybius
+    /// update every`).
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub every_minutes: u32,
 }
 
 /// What `PUT /api/updates/grants/{user_id}` takes (the admins only): whether that party may update Polybius.

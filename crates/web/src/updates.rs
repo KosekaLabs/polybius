@@ -404,6 +404,19 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
+    // How often it checks, and whether it installs by itself (set from a terminal on the server).
+    let auto_said = move || {
+        let Some(u) = info.get_clone() else { return view! {} };
+        let every = trf("Checks every {minutes} min.", &[("minutes", &u.every_minutes)]);
+        let auto = if u.automatic {
+            tr("Installs updates by itself, restarting once no call is under way.")
+        } else {
+            tr("Installs an update only when someone asks, from the server.")
+        };
+        let said = format!("{every} {auto}");
+        view! { p(class="hint mt-0") { (said) } }
+    };
+
     // The last check, and a check now.
     let checked = move || {
         let said = if checking() {
@@ -421,6 +434,7 @@ pub fn updates_card(store: Store) -> View {
                     (tr("Check now"))
                 }
             }
+            (auto_said())
         }
     };
 

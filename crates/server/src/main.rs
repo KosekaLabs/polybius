@@ -18,6 +18,7 @@ mod backups;
 mod bash_gate;
 mod browser;
 mod builds;
+mod call_relay;
 mod calls;
 mod channel_data;
 mod chat;
@@ -614,6 +615,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
         tracing::error!("Agents cannot work through OpenCode: {e}");
     }
     updates::start(&state).await;
+    call_relay::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;
 

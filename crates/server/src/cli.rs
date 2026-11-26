@@ -137,6 +137,9 @@ Commands:
   update source URL|default    Sets the git source Polybius updates from: an address (https, ssh) or a folder on
                                the server (default: the project's own repository).
   update follow NAME|default   Sets what is followed there: a version branch (v1), dev, or a tag (v1-alameda.0).
+  update auto on|off           Whether Polybius installs an update by itself once a check finds it (off by default);
+                               its restart waits for the calls under way to end, and for the agents.
+  update every MINUTES|default How often Polybius checks its source (default: every 360 minutes; 5 at least).
   update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (an admin always may;
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
@@ -892,6 +895,25 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!("Polybius follows {follows}{}.", if name.is_empty() { ", the default" } else { "" }))
         }
+        ("update", ["auto", on @ ("on" | "off")]) => {
+            let on = *on == "on";
+            crate::updates::set_automatic(state, on).await.map_err(said)?;
+            Ok(if on {
+                "Polybius installs its updates by itself now, once a check finds one: its restart waits for the calls \
+                 under way to end, and for the agents."
+                    .into()
+            } else {
+                "Polybius no longer installs its updates by itself: `polybius update apply` does.".into()
+            })
+        }
+        ("update", ["every", minutes]) => {
+            let minutes = match *minutes {
+                "default" => None,
+                given => Some(given.parse::<u32>().map_err(|_| "How often is a number of minutes (5 at least), or default.")?),
+            };
+            crate::updates::set_every(state, minutes).await.map_err(said)?;
+            Ok(format!("Polybius checks its source every {} minutes.", crate::updates::every(state).await))
+        }
         ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
             let party = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
@@ -1295,6 +1317,14 @@ mod tests {
         assert_eq!(run(&["update", "source", &missing]).await.unwrap(), format!("Polybius updates from {missing}."));
         assert_eq!(run(&["update", "follow", "dev"]).await.unwrap(), "Polybius follows dev.");
         assert!(run(&["update", "follow", "../x"]).await.unwrap_err().starts_with("../x is neither"));
+        assert!(run(&["update", "auto", "on"]).await.unwrap().starts_with("Polybius installs its updates by itself now"));
+        assert!(run(&["update"]).await.unwrap().contains("It installs its updates by itself"));
+        assert!(run(&["update", "auto", "off"]).await.unwrap().starts_with("Polybius no longer installs"));
+        assert!(run(&["update", "auto", "maybe"]).await.is_err());
+        assert_eq!(run(&["update", "every", "15"]).await.unwrap(), "Polybius checks its source every 15 minutes.");
+        assert_eq!(run(&["update", "every", "1"]).await.unwrap(), "Polybius checks its source every 5 minutes.");
+        assert!(run(&["update", "every", "soon"]).await.is_err());
+        assert_eq!(run(&["update", "every", "default"]).await.unwrap(), "Polybius checks its source every 360 minutes.");
         assert_eq!(run(&["update", "follow", "default"]).await.unwrap(), "Polybius follows v1, the default.");
         // Who may update.
         assert_eq!(run(&["update", "allow", "bo"]).await.unwrap(), "Bo (@bo) may update Polybius now.");

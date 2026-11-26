@@ -20,6 +20,7 @@ cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 [dependencies]
 aes-gcm = "0.10.3"
+async-trait = "0.1"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 base64 = "0.23.1"
@@ -70,6 +71,9 @@ tokio = { version = "1.54.1", features = [
   "fs",
   "process",
 ] }
+# The calls' own STUN and TURN relay (`call_relay`).
+turn = "0.17.3"
+webrtc-util = { version = "0.17.1", default-features = false, features = ["conn", "vnet"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = [
   "compression-gzip",

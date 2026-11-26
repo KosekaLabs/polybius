@@ -73,6 +73,11 @@ impl Calls {
         calls
     }
 
+    /// Whether a call is under way.
+    pub fn any(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     /// The conversation's call, if one runs (for tests).
     #[cfg(test)]
     fn call(&self, channel_id: Id) -> Option<&Call> {
@@ -311,21 +316,23 @@ async fn ring(state: &AppState, channel_id: Id, serial: u64, rung: Vec<Id>, call
     });
 }
 
-/// `GET /api/calls/ice`: the servers a page asks to find a way to the others' (WebRTC's ICE servers), from
-/// `POLYBIUS_ICE_SERVERS` (their addresses, separated by spaces or commas; empty for none, so pages connect only where
-/// they reach each other directly, on one network), with `POLYBIUS_TURN_USERNAME` and `POLYBIUS_TURN_PASSWORD` for a
-/// relay (TURN) among them. A public STUN server when it is not set.
-pub async fn ice(crate::auth::CurrentUser(_): crate::auth::CurrentUser) -> axum::Json<serde_json::Value> {
+/// `GET /api/calls/ice`: the servers a page asks to find a way to the others' (WebRTC's ICE servers): Polybius's own
+/// relay (see `call_relay`), with credentials of the person's own, and the servers `POLYBIUS_ICE_SERVERS` adds (their
+/// addresses, separated by spaces or commas), with `POLYBIUS_TURN_USERNAME` and `POLYBIUS_TURN_PASSWORD` for a relay
+/// (TURN) among them. No one else's server unless it is given there.
+pub async fn ice(crate::auth::CurrentUser(me): crate::auth::CurrentUser) -> axum::Json<serde_json::Value> {
     let given = std::env::var("POLYBIUS_ICE_SERVERS").ok();
     let username = std::env::var("POLYBIUS_TURN_USERNAME").ok().filter(|s| !s.is_empty());
     let password = std::env::var("POLYBIUS_TURN_PASSWORD").ok().filter(|s| !s.is_empty());
-    axum::Json(json!({ "iceServers": ice_servers(given.as_deref(), username, password) }))
+    let mut servers = crate::call_relay::ice_servers(me.id);
+    servers.extend(ice_servers(given.as_deref(), username, password));
+    axum::Json(json!({ "iceServers": servers }))
 }
 
 /// The ICE servers, as a page's `RTCPeerConnection` takes them.
 fn ice_servers(given: Option<&str>, username: Option<String>, password: Option<String>) -> Vec<serde_json::Value> {
-    let given = given.unwrap_or("stun:stun.l.google.com:19302");
     given
+        .unwrap_or_default()
         .split([' ', ','])
         .map(str::trim)
         .filter(|url| url.starts_with("stun:") || url.starts_with("turn:") || url.starts_with("turns:"))
@@ -486,7 +493,7 @@ mod tests {
 
     #[test]
     fn ice_servers_come_from_the_setting() {
-        assert_eq!(ice_servers(None, None, None), [json!({ "urls": "stun:stun.l.google.com:19302" })]);
+        assert!(ice_servers(None, None, None).is_empty(), "no one else's server unless given");
         assert!(ice_servers(Some(""), None, None).is_empty());
         let both = ice_servers(
             Some("stun:stun.example.com:3478, turn:turn.example.com:3478 http://nope"),
