@@ -41,6 +41,7 @@ mod message_history;
 mod mirror;
 mod monitor;
 mod note_folders;
+mod note_tools;
 mod notes;
 mod notify;
 mod open_folders;
