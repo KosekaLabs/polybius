@@ -3,9 +3,13 @@
 // find each other (offers, answers, candidates) goes through the app's live connection: the app gives it to `onSend`,
 // and hands what comes back to `signal`. The page that joins offers to those already there; the others answer. Every
 // connection carries one sound and one picture from the start, so the camera turns on and off by changing the picture
-// sent (the camera's, the screen shared, or none), never by negotiating again. The call's sound may be turned off on
-// this page alone (its elements muted). The app shows each page of the call in a tile with a video element, which it
-// registers here (`attach`): the stream goes into it as soon as both are there.
+// sent (the camera's, the screen shared, or none), never by negotiating again. The app shows each page of the call in a
+// tile with a video element, which it registers here (`attach`): the picture goes into it as soon as both are there.
+// Each other page's sound plays in an audio element of its own, apart from its picture, so that it is heard whether
+// its picture comes or not (a video element waits for a picture before it plays, its sound with it); the call's sound
+// may be turned off on this page alone (those elements muted). A connection that fails is offered again, its way
+// found anew, by the page that offered it; and what each picture may use is shared out among the connections, so that
+// a call of three or more stays smooth on one person's uplink.
 
 const state = {
 	leg: null,
@@ -15,7 +19,7 @@ const state = {
 	video: false,
 	sound: true, // the others' sound played here
 	screen: null, // {track, stream}: the screen shared, sent in the camera's stead
-	peers: new Map(), // leg -> {pc, stream, pending: candidates waiting for the description}
+	peers: new Map(), // leg -> {pc, video, sound, audio, offerer, pending}: see `peer`
 	elements: new Map(), // leg ("me" for this page) -> video element
 	onSend: null,
 	onFail: null,
@@ -44,41 +48,104 @@ function sentVideo() {
 	return state.screen?.track || (state.video ? videoTrack() : null)
 }
 
+function videoSender(pc) {
+	return pc.getTransceivers().find((t) => t.receiver.track?.kind === "video")?.sender || null
+}
+
 function sendVideo() {
+	for (const {pc} of state.peers.values()) videoSender(pc)?.replaceTrack(sentVideo()).catch(() => {})
+	tune()
+}
+
+// What each picture sent may use: the more connections, the less each (every page sends its picture to every other,
+// all on its one uplink); short of it, a camera's picture gets smaller rather than blurred into blocks, a screen's
+// slower rather than smaller.
+const BITRATES = [1_500_000, 1_500_000, 900_000, 600_000, 450_000]
+
+function tune() {
+	const maxBitrate = BITRATES[Math.min(state.peers.size, BITRATES.length - 1)]
+	const degradationPreference = state.screen ? "maintain-resolution" : "maintain-framerate"
 	for (const {pc} of state.peers.values()) {
-		const sender = pc.getTransceivers().find((t) => t.receiver.track?.kind === "video")?.sender
-		if (sender) sender.replaceTrack(sentVideo()).catch(() => {})
+		const sender = videoSender(pc)
+		if (!sender || !sender.getParameters) continue
+		const set = (preference) => {
+			const parameters = sender.getParameters()
+			if (!parameters.encodings || !parameters.encodings.length) return Promise.resolve()
+			parameters.encodings[0].maxBitrate = maxBitrate
+			if (preference) parameters.degradationPreference = preference
+			return sender.setParameters(parameters)
+		}
+		// (A browser that refuses the preference still takes the bitrate.)
+		set(degradationPreference).catch(() => set(null).catch(() => {}))
 	}
 }
 
-// Puts a stream into the element shown for a leg, when both are there.
+function play(element) {
+	const playing = element.play()
+	if (playing && playing.catch) playing.catch(() => {})
+}
+
+// Where the others' sound plays: audio elements of the page's own, unseen.
+function soundBox() {
+	let box = document.getElementById("call-sound")
+	if (!box) {
+		box = document.createElement("div")
+		box.id = "call-sound"
+		box.hidden = true
+		document.body.append(box)
+	}
+	return box
+}
+
+// Plays a leg's sound, once it has some.
+function hear(leg) {
+	const entry = state.peers.get(leg)
+	if (!entry || !entry.sound.getTracks().length) return
+	if (!entry.audio) {
+		entry.audio = document.createElement("audio")
+		entry.audio.autoplay = true
+		entry.audio.dataset.leg = String(leg)
+		soundBox().append(entry.audio)
+	}
+	entry.audio.muted = !state.sound
+	if (entry.audio.srcObject !== entry.sound) entry.audio.srcObject = entry.sound
+	play(entry.audio)
+}
+
+// Puts a picture into the element shown for a leg, when both are there: this page's own (with its sound, never
+// played back to it), or another's (its picture alone, its sound playing apart).
 function show(leg) {
 	const element = state.elements.get(leg)
 	if (!element) return
-	const stream = leg === "me" ? state.screen?.stream || state.local : state.peers.get(leg)?.stream
+	const stream = leg === "me" ? state.screen?.stream || state.local : state.peers.get(leg)?.video
 	if (!stream) return
-	// (This page's own sound is never played back to it; the others' only while the call's sound is on.)
-	element.muted = leg === "me" || !state.sound
+	element.muted = true
+	element.playsInline = true
+	element.autoplay = true
 	if (element.srcObject !== stream) element.srcObject = stream
-	const playing = element.play()
-	if (playing && playing.catch) playing.catch(() => {})
+	play(element)
 }
 
 function peer(leg) {
 	let entry = state.peers.get(leg)
 	if (entry) return entry
 	const pc = new RTCPeerConnection({iceServers: state.ice})
-	entry = {pc, stream: new MediaStream(), pending: []}
+	// (`video` and `sound`: what comes from the leg, apart; `audio`: the element its sound plays in; `offerer`: whether
+	// this page offered the connection, and so offers it again when it fails; `pending`: candidates waiting for the
+	// description.)
+	entry = {pc, video: new MediaStream(), sound: new MediaStream(), audio: null, offerer: false, pending: []}
 	state.peers.set(leg, entry)
 	pc.onicecandidate = (event) => {
 		if (event.candidate) send(leg, {candidate: event.candidate.toJSON()})
 	}
 	pc.ontrack = (event) => {
-		if (!entry.stream.getTracks().includes(event.track)) entry.stream.addTrack(event.track)
+		const into = event.track.kind === "audio" ? entry.sound : entry.video
+		if (!into.getTracks().includes(event.track)) into.addTrack(event.track)
+		hear(leg)
 		show(leg)
 	}
 	pc.onconnectionstatechange = () => {
-		if (pc.connectionState === "failed" && pc.restartIce) pc.restartIce()
+		if (pc.connectionState === "failed" && entry.offerer && state.peers.get(leg) === entry) offerTo(leg, true)
 	}
 	return entry
 }
@@ -99,12 +166,16 @@ function sendOn(pc) {
 	}
 }
 
-async function offerTo(leg) {
-	const {pc} = peer(leg)
+// Offers a connection to `leg` (`again`: the same one, its way through the networks found anew).
+async function offerTo(leg, again = false) {
+	const entry = peer(leg)
+	const {pc} = entry
+	entry.offerer = true
 	sendOn(pc)
 	try {
-		await pc.setLocalDescription(await pc.createOffer())
+		await pc.setLocalDescription(await pc.createOffer(again ? {iceRestart: true} : undefined))
 		send(leg, {description: pc.localDescription.toJSON()})
+		tune()
 	} catch (e) {
 		fail(e)
 	}
@@ -122,6 +193,7 @@ async function heard(from, message) {
 				await pc.setLocalDescription(await pc.createAnswer())
 				send(from, {description: pc.localDescription.toJSON()})
 			}
+			tune()
 		} else if (message.candidate) {
 			if (pc.remoteDescription) await pc.addIceCandidate(message.candidate).catch(() => {})
 			else entry.pending.push(message.candidate)
@@ -135,7 +207,12 @@ function drop(leg) {
 	const entry = state.peers.get(leg)
 	if (!entry) return
 	entry.pc.close()
+	if (entry.audio) {
+		entry.audio.srcObject = null
+		entry.audio.remove()
+	}
 	state.peers.delete(leg)
+	tune()
 }
 
 function stopScreen() {
@@ -240,7 +317,7 @@ window.polybiusCall = {
 	// Plays the others' sound here, or not.
 	setSound(on) {
 		state.sound = on
-		for (const [leg, element] of state.elements) if (leg !== "me") element.muted = !on
+		for (const {audio} of state.peers.values()) if (audio) audio.muted = !on
 	},
 	// Whether this browser can share a screen.
 	canShare() {

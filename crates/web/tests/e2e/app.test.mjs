@@ -657,9 +657,12 @@ async function steps(page) {
 	// find each other), Ada sees Bo's microphone off; Bo turns the call's sound off and on; Bo turns his camera off and
 	// Ada sees it; Ada hangs up, and the call ends on both pages.
 	await test(page, "a call: rung, answered, heard and seen both ways, hung up", async () => {
-		// (The other page's tile: its video, playing a stream with sound and picture.)
+		// (The other page's tile: its video, playing its picture; and its sound, playing apart, so that it is heard
+		// whether a picture comes or not.)
 		const receives = `(() => { const v = document.querySelector(".call-panel .call-tile:nth-child(2) video");
-			const s = v && v.srcObject; return !!s && s.getAudioTracks().length > 0 && s.getVideoTracks().length > 0 && v.readyState >= 2 && v.videoWidth > 0 })()`
+			const s = v && v.srcObject; const a = document.querySelector("#call-sound audio"); const sound = a && a.srcObject;
+			return !!s && s.getVideoTracks().length > 0 && v.readyState >= 2 && v.videoWidth > 0
+				&& !!sound && sound.getAudioTracks().length > 0 && !a.paused })()`
 		try {
 			await partyRow(page, "Bo Builder", "bo")
 			await page.click('[data-e2e="bo"]')
@@ -694,11 +697,13 @@ async function steps(page) {
 			} else {
 				console.log("  (no network but the loopback: the call's sound and pictures are not tried)")
 			}
-			// Bo turns the call's sound off, on his page alone, and on again.
-			const muted = `document.querySelector(".call-panel .call-tile:nth-child(2) video").muted`
+			// Bo turns the call's sound off, on his page alone, and on again: Ada's sound, where it comes, is muted and
+			// heard again.
+			const muted = `document.querySelector("#call-sound audio")?.muted === true`
 			assert.equal(await bo.eval(muted), false, "Ada heard on Bo's page")
+			const sounding = await bo.eval(`!!document.querySelector("#call-sound audio")`)
 			await bo.click(`.call-panel button[aria-label="Turn the call's sound off"]`)
-			await bo.until(muted, "Ada's sound off, on Bo's page")
+			if (sounding) await bo.until(muted, "Ada's sound off, on Bo's page")
 			await bo.click(`.call-panel button[aria-label="Turn the call's sound on"]`)
 			await bo.until(`!${muted}`, "Ada's sound on again, on Bo's page")
 			// Bo turns his camera off: Ada sees his picture go.
