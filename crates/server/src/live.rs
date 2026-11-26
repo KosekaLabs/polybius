@@ -265,6 +265,10 @@ pub async fn connect(
     ws.on_upgrade(move |socket| forward(socket, events, me.id, on, state, session))
 }
 
+/// How often a page is asked to answer, and how long it may stay silent before it is taken as gone.
+const PING_EVERY: Duration = Duration::from_secs(30);
+const SILENT_FOR: Duration = Duration::from_secs(95);
+
 async fn forward(
     socket: WebSocket,
     mut events: broadcast::Receiver<Envelope>,
@@ -293,10 +297,20 @@ async fn forward(
     }
     let mut check = tokio::time::interval(std::time::Duration::from_secs(60));
     check.tick().await; // the first tick is immediate; the session was just checked
+    // The page is asked to answer now and then (its browser does, by itself): one silent too long is gone, though its
+    // connection never said so (a device that slept, or lost its network), and it leaves its call.
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await;
+    let mut heard = Instant::now();
     loop {
         tokio::select! {
             _ = check.tick() => {
                 if !crate::auth::session_open(&state.accounts, &session).await {
+                    break;
+                }
+            },
+            _ = ping.tick() => {
+                if heard.elapsed() > SILENT_FOR || outgoing.send(WsMessage::Ping(Default::default())).await.is_err() {
                     break;
                 }
             },
@@ -311,53 +325,58 @@ async fn forward(
                 // Too far behind, or the server is stopping: the client reconnects and reloads.
                 Err(_) => break,
             },
-            message = incoming.next() => match message {
-                // The client says whether its page is visible, when its person uses it, and what they start or stop
-                // doing; axum answers pings. It closes, or the connection drops.
-                Some(Ok(WsMessage::Text(text))) => {
-                    let now = crate::db::now();
-                    let changes = match text.as_str() {
-                        "visible" | "hidden" => {
-                            let shown = text.as_str() == "visible";
-                            state.live.screens(|screens| screens.visible(connection, shown));
-                            state.live.track(|tracker| tracker.visible(connection, shown, now))
-                        }
-                        "active" => state.live.track(|tracker| tracker.used(connection, now)),
-                        other => {
-                            if let Ok(CallSignal { call }) = serde_json::from_str::<CallSignal>(other) {
-                                crate::calls::act(&state, me, connection, call).await;
-                                Changes::default()
-                            } else if let Ok(signal) = serde_json::from_str::<ActivitySignal>(other) {
-                                activity(&state, connection, me, signal, &mut members).await
-                            } else if let Ok(DraftSignal { draft }) = serde_json::from_str::<DraftSignal>(other) {
-                                let audience = audience_of(&state, draft.channel_id, me, &mut members).await;
-                                crate::drafts::take(&state, connection, me, draft, audience).await;
-                                state.live.track(|tracker| tracker.used(connection, now))
-                            } else if let Ok(AppearanceSignal { appearance }) = serde_json::from_str::<AppearanceSignal>(other) {
-                                // How its device shows Polybius now, kept with it.
-                                if let Some(id) = device
-                                    && crate::devices::appearance(&state.accounts, me, id, appearance).await.unwrap_or(false)
-                                {
-                                    crate::devices::tell_changed(&state, me);
-                                }
-                                Changes::default()
-                            } else if let Ok(ViewingSignal { viewing }) = serde_json::from_str::<ViewingSignal>(other) {
-                                // Only a conversation its person is in counts as shown.
-                                let viewing = match viewing {
-                                    Some(id) if audience_of(&state, id, me, &mut members).await.members.contains(&me) => Some(id),
-                                    _ => None,
-                                };
-                                state.live.screens(|screens| screens.view(connection, viewing));
-                                Changes::default()
-                            } else {
-                                Changes::default()
-                            }
-                        }
-                    };
-                    crate::presence::tell(&state, changes).await;
+            message = incoming.next() => {
+                if matches!(message, Some(Ok(_))) {
+                    heard = Instant::now();
                 }
-                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {}
+                match message {
+                    // The client says whether its page is visible, when its person uses it, and what they start or stop
+                    // doing; axum answers pings. It closes, or the connection drops.
+                    Some(Ok(WsMessage::Text(text))) => {
+                        let now = crate::db::now();
+                        let changes = match text.as_str() {
+                            "visible" | "hidden" => {
+                                let shown = text.as_str() == "visible";
+                                state.live.screens(|screens| screens.visible(connection, shown));
+                                state.live.track(|tracker| tracker.visible(connection, shown, now))
+                            }
+                            "active" => state.live.track(|tracker| tracker.used(connection, now)),
+                            other => {
+                                if let Ok(CallSignal { call }) = serde_json::from_str::<CallSignal>(other) {
+                                    crate::calls::act(&state, me, connection, call).await;
+                                    Changes::default()
+                                } else if let Ok(signal) = serde_json::from_str::<ActivitySignal>(other) {
+                                    activity(&state, connection, me, signal, &mut members).await
+                                } else if let Ok(DraftSignal { draft }) = serde_json::from_str::<DraftSignal>(other) {
+                                    let audience = audience_of(&state, draft.channel_id, me, &mut members).await;
+                                    crate::drafts::take(&state, connection, me, draft, audience).await;
+                                    state.live.track(|tracker| tracker.used(connection, now))
+                                } else if let Ok(AppearanceSignal { appearance }) = serde_json::from_str::<AppearanceSignal>(other) {
+                                    // How its device shows Polybius now, kept with it.
+                                    if let Some(id) = device
+                                        && crate::devices::appearance(&state.accounts, me, id, appearance).await.unwrap_or(false)
+                                    {
+                                        crate::devices::tell_changed(&state, me);
+                                    }
+                                    Changes::default()
+                                } else if let Ok(ViewingSignal { viewing }) = serde_json::from_str::<ViewingSignal>(other) {
+                                    // Only a conversation its person is in counts as shown.
+                                    let viewing = match viewing {
+                                        Some(id) if audience_of(&state, id, me, &mut members).await.members.contains(&me) => Some(id),
+                                        _ => None,
+                                    };
+                                    state.live.screens(|screens| screens.view(connection, viewing));
+                                    Changes::default()
+                                } else {
+                                    Changes::default()
+                                }
+                            }
+                        };
+                        crate::presence::tell(&state, changes).await;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
             },
         }
     }

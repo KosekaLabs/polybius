@@ -5,8 +5,9 @@
 //! only keeps who is in which call and carries what the pages say to find each other (offers, answers, candidates), to
 //! the one page each is for. Calls live in memory only: a restart ends them, and the pages call again.
 //!
-//! A call ends when no page is left in it; in a direct conversation, also when one of its two people leaves after the
-//! other answered, or when the one called declines or does not answer.
+//! A call ends when no page is left in it; once answered (two people in it at once), also when one person is left in it
+//! and no one else is still rung, so the last one is never left alone in a call the others hung up; in a direct
+//! conversation, also when the one called declines or does not answer.
 
 use std::collections::HashMap;
 
@@ -189,7 +190,7 @@ impl Calls {
         let Some(running) = self.running.get(&channel_id) else { return Vec::new() };
         let people = people_in(&running.call);
         let over = people == 0
-            || (running.direct && running.answered && people < 2)
+            || (running.answered && people < 2 && running.call.ringing.is_empty())
             || (running.direct && !running.answered && running.call.ringing.is_empty());
         if over {
             let members = running.members.clone();
@@ -384,15 +385,43 @@ mod tests {
     }
 
     #[test]
-    fn a_channels_call_goes_on_until_the_last_leaves() {
+    fn a_channels_call_ends_when_one_is_left_alone() {
         let mut calls = Calls::default();
-        calls.start(&channel(), ADA, 100, false, 5);
+        let out = calls.start(&channel(), ADA, 100, false, 5);
+        let Some(Out::Ring { serial, .. }) = out.last() else { panic!() };
         calls.join(20, BO, 200, false);
+        calls.join(20, CY, 300, false);
+        // Three in it: one hangs up, the two others go on.
         assert!(!ended(&calls.leave(20, 100)));
-        // The one left alone stays, for others to join.
-        assert!(calls.call(20).is_some());
-        assert!(ended(&calls.leave(20, 200)));
+        // A second hangs up: the last one is not left alone in it.
+        assert!(ended(&calls.leave(20, 300)));
         assert!(calls.call(20).is_none());
+
+        // While someone is still rung, the one left waits for them; the ring over, the call ends.
+        let out = calls.start(&channel(), ADA, 100, false, 5);
+        let Some(Out::Ring { serial: later, .. }) = out.last() else { panic!() };
+        assert_ne!(serial, later);
+        calls.join(20, BO, 200, false);
+        assert!(!ended(&calls.leave(20, 200)), "Cy is still rung");
+        assert!(ended(&calls.ring_over(20, *later)));
+
+        // Two pages of one person count once: the other leaving ends it.
+        calls.start(&channel(), ADA, 100, false, 5);
+        calls.join(20, ADA, 101, false);
+        calls.join(20, BO, 200, false);
+        calls.join(20, CY, 300, false);
+        assert!(!ended(&calls.leave(20, 200)));
+        assert!(ended(&calls.leave(20, 300)), "Ada alone, on two pages");
+    }
+
+    #[test]
+    fn a_channels_call_no_one_answered_waits_for_its_caller() {
+        let mut calls = Calls::default();
+        let out = calls.start(&channel(), ADA, 100, false, 5);
+        let Some(Out::Ring { serial, .. }) = out.last() else { panic!() };
+        assert!(!ended(&calls.ring_over(20, *serial)));
+        // The caller stays, for others to join, until they hang up.
+        assert!(ended(&calls.leave(20, 100)));
     }
 
     #[test]
