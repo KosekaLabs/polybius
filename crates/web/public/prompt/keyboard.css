@@ -287,16 +287,17 @@
 
 /* A scroller holding the field the keyboard types into (`data-keyboard-room`: the sign-up and sign-in pages for good,
    else while the keyboard serves the field, keyboard.js) leaves room for it under its content as it rises, at its
-   pace, so that every field can scroll above it, and a field scrolled into view stops above it. */
-[data-keyboard-room] {
+   pace, so that every field can scroll above it, and a field scrolled into view stops above it. One marked `own` (an
+   open note's) makes that room itself, in the page's styles. */
+[data-keyboard-room]:not([data-keyboard-room="own"]) {
 	transition: padding-bottom var(--keyboard-slide, 0.28s) var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
-:root.own-keyboard [data-keyboard-room] {
+:root.own-keyboard [data-keyboard-room]:not([data-keyboard-room="own"]) {
 	scroll-padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
 }
 
-:root.own-keyboard-up [data-keyboard-room] {
+:root.own-keyboard-up [data-keyboard-room]:not([data-keyboard-room="own"]) {
 	padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
 }
 
@@ -310,7 +311,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-	[data-keyboard-room],
+	[data-keyboard-room]:not([data-keyboard-room="own"]),
 	.dialog-frame {
 		transition: none;
 	}
@@ -505,6 +506,14 @@
 	transform: translate(-50%, 0) scale(1);
 	opacity: 1;
 	pointer-events: auto;
+}
+
+/* A field's (a note's): right over the keyboard and clear of the bar above it, in the app's layer beside it, over the
+   page and a dialog's veil alike (keyboard.js keeps the caret above them). */
+.pkb-suggest.pkb-suggest-field {
+	position: fixed;
+	z-index: 73;
+	bottom: calc(var(--own-keyboard, 0px) + 22px);
 }
 
 .pbx:has(.pbx-mentions:not([hidden])) .pkb-suggest {
