@@ -327,7 +327,7 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
 }
 
 /// The slug a workspace's name makes: its letters (their accents taken off) and digits in lowercase, with one hyphen for
-/// each run of anything else, 2 to 32 of them (`Koseka Labs` makes `koseka-labs`; `workspace` when it makes too few).
+/// each run of anything else, 2 to 32 of them (`Acme Labs` makes `acme-labs`; `workspace` when it makes too few).
 pub fn slug_of(name: &str) -> String {
     let mut slug = String::new();
     for c in name.chars().flat_map(char::to_lowercase) {
@@ -740,7 +740,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_workspaces_slug_is_made_from_its_name() {
-        assert_eq!(slug_of("Koseka Labs"), "koseka-labs");
+        assert_eq!(slug_of("Acme Labs"), "acme-labs");
         assert_eq!(slug_of("  Équipe 2 — R&D!  "), "equipe-2-r-d");
         assert_eq!(slug_of("---"), "workspace");
         assert_eq!(slug_of("Q"), "workspace");

@@ -1444,13 +1444,13 @@ mod tests {
         // The server's own commands need none; the workspaces are listed, and one made.
         let all = run(&["workspaces"]).await.unwrap();
         assert!(all.contains("first") && all.contains("second  Second  (heads: Ada (@ada); 2 people)"), "{all}");
-        let made = run(&["workspace", "create", "ops", "Ops", "team"]).await.unwrap();
-        assert!(made.contains("--workspace ops"), "{made}");
-        assert_eq!(crate::space::space(&two.install.by_slug("ops").unwrap().db).await.unwrap().name, "Ops team");
+        let made = run(&["workspace", "create", "Ops", "team"]).await.unwrap();
+        assert!(made.contains("--workspace ops-team"), "{made}");
+        assert_eq!(crate::space::space(&two.install.by_slug("ops-team").unwrap().db).await.unwrap().name, "Ops team");
         // An invite to it makes its first person its head; Bo, who has an account, is made one there.
-        assert!(run(&["invite", "--workspace", "ops"]).await.unwrap().contains("its head"));
-        assert!(run(&["workspace", "head", "bo", "--workspace", "ops"]).await.unwrap().contains("joined the workspace"));
-        let ops = two.install.by_slug("ops").unwrap();
+        assert!(run(&["invite", "--workspace", "ops-team"]).await.unwrap().contains("its head"));
+        assert!(run(&["workspace", "head", "bo", "--workspace", "ops-team"]).await.unwrap().contains("joined the workspace"));
+        let ops = two.install.by_slug("ops-team").unwrap();
         assert_eq!(crate::access::heads(&ops.db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [two.bo.id]);
     }
 }
