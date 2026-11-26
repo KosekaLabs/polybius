@@ -54,8 +54,9 @@ use crate::{
 pub const DEFAULT_SOURCE: &str = "https://github.com/KosekaLabs/polybius";
 /// The version branch followed when nothing says which.
 const FIRST_VERSION: u32 = 1;
-/// How often the source is checked.
-const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often the source is checked unless the admin chooses (`update_every`, in minutes), and how often at most.
+const EVERY_MINUTES: u32 = 6 * 60;
+const LEAST_MINUTES: u32 = 5;
 /// How long after the start the first check comes.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 /// A check this recent (in milliseconds) is not made again when the Updates section opens.
@@ -71,6 +72,9 @@ const TAGS_OFFERED: usize = 30;
 /// The settings: the source, and what is followed there.
 const SOURCE: &str = "update_source";
 const FOLLOWS: &str = "update_follows";
+/// Whether updates install by itself (`on`), and how often the source is checked, in minutes.
+const AUTOMATIC: &str = "update_automatic";
+const EVERY: &str = "update_every";
 
 /// What is followed in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -452,7 +456,8 @@ pub fn check_soon(state: &AppState) {
     });
 }
 
-/// At the start: sets the source the first time, then checks it a minute later, and every 6 hours from then on.
+/// At the start: sets the source the first time, then checks it a minute later, and then as often as the admin chose
+/// (every 6 hours unless they did), installing what it finds when updates install by themselves.
 pub async fn start(state: &AppState) {
     if let Err(e) = establish(state).await {
         tracing::warn!("Could not set where Polybius updates from: {e}");
@@ -462,9 +467,64 @@ pub async fn start(state: &AppState) {
         tokio::time::sleep(FIRST_CHECK).await;
         loop {
             check(&state).await;
-            tokio::time::sleep(EVERY).await;
+            install_by_itself(&state).await;
+            // (A change of how often counts from the last check, a minute at most after it is made.)
+            let since = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if since.elapsed() >= Duration::from_secs(u64::from(every(&state).await) * 60) {
+                    break;
+                }
+            }
         }
     });
+}
+
+/// Whether updates install by themselves.
+pub async fn automatic(state: &AppState) -> bool {
+    setting(&state.accounts, AUTOMATIC).await.ok().flatten().is_some_and(|v| v == "on")
+}
+
+/// How often the source is checked, in minutes.
+pub async fn every(state: &AppState) -> u32 {
+    let chosen = setting(&state.accounts, EVERY).await.ok().flatten().and_then(|v| v.parse::<u32>().ok());
+    chosen.map_or(EVERY_MINUTES, |m| m.max(LEAST_MINUTES))
+}
+
+/// Sets whether updates install by themselves (an admin, from a terminal on the server).
+pub async fn set_automatic(state: &AppState, on: bool) -> ApiResult<()> {
+    set_setting(&state.accounts, AUTOMATIC, on.then_some("on")).await
+}
+
+/// Sets how often the source is checked, in minutes (`LEAST_MINUTES` at least; none: the default).
+pub async fn set_every(state: &AppState, minutes: Option<u32>) -> ApiResult<()> {
+    let minutes = minutes.map(|m| m.max(LEAST_MINUTES).to_string());
+    set_setting(&state.accounts, EVERY, minutes.as_deref()).await
+}
+
+/// After a check, when updates install by themselves: installs what it found, as the first admin, unless it goes back
+/// to an older version (only a person does that), an update is under way, or the update to that same commit failed
+/// already (it is not tried again until another commit comes). Its restart waits for the calls under way to end, and
+/// for the agents, as every update's does (see `deploy`).
+async fn install_by_itself(state: &AppState) {
+    if !automatic(state).await || managed(&state.layout).is_some() {
+        return;
+    }
+    let Some(checked) = last() else { return };
+    let Some(target) = checked.target.as_ref().filter(|_| checked.update() && !checked.going_back) else { return };
+    match deploy::phase() {
+        UpdateState::Running { .. } => return,
+        UpdateState::Failed { commit: Some(failed), .. } if failed.eq_ignore_ascii_case(&target.id) => return,
+        _ => {}
+    }
+    let Some(admin) = crate::access::admins(&state.db).await.ok().and_then(|a| a.into_iter().next()) else {
+        tracing::warn!("Polybius cannot install its update by itself: the server has no admin");
+        return;
+    };
+    match start_update(state, &admin, None, None, true).await {
+        Ok(commit) => tracing::info!("Polybius installs the update to {commit} by itself"),
+        Err(e) => tracing::warn!("Polybius could not install its update by itself: {e}"),
+    }
 }
 
 /// Makes a check (see `check`), the version running built from `running` (if known).
@@ -655,6 +715,8 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
         problem: if managed.is_some() { None } else { deploy::cannot_start(state).await },
         managed,
         source,
+        automatic: automatic(state).await,
+        every_minutes: every(state).await,
     })
 }
 
@@ -700,6 +762,17 @@ pub async fn apply(
     asker: Option<&User>,
     from: Option<crate::jobs::Seat>,
 ) -> ApiResult<String> {
+    start_update(state, who, asker, from, false).await
+}
+
+/// `apply`, or the update Polybius installs by itself (`by_itself`, as `who`, the first admin).
+async fn start_update(
+    state: &AppState,
+    who: &User,
+    asker: Option<&User>,
+    from: Option<crate::jobs::Seat>,
+    by_itself: bool,
+) -> ApiResult<String> {
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
@@ -721,10 +794,15 @@ pub async fn apply(
     let text = format!(
         "Started an update to {}{}.",
         named(Some(&follow.name()), &commit),
-        asker.map(|a| format!(", for {}", a.display_name)).unwrap_or_default()
+        if by_itself {
+            ", by itself (it installs updates by itself)".to_owned()
+        } else {
+            asker.map(|a| format!(", for {}", a.display_name)).unwrap_or_default()
+        }
     );
-    crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::SERVER, &who.display_name, text)).await;
-    let target = Target { source, reference: follow.reference(), followed: follow.name(), commit };
+    let author = if by_itself { "Polybius" } else { who.display_name.as_str() };
+    crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::SERVER, author, text)).await;
+    let target = Target { source, reference: follow.reference(), followed: follow.name(), commit, by_itself };
     deploy::start(state, who, asker, target, from).await
 }
 
@@ -853,6 +931,14 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
     if let Some(managed) = &u.managed {
         lines.push(managed.clone());
     }
+    lines.push(format!("It checks its source every {} minutes (`polybius update every MINUTES`).", u.every_minutes));
+    lines.push(if u.automatic {
+        "It installs its updates by itself, once a check finds one: its restart waits for the calls under way to end \
+         (`polybius update auto off` stops it)."
+            .to_owned()
+    } else {
+        "It installs an update only when asked (`polybius update auto on`: by itself).".to_owned()
+    });
     match &u.state {
         UpdateState::Idle => {
             if let Some(problem) = &u.problem {

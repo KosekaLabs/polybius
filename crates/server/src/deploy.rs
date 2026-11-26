@@ -62,6 +62,8 @@ const KEEP_COPIES: usize = 10;
 const MARK: &str = "polybius-build";
 /// How long a restart waits for the agent to finish what it is doing.
 const AGENT_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a restart waits for the calls under way to end.
+const CALL_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Then how long the agent has, once told that the restart comes.
 const LAST_CALL: Duration = Duration::from_secs(2 * 60);
 /// How long the agent's sessions have to close, their changes coming in, once the wait is over.
@@ -190,6 +192,9 @@ struct Restart {
     /// For whom the agent updated, when it did.
     #[serde(default)]
     asked_by: Option<Id>,
+    /// An update Polybius installed by itself (see `updates::install_by_itself`): `by` is then the admin it ran as.
+    #[serde(default)]
+    by_itself: bool,
 }
 
 /// The record, from its file.
@@ -472,6 +477,8 @@ pub struct Target {
     pub reference: String,
     pub followed: String,
     pub commit: String,
+    /// Polybius installs it by itself, no one having asked (see `updates::install_by_itself`).
+    pub by_itself: bool,
 }
 
 /// What an update works with, once everything it needs is there.
@@ -503,7 +510,13 @@ async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
 
 /// Why an update cannot start here, if it cannot (what `ready` would say, without a target).
 pub(crate) async fn cannot_start(state: &AppState) -> Option<String> {
-    let target = Target { source: String::new(), reference: String::new(), followed: String::new(), commit: String::new() };
+    let target = Target {
+        source: String::new(),
+        reference: String::new(),
+        followed: String::new(),
+        commit: String::new(),
+        by_itself: false,
+    };
     match ready(state, target).await {
         Ok(_) => None,
         Err(ApiError::BadRequest(problem)) => Some(problem.english()),
@@ -518,6 +531,9 @@ async fn tell_agents(text: &str) {
     let reached = crate::work::tell_every_session(text).await;
     tracing::info!("The agents' sessions are told of the update ({reached})");
 }
+
+/// Who started an update Polybius installs by itself, in words for the agents.
+const BY_ITSELF: &str = "Polybius itself (it installs updates by itself)";
 
 /// Who did something, in words for the agents: `Ada`, or `Claude, for Ada` when an agent did it for someone.
 fn by_whom(who: &User, asker: Option<&User>) -> String {
@@ -553,6 +569,7 @@ pub async fn start(
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("An update is under way already.".into()));
     };
+    let by = if target.by_itself { BY_ITSELF.to_owned() } else { by_whom(who, asker) };
     let ready = ready(state, target).await?;
     let started_at = now();
     let commit = ready.target.commit.clone();
@@ -567,7 +584,7 @@ pub async fn start(
          then Polybius restarts, once the work under way ends. Once it is back, it carries on the work the restart cut \
          short, and wakes every other agent once in its wake-ups' thread, in a fresh session (keep your handoff \
          current before you end).",
-        by_whom(who, asker),
+        by,
         time_now()
     ))
     .await;
@@ -690,6 +707,7 @@ async fn run(
             by: who.id,
             starts: 0,
             asked_by: asker,
+            by_itself: target.by_itself,
         }),
         last: read_record(&state.layout).last,
     };
@@ -1139,6 +1157,7 @@ fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> st
 /// arguments and environment. What is said of it (`doing`) says once that the restart waits for the agent, who is told
 /// that `what` ("An update", "A rollback") waits. Answers only if it could not (what `swap` answered, if it failed).
 async fn restart(state: &AppState, doing: Words, what: &str, swap: impl FnOnce() -> Result<(), String>) -> String {
+    wait_for_calls(state).await;
     let wait = agent_wait(what);
     tell_agents(&format!(
         "{what} restarts Polybius: the restart begins at {}. It waits for the work under way to end ({} minutes at most, \
@@ -1190,6 +1209,25 @@ async fn restart_with(
     drop(quiet);
     crate::pending::resume_set_aside(state);
     error.to_string()
+}
+
+/// A restart ends the calls under way (in every workspace): it waits for them to end first, `CALL_WAIT` at most.
+async fn wait_for_calls(state: &AppState) {
+    let since = std::time::Instant::now();
+    let mut said = false;
+    while calls_under_way(state) && since.elapsed() < CALL_WAIT {
+        if !said {
+            set_step(words("Waiting for the calls under way to end"));
+            tracing::info!("The restart waits for the calls under way to end");
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Whether a call is under way, in any workspace.
+fn calls_under_way(state: &AppState) -> bool {
+    state.install.all().iter().any(|workspace| workspace.live.calls(|calls| calls.any()))
 }
 
 /// Replaces this process with the server's binary (as it is now), run with the same arguments and environment.
@@ -1251,6 +1289,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
                 by: who.id,
                 starts: 0,
                 asked_by: None,
+                by_itself: false,
             }),
             last: read_record(&state.layout).last,
         };
@@ -1331,6 +1370,7 @@ pub fn recover(layout: &Layout) {
             by: restart.by,
             starts: 0,
             asked_by: None,
+            by_itself: false,
         }),
         last: record.last.clone(),
     };
@@ -1375,6 +1415,9 @@ pub async fn restart_said(state: &AppState) -> String {
         Some(id) => user(id).await,
         None => None,
     };
+    if restart.by_itself {
+        return format!("{what} by {BY_ITSELF}");
+    }
     match user(restart.by).await {
         Some(who) => format!("{what} by {}", by_whom(&who, asker.as_ref())),
         None => what,
@@ -1419,6 +1462,7 @@ pub fn started(state: &AppState) {
         let who = crate::auth::user_by_id(&state.db, restart.by).await.ok().flatten();
         let what = body.english();
         let what = match &who {
+            _ if restart.by_itself => format!("{} by {BY_ITSELF}", lowered(&what)),
             Some(who) => format!("{} by {}", lowered(&what), by_whom(who, asker.as_ref())),
             None => lowered(&what),
         };
@@ -1772,6 +1816,7 @@ pub(crate) mod tests {
             by: users[0].id,
             starts: 1,
             asked_by: None,
+            by_itself: false,
         };
         write_record(&state.layout, &Record { previous: Some(gone.to_owned()), restart: Some(restart), last: None }).unwrap();
         // (No version is kept beside a test's binary: nothing to roll back to, said without a look at any history.)
@@ -1800,6 +1845,7 @@ pub(crate) mod tests {
             by: 1,
             starts: 0,
             asked_by: None,
+            by_itself: false,
         };
         let outcome = |restart: &Restart| outcome(restart).english();
         assert_eq!(outcome(&restart(Why::Update, Some(one), None, Some("dev"))), "Updated to dev · 0123456");

@@ -2304,5 +2304,9 @@
 	"An agent has no suggestions.": "Un agent n’a pas de suggestions.",
 	"Choose the provider and the model first.": "Choisissez d’abord le fournisseur et le modèle.",
 	"The suggestions in the message box are written with it: choose another provider for them first.": "Les suggestions de la zone de message sont écrites avec lui : choisissez d’abord un autre fournisseur pour elles.",
-	"A model's name is at most 200 characters.": "Le nom d’un modèle fait au plus 200 caractères."
+	"A model's name is at most 200 characters.": "Le nom d’un modèle fait au plus 200 caractères.",
+	"Checks every {minutes} min.": "Vérifie toutes les {minutes} min.",
+	"Installs updates by itself, restarting once no call is under way.": "Installe les mises à jour de lui-même, en redémarrant une fois qu’aucun appel n’est en cours.",
+	"Installs an update only when someone asks, from the server.": "N’installe une mise à jour que si quelqu’un le demande, depuis le serveur.",
+	"Waiting for the calls under way to end": "Attente de la fin des appels en cours"
 }
