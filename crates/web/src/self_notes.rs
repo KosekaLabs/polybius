@@ -28,6 +28,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    attachments::Recorder,
     i18n::{tr, trf},
     menu::Choice,
     store::{DraftKey, Store},
@@ -877,13 +878,17 @@ impl Doc {
     }
 }
 
-/// Makes a text area as tall as its text, so the pane scrolls, not the area.
-fn fit(node: NodeRef) {
-    if let Some(area) = node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
-        let style = area.style();
-        let _ = style.set_property("height", "auto");
-        let _ = style.set_property("height", &format!("{}px", area.scroll_height()));
-    }
+/// What the note's + adds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Add {
+    Voice,
+    Media,
+    Files,
+}
+
+/// What a voice recording is called, by the type it was recorded in.
+fn voice_name(mime: &str) -> &'static str {
+    if mime.contains("mp4") { "voice.m4a" } else { "voice.webm" }
 }
 
 /// A note's files then its voice recordings, under its text, those deleted from it (`gone`) left out: one to a line,
@@ -966,8 +971,8 @@ fn editor(
         folders,
     });
     let title_field = create_signal(title);
-    let text_field = create_signal(text);
-    let area = create_node_ref();
+    let host = create_node_ref();
+    let note_editor = crate::note_tools::Editor::new();
     let title_input = create_node_ref();
 
     // Each change is kept on this device at once, and saved once typing pauses.
@@ -988,14 +993,14 @@ fn editor(
             changed();
         }
     };
-    let typed_text = {
+    // The text, as the editor writes it (Markdown) after each change.
+    {
         let (doc, changed) = (Rc::clone(&doc), changed.clone());
-        move |e: web_sys::Event| {
-            *doc.text.borrow_mut() = crate::ui::input_value(&e);
-            fit(area);
+        note_editor.mount(host, text, tr("Note"), move |text| {
+            *doc.text.borrow_mut() = text;
             changed();
-        }
-    };
+        });
+    }
 
     // Saved when the page is hidden (a phone switching apps), and when the note is left.
     let on_hidden = {
@@ -1018,37 +1023,19 @@ fn editor(
             doc.save();
         }
     };
-    // The text area is fitted to its text again when the window changes width (a phone turned, a window resized), so
-    // no line of a long note ends up cut off under its foot. Only then: a phone's keyboard coming or going changes
-    // the window's height alone, and fitting while it comes would move what scrolls under the caret.
-    let width = || web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
-    let mut fitted_at = width();
-    let on_resized = Closure::<dyn FnMut()>::new(move || {
-        let now = width();
-        if now != fitted_at {
-            fitted_at = now;
-            fit(area);
-        }
-    });
-    if let Some(window) = web_sys::window() {
-        let _ = window.add_event_listener_with_callback("resize", on_resized.as_ref().unchecked_ref());
-    }
     on_cleanup({
         let finish = finish.clone();
         move || {
-            if let Some(window) = web_sys::window() {
-                let _ = window.remove_event_listener_with_callback("resize", on_resized.as_ref().unchecked_ref());
-                if let Some(document) = window.document() {
-                    let _ =
-                        document.remove_event_listener_with_callback("visibilitychange", on_hidden.as_ref().unchecked_ref());
-                }
+            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                let _ = document.remove_event_listener_with_callback("visibilitychange", on_hidden.as_ref().unchecked_ref());
             }
-            drop(on_resized);
             drop(on_hidden);
             finish();
         }
     });
     let back = move || crate::ui::cross_fade(move || open.set(None));
+    // The phone's back goes back to the notes too.
+    crate::note_tools::back_closes(back);
     // The way back names where it goes: the folder the note is in, else the quick notes.
     let back_to = match opened {
         Opened::Note(id) => folders.with_untracked(|f| f.folder_of(id).map(str::to_owned)),
@@ -1065,15 +1052,12 @@ fn editor(
     let on_title_key = move |e: web_sys::KeyboardEvent| {
         if e.key() == "Enter" && !e.is_composing() {
             e.prevent_default();
-            if let Some(area) = area.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
-                let _ = area.focus();
-            }
+            note_editor.focus();
         } else {
             on_key(e);
         }
     };
     on_mount(move || {
-        fit(area);
         // A new note starts at its title.
         if matches!(opened, Opened::New(_))
             && let Some(input) = title_input.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok())
@@ -1128,6 +1112,159 @@ fn editor(
         (false, None) => String::new(),
     });
 
+    // The recorder: a recording ends in the note (sent, or when the note is left while it records).
+    let recorder = Recorder::new();
+    // (The page's, which records in conversations.)
+    let page_recorder = try_use_context::<Recorder>();
+    let key: DraftKey = (channel_id, None);
+    let record = {
+        let doc = Rc::clone(&doc);
+        move || {
+            if recorder.busy() {
+                recorder.toggle_pause();
+                return;
+            }
+            // (One microphone: a voice message recording in a conversation is stopped there first.)
+            if page_recorder.is_some_and(|page| untrack(|| page.busy())) {
+                store.notice.set(Some(tr("A voice message is being recorded in a conversation. Stop it there first.").into()));
+                return;
+            }
+            let doc = Rc::clone(&doc);
+            recorder.start(store, key, move |blob, ms, _send, pieces| {
+                let doc = Rc::clone(&doc);
+                spawn_local(async move {
+                    match api::upload(&blob, voice_name(&blob.type_()), Some(ms), Some(&pieces.live_key())).await {
+                        Ok(voice) => {
+                            doc.files.borrow_mut().push(voice.id);
+                            doc.keep();
+                            doc.save();
+                        }
+                        // Kept, to become a note of its own once it is in.
+                        Err(_) => {
+                            crate::composer::keep_clip(store, key, blob, ms, Some(pieces.live_key()));
+                            store
+                                .notice
+                                .set(Some(tr("The voice note could not be added. It was kept as a note of its own.").into()));
+                        }
+                    }
+                    pieces.forget();
+                });
+            });
+        }
+    };
+    // Pictures and documents: chosen with the + beside the microphone, each sent up and added to the note as it comes.
+    let picker = create_node_ref();
+    let on_picked = {
+        let doc = Rc::clone(&doc);
+        move |e: web_sys::Event| {
+            let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+            if let Some(files) = input.files() {
+                for index in 0..files.length() {
+                    let Some(file) = files.get(index) else { continue };
+                    let doc = Rc::clone(&doc);
+                    spawn_local(async move {
+                        match api::upload(&file, &file.name(), None, None).await {
+                            Ok(added) => {
+                                doc.files.borrow_mut().push(added.id);
+                                doc.keep();
+                                doc.save();
+                            }
+                            Err(_) => store.notice.set(Some(trf("{name} could not be added.", &[("name", &file.name())]))),
+                        }
+                    });
+                }
+            }
+            input.set_value("");
+        }
+    };
+    // What can be added to the note, from the + at the bar's start: a voice note, pictures and videos, or files.
+    let media_picker = create_node_ref();
+    let adding = create_signal(None::<web_sys::Element>);
+    let add_menu = {
+        let record = record.clone();
+        move || {
+            let Some(anchor) = adding.get_clone() else { return view! {} };
+            let record = record.clone();
+            let choices = vec![
+                Choice::new(Add::Voice, tr("Voice note")).with_icon("microphone"),
+                Choice::new(Add::Media, tr("Photos and videos")).with_icon("gallery"),
+                Choice::new(Add::Files, tr("Files")).with_icon("paperclip"),
+            ];
+            let pick = move |what: Add| {
+                let chooser = match what {
+                    Add::Voice => return record(),
+                    Add::Media => media_picker,
+                    Add::Files => picker,
+                };
+                if let Some(input) = chooser.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+                    input.click();
+                }
+            };
+            crate::menu::anchored(anchor, tr("Add to the note"), choices, 0, pick, move || adding.set(None))
+        }
+    };
+    // The bar: the + then the formatting, or the recording under way in their place.
+    let bar = {
+        let record = record.clone();
+        let on_picked = on_picked.clone();
+        move || {
+            let on_picked = on_picked.clone();
+            let pickers = view! {
+                input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked.clone())
+                input(r#ref=media_picker, r#type="file", multiple=true, accept="image/*,video/*", class="hidden", on:change=on_picked)
+            };
+            if recorder.busy() {
+                let record = record.clone();
+                view! {
+                    (pickers)
+                    div(class="note-rec", role="group", aria-label=move || trf("Recording {time}", &[("time", &recorder.elapsed_text())])) {
+                        button(
+                            r#type="button",
+                            class="rec-round rec-cancel",
+                            aria-label=tr("Throw the recording away"),
+                            title=tr("Throw the recording away"),
+                            on:click=move |_| recorder.stop(true),
+                        ) { (icon("close", "h-5 w-5")) }
+                        button(
+                            r#type="button",
+                            class=move || if recorder.paused.get() { "rec-pill paused" } else { "rec-pill" },
+                            aria-pressed=move || if recorder.paused.get() { "true" } else { "false" },
+                            aria-label=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
+                            title=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
+                            on:click=move |_| record(),
+                        ) {
+                            span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
+                            span(class="rec-time") { (recorder.elapsed_text()) }
+                        }
+                        button(
+                            r#type="button",
+                            class="rec-round rec-send",
+                            aria-label=tr("Add it to the note"),
+                            title=tr("Add it to the note"),
+                            on:click=move |_| recorder.stop(false),
+                        ) { (icon("check", "h-5 w-5")) }
+                    }
+                }
+            } else {
+                view! {
+                    (pickers)
+                    button(
+                        r#type="button",
+                        class="note-tool note-add",
+                        aria-label=tr("Add to the note"),
+                        title=tr("Add to the note"),
+                        aria-haspopup="menu",
+                        on:mousedown=|e: web_sys::MouseEvent| e.prevent_default(),
+                        on:click=move |e: web_sys::MouseEvent| {
+                            adding.set(e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()));
+                        },
+                    ) { (icon("add", "h-5 w-5")) }
+                    (crate::note_tools::strip(note_editor))
+                }
+            }
+        }
+    };
+
     view! {
         div(class="view-layer note-open-layer") {
             // (It keeps room for Polybius's own keyboard itself, under the note's end: `own`, styles.css.)
@@ -1150,18 +1287,7 @@ fn editor(
                             on:input=typed,
                             on:keydown=on_title_key,
                         )
-                        textarea(
-                            r#ref=area,
-                            class="note-text-field",
-                            placeholder=tr("Note"),
-                            aria-label=tr("Note"),
-                            autocapitalize="sentences",
-                            data-suggest="",
-                            rows="6",
-                            bind:value=text_field,
-                            on:input=typed_text,
-                            on:keydown=on_key,
-                        )
+                        div(r#ref=host, class="note-editor-host")
                         div(class="note-files") { (files) }
                     }
                 }
@@ -1172,7 +1298,7 @@ fn editor(
                 div(class="note-bar mx-auto h-[var(--entry-height)] w-full max-w-[60rem] pl-1/3") {
                     button(
                         r#type="button",
-                        class="btn btn-glass pl-1/2",
+                        class="btn note-back pl-1/2",
                         aria-label=tr("Back to your notes"),
                         on:click=move |_| back(),
                     ) {
@@ -1180,12 +1306,15 @@ fn editor(
                         (back_to.clone())
                     }
                     span(
-                        class=move || if said.with(String::is_empty) { "note-when invisible" } else { "note-when glass-chip" },
+                        class=move || if said.with(String::is_empty) { "note-when invisible" } else { "note-when" },
                         aria-live="polite",
                     ) { (said.get_clone()) }
                 }
             }
             div(class="menu-blur lower note-lower", data-blur="to bottom", aria-hidden="true")
+            // (It keeps the focus in the note: the keyboard stays, and the words chosen.)
+            div(class="note-tools", data-size-var="--note-tools-height") { (bar) }
+            (add_menu)
         }
     }
 }
@@ -1406,5 +1535,11 @@ mod tests {
         let kept =
             Backup { id: Some(4), title: String::new(), text: "y".into(), files: vec![7], removed: vec![3], base: Some(99) };
         assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);
+    }
+
+    #[test]
+    fn a_voice_recording_is_named_by_its_type() {
+        assert_eq!(voice_name("audio/mp4"), "voice.m4a");
+        assert_eq!(voice_name("audio/webm;codecs=opus"), "voice.webm");
     }
 }

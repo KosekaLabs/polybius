@@ -1805,6 +1805,8 @@ const FIELDS = [
 	'input[type="password"]',
 	'input[type="number"]',
 	"textarea",
+	// (A note's editor, public/notes/editor.js, which hands the keyboard its own editing: `polybiusHooks`.)
+	"[data-rich-field]",
 ].join(", ")
 const KEPT = '.xterm, [data-system-keyboard]'
 const SET_MODE = "data-pkb-inputmode" // (the field's own `inputmode`, while the keyboard's stands in its place)
@@ -1882,6 +1884,7 @@ function capitalizes(field) {
 function hooksOf(field) {
 	let hooks = fieldHooks.get(field)
 	if (hooks) return hooks
+	if (field.polybiusHooks) return richHooksOf(field)
 	const span = () => {
 		const end = field.value.length
 		try {
@@ -1970,6 +1973,36 @@ function hooksOf(field) {
 	return hooks
 }
 
+// What the keyboard needs of a note's editor: its own editing, the caret's line kept in view after each change.
+function richHooksOf(field) {
+	const own = field.polybiusHooks
+	const kept = (act) => (...args) => {
+		const done = act(...args)
+		caretInView(field)
+		return done
+	}
+	const hooks = {
+		root: field,
+		editor: field,
+		field: true,
+		suggests: field.hasAttribute("data-suggest"),
+		text: () => own.text(),
+		insert: kept(own.insert),
+		backspace: kept(own.backspace),
+		enter: kept(own.enter),
+		tab: kept(own.tab),
+		replace: kept(own.replace),
+		move: kept(own.move),
+		blur() {
+			field.blur()
+		},
+		ready: () => false,
+		send() {},
+	}
+	fieldHooks.set(field, hooks)
+	return hooks
+}
+
 // A field took the focus: the keyboard types into it, and the field stays in view above it once it is up.
 function onFieldFocus(event) {
 	const field = event.target
@@ -2051,10 +2084,29 @@ function caretInView(field, smooth = false) {
 	if (shown?.editor !== field || typeof getComputedStyle !== "function" || !field.isConnected) return
 	const scroller = scrollerOf(field)
 	if (!scroller) return
-	const line = caretLine(field)
-	const box = field.getBoundingClientRect()
-	const top = box.top + (parseFloat(getComputedStyle(field).borderTopWidth) || 0) + line.top - (field.tagName === "TEXTAREA" ? field.scrollTop : 0)
-	const bottom = top + line.height
+	let top
+	let bottom
+	if (field.isContentEditable) {
+		// (A note's editor: where the caret is drawn, else its line.)
+		const selection = document.getSelection()
+		if (!selection?.rangeCount) return
+		const range = selection.getRangeAt(0)
+		const rects = range.getClientRects()
+		let rect = rects[rects.length - 1]
+		if (!rect || !rect.height) {
+			let node = range.endContainer
+			if (node.nodeType !== 1) node = node.parentNode
+			rect = node?.getBoundingClientRect?.()
+		}
+		if (!rect) return
+		top = rect.top
+		bottom = rect.bottom
+	} else {
+		const line = caretLine(field)
+		const box = field.getBoundingClientRect()
+		top = box.top + (parseFloat(getComputedStyle(field).borderTopWidth) || 0) + line.top - (field.tagName === "TEXTAREA" ? field.scrollTop : 0)
+		bottom = top + line.height
+	}
 	const frame = scroller.getBoundingClientRect()
 	const own = scroller === field ? null : getComputedStyle(scroller)
 	const space = 8

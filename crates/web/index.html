@@ -194,6 +194,7 @@
 		<script type="module" src="/audio/voice.js"></script>
 		<script type="module" src="/prompt/keyboard.js"></script>
 		<script type="module" src="/prompt/prompt.js"></script>
+		<script type="module" src="/notes/editor.js"></script>
 		<link data-trunk rel="copy-dir" href="public" data-target-path="." />
 		<link data-trunk rel="css" href="themes.css" />
 		<link data-trunk rel="tailwind-css" href="styles.css" />
@@ -212,7 +213,8 @@
 		     would add an entry each time: one the app did not follow is followed here, in place (a heading's `#anchor`
 		     scrolls to it; another of the app's addresses replaces this one). No form is ever sent by the
 		     browser either (each is the app's). And should the history hold an entry of this page all the same (left by the
-		     browser), a step back or forward to it changes nothing: the address stays as it was. -->
+		     browser), a step back or forward to it changes nothing: the address stays as it was. Only an open note leaves a
+		     step, which the phone's back takes to close it (`polybiusLayer`). -->
 		<script>
 			;(() => {
 				// (Last, once the app's own handlers had the click: one it did not follow itself is followed here, in place.)
@@ -237,9 +239,36 @@
 				document.addEventListener("submit", (event) => event.preventDefault(), true)
 				const here = () => location.pathname + location.search
 				let kept = here()
+				// One exception: a layer the phone's back closes (an open note, which goes back to the notes). As it opens it
+				// puts one step of this page's own in the history (`polybiusLayer.open(close)`, its number back); the
+				// phone's back takes that step and closes it; closed by the app (`polybiusLayer.done(number)`), its step
+				// is taken back unseen.
+				const push = history.pushState.bind(history)
+				const layers = []
+				let unseen = 0
+				let numbered = 0
+				window.polybiusLayer = {
+					open(close) {
+						push({polybiusLayer: ++numbered}, "", kept)
+						layers.push({number: numbered, close})
+						return numbered
+					},
+					done(number) {
+						const at = layers.findIndex((layer) => layer.number === number)
+						if (at < 0) return
+						layers.splice(at, 1)
+						unseen++
+						history.back()
+					},
+				}
 				addEventListener("popstate", () => {
 					// (Within this page only: the address stays the one it had, and the app never follows the step.)
 					history.replaceState(history.state, "", kept)
+					if (unseen) {
+						unseen--
+						return
+					}
+					layers.pop()?.close()
 				})
 				addEventListener("hashchange", () => {
 					history.replaceState(history.state, "", kept)

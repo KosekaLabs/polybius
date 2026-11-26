@@ -2043,6 +2043,145 @@
 		animation: blink 1.1s ease-in-out infinite;
 	}
 
+	/* A voice message being recorded in notes to self (`self_notes.rs`): throw it away, its sound bars and length in a
+	   pill, and send. */
+	.rec-round,
+	.rec-pill {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 40px;
+		border: 0;
+		border-radius: 9999px;
+		cursor: pointer;
+		transition:
+			background-color 0.2s var(--ease),
+			color 0.2s var(--ease),
+			transform 0.2s var(--ease);
+	}
+
+	.rec-round {
+		flex: none;
+		width: 40px;
+		background-color: var(--hover);
+		color: rgb(var(--text));
+		animation: rec-pop var(--spawn) var(--ease-out) 0.06s backwards;
+	}
+
+	.rec-pill {
+		gap: var(--space-1-2);
+		min-width: 7.5rem;
+		padding: 0 var(--space);
+		background-color: var(--hover);
+		color: rgb(var(--text));
+		font-size: 0.9375rem;
+		animation: rec-open var(--spawn) var(--ease-out) backwards;
+	}
+
+	.rec-round:active,
+	.rec-pill:active {
+		transform: scale(0.95);
+	}
+
+	.rec-round:focus-visible,
+	.rec-pill:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 1.5px rgb(var(--accent) / 0.55);
+	}
+
+	@media (hover: hover) {
+		.rec-cancel:hover,
+		.rec-pill:hover {
+			background-color: color-mix(in srgb, rgb(var(--text)) 12%, transparent);
+		}
+	}
+
+	.rec-time {
+		min-width: 2.5rem;
+		font-variant-numeric: tabular-nums;
+		text-align: left;
+	}
+
+	/* The sound bars: five, rising and falling out of step while it records; still and fainter while paused. */
+	.rec-bars {
+		display: inline-flex;
+		align-items: center;
+		gap: 2.5px;
+		height: 18px;
+	}
+
+	.rec-bars > span {
+		width: 3px;
+		height: 100%;
+		border-radius: 9999px;
+		background-color: currentColor;
+		transform-origin: center;
+		animation: rec-bar 0.9s var(--ease-soft) infinite alternate;
+	}
+
+	.rec-bars > span:nth-child(1) {
+		animation-delay: -0.45s;
+	}
+
+	.rec-bars > span:nth-child(2) {
+		animation-delay: -0.15s;
+	}
+
+	.rec-bars > span:nth-child(3) {
+		animation-delay: -0.6s;
+	}
+
+	.rec-bars > span:nth-child(4) {
+		animation-delay: -0.3s;
+	}
+
+	.rec-bars > span:nth-child(5) {
+		animation-delay: -0.75s;
+	}
+
+	.rec-pill.paused .rec-bars > span,
+	.rec-bars.still > span {
+		animation: none;
+		opacity: 0.45;
+	}
+
+	/* The bars of a recording held, still: a fixed rhythm of heights. */
+	.rec-bars.still > span:nth-child(odd) {
+		transform: scaleY(0.55);
+	}
+
+	.rec-bars.still > span:nth-child(3) {
+		transform: scaleY(1);
+	}
+
+	.rec-pill.paused .rec-time {
+		color: rgb(var(--muted));
+	}
+
+	@keyframes rec-bar {
+		0% {
+			transform: scaleY(0.25);
+		}
+
+		100% {
+			transform: scaleY(1);
+		}
+	}
+
+	@keyframes rec-open {
+		from {
+			opacity: 0;
+			transform: scaleX(0.45);
+		}
+	}
+
+	@keyframes rec-pop {
+		from {
+			opacity: 0;
+			transform: scale(0.6);
+		}
+	}
+
 	/* ---------------------------------------------------------------------------------------------------------------
 	 * People and channels.
 	 * ------------------------------------------------------------------------------------------------------------- */
@@ -7150,7 +7289,399 @@
 	}
 
 	.note-sheet {
-		padding: var(--space-2) var(--space-1-2) 0;
+		padding: 0 var(--space-1-2);
+	}
+
+	/* The way back and the time float on the blur alone, with no pill of their own. */
+	.note-back {
+		background: transparent;
+		box-shadow: none;
+	}
+
+	/* The note starts right under them: the blur under the bar is shorter while a note is open, so its title shows
+	   clear at rest. */
+	section:has(.view-layer:not(.away) > .note-open-layer) > .menu-blur.upper {
+		height: calc(var(--header-height, 64px) + var(--space));
+	}
+
+	/* The note's text, written as it looks (public/notes/editor.js): a column of lines, each its kind (headings, lists,
+	   tasks), its level and its place; within a line, the words' looks. The same classes (`rich-…`) give a note's
+	   formatting its look where it is rendered (markdown.rs, rich.rs). */
+	.note-editor-host {
+		margin-top: var(--space-2);
+	}
+
+	.note-editor {
+		position: relative;
+		min-height: 50vh;
+		color: rgb(var(--text));
+		font-size: 1rem;
+		line-height: 1.6;
+		white-space: pre-wrap;
+		overflow-wrap: break-word;
+		outline: none;
+		caret-color: rgb(var(--accent));
+	}
+
+	.note-editor[data-empty]::before {
+		content: attr(data-placeholder);
+		position: absolute;
+		inset-inline-start: 0;
+		top: 0;
+		color: rgb(var(--faint));
+		pointer-events: none;
+	}
+
+	.note-editor .nb {
+		position: relative;
+		min-height: 1.6em;
+	}
+
+	.note-editor .nb[data-kind="h1"] {
+		margin-top: 0.4em;
+		font-size: 1.6rem;
+		font-weight: 700;
+		line-height: 1.3;
+	}
+
+	.note-editor .nb[data-kind="h2"] {
+		margin-top: 0.3em;
+		font-size: 1.3rem;
+		font-weight: 650;
+		line-height: 1.35;
+	}
+
+	.note-editor .nb[data-kind="h3"] {
+		margin-top: 0.2em;
+		font-size: 1.1rem;
+		font-weight: 600;
+		line-height: 1.4;
+	}
+
+	.note-editor .nb[data-kind="ul"],
+	.note-editor .nb[data-kind="ol"],
+	.note-editor .nb[data-kind="check"] {
+		padding-inline-start: 1.6em;
+	}
+
+	.note-editor .nb[data-kind="ul"]::before,
+	.note-editor .nb[data-kind="ol"]::before,
+	.note-editor .nb[data-kind="check"]::before {
+		position: absolute;
+		inset-inline-start: 0;
+		top: 0;
+		width: 1.3em;
+		text-align: center;
+		color: rgb(var(--muted));
+		pointer-events: none;
+		user-select: none;
+	}
+
+	.note-editor .nb[data-kind="ul"]::before {
+		content: "•";
+	}
+
+	.note-editor .nb[data-kind="ul"][data-level="1"]::before,
+	.note-editor .nb[data-kind="ul"][data-level="3"]::before,
+	.note-editor .nb[data-kind="ul"][data-level="5"]::before {
+		content: "◦";
+	}
+
+	.note-editor .nb[data-kind="ol"]::before {
+		content: attr(data-n);
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* A task's box: a rounded square, filled with a check once done, its words then fainter and struck through. */
+	.note-editor .nb[data-kind="check"]::before {
+		content: "";
+		top: 0.3em;
+		inset-inline-start: 0.1em;
+		width: 1em;
+		height: 1em;
+		border: 1.5px solid rgb(var(--muted));
+		border-radius: 0.3em;
+		box-sizing: border-box;
+	}
+
+	.note-editor .nb[data-kind="check"][data-checked]::before {
+		content: "✓";
+		border-color: rgb(var(--accent));
+		background-color: rgb(var(--accent));
+		color: #fff;
+		font-size: 1em;
+		font-weight: 700;
+		line-height: calc(1em - 3px);
+		text-align: center;
+	}
+
+	.note-editor .nb[data-kind="check"][data-checked] {
+		color: rgb(var(--faint));
+		text-decoration: line-through;
+	}
+
+	.note-editor .nb[data-level="1"],
+	.rich-indent-1 {
+		margin-inline-start: 1.5em;
+	}
+
+	.note-editor .nb[data-level="2"],
+	.rich-indent-2 {
+		margin-inline-start: 3em;
+	}
+
+	.note-editor .nb[data-level="3"],
+	.rich-indent-3 {
+		margin-inline-start: 4.5em;
+	}
+
+	.note-editor .nb[data-level="4"],
+	.rich-indent-4 {
+		margin-inline-start: 6em;
+	}
+
+	.note-editor .nb[data-level="5"],
+	.note-editor .nb[data-level="6"],
+	.note-editor .nb[data-level="7"],
+	.note-editor .nb[data-level="8"],
+	.rich-indent-5,
+	.rich-indent-6,
+	.rich-indent-7,
+	.rich-indent-8 {
+		margin-inline-start: 7.5em;
+	}
+
+	.note-editor .nb[data-align="center"],
+	.rich-align-center {
+		text-align: center;
+	}
+
+	.note-editor .nb[data-align="right"],
+	.rich-align-right {
+		text-align: right;
+	}
+
+	/* The words' colours and highlights: a palette that reads in either mode. */
+	:root {
+		--rich-red: 214 64 64;
+		--rich-orange: 222 120 34;
+		--rich-yellow: 196 150 0;
+		--rich-green: 46 150 82;
+		--rich-blue: 52 118 222;
+		--rich-purple: 140 88 214;
+		--rich-pink: 214 74 150;
+		--rich-grey: 128 128 136;
+	}
+
+	:root[data-mode="dark"] {
+		--rich-red: 244 112 108;
+		--rich-orange: 246 158 84;
+		--rich-yellow: 238 200 72;
+		--rich-green: 108 200 132;
+		--rich-blue: 112 166 246;
+		--rich-purple: 182 140 246;
+		--rich-pink: 240 130 190;
+		--rich-grey: 168 168 178;
+	}
+
+	[data-color="red"], .rich-color-red { color: rgb(var(--rich-red)); }
+	[data-color="orange"], .rich-color-orange { color: rgb(var(--rich-orange)); }
+	[data-color="yellow"], .rich-color-yellow { color: rgb(var(--rich-yellow)); }
+	[data-color="green"], .rich-color-green { color: rgb(var(--rich-green)); }
+	[data-color="blue"], .rich-color-blue { color: rgb(var(--rich-blue)); }
+	[data-color="purple"], .rich-color-purple { color: rgb(var(--rich-purple)); }
+	[data-color="pink"], .rich-color-pink { color: rgb(var(--rich-pink)); }
+	[data-color="grey"], .rich-color-grey { color: rgb(var(--rich-grey)); }
+	[data-mark="red"], .rich-mark-red { background-color: rgb(var(--rich-red) / 0.28); }
+	[data-mark="orange"], .rich-mark-orange { background-color: rgb(var(--rich-orange) / 0.28); }
+	[data-mark="yellow"], .rich-mark-yellow { background-color: rgb(var(--rich-yellow) / 0.32); }
+	[data-mark="green"], .rich-mark-green { background-color: rgb(var(--rich-green) / 0.28); }
+	[data-mark="blue"], .rich-mark-blue { background-color: rgb(var(--rich-blue) / 0.28); }
+	[data-mark="purple"], .rich-mark-purple { background-color: rgb(var(--rich-purple) / 0.28); }
+	[data-mark="pink"], .rich-mark-pink { background-color: rgb(var(--rich-pink) / 0.28); }
+	[data-mark="grey"], .rich-mark-grey { background-color: rgb(var(--rich-grey) / 0.28); }
+
+	[data-mark]:not([data-mark=""]),
+	[class*="rich-mark-"] {
+		border-radius: 0.2em;
+		box-decoration-break: clone;
+		-webkit-box-decoration-break: clone;
+	}
+
+	.note-editor [data-size="12"] { font-size: 12px; }
+	.note-editor [data-size="14"] { font-size: 14px; }
+	.note-editor [data-size="16"] { font-size: 16px; }
+	.note-editor [data-size="18"] { font-size: 18px; }
+	.note-editor [data-size="20"] { font-size: 20px; }
+	.note-editor [data-size="24"] { font-size: 24px; }
+	.note-editor [data-size="28"] { font-size: 28px; }
+	.note-editor [data-size="32"] { font-size: 32px; }
+
+	/* The bar of formatting: a pill of glass floating at the note's foot, rising onto Polybius's own keyboard with it
+	   (on the compositor, as the message box does); the + at its start, then the strip that slides sideways, fading
+	   at its ends as its buttons pass them. */
+	.note-tools {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: calc(var(--safe-bottom, 0px) + var(--space));
+		z-index: 30;
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		width: calc(100% - 2 * var(--space));
+		max-width: 44rem;
+		margin-inline: auto;
+		padding: 4px;
+		border-radius: 9999px;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			var(--glass-light),
+			var(--glass-shadow);
+		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
+		transition: transform var(--keyboard-slide, 0.28s) var(--keyboard-curve, ease);
+	}
+
+	:root.own-keyboard-up .note-tools {
+		transform: translateY(calc(-1 * var(--keyboard-lift, 0px) + var(--safe-bottom, 0px) + var(--space) - 14px));
+	}
+
+	.note-tools-strip {
+		display: flex;
+		flex: 1;
+		min-width: 0;
+		align-items: center;
+		gap: 2px;
+		overflow-x: auto;
+		overscroll-behavior-x: contain;
+		scrollbar-width: none;
+		-webkit-mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 14px), transparent);
+		mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 14px), transparent);
+		padding-inline: 6px;
+	}
+
+	.note-tools-strip::-webkit-scrollbar {
+		display: none;
+	}
+
+	.note-tool {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		gap: 2px;
+		min-width: 2.5rem;
+		height: 2.5rem;
+		padding: 0 0.5rem;
+		border: 0;
+		border-radius: 9999px;
+		background: transparent;
+		color: rgb(var(--text));
+		-webkit-tap-highlight-color: transparent;
+		transition:
+			background-color 0.15s var(--ease),
+			color 0.15s var(--ease),
+			transform 0.15s var(--ease);
+	}
+
+	.note-tool:active {
+		transform: scale(0.92);
+	}
+
+	.note-tool.lit {
+		background-color: rgb(var(--accent) / 0.16);
+		color: rgb(var(--accent));
+	}
+
+	.note-tool.note-add {
+		background-color: var(--hover);
+	}
+
+	.note-tool-letter {
+		min-width: 1.1rem;
+		font-size: 1.05rem;
+		font-weight: 650;
+		line-height: 1.2;
+		text-align: center;
+		box-shadow: inset 0 -3px 0 currentColor;
+	}
+
+	.note-tool-letter.note-tool-mark {
+		padding: 0 3px;
+		border-radius: 3px;
+		box-shadow: none;
+		color: rgb(var(--text));
+	}
+
+	.note-tool-letter.note-tool-mark:not([class*="rich-mark-"]),
+	.note-tool-letter.note-tool-mark.rich-mark- {
+		background-color: rgb(var(--rich-yellow) / 0.32);
+	}
+
+	.note-tool-size,
+	.note-tool-word {
+		font-size: 0.95rem;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.note-tool-caret {
+		width: 0;
+		height: 0;
+		margin-inline-start: 2px;
+		border-inline: 3.5px solid transparent;
+		border-top: 4.5px solid currentColor;
+		opacity: 0.7;
+	}
+
+	.note-swatch {
+		width: 1.4rem;
+		height: 1.4rem;
+		border-radius: 9999px;
+		background-color: currentColor;
+	}
+
+	.note-swatch.rich-color-,
+	.note-swatch-mark.rich-mark- {
+		background: transparent;
+		box-shadow: inset 0 0 0 1.5px rgb(var(--muted));
+		background-image: linear-gradient(135deg, transparent 46%, rgb(var(--muted)) 46%, rgb(var(--muted)) 54%, transparent 54%);
+	}
+
+	.note-swatch-mark {
+		background-color: transparent;
+	}
+
+	.note-style-h1 {
+		font-size: 1.15rem;
+		font-weight: 700;
+	}
+
+	.note-style-h2 {
+		font-size: 1.05rem;
+		font-weight: 650;
+	}
+
+	.note-style-h3 {
+		font-size: 0.95rem;
+		font-weight: 600;
+	}
+
+	.note-style-p {
+		font-weight: 400;
+	}
+
+	/* A voice note being recorded: in the bar, in its buttons' place. */
+	.note-tools > .note-rec {
+		display: flex;
+		flex: 1;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-1-2);
 	}
 
 	/* The note scrolls from under its bar down to the window's bottom, and, while Polybius's own keyboard is up, down to
@@ -7159,10 +7690,10 @@
 	   once as the keyboard comes, under the note's end, where nothing moves. */
 	.note-scroll {
 		--note-suggest-room: 0px;
-		padding-top: calc(var(--header-height, 64px) + var(--header-ramp));
-		padding-bottom: calc(var(--keyboard-lift, 0px) + var(--note-suggest-room) + var(--safe-bottom, 0px) + var(--header-ramp));
-		scroll-padding-top: calc(var(--header-height, 64px) + var(--header-ramp));
-		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--note-suggest-room) + var(--header-ramp));
+		padding-top: calc(var(--header-height, 64px) + var(--space));
+		padding-bottom: calc(var(--keyboard-lift, 0px) + var(--note-suggest-room) + var(--note-tools-height, 3rem) + var(--space) + var(--safe-bottom, 0px) + var(--header-ramp));
+		scroll-padding-top: calc(var(--header-height, 64px) + var(--space));
+		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--note-suggest-room) + var(--note-tools-height, 3rem) + var(--space) + var(--header-ramp));
 	}
 
 	:root.own-keyboard-up .note-scroll {
@@ -7172,15 +7703,20 @@
 	/* Its lower blur, with no message box under the note: a short ramp at the window's bottom, and, with Polybius's own
 	   keyboard, from just above the suggestions down behind the keyboard, rising with it. */
 	.note-open-layer > .menu-blur.lower {
-		height: calc(var(--safe-bottom, 0px) + var(--header-ramp));
+		height: calc(var(--safe-bottom, 0px) + var(--note-tools-height, 3rem) + var(--space) + var(--header-ramp));
 	}
 
 	:root.own-keyboard .note-open-layer > .menu-blur.lower {
-		height: calc(var(--safe-bottom, 0px) + var(--header-ramp) + var(--own-keyboard, 0px));
+		height: calc(var(--safe-bottom, 0px) + var(--note-tools-height, 3rem) + var(--space) + var(--header-ramp) + var(--own-keyboard, 0px));
 	}
 
 	:root.own-keyboard-up .note-open-layer > .menu-blur.lower {
-		height: calc(var(--header-ramp) + 4rem + var(--own-keyboard, 0px));
+		height: calc(var(--header-ramp) + 4rem + var(--note-tools-height, 3rem) + var(--own-keyboard, 0px));
+	}
+
+	/* The suggestions over the keyboard stand above the bar, while a note is open. */
+	:root:has(.note-tools) .pkb-suggest.pkb-suggest-field {
+		bottom: calc(var(--own-keyboard, 0px) + var(--note-tools-height, 3rem) + 8px);
 	}
 
 	.note-title-field,
