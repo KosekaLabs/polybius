@@ -7283,8 +7283,9 @@
 	.note-when {
 		padding: var(--space-1-3) var(--space);
 		border-radius: 9999px;
-		color: rgb(var(--faint));
-		font-size: 0.75rem;
+		color: rgb(var(--text) / 0.72);
+		font-size: 0.8125rem;
+		font-weight: 500;
 		font-variant-numeric: tabular-nums;
 	}
 
@@ -7292,10 +7293,17 @@
 		padding: 0 var(--space-1-2);
 	}
 
-	/* The way back and the time float on the blur alone, with no pill of their own. */
+	/* The way back and the time float on the blur alone, with no pill of their own; the way back in white (the text's
+	   colour in light mode), clear over whatever passes under the blur. */
 	.note-back {
 		background: transparent;
 		box-shadow: none;
+		color: rgb(var(--text));
+		font-weight: 600;
+	}
+
+	:root[data-mode="dark"] .note-back {
+		color: #fff;
 	}
 
 	/* The note starts right under them: the blur under the bar is shorter while a note is open, so its title shows
@@ -7697,7 +7705,7 @@
 	}
 
 	:root.own-keyboard-up .note-scroll {
-		--note-suggest-room: 4rem;
+		--note-suggest-room: 5rem;
 	}
 
 	/* Its lower blur, with no message box under the note: a short ramp at the window's bottom, and, with Polybius's own
@@ -7711,12 +7719,13 @@
 	}
 
 	:root.own-keyboard-up .note-open-layer > .menu-blur.lower {
-		height: calc(var(--header-ramp) + 4rem + var(--note-tools-height, 3rem) + var(--own-keyboard, 0px));
+		height: calc(var(--header-ramp) + 5rem + var(--note-tools-height, 3rem) + var(--own-keyboard, 0px));
 	}
 
-	/* The suggestions over the keyboard stand above the bar, while a note is open. */
+	/* The suggestions over the keyboard stand above the bar, clear of it and its shadow, while a note is open (the bar's
+	   foot sits 14px over the keyboard, .note-tools). */
 	:root:has(.note-tools) .pkb-suggest.pkb-suggest-field {
-		bottom: calc(var(--own-keyboard, 0px) + var(--note-tools-height, 3rem) + 8px);
+		bottom: calc(var(--own-keyboard, 0px) + 14px + var(--note-tools-height, 3rem) + 12px);
 	}
 
 	.note-title-field,
@@ -7730,8 +7739,9 @@
 		outline: none;
 	}
 
-	.note-title-field {
-		font-size: 1.75rem;
+	/* (`input.`: over the phone's 16px for every field, base, which kept the title at the text's size.) */
+	input.note-title-field {
+		font-size: 1.875rem;
 		font-weight: 700;
 		line-height: 1.25;
 		letter-spacing: -0.015em;
