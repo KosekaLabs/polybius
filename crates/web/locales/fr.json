@@ -1446,6 +1446,7 @@
 	"This file changed since you opened it: reload it to see its latest version.": "Ce fichier a changé depuis que vous l’avez ouvert : rechargez-le pour voir sa dernière version.",
 	"This file does not exist.": "Ce fichier n’existe pas.",
 	"This file is not text.": "Ce fichier n’est pas du texte.",
+	"This file has no page to show.": "Ce fichier n’a pas de page à montrer.",
 	"This file is too large to open here.": "Ce fichier est trop gros pour être ouvert ici.",
 	"This file is too large to show here.": "Ce fichier est trop gros pour être affiché ici.",
 	"This file is too large.": "Ce fichier est trop gros.",
