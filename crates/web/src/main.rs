@@ -58,6 +58,7 @@ mod quick_search;
 mod reads;
 mod record_key;
 mod resolve;
+mod rich;
 mod review;
 mod running;
 mod self_notes;
