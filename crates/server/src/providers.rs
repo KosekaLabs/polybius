@@ -173,7 +173,7 @@ async fn used_by(state: &AppState, id: Id, shared: bool) -> ApiResult<Vec<String
                 using.push(if here {
                     agent.username.clone()
                 } else {
-                    format!("{}@{}", agent.username, workspace.workspace.slug)
+                    format!("{}@{}", agent.username, workspace.workspace.slug())
                 });
             }
         }

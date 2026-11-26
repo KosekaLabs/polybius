@@ -826,4 +826,84 @@ mod tests {
         // Whatever it is, a stored file runs nothing: no script, nothing loaded from elsewhere.
         assert!(SANDBOX.starts_with("sandbox;") && SANDBOX.contains("default-src 'none'"));
     }
+
+    /// A PDF of one page, 200 by 300 points, with a red square on it.
+    fn one_page_pdf() -> Vec<u8> {
+        let content = "1 0 0 rg 20 20 100 100 re f";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R /Resources << >> >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn a_pdfs_first_page_is_drawn_as_its_miniature() {
+        let png = first_page(one_page_pdf()).expect("drawn");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let (width, height) = (
+            u32::from_be_bytes(png[16..20].try_into().unwrap()),
+            u32::from_be_bytes(png[20..24].try_into().unwrap()),
+        );
+        assert_eq!((width, height), (480, 720), "PAGE_WIDTH wide, as tall as its shape makes it");
+        // What is no PDF is not drawn.
+        assert!(first_page(b"%PDF-1.4 nothing".to_vec()).is_none());
+        assert!(first_page(b"plain words".to_vec()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pdfs_page_is_drawn_once_and_one_that_cannot_be_is_not_tried_again() {
+        let folder = std::env::temp_dir().join(format!("polybius-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let files = folder.as_path();
+        let (good, bad) = (files.join("1"), files.join("2"));
+        std::fs::write(&good, one_page_pdf()).unwrap();
+        std::fs::write(&bad, b"not a pdf").unwrap();
+        let drawn = pdf_page(files, 1, &good).await.expect("drawn");
+        assert_eq!(std::fs::read(page_path(files, 1)).unwrap(), drawn, "kept beside the file");
+        // Kept: the file itself changed, the page is what was drawn.
+        std::fs::write(&good, b"changed").unwrap();
+        assert_eq!(pdf_page(files, 1, &good).await, Some(drawn));
+        assert_eq!(pdf_page(files, 2, &bad).await, None);
+        assert!(no_page_path(files, 2).exists());
+        // Its file removed, its page goes with it.
+        remove_stored(files, &[1, 2]).await;
+        assert!(!page_path(files, 1).exists() && !no_page_path(files, 2).exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn markdown_and_pdf_files_show_as_pages() {
+        let file = |name: &str, mime: &str| Attachment {
+            id: 1,
+            name: name.into(),
+            mime: mime.into(),
+            size: 1,
+            kind: polybius_protocol::AttachmentKind::File,
+            duration_ms: None,
+            transcript: None,
+        };
+        assert!(page_kind(&file("Plan.md", "application/octet-stream")) == Some(PageKind::Markdown));
+        assert!(page_kind(&file("notes", "text/markdown; charset=utf-8")) == Some(PageKind::Markdown));
+        assert!(page_kind(&file("Deck.PDF", "")) == Some(PageKind::Pdf));
+        assert!(page_kind(&file("scan", "application/pdf")) == Some(PageKind::Pdf));
+        assert!(page_kind(&file("photo.png", "image/png")).is_none());
+    }
 }

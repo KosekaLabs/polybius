@@ -83,6 +83,7 @@ mod selftest;
 mod server_read;
 mod session_limit;
 mod signing;
+mod slugs;
 mod space;
 mod suggest;
 mod speaking;

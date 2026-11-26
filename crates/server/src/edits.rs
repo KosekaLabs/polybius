@@ -356,6 +356,31 @@ impl Drop for TemporaryIndex {
     }
 }
 
+/// Commits `files` (path, text: each already there, written anew) on `branch`, on top of `parent`, as `identity`; answers
+/// the commit. Refused (a conflict) when the branch moved meanwhile: nothing is lost, it is for the caller to try again.
+pub(crate) async fn commit_texts(
+    git: &Git,
+    repo: &FsPath,
+    branch: &str,
+    parent: &str,
+    files: &[(String, String)],
+    message: &str,
+    identity: &Identity,
+) -> ApiResult<String> {
+    let edits: Vec<Edit> = files
+        .iter()
+        .map(|(path, text)| Edit::Write { path: path.clone(), content: Content::Text(text.clone()), new: false })
+        .collect();
+    let commit = write_commit(git, repo, Some(parent), &edits, message, identity).await?;
+    let full = format!("refs/heads/{branch}");
+    let moved = git.run_as(repo, &["update-ref", "-m", "commit", &full, &commit, parent], None, 1024, Some(identity)).await?;
+    if !moved.ok {
+        tracing::warn!("git update-ref failed: {}", moved.stderr);
+        return Err(ApiError::Conflict(words("{target} moved meanwhile: try again.").with("target", branch)));
+    }
+    Ok(commit)
+}
+
 /// Makes a new, empty repository's first commit on `branch`, holding `files` (path, text), as `identity`; answers it.
 pub(crate) async fn first_commit(
     git: &Git,

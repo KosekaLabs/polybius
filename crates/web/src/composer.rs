@@ -67,6 +67,9 @@ struct FileRef {
     /// A voice message's transcript, once known (shown in its chip's preview).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript: Option<String>,
+    /// A document's page (a Markdown document's or a PDF's, once uploaded), the address its miniature is drawn from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
 }
 
 impl FileRef {
@@ -83,6 +86,7 @@ impl FileRef {
             pending: false,
             voice_ms: if attachment.kind == AttachmentKind::Voice { attachment.duration_ms } else { None },
             transcript: attachment.transcript.clone(),
+            page: crate::attachments::shows_page(attachment).then(|| crate::attachments::page_url(attachment.id)),
         }
     }
 
@@ -100,6 +104,7 @@ impl FileRef {
             pending: true,
             voice_ms: upload.voice_ms,
             transcript: None,
+            page: None,
         }
     }
 

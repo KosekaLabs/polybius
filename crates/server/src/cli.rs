@@ -30,9 +30,9 @@ Commands:
                                from the web app.
   admin revoke USERNAME        Takes that back (never from the last admin), as root too.
   workspaces                   Lists the server's workspaces: each one's short name, name, heads and people.
-  workspace create SLUG NAME   Makes a workspace: SLUG is its short name in addresses (2 to 32 lowercase letters,
-                               digits and hyphens), NAME the name people see. The first person invited into it
-                               (`polybius invite --workspace SLUG`) is its head.
+  workspace create NAME        Makes a workspace called NAME; its short name in addresses follows its name (and
+                               follows it as it is renamed). The first person invited into it
+                               (`polybius invite --workspace SLUG`, its short name as it says) is its head.
   workspace                    Lists the workspace's heads, who run it. There is always one at least.
   workspace head USERNAME      Makes a person a head of the workspace (someone with an account in another
                                workspace joins it so).
@@ -614,12 +614,12 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             }
             Ok(lines.join("\n"))
         }
-        ("workspace", ["create", slug, name @ ..]) if !name.is_empty() => {
+        ("workspace", ["create", name @ ..]) if !name.is_empty() => {
             let name = name.join(" ");
-            let made = crate::workspaces::create(&state.install, None, slug, &name).await.map_err(said)?;
+            let made = crate::workspaces::create(&state.install, None, &name).await.map_err(said)?;
             Ok(format!(
                 "Made the workspace {} ({name}). Invite its first person, its head, with `polybius invite --workspace {}`.",
-                made.workspace.slug, made.workspace.slug
+                made.workspace.slug(), made.workspace.slug()
             ))
         }
         ("admin", []) => {

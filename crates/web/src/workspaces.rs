@@ -5,7 +5,7 @@
 //! The page shows one workspace at a time: the one its address names (`?w=<slug>`), else the one this device showed
 //! last, else the person's first (see `api::ws_path`). Opening another loads the page again, showing it.
 
-use polybius_protocol::{AcceptInvite, InviteInfo, NewWorkspace, Role, WorkspaceEntry, access::Act, clean_workspace_slug};
+use polybius_protocol::{AcceptInvite, InviteInfo, NewWorkspace, Role, WorkspaceEntry, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -149,43 +149,18 @@ pub fn keep_fresh(store: Store) {
     .forget();
 }
 
-/// A workspace's short name made from its name (lowercase letters, digits and hyphens), as a suggestion.
-pub fn slug_from(name: &str) -> String {
-    let mut slug = String::new();
-    for c in name.chars().flat_map(char::to_lowercase) {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            slug.push(c);
-        } else if !slug.is_empty() && !slug.ends_with('-') {
-            slug.push('-');
-        }
-        if slug.len() >= 32 {
-            break;
-        }
-    }
-    slug.trim_end_matches('-').to_owned()
-}
-
-/// The dialog that makes a workspace (an admin): its name, and its short name in addresses (made from the name until
-/// changed). Made, it opens.
+/// The dialog that makes a workspace (an admin): its name (its short name, in its address, follows it). Made, it opens.
 pub fn new_workspace(store: Store) -> View {
     let name = create_signal(String::new());
-    let slug = create_signal(String::new());
-    let slug_touched = create_signal(false);
     let busy = create_signal(false);
-    create_effect(move || {
-        let made = slug_from(&name.get_clone());
-        if !slug_touched.get_untracked() {
-            slug.set(made);
-        }
-    });
-    let ready = move || !name.with(|n| n.trim().is_empty()) && slug.with(|s| clean_workspace_slug(s).is_ok());
+    let ready = move || !name.with(|n| n.trim().is_empty());
     let create = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
         if busy.get() || !ready() {
             return;
         }
         busy.set(true);
-        let form = NewWorkspace { slug: slug.get_clone(), name: name.get_clone().trim().to_owned() };
+        let form = NewWorkspace { name: name.get_clone().trim().to_owned() };
         spawn_local(async move {
             match api::post::<WorkspaceEntry>("/api/workspaces", &form).await {
                 Ok(made) => api::open_workspace(&made.slug),
@@ -206,11 +181,6 @@ pub fn new_workspace(store: Store) -> View {
             label(class="block") {
                 span(class="label") { (tr("Name")) }
                 input(class="field", r#type="text", maxlength="64", autocomplete="off", bind:value=name)
-            }
-            label(class="block") {
-                span(class="label") { (tr("Short name")) }
-                input(class="field", r#type="text", maxlength="32", autocomplete="off", autocapitalize="off", "spellcheck"="false", bind:value=slug, on:input=move |_| slug_touched.set(true))
-                p(class="hint") { (tr("In its address: 2 to 32 lowercase letters, digits and hyphens. It never changes.")) }
             }
             div(class="flex justify-end gap-1 pt-1/3") {
                 button(r#type="button", class="btn", on:click=move |_| store.dialog.set(None)) { (tr("Cancel")) }
@@ -354,17 +324,4 @@ pub fn workspaces_card(store: Store) -> View {
         tr("Each has its own people, channels and agent. Its heads invite people into it."),
         content,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_short_name_is_made_from_a_name() {
-        assert_eq!(slug_from("Atlas Labs"), "atlas-labs");
-        assert_eq!(slug_from("  Équipe 2 — R&D!  "), "quipe-2-r-d");
-        assert_eq!(slug_from("---"), "");
-        assert!(clean_workspace_slug(&slug_from("A team with a very long name indeed, longer than that")).is_ok());
-    }
 }

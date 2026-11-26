@@ -276,12 +276,16 @@ pub fn slug_of(display_name: &str) -> String {
     if slug.is_empty() { "channel".to_owned() } else { slug.to_owned() }
 }
 
-/// A new channel's slug: its display name's, with a number after it when another channel has it already.
-async fn free_slug(conn: &turso::Connection, display_name: &str) -> ApiResult<String> {
+/// A channel's slug: its display name's, with a number after it when another channel (but `except`, the one renamed)
+/// has it already.
+pub(crate) async fn free_slug(conn: &turso::Connection, display_name: &str, except: Option<Id>) -> ApiResult<String> {
     let slug = slug_of(display_name);
     for candidate in std::iter::once(slug.clone()).chain((2..1000).map(|n| format!("{slug}-{n}"))) {
         let mut rows = conn
-            .query("SELECT 1 FROM channels WHERE kind = 'channel' AND lower(name) = lower(?1)", [candidate.as_str()])
+            .query(
+                "SELECT 1 FROM channels WHERE kind = 'channel' AND lower(name) = lower(?1) AND id != ?2",
+                (candidate.as_str(), except.unwrap_or(0)),
+            )
             .await?;
         if rows.next().await?.is_none() {
             return Ok(candidate);
@@ -359,7 +363,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         update_available,
         read_state,
         language,
-        slug: state.workspace.slug.clone(),
+        slug: state.workspace.slug(),
         workspaces,
     }))
 }
@@ -413,7 +417,7 @@ pub async fn make_channel(
         let conn = state.db.conn().await;
         let created = now();
         conn.execute("BEGIN", ()).await?;
-        let slug = match free_slug(&conn, &display_name).await {
+        let slug = match free_slug(&conn, &display_name, None).await {
             Ok(slug) => slug,
             Err(e) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -505,8 +509,8 @@ pub async fn channel_to_run(db: &Db, id: Id, access: &crate::access::Access) -> 
         .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into()))
 }
 
-/// `PATCH /api/channels/{id}`: whoever manages the channel changes its display name, topic or icon (its slug never
-/// changes).
+/// `PATCH /api/channels/{id}`: whoever manages the channel changes its display name, topic or icon. Its slug follows
+/// its name, and everything that goes by it (see `slugs`).
 pub async fn edit_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -518,7 +522,11 @@ pub async fn edit_channel(
         let topic = form.topic.as_deref().map(clean_topic);
         let icon = form.icon.as_deref().map(clean_icon).transpose()?;
         let _gate = state.writes.lock().await;
-        channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
+        let before = channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
+        let renamed = match &name {
+            Some(name) => crate::slugs::follow(&state, &before, name, &me).await?,
+            None => None,
+        };
         {
             let conn = state.db.conn().await;
             if let Some(name) = &name {
@@ -540,6 +548,25 @@ pub async fn edit_channel(
         }
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        if let Some((slug, moved)) = renamed {
+            let mut text = format!(
+                "Renamed #{} to #{slug} ({}): its folder, its repository and its data folder moved with it; the links to \
+                 its documents followed in {} messages, {} repositories' notes and {} agents' memories.",
+                before.name,
+                channel.shown_name(),
+                moved.messages,
+                moved.repositories,
+                moved.memories,
+            );
+            if moved.unpublished {
+                text.push_str(
+                    " Its publication went under the workspace's base, which now gives it another address: it is turned \
+                     off until someone turns it on again there.",
+                );
+            }
+            let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text);
+            crate::logbook::write_in(&state, &channel, None, entry).await;
+        }
         Ok(Json(channel))
     })
     .await
@@ -1441,7 +1468,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_channel_keeps_its_slug_when_renamed() {
+    async fn a_channels_slug_follows_its_name_and_everything_follows_its_slug() {
         let (state, data, users) = crate::deploy::tests::people("channel-slug").await;
         let ada = &users[0];
         let first = make_channel(&state, ada, "  Website redesign ", "", None, Vec::new()).await.unwrap();
@@ -1449,19 +1476,71 @@ mod tests {
         // Another channel called the same gets a slug of its own.
         let second = make_channel(&state, ada, "website Redesign", "", None, Vec::new()).await.unwrap();
         assert_eq!(second.name, "website-redesign-2");
+        // The first has a data folder with a file in it; the second links to its documents, in a message, in its notes,
+        // and in an agent's memory.
+        let kept = crate::channel_data::ready(&state.layout, &first).unwrap().join("run.log");
+        std::fs::write(&kept, "kept").unwrap();
+        let body = "Read [[#website-redesign/Base.md]] and https://x.example/?c=website-redesign&file=Plan.md, \
+                    not [[#website-redesign-2/Base.md]]";
+        let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let (linking, _) = post_as(&state, second.id, ada, form).await.unwrap();
+        let repo = state.git.path_of(second.id);
+        let tip = state.git.run(&repo, &["rev-parse", "refs/heads/main"], None, 100).await.unwrap().text().trim().to_owned();
+        let note = format!("{}\n# See [[#website-redesign/Base.md]]\n", crate::repos::DEFAULT_GITIGNORE);
+        let identity = crate::repos::Identity::of(ada, "https://x.example");
+        let files = [(".gitignore".to_owned(), note)];
+        crate::edits::commit_texts(&state.git, &repo, "main", &tip, &files, "docs: a link", &identity).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?1, 'fact', 'site', 'The site is in #website-redesign (not #website-redesign-2).', 'agent', 'active', 0, 0)",
+                [ada.id],
+            )
+            .await
+            .unwrap();
 
-        // Renamed, it shows its new name and keeps its slug.
+        // Renamed, it takes the slug its new name makes, and everything follows.
         let rename = |name: &str| EditChannel { display_name: Some(name.into()), ..EditChannel::default() };
+        let old_folder = state.layout.channel(&first).unwrap();
         let renamed =
             edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("Site"))).await.unwrap().0;
+        assert_eq!((renamed.name.as_str(), renamed.display_name.as_str()), ("site", "Site"));
+        let new_folder = state.layout.channel(&renamed).unwrap();
+        assert!(!old_folder.exists() && new_folder.ends_with("channels/site"));
+        assert_eq!(std::fs::read_to_string(new_folder.join("data/run.log")).unwrap(), "kept");
+        assert_eq!(state.git.path_of(first.id), new_folder.join("repository.git"));
+        assert!(state.git.refs(&state.git.path_of(first.id)).await.is_ok());
+        let linked = message_by_id(&state.db, linking.id).await.unwrap().unwrap();
         assert_eq!(
-            (renamed.name.as_str(), renamed.display_name.as_str(), renamed.shown_name()),
-            ("website-redesign", "Site", "Site")
+            linked.body,
+            "Read [[#site/Base.md]] and https://x.example/?c=site&file=Plan.md, not [[#website-redesign-2/Base.md]]"
         );
+        let shown = state.git.run(&repo, &["show", "main:.gitignore"], None, 1 << 20).await.unwrap().text();
+        assert!(shown.ends_with("# See [[#site/Base.md]]\n"), "{shown}");
+        let memory: String = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT text FROM memories WHERE key = 'site'", ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(memory, "The site is in #site (not #website-redesign-2).");
+
+        // Called as another is, it takes a number after it; called the same again, nothing moves.
+        let two = edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(second.id), Json(rename("SITE")))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(two.name, "site-2");
+        let again =
+            edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("site"))).await.unwrap().0;
+        assert_eq!((again.name.as_str(), again.display_name.as_str()), ("site", "site"));
+        assert!(new_folder.join("data/run.log").exists());
         // A name it may not have changes nothing.
         let refused = edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("-Site"))).await;
         assert!(matches!(refused, Err(ApiError::BadRequest(_))));
-        assert_eq!(channel_by_id(&state.db, first.id).await.unwrap().unwrap().display_name, "Site");
+        assert_eq!(channel_by_id(&state.db, first.id).await.unwrap().unwrap().name, "site");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

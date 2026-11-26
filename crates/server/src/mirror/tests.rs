@@ -892,7 +892,7 @@ async fn the_workspace_s_key_pushes_only_for_the_channels_under_the_base() {
     let said = key_words(&state, false).await.unwrap();
     let key = workspace_public_key(&state).unwrap();
     assert!(key.starts_with("ssh-ed25519 "), "{key}");
-    assert!(key.ends_with(&format!(" polybius publishes for {}", state.workspace.slug)), "{key}");
+    assert!(key.ends_with(&format!(" polybius publishes for {}", state.workspace.slug())), "{key}");
     assert!(said.ends_with(&key) && !said.contains("PRIVATE"), "{said}");
     assert_eq!(workspace_key(&state).parent(), deploy_key(&state.layout, 1).parent());
     #[cfg(unix)]

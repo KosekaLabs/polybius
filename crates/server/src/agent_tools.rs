@@ -1510,7 +1510,7 @@ const HANDOFF_OWN_FILE: &str = "Your handoff for the fresh session, plainly: whe
 
 /// The workspace tools, as the MCP server lists them.
 fn workspace_listing() -> Value {
-    let place = "`@username` for your direct conversation with that party, or `#channel` (its fixed name, or its \
+    let place = "`@username` for your direct conversation with that party, or `#channel` (its short name, or its \
                  display name when no other channel has it, or `#ID`)";
     let thread = json!({ "type": "integer", "description": "A thread's first message id, for that thread." });
     let wake = json!({ "type": "boolean", "description": "false: another agent it addresses is only told of it, \
@@ -1530,7 +1530,7 @@ fn workspace_listing() -> Value {
         {
             "name": "channels",
             "description": "The workspace's channels (every one, or only those of the person you work for, as the heads \
-                set it): its id, its fixed name (`#name`, which never changes), the name people see, its topic, whether \
+                set it): its id, its short name (`#name`, which follows the name people see when it is renamed), the name people see, its topic, whether \
                 it has a repository, and its members with their roles there (lead: they run it); then the archived \
                 channels the heads let you read, if any (`archived`, no members; read only).",
             "inputSchema": { "type": "object", "properties": {} },
