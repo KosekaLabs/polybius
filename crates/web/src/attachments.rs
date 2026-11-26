@@ -86,6 +86,57 @@ fn extension_of(name: &str) -> String {
     }
 }
 
+/// Whether a file is a Markdown document, shown as a page: its miniature, and its beginning in its preview.
+fn is_markdown(attachment: &Attachment) -> bool {
+    let mime = attachment.mime.to_ascii_lowercase();
+    mime.starts_with("text/markdown") || matches!(extension_of(&attachment.name).as_str(), "md" | "markdown")
+}
+
+/// How much of a Markdown document its miniature and preview show (its beginning), in bytes.
+const PAGE_BYTES: usize = 6000;
+
+thread_local! {
+    /// The Markdown documents' beginnings, rendered, by file (none while it is fetched).
+    static PAGES: RefCell<std::collections::HashMap<Id, Option<String>>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// A Markdown document's beginning, rendered, if it was fetched; else it is fetched (once), and every miniature of it
+/// on the page (`[data-page-of]`) is filled once it is there.
+fn page_of(attachment: &Attachment) -> Option<String> {
+    let id = attachment.id;
+    if let Some(known) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
+        return known;
+    }
+    PAGES.with_borrow_mut(|pages| pages.insert(id, None));
+    let path = format!("/api/files/{id}");
+    spawn_local(async move {
+        let Ok(bytes) = api::get_bytes(&path).await else {
+            PAGES.with_borrow_mut(|pages| pages.remove(&id));
+            return;
+        };
+        let html = crate::markdown::render(&beginning(&bytes), &[], None);
+        PAGES.with_borrow_mut(|pages| pages.insert(id, Some(html.clone())));
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        if let Ok(found) = document.query_selector_all(&format!("[data-page-of=\"{id}\"]")) {
+            for i in 0..found.length() {
+                if let Some(element) = found.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                    element.set_inner_html(&html);
+                }
+            }
+        }
+    });
+    None
+}
+
+/// A document's beginning: its first `PAGE_BYTES`, cut between two characters.
+fn beginning(bytes: &[u8]) -> String {
+    let mut end = bytes.len().min(PAGE_BYTES);
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 fn is_picture(attachment: &Attachment) -> bool {
     attachment.kind == AttachmentKind::Image || attachment.mime.to_ascii_lowercase().starts_with("image/")
 }
@@ -155,8 +206,16 @@ pub fn chip_html(attachment: &Attachment) -> String {
     let picture = is_picture(attachment);
     let url = if picture { file_url(attachment) } else { download_url(attachment) };
     let name = escape(&attachment.name);
+    let page = !picture && is_markdown(attachment);
     let face = if picture {
         format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#)
+    } else if page {
+        // A page: the document's beginning, small, standing as a picture's miniature does.
+        format!(
+            r#"<span class="file-page"><span class="file-page-text message-body" data-page-of="{}">{}</span></span>"#,
+            attachment.id,
+            page_of(attachment).unwrap_or_default()
+        )
     } else {
         format!(r#"<span class="icon" style="--i:url({})"></span>"#, crate::ui::icon_url(icon_name(attachment)))
     };
@@ -169,7 +228,13 @@ pub fn chip_html(attachment: &Attachment) -> String {
         size = escape(&size_text(attachment.size)),
         label = escape(&label),
         icon = icon_name(attachment),
-        image = if picture { r#" data-image="""# } else { "" },
+        image = if picture {
+            r#" data-image="""#
+        } else if page {
+            r#" data-page="""#
+        } else {
+            ""
+        },
     )
 }
 
@@ -357,8 +422,12 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     }
     let size = read("data-size");
     let size = if size.is_empty() { String::new() } else { format!(r#"<span class="file-preview-size">{size}</span>"#) };
+    let page = chip.query_selector("[data-page-of]").ok().flatten().map(|p| p.inner_html()).filter(|p| !p.is_empty());
     let shown = if chip.has_attribute("data-image") {
         format!(r#"<img class="file-preview-picture" src="{}" alt="" draggable="false">"#, read("href"))
+    } else if let Some(page) = page {
+        // A Markdown document's beginning, to read.
+        format!(r#"<div class="file-preview-page message-body">{page}</div>"#)
     } else {
         format!(
             r#"<div class="file-preview-card"><span class="icon" style="--i:url({})"></span><span class="file-preview-type">{}</span></div>"#,

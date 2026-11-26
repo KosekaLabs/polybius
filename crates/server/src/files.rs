@@ -422,6 +422,9 @@ pub(crate) async fn take_off(conn: &turso::Connection, message_id: Id, ids: &[Id
 pub async fn remove_stored(files: &FsPath, ids: &[Id]) {
     for id in ids {
         let _ = tokio::fs::remove_file(file_path(files, *id)).await;
+        // (And its page, drawn or not.)
+        let _ = tokio::fs::remove_file(page_path(files, *id)).await;
+        let _ = tokio::fs::remove_file(no_page_path(files, *id)).await;
     }
 }
 
@@ -595,6 +598,147 @@ pub async fn serve(
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     Ok(response.into_response())
+}
+
+/// How much of a Markdown document its page shows (its beginning), in bytes.
+const PAGE_TEXT: usize = 6000;
+/// The width of a PDF's first page as its miniature shows it, in pixels.
+const PAGE_WIDTH: f32 = 480.0;
+/// The largest PDF whose first page is drawn.
+const PAGE_PDF_MOST: u64 = 64 * 1024 * 1024;
+/// How long drawing a PDF's first page may take.
+const PAGE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What kind of page a file shows as: a Markdown document, a PDF, or none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    Markdown,
+    Pdf,
+}
+
+fn page_kind(attachment: &Attachment) -> Option<PageKind> {
+    let essence = essence(&attachment.mime);
+    let extension = attachment.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if essence == "application/pdf" || extension == "pdf" {
+        Some(PageKind::Pdf)
+    } else if essence == "text/markdown" || matches!(extension.as_str(), "md" | "markdown") {
+        Some(PageKind::Markdown)
+    } else {
+        None
+    }
+}
+
+/// Where a PDF's first page, drawn, is kept beside its file (and that it could not be drawn).
+fn page_path(files: &FsPath, id: Id) -> PathBuf {
+    files.join(format!("{id}.page.png"))
+}
+
+fn no_page_path(files: &FsPath, id: Id) -> PathBuf {
+    files.join(format!("{id}.page.none"))
+}
+
+/// One PDF drawn at a time: the server is shared.
+static DRAWING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// `GET /api/files/{id}/page`: a document's page, for its miniature and its preview, to whoever may read the file: a
+/// Markdown document's beginning (as text, the app renders it), a PDF's first page (a PNG, drawn once and kept beside
+/// the file). Not a download: it is not counted as one.
+pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
+    let not_found = || ApiError::NotFound("This file does not exist.".into());
+    let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
+    match message {
+        Some(message_id) => {
+            crate::chat::accessible_message(&state.db, message_id, &me).await?;
+        }
+        None if uploader == me.id => {}
+        None if in_draft_for(&state, uploader, id, me.id).await? => {}
+        None => return Err(not_found()),
+    }
+    let files = state.layout.files();
+    let stored = file_path(&files, id);
+    let no_page = || ApiError::NotFound("This file has no page to show.".into());
+    let (body, content_type) = match page_kind(&attachment).ok_or_else(no_page)? {
+        PageKind::Markdown => {
+            let mut bytes = Vec::with_capacity(PAGE_TEXT);
+            let file = tokio::fs::File::open(&stored).await.map_err(|_| not_found())?;
+            tokio::io::AsyncReadExt::read_to_end(&mut tokio::io::AsyncReadExt::take(file, PAGE_TEXT as u64), &mut bytes)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            // (Cut between two characters.)
+            let mut end = bytes.len();
+            while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() && bytes.len() - end < 4 {
+                end -= 1;
+            }
+            (String::from_utf8_lossy(&bytes[..end]).into_owned().into_bytes(), "text/plain; charset=utf-8")
+        }
+        PageKind::Pdf => (pdf_page(&files, id, &stored).await.ok_or_else(no_page)?, "image/png"),
+    };
+    let mut response = Body::from(body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400"));
+    Ok(response)
+}
+
+/// A PDF's first page as a PNG: kept from before, else drawn now (one at a time, `PAGE_TIME` at most) and kept. None
+/// when it cannot be drawn (that is kept too, so it is not tried again).
+async fn pdf_page(files: &FsPath, id: Id, stored: &FsPath) -> Option<Vec<u8>> {
+    let kept = page_path(files, id);
+    if let Ok(png) = tokio::fs::read(&kept).await {
+        return Some(png);
+    }
+    if tokio::fs::try_exists(no_page_path(files, id)).await.unwrap_or(false) {
+        return None;
+    }
+    let size = tokio::fs::metadata(stored).await.ok()?.len();
+    let _turn = DRAWING.acquire().await.ok()?;
+    // (Drawn meanwhile by another request.)
+    if let Ok(png) = tokio::fs::read(&kept).await {
+        return Some(png);
+    }
+    let drawn = if size > PAGE_PDF_MOST {
+        None
+    } else {
+        let bytes = tokio::fs::read(stored).await.ok()?;
+        let drawing = tokio::task::spawn_blocking(move || first_page(bytes));
+        tokio::time::timeout(PAGE_TIME, drawing).await.ok().and_then(Result::ok).flatten()
+    };
+    match &drawn {
+        Some(png) => {
+            let part = files.join(format!(".{id}.page.png.part"));
+            if tokio::fs::write(&part, png).await.is_ok() {
+                let _ = tokio::fs::rename(&part, &kept).await;
+            }
+        }
+        None => {
+            let _ = tokio::fs::write(no_page_path(files, id), b"").await;
+        }
+    }
+    drawn
+}
+
+/// A PDF's first page, drawn `PAGE_WIDTH` wide on white, as a PNG.
+fn first_page(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let pdf = hayro::hayro_syntax::Pdf::new(bytes).ok()?;
+    let pages = pdf.pages();
+    let page = pages.first()?;
+    let (width, _) = page.render_dimensions();
+    if width <= 0.0 {
+        return None;
+    }
+    let scale = (PAGE_WIDTH / width).min(4.0);
+    let settings = hayro::PixmapSettings { x_scale: scale, y_scale: scale, bg_color: hayro::vello_cpu::color::palette::css::WHITE };
+    let cache = hayro::RenderCache::new();
+    let pixmap = hayro::render(
+        page,
+        &cache,
+        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &settings,
+    );
+    pixmap.into_png().ok()
 }
 
 /// `PATCH /api/attachments/{id}`: corrects a voice message's transcript, while it is still its sender's, in their

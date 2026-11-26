@@ -1315,6 +1315,7 @@ mod tests {
             leads: Vec::new(),
             picture: None,
             archived_at: None,
+            versioning: Default::default(),
         }
     }
 

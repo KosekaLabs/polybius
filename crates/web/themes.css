@@ -153,7 +153,7 @@
 
 /* Firefox (and the browsers made from it, Zen among them) draws backdrop blurs slowly: a field's stack of layers was
    drawn again at every key typed, every move of the caret and every frame of a scroll, and typing lagged on a computer
-   (Amon, 2026-11-25). There, each layer takes a larger step of blur, so a field is two or three layers rather than five
+   (2026-11-25). There, each layer takes a larger step of blur, so a field is two or three layers rather than five
    or six: the same reach and the same full blur, in coarser steps. */
 @supports (-moz-appearance: none) {
 	:root {

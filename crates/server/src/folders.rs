@@ -244,6 +244,25 @@ async fn commit_change(
     Ok(commit)
 }
 
+/// The mode of `path` at `commit` (`100644`, `100755`…), if it is there.
+pub(crate) async fn mode_of(git: &Git, repo: &FsPath, commit: &str, path: &str) -> ApiResult<Option<String>> {
+    Ok(item(git, repo, Some(commit), path).await?.map(|i| i.mode))
+}
+
+/// Commits `added` (mode, object, path) onto `branch` (a full ref), found at `tip`, moving it only from there (see
+/// `commit_change`). Answers the branch's commit after it.
+pub(crate) async fn commit_on(
+    git: &Git,
+    repo: &FsPath,
+    branch: &str,
+    tip: &str,
+    added: &[(String, String, &String)],
+    message: &str,
+    identity: &Identity,
+) -> ApiResult<String> {
+    commit_change(git, repo, branch, Some(tip), &[], added, message, identity).await
+}
+
 /// The `.keep` files the folders a change empties need, so they stay (those `gone` itself, and under it, aside): every
 /// file of the tree, less those removed, plus those added, must leave something in each folder a removed path was in.
 fn keeps_needed(all: &BTreeMap<String, Item>, removed: &[&String], added: &[&String], gone: Option<&str>) -> Vec<String> {

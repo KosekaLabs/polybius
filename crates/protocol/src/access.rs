@@ -381,6 +381,7 @@ mod tests {
             leads: leads.to_vec(),
             picture: None,
             archived_at: None,
+            versioning: Default::default(),
         }
     }
 

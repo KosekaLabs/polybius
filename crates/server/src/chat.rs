@@ -127,7 +127,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
                         c.icon, c.created_by, r.name,
                         COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
                         (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND role = 'lead'),
-                        c.picture, c.archived_at
+                        c.picture, c.archived_at, c.versioning
                  FROM channels c LEFT JOIN repositories r ON r.channel_id = c.id
                  WHERE {condition} ORDER BY lower(shown), c.id"
             ),
@@ -151,6 +151,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             leads: ids(leads),
             picture: row.get(10)?,
             archived_at: row.get(11)?,
+            versioning: polybius_protocol::Versioning::from_id(&row.get::<String>(12)?),
         });
     }
     Ok(channels)
@@ -371,7 +372,13 @@ pub async fn create_channel(
 ) -> ApiResult<(StatusCode, Json<Channel>)> {
     to_completion(async move {
         crate::access::require_role(&me, Act::CreateChannel)?;
-        let channel = make_channel(&state, &me, &form.display_name, &form.topic, form.icon.as_deref(), form.members).await?;
+        let mut channel =
+            make_channel(&state, &me, &form.display_name, &form.topic, form.icon.as_deref(), form.members).await?;
+        if form.versioning != channel.versioning {
+            set_versioning(&state, channel.id, form.versioning).await?;
+            channel = channel_by_id(&state.db, channel.id).await?.ok_or(ApiError::Internal)?;
+            state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        }
         Ok((StatusCode::CREATED, Json(channel)))
     })
     .await
@@ -457,6 +464,12 @@ pub async fn make_channel(
     Ok(channel)
 }
 
+/// Sets how the channel `id`'s repository is versioned.
+async fn set_versioning(state: &AppState, id: Id, versioning: polybius_protocol::Versioning) -> ApiResult<()> {
+    state.db.conn().await.execute("UPDATE channels SET versioning = ?1 WHERE id = ?2", (versioning.id(), id)).await?;
+    Ok(())
+}
+
 /// The channel `id` for a change to the channel itself: `me` must be in it, and it must be a channel (a direct
 /// conversation has no name, icon or members to change).
 async fn channel_to_change(db: &Db, id: Id, me: &User) -> ApiResult<Channel> {
@@ -516,6 +529,9 @@ pub async fn edit_channel(
             }
             if let Some(icon) = &icon {
                 conn.execute("UPDATE channels SET icon = ?1 WHERE id = ?2", (icon.as_deref(), id)).await?;
+            }
+            if let Some(versioning) = form.versioning {
+                conn.execute("UPDATE channels SET versioning = ?1 WHERE id = ?2", (versioning.id(), id)).await?;
             }
         }
         // An icon chosen takes the place of the picture.
