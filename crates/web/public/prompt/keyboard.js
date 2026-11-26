@@ -32,7 +32,8 @@
 // end of the word being written shows as a ghost after the caret, in the text, and three pills of glass float above
 // the box, the best in the middle; once a word is done, the words likely to come next. Nothing goes in by itself: a
 // tapped pill puts its word in place of what was typed of it, with a space after. What is sent from the box teaches
-// it this person's words (kept on this device).
+// it this person's words (kept on this device). A field that asks for them (`data-suggest`: a note's title and text) has
+// the same pills, floating right over the keyboard, with no ghost.
 // A finger on its keys never moves it, however it slides: only the bar takes it down. A tap outside it and the box puts
 // it away too. It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
 // Swiped down from the bar, the keyboard follows the finger and goes past a distance, else springs back; swiped up, a
@@ -56,6 +57,8 @@ const STYLESHEET = new URL("keyboard.css", import.meta.url).href
 const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 const EMOJI_DATA = new URL("emoji.js", import.meta.url).href
 const SUGGEST = new URL("suggest.js", import.meta.url).href
+// The height the suggestions take over the keyboard, with their gap, where they float over it (a field's; keyboard.css).
+const SUGGEST_ROOM = 64
 
 // Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed; and what it
 // typed in the symbols and the emoji (this file writes it).
@@ -1904,11 +1907,15 @@ function hooksOf(field) {
 		const init = {bubbles: true, inputType: words ? "insertText" : "deleteContentBackward", data: words || null}
 		if (typeof InputEvent === "function") field.dispatchEvent(new InputEvent("input", init))
 		else if (typeof Event === "function") field.dispatchEvent(new Event("input", {bubbles: true}))
+		// (The page fitted the field to its text in its `input`: the line written stays above the keyboard.)
+		caretInView(field)
 	}
 	hooks = {
 		root: field,
 		editor: field,
 		field: true,
+		// (A field marked `data-suggest`, a note's, has the suggestions too, over the keyboard.)
+		suggests: field.hasAttribute("data-suggest"),
 		text() {
 			const [start, end] = span()
 			return {before: field.value.slice(0, start), after: field.value.slice(end), code: !capitalizes(field)}
@@ -1945,6 +1952,7 @@ function hooksOf(field) {
 			if (to === start) return false
 			try {
 				field.setSelectionRange(to, to)
+				caretInView(field)
 				return true
 			} catch {
 				return false
@@ -1974,8 +1982,93 @@ function onFieldFocus(event) {
 	show(hooksOf(field))
 	makeRoom(field)
 	setTimeout(() => {
-		if (shown?.editor === field && typeof field.scrollIntoView === "function") field.scrollIntoView({block: "nearest", behavior: "smooth"})
+		if (shown?.editor === field) caretInView(field, true)
 	}, slideMs() + 60)
+}
+
+// ---- The caret in view ----------------------------------------------------------------------------------------------
+//
+// The line being written stays in sight, between the top of the field's scroller (under its bar, as its
+// `scroll-padding-top` says) and the keyboard (and the suggestions over it, for a field that has them): as the keyboard
+// comes (`smooth`), and after each key, which may have added a line under it or moved the caret. In a text area taller
+// than what can be seen (a note), that is the caret's line, not the whole area: the page scrolls only as far as the
+// caret needs. Nothing moves while the caret is in sight.
+
+// Where the caret's line stands in `field`, from the top of its content (its padding included), and how tall it is:
+// measured on a copy of the field's text, laid out as the field lays it out, out of sight.
+function caretLine(field) {
+	const style = getComputedStyle(field)
+	const lineHeight = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 16) * 1.2
+	if (field.tagName !== "TEXTAREA") return {top: 0, height: field.clientHeight || lineHeight}
+	const copy = document.createElement("div")
+	const keep = [
+		"boxSizing", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontFamily", "fontSize", "fontStyle",
+		"fontWeight", "fontStretch", "fontVariant", "fontFeatureSettings", "letterSpacing", "lineHeight", "textTransform",
+		"textIndent", "wordSpacing", "tabSize", "textRendering", "direction",
+	]
+	for (const name of keep) copy.style[name] = style[name]
+	const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+	Object.assign(copy.style, {
+		position: "absolute",
+		top: "0",
+		left: "-9999px",
+		visibility: "hidden",
+		boxSizing: "content-box",
+		width: `${Math.max(0, field.clientWidth - padding)}px`,
+		height: "auto",
+		border: "0",
+		overflow: "hidden",
+		whiteSpace: "pre-wrap",
+		overflowWrap: "break-word",
+		wordBreak: style.wordBreak,
+	})
+	let at = field.value.length
+	try {
+		at = field.selectionEnd ?? at
+	} catch {}
+	copy.textContent = field.value.slice(0, at)
+	// (What follows the caret, to its line's end, so that the copy breaks its lines where the field does.)
+	const mark = document.createElement("span")
+	mark.textContent = field.value.slice(at).split("\n")[0] || "\u200b"
+	copy.append(mark)
+	document.body.append(copy)
+	const top = mark.offsetTop
+	copy.remove()
+	return {top, height: lineHeight}
+}
+
+// The nearest box that scrolls `field`: the field itself (a text area whose text scrolls inside it), else what holds it.
+function scrollerOf(field) {
+	const scrolls = (node) => /(auto|scroll)/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1
+	if (field.tagName === "TEXTAREA" && scrolls(field)) return field
+	for (let node = field.parentElement; node && node !== document.body; node = node.parentElement) {
+		if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) return node
+	}
+	return null
+}
+
+function caretInView(field, smooth = false) {
+	if (shown?.editor !== field || typeof getComputedStyle !== "function" || !field.isConnected) return
+	const scroller = scrollerOf(field)
+	if (!scroller) return
+	const line = caretLine(field)
+	const box = field.getBoundingClientRect()
+	const top = box.top + (parseFloat(getComputedStyle(field).borderTopWidth) || 0) + line.top - (field.tagName === "TEXTAREA" ? field.scrollTop : 0)
+	const bottom = top + line.height
+	const frame = scroller.getBoundingClientRect()
+	const own = scroller === field ? null : getComputedStyle(scroller)
+	const space = 8
+	// (Above the keyboard as it stands, or will once up, and the suggestions over it.)
+	const keyboard = Math.max(Number(window.polybiusOwnKeyboard) || 0, slide.up ? slide.room || 0 : 0)
+	const pills = shown.suggests ? SUGGEST_ROOM : 0
+	const highest = frame.top + (own ? parseFloat(own.scrollPaddingTop) || 0 : 0) + space
+	const lowest = Math.min(frame.bottom - (own ? parseFloat(own.scrollPaddingBottom) || 0 : 0), window.innerHeight - keyboard - pills) - space
+	let by = 0
+	if (bottom > lowest) by = bottom - lowest
+	else if (top < highest) by = top - highest
+	if (Math.abs(by) < 1) return
+	if (smooth && !reducedMotion.matches) scroller.scrollBy({top: by, behavior: "smooth"})
+	else scroller.scrollTop += by
 }
 
 // The scroller the keyboard gave room under its content, while it serves a field there.
@@ -1986,7 +2079,9 @@ let roomed = null
 function makeRoom(field) {
 	let scroller = null
 	if (field && !field.closest?.(DIALOGS) && typeof getComputedStyle === "function") {
-		for (let node = field.parentElement; node && node !== document.body; node = node.parentElement) {
+		// (A text area that scrolls its own text, a channel's note being edited: the room under its text.)
+		const start = field.tagName === "TEXTAREA" && /(auto|scroll)/.test(getComputedStyle(field).overflowY) ? field : field.parentElement
+		for (let node = start; node && node !== document.body; node = node.parentElement) {
 			if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) {
 				scroller = node
 				break
@@ -2095,7 +2190,11 @@ function pillsFor(hooks) {
 		const pill = event.target.closest?.(".pkb-suggest-pill")
 		if (pill) pickSuggestion(pill.dataset.word)
 	})
-	hooks.root.append(el)
+	// (A field's float right over the keyboard, beside it in the app's layer: its glass then blurs the page.)
+	if (hooks.field) {
+		el.classList.add("pkb-suggest-field")
+		;(panel?.parentElement ?? document.body).append(el)
+	} else hooks.root.append(el)
 	suggested = {hooks, typed: "", words: [], el, pills}
 	return suggested
 }
@@ -2103,7 +2202,7 @@ function pillsFor(hooks) {
 // What to suggest now, from the text around the caret: the pills and the ghost.
 function suggestNow() {
 	const hooks = shown
-	if (!hooks || hooks.field) return
+	if (!hooks || (hooks.field && !hooks.suggests)) return
 	const {before, after, code} = hooks.text()
 	lastText.set(hooks, before + after)
 	if (!suggester) return loadSuggester()

@@ -2043,145 +2043,6 @@
 		animation: blink 1.1s ease-in-out infinite;
 	}
 
-	/* A voice message being recorded in notes to self (`self_notes.rs`): throw it away, its sound bars and length in a
-	   pill, and send. */
-	.rec-round,
-	.rec-pill {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 40px;
-		border: 0;
-		border-radius: 9999px;
-		cursor: pointer;
-		transition:
-			background-color 0.2s var(--ease),
-			color 0.2s var(--ease),
-			transform 0.2s var(--ease);
-	}
-
-	.rec-round {
-		flex: none;
-		width: 40px;
-		background-color: var(--hover);
-		color: rgb(var(--text));
-		animation: rec-pop var(--spawn) var(--ease-out) 0.06s backwards;
-	}
-
-	.rec-pill {
-		gap: var(--space-1-2);
-		min-width: 7.5rem;
-		padding: 0 var(--space);
-		background-color: var(--hover);
-		color: rgb(var(--text));
-		font-size: 0.9375rem;
-		animation: rec-open var(--spawn) var(--ease-out) backwards;
-	}
-
-	.rec-round:active,
-	.rec-pill:active {
-		transform: scale(0.95);
-	}
-
-	.rec-round:focus-visible,
-	.rec-pill:focus-visible {
-		outline: none;
-		box-shadow: 0 0 0 1.5px rgb(var(--accent) / 0.55);
-	}
-
-	@media (hover: hover) {
-		.rec-cancel:hover,
-		.rec-pill:hover {
-			background-color: color-mix(in srgb, rgb(var(--text)) 12%, transparent);
-		}
-	}
-
-	.rec-time {
-		min-width: 2.5rem;
-		font-variant-numeric: tabular-nums;
-		text-align: left;
-	}
-
-	/* The sound bars: five, rising and falling out of step while it records; still and fainter while paused. */
-	.rec-bars {
-		display: inline-flex;
-		align-items: center;
-		gap: 2.5px;
-		height: 18px;
-	}
-
-	.rec-bars > span {
-		width: 3px;
-		height: 100%;
-		border-radius: 9999px;
-		background-color: currentColor;
-		transform-origin: center;
-		animation: rec-bar 0.9s var(--ease-soft) infinite alternate;
-	}
-
-	.rec-bars > span:nth-child(1) {
-		animation-delay: -0.45s;
-	}
-
-	.rec-bars > span:nth-child(2) {
-		animation-delay: -0.15s;
-	}
-
-	.rec-bars > span:nth-child(3) {
-		animation-delay: -0.6s;
-	}
-
-	.rec-bars > span:nth-child(4) {
-		animation-delay: -0.3s;
-	}
-
-	.rec-bars > span:nth-child(5) {
-		animation-delay: -0.75s;
-	}
-
-	.rec-pill.paused .rec-bars > span,
-	.rec-bars.still > span {
-		animation: none;
-		opacity: 0.45;
-	}
-
-	/* The bars of a recording held, still: a fixed rhythm of heights. */
-	.rec-bars.still > span:nth-child(odd) {
-		transform: scaleY(0.55);
-	}
-
-	.rec-bars.still > span:nth-child(3) {
-		transform: scaleY(1);
-	}
-
-	.rec-pill.paused .rec-time {
-		color: rgb(var(--muted));
-	}
-
-	@keyframes rec-bar {
-		0% {
-			transform: scaleY(0.25);
-		}
-
-		100% {
-			transform: scaleY(1);
-		}
-	}
-
-	@keyframes rec-open {
-		from {
-			opacity: 0;
-			transform: scaleX(0.45);
-		}
-	}
-
-	@keyframes rec-pop {
-		from {
-			opacity: 0;
-			transform: scale(0.6);
-		}
-	}
-
 	/* ---------------------------------------------------------------------------------------------------------------
 	 * People and channels.
 	 * ------------------------------------------------------------------------------------------------------------- */
@@ -7262,21 +7123,6 @@
 		animation: spawn var(--spawn) var(--ease-out) backwards;
 	}
 
-	.btn.notes-mic {
-		width: 2.75rem;
-		height: 2.75rem;
-		color: rgb(var(--text));
-	}
-
-	/* A recording under way in a note: the message box's own controls, on a pill of glass. */
-	.note-rec {
-		display: flex;
-		align-items: center;
-		gap: var(--space-1-2);
-		padding: 2px;
-		border-radius: 9999px;
-	}
-
 	/* A note open: the way back and when it was saved take the conversation's header's place, on its line (the header
 	   hides meanwhile: the menu, the picture and "Notes to yourself"), over the blur the note scrolls under; then the
 	   note's title and its text, written in place, like a page. */
@@ -7305,6 +7151,36 @@
 
 	.note-sheet {
 		padding: var(--space-2) var(--space-1-2) 0;
+	}
+
+	/* The note scrolls from under its bar down to the window's bottom, and, while Polybius's own keyboard is up, down to
+	   right above it and the suggestions over it (keyboard.css): its end, and the line being written, are never left
+	   behind them (keyboard.js keeps the caret in view). It makes that room itself (`data-keyboard-room="own"`), at
+	   once as the keyboard comes, under the note's end, where nothing moves. */
+	.note-scroll {
+		--note-suggest-room: 0px;
+		padding-top: calc(var(--header-height, 64px) + var(--header-ramp));
+		padding-bottom: calc(var(--keyboard-lift, 0px) + var(--note-suggest-room) + var(--safe-bottom, 0px) + var(--header-ramp));
+		scroll-padding-top: calc(var(--header-height, 64px) + var(--header-ramp));
+		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--note-suggest-room) + var(--header-ramp));
+	}
+
+	:root.own-keyboard-up .note-scroll {
+		--note-suggest-room: 4rem;
+	}
+
+	/* Its lower blur, with no message box under the note: a short ramp at the window's bottom, and, with Polybius's own
+	   keyboard, from just above the suggestions down behind the keyboard, rising with it. */
+	.note-open-layer > .menu-blur.lower {
+		height: calc(var(--safe-bottom, 0px) + var(--header-ramp));
+	}
+
+	:root.own-keyboard .note-open-layer > .menu-blur.lower {
+		height: calc(var(--safe-bottom, 0px) + var(--header-ramp) + var(--own-keyboard, 0px));
+	}
+
+	:root.own-keyboard-up .note-open-layer > .menu-blur.lower {
+		height: calc(var(--header-ramp) + 4rem + var(--own-keyboard, 0px));
 	}
 
 	.note-title-field,

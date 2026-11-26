@@ -368,7 +368,7 @@ function phone() {
 	const ContextDate = vm.runInContext("Date", context)
 	const realNow = ContextDate.now
 	const clock = {at: (ms) => (ContextDate.now = ms === null ? realNow : () => ms)}
-	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock}
+	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, context}
 }
 
 // A message box as the keyboard sees it: its text and caret.
@@ -408,7 +408,7 @@ function box() {
 	return {hooks, state, editor}
 }
 
-const {keyboard, window: page, flush, timers, buzzes, clock} = phone()
+const {keyboard, window: page, flush, timers, buzzes, clock, context: island} = phone()
 const {hooks, state, editor} = box()
 fakeDocument.activeElement = editor
 keyboard.show(hooks)
@@ -1224,6 +1224,52 @@ test("a field's delete takes a whole emoji, and a field with no caret of its own
 	fakeDocument.dispatch("focusout", {target: address.input})
 	keyboard.show(hooks)
 	flush()
+})
+
+test("a note's field suggests words over the keyboard, outside the field; a field that asks for none has none", () => {
+	// (suggest.js, as the page loads it, stood in for: the words for what was typed.)
+	vm.runInContext(
+		`suggester = {
+			suggestionsFor: (before) => (/bo$/i.test(before) ? {typed: before.slice(-2), words: ["Bonjour", "Bon", "Bonne"]} : null),
+			fold: (text) => text.toLowerCase(),
+			learn() {},
+		}`,
+		island,
+	)
+	const note = field({capitals: "sentences"})
+	note.input.setAttribute("data-suggest", "")
+	note.input.focus()
+	flush()
+	tap("B")
+	tap("o")
+	const pills = fakeDocument.body.childNodes.find((node) => node.classList?.contains("pkb-suggest"))
+	assert.ok(pills, "the suggestions float in the app's layer, not in the field")
+	assert.ok(pills.classList.contains("pkb-suggest-field"), "over the keyboard")
+	assert.ok(pills.hasAttribute("data-shown"))
+	const best = pills.childNodes.find((pill) => pill.hasAttribute("data-best"))
+	assert.equal(best.dataset.word, "Bonjour", "the best in the middle")
+	pills.dispatch("pointerdown", {target: best, cancelable: true, preventDefault() {}, stopPropagation() {}})
+	pills.dispatch("pointerup", {target: best, type: "pointerup", stopPropagation() {}})
+	flush()
+	assert.equal(note.input.value, "Bonjour ", "the word in place of what was typed, a space after")
+	// The note left: its suggestions go with it.
+	note.input.blur()
+	flush()
+	for (const timer of timers.splice(0)) timer()
+	assert.ok(!pills.hasAttribute("data-shown"))
+	// A field that does not ask for them: none, whatever is typed.
+	const plainField = field({capitals: "sentences"})
+	plainField.input.focus()
+	flush()
+	tap("B")
+	tap("o")
+	assert.equal(plainField.input.value, "Bo")
+	assert.ok(!pills.hasAttribute("data-shown"), "no suggestions")
+	fakeDocument.activeElement = editor
+	fakeDocument.dispatch("focusout", {target: plainField.input})
+	keyboard.show(hooks)
+	flush()
+	vm.runInContext("suggester = null", island)
 })
 
 test("it goes when the box loses the focus, and gives the app its room back", () => {

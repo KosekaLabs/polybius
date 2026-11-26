@@ -1,9 +1,8 @@
 //! What messages carry besides their text: images shown in the conversation, files to download, and voice messages
 //! (played at 1× to 3× in the app's one player, from where one last stopped, with a transcript hidden by default and
-//! correctable by its sender). Also the recorder that makes a voice message, which can be paused and resumed as often
-//! as needed before it is sent or thrown away. It records in pieces of a second, each kept on this device as it comes
-//! (`keep.rs`), so a recording cut by a reload comes back as a voice message in its place's draft; one whose message
-//! box goes away waits there too.
+//! correctable by its sender). Also the recorder that makes a voice message, until it is sent or thrown away. It
+//! records in pieces of a second, each kept on this device as it comes (`keep.rs`), so a recording cut by a reload
+//! comes back as a voice message in its place's draft; one whose message box goes away waits there too.
 
 use std::{
     cell::{Cell, RefCell},
@@ -824,27 +823,6 @@ struct Recording {
 }
 
 impl Recording {
-    fn pause(&self) -> bool {
-        let mut clock = self.clock.borrow_mut();
-        if clock.since.is_none() || self.recorder.pause().is_err() {
-            return false;
-        }
-        clock.banked = clock.total_ms();
-        clock.since = None;
-        // (What was recorded since the last piece comes as a piece now, so it can be heard back at once.)
-        let _ = self.recorder.request_data();
-        true
-    }
-
-    fn resume(&self) -> bool {
-        let mut clock = self.clock.borrow_mut();
-        if clock.since.is_some() || self.recorder.resume().is_err() {
-            return false;
-        }
-        clock.since = Some(js_sys::Date::now());
-        true
-    }
-
     fn stop(self: &Rc<Self>, end: End) {
         self.end.set(end);
         // (Its length is what was recorded until now: the recorder's own stopping takes a moment more.)
@@ -874,10 +852,8 @@ pub struct Recorder {
     place: Signal<Option<DraftKey>>,
     /// Whether the microphone is being asked for (a second click then does nothing).
     starting: Signal<bool>,
-    /// Seconds recorded so far (paused stretches not counted).
+    /// Seconds recorded so far.
     pub elapsed: Signal<f64>,
-    /// Whether the recording is paused.
-    pub paused: Signal<bool>,
     /// Whether the recording was thrown away (or sent) while the microphone was still being asked for.
     abandoned: Signal<bool>,
 }
@@ -889,7 +865,6 @@ impl Recorder {
             place: create_signal(None),
             starting: create_signal(false),
             elapsed: create_signal(0.0),
-            paused: create_signal(false),
             abandoned: create_signal(false),
         };
         let session = recorder.session;
@@ -926,7 +901,6 @@ impl Recorder {
         self.starting.set(true);
         self.place.set(Some(place));
         self.elapsed.set(0.0);
-        self.paused.set(false);
         self.abandoned.set(false);
         spawn_local(async move {
             let result = self.begin(place, done).await.map(Rc::new);
@@ -948,7 +922,6 @@ impl Recorder {
                 }
                 Ok(recording) => {
                     self.elapsed.set(0.0);
-                    self.paused.set(false);
                     self.session.set(Some(recording));
                     self.starting.set(false);
                 }
@@ -1093,20 +1066,6 @@ impl Recorder {
             }
         });
         Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop) })
-    }
-
-    /// Pauses the recording (the microphone stays open), or resumes it.
-    pub fn toggle_pause(&self) {
-        let Some(recording) = self.session.get_clone_untracked() else { return };
-        if self.paused.get_untracked() {
-            if recording.resume() {
-                self.paused.set(false);
-            }
-        } else if recording.pause() {
-            // (Its length to the moment: the ticker may be a moment behind.)
-            self.elapsed.set(recording.clock.borrow().total_ms() / 1000.0);
-            self.paused.set(true);
-        }
     }
 
     /// Whether a recording is under way (paused or not), past the microphone's asking. Not tracked.
