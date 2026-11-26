@@ -144,7 +144,7 @@ struct Preview {
 impl Preview {
     fn of(message: &Message) -> Self {
         let (title, text) = parse_note(&message.body);
-        let mut text: String = without_marks(&text).trim().chars().take(CARD_CHARS).collect();
+        let mut text: String = crate::rich::plain(&without_marks(&text)).trim().chars().take(CARD_CHARS).collect();
         // A note that is only its voice shows what it says, once it is written out.
         if text.is_empty()
             && let Some(said) =

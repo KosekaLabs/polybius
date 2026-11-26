@@ -489,6 +489,24 @@ pub fn commands(lang: &str, code: &str) -> String {
     if prompted.is_empty() { code.to_owned() } else { prompted.join("\n") }
 }
 
+/// Gives the paragraph, heading or item being written (the last opened in `events`) a line's place (`rich.rs`).
+fn place_block(events: &mut [Event<'static>], class: String) {
+    if class.is_empty() {
+        return;
+    }
+    let Some(start) = events.iter_mut().rev().find(|e| matches!(e, Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::Item))) else {
+        return;
+    };
+    *start = match std::mem::replace(start, Event::SoftBreak) {
+        Event::Start(Tag::Heading { level, id, mut classes, attrs }) => {
+            classes.push(CowStr::from(class));
+            Event::Start(Tag::Heading { level, id, classes, attrs })
+        }
+        Event::Start(Tag::Item) => Event::Html(CowStr::from(format!(r#"<li class="{class}">"#))),
+        _ => Event::Html(CowStr::from(format!(r#"<p class="{class}">"#))),
+    };
+}
+
 /// Renders Markdown to HTML that is safe to put in the page.
 pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) -> String {
     let mut files = Files { list: None, placed: Vec::new(), from: None, voice_apart: false };
@@ -539,6 +557,16 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
     if note.is_some() {
         options |= Options::ENABLE_WIKILINKS;
     }
+    // A note's formatting beyond Markdown (`rich.rs`), read as it renders; none in a repository's document.
+    let marked;
+    let source = if repo.is_none() {
+        marked = crate::rich::for_rendering(source);
+        marked.as_str()
+    } else {
+        source
+    };
+    // The tags that close the spans open now.
+    let mut closing: Vec<String> = Vec::new();
     let mut events: Vec<Event<'static>> = Vec::new();
     let mut in_code = 0usize;
     let mut in_link = 0usize;
@@ -589,8 +617,31 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
                     gathered.push_str(&text);
                 }
             }
-            Event::Text(text) if in_code == 0 && in_link == 0 && in_image == 0 => files.text(&text, usernames, &mut events),
-            Event::Text(text) if in_code == 0 => mentions(&files.names(text), usernames, &mut events),
+            Event::Text(text) if in_code == 0 => {
+                for piece in crate::rich::pieces(&text) {
+                    match piece {
+                        crate::rich::Piece::Words(words) if in_link == 0 && in_image == 0 => files.text(words, usernames, &mut events),
+                        crate::rich::Piece::Words(words) => mentions(&files.names(CowStr::from(words.to_owned())), usernames, &mut events),
+                        crate::rich::Piece::Open(open, close) => {
+                            events.push(Event::InlineHtml(CowStr::from(open)));
+                            closing.push(close);
+                        }
+                        crate::rich::Piece::Close => {
+                            if let Some(close) = closing.pop() {
+                                events.push(Event::InlineHtml(CowStr::from(close)));
+                            }
+                        }
+                        crate::rich::Piece::Place(class) => place_block(&mut events, class),
+                    }
+                }
+            }
+            // (A block ends with every span in it closed.)
+            Event::End(end @ (TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell)) => {
+                while let Some(close) = closing.pop() {
+                    events.push(Event::InlineHtml(CowStr::from(close)));
+                }
+                events.push(Event::End(end));
+            }
             Event::Code(text) => events.push(Event::Code(CowStr::from(files.names(text).into_string()))),
             Event::End(TagEnd::Image) => {
                 in_image = in_image.saturating_sub(1);
@@ -667,6 +718,24 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_s_formatting_shows_as_its_tags_and_its_lines_places() {
+        let html = render(
+            "## {align=center} Plan\n\n**Bold** and [under]{u color=red} [*big*]{size=24}\n\n- [ ] {indent=1} [buy]{mark=yellow} milk\n\n`[x]{u}`",
+            &[],
+            None,
+        );
+        assert!(html.contains(r#"<h2 class="rich-align-center">Plan</h2>"#), "{html}");
+        assert!(html.contains("<strong>Bold</strong>"), "{html}");
+        assert!(html.contains(r#"<span class="rich rich-color-red"><u>under</u></span>"#), "{html}");
+        assert!(html.contains(r#"<span class="rich " style="font-size:24px"><em>big</em></span>"#), "{html}");
+        assert!(html.contains(r#"<li class="rich-indent-1">"#) && html.contains(r#"<span class="rich rich-mark-yellow">buy</span> milk"#), "{html}");
+        assert!(html.contains("<code>[x]{u}</code>"), "{html}");
+        // Braces that are no marks are text, and a span never runs past its line.
+        let html = render("[a]{b c} and {x} [b]{u", &[], None);
+        assert!(html.contains("[a]{b c} and {x} [b]{u"), "{html}");
+    }
 
     #[test]
     fn files_placed_in_a_message_show_as_chips_where_they_sit() {
