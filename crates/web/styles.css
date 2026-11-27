@@ -2550,6 +2550,11 @@
 			transform var(--spawn) var(--ease);
 	}
 
+	/* A message edited in place shows no tools: they would cover its box and its save button. */
+	.msg.msg-editing > .glass.msg-actions {
+		display: none;
+	}
+
 	.msg.msg-held > .glass.msg-actions,
 	.msg:has(:focus-visible) > .glass.msg-actions {
 		opacity: 1;
