@@ -1979,6 +1979,12 @@
 		box-shadow: inset 0 0 0 1.5px var(--ready);
 	}
 
+	/* Connected in another workspace of the server, not here: a quiet ring of the idle grey. */
+	.presence.elsewhere {
+		background: transparent;
+		box-shadow: inset 0 0 0 1.5px rgb(var(--faint));
+	}
+
 	/* A device in a list: its kind's icon in a soft circle, and while it is open, a dot as a party's presence has one:
 	   green while it is used, grey while it is idle. */
 	.device-kind {

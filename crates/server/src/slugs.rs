@@ -4,8 +4,7 @@
 //!
 //! - its folder (`channels/<slug>/`: its repository, its data folder and its log, the agents' copies), moved whole, and
 //!   where git finds its repository;
-//! - its folder in the archive, the update source when it is in its folder, and its publication when it went under the
-//!   workspace's base (turned off: it goes elsewhere now, see `mirror::renamed`);
+//! - its folder in the archive, and the update source when it is in its folder;
 //! - the links to its documents (`[[#slug/path]]`, and their addresses written out, `?c=slug&…`) in every message and
 //!   message box of the workspace, and in every channel's notes (a commit in each repository that has one, by whoever
 //!   renamed it);
@@ -52,7 +51,8 @@ impl Rename<'_> {
     /// own workspace, `here`).
     pub fn relinked(&self, text: &str, here: bool) -> Option<String> {
         let (from, to) = (encoded(self.from), encoded(self.to));
-        let mut pairs = vec![(format!("?w={}&c={from}&", encoded(self.workspace)), format!("?w={}&c={to}&", encoded(self.workspace)))];
+        let mut pairs =
+            vec![(format!("?w={}&c={from}&", encoded(self.workspace)), format!("?w={}&c={to}&", encoded(self.workspace)))];
         if here {
             pairs.push((format!("[[#{}/", self.from), format!("[[#{}/", self.to)));
             pairs.push((format!("?c={from}&"), format!("?c={to}&")));
@@ -104,8 +104,6 @@ pub struct Moved {
     pub repositories: usize,
     /// Agents' memories that followed.
     pub memories: usize,
-    /// Whether its publication was turned off.
-    pub unpublished: bool,
 }
 
 /// The channel `before` was given the display name `name` by `who`: it takes the slug that name makes, and everything
@@ -167,10 +165,6 @@ pub async fn follow(state: &AppState, before: &Channel, name: &str, who: &User) 
         }
     }
     archive_follows(state, &from, &to).await;
-    moved.unpublished = crate::mirror::renamed(state, before.id).await.unwrap_or_else(|e| {
-        tracing::error!("Could not tell whether #{to}'s publication goes elsewhere now: {e:?}");
-        false
-    });
     let workspace = state.workspace.slug();
     let rename = Rename { from: &from, to: &to, workspace: &workspace };
     moved.messages = relink_messages(state, &rename).await;
@@ -214,10 +208,7 @@ async fn relink_messages_in(state: &AppState, rename: &Rename<'_>, here: bool) -
     {
         let conn = state.db.conn().await;
         let mut rows = conn
-            .query(
-                "SELECT id, body FROM messages WHERE instr(body, ?1) > 0 OR instr(body, ?2) > 0",
-                (a.as_str(), b.as_str()),
-            )
+            .query("SELECT id, body FROM messages WHERE instr(body, ?1) > 0 OR instr(body, ?2) > 0", (a.as_str(), b.as_str()))
             .await?;
         while let Some(row) = rows.next().await? {
             found.push((row.get(0)?, row.get(1)?));

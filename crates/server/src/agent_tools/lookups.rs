@@ -262,6 +262,8 @@ pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Valu
                 Presence::Idle => "idle",
                 // (An agent set up and ready to work, none of its turns or subagents running.)
                 Presence::Offline if status.ready => "available",
+                // (Connected in another workspace of the server: never what they do there.)
+                Presence::Offline if status.elsewhere => "in another workspace",
                 Presence::Offline => "offline",
             });
             if let Some(at) = status.last_online.filter(|_| status.presence != Presence::Online) {
@@ -425,11 +427,7 @@ fn device_shown(device: &polybius_protocol::KnownDevice) -> Value {
 /// project, on how many days, the busiest day and the latest.
 async fn commits_shown(state: &AppState, user: &User, theirs: &[&Channel], now: i64) -> Value {
     use crate::screentime::DAY;
-    let hosted: Vec<&Channel> = theirs
-        .iter()
-        .copied()
-        .filter(|c| c.repository.is_some())
-        .collect();
+    let hosted: Vec<&Channel> = theirs.iter().copied().filter(|c| c.repository.is_some()).collect();
     let address = crate::signing::choices(state, user).await.identity.address;
     let whom = crate::contributions::Whom::of(user, &state.public_origin).with_address(&address);
     let from = now - CALENDAR_DAYS * DAY;
@@ -756,9 +754,10 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
         Value::String(s) if s.trim().is_empty() => (None, None),
         Value::String(s) => match s.trim().parse::<Id>() {
             Ok(number) => (Some(number), None),
-            Err(_) => {
-                (None, Some(crate::db::parse_utc(s).ok_or("`since` is a notice's number, or a time such as 2026-11-16 22:50 (UTC).")?))
-            }
+            Err(_) => (
+                None,
+                Some(crate::db::parse_utc(s).ok_or("`since` is a notice's number, or a time such as 2026-11-16 22:50 (UTC).")?),
+            ),
         },
         _ => return Err("`since` is a notice's number, or a time.".into()),
     };

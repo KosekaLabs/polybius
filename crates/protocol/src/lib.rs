@@ -477,6 +477,9 @@ pub struct PartyStatus {
     /// run): shown available, its own quiet mark, rather than as gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready: bool,
+    /// Offline here, but connected in another workspace of the server: shown elsewhere, never what they do there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.

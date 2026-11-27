@@ -10,6 +10,9 @@
 //! - **A recording** is decoded (WebM or Ogg with Opus: a computer's or an Android phone's; MP4 with AAC: an iPhone's;
 //!   WAV), made mono at 16 kHz, cut into 30-second windows, and each window is transcribed greedily in the language
 //!   Whisper hears in it; a window it hears no speech in gives nothing.
+//! - **Agents' files:** an agent transcribes any audio or video file it is given or keeps (`agent_tools::voice`), a part
+//!   of a few minutes at a time (`transcript_of_part`: only that part decoded into memory), and Polybius keeps nothing
+//!   of it.
 //! - **A command of the server's** (`POLYBIUS_TRANSCRIBE`, see `voice`) takes over when it is set.
 
 use std::{
@@ -195,6 +198,26 @@ pub struct Heard {
     pub language: Option<String>,
 }
 
+/// The transcript of the part of the recording (or video) at `path` from `from` seconds to `to` (its end if none), in
+/// `language` if given, by the model on the card (waiting for it there): for an agent's `transcribe` of a file, a part
+/// at a time, so that voice messages are heard between two.
+pub async fn transcript_of_part(
+    state: &AppState,
+    path: &Path,
+    from: f64,
+    to: Option<f64>,
+    language: Option<&str>,
+) -> Result<Heard, String> {
+    let ask = card::Ask {
+        audio: path.to_string_lossy().into_owned(),
+        from,
+        to,
+        language: language.map(str::to_owned),
+        ..card::Ask::default()
+    };
+    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not on the graphics card".into()))
+}
+
 /// `transcript`, in the language `language` (`fr`, as Whisper names it) if given, rather than the one the model takes
 /// it to be: one taken for another is translated, or cut short, rather than written down.
 pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>) -> Result<Heard, String> {
@@ -288,7 +311,8 @@ pub async fn edit(
     switch(&state, form.on).await?;
     tracing::info!("{} turned transcription {}", me.username, if form.on { "on" } else { "off" });
     let text = format!("Turned transcription {}.", if form.on { "on" } else { "off" });
-    crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text)).await;
+    crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text))
+        .await;
     Ok(Json(overview(&state).await))
 }
 
@@ -351,16 +375,18 @@ fn in_words(standing: &Standing) -> String {
 // ---- The audio -----------------------------------------------------------------------------------------------------
 
 /// The part of a recording from `from` seconds to `to` (its end if none), decoded, mono at Whisper's 16 kHz. (Only that
-/// part is resampled: a part of a long recording heard as it is recorded costs what the part does, not the whole.)
+/// part is kept and resampled: a part of a long recording, or of an hour of video, costs the memory the part does, not
+/// the whole.)
 fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<Vec<f32>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
-    let (samples, rate) = decode_from(Box::new(file)).map_err(|e| format!("Could not decode the recording: {e}"))?;
-    let target = m::SAMPLE_RATE as u32;
     // (A little more on each side, so the filter has what it weighs at the part's edges; cut off once resampled.)
     let margin = 0.05;
-    let wider = between(&samples, rate, from - margin, to.map(|to| to + margin));
-    let before = from.min(margin);
-    let resampled = resample(wider, rate, target);
+    let start = (from - margin).max(0.0);
+    let (wider, rate) = decode_from(Box::new(file), start, to.map(|to| to + margin))
+        .map_err(|e| format!("Could not decode the recording: {e}"))?;
+    let target = m::SAMPLE_RATE as u32;
+    let before = from.max(0.0) - start;
+    let resampled = resample(&wider, rate, target);
     let length = to.map(|to| (to - from).max(0.0));
     Ok(between(&resampled, target, before, length.map(|length| before + length)).to_vec())
 }
@@ -374,11 +400,26 @@ fn between(audio: &[f32], rate: u32, from: f64, to: Option<f64>) -> &[f32] {
     &audio[start..end]
 }
 
-/// Decodes any recording Symphonia reads (Opus too), its channels mixed down. Answers the samples and their rate.
-fn decode_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<(Vec<f32>, u32), String> {
+/// Decodes the part of any recording Symphonia reads (Opus too) from `from` seconds to `to` (its end if none), its
+/// channels mixed down: only that part is kept, and decoding stops past it. Answers the samples and their rate.
+fn decode_from(
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    from: f64,
+    to: Option<f64>,
+) -> Result<(Vec<f32>, u32), String> {
     let mut mono = Vec::new();
-    let rate = walk(source, |frames: &[f32], channels| {
-        mono.extend(frames.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
+    let mut at: u64 = 0;
+    let rate = walk(source, |frames: &[f32], channels, rate| {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let index = |seconds: f64| (seconds.max(0.0) * f64::from(rate)) as u64;
+        let (first, last) = (index(from), to.map(index));
+        for frame in frames.chunks(channels) {
+            if at >= first && last.is_none_or(|last| at < last) {
+                mono.push(frame.iter().sum::<f32>() / channels as f32);
+            }
+            at += 1;
+        }
+        last.is_none_or(|last| at < last)
     })?;
     Ok((mono, rate))
 }
@@ -392,13 +433,19 @@ pub fn measure(path: &Path) -> Result<i64, String> {
 
 fn measure_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<i64, String> {
     let mut count: u64 = 0;
-    let rate = walk(source, |frames: &[f32], channels| count += (frames.len() / channels) as u64)?;
+    let rate = walk(source, |frames: &[f32], channels, _| {
+        count += (frames.len() / channels) as u64;
+        true
+    })?;
     Ok(i64::try_from(count * 1000 / u64::from(rate)).unwrap_or(i64::MAX))
 }
 
-/// Decodes a recording, handing each decoded stretch to `each` (its samples interleaved, and its channels' count).
-/// Answers the sample rate.
-fn walk(source: Box<dyn symphonia::core::io::MediaSource>, mut each: impl FnMut(&[f32], usize)) -> Result<u32, String> {
+/// Decodes a recording (the sound of a video too), handing each decoded stretch to `each` (its samples interleaved, its
+/// channels' count and its rate), until it answers false. Answers the sample rate.
+fn walk(
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    mut each: impl FnMut(&[f32], usize, u32) -> bool,
+) -> Result<u32, String> {
     use symphonia::core::{
         codecs::{audio::AudioDecoderOptions, registry::CodecRegistry},
         common::Tier,
@@ -436,7 +483,9 @@ fn walk(source: Box<dyn symphonia::core::io::MediaSource>, mut each: impl FnMut(
                 let channels = buffer.spec().channels().count().max(1);
                 frame.resize(buffer.samples_interleaved(), 0.0);
                 buffer.copy_to_slice_interleaved(&mut frame);
-                each(&frame, channels);
+                if !each(&frame, channels, rate) {
+                    break;
+                }
             }
             Err(Error::DecodeError(_)) => {}
             Err(e) => return Err(e.to_string()),
@@ -596,10 +645,12 @@ impl Tokens {
         for (rank, merge) in value["model"]["merges"].as_array().into_iter().flatten().enumerate() {
             let pair = match merge {
                 serde_json::Value::String(both) => both.split_once(' ').map(|(a, b)| (a.to_owned(), b.to_owned())),
-                serde_json::Value::Array(both) => match (both.first().and_then(|a| a.as_str()), both.get(1).and_then(|b| b.as_str())) {
-                    (Some(a), Some(b)) => Some((a.to_owned(), b.to_owned())),
-                    _ => None,
-                },
+                serde_json::Value::Array(both) => {
+                    match (both.first().and_then(|a| a.as_str()), both.get(1).and_then(|b| b.as_str())) {
+                        (Some(a), Some(b)) => Some((a.to_owned(), b.to_owned())),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             if let Some(pair) = pair {
@@ -697,7 +748,8 @@ fn words_of(text: &str) -> Vec<&str> {
         next += 1;
         while next < chars.len() && kind(chars[next].1) == first {
             // (A run of spaces leaves its last one to the word after it.)
-            if first == Kind::Space && chars[next].1 == ' ' && chars.get(next + 1).is_some_and(|(_, c)| kind(*c) != Kind::Space) {
+            if first == Kind::Space && chars[next].1 == ' ' && chars.get(next + 1).is_some_and(|(_, c)| kind(*c) != Kind::Space)
+            {
                 break;
             }
             next += 1;
@@ -932,7 +984,10 @@ mod tests {
 
     #[test]
     fn a_text_is_cut_into_words_as_gpt_2_cuts_it() {
-        assert_eq!(words_of("Atlas Labs, Ada, garden-os 42."), ["Atlas", " Labs", ",", " Ada", ",", " garden", "-", "os", " 42", "."]);
+        assert_eq!(
+            words_of("Atlas Labs, Ada, garden-os 42."),
+            ["Atlas", " Labs", ",", " Ada", ",", " garden", "-", "os", " 42", "."]
+        );
         assert_eq!(words_of("a  b"), ["a", " ", " b"]);
         assert_eq!(words_of(" Æsir"), [" Æsir"]);
     }
@@ -1013,13 +1068,30 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // Three seconds at 48 kHz: silence, a 1 kHz tone, silence.
         let samples: Vec<i16> = (0..144_000)
-            .map(|i| if (48_000..96_000).contains(&i) { ((2.0 * std::f32::consts::PI * i as f32 / 48.0).sin() * 8000.0) as i16 } else { 0 })
+            .map(|i| {
+                if (48_000..96_000).contains(&i) {
+                    ((2.0 * std::f32::consts::PI * i as f32 / 48.0).sin() * 8000.0) as i16
+                } else {
+                    0
+                }
+            })
             .collect();
         let mut wav = Vec::new();
         let bytes = (samples.len() * 2) as u32;
-        for chunk in [&b"RIFF"[..], &(36 + bytes).to_le_bytes(), b"WAVEfmt ", &16_u32.to_le_bytes(), &1_u16.to_le_bytes(),
-            &1_u16.to_le_bytes(), &48_000_u32.to_le_bytes(), &96_000_u32.to_le_bytes(), &2_u16.to_le_bytes(), &16_u16.to_le_bytes(),
-            b"data", &bytes.to_le_bytes()] {
+        for chunk in [
+            &b"RIFF"[..],
+            &(36 + bytes).to_le_bytes(),
+            b"WAVEfmt ",
+            &16_u32.to_le_bytes(),
+            &1_u16.to_le_bytes(),
+            &1_u16.to_le_bytes(),
+            &48_000_u32.to_le_bytes(),
+            &96_000_u32.to_le_bytes(),
+            &2_u16.to_le_bytes(),
+            &16_u16.to_le_bytes(),
+            b"data",
+            &bytes.to_le_bytes(),
+        ] {
             wav.extend_from_slice(chunk);
         }
         wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
@@ -1079,10 +1151,13 @@ mod tests {
     fn a_recording_is_decoded_and_its_channels_mixed() {
         // Stereo, left loud and right silent: mono at half.
         let samples: Vec<i16> = (0..4_000).flat_map(|_| [16_384, 0]).collect();
-        let (mono, rate) = decode_from(Box::new(std::io::Cursor::new(wav(8_000, 2, &samples)))).unwrap();
+        let (mono, rate) = decode_from(Box::new(std::io::Cursor::new(wav(8_000, 2, &samples))), 0.0, None).unwrap();
         assert_eq!((mono.len(), rate), (4_000, 8_000));
         assert!(mono.iter().all(|v| (v - 0.25).abs() < 1e-3), "{}", mono[0]);
-        assert!(decode_from(Box::new(std::io::Cursor::new(b"not a recording".to_vec()))).is_err());
+        assert!(decode_from(Box::new(std::io::Cursor::new(b"not a recording".to_vec())), 0.0, None).is_err());
+        // A part alone: only its samples are kept.
+        let (part, _) = decode_from(Box::new(std::io::Cursor::new(wav(8_000, 2, &samples))), 0.125, Some(0.25)).unwrap();
+        assert_eq!(part.len(), 1_000);
     }
 
     #[test]

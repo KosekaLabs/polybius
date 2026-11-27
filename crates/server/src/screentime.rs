@@ -148,14 +148,14 @@ fn shares(total: i64, parts: usize) -> Vec<i64> {
 }
 
 /// The agents at work, each with a conversation a turn of its runs in: a piece of work not waiting its turn, in a live
-/// session only while a turn runs there (or a message waits for one).
-fn agents_at_work() -> Vec<(Id, Id)> {
+/// session only while a turn runs there (or a message waits for one); in this workspace (`here`) alone.
+fn agents_at_work(here: &crate::workspaces::Here) -> Vec<(Id, Id)> {
     let turns: HashMap<crate::jobs::Seat, bool> =
         crate::resident::activity().into_iter().map(|(seat, turn, _, _)| (seat, turn)).collect();
     let seat = |job: &polybius_protocol::AgentJob| crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id);
     let mut working: Vec<(Id, Id)> = crate::jobs::snapshot()
         .into_iter()
-        .filter(|job| !job.waiting && turns.get(&seat(job)).copied().unwrap_or(true))
+        .filter(|job| here.holds(job.channel_id) && !job.waiting && turns.get(&seat(job)).copied().unwrap_or(true))
         .map(|job| (job.user_id, job.channel_id))
         .collect();
     working.sort_unstable();
@@ -307,7 +307,7 @@ pub async fn start(state: &AppState) {
             tick.tick().await;
             ticks += 1;
             let now = crate::db::now();
-            let agents = agents_at_work();
+            let agents = agents_at_work(&state.workspace);
             state.live.screens(|screens| screens.credit(now, &agents));
             if ticks.is_multiple_of(TICKS_PER_WRITE) {
                 let taken = state.live.screens(Screens::take);

@@ -954,10 +954,8 @@ async fn logs(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, 
                 .ok_or_else(|| format!("`{key}` is a time in UTC, such as 2026-11-22 09:30 (or a day, 2026-11-22).")),
         }
     };
-    let to = time("to")?.map_or_else(crate::db::now, |t| if args["to"].as_str().is_some_and(|s| s.trim().len() == 10) {
-        t + 86_400_000 - 1
-    } else {
-        t
+    let to = time("to")?.map_or_else(crate::db::now, |t| {
+        if args["to"].as_str().is_some_and(|s| s.trim().len() == 10) { t + 86_400_000 - 1 } else { t }
     });
     let from = time("from")?.unwrap_or(to - 86_400_000);
     let kinds: Vec<String> = match &args["kind"] {
@@ -1052,7 +1050,9 @@ async fn archive(state: &AppState, caller: &Caller, args: &Value) -> Result<Valu
         return Err(format!("#{} has no repository yet.", channel.name));
     }
     let kept = crate::folders::archive_path(state, &channel, &repo, path, &agent, Some(&asker)).await.map_err(failed)?;
-    Ok(json!({ "archived": path.trim().trim_matches('/'), "channel": format!("#{}", channel.name), "kept": kept.to_string_lossy() }))
+    Ok(
+        json!({ "archived": path.trim().trim_matches('/'), "channel": format!("#{}", channel.name), "kept": kept.to_string_lossy() }),
+    )
 }
 
 /// `release`: cuts a release of a channel's repository by its versioning scheme (see `versioning`), for someone who may
@@ -1818,7 +1818,8 @@ fn workspace_listing() -> Value {
             "name": "presence",
             "description": "Whether a party is here, as everyone sees it in the sidebar (never where they are): \
                 online (active in the last five minutes), idle (connected, not active since: since when), available \
-                (an agent set up and ready, not at work) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
+                (an agent set up and ready, not at work), in another workspace (connected in another workspace of the server, and \
+                nothing more of it) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
                 recording; an agent thinking, or the kind of tool it uses: reading, editing, executing, searching, \
                 browsing, delegating, planning, remembering, writing, working) and an agent's subagents. Without \
                 `party`, everyone.",
@@ -1980,20 +1981,32 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "transcribe",
-            "description": "A message's voice recordings transcribed again by the server's model, in the language you \
-                name (`fr`), else in the one the model hears, saying which, and which model (the admins' choice): a recording taken for another language is \
-                translated or cut short (a transcript far too short for its length), and this gives what was said. \
-                Each with the transcript the message keeps; the message is not changed (its sender corrects their own). \
-                Only a message the person you work for can see too; a few seconds of the server's processor per \
-                recording.",
+            "description": "Speech written down by the server's model (the admins' choice, on its graphics card: \
+                nothing leaves the server), in the language you name (`fr`), else in the one it hears, saying which. \
+                Either a message's voice recordings heard again (`message` alone): one taken for another language is \
+                translated or cut short (a transcript far too short for its length), and this gives what was said; the \
+                message keeps its own transcript (its sender corrects theirs). Or any audio or video file (MP3, M4A, \
+                MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
+                shows it), or one in your own folders (`path`, as your container shows it). A file is heard an hour at \
+                most at a time, in parts each with where it starts (`from` and `to` for another stretch; the answer says \
+                where to go on from). Polybius keeps nothing of it: write the text wherever the work needs it, when the \
+                person you work for wants it kept. Only a message the person you work for can see too; a few seconds of \
+                the card per minute of sound.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "message": { "type": "integer", "description": "The message's id." },
+                    "file": { "type": "string", "description": "One of the message's files, by its name: an audio or \
+                        video file to transcribe (without it, the message's voice recordings)." },
+                    "path": { "type": "string", "description": "An audio or video file in your own folders (your \
+                        copies, your inbox, your home), as your container shows it." },
+                    "from": { "type": ["number", "string"], "description": "Where to start in a file: seconds (`90`) or \
+                        `m:ss` / `h:mm:ss` (`1:30`). Its start if not given." },
+                    "to": { "type": ["number", "string"], "description": "Where to stop in a file, as `from`. Its end \
+                        (an hour after `from` at most) if not given." },
                     "language": { "type": "string", "description": "Its language, as Whisper names it (`en`, `fr`, \
                         `nl`…), if you know it; else the model's guess." },
                 },
-                "required": ["message"],
             },
         },
         {
@@ -2330,7 +2343,8 @@ pub(crate) mod tests {
         // (A tool's required arguments, found by its name.)
         let required = |listed: &Value, name: &str| -> Value {
             let tools = listed["tools"].as_array().unwrap();
-            tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]["required"].clone()
+            tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]["required"]
+                .clone()
         };
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
@@ -2940,8 +2954,7 @@ pub(crate) mod tests {
         // A channel's log: only one its asker may read; never a direct conversation's.
         assert!(read(1, json!({ "place": "#design" })).await.unwrap_err().contains("cannot read #design"));
         // Writing: a channel's only, for someone who may change it, and something to say.
-        let log =
-            async |asker: usize, arguments: Value| call(&state, &caller(&users, asker), &calls, "log", &arguments).await;
+        let log = async |asker: usize, arguments: Value| call(&state, &caller(&users, asker), &calls, "log", &arguments).await;
         assert!(log(1, json!({ "text": "Done." })).await.unwrap_err().contains("Give the channel"));
         assert!(log(1, json!({ "place": "#design", "text": "Done." })).await.unwrap_err().contains("may not change #design"));
         assert!(log(1, json!({ "place": "#team", "text": "  " })).await.unwrap_err().contains("Say what happened"));

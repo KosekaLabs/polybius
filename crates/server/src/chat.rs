@@ -461,7 +461,13 @@ pub async fn make_channel(
     }
     let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
     let text = format!("Made #{} ({}).", channel.name, channel.shown_name());
-    crate::logbook::write_in(state, &channel, None, crate::logbook::Entry::new(crate::logbook::kind::PEOPLE, &me.display_name, text)).await;
+    crate::logbook::write_in(
+        state,
+        &channel,
+        None,
+        crate::logbook::Entry::new(crate::logbook::kind::PEOPLE, &me.display_name, text),
+    )
+    .await;
     // It goes at the end of the channels' order.
     crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
@@ -549,7 +555,7 @@ pub async fn edit_channel(
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
         if let Some((slug, moved)) = renamed {
-            let mut text = format!(
+            let text = format!(
                 "Renamed #{} to #{slug} ({}): its folder, its repository and its data folder moved with it; the links to \
                  its documents followed in {} messages, {} repositories' notes and {} agents' memories.",
                 before.name,
@@ -558,12 +564,6 @@ pub async fn edit_channel(
                 moved.repositories,
                 moved.memories,
             );
-            if moved.unpublished {
-                text.push_str(
-                    " Its publication went under the workspace's base, which now gives it another address: it is turned \
-                     off until someone turns it on again there.",
-                );
-            }
             let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text);
             crate::logbook::write_in(&state, &channel, None, entry).await;
         }
