@@ -21,7 +21,7 @@
 // buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
 //
-// On a phone where its person turned it on, the box types with Polybius's own keyboard (keyboard.js) instead of the
+// On a touch screen (a phone, a tablet) with no keyboard plugged in typing, the box types with Polybius's own keyboard (keyboard.js) instead of the
 // system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes, breaks lines and writes
 // tabs through the box's own editing, so undo, files and mentions work as ever. The box then draws its own caret and
 // marks no spelling (nothing is suggested, anywhere). The keyboard has no send key: while it is up, the bar above it
@@ -2703,7 +2703,7 @@ function mount(host, options) {
 		}
 	}
 
-	// ---- Polybius's own keyboard (keyboard.js), on a phone where its person turned it on ----------------------------
+	// ---- Polybius's own keyboard (keyboard.js), on a touch screen with no keyboard plugged in ---------------------
 
 	const ownKeyboard = () => window.polybiusKeyboard
 	const keyboardWanted = () => !disabled && !!ownKeyboard()?.wanted?.()
