@@ -817,14 +817,14 @@
 	.menu-blur.lower {
 		bottom: 0;
 		z-index: 4;
-		height: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));
+		height: calc(var(--composer-height, 90px) + var(--composer-ramp));
 	}
 
 	/* Polybius's own keyboard in the page (themes.css): the blur rises with the composer, on the compositor, and reaches
 	   down past the window's bottom all the while, so what passes behind the keyboard and around it is blurred too. */
 	:root.own-keyboard .menu-blur.lower {
 		bottom: calc(-1 * var(--own-keyboard, 0px));
-		height: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--own-keyboard, 0px));
+		height: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--own-keyboard, 0px));
 		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
 		transition:
 			left 0.42s var(--ease-out),
@@ -2461,9 +2461,19 @@
 	   agent's picture on the author's (`.via-badge`), and the agent named beside them (`.via-chip`). Messages of a
 	   group so written run as one frame: where two meet, their rounded corners and their ring's edge go. */
 	.msg.msg-via {
+		position: relative;
 		background-color: rgb(var(--accent-soft) / 0.45);
-		outline: 1px dashed rgb(var(--accent) / 0.55);
-		outline-offset: -1px;
+	}
+
+	/* (Its ring is drawn over it, not as its outline: where two such messages meet, the edges between them go, and
+	   nothing else is clipped, its tools floating at its top included.) */
+	.msg.msg-via::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		border: 1px dashed rgb(var(--accent) / 0.55);
+		border-radius: inherit;
+		pointer-events: none;
 	}
 
 	.msg.msg-via:has(+ .msg-via.msg-follow) {
@@ -2471,11 +2481,17 @@
 		border-bottom-right-radius: 0;
 	}
 
+	.msg.msg-via:has(+ .msg-via.msg-follow)::before {
+		border-bottom: none;
+	}
+
 	.msg-via + .msg.msg-via.msg-follow {
 		border-top-left-radius: 0;
 		border-top-right-radius: 0;
-		clip-path: inset(1px 0 0 0);
-		margin-top: -1px;
+	}
+
+	.msg-via + .msg.msg-via.msg-follow::before {
+		border-top: none;
 	}
 
 	@media (hover: hover) {
