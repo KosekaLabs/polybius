@@ -652,6 +652,8 @@ pub fn sheet_view(
             div(
                 r#ref=scroller,
                 class="folders-scroll pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                // (It keeps room for Polybius's own keyboard itself, under the search that rises with it: styles.css.)
+                data-keyboard-room="own",
             ) {
                 div(class="mx-auto w-full max-w-[60rem]") {
                     div(class=move || if editing.get() { "folders-grid editing" } else { "folders-grid" }, role="list", aria-label=tr("Folders")) {

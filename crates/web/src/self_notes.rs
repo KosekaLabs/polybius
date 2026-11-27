@@ -1108,7 +1108,7 @@ fn editor(
     // What the bar says: that it saves, else when it last changed (nothing for a new note not yet saved).
     let said = create_selector(move || match (shown_saving.get(), when.get()) {
         (true, _) => tr("Saving…").to_owned(),
-        (false, Some(at)) => format!("{} · {}", time::day(at), time::clock(at)),
+        (false, Some(at)) => format!("{} {}", time::abbreviated_day(at), time::clock(at)),
         (false, None) => String::new(),
     });
 
