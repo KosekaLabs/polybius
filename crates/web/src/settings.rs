@@ -153,7 +153,6 @@ fn profile(store: Store) -> View {
         })
     };
     let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err().map(bio_problem_words)));
-    let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |user: User| {
         store.apply(polybius_protocol::Event::UserUpdated(user));
@@ -172,7 +171,7 @@ fn profile(store: Store) -> View {
             }
         });
     };
-    let remove_picture = move |_| {
+    let remove_picture = move || {
         spawn_local(async move {
             match api::delete::<User>("/api/me/avatar").await {
                 Ok(user) => take(user),
@@ -203,56 +202,46 @@ fn profile(store: Store) -> View {
             }
         });
     };
+    let picture = crate::ui::picture_editor(
+        avatar(store, id, "h-24 w-24 text-3xl"),
+        move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Add a picture").to_string() },
+        move || has_picture.get(),
+        move || uploading.get(),
+        on_picture,
+        remove_picture,
+    );
     let content = view! {
-        div(class="flex items-center gap-2") {
-            (avatar(store, id, "h-20 w-20 text-2xl"))
-            div(class="flex flex-wrap gap-1") {
-                input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-                button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                    if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                }) {
-                    (icon("camera-add", "h-[18px] w-[18px]"))
-                    (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Add a picture") })
-                }
-                (if has_picture.get() {
-                    view! { button(r#type="button", class="btn btn-danger", on:click=remove_picture) { (tr("Remove")) } }
-                } else {
-                    view! {}
-                })
-            }
-        }
-        form(class="space-y-2", on:submit=save) {
-            label(class="block") {
-                span(class="label") { (tr("Name")) }
-                input(class="field", autocomplete="name", maxlength="64", bind:value=display_name)
-                p(class="hint") { (tr("Shown beside your messages.")) }
-            }
-            label(class="block") {
-                span(class="label") { (tr("Username")) }
-                // The @ and the name read as one handle: the same type, side by side, in one field.
-                div(class="field handle-field") {
-                    span(aria-hidden="true") { "@" }
-                    input(autocomplete="username", maxlength="32", autocapitalize="off", bind:value=username)
-                }
-                p(class="hint") { (tr("How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores.")) }
-            }
-            label(class="block") {
-                span(class="label") { (tr("Bio")) }
-                textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about you…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
-                (match bio_problem.get() {
-                    Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
-                    None => view! { p(class="hint") { (tr("Shown on your profile, to everyone here. 300 characters and 5 lines at most.")) } },
-                })
-            }
-            (if changed() {
-                view! {
-                    div(class="flex justify-end") {
-                        button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { (tr("Save the profile")) }
+        form(class="space-y-1", on:submit=save) {
+            div(class="identity") {
+                (picture)
+                div(class="identity-fields") {
+                    div(class="identity-names") {
+                        label(class="block min-w-0", title=tr("Shown beside your messages.")) {
+                            span(class="label") { (tr("Name")) }
+                            input(class="field", autocomplete="name", maxlength="64", bind:value=display_name)
+                        }
+                        label(class="block min-w-0", title=tr("How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores.")) {
+                            span(class="label") { (tr("Username")) }
+                            // The @ and the name read as one handle: the same type, side by side, in one field.
+                            div(class="field handle-field") {
+                                span(aria-hidden="true") { "@" }
+                                input(autocomplete="username", maxlength="32", autocapitalize="off", bind:value=username)
+                            }
+                        }
+                    }
+                    label(class="block") {
+                        span(class="label") { (tr("Bio")) }
+                        textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about you…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                        (match bio_problem.get() {
+                            Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
+                            None => view! { p(class="hint") { (tr("Shown on your profile, to everyone here. 300 characters and 5 lines at most.")) } },
+                        })
                     }
                 }
-            } else {
-                view! {}
-            })
+            }
+            div(class="form-foot") {
+                button(r#type="submit", class="btn btn-primary", disabled=move || !changed() || bio_problem.get().is_some()) { (tr("Save the profile")) }
+            }
         }
         (github(store))
         (language_choice(store))
@@ -699,11 +688,10 @@ fn appearance_card() -> View {
     card(tr("Appearance"), "", content)
 }
 
-/// The workspace's icon, in its card (the heads): added, changed or removed. A picture is made square, as a profile
-/// picture is.
+/// The workspace's icon, in its card (the heads): added, changed or removed (`ui::picture_editor`). A picture is made
+/// square, as a profile picture is.
 fn space_icon(store: Store) -> View {
     let has_icon = create_selector(move || store.space.with(|s| s.icon.is_some()));
-    let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |space: Space| store.apply(polybius_protocol::Event::SpaceUpdated(space));
     let on_picture = move |e: web_sys::Event| {
@@ -720,7 +708,7 @@ fn space_icon(store: Store) -> View {
             }
         });
     };
-    let remove = move |_| {
+    let remove = move || {
         spawn_local(async move {
             match api::delete::<Space>("/api/space/icon").await {
                 Ok(space) => take(space),
@@ -728,29 +716,14 @@ fn space_icon(store: Store) -> View {
             }
         });
     };
-    view! {
-        div {
-            span(class="label") { (tr("Icon")) }
-            div(class="flex items-center gap-2") {
-                (crate::ui::workspace_icon(store, "h-20 w-20", "h-10 w-10"))
-                div(class="flex flex-wrap gap-1") {
-                    input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-                    button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                    }) {
-                        (icon("camera-add", "h-[18px] w-[18px]"))
-                        (if uploading.get() { tr("Uploading…") } else if has_icon.get() { tr("Change the icon") } else { tr("Add an icon") })
-                    }
-                    (if has_icon.get() {
-                        view! { button(r#type="button", class="btn btn-danger", on:click=remove) { (tr("Remove")) } }
-                    } else {
-                        view! {}
-                    })
-                }
-            }
-            p(class="hint") { (tr("Shown at the top of everyone's sidebar. A picture is cropped to a square; without one, a workspace icon shows.")) }
-        }
-    }
+    crate::ui::picture_editor(
+        crate::ui::workspace_icon(store, "h-24 w-24", "h-12 w-12"),
+        move || if has_icon.get() { tr("Change the icon").to_string() } else { tr("Add an icon").to_string() },
+        move || has_icon.get(),
+        move || uploading.get(),
+        on_picture,
+        remove,
+    )
 }
 
 fn space_card(store: Store) -> View {
@@ -815,28 +788,25 @@ fn space_card(store: Store) -> View {
         });
     };
     let content = view! {
-        (space_icon(store))
-        form(class="flex items-end gap-1", on:submit=rename) {
-            label(class="block min-w-0 flex-1") {
-                span(class="label") { (tr("Name")) }
-                input(class="field", maxlength="64", bind:value=name)
+        form(class="identity", on:submit=rename) {
+            (space_icon(store))
+            div(class="identity-fields") {
+                label(class="block") {
+                    span(class="label") { (tr("Name")) }
+                    div(class="flex items-center gap-1") {
+                        input(class="field min-w-0 flex-1", maxlength="64", bind:value=name)
+                        button(r#type="submit", class="btn btn-primary h-11", disabled=move || name.with(|n| saved.with(|s| n == s || n.trim().is_empty()))) { (tr("Rename")) }
+                    }
+                }
+                p(class="hint") { (tr("Shown at the top of everyone's sidebar. A picture is cropped to a square; without one, a workspace icon shows.")) }
             }
-            (if name.with(|n| saved.with(|s| n != s)) {
-                view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Rename")) } }
-            } else {
-                view! {}
-            })
         }
         div {
             span(class="label") { (tr("Default branch")) }
             p(class="hint") { (tr("The branch a new channel's repository starts on. Each repository keeps its own main branch: an imported project keeps the one it had.")) }
-            form(class="flex items-end gap-1", on:submit=set_branch) {
+            form(class="flex items-center gap-1", on:submit=set_branch) {
                 input(class="field min-w-0 flex-1", aria-label=tr("Default branch"), maxlength="100", autocapitalize="off", autocomplete="off", "spellcheck"="false", bind:value=branch)
-                (if branch.with(|b| saved_branch.with(|s| b.trim() != s && !b.trim().is_empty())) {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                } else {
-                    view! {}
-                })
+                button(r#type="submit", class="btn btn-primary h-11", disabled=move || !branch.with(|b| saved_branch.with(|s| b.trim() != s && !b.trim().is_empty()))) { (tr("Save")) }
             }
         }
         div(class="space-y-1/2") {
@@ -985,11 +955,7 @@ fn backups_card(store: Store) -> View {
                     span(class="label") { (tr("Keep")) }
                     input(class="field", r#type="number", min="1", max="365", bind:value=keep)
                 }
-                (if changed() {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                } else {
-                    view! {}
-                })
+                button(r#type="submit", class="btn btn-primary h-11", disabled=move || !changed()) { (tr("Save")) }
             }
         }
         div(class="space-y-1") {
@@ -1046,11 +1012,7 @@ fn archive_card(store: Store) -> View {
                     span(class="label") { (tr("Folder")) }
                     input(class="field", placeholder="/archive/polybius", bind:value=folder)
                 }
-                (if changed() {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                } else {
-                    view! {}
-                })
+                button(r#type="submit", class="btn btn-primary h-11", disabled=move || !changed()) { (tr("Save")) }
             }
         }
     };
@@ -1494,15 +1456,9 @@ fn address_card(store: Store) -> View {
                 span(class="label") { (tr("Port")) }
                 input(class="field", r#type="number", min="1", max="65535", bind:value=port)
             }
-            (if changed() {
-                view! {
-                    button(r#type="submit", class="btn btn-primary h-11", disabled=moving.get()) {
-                        (if moving.get() { tr("Moving…") } else { tr("Move") })
-                    }
-                }
-            } else {
-                view! {}
-            })
+            button(r#type="submit", class="btn btn-primary h-11", disabled=move || moving.get() || !changed()) {
+                (if moving.get() { tr("Moving…") } else { tr("Move") })
+            }
         }
         p(class="hint") { (how) " " (tr("Moving it moves everyone: open links and installed apps then need the new address.")) }
     };

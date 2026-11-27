@@ -16,7 +16,6 @@ use polybius_protocol::{
     RenameAgent, Role, StoppedWork, User, access::Act,
 };
 use sycamore::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -384,58 +383,6 @@ fn new_agent(store: Store) -> View {
     }
 }
 
-/// An agent's handle (the heads): editable for an agent made in the settings, read only for the first agent, whose
-/// handle is the server's configuration's (`first` says which, as the server does; unknown until its setup is read).
-fn handle_field(store: Store, id: Id, first: Signal<Option<bool>>) -> View {
-    let saved = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
-    let handle = create_signal(saved.get_clone_untracked());
-    create_effect(move || {
-        let now = saved.get_clone();
-        handle.set(now);
-    });
-    let changed = move || handle.with(|h| saved.with(|s| h.trim().trim_start_matches('@') != s));
-    let save = move |e: web_sys::SubmitEvent| {
-        e.prevent_default();
-        let form = RenameAgent { username: handle.get_clone() };
-        spawn_local(async move {
-            match api::patch::<User>(&format!("/api/agents/{id}"), &form).await {
-                Ok(user) => {
-                    store.notice.set(Some(trf("It is now @{handle}.", &[("handle", &user.username)])));
-                    store.apply(Event::UserUpdated(user));
-                }
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    view! {
-        (match first.get() {
-            Some(false) => view! {
-                form(class="block", on:submit=save) {
-                    div(class="flex items-end gap-1") {
-                        label(class="block min-w-0 flex-1") {
-                            span(class="label") { (tr("Handle")) }
-                            input(class="field", maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle)
-                        }
-                        (if changed() {
-                            view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                        } else {
-                            view! {}
-                        })
-                    }
-                    p(class="hint") { (tr("How people mention it, as @handle. Its folders, memory and rights stay as they are.")) }
-                }
-            },
-            _ => view! {
-                div {
-                    span(class="label") { (tr("Handle")) }
-                    p(class="text-sm") { "@" (saved.get_clone()) }
-                    p(class="hint") { (tr("How people mention it. The server's configuration sets it.")) }
-                }
-            },
-        })
-    }
-}
-
 /// Removing an agent made in the settings (the heads), once confirmed: its work stops, its messages stay, and its
 /// memory goes with it, or is kept, as chosen.
 fn remove_agent(store: Store, id: Id) -> View {
@@ -500,7 +447,7 @@ fn remove_agent(store: Store, id: Id) -> View {
     }
 }
 
-/// One agent: its picture (added, changed or removed), its name, its bio, its username (read only), its work under way
+/// One agent: its picture (added, changed or removed), its name, its handle and its bio (one Save), its work under way
 /// with its Stop, what its requests took lately, and its rights.
 fn agent_row(store: Store, id: Id, work: Work) -> View {
     let name = create_signal(
@@ -513,22 +460,6 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let saved_bio = create_selector(move || store.user(id).map(|u| u.bio).unwrap_or_default());
     let bio_changed = move || bio.with(|b| saved_bio.with(|s| b.trim() != s));
     let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err().map(bio_problem_words)));
-    let save_bio = move |e: web_sys::SubmitEvent| {
-        e.prevent_default();
-        let form = EditParty { bio: Some(bio.get_clone()), ..EditParty::default() };
-        spawn_local(async move {
-            match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
-                Ok(user) => {
-                    if bio.is_alive() {
-                        bio.set(user.bio.clone());
-                    }
-                    store.apply(Event::UserUpdated(user));
-                }
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |user: User| store.apply(Event::UserUpdated(user));
     let on_picture = move |e: web_sys::Event| {
@@ -545,7 +476,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
         });
     };
-    let remove_picture = move |_| {
+    let remove_picture = move || {
         spawn_local(async move {
             match api::delete::<User>(&format!("/api/parties/{id}/avatar")).await {
                 Ok(user) => take(user),
@@ -553,19 +484,43 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
         });
     };
+    // Its handle: editable but for the first agent's, which the server's configuration sets.
+    let saved_handle = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
+    let handle = create_signal(saved_handle.get_clone_untracked());
+    create_effect(move || {
+        let now = saved_handle.get_clone();
+        handle.set(now);
+    });
+    let handle_changed = move || handle.with(|h| saved_handle.with(|s| h.trim().trim_start_matches('@') != s));
+    // One Save for its name, handle and bio: what changed is saved.
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        let form = EditParty { display_name: Some(name.get_clone()), ..EditParty::default() };
+        let party = (changed() || bio_changed()).then(|| EditParty {
+            display_name: changed().then(|| name.get_clone()),
+            bio: bio_changed().then(|| bio.get_clone()),
+        });
+        let rename = handle_changed().then(|| RenameAgent { username: handle.get_clone() });
         spawn_local(async move {
-            match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
-                Ok(user) => {
-                    if name.is_alive() {
-                        name.set(user.display_name.clone());
+            if let Some(form) = party {
+                match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
+                    Ok(user) => {
+                        if name.is_alive() {
+                            name.set(user.display_name.clone());
+                            bio.set(user.bio.clone());
+                        }
+                        take(user);
                     }
-                    store.notice.set(Some(trf("The agent is now called {name}.", &[("name", &user.display_name)])));
-                    take(user);
+                    Err(e) => return store.fail(e),
                 }
-                Err(e) => store.fail(e),
+            }
+            if let Some(form) = rename {
+                match api::patch::<User>(&format!("/api/agents/{id}"), &form).await {
+                    Ok(user) => {
+                        store.notice.set(Some(trf("It is now @{handle}.", &[("handle", &user.username)])));
+                        take(user);
+                    }
+                    Err(e) => store.fail(e),
+                }
             }
         });
     };
@@ -632,60 +587,55 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::context_window::idle_stepper(store, id),
     );
+    let picture = crate::ui::picture_editor(
+        avatar(store, id, "h-24 w-24 text-3xl"),
+        move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Add a picture").to_string() },
+        move || has_picture.get(),
+        move || uploading.get(),
+        on_picture,
+        remove_picture,
+    );
     let wake_ups = crate::wakeups::section(store, id);
     let usage = crate::usage::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
     view! {
         li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
-            div(class="flex items-center gap-2") {
-                (avatar(store, id, "h-20 w-20 text-2xl"))
-                div(class="flex flex-wrap gap-1") {
-                    input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-                    button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                    }) {
-                        (icon("camera-add", "h-[18px] w-[18px]"))
-                        (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Add a picture") })
-                    }
-                    (if has_picture.get() {
-                        view! { button(r#type="button", class="btn btn-danger", on:click=remove_picture) { (tr("Remove")) } }
-                    } else {
-                        view! {}
-                    })
-                }
-            }
-            form(class="flex items-end gap-1", on:submit=save) {
-                label(class="block min-w-0 flex-1") {
-                    span(class="label") { (tr("Name")) }
-                    input(class="field", maxlength="64", bind:value=name)
-                }
-                (if changed() {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                } else {
-                    view! {}
-                })
-            }
-            form(class="block", on:submit=save_bio) {
-                label(class="block") {
-                    span(class="label") { (tr("Bio")) }
-                    textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about it…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
-                }
-                (match bio_problem.get() {
-                    Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
-                    None => view! { p(class="hint") { (tr("Shown on its profile, to everyone here.")) } },
-                })
-                (if bio_changed() {
-                    view! {
-                        div(class="flex justify-end pt-1/2") {
-                            button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { (tr("Save the bio")) }
+            form(class="space-y-1", on:submit=save) {
+                div(class="identity") {
+                    (picture)
+                    div(class="identity-fields") {
+                        div(class="identity-names") {
+                            label(class="block min-w-0") {
+                                span(class="label") { (tr("Name")) }
+                                input(class="field", maxlength="64", bind:value=name)
+                            }
+                            label(class="block min-w-0", title=move || if first.get() == Some(false) {
+                                tr("How people mention it, as @handle. Its folders, memory and rights stay as they are.").to_string()
+                            } else {
+                                tr("How people mention it. The server's configuration sets it.").to_string()
+                            }) {
+                                span(class="label") { (tr("Handle")) }
+                                div(class=move || if first.get() == Some(false) { "field handle-field" } else { "field handle-field opacity-60" }) {
+                                    span(aria-hidden="true") { "@" }
+                                    input(maxlength="32", autocomplete="off", autocapitalize="none", disabled=move || first.get() != Some(false), bind:value=handle)
+                                }
+                            }
+                        }
+                        label(class="block") {
+                            span(class="label") { (tr("Bio")) }
+                            textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about it…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                            (match bio_problem.get() {
+                                Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
+                                None => view! { p(class="hint") { (tr("Shown on its profile, to everyone here.")) } },
+                            })
                         }
                     }
-                } else {
-                    view! {}
-                })
+                }
+                div(class="form-foot") {
+                    button(r#type="submit", class="btn btn-primary", disabled=move || !(changed() || bio_changed() || handle_changed()) || bio_problem.get().is_some() || name.with(|n| n.trim().is_empty())) { (tr("Save")) }
+                }
             }
-            (handle_field(store, id, first))
             div {
                 span(class="label mb-0") { (tr("Work")) }
                 (work_row(store, id, work))

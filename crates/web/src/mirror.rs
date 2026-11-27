@@ -711,15 +711,15 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
             (key)
             (fields)
             (admin_fields)
-            (if changed.get() {
+            (if locked {
+                view! {}
+            } else {
                 view! {
-                    div(class="flex justify-end gap-1") {
-                        button(r#type="button", class="btn", on:click=undo) { (tr("Undo")) }
-                        button(r#type="button", class="btn btn-primary", on:click=save) { (tr("Save")) }
+                    div(class="form-foot") {
+                        button(r#type="button", class="btn", disabled=move || !changed.get(), on:click=undo) { (tr("Undo")) }
+                        button(r#type="button", class="btn btn-primary", disabled=move || !changed.get(), on:click=save) { (tr("Save")) }
                     }
                 }
-            } else {
-                view! {}
             })
             (actions)
             (move || match plan.get_clone() {
@@ -962,16 +962,10 @@ pub fn workspace_card(store: Store) -> View {
             Some("1"),
             false,
         ))
-        (move || if changed.get() {
-            view! {
-                div(class="flex justify-end gap-1") {
-                    button(r#type="button", class="btn", on:click=undo) { (tr("Undo")) }
-                    button(r#type="button", class="btn btn-primary", disabled=move || wrong.get(), on:click=save) { (tr("Save")) }
-                }
-            }
-        } else {
-            view! {}
-        })
+        div(class="form-foot") {
+            button(r#type="button", class="btn", disabled=move || !changed.get(), on:click=undo) { (tr("Undo")) }
+            button(r#type="button", class="btn btn-primary", disabled=move || !changed.get() || wrong.get(), on:click=save) { (tr("Save")) }
+        }
         div(class="space-y-1/2") {
             span(class="label") { (tr("Workspace key")) }
             (key)
