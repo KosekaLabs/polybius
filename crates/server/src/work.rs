@@ -2498,7 +2498,14 @@ async fn bring_in_as(
         .map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&outgoing);
     let result = match fetched {
-        Ok(ran) if ran.ok => land(state, &repo, copy, me, &asked_by, &identity, &now, &tip, landing).await,
+        Ok(ran) if ran.ok => {
+            // The notes they touched come in with their names as their titles (see `note_titles`).
+            let message = format!("docs: the notes' titles say their names\n\nAsked-by: {asked_by}\n");
+            let tip = crate::note_titles::follow(&state.git, &repo, base, &tip, &message, &identity)
+                .await
+                .unwrap_or_else(|| tip.clone());
+            land(state, &repo, copy, me, &asked_by, &identity, &now, &tip, landing).await
+        }
         Ok(ran) => Err(format!("git fetch failed: {}", ran.stderr.trim())),
         Err(problem) => Err(problem),
     };
