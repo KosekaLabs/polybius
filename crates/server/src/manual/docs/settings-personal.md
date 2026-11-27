@@ -1,5 +1,87 @@
-# TODO settings-personal
+# Personal settings
 
-TODO.
+Each person's own settings: their profile, language and clock, what agents may do in their name, the look of Polybius on each device, previews of other interfaces, the on-screen keyboard, suggestions, devices, notifications, passkeys and signing out. They open from the gear at the end of one's own pill, at the bottom of the sidebar, and show in the stage; pressing the gear again closes them. Everyone has them, whatever their role. The workspace's settings (heads) and the server's (admins) are elsewhere: see `settings-workspace` and `settings-server`.
 
-## TODO
+## Where they are
+
+The gear at the right end of one's own pill (one's picture and name, at the bottom of the sidebar) opens them in the stage, the space beside the sidebar (under it on a phone). Its header holds the title and a Close button; the cards scroll under the header's blur. The order of the cards is: Profile, In your name, Appearance, Previews, Keyboard, Suggestions, Devices, Notifications, Passkeys, then Account.
+
+Some settings are kept for the person, on the server, and follow them everywhere (profile, language, clock, what agents do in their name, suggestions); others are kept on the device alone and say so ("On this device": appearance's top of the screen, the keyboard, notifications, a preview opened).
+
+## Profile
+
+- **Picture**: Add a picture, Change the picture, Remove. Shown beside one's messages and on one's profile.
+- **Name**: shown beside one's messages.
+- **Username**: how people mention one (`@username`), and how one signs in. Lowercase letters, digits, dots, hyphens and underscores. Changing it changes how one is mentioned from then on.
+- **Bio**: a few words, shown on one's profile to everyone in the workspace; 300 characters and 5 lines at most, no control characters.
+- Save the profile: saves the name, username and bio together ("Your profile is saved.").
+- **GitHub**: Link GitHub, with one's GitHub username, so that one's commits, and those made at one's request, show as one's own on GitHub; Unlink takes it back. The profile then shows the GitHub account.
+- **Language**: the interface's language. Automatic follows the device's; the others are offered by name.
+- **Clock**: 24 hours or 12 hours, for every time Polybius shows.
+
+## In your name
+
+What the agents do in one's name: the commits they make for one, and the messages they write for one.
+
+- **Your public signing key**: Polybius signs the commits the agents make for one with a key of one's own, as committed by one, so GitHub shows them as Verified. Copy copies its public half; Open GitHub opens the page where it is added (Settings, SSH and GPG keys, New SSH key, with Signing key as its type). Make a new key replaces it: the old key stops signing for good, what it signed stays verified, and GitHub needs the new one. Keys used before lists the older ones.
+- **Name on commits** and **Address on commits**: what one's commits carry. GitHub shows a signed commit as Verified only if the address is one of the GitHub account's; empty, it goes back to the one suggested.
+- **Sign my commits**: whether the agents' commits for one are signed with one's key.
+- **Let agents commit for me**: on, an agent's commit for one comes in authored by one (with the agent as its committer). Off, an agent commits in its own name for one, signed with its own key, and says one asked.
+- **Let agents write messages for me**: when one asks an agent to write to someone for one, in a channel or a direct conversation, the message goes in one's name, marked as written by that agent. Off, an agent writes only as itself.
+
+## Appearance
+
+- **Theme**: the colours of Polybius, among those offered.
+- **Mode**: System (follows the device), Light or Dark.
+- **Top of the screen**, for the app on an iPhone's home screen, on this device: Automatic (the app goes under the status bar in a dark mode only) or Always under the app (in a light mode too). Close the app and open it again for a change to apply. Some versions of iOS draw their status bar above every home-screen app whatever is chosen; the card then says so.
+
+The theme and mode each device shows appear in one's Devices card and on one's profile.
+
+## Previews
+
+Other versions of Polybius's interface, to try before one goes into Polybius. Each branch `design/<name>` of Polybius's own source becomes a preview: an agent makes one when asked.
+
+- Each preview shows its state: Not built yet, Building… (a few minutes), built, its branch changed since (build it again to try what is new), or its branch is gone.
+- **Build** / **Build again**, **Open** (on this device), **Remove**.
+- Opening a preview changes this device only, until one leaves it: the pill at its top, or **Back to the official version**, brings one back. The conversations are the real ones: what one sends from a preview is sent.
+- Who may build and remove previews is set per person by the heads (People, May build previews).
+
+## Keyboard
+
+Polybius's own keyboard, for every field on a phone or a tablet, unless a keyboard is connected; on this device.
+
+- **Keyboard** on or off.
+- **Layout**: Automatic follows the language of the interface (AZERTY in French, QWERTY in English), or a layout chosen. Hold a letter for its accents.
+- **Haptics**: a light tap at each key, where the phone allows it (an iPhone does not let a page do it).
+
+## Suggestions
+
+**Suggest as I write**: grey words after the caret say how one's message might go on; Tab or → takes them, a tap on a phone. Shown only when the heads turned suggestions on for the workspace (see `settings-workspace`), and each person may turn them off for themselves here.
+
+## Devices
+
+Each device one uses Polybius on, with its browsers and the theme it shows. One's profile lists them for everyone.
+
+- Each device shows its kind (Phone, Laptop, Desktop), its name, whether it is online now, idle or when it was last active, its browsers (the home-screen app, or another browser) and its theme and mode. This device is marked.
+- Its menu: **Rename** (40 characters at most), **Kind of device**, **Merge into…** (two entries that are one device), **Split off** (a browser merged by mistake), **Forget this device**.
+
+## Notifications
+
+Every message of a direct conversation, and any message that mentions one in a channel, reaches one's devices when Polybius is not open in front of one.
+
+- **Turn on notifications** on this device (the browser asks for permission); **On for this device**, **Send a test** (it leaves in 5 seconds: leave Polybius to see it), **Turn off**.
+- On an iPhone or iPad, add Polybius to the Home Screen first (Share, then Add to Home Screen), open it from there, then turn notifications on.
+- When the browser blocks them, the card says so: allow them in the browser's settings, then come back. When no device of one's is subscribed on the server, turn them off and on again.
+- A message an agent wrote in someone's name notifies as theirs.
+
+## Passkeys
+
+How one signs in: with one's face, one's fingerprint or one's device's code. Add one on each device one uses; a phone nearby can make one for a computer, through its QR code.
+
+- **Add a passkey**; each passkey shows its name, this device, when it was made and last used; **Remove**.
+- Passkeys need Polybius opened at its HTTPS address, in a recent browser.
+- Someone who lost every passkey asks a head for a recovery link (`settings-workspace`, People).
+
+## Account
+
+Signed in as `@username`. **Sign out** signs this device out. **Sign out everywhere** signs out every device, this one too: each asks to sign in again, and gets no notification until it has.
