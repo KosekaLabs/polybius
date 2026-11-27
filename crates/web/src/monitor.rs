@@ -137,7 +137,9 @@ pub fn scale_top(most: f64, least: f64, binary: bool) -> f64 {
 }
 
 /// A chart's line and the area under it, in the drawing box: a point's x is its age (the newest at the right edge, ten
-/// minutes back at the left), its y its value against `top`. A gap of more than `GAP_MS` breaks the line.
+/// minutes back at the left), its y its value against `top`. A gap of more than `GAP_MS` breaks the line. A point older
+/// than the box, just before its first, carries the line to the left edge (where it would cross it), so the line never
+/// starts short of the edge (samples come every 15 seconds while no one watches) and jumps back as each point leaves.
 pub fn spark_paths(points: &[(i64, f64)], now: i64, top: f64) -> (String, String) {
     let mut line = String::new();
     let mut area = String::new();
@@ -158,17 +160,29 @@ pub fn spark_paths(points: &[(i64, f64)], now: i64, top: f64) -> (String, String
         area.push_str(&format!("L{:.1},{BOX_HEIGHT}Z", end.0));
         run.clear();
     };
+    let y_of = |value: f64| {
+        let share = if top > 0.0 { (value / top).clamp(0.0, 1.0) } else { 0.0 };
+        1.0 + (1.0 - share) * (BOX_HEIGHT - 2.0)
+    };
+    // The last point older than the box: its x (below 0) and y.
+    let mut outside = None::<(f64, f64)>;
     for (at, value) in points {
         #[allow(clippy::cast_precision_loss)]
         let x = BOX_WIDTH - (now - at) as f64 / 1000.0;
+        let y = y_of(*value);
         if x < 0.0 {
+            outside = Some((x, y));
+            last_at = Some(*at);
             continue;
         }
         if last_at.is_some_and(|last| at - last > GAP_MS) {
             finish(&mut run, &mut line, &mut area);
+        } else if let Some((ox, oy)) = outside.filter(|_| run.is_empty() && x > 0.0) {
+            // (Where the line from the point outside crosses the left edge.)
+            run.push((0.0, oy + (y - oy) * (-ox / (x - ox))));
         }
-        let share = if top > 0.0 { (value / top).clamp(0.0, 1.0) } else { 0.0 };
-        run.push((x, 1.0 + (1.0 - share) * (BOX_HEIGHT - 2.0)));
+        outside = None;
+        run.push((x, y));
         last_at = Some(*at);
     }
     finish(&mut run, &mut line, &mut area);
@@ -358,8 +372,10 @@ impl Monitor {
                 let sample = *sample;
                 self.history.update(|history| {
                     history.push(Point::of(&sample));
+                    // (One point from before the ten minutes stays, so the lines reach the charts' left edge.)
                     let oldest = sample.at - HISTORY_MS;
-                    history.retain(|p| p.at >= oldest);
+                    let before = history.iter().take_while(|p| p.at < oldest).count();
+                    history.drain(..before.saturating_sub(1));
                 });
                 self.latest.set(Some(sample));
                 if self.status.with_untracked(|s| *s != Status::Live) {
@@ -1306,6 +1322,9 @@ mod tests {
         let (line, _) = spark_paths(&[(-10_000, 1.0), (now - 120_000, 0.0), (now - 60_000, 0.0), (now, 0.0)], now, 1.0);
         assert_eq!(line, "M480.0,39.00h0.01M540.0,39.00h0.01M600.0,39.00h0.01");
         assert_eq!(spark_paths(&[], now, 1.0), (String::new(), String::new()));
+        // A point just before the box carries the line to its left edge, where it would cross it.
+        let (line, _) = spark_paths(&[(-10_000, 0.0), (5_000, 100.0)], now, 100.0);
+        assert_eq!(line, "M0.0,13.67L5.0,1.00");
         // Above the top, a value stays at the top.
         assert_eq!(spark_paths(&[(now, 300.0)], now, 100.0).0, "M600.0,1.00h0.01");
     }
