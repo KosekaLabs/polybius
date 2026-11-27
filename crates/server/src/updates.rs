@@ -277,19 +277,6 @@ pub async fn source(state: &AppState) -> ApiResult<String> {
     Ok(setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_SOURCE.to_owned()))
 }
 
-/// A folder of the server moved from `from` to `to` (a channel's, as it was renamed): a source in it follows it.
-/// Answers whether it did.
-pub async fn source_moved(state: &AppState, from: &std::path::Path, to: &std::path::Path) -> ApiResult<bool> {
-    let Some(source) = setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty()) else { return Ok(false) };
-    let path = std::path::Path::new(source.strip_prefix("file://").unwrap_or(&source));
-    let Ok(inside) = path.strip_prefix(from) else { return Ok(false) };
-    let moved = to.join(inside).to_string_lossy().into_owned();
-    let moved = if source.starts_with("file://") { format!("file://{moved}") } else { moved };
-    set_setting(&state.accounts, SOURCE, Some(&moved)).await?;
-    tracing::info!("The update source moved with its folder: {source} is {moved} now");
-    Ok(true)
-}
-
 /// What is followed unless someone chooses: the version branch the running build came from, else `v1`.
 fn default_follow() -> Follow {
     match deploy::FOLLOWED.and_then(Follow::parse) {

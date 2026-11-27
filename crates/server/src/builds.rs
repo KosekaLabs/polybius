@@ -616,7 +616,17 @@ pub(crate) async fn clean(state: &AppState, asked: bool, dry: bool) -> Result<Re
     let settings = settings(&state.accounts).await.map_err(|e| Refused::Failed(e.to_string()))?;
     let policy = Policy::of(settings, now());
     let layout = state.layout.clone();
-    let report = tokio::task::spawn_blocking(move || clean_folders(&layout, &folders(&layout), policy, dry))
+    // (Each channel's folder named by its slug, as people read it: see `by_channel`.)
+    let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
+    let report = tokio::task::spawn_blocking(move || {
+        let mut found = folders(&layout);
+        for folder in &mut found {
+            if let Some(channel) = channels.iter().find(|c| crate::layout::channel_folder(c.id) == folder.name) {
+                folder.name = format!("#{}", channel.name);
+            }
+        }
+        clean_folders(&layout, &found, policy, dry)
+    })
         .await
         .map_err(|_| Refused::Failed("the clean stopped".into()))??;
     if !dry {
@@ -697,6 +707,26 @@ pub fn start(state: &AppState) {
 // ---------------------------------------------------------------------------------------------------------------------
 // The settings' card, and the command line.
 
+/// The folders as people read them: a channel's by its slug (`#site`), its folder's identifier never shown, in its
+/// name and its path (`#site/copies/claude@cache`).
+async fn by_channel(state: &crate::AppState, folders: Vec<BuildFolder>) -> Vec<BuildFolder> {
+    let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
+    let slug_of = |folder: &str| channels.iter().find(|c| crate::layout::channel_folder(c.id) == folder).map(|c| format!("#{}", c.name));
+    folders
+        .into_iter()
+        .map(|mut folder| {
+            if let Some(slug) = slug_of(&folder.name) {
+                let inside = format!("{}/{}/", crate::channel_data::CHANNELS, folder.name);
+                if let Some(rest) = folder.path.strip_prefix(&inside) {
+                    folder.path = format!("{slug}/{rest}");
+                }
+                folder.name = slug;
+            }
+            folder
+        })
+        .collect()
+}
+
 /// The folders as measured (measured again when the last measure is old, or `again`).
 async fn measured(layout: &Layout, again: bool) -> ApiResult<Vec<BuildFolder>> {
     if !again
@@ -732,7 +762,7 @@ async fn measured(layout: &Layout, again: bool) -> ApiResult<Vec<BuildFolder>> {
 /// The build folders, their settings and the last clean.
 pub(crate) async fn overview(state: &AppState) -> ApiResult<Builds> {
     let settings = settings(&state.accounts).await?;
-    let folders = measured(&state.layout, false).await?;
+    let folders = by_channel(state, measured(&state.layout, false).await?).await;
     Ok(Builds {
         on: settings.on,
         unused_days: settings.unused_days,
@@ -790,7 +820,7 @@ fn ago(at: i64) -> String {
 /// The build folders, in words, for `polybius builds`.
 pub(crate) async fn described(state: &AppState) -> ApiResult<String> {
     let settings = settings(&state.accounts).await?;
-    let folders = measured(&state.layout, true).await?;
+    let folders = by_channel(state, measured(&state.layout, true).await?).await;
     let total: i64 = folders.iter().map(|f| f.size).sum();
     let how = if settings.on { "by itself, once a day and after each update" } else { "only when asked" };
     let mut lines = vec![format!(
@@ -1019,8 +1049,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                Folder { name: "notes".into(), path: cache.clone(), updates: false },
-                Folder { name: "notes".into(), path: copy.join("target"), updates: false },
+                Folder { name: crate::layout::channel_folder(1), path: cache.clone(), updates: false },
+                Folder { name: crate::layout::channel_folder(1), path: copy.join("target"), updates: false },
             ]
         );
         let policy = Policy { now, unused: 14 * DAY, limit: 100 * GB };

@@ -899,6 +899,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         let Some(seat) = caller.seat() else {
             return Err("`after_turn` works only for work in a place: call `update` without it.".into());
         };
+        crate::wakeups::updated_from(state, agent.id, seat.place, asker.id).await;
         crate::updates::after_turn(seat, agent, asker);
         return Ok(json!({
             "updating": "once this turn ends",
@@ -911,6 +912,9 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         .await
         .map_err(|e| format!("The update could not start: {e}"))?;
     tracing::info!("The agent updates Polybius to {commit}, for {}", asker.username);
+    if let Some(seat) = caller.seat() {
+        crate::wakeups::updated_from(state, agent.id, seat.place, asker.id).await;
+    }
     Ok(json!({
         "updating_to": commit.chars().take(7).collect::<String>(),
         "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
