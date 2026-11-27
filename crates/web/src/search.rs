@@ -496,7 +496,7 @@ pub fn SearchView() -> View {
             }
             div(
                 class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
                 aria-live="polite",
             ) {
                 div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") { (body) }

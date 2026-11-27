@@ -59,8 +59,10 @@
 	   inset there (styles.css, `.msg-follow`). */
 	--msg-join: var(--space-1-5);
 
-	/* How far a header's blur reaches below it, and a pane's bar's past it (into what scrolls under the bar). */
-	--header-ramp: var(--space-4);
+	/* How far a header's blur reaches below it, the message box's above it, and a pane's bar's past it (into what
+	   scrolls under the bar). What scrolls rests just past each. */
+	--header-ramp: calc(var(--space) * 6.4);
+	--composer-ramp: calc(var(--space) * 4.4);
 	--bar-ramp: var(--space-2);
 
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
