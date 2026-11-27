@@ -716,10 +716,10 @@ async fn elsewhere(state: &AppState) -> Changes {
         let conn = state.db.conn().await;
         if let Ok(mut rows) = conn.query("SELECT id FROM users", ()).await {
             while let Ok(Some(row)) = rows.next().await {
-                if let Ok(id) = row.get::<Id>(0) {
-                    if others.contains(&id) {
-                        ours.insert(id);
-                    }
+                if let Ok(id) = row.get::<Id>(0)
+                    && others.contains(&id)
+                {
+                    ours.insert(id);
                 }
             }
         }
