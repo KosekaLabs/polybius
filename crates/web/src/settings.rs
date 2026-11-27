@@ -19,7 +19,7 @@ use crate::{
     api,
     appearance::{self, ScreenTop},
     i18n::{plural, tr, trf},
-    store::Store,
+    store::{Screen, Store},
     ui::{avatar, icon},
 };
 
@@ -29,8 +29,8 @@ pub(crate) fn theme_name(theme: Theme) -> &'static str {
         Theme::Mono => tr("Mono"),
         Theme::Clay => tr("Clay"),
         Theme::Honey => tr("Honey"),
-        Theme::Sage => tr("Sage"),
-        Theme::Tide => tr("Tide"),
+        Theme::Sage => tr("Moss"),
+        Theme::Tide => tr("Lagoon"),
         Theme::Heather => tr("Heather"),
         Theme::Rose => tr("Rose"),
     }
@@ -312,9 +312,10 @@ fn github(store: Store) -> View {
         login.set(String::new());
     };
     view! {
-        div(class="space-y-1/2") {
-            div(class="flex flex-wrap items-center justify-between gap-1") {
-                span(class="label mb-0") { "GitHub" }
+        div {
+            span(class="label") { "GitHub" }
+            p(class="hint") { (tr("Your commits, and those made at your request, will show as yours on GitHub.")) }
+            div(class="flex flex-wrap items-center gap-1") {
                 (match linked.get_clone() {
                     Some(name) => {
                         let href = format!("https://github.com/{name}");
@@ -332,7 +333,6 @@ fn github(store: Store) -> View {
                 })
             }
             (if asking.get() && linked.with(Option::is_none) { github_field(login, busy, link, cancel) } else { view! {} })
-            p(class="hint") { (tr("Your commits, and those made at your request, will show as yours on GitHub.")) }
         }
     }
 }
@@ -369,12 +369,27 @@ fn github_field(
     }
 }
 
+/// A language in the settings' menu: one the interface speaks, or one it will (shown, tagged, not chosen).
+#[derive(Clone, Copy, PartialEq)]
+enum LanguagePick {
+    Have(crate::i18n::Choice),
+    Soon,
+}
+
+/// Languages the interface does not speak yet, each named in itself: shown in the menu, tagged "Not available yet".
+const LANGUAGES_TO_COME: [&str; 7] = ["Deutsch", "Español", "Italiano", "Nederlands", "Português", "中文", "日本語"];
+
 /// The language of the interface, on every device one uses: the browser's (Automatic), or one chosen, each named in
-/// itself. A choice is kept on one's account, then the page reloads in it (and opens the settings again).
+/// itself, in a menu: Automatic, a line, English, a line, then the others in alphabetical order (those to come tagged,
+/// not chosen). A choice is kept on one's account, then the page reloads in it (and opens the settings again).
 fn language_choice(store: Store) -> View {
-    use crate::i18n::{self, Choice, Language};
+    use crate::{
+        i18n::{self, Choice, Language},
+        menu::{Choice as Row, Look, menu},
+    };
     let picked = create_signal(i18n::chosen());
-    let choose = move |choice: Choice| {
+    let choose = move |pick: LanguagePick| {
+        let LanguagePick::Have(choice) = pick else { return };
         let before = picked.get_untracked();
         if choice == before {
             return;
@@ -396,19 +411,32 @@ fn language_choice(store: Store) -> View {
             }
         });
     };
-    let mut options = vec![(Choice::Automatic, tr("Automatic").to_owned())];
-    options.extend(Language::ALL.map(|language| (Choice::Chosen(language), language.name().to_owned())));
+    let mut others: Vec<Row<LanguagePick>> = Language::ALL
+        .into_iter()
+        .filter(|l| *l != Language::English)
+        .map(|l| Row::new(LanguagePick::Have(Choice::Chosen(l)), l.name()))
+        .chain(LANGUAGES_TO_COME.into_iter().map(|name| Row::new(LanguagePick::Soon, name).with_detail(tr("Not available yet"))))
+        .collect();
+    others.sort_by_key(|row| row.label.to_lowercase());
+    let mut rows = vec![
+        Row::new(LanguagePick::Have(Choice::Automatic), tr("Automatic")),
+        Row::new(LanguagePick::Have(Choice::Chosen(Language::English)), Language::English.name()).under(""),
+    ];
+    rows.extend(others.into_iter().map(|row| row.under(" ")));
     let browser = i18n::browser_language().name();
-    let control = crate::ui::choice(options, move || Some(picked.get()), choose, "", tr("Language"), tr("Language"));
+    let control = menu(
+        rows,
+        move || Some(LanguagePick::Have(picked.get())),
+        choose,
+        Look { name: tr("Language"), icon: Some("global"), placeholder: tr("Language"), class: "" },
+    );
     view! {
-        div(class="space-y-1/2") {
-            div(class="flex flex-wrap items-center justify-between gap-1") {
-                span(class="label mb-0") { (tr("Language")) }
-                (control)
-            }
+        div {
+            span(class="label") { (tr("Language")) }
             p(class="hint") {
                 (trf("On every device you use. Automatic follows the browser's language ({language} here).", &[("language", &browser)]))
             }
+            div { (control) }
         }
     }
 }
@@ -665,7 +693,7 @@ fn space_icon(store: Store) -> View {
                     })
                 }
             }
-            p(class="hint") { (tr("Shown at the top of everyone's sidebar. A picture is cropped to a square; without one, Polybius's own icon shows.")) }
+            p(class="hint") { (tr("Shown at the top of everyone's sidebar. A picture is cropped to a square; without one, a workspace icon shows.")) }
         }
     }
 }
@@ -1477,6 +1505,90 @@ pub(crate) fn has_server_settings(store: Store) -> bool {
     SERVER_ACTS.iter().any(|act| store.may(*act))
 }
 
+/// What the workspace's settings are for: whoever may do one of them (a head) sees them, and their gear.
+const WORKSPACE_ACTS: [Act; 7] =
+    [Act::EditWorkspace, Act::SetMirror, Act::ManageAgent, Act::SetAgentConduct, Act::SetSuggestions, Act::SeeParties, Act::SeeArchived];
+
+/// Whether the person sees the workspace's settings (a head).
+pub(crate) fn has_workspace_settings(store: Store) -> bool {
+    WORKSPACE_ACTS.iter().any(|act| store.may(*act))
+}
+
+/// The workspace's gear, at the end of its pill at the top of the sidebar, after search: for whoever sees its settings
+/// (a head), as one's own gear ends one's own pill at the bottom. It opens them (cross-faded, unless the sidebar slides
+/// away over them on a phone).
+pub fn workspace_button(store: Store) -> View {
+    let has = create_selector(move || has_workspace_settings(store));
+    let current = create_selector(move || store.screen.get() == Screen::WorkspaceSettings);
+    let open = move |_| {
+        if store.sidebar_open.get_untracked() {
+            store.screen.set(Screen::WorkspaceSettings);
+            store.sidebar_open.set(false);
+        } else {
+            crate::ui::cross_fade(move || store.screen.set(Screen::WorkspaceSettings));
+        }
+    };
+    view! {
+        (if has.get() {
+            view! {
+                button(
+                    r#type="button",
+                    class="btn btn-icon side-action settings-button workspace-gear",
+                    aria-label=tr("Workspace settings"),
+                    title=tr("Workspace settings"),
+                    aria-pressed=move || current.get().to_string(),
+                    on:click=open,
+                ) {
+                    (icon("settings-minimalistic", "h-5 w-5"))
+                }
+            }
+        } else {
+            view! {}
+        })
+    }
+}
+
+/// The workspace's settings, its heads': the workspace itself, how its code is published, its agents, their conduct,
+/// the suggestions, its people and its archived channels, each for whoever may change it.
+#[component]
+pub fn WorkspaceSettings() -> View {
+    let store = use_context::<Store>();
+    // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
+    // changed (the space), losing what is being typed in it.
+    let may = move |act| store.may_untracked(act);
+    let shown = |on: bool, card: &dyn Fn() -> View| if on { card() } else { view! {} };
+    let cards = vec![
+        shown(may(Act::EditWorkspace), &|| space_card(store)),
+        shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)),
+        shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)),
+        shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)),
+        shown(may(Act::SetSuggestions), &|| crate::suggestions::suggestions_card(store)),
+        shown(may(Act::SeeParties), &|| crate::manage::members_card(store)),
+        shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)),
+    ];
+    view! {
+        section(class="settings-page relative h-full") {
+            div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+                div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
+                    h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Workspace settings")) }
+                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
+                        (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
+                    }
+                }
+            }
+            div(
+                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+            ) {
+                div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
+            }
+            // (On a phone, the cards pass under a blur at the window's bottom, to the home indicator.)
+            div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
+        }
+    }
+}
+
 #[component]
 pub fn Settings() -> View {
     let store = use_context::<Store>();
@@ -1514,8 +1626,7 @@ pub fn Settings() -> View {
         });
     };
     // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
-    // changed (the profile, the space), losing what is being typed in it.
-    let may = move |act| store.may_untracked(act);
+    // changed (the profile), losing what is being typed in it.
     let profile_card = profile(store);
     let commits = crate::commits::commits_card(store);
     let appearance = appearance_card();
@@ -1525,33 +1636,8 @@ pub fn Settings() -> View {
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
     let passkeys_card = crate::passkeys::passkeys_card(store);
-    let shown = |on: bool, card: &dyn Fn() -> View| {
-        if on {
-            card()
-        } else {
-            view! {}
-        }
-    };
-    // One's own settings, then the workspace's by one's role (its heads'). The server's are in the Server view; a
-    // channel's own settings are in its dialog.
-    let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SetAgentConduct, Act::SetSuggestions, Act::SeeParties, Act::SeeArchived]
-        .iter()
-        .any(|act| may(*act))
-    {
-        view! { h2(class="settings-group") { (tr("Workspace")) } }
-    } else {
-        view! {}
-    };
-    let space = view! {
-        (workspace_title)
-        (shown(may(Act::EditWorkspace), &|| space_card(store)))
-        (shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)))
-        (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
-        (shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)))
-        (shown(may(Act::SetSuggestions), &|| crate::suggestions::suggestions_card(store)))
-        (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
-        (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
-    };
+    // One's own settings only: the workspace's are on a page of their own (`WorkspaceSettings`), the server's in the
+    // Server view, a channel's in its dialog.
     // One's handle, as it reads in a message: kept current when the username changes.
     let handle = move || store.me.with(|m| m.as_ref().map(|u| format!("@{}", u.username)).unwrap_or_default());
     let (signed_before, signed_after) = around(tr("Signed in as {handle}"), "handle");
@@ -1563,7 +1649,7 @@ pub fn Settings() -> View {
             header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
                 div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Settings")) }
-                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(crate::store::Screen::Chat))) {
+                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
                         (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
                     }
                 }
@@ -1574,7 +1660,6 @@ pub fn Settings() -> View {
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
-                    h2(class="settings-group") { (tr("Your settings")) }
                     (profile_card)
                     (commits)
                     (appearance)
@@ -1584,7 +1669,6 @@ pub fn Settings() -> View {
                     (devices)
                     (notifications)
                     (passkeys_card)
-                    (space)
                     section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
                         div {
                             h2(class="text-lg font-semibold tracking-tight") { (tr("Account")) }

@@ -51,7 +51,7 @@ pub fn running_list(store: Store, agent: Id) -> View {
     };
     ask();
     let ticker = Interval::new(EVERY_MS, move || {
-        if list.is_alive() && store.screen.get_untracked() == Screen::Settings && crate::ui::in_sight(node) {
+        if list.is_alive() && store.screen.get_untracked() == Screen::WorkspaceSettings && crate::ui::in_sight(node) {
             ask();
         }
     });

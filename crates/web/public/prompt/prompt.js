@@ -1,7 +1,8 @@
 // The message box: a self-contained editor for writing a message, which the composer (composer.rs) mounts into an empty
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
 // is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…),
-// taken out only as a character is (Backspace after one, Delete before it); a mouse resting on one, or a tap on it,
+// taken out only once picked (a click or a tap selects it, then Backspace or Delete), never by a key from beside it, which
+// leaves the caret on its side; a mouse resting on one, or a tap on it,
 // shows its preview with its name. Round buttons attach a file and record a voice message (while one records, files
 // can still be attached and words written, and sending sends them with it). An @ starting a word
 // lists the parties who may be mentioned, narrowed as the word grows.
@@ -2014,8 +2015,9 @@ function mount(host, options) {
 	// A deletion the browser would get wrong is done here, on the text: one that touches a chip, and one from a place that
 	// is no text of the editor's own (an anchor, a place between elements), where the browser would delete only the
 	// anchor's invisible character, or nothing. A file goes only once picked (clicked or tapped, which selects it, its
-	// outline showing: `pickChip`), or within a selection: from a caret beside it, a deletion steps
-	// over it, deleting nothing, and one reaching further (a word, a line) deletes the text around it and keeps it.
+	// outline showing: `pickChip`), or within a selection: from a caret beside it, a deletion of a character does nothing
+	// (the caret stays on its side), and one reaching further (a word, a line) deletes the text on the caret's side of it
+	// and keeps it.
 	// Whether it did it.
 	function deleteWithChips(event, type) {
 		const state = scan()
@@ -2029,21 +2031,33 @@ function mount(host, options) {
 			const besideChip = text[start - 1] === OBJECT || text[start] === OBJECT
 			const placeOnly = besideChip && (!inOwnText(node) || !!node.parentElement?.closest(".pbx-anchor"))
 			const backward = type.endsWith("Backward")
+			// A file stands as a block of characters that a key cannot delete: from beside it, Backspace (or Delete)
+			// does nothing, and the caret stays where it is, never jumping to its other side.
 			if (type === "deleteContentBackward" && text[start - 1] === OBJECT) {
 				event.preventDefault()
-				stepTo(collapsed(start - 1))
 				return true
 			}
 			if (type === "deleteContentForward" && text[end] === OBJECT) {
 				event.preventDefault()
-				stepTo(collapsed(end + 1))
 				return true
 			}
+			// Nothing before the text's start, or after its end, to delete: the browser would otherwise put an empty
+			// line there.
+			if ((backward && start === 0) || (!backward && end === text.length)) {
+				event.preventDefault()
+				return true
+			}
+			// A deletion reaching further (a word, a line) stops at the first file on its way: it deletes the text on
+			// the caret's side of it, never what lies beyond.
+			const caret = start
+			const stopAtChip = ([a, b]) =>
+				backward ? [Math.max(a, text.lastIndexOf(OBJECT, caret - 1) + 1), b] : [a, Math.min(b, chipFrom(text, caret))]
 			if (placeOnly) {
 				const span = deletionSpan(state, type, start)
 				if (!span) return false
 				event.preventDefault()
-				if (span[0] !== span[1]) keepChipsIn(state, span[0], span[1], backward)
+				const [a, b] = stopAtChip(span)
+				if (a < b) edit(a, b, "", [], "delete", collapsed(a))
 				return true
 			}
 			const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
@@ -2055,7 +2069,8 @@ function mount(host, options) {
 			}
 			if (start === end || !text.slice(start, end).includes(OBJECT)) return false
 			event.preventDefault()
-			keepChipsIn(state, start, end, backward)
+			const [a, b] = stopAtChip([start, end])
+			if (a < b) edit(a, b, "", [], "delete", collapsed(a))
 			return true
 		}
 		if (!text.slice(start, end).includes(OBJECT)) return false
@@ -2064,18 +2079,10 @@ function mount(host, options) {
 		return true
 	}
 
-	// Deletes the text from `start` to `end` but the files in it, which stay, side by side; the caret after them going
-	// backward, before them going forward.
-	function keepChipsIn(state, start, end, backward) {
-		const text = state.text
-		const first = countObjects(text, 0, start)
-		const count = countObjects(text, start, end)
-		const kept = OBJECT.repeat(count)
-		if (kept.length === end - start) {
-			stepTo(collapsed(backward ? start : end))
-			return
-		}
-		edit(start, end, kept, state.files.slice(first, first + count), "delete", collapsed(backward ? start + count : start))
+	// Where the first file at or after `offset` stands in `text` (its end, if none).
+	function chipFrom(text, offset) {
+		const at = text.indexOf(OBJECT, offset)
+		return at < 0 ? text.length : at
 	}
 
 	// The caret moved there, nothing deleted.

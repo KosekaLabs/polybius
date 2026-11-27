@@ -435,6 +435,7 @@ pub fn App() -> View {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
             Screen::Settings => Some(tr("Settings").to_owned()),
+            Screen::WorkspaceSettings => Some(tr("Workspace settings").to_owned()),
             Screen::Server => Some(tr("Server").to_owned()),
             Screen::Search => Some(tr("Search").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
@@ -484,34 +485,11 @@ pub fn App() -> View {
             store.screen.set(Screen::Chat);
         }
     });
-    // The conversation stays in the page under the settings, as it was left. The settings are made when they first
-    // open and kept while they are away for a minute (back at once if they open again), then let go, to be made afresh.
-    let settings_made = create_signal(false);
-    let settings_left = create_signal(0u32);
-    create_effect(move || {
-        if screen.get() == Screen::Settings {
-            // (Only if let go: a signal set tells its views even when its value stays, and they would make the settings
-            // afresh each time they open.)
-            if !settings_made.get_untracked() {
-                settings_made.set(true);
-            }
-            return;
-        }
-        if !settings_made.get_untracked() {
-            return;
-        }
-        let left = settings_left.get_untracked().wrapping_add(1);
-        settings_left.set(left);
-        gloo_timers::callback::Timeout::new(SETTINGS_KEPT_MS, move || {
-            if settings_made.is_alive()
-                && settings_left.get_untracked() == left
-                && store.screen.get_untracked() != Screen::Settings
-            {
-                settings_made.set(false);
-            }
-        })
-        .forget();
-    });
+    // The conversation stays in the page under the settings (one's own, and the workspace's), as it was left. Each is
+    // made when it first opens and kept while it is away for a minute (back at once if it opens again), then let go, to
+    // be made afresh.
+    let settings_made = kept_while_away(store, Screen::Settings);
+    let space_settings_made = kept_while_away(store, Screen::WorkspaceSettings);
 
     view! {
         (match phase.get() {
@@ -551,6 +529,9 @@ pub fn App() -> View {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Settings), "inert"=move || crate::ui::inert(screen.get() != Screen::Settings)) {
                             (move || if settings_made.get() { untrack(|| view! { Settings() }) } else { view! {} })
                         }
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::WorkspaceSettings), "inert"=move || crate::ui::inert(screen.get() != Screen::WorkspaceSettings)) {
+                            (move || if space_settings_made.get() { untrack(|| view! { crate::settings::WorkspaceSettings() }) } else { view! {} })
+                        }
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Server), "inert"=move || crate::ui::inert(screen.get() != Screen::Server)) {
                             (move || if server_view.get() { untrack(|| view! { crate::server::ServerView() }) } else { view! {} })
                         }
@@ -580,6 +561,35 @@ pub fn App() -> View {
         (notice(store))
         (crate::version::pill(store))
     }
+}
+
+/// Whether the view `which` is made: from when it first opens, and while it is away for a minute after (back at once if
+/// it opens again), then let go, to be made afresh.
+fn kept_while_away(store: Store, which: Screen) -> Signal<bool> {
+    let made = create_signal(false);
+    let left = create_signal(0u32);
+    create_effect(move || {
+        if store.screen.get() == which {
+            // (Only if let go: a signal set tells its views even when its value stays, and they would make the view
+            // afresh each time it opens.)
+            if !made.get_untracked() {
+                made.set(true);
+            }
+            return;
+        }
+        if !made.get_untracked() {
+            return;
+        }
+        let gone = left.get_untracked().wrapping_add(1);
+        left.set(gone);
+        gloo_timers::callback::Timeout::new(SETTINGS_KEPT_MS, move || {
+            if made.is_alive() && left.get_untracked() == gone && store.screen.get_untracked() != which {
+                made.set(false);
+            }
+        })
+        .forget();
+    });
+    made
 }
 
 #[cfg(test)]

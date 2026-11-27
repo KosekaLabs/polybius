@@ -14,7 +14,8 @@ use wasm_bindgen::JsCast;
 
 use crate::{i18n::trf, ui::icon};
 
-/// One choice: its value, its words, the heading it comes under (shown above the first choice of its group), the
+/// One choice: its value, its words, the heading it comes under (shown above the first choice of its group; a heading
+/// with no words, a line alone), the
 /// icon the pill shows while it is the one chosen (else the menu's own; in a menu of actions, the row's own), and in a
 /// menu of actions, a detail shown after its words, quieter.
 #[derive(Clone)]
@@ -340,7 +341,12 @@ fn floating<T: Clone + 'static>(
     for (i, choice) in choices.iter().enumerate() {
         if choice.group.is_some() && choice.group != previous_group {
             let heading = choice.group.unwrap_or_default();
-            items.push(view! { div(class="menu-heading", role="presentation") { (heading) } });
+            // (A group with no words is set apart by a line alone.)
+            if heading.trim().is_empty() {
+                items.push(view! { div(class="menu-rule", role="separator") });
+            } else {
+                items.push(view! { div(class="menu-heading", role="presentation") { (heading) } });
+            }
         }
         previous_group = choice.group;
         let label = choice.label.clone();
@@ -352,6 +358,9 @@ fn floating<T: Clone + 'static>(
                 open.active.set(Some(i));
             }
         };
+        // (In a list of choices, a detail is a tag after the words: "Not available yet".)
+        let detail_tag =
+            choice.detail.clone().map_or_else(|| view! {}, |detail| view! { span(class="role-tag cap-tag") { (detail) } });
         items.push(match kind {
             Kind::Choices => view! {
                 div(
@@ -366,6 +375,7 @@ fn floating<T: Clone + 'static>(
                         (icon("check", "h-4 w-4"))
                     }
                     span(class="min-w-0 flex-1 truncate") { (label) }
+                    (detail_tag)
                 }
             },
             Kind::Actions => {
