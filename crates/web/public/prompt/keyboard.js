@@ -91,8 +91,46 @@ function prefs() {
 const fingers = matchMedia("(pointer: coarse) and (hover: none)")
 const onPhone = () => fingers.matches && Math.min(screen.width || 0, screen.height || 0) < 600
 
-// Whether the message box asks for this keyboard rather than the system's: always, on a phone.
-const wanted = () => onPhone()
+// A keyboard plugged in (an iPad's, a Bluetooth one on a phone): while its keys type, a touch screen works as a
+// computer does. A page is never told a keyboard is plugged in, so the keys tell it: one pressed while no keyboard shows
+// on screen (this one types without keys, and the system's takes a good part of the screen: `system-keyboard`,
+// index.html) comes from a keyboard plugged in. From then on the page's root has `hard-keys`: the message boxes send
+// with Enter and show no send bar (prompt.js), and the fields have the system's keyboard rather than this one (the
+// system's stays down while a keyboard is plugged in). Unplugged, the system's keyboard comes up at the next tap in a
+// field: the touch screen's ways come back with it, and on a phone this keyboard takes its place.
+const page = document.documentElement
+const hardKeys = () => Boolean(page?.classList?.contains("hard-keys"))
+const coarse = matchMedia("(pointer: coarse)")
+
+function setHardKeys(on) {
+	if (hardKeys() === on) return
+	page.classList.toggle("hard-keys", on)
+	window.dispatchEvent(new CustomEvent(CHANGED))
+}
+
+// A key from a keyboard plugged in: a real key (not one a word being composed sends), with no keyboard on screen.
+function keyPressed(event) {
+	if (!event.isTrusted || hardKeys() || !coarse.matches || event.isComposing || event.keyCode === 229) return
+	if (!event.key || ["Unidentified", "Process", "Dead"].includes(event.key)) return
+	// (This keyboard sends no keys: one pressed while it shows comes from a keyboard plugged in too.)
+	if (page.classList.contains("system-keyboard")) return
+	setHardKeys(true)
+}
+
+if (typeof document.addEventListener === "function" && typeof MutationObserver === "function" && page) {
+	document.addEventListener("keydown", keyPressed, true)
+	// The system's keyboard came up (the one plugged in is gone, a field was tapped): the touch screen's ways again.
+	new MutationObserver(() => {
+		if (hardKeys() && page.classList.contains("system-keyboard")) setHardKeys(false)
+	}).observe(page, {attributes: true, attributeFilter: ["class"]})
+	// (Nor is a page told a keyboard is plugged in for good: a mouse for a pointer, it is a computer anyway.)
+	coarse.addEventListener?.("change", () => {
+		if (!coarse.matches) setHardKeys(false)
+	})
+}
+
+// Whether the message box asks for this keyboard rather than the system's: on a phone, unless a keyboard plugged in types.
+const wanted = () => onPhone() && !hardKeys()
 
 // ====================================================================================================================
 // The layouts. Each row is ten units wide; a key is a unit unless it says otherwise (`w`), and may leave part of its

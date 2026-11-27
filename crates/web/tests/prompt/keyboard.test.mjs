@@ -315,6 +315,7 @@ function phone() {
 	const timers = []
 	const buzzes = []
 	const listeners = new Map()
+	const observers = []
 	const window = {
 		innerHeight: 800,
 		addEventListener: (type, handler) => listeners.set(type, [...(listeners.get(type) || []), handler]),
@@ -345,6 +346,13 @@ function phone() {
 				this.type = type
 			}
 		},
+		// (The page's root watched for its classes: `observed()` tells the watchers they changed.)
+		MutationObserver: class {
+			constructor(callback) {
+				observers.push(callback)
+			}
+			observe() {}
+		},
 		URL,
 		Promise,
 		Event: class {
@@ -367,7 +375,8 @@ function phone() {
 	const ContextDate = vm.runInContext("Date", context)
 	const realNow = ContextDate.now
 	const clock = {at: (ms) => (ContextDate.now = ms === null ? realNow : () => ms)}
-	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock}
+	const observed = () => observers.forEach((callback) => callback([]))
+	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, observed}
 }
 
 // A message box as the keyboard sees it: its text and caret.
@@ -407,7 +416,7 @@ function box() {
 	return {hooks, state, editor}
 }
 
-const {keyboard, window: page, flush, timers, buzzes, clock} = phone()
+const {keyboard, window: page, flush, timers, buzzes, clock, observed} = phone()
 const {hooks, state, editor} = box()
 fakeDocument.activeElement = editor
 keyboard.show(hooks)
@@ -1236,6 +1245,34 @@ test("a field's delete takes a whole emoji, and a field with no caret of its own
 	fakeDocument.dispatch("focusout", {target: address.input})
 	keyboard.show(hooks)
 	flush()
+})
+
+test("a keyboard plugged in types as on a computer, until the system's keyboard comes up again", () => {
+	const html = fakeDocument.documentElement
+	assert.equal(keyboard.wanted(), true)
+	// A word being composed, or a key the page cannot name, tells nothing; nor does a key the system's keyboard sends.
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "Process", keyCode: 229})
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "a", isComposing: true})
+	html.classList.add("system-keyboard")
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "a"})
+	html.classList.remove("system-keyboard")
+	assert.equal(html.classList.contains("hard-keys"), false)
+	// A key with no keyboard on screen (this one sends none): one is plugged in, and this keyboard goes.
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "a"})
+	flush()
+	for (const timer of timers.splice(0)) timer()
+	assert.equal(html.classList.contains("hard-keys"), true)
+	assert.equal(keyboard.wanted(), false)
+	assert.equal(panel.hidden, true)
+	// Unplugged, a tap brings the system's keyboard up: this one is wanted again, and shows at the box's focus.
+	html.classList.add("system-keyboard")
+	observed()
+	assert.equal(html.classList.contains("hard-keys"), false)
+	assert.equal(keyboard.wanted(), true)
+	html.classList.remove("system-keyboard")
+	keyboard.show(hooks)
+	flush()
+	assert.equal(panel.hidden, false)
 })
 
 test("it goes when the box loses the focus, and gives the app its room back", () => {
