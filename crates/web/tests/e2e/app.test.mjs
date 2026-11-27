@@ -886,12 +886,26 @@ async function steps(page) {
 
 	// (Amon, 2026-11-27: the transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
 	// without anyone seeing it before him.)
+	// (Amon, 2026-11-27, later: no gradient inside the transcript menu; its header is a pill of glass, the menu's whole
+	// width, its length on the right.)
 	await test(page, "every blur gradient follows one method: the conversation's, and a voice message's transcript menu", async () => {
 		await page.until(`document.querySelectorAll(".menu-blur.fog-field").length >= 2`, "the conversation's blurs set up")
 		await blursFollowTheMethod(page)
 		await page.click('[data-e2e="voice"] .voice-chip-text')
-		await page.until(`!!document.querySelector(".file-preview:not([hidden]) .voice-said-blur.upper.fog-field")`, "the transcript menu, its blurs set up")
+		await page.until(`!!document.querySelector(".file-preview:not([hidden]) .voice-said-head")`, "the transcript menu")
 		await page.still(".file-preview:not([hidden]) .voice-said")
+		const pill = await page.eval(`(() => {
+			const head = document.querySelector(".file-preview:not([hidden]) .voice-said-head")
+			const box = head.closest(".voice-said").getBoundingClientRect(), at = head.getBoundingClientRect()
+			const length = head.querySelector(".voice-said-length").getBoundingClientRect()
+			const style = getComputedStyle(head)
+			return { blur: (style.backdropFilter || style.webkitBackdropFilter || "").includes("blur"), fields: head.closest(".voice-said").querySelectorAll("[data-blur]").length,
+				wide: at.width / box.width, right: at.right - length.right }
+		})()`)
+		assert.ok(pill.blur, "the transcript's header blurs what passes under it")
+		assert.equal(pill.fields, 0, "no blur gradient inside the transcript menu")
+		assert.ok(pill.wide > 0.85, `the header pill spans the menu (${pill.wide})`)
+		assert.ok(pill.right < 24, `the length sits at the pill's right end (${pill.right} px from it)`)
 		await blursFollowTheMethod(page, ".file-preview:not([hidden])")
 		await page.click('[data-e2e="voice"] .voice-chip-text')
 		await page.until(`!document.querySelector(".file-preview:not([hidden]) .voice-said")`, "the transcript menu closed")
