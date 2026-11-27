@@ -2359,5 +2359,11 @@
 	"24 hours": "24 heures",
 	"12 hours": "12 heures",
 	"Every time shown, on every device you use. Automatic follows the language ({clock} here).": "Toutes les heures affichées, sur chaque appareil que vous utilisez. Automatique suit la langue ({clock} ici).",
-	"A clock is 24 or 12 hours.": "Une horloge est sur 24 ou 12 heures."
+	"A clock is 24 or 12 hours.": "Une horloge est sur 24 ou 12 heures.",
+	"Waiting for you": "En attente de vous",
+	"Waiting for you: {count}": "En attente de vous : {count}",
+	"Nothing is waiting for you.": "Rien ne vous attend.",
+	"Open in the conversation": "Ouvrir dans la conversation",
+	"Back to the conversation": "Retour à la conversation",
+	"Conversation": "Conversation"
 }

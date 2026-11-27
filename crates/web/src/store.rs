@@ -49,6 +49,8 @@ pub enum Screen {
     Server,
     /// Searching the workspace (`search.rs`).
     Search,
+    /// The cards waiting for the person to decide (`waiting.rs`).
+    Waiting,
 }
 
 /// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
@@ -391,6 +393,8 @@ pub struct Store {
     /// Whether an update of Polybius, or a newer version of it, is out (told only to those who may update): a quiet
     /// mark on the settings' gear.
     pub update_available: Signal<bool>,
+    /// The cards still open that the person may decide, oldest first (`waiting.rs`).
+    pub waiting: Signal<Vec<Message>>,
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
     /// follows the one under way.
     pub updates_started: Signal<u32>,
@@ -551,6 +555,7 @@ impl Store {
             sending: create_signal(Vec::new()),
             server_version: create_signal(None),
             update_available: create_signal(false),
+            waiting: create_signal(Vec::new()),
             faults: create_signal(Vec::new()),
             updates_started: create_signal(0),
             held: create_signal(None),
@@ -682,6 +687,7 @@ impl Store {
                         self.notice.set(None);
                         self.take(workspace, true);
                         self.load_faults();
+                        crate::waiting::load(self);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
                         // An invite opened while signed in: an offer to join its workspace; and the other workspaces'
@@ -1037,6 +1043,7 @@ impl Store {
                 crate::reads::ask_standing(*self);
             }
         }
+        crate::waiting::heard(*self, &event);
         match event {
             Event::MessagePosted { message, root } => {
                 // Its agent answering in a place takes the place's error bar away.

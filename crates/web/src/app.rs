@@ -27,21 +27,8 @@ fn notice(store: Store) -> View {
     view! { (move || notice_view(store, text.get_clone(), leaving)) }
 }
 
-/// Where the message box in sight begins, from the window's top, if one is in sight.
-fn composer_top() -> Option<f64> {
-    use wasm_bindgen::JsCast;
-    let window = web_sys::window()?;
-    let height = window.inner_height().ok()?.as_f64()?;
-    let zones = window.document()?.query_selector_all(".composer-zone").ok()?;
-    (0..zones.length())
-        .filter_map(|i| zones.item(i)?.dyn_into::<web_sys::Element>().ok())
-        .map(|zone| zone.get_bounding_client_rect())
-        .filter(|rect| rect.height() > 0.0 && rect.width() > 0.0 && rect.top() > 0.0 && rect.top() < height)
-        .map(|rect| rect.top())
-        .reduce(f64::max)
-}
-
-/// A notice goes away by itself: a ring around its close button empties clockwise from 12 o'clock over 5 seconds
+/// A notice shows at the top, as Polybius's every notice does (under "Polybius was updated" when that shows), never
+/// over the message box. It goes away by itself: a ring around its close button empties clockwise from 12 o'clock over 5 seconds
 /// (`.toast-countdown`, styles.css), paused while a pointer rests on the notice or a finger holds it, and the notice
 /// goes when it is empty. The button still closes it at once. A new notice starts its own ring.
 fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) -> View {
@@ -54,12 +41,8 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
                     store.notice.set(None);
                 }
             };
-            // Above the message box, where one shows, so what is typed there stays in sight.
-            let place = composer_top().map_or_else(String::new, |top| {
-                format!("top: {top:.0}px; bottom: auto; translate: 0 calc(-100% - var(--space-1-2));")
-            });
             view! {
-                div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, style=place, role="status") {
+                div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, role="status") {
                     span(class="text-text") { (text) }
                     button(r#type="button", class="toast-close btn btn-icon btn-small", aria-label=tr("Dismiss"), on:click=move |_| store.notice.set(None)) {
                         svg("class"="toast-countdown", "viewBox"="0 0 36 36", "aria-hidden"="true") {
@@ -438,6 +421,7 @@ pub fn App() -> View {
             Screen::WorkspaceSettings => Some(tr("Workspace settings").to_owned()),
             Screen::Server => Some(tr("Server").to_owned()),
             Screen::Search => Some(tr("Search").to_owned()),
+            Screen::Waiting => Some(tr("Waiting for you").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
         tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
@@ -475,9 +459,13 @@ pub fn App() -> View {
     // view shows. Whoever no longer has it is taken back to the conversation.
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
     let search_made = create_signal(false);
+    let waiting_made = create_signal(false);
     create_effect(move || {
         if screen.get() == Screen::Search && !search_made.get_untracked() {
             search_made.set(true);
+        }
+        if screen.get() == Screen::Waiting && !waiting_made.get_untracked() {
+            waiting_made.set(true);
         }
     });
     create_effect(move || {
@@ -538,6 +526,10 @@ pub fn App() -> View {
                         // Search, made the first time it opens, and kept (what was typed stays) as the others are.
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Search), "inert"=move || crate::ui::inert(screen.get() != Screen::Search)) {
                             (move || if search_made.get() { untrack(|| view! { crate::search::SearchView() }) } else { view! {} })
+                        }
+                        // The cards waiting for the person, made the first time it opens.
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Waiting), "inert"=move || crate::ui::inert(screen.get() != Screen::Waiting)) {
+                            (move || if waiting_made.get() { untrack(|| view! { crate::waiting::WaitingView() }) } else { view! {} })
                         }
                     }
                     // On a phone or a narrow window the thread covers the conversation, over a blur too.
