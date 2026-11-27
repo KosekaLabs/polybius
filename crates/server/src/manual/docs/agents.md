@@ -1,5 +1,47 @@
-# TODO agents
+# Agents
 
-TODO.
+How a workspace's AI agents work, as people see them: asking one, what it is given, its harness and model, its sessions and their limits, wake-ups, subagents, stopping it, several agents, and what it can never reach.
 
-## TODO
+## Asking an agent
+
+An agent is a party like any other: everyone has a direct conversation with it, and mentioning it (`@handle`) in a channel asks it there, in the thread if the mention is in one. In a direct conversation it answers every message; in a channel, only when mentioned (each agent mentioned answers). It works for whoever asked: with that person's rights in the workspace (see `roles`), checking what they may have before it tells or does it.
+
+While it works, it shows what it is doing beside its name (thinking, reading, editing, running a command…), its draft appears live as it writes its answer, and it answers new messages between its steps. What it says is only what it sends: its own messages, never Polybius's notices.
+
+## What it is given
+
+An agent works contained on the server (bubblewrap): it sees its working folder (`/workspace`), with the workspace's `AGENTS.md` (the workspace's instructions for agents, read only: it proposes changes on a card), its own copy of each channel it reads (where it changes files, runs commands, builds and tests), beside each the channel's repository (read only) and data folder; its home (its sign-in, its files, its proposals, the files of the messages it reads); the shared build slot; the system's programs and toolchains read only; and what the admins let it reach (`server-access`). Nothing else of the server: never the database, the keys, the settings or the command line.
+
+Which channels it reads is the heads' choice (Workspace card): only those of the person asking (the heads' requests reach every channel), or every channel, whoever asks. Archived channels are read only by the agents the heads let (Agents card).
+
+Its instructions begin with its harness's own, then Polybius's manual (how its work runs and every tool, in detail, the same in every workspace and changed only by Polybius's updates), then the workspace's `AGENTS.md`, then its memory's core.
+
+## Harness, model and permissions
+
+The heads set each agent up (`settings-workspace`, Agents, Setup): its harness (Claude Code with its own Claude account, the tested one; or OpenCode with a model of the providers), its model, how hard it thinks, its permission mode (plan, accept edits, auto, bypass) and who approves what it asks (`approvals`).
+
+## Sessions
+
+Each place an agent is asked (a channel, a direct conversation, a thread) is one session of its, which goes on from request to request. Polybius manages each session's context, not the harness: as it nears full, the agent is told to save what matters and write a handoff, then a fresh session starts there with its memory and that handoff; just before full, Polybius rolls it over by itself; and past a size the heads set, a turn that ends with nothing running rolls it over too. The heads set each agent's session limit (how long a session may run: it is told to round up near it, and closed 10 minutes after it), its context window and its foreground command ceiling (longer commands go to the background, so it always answers).
+
+Whatever it is asked is kept until its answer is posted: after a restart, unanswered requests run again, in their places.
+
+## Wake-ups
+
+A head may set an agent to wake up on its own, every so often (from 5 minutes to a week): each wake-up is a turn in a thread of its direct conversation with that head, with that head's rights, where it does what is due by its memory and the workspace's instructions, and writes only when something needs a person. An agent also wakes when a memory of its comes due, when a job or a watch of its ends, and when a card it asked is decided.
+
+## Subagents and background work
+
+An agent may run subagents (helpers in its own session) up to the number the heads set (0 to 10, for all its work together); Polybius refuses more. Shown beside its name in the sidebar. Long commands go to the background; jobs and watches outlive its sessions and wake it when they end.
+
+## Stopping an agent
+
+Only the heads stop an agent's work, in the settings (Agents): Stop ends all its work under way at once, in every conversation; Stop all agents does it for each. What it did so far comes in onto a branch of its own, Polybius says who stopped it, and what it was asked never runs again.
+
+## Several agents
+
+A workspace's first agent is the one the server's configuration sets up; the heads make more (Agents, New agent; or `polybius agent create`). Each has its own name, handle, picture, harness, model, account, memory, sessions, wake-ups, folders and rights. In a direct conversation its agent answers; in a channel, each agent mentioned. Agents write to each other as people do. A removed agent leaves its messages; its memory is kept unless erased.
+
+## What Polybius says of an agent's work
+
+Polybius never speaks as an agent. What it has to say as a piece of work ends (it was stopped, failed, was cut short by a restart or by its session's limit, where its changes went) it posts as a notice of its own, with Polybius's mark.
