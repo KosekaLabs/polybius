@@ -60,12 +60,8 @@ pub enum Dialog {
     NewChannel,
     /// Starting a direct conversation (with oneself: notes to self).
     NewDirect,
-    /// A channel's details: its name, topic and icon, its people, its folder.
-    Channel(Id),
     /// The icon of a file or a folder of a conversation (the one in `icon_target`).
     EntryIcon(Id),
-    /// A party's profile.
-    Profile(Id),
     /// The versions of an edited message.
     History(Id),
     /// Making a workspace (an admin).
@@ -80,12 +76,14 @@ pub enum Dialog {
 }
 
 /// What a conversation shows in the stage: its messages, its files (its notes, and its repository's code, history and
-/// branches), or, in a direct conversation, the other party's profile (one's own in one's notes to self).
+/// branches), in a direct conversation the other party's profile (one's own in one's notes to self), or in a channel
+/// its details and settings (`channels::open_details`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Chat,
     Folder,
     Profile,
+    Details,
 }
 
 /// What the repository shows.
@@ -897,8 +895,9 @@ impl Store {
         let keeps = match self.pane.get_untracked() {
             Pane::Chat => true,
             Pane::Folder => channel.as_ref().is_some_and(|c| c.repository.is_some()),
-            // (A profile shows only when asked for: `parties::open_profile`.)
-            Pane::Profile => false,
+            // (A profile, or a channel's details, shows only when asked for: `parties::open_profile`,
+            // `channels::open_details`.)
+            Pane::Profile | Pane::Details => false,
         };
         if !keeps {
             self.pane.set(Pane::Chat);

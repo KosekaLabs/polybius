@@ -394,7 +394,27 @@ fn place_in_list(store: Store, id: Id) -> View {
 
 /// A channel's settings: its display name, picture or icon and topic, who leads it, its folder, its people, and for a
 /// head its place among the channels. Its leads and the heads change them; the others see them.
-fn channel_settings(store: Store, id: Id) -> View {
+/// Shows a channel's details and settings in the stage, as a direct conversation shows its profile: the channel opens
+/// (if another was), on its details, whose button in its header brings the conversation back.
+pub fn open_details(store: Store, id: Id) {
+    if store.current.get_untracked() != Some(id) || store.screen.get_untracked() != crate::store::Screen::Chat {
+        store.open(id);
+    }
+    crate::ui::cross_fade(move || store.pane.set(Pane::Details));
+}
+
+/// From the channel's header: its details, or back to its conversation from them.
+pub fn toggle_details(store: Store, id: Id) {
+    if store.pane.get_untracked() == Pane::Details && store.current.get_untracked() == Some(id) {
+        crate::ui::cross_fade(move || store.pane.set(Pane::Chat));
+    } else {
+        open_details(store, id);
+    }
+}
+
+/// A channel's details and settings, in the stage (`Pane::Details`): what its leads and the heads change, and what
+/// anyone in it sees (its people, its files, its versioning).
+pub(crate) fn channel_settings(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { (tr("This channel is gone.")) } };
     };
@@ -520,7 +540,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                     p(class="text-sm font-medium") { (tr("Files")) }
                     p(class="text-xs text-muted") { (tr("Notes, canvases, pages, PDFs and code, kept in this channel's repository.")) }
                 }
-                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { (tr("Open")) }
+                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.pane.set(Pane::Folder))) { (tr("Open")) }
             }
             (if may_manage {
                 versioning_field(
@@ -654,12 +674,7 @@ pub fn Dialogs() -> View {
             Some(kind) => untrack(|| match kind {
                 Dialog::NewChannel => dialog(close, tr("New channel"), false, new_channel(store)),
                 Dialog::NewDirect => dialog(close, tr("New conversation"), false, crate::parties::new_conversation(store)),
-                Dialog::Channel(id) => {
-                    let manages = store.may_in(Act::EditChannel, id);
-                    dialog(close, if manages { tr("Channel settings") } else { tr("Channel") }, false, channel_settings(store, id))
-                }
                 Dialog::EntryIcon(id) => dialog(close, tr("Icon"), false, crate::notes::entry_icon(store, id)),
-                Dialog::Profile(id) => dialog(close, tr("Profile"), true, crate::profile::party_profile(store, id)),
                 Dialog::History(id) => {
                     dialog(close, tr("Edit history"), false, crate::message_history::versions_view(store, id))
                 }

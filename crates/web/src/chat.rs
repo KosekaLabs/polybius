@@ -122,7 +122,16 @@ pub fn listen_for_reorder(store: Store) {
 /// Opens a dialog (a channel's settings, a party's profile) when a finger rests on a sidebar entry (on a touch screen,
 /// where no button shows on hover): the press starts the wait, moving or lifting the finger first ends it, and the
 /// click its release sends is dropped.
-pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::PointerEvent) + Copy {
+/// What a finger resting on a sidebar entry opens in the stage.
+#[derive(Clone, Copy)]
+pub(crate) enum Held {
+    /// A channel's details and settings (`channels::open_details`).
+    Details(Id),
+    /// A party's profile, in one's conversation with them (`parties::open_profile`).
+    Profile(Id),
+}
+
+pub(crate) fn hold_to_open(store: Store, held: Held) -> impl Fn(web_sys::PointerEvent) + Copy {
     thread_local! {
         static WAIT: RefCell<Option<(Timeout, i32, i32)>> = const { RefCell::new(None) };
     }
@@ -131,10 +140,9 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
             // (The timer stays where it is until the finger lifts: it is never dropped while it runs.)
             let timeout = Timeout::new(HOLD_MS, move || {
                 HELD_PRESS.set(true);
-                // (A profile shows in the stage, in one's conversation with them.)
-                match dialog {
-                    Dialog::Profile(user) => crate::parties::open_profile(store, user),
-                    other => store.dialog.set(Some(other)),
+                match held {
+                    Held::Profile(user) => crate::parties::open_profile(store, user),
+                    Held::Details(id) => crate::channels::open_details(store, id),
                 }
             });
             WAIT.with_borrow_mut(|w| *w = Some((timeout, e.client_x(), e.client_y())));
@@ -160,7 +168,7 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let manages = create_selector(move || store.may_in(Act::EditChannel, id));
-    let held = hold_to_open(store, Dialog::Channel(id));
+    let held = hold_to_open(store, Held::Details(id));
     let line = create_selector(move || {
         let me = store.me_id();
         let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
@@ -227,7 +235,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
                     aria-label=tr("The channel's settings"),
                     title=tr("The channel's settings"),
                     data-reorder-hold="",
-                    on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                    on:click=move |_| crate::channels::open_details(store, id),
                 ) { (icon("settings-minimalistic", "h-5 w-5")) }
             }
         } else {
@@ -292,7 +300,7 @@ pub fn Sidebar() -> View {
     let notes = create_selector(move || crate::parties::direct_with(store, me));
     let notes_open =
         move || notes.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
-    let own_held = hold_to_open(store, Dialog::Profile(me));
+    let own_held = hold_to_open(store, Held::Profile(me));
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
@@ -1456,29 +1464,45 @@ fn conversation_header(store: Store) -> View {
                                 },
                                 on:click=move |_| match profile_target {
                                     Some(_) => crate::ui::cross_fade(move || store.pane.set(Pane::Profile)),
-                                    None => store.dialog.set(Some(Dialog::Channel(id))),
+                                    None => crate::channels::toggle_details(store, id),
                                 },
                             ) { (lines) }
                             // From the header's end inwards: the stage's switch (a channel's repository, or a direct
                             // conversation's profile), the call, then a channel's people.
+                            // The channel's people, which open its details and settings in the stage; there, the same
+                            // button brings the conversation back, as a direct conversation's profile button does.
                             (if kind == ChannelKind::Channel {
+                                let on_details = create_selector(move || store.pane.get() == Pane::Details);
+                                let people = people.clone();
+                                let inside = move || {
+                                    if on_details.get() {
+                                        return icon("chat-round-line", "h-5 w-5");
+                                    }
+                                    let faces: Vec<View> = people
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(index, user)| {
+                                            let user = *user;
+                                            let style = if index == 0 { "" } else { "margin-right: -0.875rem" };
+                                            view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
+                                        })
+                                        .collect();
+                                    // Read from the right: its first face at the pill's end, each next one to its left,
+                                    // over half of the one before.
+                                    view! {
+                                        span(class="pr-1/2 text-xs tabular-nums") { (count.to_string()) }
+                                        span(class="flex flex-row-reverse") { (faces) }
+                                    }
+                                };
                                 view! {
                                     button(
                                         r#type="button",
-                                        class="btn btn-glass h-10 shrink-0 gap-1/3 rounded-full pl-1 pr-1/2",
-                                        aria-label=tr("The channel's people and details"),
-                                        on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                                        class=move || if on_details.get() { "btn btn-icon btn-glass h-10 w-10 shrink-0" } else { "btn btn-glass h-10 shrink-0 gap-1/3 rounded-full pl-1 pr-1/2" },
+                                        aria-label=move || if on_details.get() { tr("Back to the conversation") } else { tr("The channel's people and details") },
+                                        title=move || if on_details.get() { tr("Conversation") } else { "" },
+                                        on:click=move |_| crate::channels::toggle_details(store, id),
                                     ) {
-                                        span(class="pr-1/2 text-xs tabular-nums") { (count.to_string()) }
-                                        // Read from the right: its first face at the pill's end, each next one to its left,
-                                        // over half of the one before.
-                                        span(class="flex flex-row-reverse") {
-                                            (people.iter().enumerate().map(|(index, user)| {
-                                                let user = *user;
-                                                let style = if index == 0 { "" } else { "margin-right: -0.875rem" };
-                                                view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
-                                            }).collect::<Vec<_>>())
-                                        }
+                                        (inside)
                                     }
                                 }
                             } else {
@@ -1570,10 +1594,31 @@ pub fn Conversation() -> View {
                 untrack(|| {
                     view! {
                         div(
-                            class="profile-stage absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                            class="profile-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
                         ) {
                             div(class="mx-auto w-full max-w-2xl") { (crate::profile::party_profile(store, user)) }
+                        }
+                    }
+                })
+            };
+            // A channel's details and settings, made each time they show, in the stage as the profile is.
+            let details = move || {
+                if pane.get() != Pane::Details {
+                    return view! {};
+                }
+                let Some(id) = current.filter(|id| store.channel(*id).is_some_and(|c| c.kind == ChannelKind::Channel)) else {
+                    return view! {};
+                };
+                untrack(|| {
+                    view! {
+                        div(
+                            class="profile-stage details-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
+                        ) {
+                            div(class="mx-auto w-full max-w-2xl") {
+                                section(class="glass pane p-2") { (crate::channels::channel_settings(store, id)) }
+                            }
                         }
                     }
                 })
@@ -1596,6 +1641,7 @@ pub fn Conversation() -> View {
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Chat), "inert"=move || crate::ui::inert(pane.get() != Pane::Chat)) { (chat) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Folder), "inert"=move || crate::ui::inert(pane.get() != Pane::Folder)) { (folder) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Profile), "inert"=move || crate::ui::inert(pane.get() != Pane::Profile)) { (profile) }
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Details), "inert"=move || crate::ui::inert(pane.get() != Pane::Details)) { (details) }
             }
         })
     };
