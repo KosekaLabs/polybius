@@ -61,18 +61,20 @@
 
 	/* How far a header's blur reaches below it, the message box's above it, and a pane's bar's past it (into what
 	   scrolls under the bar). What scrolls rests just past each. */
-	--header-ramp: calc(var(--space) * 9.6);
-	--composer-ramp: calc(var(--space) * 9.6);
+	--header-ramp: calc(var(--space) * 8);
+	--composer-ramp: calc(var(--space) * 8);
 	--bar-ramp: var(--space-3);
 
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
-	--blur-radius: 8px;
+	--blur-radius: 4px;
 	--blur-saturate: 1.25;
 	--blur: blur(var(--blur-radius)) saturate(var(--blur-saturate));
 	--blur-step: 1.6px;
-	/* How the blur grows along a ramp: as the cube of the distance (slowly at first, then faster), so the eye sees it
-	   come in evenly, with no line where it starts. 1 would grow it evenly (`--blur-step` apart). */
-	--blur-curve: 3;
+	/* How the blur grows along a ramp: as the square of the distance (slowly at first, then faster), so the eye sees it
+	   come in evenly, with no line where it starts. 1 would grow it evenly (`--blur-step` apart). On a curve, the steps
+	   double from `--blur-first`: 0.5, 1, 2 and 4 px, four layers. */
+	--blur-curve: 2;
+	--blur-first: 0.5px;
 	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
 	--echo-ramp: 80px;
 	--scroll-edge: 10px;

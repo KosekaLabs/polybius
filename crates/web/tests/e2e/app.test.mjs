@@ -324,16 +324,19 @@ const BLUR_PROBLEMS = `((within) => {
 		}
 		if (px(style.opacity) < 1) problems.push(what + ": the field itself is see-through")
 		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer") && !l.classList.contains("fog-tint") && l.style.display !== "none")
+		// (A layer's box may start past the near edge, where it begins to show: its mask's stops count from there.)
+		const near = {"to top": "bottom", "to bottom": "top", "to left": "right", "to right": "left"}[field.dataset.blur.trim()] || "bottom"
 		const parts = layers.map((l) => {
 			const radius = px(/blur\\(([\\d.]+)px\\)/.exec(l.style.backdropFilter || l.style.webkitBackdropFilter || "")?.[1])
 			const stops = /transparent ([\\d.]+)px, (?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(l.style.maskImage || l.style.webkitMaskImage || "")
-			return {radius, from: stops ? px(stops[1]) : NaN, to: stops ? px(stops[2]) : NaN}
+			const offset = px(getComputedStyle(l)[near]) || 0
+			return {radius, from: stops ? offset + px(stops[1]) : NaN, to: stops ? offset + px(stops[2]) : NaN}
 		})
 		if (parts.some((p) => !(p.radius > 0) || !(p.to > p.from))) { problems.push(what + ": a layer that is not a step of the ramp"); continue }
 		// The blur at a distance from the near edge: the layers' radii added as blurs add up, each by how far in it is.
 		const at = (d) => Math.sqrt(parts.reduce((sum, p) => sum + (p.radius * Math.min(1, Math.max(0, (d - p.from) / (p.to - p.from)))) ** 2, 0))
-		const near = at(0), end = at(ramp), far = at(size), half = at(ramp / 2)
-		if (near > 0.05) problems.push(what + ": blurred at its near edge already (" + near.toFixed(2) + " px)")
+		const start = at(0), end = at(ramp), far = at(size), half = at(ramp / 2)
+		if (start > 0.05) problems.push(what + ": blurred at its near edge already (" + start.toFixed(2) + " px)")
 		if (end < cap * 0.97) problems.push(what + ": only " + end.toFixed(2) + " px of blur at its ramp's end, not " + cap)
 		if (far < cap * 0.97) problems.push(what + ": only " + far.toFixed(2) + " px of blur at its far edge, not " + cap)
 		// (Halfway up a ramp, the blur its curve gives there: half the full blur on an even ramp, a quarter on a square.)
@@ -840,24 +843,27 @@ async function steps(page) {
 		await page.click(`${chip} .pbx-voice-text`)
 		await page.until(`!!document.querySelector(${JSON.stringify(said)})`, "the transcript made, to correct", 30_000)
 		assert.equal(await page.eval(`document.querySelector(".voice-said-text").textContent`), HEARD)
-		// Pressed into, its words chosen and typed over in two paragraphs (Enter starts a new line), then Ctrl+Enter:
-		// it is kept.
+		// Pressed into, its words chosen and typed over in two paragraphs (Shift+Enter starts a new line, as in the box),
+		// then Enter: it is kept, and its menu closes.
 		await page.click(said)
 		await page.until(`document.activeElement === document.querySelector(${JSON.stringify(said)})`, "the transcript focused")
 		await page.eval(`(() => { const said = document.querySelector(${JSON.stringify(said)}); const range = document.createRange();
 			range.selectNodeContents(said); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) })()`)
 		const corrected = "Hello from a corrected\ntranscript"
 		await page.send("Input.insertText", {text: "Hello from a corrected"})
-		await page.key("Enter", "Enter", 13)
+		await page.key("Enter", "Enter", 13, 8)
 		await page.until(`document.activeElement === document.querySelector(${JSON.stringify(said)})`, "a new line, still correcting")
 		await page.send("Input.insertText", {text: "transcript"})
-		await page.key("Enter", "Enter", 13, 2)
-		await page.until(`document.activeElement !== document.querySelector(${JSON.stringify(said)})`, "the correction done")
+		await page.key("Enter", "Enter", 13)
+		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "the correction done, its menu closed")
+		// (Back in the box: Enter there would send it.)
+		await page.until(`!!document.activeElement?.closest?.(".pbx-editor")`, "the box focused again")
 		// The server keeps it, and the box shows it.
 		await page.until(
 			`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json()).then((a) => a.transcript === ${JSON.stringify(corrected)})`,
 			"the corrected transcript kept"
 		)
+		await page.click(`${chip} .pbx-voice-text`)
 		await page.until(`document.querySelector(".voice-said-text")?.innerText.trim() === ${JSON.stringify(corrected)}`, "the corrected transcript in its menu")
 		await page.click(`${chip} .pbx-voice-text`)
 		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "its menu closed")

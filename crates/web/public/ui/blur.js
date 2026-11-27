@@ -11,7 +11,7 @@
 //
 // The method, the same everywhere (Amon, 2026-11-27: "the methodology needs to be the same everywhere in the app"): a
 // field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows from nothing, along its curve
-// (`--blur-curve`, themes.css: as the cube of the distance), to the
+// (`--blur-curve`, themes.css: as the square of the distance), to the
 // full blur (`--blur-radius`) and the tint comes in with it, then, past the ramp, full blur and full tint to the field's
 // far edge: what a bar floats over is always fully blurred, whatever its size, and the ramp says only how far before
 // the bar the blur begins. A field without a ramp of its own is all ramp. Only the ramp's length differs from place to
@@ -108,6 +108,8 @@ class Ramp {
 	constructor(field, direction) {
 		this.field = field
 		this.direction = direction
+		// The field's edge the blur grows from: where its layers start.
+		this.nearSide = {"to top": "bottom", "to bottom": "top", "to left": "right", "to right": "left"}[direction] || "bottom"
 		this.layers = []
 		this.tint = document.createElement("div")
 		this.tint.className = "fog-layer fog-tint"
@@ -141,8 +143,12 @@ class Ramp {
 				return
 			}
 			layer.style.display = ""
+			// A layer starts where it begins to show, `from` past the near edge, rather than at the edge under a mask
+			// still clear there: a backdrop filter is drawn over its whole box, at every frame of a scroll, so a box
+			// cut to where it shows spares the browser most of the work (the last, widest blur covers least).
+			layer.style.setProperty(this.nearSide, `${part.from.toFixed(2)}px`)
 			setBackdrop(layer, `blur(${part.radius.toFixed(3)}px)`)
-			setMask(layer, `linear-gradient(${this.direction}, transparent ${part.from.toFixed(2)}px, #000 ${part.to.toFixed(2)}px)`)
+			setMask(layer, `linear-gradient(${this.direction}, transparent 0px, #000 ${(part.to - part.from).toFixed(2)}px)`)
 		})
 
 		// The tint comes in along the same slope: full where the blur reaches its cap, at the ramp's end.

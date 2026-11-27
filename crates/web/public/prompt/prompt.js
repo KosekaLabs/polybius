@@ -3965,9 +3965,10 @@ function mount(host, options) {
 		const row = event.target.closest?.(".pbx-party")
 		return row && mentions.contains(row) ? Number(row.dataset.index) : -1
 	}
-	// A voice message's transcript, corrected in its menu: Enter starts a new line (a transcript has paragraphs), and
-	// never reaches the box; what is typed is kept once it loses focus (⌘/Ctrl+Enter, a press elsewhere), and handed to
-	// the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
+	// A voice message's transcript, corrected in its menu, takes Enter as the box does: Enter keeps what is typed and
+	// closes the menu, back to the box; Shift+Enter starts a new line (a transcript has paragraphs), as Enter does when
+	// typing on a touch screen. Enter never reaches the box. What is typed is kept too once it loses focus (a press
+	// elsewhere), and handed to the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
 	const transcriptIn = (event) => {
 		const said = event.target.closest?.(".voice-said-text[data-editable]")
 		return said && preview.contains(said) ? said : null
@@ -3980,10 +3981,11 @@ function mount(host, options) {
 			event.stopPropagation()
 			said.textContent = typeof previewedFile?.transcript === "string" ? previewedFile.transcript.trim() : ""
 			said.blur()
-		} else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+		} else if (event.key === "Enter" && !event.shiftKey && !touchTyping()) {
 			event.preventDefault()
 			event.stopPropagation()
-			said.blur()
+			hidePreview()
+			editor.focus({preventScroll: true})
 		} else if (event.key === "Enter") {
 			// (The new line is the field's own; nothing around it takes Enter for sending.)
 			event.stopPropagation()

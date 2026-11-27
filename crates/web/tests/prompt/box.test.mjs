@@ -648,19 +648,21 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	// A press in the menu keeps it (to scroll it, or to type in it).
 	document.dispatch("pointerdown", {target: text, pointerType: "mouse", button: 0})
 	assert.equal(preview.hidden, false)
-	// Enter starts a new line (a transcript has paragraphs): nothing kept yet.
+	// Shift+Enter starts a new line (a transcript has paragraphs), as in the box: nothing kept yet.
 	text.focus()
-	const enter = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
-	assert.ok(!enter.defaultPrevented, "Enter adds a line")
+	const newLine = preview.dispatch("keydown", {target: text, key: "Enter", shiftKey: true, stopPropagation() {}})
+	assert.ok(!newLine.defaultPrevented, "Shift+Enter adds a line")
 	assert.equal(corrections.length, 0)
-	// Typed, then ⌘/Ctrl+Enter: kept, and handed to the host; the menu stays.
-	text.textContent = "hello, there"
-	const keep = preview.dispatch("keydown", {target: text, key: "Enter", ctrlKey: true, stopPropagation() {}})
-	assert.ok(keep.defaultPrevented, "Ctrl+Enter adds no line")
-	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
 	assert.equal(preview.hidden, false)
-	// Saved by the host: the menu shows the new one.
+	// Typed, then Enter: kept, handed to the host, and the menu closes, back to the box.
+	text.textContent = "hello, there"
+	const keep = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
+	assert.ok(keep.defaultPrevented, "Enter adds no line")
+	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
+	assert.equal(preview.hidden, true, "Enter closes the menu")
+	// Saved by the host: the menu, shown again, shows the new one.
 	box2.box.updateFile("v6", {transcript: "hello, there"})
+	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
 	text = preview.querySelector(".voice-said-text")
 	assert.equal(text.textContent, "hello, there")
 	// Unchanged, or emptied: nothing handed over (emptied, it says what it said).
