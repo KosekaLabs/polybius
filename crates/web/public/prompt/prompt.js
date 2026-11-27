@@ -2578,10 +2578,12 @@ function mount(host, options) {
 			if (item) {
 				const box = item.node.getBoundingClientRect()
 				const style = getComputedStyle(item.node)
-				// After a picture (standing at the left of its line, the text beside it): where what is typed next goes,
-				// right of it, on its first line, not halfway down its side.
-				if (previous === OBJECT && style.float === "left") {
-					const x = box.right + (parseFloat(style.marginRight) || 0)
+				// Beside a file taller than a line (a picture, a page, a square: in the text's flow, its top on its line's
+				// top, the words beside it on that first line): the caret stands on that first line, not halfway down its
+				// side.
+				if (box.height > lineHeight() * 1.5) {
+					const margin = previous === OBJECT ? parseFloat(style.marginRight) || 0 : 0
+					const x = previous === OBJECT ? box.right + margin / 2 : box.left
 					const lineTop = box.top - (parseFloat(style.marginTop) || 0)
 					return {x, top: lineTop + lineHeight() / 2 - tall / 2, height: tall}
 				}

@@ -466,10 +466,10 @@
 	}
 }
 
-/* A picture stands at the left of its line, the text wrapping around it as in a document: beside it on as many lines as
-   it is tall, then under it, never leaving a band of empty lines beside it. */
+/* A picture stands in the text's flow where it was put, as a word does: after the words before it, on their line if it
+   fits there, else on the next line, never before them; its top on its line's top, the words beside it on that first
+   line, and its height a whole number of lines, so the text after it stays on the grid. */
 .pbx-chip.pbx-shot {
-	float: left;
 	max-width: 50%;
 	height: var(--pbx-shot);
 	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
@@ -478,7 +478,7 @@
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
 	background-image: none;
 	line-height: normal;
-	vertical-align: bottom;
+	vertical-align: top;
 }
 
 .pbx-shot .pbx-chip-face {
@@ -611,7 +611,6 @@
 }
 
 .pbx-chip.pbx-tile {
-	float: left;
 	width: var(--pbx-tile);
 	height: var(--pbx-tile);
 	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
@@ -620,7 +619,7 @@
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
 	background-image: none;
 	line-height: normal;
-	vertical-align: bottom;
+	vertical-align: top;
 }
 
 .pbx-tile .pbx-chip-face {
