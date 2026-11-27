@@ -935,13 +935,18 @@ pub fn Folder() -> View {
         }
         let top = base();
         let places = std::iter::once(top.clone()).chain(folders).filter(|folder| can_move_into(&path, folder));
+        // (The top is no folder: said as a place, with an icon no folder has, so no folder's name can pass for it.)
+        let top_label = if everything { tr("To the top of the repository") } else { tr("To the top of the notes") };
         choices.extend(places.map(|folder| {
-            let label = if folder == top {
-                tr("Top level").to_owned()
+            if folder == top {
+                Choice::new(RowAction::MoveInto(folder), top_label)
+                    .with_icon("arrow-up-to-line")
+                    .with_detail(tr("Out of every folder"))
+                    .under(tr("Move to…"))
             } else {
-                folder.strip_prefix(&format!("{top}/")).unwrap_or(&folder).to_owned()
-            };
-            Choice::new(RowAction::MoveInto(folder), label).with_icon("folder").under(tr("Move to…"))
+                let label = folder.strip_prefix(&format!("{top}/")).unwrap_or(&folder).to_owned();
+                Choice::new(RowAction::MoveInto(folder), label).with_icon("folder").under(tr("Move to…"))
+            }
         }));
         let pick = move |action: RowAction| match action {
             RowAction::Download => download(current.get_untracked(), &path, is_folder),

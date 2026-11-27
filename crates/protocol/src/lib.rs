@@ -1609,6 +1609,16 @@ pub struct EditTranscript {
     pub transcript: String,
 }
 
+/// The extensions of the files shown as a page of text (a miniature and a preview of their beginning), beside Markdown
+/// documents: plain text, data and code.
+pub const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "text", "log", "csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml",
+    "html", "htm", "css", "scss", "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "py", "go", "c", "h", "cpp", "hpp", "cc",
+    "java", "kt", "swift", "rb", "php", "sh", "bash", "zsh", "fish", "sql", "lua", "r", "scala", "cs", "dart", "vue",
+    "svelte", "tex", "srt", "vtt", "diff", "patch", "graphql", "proto", "nix", "zig", "ex", "exs", "erl", "hs", "ml",
+    "clj", "el", "vim", "rst", "adoc", "org",
+];
+
 /// The playback speeds a voice message offers.
 pub const VOICE_SPEEDS: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
 
@@ -2069,6 +2079,20 @@ pub struct MoveEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushKey {
     pub public_key: String,
+}
+
+/// What `POST /api/push/test` answers once the test notification was handed to each device's push service: how each
+/// answered, to tell why one does not arrive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTested {
+    /// The devices whose push service took it (it shows unless the device holds it back).
+    pub accepted: u32,
+    /// The devices their push service no longer knows: forgotten (their notifications must be turned on again).
+    pub gone: u32,
+    /// What the push services that refused it said (`web.push.apple.com: 403 BadJwtToken`).
+    pub refused: Vec<String>,
+    /// The devices whose push service could not be reached.
+    pub unreachable: u32,
 }
 
 /// A device's push subscription (`POST /api/push/subscriptions`), as the browser gives it: where to send, and the

@@ -293,6 +293,8 @@
 }
 
 .pbx-code {
+	/* (A line of its own height: it never makes its line taller than the text's.) */
+	line-height: 1;
 	padding: 1px 0.35em;
 	border-radius: 9999px;
 	background-color: var(--pbx-hover);
@@ -323,10 +325,13 @@
 	font-weight: 600;
 }
 
+/* A code block keeps to the text's lines: each of its lines as tall as one of the text's (its font is smaller), and
+   nothing above or below them, so whatever stands beside it, or after it, stays on the lines. */
 .pbx-block {
 	display: block;
-	margin: 2px -10px;
-	padding: 3px 10px;
+	margin: 0 -10px;
+	padding: 0 10px;
+	line-height: calc(1.5 / 0.875);
 	border-radius: calc(var(--pbx-line) / 2 - var(--pbx-s) + 3px);
 	background-color: var(--pbx-hover);
 	font-family: var(--pbx-mono);
@@ -556,6 +561,251 @@
 	mask-image: linear-gradient(to bottom, #000 70%, transparent);
 }
 
+/* A video stands as a picture does: its first frame, a play glyph over it. */
+.pbx-video .pbx-chip-face video {
+	display: block;
+	width: auto;
+	max-width: 100%;
+	height: var(--pbx-shot);
+	object-fit: contain;
+	pointer-events: none;
+}
+
+.pbx-glyph {
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	width: 2.6em;
+	height: 2.6em;
+	border-radius: 9999px;
+	background-color: rgb(0 0 0 / 0.45);
+	translate: -50% -50%;
+	pointer-events: none;
+}
+
+.pbx-glyph::before {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background-color: #fff;
+	-webkit-mask: url("../icons/solar/bold/play.svg") 56% 50% / 46% no-repeat;
+	mask: url("../icons/solar/bold/play.svg") 56% 50% / 46% no-repeat;
+}
+
+/* A text's or code's page: as written, in the code's font. */
+.pbx-page-code {
+	font-family: var(--pbx-mono);
+}
+
+/* Any other file (an archive, an installer, a font…): a square as tall as four of the text's lines, its margins
+   included (three on a phone), standing in the text as a picture does, the icon of its kind on it and its type under
+   the icon (as its message shows it, Polybius's `a.file-chip[data-tile]`). */
+.pbx {
+	--pbx-tile: calc(var(--pbx-em) * (1.5 * 4 - 0.45));
+}
+
+@media (max-width: 640px) {
+	.pbx {
+		--pbx-tile: calc(var(--pbx-em) * (1.5 * 3 - 0.45));
+	}
+}
+
+.pbx-chip.pbx-tile {
+	float: left;
+	width: var(--pbx-tile);
+	height: var(--pbx-tile);
+	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
+	padding: 0;
+	border-radius: 0.7em;
+	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
+	background-image: none;
+	line-height: normal;
+	vertical-align: bottom;
+}
+
+.pbx-tile .pbx-chip-face {
+	display: block;
+	width: 100%;
+	height: 100%;
+	margin: 0;
+	border-radius: 0;
+}
+
+.pbx-tile .pbx-chip-type {
+	display: none;
+}
+
+.pbx-tile-face {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 0.3em;
+	width: 100%;
+	height: 100%;
+	color: var(--pbx-muted);
+}
+
+.pbx-tile-face .pbx-icon {
+	width: 38%;
+	height: auto;
+	aspect-ratio: 1;
+}
+
+.pbx-tile-type {
+	max-width: 90%;
+	overflow: hidden;
+	font-size: 0.75em;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.pbx-tile[data-pending] .pbx-tile-face {
+	opacity: 0.55;
+}
+
+/* A sound file (not a voice message), as its message shows it (Polybius's `.audio-chip`): an outlined pill, round
+   play on the accent, where it is and its length, a thin line to seek along with its knob, its speed and its type. As
+   tall as two of the text's lines with its margins, centred on its line (as a voice message). Its parts are played
+   by `public/audio/files.js`. */
+.pbx-chip.pbx-audio {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.55em;
+	width: 22em;
+	max-width: 100%;
+	height: 2.4em;
+	margin: calc((3em / 0.875 - 2.4em) / 2) 0.1em;
+	padding: 0 0.7em 0 0.3em;
+	background-color: transparent;
+	background-image: none;
+	box-shadow: inset 0 0 0 1px var(--pbx-edge);
+	color: var(--pbx-text);
+	font-size: 0.875em;
+	line-height: 1;
+	vertical-align: middle;
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+.pbx-audio .pbx-chip-face,
+.pbx-audio .pbx-chip-type {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.55em;
+	width: auto;
+	height: 100%;
+	margin: 0;
+	overflow: visible;
+	border-radius: 0;
+	font-size: 1em;
+	font-weight: 400;
+	letter-spacing: 0;
+	line-height: 1;
+}
+
+.pbx-audio .pbx-chip-face {
+	flex: none;
+}
+
+.pbx-audio .pbx-chip-type {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.pbx-audio-play {
+	position: relative;
+	flex: none;
+	width: 1.9em;
+	height: 1.9em;
+	border-radius: 9999px;
+	background-color: var(--pbx-accent);
+	cursor: pointer;
+	transition: transform 0.2s var(--pbx-ease);
+}
+
+.pbx-audio-play::before {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background-color: var(--pbx-bg);
+	-webkit-mask: url("../icons/solar/bold/play.svg") 56% 50% / 50% no-repeat;
+	mask: url("../icons/solar/bold/play.svg") 56% 50% / 50% no-repeat;
+}
+
+.pbx-audio[data-playing] .pbx-audio-play::before {
+	-webkit-mask-image: url("../icons/solar/bold/pause.svg");
+	mask-image: url("../icons/solar/bold/pause.svg");
+	-webkit-mask-position: center;
+	mask-position: center;
+}
+
+.pbx-audio-play:active {
+	transform: scale(0.92);
+}
+
+.pbx-audio-time {
+	color: var(--pbx-muted);
+	font-size: 0.85em;
+	font-variant-numeric: tabular-nums;
+}
+
+.pbx-audio-track {
+	position: relative;
+	flex: 1 1 auto;
+	min-width: 3em;
+	height: 100%;
+	cursor: pointer;
+	touch-action: none;
+}
+
+.pbx-audio-line {
+	position: absolute;
+	top: calc(50% - 2px);
+	left: 0;
+	right: 0;
+	height: 4px;
+	border-radius: 9999px;
+	background: linear-gradient(to right, var(--pbx-text) calc(var(--played, 0) * 100%), color-mix(in srgb, var(--pbx-muted) 30%, transparent) 0);
+}
+
+.pbx-audio-line::after {
+	content: "";
+	position: absolute;
+	top: 50%;
+	left: calc(var(--played, 0) * 100%);
+	width: 0.75em;
+	height: 0.75em;
+	border-radius: 9999px;
+	background-color: var(--pbx-text);
+	translate: -50% -50%;
+}
+
+.pbx-audio-speed {
+	flex: none;
+	width: 2.6em;
+	padding: 0.3em 0;
+	border-radius: 9999px;
+	color: var(--pbx-muted);
+	font-size: 0.85em;
+	font-variant-numeric: tabular-nums;
+	text-align: center;
+	cursor: pointer;
+}
+
+.pbx-audio-type {
+	flex: none;
+	padding: 0.3em 0.55em;
+	border-radius: 9999px;
+	background-color: var(--pbx-hover);
+	color: var(--pbx-muted);
+	font-size: 0.75em;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+}
+
 /* A file being moved in the text (held, then dragged): the file itself stands where it would land, lifted from the
    page, the text flowing around it there live; no copy of it follows the pointer. */
 .pbx-chip[data-moving] {
@@ -586,7 +836,9 @@
 	gap: 0;
 	max-width: 100%;
 	height: 2.75em;
-	margin: 0.2em 0.1em;
+	/* (Its margins make it, with them, exactly two of the text's lines: centred on its line, it makes that line two
+	   lines tall, never a fraction more, so the text beside a picture keeps to its lines.) */
+	margin: calc((3em / 0.8125 - 2.75em) / 2) 0.1em;
 	padding: 0 var(--voice-edge);
 	background-color: var(--pbx-hover);
 	background-image: none;

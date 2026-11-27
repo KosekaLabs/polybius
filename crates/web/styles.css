@@ -2697,6 +2697,12 @@
 		margin-top: var(--space);
 	}
 
+	/* Empty lines a message was written with, beyond the one between two paragraphs (markdown.rs): each one line. */
+	.message-body > .blank-lines {
+		height: calc(var(--lines) * 1.45em);
+		height: calc(var(--lines) * 1lh);
+	}
+
 	.message-body a,
 	.note-body a {
 		color: var(--link);
@@ -3130,6 +3136,312 @@
 		line-height: 1.6;
 	}
 
+	/* A text's or a code's page: as written, in the code's font, its lines kept. */
+	.file-page-text.file-page-code,
+	.file-preview-page.file-page-code {
+		font-family: var(--font-mono);
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	.file-preview-page.file-page-code {
+		font-size: 0.75rem;
+		line-height: 1.5;
+	}
+
+	/* A video stands as a picture does, its first frame for its miniature, a play glyph over it. */
+	a.file-chip[data-video] .file-chip-face video {
+		display: block;
+		width: auto;
+		max-width: 100%;
+		height: var(--shot, 13em);
+		object-fit: contain;
+		pointer-events: none;
+	}
+
+	.file-chip-glyph {
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		width: 2.6em;
+		height: 2.6em;
+		border-radius: 9999px;
+		background-color: rgb(0 0 0 / 0.45);
+		-webkit-backdrop-filter: blur(6px);
+		backdrop-filter: blur(6px);
+		translate: -50% -50%;
+		pointer-events: none;
+	}
+
+	.file-chip-glyph::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: #fff;
+		-webkit-mask: url("/icons/solar/bold/play.svg") 56% 50% / 46% no-repeat;
+		mask: url("/icons/solar/bold/play.svg") 56% 50% / 46% no-repeat;
+	}
+
+	/* Any other file (an archive, an installer, a font…): a square as tall as four of the text's lines, its margins
+	   included (three on a phone), standing in the text as a picture does, the icon of its kind on it and its type
+	   under the icon. */
+	.message-body,
+	.msg-files {
+		--tile: calc(var(--msg-em) * (1.625 * 4 - 0.45));
+	}
+
+	@media (max-width: 640px) {
+		.message-body,
+		.msg-files {
+			--tile: calc(var(--msg-em) * (1.625 * 3 - 0.45));
+		}
+	}
+
+	a.file-chip[data-tile] {
+		float: left;
+		width: var(--tile, 6em);
+		height: var(--tile, 6em);
+		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
+		padding: 0;
+		border-radius: 0.7em;
+		background-image: none;
+		line-height: normal;
+		vertical-align: bottom;
+	}
+
+	a.file-chip[data-tile] .file-chip-face {
+		display: block;
+		width: 100%;
+		height: 100%;
+		margin: 0;
+		border-radius: 0;
+	}
+
+	a.file-chip[data-tile] .file-chip-type {
+		display: none;
+	}
+
+	.file-tile {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 0.3em;
+		width: 100%;
+		height: 100%;
+		color: rgb(var(--muted));
+	}
+
+	.file-tile > .icon {
+		width: 38%;
+		height: auto;
+		aspect-ratio: 1;
+	}
+
+	.file-tile-type {
+		max-width: 90%;
+		overflow: hidden;
+		font-size: 0.75em;
+		font-weight: 600;
+		letter-spacing: 0.02em;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	/* A sound file (`attachments::audio_chip_html`, played by `public/audio/files.js`): not a voice message, and seen
+	   to be other: an outlined pill, round play on the accent, where it is and its length, a thin line to seek along
+	   with its knob, its speed and its type (which downloads it). Its line is as tall as two of the text's lines,
+	   margins included, so the text keeps to its lines. */
+	.audio-chip {
+		--played: 0;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.55em;
+		max-width: 100%;
+		width: 22em;
+		height: 2.4em;
+		margin: calc((1.625em * 2 / 0.875 - 2.4em) / 2) 0.1em;
+		padding: 0 0.7em 0 0.3em;
+		border-radius: 9999px;
+		box-shadow: inset 0 0 0 1px rgb(var(--border));
+		color: rgb(var(--text));
+		font-size: 0.875em;
+		line-height: 1;
+		vertical-align: middle;
+		-webkit-user-select: none;
+		user-select: none;
+	}
+
+	.audio-chip-play {
+		position: relative;
+		flex: none;
+		width: 1.9em;
+		height: 1.9em;
+		border-radius: 9999px;
+		background-color: rgb(var(--accent));
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.audio-chip-play::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: rgb(var(--bg));
+		-webkit-mask: url("/icons/solar/bold/play.svg") 56% 50% / 50% no-repeat;
+		mask: url("/icons/solar/bold/play.svg") 56% 50% / 50% no-repeat;
+	}
+
+	.audio-chip[data-playing] .audio-chip-play::before {
+		-webkit-mask-image: url("/icons/solar/bold/pause.svg");
+		mask-image: url("/icons/solar/bold/pause.svg");
+		-webkit-mask-position: center;
+		mask-position: center;
+	}
+
+	.audio-chip-play:active {
+		transform: scale(0.92);
+	}
+
+	.audio-chip-time {
+		flex: none;
+		color: rgb(var(--muted));
+		font-size: 0.85em;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.audio-chip-track {
+		position: relative;
+		flex: 1 1 auto;
+		min-width: 3em;
+		height: 100%;
+		cursor: pointer;
+		touch-action: none;
+	}
+
+	.audio-chip-track:focus-visible {
+		outline: none;
+	}
+
+	.audio-chip-line {
+		position: absolute;
+		top: calc(50% - 2px);
+		left: 0;
+		right: 0;
+		height: 4px;
+		border-radius: 9999px;
+		background: linear-gradient(to right, rgb(var(--text)) calc(var(--played) * 100%), rgb(var(--muted) / 0.3) 0);
+	}
+
+	.audio-chip-line::after {
+		content: "";
+		position: absolute;
+		top: 50%;
+		left: calc(var(--played) * 100%);
+		width: 0.75em;
+		height: 0.75em;
+		border-radius: 9999px;
+		background-color: rgb(var(--text));
+		translate: -50% -50%;
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.audio-chip[data-dragging] .audio-chip-line::after,
+	.audio-chip-track:focus-visible .audio-chip-line::after {
+		transform: scale(1.3);
+	}
+
+	.audio-chip-speed {
+		flex: none;
+		width: 2.6em;
+		padding: 0.3em 0;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+		font-size: 0.85em;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.audio-chip-type {
+		flex: none;
+		padding: 0.3em 0.55em;
+		border-radius: 9999px;
+		background-color: var(--hover);
+		color: rgb(var(--muted));
+		font-size: 0.75em;
+		font-weight: 600;
+		letter-spacing: 0.02em;
+		text-decoration: none;
+	}
+
+	@media (hover: hover) {
+		.audio-chip-speed:hover,
+		.audio-chip-type:hover {
+			background-color: var(--hover);
+			color: rgb(var(--text));
+		}
+	}
+
+	/* A channel's document named in a message (`doc_links::chip_html`): a small page as an attached document's, its
+	   beginning on it (a canvas's or a page's icon instead), its name (and heading) in its corner. */
+	a.doc-chip[data-page] {
+		float: left;
+		max-width: none;
+		height: var(--shot, 13em);
+		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
+		padding: 0;
+		border-radius: 0.7em;
+		background-image: none;
+		line-height: normal;
+		vertical-align: bottom;
+	}
+
+	a.doc-chip[data-page] .file-chip-face {
+		display: block;
+		width: calc(var(--shot, 13em) * 0.72);
+		height: 100%;
+		margin: 0;
+		border-radius: 0;
+	}
+
+	.doc-page {
+		position: relative;
+		display: grid;
+		place-items: center;
+	}
+
+	.doc-page > .icon {
+		width: 32%;
+		height: auto;
+		aspect-ratio: 1;
+	}
+
+	.doc-page > .file-page-text {
+		position: absolute;
+		inset: 0;
+		background-color: rgb(var(--bg));
+	}
+
+	.doc-page > .file-page-text:empty {
+		display: none;
+	}
+
+	a.doc-chip[data-page] .doc-chip-name {
+		position: absolute;
+		right: 0.45em;
+		bottom: 0.35em;
+		left: 0.45em;
+		width: fit-content;
+		max-width: calc(100% - 0.9em);
+		margin-left: auto;
+		overflow: hidden;
+		padding: 0 0.55em;
+		border-radius: 9999px;
+		background-color: color-mix(in srgb, rgb(var(--muted)) 16%, var(--glass));
+		font-size: 0.8em;
+		line-height: 1.7;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
 	/* Its preview: the document's beginning, to read, fading out at its foot. */
 	.file-preview:has(> .file-preview-page) {
 		width: min(360px, calc(100vw - var(--space-2)));
@@ -3412,7 +3724,8 @@
 	   Hidden, they blur nothing (an invisible blur over every block would still be redrawn on every frame of a
 	   scroll): the blur comes at once with them, and goes once they have faded. Each fades by itself, not their row: a
 	   row partly faded would hide from their blur what lies behind it. */
-	.code-block {
+	.code-block,
+	.quote-block {
 		position: relative;
 	}
 
@@ -3448,7 +3761,9 @@
 	}
 
 	.code-block:hover .code-action,
-	.code-block:focus-within .code-action {
+	.code-block:focus-within .code-action,
+	.quote-block:hover .code-action,
+	.quote-block:focus-within .code-action {
 		opacity: 1;
 		-webkit-backdrop-filter: blur(var(--blur-radius));
 		backdrop-filter: blur(var(--blur-radius));
@@ -3490,6 +3805,33 @@
 	.code-block.one-line .code-action .icon {
 		width: 0.75rem;
 		height: 0.75rem;
+	}
+
+	/* A check that came out right (a base found on its host). */
+	.hint-ok {
+		color: var(--ready);
+	}
+
+	/* A field with its Copy inside it, at its right end, as on a code block, always shown (the signing key). */
+	.key-field {
+		position: relative;
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+
+	.key-field .field {
+		width: 100%;
+		padding-right: calc(1.75rem + var(--space) * 1.5);
+	}
+
+	.key-field .code-action {
+		position: absolute;
+		top: 50%;
+		right: calc(var(--space) * 0.75);
+		translate: 0 -50%;
+		opacity: 1;
+		-webkit-backdrop-filter: blur(var(--blur-radius));
+		backdrop-filter: blur(var(--blur-radius));
 	}
 
 	.code-run {

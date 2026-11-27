@@ -62,6 +62,7 @@ mod lookups;
 mod own;
 mod sessions;
 mod terminal_read;
+mod unpack;
 mod voice;
 
 #[cfg(test)]
@@ -477,7 +478,7 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          and their subagents (`tell` sends a message into one, waking it if idle), `unmerged` your work not on a main \
          branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
          message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
-         looks cut short), `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
+         looks cut short), `unpack` an archive's files (a ZIP or a TAR, a message's or yours) into your home, `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
          place), and `requests` your requests and what became of them (approved, denied or still \
          waiting).{terminal}\n\n\
          The workspace and each channel keep a log, which Polybius writes as things happen: one Markdown file a day \
@@ -598,6 +599,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
         "transcribe" => voice::transcribe(state, caller, arguments).await,
+        "unpack" => unpack::unpack(state, caller, arguments).await,
         "edit" => own::edit(state, caller, arguments).await,
         "delete" => own::delete(state, caller, arguments).await,
         "job" => crate::agent_jobs::job(state, caller, calls, arguments).await,
@@ -1626,7 +1628,9 @@ fn workspace_listing() -> Value {
             "name": "attach",
             "description": "Adds a file to your draft in a place (made if there is none): a file in your own folders \
                 (your copies of the repositories, your inbox, your home), never through a link, 100 MB at most, 20 files \
-                a message at most. Images show in the conversation; other files are offered to download.",
+                a message at most. Each shows as a miniature (a picture, a video's frame, a document's page, or its \
+                kind's icon), sound as a player. Name it in your draft's words as `[attached: name]` where it goes, \
+                as `read` shows files: it stands there once sent; a file not named shows after the words.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2014,6 +2018,24 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "unpack",
+            "description": "Takes an archive's files out into your home, to work with them: a ZIP, or a TAR (.tar, \
+                .tar.gz, .tgz). A message's file (`message`, and `file` by its name as `read` shows it), or one in \
+                your own folders (`path`, as your container shows it). They go into a new folder, \
+                `~/tmp/unpacked/<its name>`, which the answer gives with the files it holds; names leading outside it \
+                and links are left out. 7z and RAR are not opened. Only a message the person you work for can see too.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "integer", "description": "The message's id." },
+                    "file": { "type": "string", "description": "The archive among the message's files, by its name \
+                        (not needed when it holds one file)." },
+                    "path": { "type": "string", "description": "An archive in your own folders (your copies, your \
+                        inbox, your home), as your container shows it." },
+                },
+            },
+        },
+        {
             "name": "edit",
             "description": "Gives a message of yours a new text, as a person corrects theirs: a slip, a wrong figure, \
                 a status that changed. It shows as edited, its history keeps what it said before, and an agent it \
@@ -2383,6 +2405,7 @@ pub(crate) mod tests {
                 "notices",
                 "edits",
                 "transcribe",
+                "unpack",
                 "edit",
                 "delete",
                 "requests",

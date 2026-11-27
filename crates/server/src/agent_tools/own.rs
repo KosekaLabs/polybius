@@ -24,7 +24,7 @@ async fn own(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Stri
 
 /// The files of a message (`files`) named in `text` as `read` and `edits` name them (`[attached: name]`, or with
 /// `, at path`) put back as their marks, so they stay where the text has them (a file not named shows after the text).
-fn marks_back(text: &str, files: &[Attachment]) -> String {
+pub(super) fn marks_back(text: &str, files: &[Attachment]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("[attached: ") {

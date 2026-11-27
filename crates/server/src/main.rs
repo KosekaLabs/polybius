@@ -2,6 +2,9 @@
 //! WebSocket, and the web client's build. The notes, whiteboards, voice and agents grow from here (see the project's
 //! `Blueprint.md`).
 
+// (The agents' tools are listed in one `json!`, deeper than the default allows.)
+#![recursion_limit = "256"]
+
 mod access;
 mod accounts;
 mod address;
@@ -334,6 +337,7 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/mirror/publish", post(mirror::publish_by_hand))
         .route("/mirror", get(mirror::base_view).patch(mirror::edit_base))
         .route("/mirror/key", post(mirror::new_base_key))
+        .route("/mirror/check", post(mirror::check_base))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/search", get(search::search))

@@ -98,7 +98,7 @@ pub fn page_url(id: Id) -> String {
 
 /// Whether a file shows as a page (a Markdown document or a PDF), not a picture.
 pub fn shows_page(attachment: &Attachment) -> bool {
-    !is_picture(attachment) && (is_pdf(attachment) || is_markdown(attachment))
+    matches!(look_of(attachment), Look::Pdf | Look::Markdown | Look::Text)
 }
 
 /// Whether a file is a Markdown document, shown as a page: its miniature, and its beginning in its preview.
@@ -117,7 +117,7 @@ thread_local! {
 
 /// A Markdown document's beginning, rendered, if it was fetched; else it is fetched (once), and every miniature of it
 /// on the page (`[data-page-of]`) is filled once it is there.
-fn page_of(attachment: &Attachment) -> Option<String> {
+fn page_of(attachment: &Attachment, look: Look) -> Option<String> {
     let id = attachment.id;
     if let Some(known) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
         return known;
@@ -129,7 +129,10 @@ fn page_of(attachment: &Attachment) -> Option<String> {
             PAGES.with_borrow_mut(|pages| pages.remove(&id));
             return;
         };
-        let html = crate::markdown::render(&beginning(&bytes), &[], None);
+        let html = match look {
+            Look::Markdown => crate::markdown::render(&beginning(&bytes), &[], None),
+            _ => crate::markdown::escape(&beginning(&bytes)),
+        };
         PAGES.with_borrow_mut(|pages| pages.insert(id, Some(html.clone())));
         let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
         if let Ok(found) = document.query_selector_all(&format!("[data-page-of=\"{id}\"]")) {
@@ -212,53 +215,146 @@ pub fn icon_name(attachment: &Attachment) -> &'static str {
     }
 }
 
-/// A file as a chip, the way the message box shows it: its miniature (a picture's) or its icon, then its type. It
-/// opens the file (a picture in a tab of its own, another file downloads, through the address that says so); its name
-/// and size show in its preview, on a hover or a tap (`listen_for_chips`). The text around it flows as it would around
-/// a word.
+/// How a file shows, in a message as in the message box (`prompt.js`, `lookOf`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// A picture, as its miniature.
+    Picture,
+    /// A video, as a picture: its first frame.
+    Video,
+    /// A PDF, as a small page: its first page, drawn by the server.
+    Pdf,
+    /// A Markdown document, as a small page: its beginning, rendered.
+    Markdown,
+    /// Plain text or code, as a small page: its beginning, as written.
+    Text,
+    /// Sound (not a voice message): a player of its own.
+    Audio,
+    /// Anything else: a square with the icon of its kind and its type.
+    Tile,
+}
+
+pub fn look_of(attachment: &Attachment) -> Look {
+    let mime = attachment.mime.to_ascii_lowercase();
+    let extension = extension_of(&attachment.name);
+    if is_picture(attachment) {
+        Look::Picture
+    } else if attachment.kind == AttachmentKind::File && mime.starts_with("video/") {
+        Look::Video
+    } else if attachment.kind == AttachmentKind::File && mime.starts_with("audio/") {
+        Look::Audio
+    } else if is_pdf(attachment) {
+        Look::Pdf
+    } else if is_markdown(attachment) {
+        Look::Markdown
+    } else if mime.starts_with("text/") || polybius_protocol::TEXT_EXTENSIONS.contains(&extension.as_str()) {
+        Look::Text
+    } else {
+        Look::Tile
+    }
+}
+
+/// A file as a chip, the way the message box shows it, standing in the text as a picture in a document does: a
+/// picture's miniature, a video's first frame, a document's page (a PDF's first page, a Markdown document's or a text's
+/// beginning), or a square with the icon of its kind and its type; sound has its own player (`audio_chip_html`). It
+/// opens the file (a picture or a video in a tab of its own, another file downloads, through the address that says
+/// so); its name and size show in its preview, on a hover or a tap (`listen_for_chips`).
 pub fn chip_html(attachment: &Attachment) -> String {
     use crate::markdown::escape;
-    let picture = is_picture(attachment);
-    let url = if picture { file_url(attachment) } else { download_url(attachment) };
+    let look = look_of(attachment);
+    if look == Look::Audio {
+        return audio_chip_html(attachment);
+    }
+    let shown_inline = matches!(look, Look::Picture | Look::Video);
+    let url = if shown_inline { file_url(attachment) } else { download_url(attachment) };
     let name = escape(&attachment.name);
-    let pdf = !picture && is_pdf(attachment);
-    let page = !picture && (pdf || is_markdown(attachment));
-    let face = if picture {
-        format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#)
-    } else if pdf {
-        // A page: the PDF's first page, drawn; its icon under it, in case it cannot be (`listen_for_chips`).
-        format!(
-            r#"<span class="file-page file-page-pdf"><span class="icon" style="--i:url({})"></span><img src="{}" alt="" loading="lazy" draggable="false"></span>"#,
-            crate::ui::icon_url(icon_name(attachment)),
-            page_url(attachment.id),
-        )
-    } else if page {
-        // A page: the document's beginning, small, standing as a picture's miniature does.
-        format!(
-            r#"<span class="file-page"><span class="file-page-text message-body" data-page-of="{}">{}</span></span>"#,
-            attachment.id,
-            page_of(attachment).unwrap_or_default()
-        )
-    } else {
-        format!(r#"<span class="icon" style="--i:url({})"></span>"#, crate::ui::icon_url(icon_name(attachment)))
-    };
-    let download = if picture { String::new() } else { format!(r#" download="{name}""#) };
-    let target = if picture { r#" target="_blank" rel="noopener""# } else { "" };
     let label = type_label(attachment);
+    let icon = |name: &str| format!(r#"<span class="icon" style="--i:url({})"></span>"#, crate::ui::icon_url(name));
+    let face = match look {
+        Look::Picture => format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#),
+        // Its first frame (the address's `#t` makes every browser draw one), a play glyph over it.
+        Look::Video => format!(
+            r#"<video src="{url}#t=0.1" muted playsinline preload="metadata" disablepictureinpicture tabindex="-1"></video><span class="file-chip-glyph" aria-hidden="true"></span>"#
+        ),
+        // A page: the PDF's first page, drawn; its icon under it, in case it cannot be (`listen_for_chips`).
+        Look::Pdf => format!(
+            r#"<span class="file-page file-page-pdf">{}<img src="{}" alt="" loading="lazy" draggable="false"></span>"#,
+            icon(icon_name(attachment)),
+            page_url(attachment.id),
+        ),
+        // A page: the document's beginning, small, standing as a picture's miniature does.
+        Look::Markdown | Look::Text => format!(
+            r#"<span class="file-page"><span class="file-page-text{}" data-page-of="{}">{}</span></span>"#,
+            if look == Look::Markdown { " message-body" } else { " file-page-code" },
+            attachment.id,
+            page_of(attachment, look).unwrap_or_default()
+        ),
+        Look::Tile | Look::Audio => {
+            format!(r#"<span class="file-tile">{}<span class="file-tile-type">{}</span></span>"#, icon(icon_name(attachment)), escape(&label))
+        }
+    };
+    let download = if shown_inline { String::new() } else { format!(r#" download="{name}""#) };
+    let target = if shown_inline { r#" target="_blank" rel="noopener""# } else { "" };
+    let shape = match look {
+        Look::Picture => r#" data-image="""#,
+        Look::Video => r#" data-image="" data-video="""#,
+        Look::Pdf | Look::Markdown | Look::Text => r#" data-page="""#,
+        Look::Tile | Look::Audio => r#" data-tile="""#,
+    };
     format!(
-        r#"<a class="file-chip" href="{url}"{target}{download} data-file="{id}" data-name="{name}" data-size="{size}" data-type="{label}" data-icon="{icon}"{image} aria-label="{name}"><span class="file-chip-face" aria-hidden="true">{face}</span><span class="file-chip-type" data-type="{label}" aria-hidden="true"></span></a>"#,
+        r#"<a class="file-chip" href="{url}"{target}{download} data-file="{id}" data-name="{name}" data-size="{size}" data-type="{label}" data-icon="{icon}"{shape} aria-label="{name}"><span class="file-chip-face" aria-hidden="true">{face}</span><span class="file-chip-type" data-type="{label}" aria-hidden="true"></span></a>"#,
         id = attachment.id,
         size = escape(&size_text(attachment.size)),
         label = escape(&label),
         icon = icon_name(attachment),
-        image = if picture {
-            r#" data-image="""#
-        } else if page {
-            r#" data-page="""#
-        } else {
-            ""
-        },
     )
+}
+
+/// A sound file's element (an MP3, say: not a voice message), the same in a message as in the message box
+/// (`prompt.js`, `drawAudio`): play (pause while it plays), where it is and its length (no limit to it), a line to seek
+/// along, its speed, and its type, which downloads it. No bars and no transcript: an agent transcribes it with its own
+/// tool, if asked. It plays in the page's player for sound files (`public/audio/files.js`), streamed.
+pub fn audio_chip_html(attachment: &Attachment) -> String {
+    use crate::markdown::escape;
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0).max(0.0);
+    let total = if seconds > 0.0 { long_clock_text(seconds) } else { "–:––".to_owned() };
+    let name = escape(&attachment.name);
+    let play = escape(tr("Play"));
+    let speed_label = escape(tr("Playback speed"));
+    let position = escape(&trf("Position in {name}", &[("name", &attachment.name)]));
+    let download = escape(&trf("Download {name}", &[("name", &attachment.name)]));
+    format!(
+        concat!(
+            r#"<span class="audio-chip" role="group" data-audio="{src}" data-ms="{ms}" data-file="{id}" data-name="{name}" data-size="{size}" aria-label="{name}" style="--played:0">"#,
+            r#"<button type="button" class="audio-chip-play" data-part="play" aria-label="{play}" title="{play}"></button>"#,
+            r#"<span class="audio-chip-time"><span data-part="at">0:00</span> / <span data-part="total">{total}</span></span>"#,
+            r#"<span class="audio-chip-track" data-part="track" role="slider" tabindex="0" aria-label="{position}" aria-valuemin="0" aria-valuemax="{max:.0}" aria-valuenow="0"><span class="audio-chip-line"></span></span>"#,
+            r#"<button type="button" class="audio-chip-speed" data-part="speed" aria-label="{speed_label}" title="{speed_label}">1×</button>"#,
+            r#"<a class="audio-chip-type" data-part="download" href="{href}" download="{name}" aria-label="{download}" title="{download}">{label}</a>"#,
+            r#"</span>"#,
+        ),
+        src = escape(&file_url(attachment)),
+        ms = attachment.duration_ms.unwrap_or(0),
+        id = attachment.id,
+        name = name,
+        size = escape(&size_text(attachment.size)),
+        play = play,
+        total = total,
+        position = position,
+        max = seconds,
+        speed_label = speed_label,
+        href = escape(&download_url(attachment)),
+        download = download,
+        label = escape(&type_label(attachment)),
+    )
+}
+
+/// A length as a sound file shows it: `3:24`, `1:02:09` past an hour.
+pub(crate) fn long_clock_text(seconds: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    let s = if seconds.is_finite() && seconds > 0.0 { seconds.floor() as i64 } else { 0 };
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 /// A voice message's element, the same wherever it shows (alone in its message, placed in its text where it was
@@ -445,20 +541,26 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     }
     let size = read("data-size");
     let size = if size.is_empty() { String::new() } else { format!(r#"<span class="file-preview-size">{size}</span>"#) };
-    let page = chip.query_selector("[data-page-of]").ok().flatten().map(|p| p.inner_html()).filter(|p| !p.is_empty());
+    let page_of = chip.query_selector("[data-page-of]").ok().flatten();
+    let code = page_of.as_ref().is_some_and(|p| p.class_list().contains("file-page-code"));
+    let page = page_of.map(|p| p.inner_html()).filter(|p| !p.is_empty());
     let drawn = chip
         .query_selector(".file-page-pdf img:not([data-failed])")
         .ok()
         .flatten()
         .and_then(|img| img.get_attribute("src"));
-    let shown = if chip.has_attribute("data-image") {
+    let shown = if chip.has_attribute("data-video") {
+        // A video, to watch there.
+        format!(r#"<video class="file-preview-picture" src="{}" controls playsinline preload="metadata"></video>"#, read("href"))
+    } else if chip.has_attribute("data-image") {
         format!(r#"<img class="file-preview-picture" src="{}" alt="" draggable="false">"#, read("href"))
     } else if let Some(drawn) = drawn {
         // A PDF's first page, larger.
         format!(r#"<img class="file-preview-picture file-preview-pdf" src="{}" alt="" draggable="false">"#, escape(&drawn))
     } else if let Some(page) = page {
-        // A Markdown document's beginning, to read.
-        format!(r#"<div class="file-preview-page message-body">{page}</div>"#)
+        // A document's beginning, to read: a Markdown document's rendered, a text's as written.
+        let class = if code { "file-page-code" } else { "message-body" };
+        format!(r#"<div class="file-preview-page {class}">{page}</div>"#)
     } else {
         format!(
             r#"<div class="file-preview-card"><span class="icon" style="--i:url({})"></span><span class="file-preview-type">{}</span></div>"#,

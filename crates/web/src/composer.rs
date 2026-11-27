@@ -67,9 +67,13 @@ struct FileRef {
     /// A voice message's transcript, once known (shown in its chip's preview).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript: Option<String>,
-    /// A document's page (a Markdown document's or a PDF's, once uploaded), the address its miniature is drawn from.
+    /// A document's page (a Markdown document's, a text's or a PDF's, once uploaded), the address its miniature is
+    /// drawn from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     page: Option<String>,
+    /// A sound file's length, once known (the server measures it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_ms: Option<i64>,
 }
 
 impl FileRef {
@@ -82,11 +86,14 @@ impl FileRef {
             mime: attachment.mime.clone(),
             size: attachment.size,
             kind: if image { "image" } else { "file" }.into(),
-            url: image.then(|| crate::attachments::file_url(attachment)),
+            // (A picture's, a video's and a sound's address: it shows, or plays, from there.)
+            url: (image || attachment.mime.starts_with("video/") || attachment.mime.starts_with("audio/"))
+                .then(|| crate::attachments::file_url(attachment)),
             pending: false,
             voice_ms: if attachment.kind == AttachmentKind::Voice { attachment.duration_ms } else { None },
             transcript: attachment.transcript.clone(),
             page: crate::attachments::shows_page(attachment).then(|| crate::attachments::page_url(attachment.id)),
+            audio_ms: if attachment.kind == AttachmentKind::File { attachment.duration_ms } else { None },
         }
     }
 
@@ -105,6 +112,7 @@ impl FileRef {
             voice_ms: upload.voice_ms,
             transcript: None,
             page: None,
+            audio_ms: None,
         }
     }
 
@@ -129,7 +137,7 @@ impl FileRef {
             mime: self.mime.clone(),
             size: self.size,
             kind,
-            duration_ms: self.voice_ms,
+            duration_ms: self.voice_ms.or(self.audio_ms),
             transcript: self.transcript.clone(),
         })
     }
@@ -457,7 +465,11 @@ fn settle(store: Store, key: DraftKey, upload: &str, into: Option<Attachment>) {
 /// after a reload is in the draft already. Once it is in, it takes its place, in the message box open then if one is,
 /// else in the draft.
 pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::Blob, fresh: bool) {
-    if IMAGE_TYPES.contains(&upload.mime.as_str())
+    // (A picture shows, and a video or a sound plays, from this device's copy while it uploads.)
+    let shown_here = IMAGE_TYPES.contains(&upload.mime.as_str())
+        || upload.mime.starts_with("video/")
+        || upload.mime.starts_with("audio/");
+    if shown_here
         && let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob)
     {
         PREVIEWS.with(|p| p.borrow_mut().insert(upload.key.clone(), url));

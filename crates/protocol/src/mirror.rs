@@ -374,6 +374,25 @@ pub struct EditMirrorBase {
     pub host_key: Option<String>,
 }
 
+/// What `POST /api/mirror/check` takes: a base as it is being written, to know before saving it whether it is right.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckMirrorBase {
+    pub base: String,
+}
+
+/// What `POST /api/mirror/check` answers: whether the base's account is on its host, as far as the server can tell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MirrorBaseCheck {
+    /// The account the base names is on the host (GitHub): its login, as the host writes it, and whether it is an
+    /// organisation; its display name if it has one.
+    Found { login: String, organization: bool, name: Option<String> },
+    /// No account by that name on the host.
+    Missing { login: String },
+    /// The host is not one Polybius can ask (only GitHub), or it could not be asked now.
+    Unknown { host: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

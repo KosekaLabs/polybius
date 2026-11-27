@@ -413,6 +413,36 @@ fn language_choice(store: Store) -> View {
     }
 }
 
+/// How the test notification went, for each of the person's devices.
+fn tested_words(tested: &polybius_protocol::PushTested) -> String {
+    let mut said = Vec::new();
+    match tested.accepted {
+        0 => {}
+        n => said.push(plural(
+            n,
+            "Handed to {n} device: if it did not show, the device held it back (its notification settings for Polybius, or Focus).",
+            "Handed to {n} devices: where it did not show, the device held it back (its notification settings for Polybius, or Focus).",
+        )),
+    }
+    if tested.gone > 0 {
+        said.push(plural(
+            tested.gone,
+            "{n} device was no longer subscribed: turn notifications off and on again there.",
+            "{n} devices were no longer subscribed: turn notifications off and on again there.",
+        ));
+    }
+    if !tested.refused.is_empty() {
+        said.push(trf("Refused by the push service: {why}.", &[("why", &tested.refused.join("; "))]));
+    }
+    if tested.unreachable > 0 {
+        said.push(plural(tested.unreachable, "{n} push service could not be reached.", "{n} push services could not be reached."));
+    }
+    if said.is_empty() {
+        return tr("No device of yours is subscribed on the server: turn notifications off and on again on this device.").to_owned();
+    }
+    said.join(" ")
+}
+
 fn notifications_card(store: Store) -> View {
     use crate::notify::{self, Status};
     let status = create_signal(None::<Status>);
@@ -453,10 +483,17 @@ fn notifications_card(store: Store) -> View {
             }
         });
     };
+    let testing = create_signal(false);
     let test = move |_| {
+        testing.set(true);
+        store.notice.set(Some(tr("A test notification leaves in 5 seconds: leave Polybius to see it (no banner shows for the app in front).").into()));
         spawn_local(async move {
-            match api::post::<()>("/api/push/test", &()).await {
-                Ok(()) => store.notice.set(Some(tr("A test notification is on its way to your devices.").into())),
+            let answer = api::post::<polybius_protocol::PushTested>("/api/push/test", &()).await;
+            if testing.is_alive() {
+                testing.set(false);
+            }
+            match answer {
+                Ok(tested) => store.notice.set(Some(tested_words(&tested))),
                 Err(e) => store.fail(e),
             }
         });
@@ -485,7 +522,7 @@ fn notifications_card(store: Store) -> View {
                 div(class="flex flex-wrap items-center justify-between gap-1") {
                     p(class="flex items-center gap-1 text-sm text-text") { span(class="dot live") (tr("On for this device")) }
                     div(class="flex flex-wrap gap-1") {
-                        button(r#type="button", class="btn btn-glass", on:click=test) { (tr("Send a test")) }
+                        button(r#type="button", class="btn btn-glass", disabled=move || testing.get(), on:click=test) { (tr("Send a test")) }
                         button(r#type="button", class="btn", disabled=move || busy.get(), on:click=turn_off) { (tr("Turn off")) }
                     }
                 }
