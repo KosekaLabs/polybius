@@ -627,12 +627,10 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	b.click(b.part(b.editor.querySelector(".pbx-chip"), "text"))
 	const plainPreview = b.host.querySelector(".pbx-preview")
 	assert.equal(plainPreview.querySelector("[data-editable]"), null)
-	// The menu is pressed into (its transcript scrolls), under its header and its bottom edge, each over a blur
-	// gradient; only the header's words over it.
+	// The menu is pressed into (its transcript scrolls), under its header, a pill of glass: no blur gradient inside.
 	assert.ok(plainPreview.hasAttribute("data-menu"))
 	const said = plainPreview.querySelector(".voice-said")
-	assert.equal(said.querySelector(".voice-said-blur.upper").getAttribute("data-blur"), "to top")
-	assert.equal(said.querySelector(".voice-said-blur.lower").getAttribute("data-blur"), "to bottom")
+	assert.equal(said.querySelector("[data-blur]"), null)
 	assert.equal(said.querySelector(".voice-said-head").textContent, "Voice message1:16")
 	assert.equal(said.querySelector(".voice-said-text").textContent, "hello there")
 	b.box.destroy()

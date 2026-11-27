@@ -127,9 +127,7 @@ pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, widt
             .flatten()
             .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
         // (On a phone, a field focused unasked brings up the keyboard over half the dialog.)
-        let coarse =
-            web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|q| q.matches());
-        let _ = match field.filter(|_| !coarse) {
+        let _ = match field.filter(|_| !touch_only()) {
             Some(field) => field.focus(),
             None => pane.focus(),
         };
@@ -338,6 +336,12 @@ pub fn linger<T: Clone + PartialEq + 'static>(
 /// messages and its files, the conversation and the settings): laid over one another, the one not shown hidden.
 pub fn layer_class(shown: bool) -> &'static str {
     if shown { "view-layer" } else { "view-layer away" }
+}
+
+/// Whether the page is used with a finger (a phone, a tablet): there, a field focused unasked brings the keyboard up,
+/// so nothing takes the focus by itself.
+pub fn touch_only() -> bool {
+    web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|q| q.matches())
 }
 
 /// The `inert` attribute of a view kept hidden: it takes no focus, no click and no key, and screen readers skip it.
