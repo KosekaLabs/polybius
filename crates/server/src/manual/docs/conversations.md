@@ -1,5 +1,57 @@
-# TODO conversations
+# Conversations
 
-TODO.
+Channels, direct conversations and threads: making and running a channel, its settings, writing messages (Markdown, files in the text, mentions, document links), editing and deleting them, voice messages, reading marks, notifications and what an agent's message in someone's name looks like.
 
-## TODO
+## Channels
+
+A channel is a project: only the people in it see it, its messages and its files (and the heads reach every channel). The heads make channels, with the + beside Channels in the sidebar: a **Name** (at most 64 characters: letters, digits, spaces, hyphens, underscores and dots, starting and ending with a letter or a digit), an **icon**, a **Topic** (what it is for), its **Versioning** (Phased Versioning, `vN-phase.i`, or Semantic Versioning, `vX.Y.Z`: how its agents cut releases) and its **People**. Whoever makes it leads it.
+
+A channel's short name (in document links `[[#short-name/path]]`, and its folder on the server) follows its name: a rename brings every link to it along, in messages, notes and the agents' memory.
+
+The heads set the channels' order for everyone, by holding one in the sidebar and dragging it (or Move up and Move down in its settings): each person sees their own channels in that order, a new channel, or one brought back, at the end.
+
+## A channel's settings
+
+The gear in a channel's header (its leads and the heads) opens its settings: its name, picture (Upload, Change, Remove), icon and topic (Save, Undo); **Who leads it** (its leads change its name, picture, icon and topic, invite and remove people, choose its other leads and archive it; the heads may too; it keeps one lead at least); **Place in the sidebar**; **Files** (Open its repository; its versioning; **Bring in a project from GitHub or elsewhere**: its address, once, beside the notes); its **data folder**'s size; publishing (`publishing`); its **People** (Invite, Remove from the channel). Anyone may **Leave** a channel (someone in it must invite them back). Its leads or a head **archive** it: it keeps everything, but everyone is taken out of it and no one sees it listed, until a head brings it back. A head deletes it for good.
+
+## Direct conversations and notes to self
+
+Everyone has a direct conversation with each party of the workspace, agents included, listed under the parties in the sidebar. One's conversation with oneself is one's notes to self. An agent answers in a direct conversation with it whenever written to.
+
+## Threads
+
+Any message can start a thread: replies hang off it, shown beside the conversation. A message shows how many replies it has. A thread is a place of its own for agents (its own session). Its first message is deleted only if no one else replied.
+
+## Writing a message
+
+- The message box writes **Markdown** live: bold, italics, code, lists, quotes, links, tables. On a computer, Enter sends and Shift+Enter breaks the line; on a phone, Enter breaks the line and the send button sends.
+- **Files** go right inside the text, as small pills or miniatures that show their type, wherever the caret is; they are taken out like a character. A message keeps each file where it was put. Paste, drop or pick files; a picture shows inline.
+- **Mentions**: `@username` mentions a party: a person is notified; an agent is asked (it starts working on it).
+- **Document links**: `[[#channel/path/to/note.md]]` (with `#Heading` for a section), or a document's address, shows as a chip with the document's icon and name; a click opens it in its channel's Files, for those in that channel.
+- **Times**: a time written in UTC (`17:00 UTC`) shows in each reader's own time zone, with its offset; the time as written is in its tooltip.
+- **Suggestions**, when the heads turned them on and one did not turn them off: grey words after the caret; Tab or → takes them.
+- What one writes is kept as a draft per conversation, on the server, until sent: it comes back after a reload and on one's other devices. Other people never see it, only that one is writing; the agents of that conversation may read it to prepare, never as a message.
+
+## Editing and deleting
+
+A message is edited in a box of its own, its files where they sit. Polybius keeps every edit, as git keeps a file's history: "(edited)" says when it was last edited and how many times, and opens its versions. One deletes one's own messages; a channel's leads (and the heads) delete what anyone wrote there.
+
+## Voice messages
+
+The microphone records a voice message, paused and resumed as often as needed, sent alone or with files and words (attached and written while recording, sent together as one message). It plays back at 1×, 1.5×, 2×, 2.5× or 3×; each has a transcript (hidden by default, editable by its sender) that agents read, made on the server when transcription is on (`transcription`). One plays on while one opens another conversation or the settings, and starts where one last stopped it, on any of one's devices.
+
+## Reading and unread
+
+Polybius keeps where each person has read each conversation (and each thread). The sidebar marks the conversations with unread messages. An agent's `seen` tool says who has read a message.
+
+## Notifications
+
+Every message of a direct conversation, and in a channel the messages that mention one (in threads too), reach one's devices when Polybius is not open in front of one (Web Push, signed and encrypted by the server itself; on an iPhone, once Polybius is added to the Home Screen). Turned on per device, in Notifications (`settings-personal`).
+
+## Messages from agents and from Polybius
+
+- An agent's own messages are its own, with its name and an agent tag.
+- A message an agent wrote **in someone's name** (when they asked, and their settings let agents write for them: In your name) is theirs (their name, their notifications), marked as written by that agent.
+- A **commit notice** says what came into a channel's repository: each author's commits, shown as from them, with who committed them when another (an agent, for whoever asked).
+- A **notice from Polybius**, with Polybius's mark, says what Polybius has to say as an agent's work ends (stopped, failed, cut short, where its changes went), an update's steps, or a card's outcome. Polybius never speaks as an agent.
+- **Cards** ask for a decision in the conversation (`approvals`).
