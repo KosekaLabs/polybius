@@ -20,7 +20,7 @@ use crate::{
     i18n::{plural, tr, trf},
     store::{Dialog, Pane, Screen, Store},
     time,
-    ui::{Segment, avatar, channel_face, icon, ring_frame, segmented},
+    ui::{avatar, channel_face, icon, ring_frame},
 };
 
 /// Messages from the same person within this many milliseconds share one header.
@@ -1320,22 +1320,28 @@ fn hold_bottom(list: NodeRef) {
     });
 }
 
-/// The panes a conversation offers, when it has more than its messages: a pill of segments, their names shown from
-/// tablets up (only their icons on a phone).
+/// A channel's repository, from one button at the header's end, where a direct conversation's profile button stands: its
+/// icon says what a press shows (the repository from the chat, the chat from the repository), and it alone shows in it.
 fn pane_switch(store: Store, has_code: bool) -> View {
     if !has_code {
         return view! {};
     }
-    let panes = [(Pane::Chat, "chat-round-line", tr("Chat")), (Pane::Folder, "folder-with-files", tr("Repo"))];
-    let segments = panes
-        .into_iter()
-        .map(|(pane, glyph, label)| {
-            let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
-            Segment::new(pane, content).named(label).with_tip(label)
-        })
-        .collect::<Vec<_>>();
-    let show = move |pane| crate::ui::cross_fade(move || store.pane.set(pane));
-    segmented(segments, move || Some(store.pane.get()), show, "glass-chip shrink-0", tr("Views"))
+    let on_folder = create_selector(move || store.pane.get() == Pane::Folder);
+    let label = move || if on_folder.get() { tr("Chat") } else { tr("Repo") };
+    view! {
+        button(
+            r#type="button",
+            class="btn btn-icon btn-glass h-10 w-10 shrink-0",
+            aria-label=label,
+            title=label,
+            on:click=move |_| {
+                let to = if on_folder.get_untracked() { Pane::Chat } else { Pane::Folder };
+                crate::ui::cross_fade(move || store.pane.set(to));
+            },
+        ) {
+            (move || if on_folder.get() { icon("chat-round-line", "h-5 w-5") } else { icon("folder-with-files", "h-5 w-5") })
+        }
+    }
 }
 
 /// How many of a channel's people its header shows pictures of; their number says how many it has.
@@ -1453,35 +1459,39 @@ fn conversation_header(store: Store) -> View {
                                     None => store.dialog.set(Some(Dialog::Channel(id))),
                                 },
                             ) { (lines) }
-                            (pane_switch(store, has_code))
+                            // From the header's end inwards: the stage's switch (a channel's repository, or a direct
+                            // conversation's profile), the call, then a channel's people.
+                            (if kind == ChannelKind::Channel {
+                                view! {
+                                    button(
+                                        r#type="button",
+                                        class="btn btn-glass h-10 shrink-0 gap-1/3 rounded-full pl-1 pr-1/2",
+                                        aria-label=tr("The channel's people and details"),
+                                        on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                                    ) {
+                                        span(class="pr-1/2 text-xs tabular-nums") { (count.to_string()) }
+                                        // Read from the right: its first face at the pill's end, each next one to its left,
+                                        // over half of the one before.
+                                        span(class="flex flex-row-reverse") {
+                                            (people.iter().enumerate().map(|(index, user)| {
+                                                let user = *user;
+                                                let style = if index == 0 { "" } else { "margin-right: -0.875rem" };
+                                                view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
+                                            }).collect::<Vec<_>>())
+                                        }
+                                    }
+                                }
+                            } else {
+                                view! {}
+                            })
                             // A call to its people: the other person, or the channel's (never in one's notes to self).
                             (if kind == ChannelKind::Channel || profile_of.is_some_and(|u| store.user(u).is_some_and(|u| !u.is_agent)) {
                                 crate::calls::header_button(store, id, kind)
                             } else {
                                 view! {}
                             })
+                            (pane_switch(store, has_code))
                             (profile_button)
-                            (if kind == ChannelKind::Channel {
-                                view! {
-                                    button(
-                                        r#type="button",
-                                        class="btn btn-glass h-10 gap-1/3 rounded-full pr-1 pl-1/2",
-                                        aria-label=tr("The channel's people and details"),
-                                        on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
-                                    ) {
-                                        // Each next one over half of the one before.
-                                        span(class="flex -space-x-[0.875rem]") {
-                                            (people.iter().map(|user| {
-                                                let user = *user;
-                                                view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]") { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
-                                            }).collect::<Vec<_>>())
-                                        }
-                                        span(class="pl-1/2 text-xs tabular-nums") { (count.to_string()) }
-                                    }
-                                }
-                            } else {
-                                view! {}
-                            })
                         }
                     }
                     None => view! { div(class="flex-1") },
