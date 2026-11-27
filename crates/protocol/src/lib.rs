@@ -1127,6 +1127,10 @@ pub struct CommitSettings {
     /// Whether the agents commit in their name for them; off, the agents commit in their own names for them, signed
     /// with the agent's key, and say who asked (`Asked-by`).
     pub agents_commit: bool,
+    /// Whether the agents may write messages in their name when they ask (in channels and direct conversations, shown
+    /// as written through the agent, `Via`); off, an agent writes only as itself.
+    #[serde(default = "yes")]
+    pub agents_write: bool,
     /// Their public signing key (`ssh-ed25519 …`), to add to GitHub as a signing key; none until signing is on.
     pub public_key: Option<String>,
     /// The keys they signed with before, newest first.
@@ -1156,6 +1160,8 @@ pub struct EditCommits {
     pub sign: Option<bool>,
     #[serde(default)]
     pub agents_commit: Option<bool>,
+    #[serde(default)]
+    pub agents_write: Option<bool>,
 }
 
 /// A name on commits as it is kept (trimmed), or what is wrong with it: 1 to 64 characters, at least one a letter or a
@@ -1453,16 +1459,36 @@ pub struct Message {
     /// The device it was sent from (see `SentFrom`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_from: Option<SentFrom>,
+    /// The agent that wrote it in its author's name, at their request (see `Via`); none for what its author wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+}
+
+/// An agent writing a message in a person's name, as that person asked it to (they let the agents write for them:
+/// `CommitSettings::agents_write`): the message is theirs (their name, their notifications), shown as written through
+/// the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Via {
+    /// The agent that wrote it.
+    pub agent_id: Id,
+    /// Where they asked for it: the conversation (and its thread) the agent worked in, if it worked in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_in: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_thread: Option<Id>,
 }
 
 impl Message {
     /// Whether the message is the person `me`'s own doing, so never new to them: what they wrote, or a change they
     /// made themselves (pushed from their own git, merged), whoever's commits it brought. A change someone else made,
-    /// even one told as from them (the agent's commits in their name, landed by Polybius), is not, nor is a notice of
-    /// Polybius's: they did not do it then, and need to see it arrived. The server counts what is unread by the same
+    /// even one told as from them (the agent's commits in their name, landed by Polybius), is not, nor is a message an
+    /// agent wrote in their name (`via`), nor a notice of Polybius's: they did not do it then, and need to see it
+    /// arrived. The server counts what is unread by the same
     /// rule (`reads::states`).
     pub fn is_own(&self, me: Id) -> bool {
-        !self.by_polybius && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
+        !self.by_polybius
+            && self.via.is_none()
+            && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
     }
 
     /// Whether it is the notice of an update (or a rollback) of Polybius: Polybius's words, kept as from whoever

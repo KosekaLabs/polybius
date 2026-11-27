@@ -9,7 +9,7 @@ use axum::{
 use polybius_protocol::words::words;
 use polybius_protocol::{
     AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel,
-    NewDirect, NewMessage, Push, Role, SentFrom, User, Workspace,
+    NewDirect, NewMessage, Push, Role, SentFrom, User, Via, Workspace,
     access::{self, Act, Standing},
     words::Notice,
 };
@@ -32,7 +32,8 @@ const ICON_STYLES: &[&str] = &["linear", "bold", "bold-duotone", "line-duotone",
 /// The columns `message_from` reads, in order, with the thread's reply count and how many edits are kept.
 const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m.body, m.created_at, m.edited_at,
      (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push,
-     (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0), m.sent_from";
+     (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0), m.sent_from, m.via_agent,
+     m.via_asked_in, m.via_asked_thread";
 
 /// What the `push` column of a notice of Polybius's own holds (see `post_notice`) when it keeps no words, instead of a
 /// push.
@@ -88,6 +89,11 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         by_polybius,
         notice,
         sent_from: row.get::<Option<String>>(10)?.and_then(|json| serde_json::from_str(&json).ok()),
+        via: row.get::<Option<Id>>(11)?.map(|agent_id| polybius_protocol::Via {
+            agent_id,
+            asked_in: row.get(12).ok().flatten(),
+            asked_thread: row.get(13).ok().flatten(),
+        }),
     })
 }
 
@@ -952,7 +958,7 @@ async fn post_as_from(
         }
         None => None,
     };
-    post_anchored_from(state, id, me, form, anchor, sent_from).await
+    post_anchored_from(state, id, me, form, anchor, sent_from, None).await
 }
 
 /// A message's attachments (each once, at most 20) and its text (none, if it is only its attachments).
@@ -1000,10 +1006,25 @@ pub async fn post_anchored(
     form: NewMessage,
     anchor: Option<LineAnchor>,
 ) -> ApiResult<(Message, Channel)> {
-    post_anchored_from(state, id, me, form, anchor, None).await
+    post_anchored_from(state, id, me, form, anchor, None, None).await
 }
 
-/// As `post_anchored`, sent from the device `sent_from` (kept with the message).
+/// Posts a message in the conversation `id` in the name of `person`, written by the agent `via.agent_id` at their
+/// request: theirs (their name, in a place they may write, their notifications), shown as written through the agent.
+/// Their read mark and their draft there stay as they are: they did not write it then, and see it arrive. Whether
+/// they let the agents write for them, and whether the agent works for them, is the caller's to check.
+pub async fn post_via(state: &AppState, id: Id, person: &User, form: NewMessage, via: Via) -> ApiResult<(Message, Channel)> {
+    if person.is_agent {
+        return Err(ApiError::Forbidden("An agent writes only in a person's name.".into()));
+    }
+    if !form.attachments.is_empty() || form.anchor.is_some() {
+        return Err(ApiError::BadRequest("A message in someone's name holds only words.".into()));
+    }
+    post_anchored_from(state, id, person, form, None, None, Some(via)).await
+}
+
+/// As `post_anchored`, sent from the device `sent_from` (kept with the message), or written in `me`'s name by an
+/// agent (`via`).
 async fn post_anchored_from(
     state: &AppState,
     id: Id,
@@ -1011,6 +1032,7 @@ async fn post_anchored_from(
     form: NewMessage,
     anchor: Option<LineAnchor>,
     sent_from: Option<SentFrom>,
+    via: Option<Via>,
 ) -> ApiResult<(Message, Channel)> {
     let (attachments, body) = clean_form(&form)?;
     let elsewhere = || ApiError::BadRequest("A line is commented on in its pull request's thread.".into());
@@ -1046,10 +1068,13 @@ async fn post_anchored_from(
     let message_id = {
         let conn = state.db.conn().await;
         let sent_from = sent_from.and_then(|d| serde_json::to_string(&d).ok());
+        let (via_agent, asked_in, asked_thread) =
+            via.map_or((None, None, None), |v| (Some(v.agent_id), v.asked_in, v.asked_thread));
         conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, sent_from)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (id, me.id, thread_root, body.as_str(), now(), sent_from),
+            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, sent_from, via_agent,
+                                   via_asked_in, via_asked_thread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (id, me.id, thread_root, body.as_str(), now(), sent_from, via_agent, asked_in, asked_thread),
         )
         .await?;
         conn.last_insert_rowid()
@@ -1076,10 +1101,13 @@ async fn post_anchored_from(
         None => None,
     };
     state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
-    // Its writer has read the place up to it (an agent, only if it had read what came before: see `reads::wrote`).
-    crate::reads::wrote(state, me, &channel, thread_root, message.id).await;
-    // The draft it was written in is gone, for everyone: it is this message now.
-    crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
+    // Its writer has read the place up to it (an agent, only if it had read what came before: see `reads::wrote`), and
+    // the draft it was written in is gone, for everyone: it is this message now. (Not so for a message an agent wrote
+    // in their name: they did not read or write there then.)
+    if via.is_none() {
+        crate::reads::wrote(state, me, &channel, thread_root, message.id).await;
+        crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
+    }
     // An agent writing in a place answered there again: the error bar its work left there goes (see `faults`).
     if me.is_agent {
         crate::faults::clear(state, &channel, thread_root, Some(me.id));

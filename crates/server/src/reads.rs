@@ -164,9 +164,10 @@ pub async fn marks(db: &Db, channel_id: Id) -> ApiResult<Vec<ReadMark>> {
 
 /// What makes a message `m` new to the member `mb`, whose mark in the message's place is `r`: it is past their mark
 /// there, or with no mark, it came since they joined; and it is not their own doing (`Message::is_own`: someone else
-/// wrote it, or made the change it records, or it is a notice of Polybius's). The one rule, in every place.
+/// wrote it, or made the change it records, or an agent wrote it in their name, or it is a notice of Polybius's). The
+/// one rule, in every place.
 const NEW_TO_THEM: &str = "m.id > COALESCE(r.message_id, 0) AND (r.message_id IS NOT NULL OR m.created_at >= mb.joined_at)
-     AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius' OR COALESCE(
+     AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius' OR m.via_agent IS NOT NULL OR COALESCE(
           json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id) <> mb.user_id)";
 
 /// Where a person stands in the place `place`: their mark there (`read`) and the newest message new to them.

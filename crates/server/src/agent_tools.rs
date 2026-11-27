@@ -790,6 +790,31 @@ fn may_write(caller: &Caller, place: &Target) -> Result<(), String> {
     }
 }
 
+/// Whether the agent may write in its asker's name to `place`: they let the agents write for them (their settings),
+/// and may write there themselves (a channel they are in; anyone but the agent itself, in their direct conversation).
+async fn may_write_for(state: &AppState, caller: &Caller, place: &Target) -> Result<(), String> {
+    let asker = as_now(state, &caller.asker).await?;
+    if asker.is_agent {
+        return Err("You write in a person's name only, and you work for an agent now.".into());
+    }
+    if !crate::signing::agents_write(state, &asker).await {
+        return Err(format!(
+            "{} does not let the agents write in their name (their settings, Commits): write as yourself, or ask them              to turn it on.",
+            asker.display_name
+        ));
+    }
+    match place {
+        Target::Party(party) if party.id == caller.agent.id => {
+            Err(format!("That is you: in {}'s name, write to someone else.", asker.display_name))
+        }
+        Target::Channel(channel) if !channel.members.contains(&asker.id) => Err(format!(
+            "{} is not in #{}: in their name, you write only where they may write themselves.",
+            asker.display_name, channel.name
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Where the agent writes to `place`: the conversation (its direct one with a party, opened the first time; a channel,
 /// which it joins if it is not in it), how it is named, and the thread `thread` names in it.
 async fn enter(
@@ -851,8 +876,36 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     let thread = id_in(arguments, "thread")?;
     let place = target(state, to).await?;
     may_write(caller, &place)?;
+    let in_their_name = arguments["in_their_name"].as_bool().unwrap_or(false);
+    if in_their_name {
+        may_write_for(state, caller, &place).await?;
+    }
     let counted = calls.count()?;
     let made = async {
+        if in_their_name {
+            let (channel, said) = match place {
+                Target::Party(party) => {
+                    let _gate = state.writes.lock().await;
+                    let direct = crate::chat::direct_between(state, asker.id, party.id).await.map_err(failed)?.0;
+                    (direct, format!("@{}", party.username))
+                }
+                Target::Channel(channel) => {
+                    let said = format!("#{}", channel.name);
+                    (channel, said)
+                }
+            };
+            let thread_root = thread_in(state, &channel, thread).await?;
+            let form = NewMessage { body: text.to_owned(), thread_root, attachments: Vec::new(), anchor: None };
+            let via = polybius_protocol::Via {
+                agent_id: agent.id,
+                asked_in: caller.place.map(|(channel, _)| channel),
+                asked_thread: caller.place.and_then(|(_, thread)| thread),
+            };
+            let (posted, _) = crate::chat::post_via(state, channel.id, asker, form, via)
+                .await
+                .map_err(|e| format!("It could not be posted: {e}"))?;
+            return Ok::<_, String>((posted, format!("{said}, in {}'s name", asker.display_name)));
+        }
         let (channel, said, thread_root) = enter(state, agent, place, thread).await?;
         let form = NewMessage { body: text.to_owned(), thread_root, attachments: Vec::new(), anchor: None };
         let (posted, _) = crate::chat::post_anchored(state, channel.id, agent, form, None)
@@ -1438,6 +1491,16 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     if let Some(device) = &m.sent_from {
         shown["sent_from"] = json!(device_words(device));
     }
+    // A message an agent wrote in its author's name: theirs, written by that agent at their request.
+    if let Some(via) = &m.via {
+        let agent = users.iter().find(|u| u.id == via.agent_id);
+        shown["written_by"] = json!(format!(
+            "{} (@{}), in {}'s name, as they asked",
+            agent.map_or("an agent", |a| a.display_name.as_str()),
+            agent.map_or("", |a| a.username.as_str()),
+            author.map_or("their author", |u| u.display_name.as_str()),
+        ));
+    }
     if !attachments.is_empty() {
         shown["attachments"] = json!(attachments);
     }
@@ -1591,7 +1654,8 @@ fn workspace_listing() -> Value {
             "name": "post",
             "description": "Posts a short message as you at once, to a party (in your direct conversation with them, \
                 opened if needed) or in a channel the person you work for is in, in a thread if given: for one-off \
-                messages; answer through `draft` and `send`. When you pass a message on, say whom it is from. At most 10 \
+                messages; answer through `draft` and `send`. When you pass a message on, say whom it is from; with \
+                `in_their_name`, it goes as the person you work for, when they ask you to write for them. At most 10 \
                 messages a minute, sent ones included. A clock time is written with its zone (`00:04 UTC`): one \
                 without is refused. Answers the message's id.",
             "inputSchema": {
@@ -1601,6 +1665,10 @@ fn workspace_listing() -> Value {
                     "text": { "type": "string", "description": "The message, in Markdown." },
                     "thread": { "type": "integer", "description": "A thread's first message id, to answer in that thread." },
                     "wake": wake,
+                    "in_their_name": {
+                        "type": "boolean",
+                        "description": "true: posts it in the name of the person you work for, as they asked you to                             (only when they did, and only where they may write: a channel they are in, or their direct                             conversation with someone). It is their message (their name, the notifications as from them),                             shown as written by you for them. Only if they let the agents write for them (their settings).",
+                    },
                 },
                 "required": ["to", "text"],
             },
@@ -2694,6 +2762,44 @@ pub(crate) mod tests {
         let ada = caller(&users, 0);
         let joined = call(&state, &ada, &Calls::default(), "post", &post("#general", "Hello")).await.unwrap();
         assert_eq!(joined["to"], "#general");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_agent_writes_in_its_askers_name_only_where_they_may_and_as_they_let_it() {
+        let (state, data, users) = workspace("in-their-name").await;
+        let calls = Calls::default();
+        let bo = caller(&users, 1);
+        let as_bo = |to: &str, text: &str| json!({ "to": to, "text": text, "in_their_name": true });
+        // To Cy, in Bo's own conversation with Cy: Bo's message, written through the agent, never Bo's own doing.
+        let sent = call(&state, &bo, &calls, "post", &as_bo("@cy", "Lunch at noon?")).await.unwrap();
+        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let direct = crate::chat::direct_of(&state.db, users[1].id, users[2].id).await.unwrap().unwrap();
+        assert_eq!((message.channel_id, message.author_id), (direct.id, users[1].id));
+        assert_eq!(message.via.map(|v| v.agent_id), Some(users[3].id));
+        assert!(!message.is_own(users[1].id) && !message.is_own(users[2].id));
+        assert!(!direct.members.contains(&users[3].id), "the agent joins nothing");
+        // As `read` shows it.
+        let shown = super::message(&message, &users, None);
+        assert_eq!(shown["author"], users[1].display_name.as_str());
+        assert!(shown["written_by"].as_str().unwrap().contains(&users[3].display_name));
+        // In a channel Bo is in; never one Bo is not in, nor to the agent itself.
+        call(&state, &bo, &calls, "post", &json!({ "to": "#team", "text": "Me too.", "thread": 2, "in_their_name": true }))
+            .await
+            .unwrap();
+        let thread = crate::chat::messages_in(&state.db, 3, Some(1), None).await.unwrap();
+        assert_eq!((thread.last().unwrap().author_id, thread.last().unwrap().via.is_some()), (users[1].id, true));
+        let design = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
+        if !design.members.contains(&users[1].id) {
+            assert!(call(&state, &bo, &calls, "post", &as_bo("#design", "Hi")).await.is_err());
+        }
+        assert!(call(&state, &bo, &calls, "post", &as_bo("@claude", "Hi")).await.is_err());
+        // Turned off in Bo's settings: refused.
+        let off = polybius_protocol::EditCommits { agents_write: Some(false), ..Default::default() };
+        crate::signing::tests::keep_for_tests(&state, &users[1], &off).await;
+        let refused = call(&state, &bo, &calls, "post", &as_bo("@cy", "Again?")).await.unwrap_err();
+        assert!(refused.contains("does not let"), "{refused}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

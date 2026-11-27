@@ -772,6 +772,13 @@ Expired: nobody answered in time.'
     "UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';",
     // How each channel's repository is versioned: Phased Versioning unless chosen.
     "ALTER TABLE channels ADD COLUMN versioning TEXT NOT NULL DEFAULT 'phased';",
+    // An agent writing a message in its author's name, at their request (see `Via`): the agent, and the conversation
+    // (and thread) where it was asked.
+    "
+    ALTER TABLE messages ADD COLUMN via_agent INTEGER;
+    ALTER TABLE messages ADD COLUMN via_asked_in INTEGER;
+    ALTER TABLE messages ADD COLUMN via_asked_thread INTEGER;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

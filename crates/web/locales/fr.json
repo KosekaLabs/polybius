@@ -795,7 +795,6 @@
 	"How long each of its sessions may run. Near it, a session at work is told to round things up; at it, to finish, and it is closed 10 minutes later.": "Combien de temps chacune de ses sessions peut durer. À l’approche, une session au travail est invitée à conclure ; à la limite, à finir, et elle est fermée 10 minutes plus tard.",
 	"How people mention it. The server's configuration sets it.": "Le nom par lequel on le mentionne. La configuration du serveur le définit.",
 	"How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores.": "Pour vous mentionner, et pour vous connecter. Lettres minuscules, chiffres, points, tirets et tirets bas.",
-	"How the commits the agents make for you are made.": "Comment sont faits les commits que les agents font pour vous.",
 	"How to merge": "Comment fusionner",
 	"How your commits are made is saved.": "La façon dont vos commits sont faits est enregistrée.",
 	"I already have an account": "J’ai déjà un compte",
@@ -2343,5 +2342,16 @@
 	"To the top of the notes": "En haut des notes",
 	"Out of every folder": "Hors de tout dossier",
 	"Position in {name}": "Position dans {name}",
-	"Download {name}": "Télécharger {name}"
+	"Download {name}": "Télécharger {name}",
+	"Let agents write messages for me": "Laisser les agents écrire des messages pour moi",
+	"When you ask an agent to write to someone for you, in a channel or a direct conversation, the message goes in your name, marked as written by that agent. Off, an agent writes only as itself.": "Quand vous demandez à un agent d’écrire à quelqu’un pour vous, dans un canal ou une conversation directe, le message part à votre nom, marqué comme écrit par cet agent. Désactivé, un agent n’écrit qu’en son propre nom.",
+	"In your name": "En votre nom",
+	"What the agents do in your name: the commits they make for you, and the messages they write for you.": "Ce que les agents font en votre nom : les commits qu’ils font pour vous et les messages qu’ils écrivent pour vous.",
+	"an agent": "un agent",
+	"via {agent}": "via {agent}",
+	"Written by {agent} in {person}'s name, as {person} asked": "Écrit par {agent} au nom de {person}, à sa demande",
+	"Written by {agent} in your name, as you asked. Open where you asked for it": "Écrit par {agent} en votre nom, à votre demande. Ouvrir là où vous l’avez demandé",
+	"{person} via {agent}": "{person} via {agent}",
+	"An agent writes only in a person's name.": "Un agent n’écrit qu’au nom d’une personne.",
+	"A message in someone's name holds only words.": "Un message au nom de quelqu’un ne contient que du texte."
 }

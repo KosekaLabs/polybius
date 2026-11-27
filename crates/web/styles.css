@@ -2456,6 +2456,71 @@
 		background-color: var(--hover);
 	}
 
+	/* A message an agent wrote in its author's name (`via`): the message itself says so, not a note beside it. Its own
+	   frame, tinted with the accent and ringed by a dashed line of it (written through someone else's hand), the
+	   agent's picture on the author's (`.via-badge`), and the agent named beside them (`.via-chip`). Messages of a
+	   group so written run as one frame: where two meet, their rounded corners and their ring's edge go. */
+	.msg.msg-via {
+		background-color: rgb(var(--accent-soft) / 0.45);
+		outline: 1px dashed rgb(var(--accent) / 0.55);
+		outline-offset: -1px;
+	}
+
+	.msg.msg-via:has(+ .msg-via.msg-follow) {
+		border-bottom-left-radius: 0;
+		border-bottom-right-radius: 0;
+	}
+
+	.msg-via + .msg.msg-via.msg-follow {
+		border-top-left-radius: 0;
+		border-top-right-radius: 0;
+		clip-path: inset(1px 0 0 0);
+		margin-top: -1px;
+	}
+
+	@media (hover: hover) {
+		.msg.msg-via:hover {
+			background-color: rgb(var(--accent-soft) / 0.7);
+		}
+	}
+
+	.via-badge {
+		position: absolute;
+		right: -0.25rem;
+		bottom: -0.25rem;
+		display: inline-flex;
+		border-radius: 9999px;
+		box-shadow: 0 0 0 2px rgb(var(--bg));
+	}
+
+	.via-chip {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		align-self: center;
+		gap: var(--space-1-4);
+		height: 0.9375rem;
+		padding: 0 var(--space-1-2);
+		border-radius: 9999px;
+		background: rgb(var(--accent) / 0.16);
+		color: var(--accent-strong);
+		font-size: 0.625rem;
+		font-weight: 600;
+		line-height: 1;
+		white-space: nowrap;
+	}
+
+	button.via-chip {
+		cursor: pointer;
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	@media (hover: hover) {
+		button.via-chip:hover {
+			background: rgb(var(--accent) / 0.26);
+		}
+	}
+
 	/* Hovered, a message shows its actions on devices that hover: only the message under the pointer, never one
 	   clicked before (its focus stays, but its actions go with the pointer). A keyboard's focus shows them too. On a
 	   touch screen a tap does nothing: only holding a message shows them. */
