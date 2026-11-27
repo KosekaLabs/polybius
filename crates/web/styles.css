@@ -302,9 +302,10 @@
 		bottom: 0;
 	}
 
-	/* A page in Files (notes.rs, `page_view`) fills its pane: no header over it, only its status and the switch to its
-	   code, floating over its top corner, which take the clicks there and let the rest through to the page. On a
-	   phone, a grabber at its top centre pulls it down to put it away; let go, it slides back or away. */
+	/* A page or a note in Files (notes.rs, `page_view`, `note_view`) fills its pane: no header over it and no blur, only
+	   its status and the switch to its code (a page's) or to editing it (a note's), floating over its top corner, which
+	   take the clicks there and let the rest through. On a phone, a grabber at its top centre pulls it down to put it
+	   away; let go, it slides back or away. */
 	.page-sheet {
 		transition:
 			transform 0.24s var(--ease-out),

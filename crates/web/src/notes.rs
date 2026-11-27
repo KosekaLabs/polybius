@@ -1223,6 +1223,10 @@ struct Saving {
     unsaved: RefCell<Option<String>>,
     /// Set when someone else changed the file: saving stops rather than write over their version.
     blocked: Cell<bool>,
+    /// The text as last loaded or typed, and whether it was typed since its title was last followed (a note takes its
+    /// title as its name once one is done editing it: `follow_title`).
+    text: RefCell<String>,
+    edited: Cell<bool>,
 }
 
 impl Saving {
@@ -1233,6 +1237,35 @@ impl Saving {
     fn set_version(&self, version: String) {
         *self.version.borrow_mut() = Some(version);
     }
+}
+
+/// A note's title is its name (`polybius_protocol::titles`): once one is done editing a note whose `#` title no longer
+/// says its name, the note is renamed to it (the server keeps the title as it moves it), and follows if it is still
+/// open. Nothing when the save was refused, or the title cannot name a file (a `/` in it, say).
+fn follow_title(store: Store, channel_id: Id, path: &str, saving: &Saving) {
+    use polybius_protocol::titles;
+    saving.edited.set(false);
+    if saving.blocked.get() || !in_notes(path) {
+        return;
+    }
+    let Some(name) = name_of(path).strip_suffix(".md") else { return };
+    let text = saving.text.borrow().clone();
+    let Some(title) = titles::title(&text).filter(|t| *t != name && titles::names_a_file(t)) else { return };
+    let parent = parent_of(path);
+    let to = if parent.is_empty() { format!("{title}.md") } else { format!("{parent}/{title}.md") };
+    let from = path.to_owned();
+    spawn_local(async move {
+        let form = MoveEntry { from: from.clone(), to: to.clone(), before: None };
+        match api::post::<()>(&format!("/api/channels/{channel_id}/move"), &form).await {
+            Ok(()) => {
+                if store.open_path.with_untracked(|open| open.as_deref() == Some(from.as_str())) {
+                    store.open_path.set(Some(to));
+                }
+                load_tree(store, channel_id);
+            }
+            Err(e) => store.fail(e),
+        }
+    });
 }
 
 /// Saves the latest unsaved content, one save at a time: while one is on its way, the content typed meanwhile waits
@@ -1283,6 +1316,8 @@ struct TextFile {
     timer: Rc<RefCell<Option<Timeout>>>,
     after: Rc<dyn Fn()>,
     load: Rc<dyn Fn()>,
+    channel_id: Id,
+    path: String,
 }
 
 impl TextFile {
@@ -1328,6 +1363,7 @@ impl TextFile {
                             }
                             saving.set_version(note.version.clone());
                             saving.blocked.set(false);
+                            saving.text.replace(note.content.clone());
                             content.set(note.content);
                             if !loaded.get_untracked() {
                                 loaded.set(true);
@@ -1356,32 +1392,53 @@ impl TextFile {
         }
         register_open(OpenFile { url: url.clone(), saving: Rc::clone(&saving), after: Rc::clone(&after), board: None });
         {
-            let (url, saving, timer) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer));
+            let (url, saving, timer, path) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer), path.to_owned());
             on_cleanup(move || {
-                // Closing within a second of the last keystroke: what was typed still goes.
+                // Closing within a second of the last keystroke: what was typed still goes, and a title changed then
+                // renames the note.
                 timer.borrow_mut().take();
                 store.note_dirty.set(false);
                 unregister_open(&saving);
-                save_soon(store, url, saving, Rc::new(|| {}));
+                let renames = saving.edited.get();
+                let followed = Rc::clone(&saving);
+                let then: Rc<dyn Fn()> =
+                    if renames { Rc::new(move || follow_title(store, channel_id, &path, &followed)) } else { Rc::new(|| {}) };
+                save_soon(store, url, saving, then);
             });
         }
-        Self { content, loaded, dirty, conflict, url, saving, timer, after, load }
+        Self { content, loaded, dirty, conflict, url, saving, timer, after, load, channel_id, path: path.to_owned() }
     }
 
     /// What was typed: saved a second after the last keystroke.
     fn typed(&self, store: Store, e: web_sys::Event) {
         let Some(area) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlTextAreaElement>().ok()) else { return };
-        *self.saving.unsaved.borrow_mut() = Some(area.value());
+        let text = area.value();
+        self.saving.text.replace(text.clone());
+        self.saving.edited.set(true);
+        *self.saving.unsaved.borrow_mut() = Some(text);
         self.dirty.set(true);
         store.note_dirty.set(true);
         let (url, saving, after) = (self.url.clone(), Rc::clone(&self.saving), Rc::clone(&self.after));
         *self.timer.borrow_mut() = Some(Timeout::new(1_000, move || save_soon(store, url, saving, after)));
     }
 
-    /// Saves what is not saved yet, now.
-    fn save_now(&self, store: Store) {
+    /// Done editing: what is not saved yet is saved, then a note whose title changed takes it as its name
+    /// (`follow_title`), after any save on its way.
+    fn finish(&self, store: Store) {
         self.timer.borrow_mut().take();
-        save_soon(store, self.url.clone(), Rc::clone(&self.saving), Rc::clone(&self.after));
+        let (url, saving, after) = (self.url.clone(), Rc::clone(&self.saving), Rc::clone(&self.after));
+        let (channel_id, path) = (self.channel_id, self.path.clone());
+        spawn_local(async move {
+            while saving.in_flight.get() {
+                gloo_timers::future::TimeoutFuture::new(100).await;
+            }
+            let followed = Rc::clone(&saving);
+            let then: Rc<dyn Fn()> = Rc::new(move || {
+                after();
+                follow_title(store, channel_id, &path, &followed);
+            });
+            save_soon(store, url, saving, then);
+        });
     }
 
     /// "Keep mine": our text replaces theirs. It goes on top of the version there now (read first), so later saves are
@@ -1448,7 +1505,6 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
     let (content, loaded) = (file.content, file.loaded);
     let editing = create_signal(false);
     let usernames: Vec<String> = store.users.with_untracked(|u| u.iter().map(|u| u.username.clone()).collect());
-    let title = shown_name(name_of(&path)).to_owned();
     let rendered = {
         let path = path.clone();
         move || {
@@ -1462,42 +1518,46 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
         file.conflict_banner(store, tr("Someone else changed this note since you opened it. Your changes are not saved yet.")),
     );
 
-    // The note scrolls under its header (and the warning of a conflict, which is part of it), through its blur.
+    // As a page: no header over it, so no blur; only its status and its switch to editing float over its top corner
+    // (with the warning of a conflict under them), and its title is its own (the `#` at its top, which is its name).
+    // On a phone, it is put away by pulling it down from the pane's top (`pull_to_close`), as a page is.
+    let (pulled, grabber) = pull_to_close(store, editing);
     view! {
-        header(class="pane-bar top pb-1", data-size-var="--bar-top") {
-            div(class="flex items-center gap-1 px-2 pt-1") {
-                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
-                h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
-                (status)
-                (if editing.get() {
-                    let done = done.clone();
-                    view! { button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| { done.save_now(store); editing.set(false); }) { (tr("Done")) } }
-                } else {
-                    view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) (tr("Edit")) } }
-                })
-            }
-            (warning)
-        }
-        div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
-        (if !loaded.get() {
-            view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { (tr("Loading…")) } }
-        } else if editing.get() {
-            let typing = typing.clone();
-            view! {
-                textarea(
-                    class="under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none",
-                    bind:value=content,
-                    on:input=move |e| typing.typed(store, e),
-                )
-            }
-        } else {
-            let html = rendered();
-            view! {
-                div(class="under-bars from-top absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain") {
-                    div(class="note-body mx-auto max-w-3xl px-2 pb-2 text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=follow_link)
+        div(class="page-sheet absolute inset-0", style=move || pulled.get_clone()) {
+            header(class="pane-bar top over-page pb-1", data-size-var="--bar-top") {
+                div(class="flex items-center gap-1 px-2 pt-1") {
+                    span(class="flex-1")
+                    (status)
+                    (if editing.get() {
+                        let done = done.clone();
+                        view! { button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| { done.finish(store); editing.set(false); }) { (tr("Done")) } }
+                    } else {
+                        view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) (tr("Edit")) } }
+                    })
                 }
+                (warning)
             }
-        })
+            (grabber)
+            (if !loaded.get() {
+                view! { p(class="px-2 pt-1 pb-2 text-sm text-faint") { (tr("Loading…")) } }
+            } else if editing.get() {
+                let typing = typing.clone();
+                view! {
+                    textarea(
+                        class="absolute inset-0 resize-none bg-transparent px-2 pt-12 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none",
+                        bind:value=content,
+                        on:input=move |e| typing.typed(store, e),
+                    )
+                }
+            } else {
+                let html = rendered();
+                view! {
+                    div(class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain") {
+                        div(class="note-body mx-auto max-w-3xl px-2 pt-12 pb-2 text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=follow_link)
+                    }
+                }
+            })
+        }
     }
 }
 
@@ -1574,7 +1634,7 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
 /// How far the pane has been pulled down so far, as its style, and the grabber pulling it (a phone only: a bar at
 /// the pane's top, over the page, which a page's frame could not tell of, since a frame keeps its touches). Let go
 /// past a fifth of the pane's height (or a quick flick down), the pane slides away and the file closes; short of it,
-/// it slides back. Shown only while the page shows, not its `code`.
+/// it slides back. Shown only while the page or the note shows, not a page's `code` nor a note being edited.
 fn pull_to_close(store: Store, code: Signal<bool>) -> (Signal<String>, View) {
     let style = create_signal(String::new());
     // Where the finger went down, and when and where it last moved (for the flick's speed).

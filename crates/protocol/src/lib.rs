@@ -8,6 +8,7 @@ pub mod memory;
 pub mod mirror;
 pub mod monitor;
 pub mod place;
+pub mod titles;
 pub mod words;
 
 pub use access::{Powers, Role};

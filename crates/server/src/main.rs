@@ -60,6 +60,7 @@ mod message_edits;
 mod mirror;
 mod monitor;
 mod notes_order;
+mod note_titles;
 mod notices;
 mod order;
 mod parties;

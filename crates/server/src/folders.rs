@@ -189,7 +189,7 @@ async fn locked(state: &AppState, id: Id) -> ApiResult<OwnedMutexGuard<()>> {
 
 /// The commit of a change on the main branch, found at `tip`: `removed` taken out, `added` (mode, object, path) put
 /// in, by `identity`, with `message`; none if nothing changes.
-async fn make_commit(
+pub(crate) async fn make_commit(
     git: &Git,
     repo: &FsPath,
     tip: Option<&str>,
@@ -484,7 +484,7 @@ fn icons_moved(icons: &mut BTreeMap<String, String>, from: &str, to: Option<&str
 }
 
 /// Moves the icons along with a change already committed (a failure is told in the log: the change itself is made).
-async fn follow_icons(repo: &FsPath, from: &str, to: Option<&str>) {
+pub(crate) async fn follow_icons(repo: &FsPath, from: &str, to: Option<&str>) {
     let mut icons = read_icons(repo).await;
     let before = icons.clone();
     icons_moved(&mut icons, from, to);
@@ -721,6 +721,15 @@ pub async fn move_entry(
         let removed: Vec<&String> = files.iter().map(|(p, _)| *p).collect();
         let mut added: Vec<(String, String, &String)> =
             files.iter().zip(&new_paths).map(|((_, i), new)| (i.mode.clone(), i.object.clone(), new)).collect();
+        // A note renamed takes its new name as its title (see `polybius_protocol::titles`), in the same commit.
+        if moved.kind == "blob"
+            && let Some(name) = note_name(&to)
+            && note_name(&from) != Some(name)
+            && let Some(first) = added.first_mut()
+            && let Some(retitled) = retitled(&state.git, &repo, &first.1, name).await?
+        {
+            first.1 = retitled;
+        }
         // The folder it leaves stays, even if this was all it held.
         let keeps = keeps_needed(&all, &removed, &new_paths.iter().collect::<Vec<_>>(), Some(&from));
         added.extend(keeps.iter().map(|k| ("100644".to_owned(), empty.clone(), k)));
@@ -741,6 +750,25 @@ pub async fn move_entry(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// A note's name (its file's, without `.md`), when `path` is a Markdown note in the notes' folder.
+pub(crate) fn note_name(path: &str) -> Option<&str> {
+    if !crate::notes_order::in_notes(path) {
+        return None;
+    }
+    path.rsplit('/').next()?.strip_suffix(".md").filter(|name| !name.is_empty())
+}
+
+/// The note `object` with `name` as its title, written to the repository: none when it already has it, or is not text.
+async fn retitled(git: &Git, repo: &FsPath, object: &str, name: &str) -> ApiResult<Option<String>> {
+    let ran = git.run(repo, &["cat-file", "blob", object], None, MAX_TEXT).await?;
+    let Ok(text) = String::from_utf8(ran.stdout) else { return Ok(None) };
+    if !ran.ok || ran.truncated || polybius_protocol::titles::title(&text) == Some(name) {
+        return Ok(None);
+    }
+    let text = polybius_protocol::titles::with_title(&text, name);
+    Ok(Some(git.write_blob(repo, text.into_bytes()).await?))
 }
 
 /// `DELETE /api/channels/{id}/entry?path=`: deletes a file, or an empty folder (its history keeps it). A folder
@@ -1218,6 +1246,37 @@ mod tests {
             }
         }
         found
+    }
+
+    #[tokio::test]
+    async fn a_note_renamed_takes_its_name_as_its_title() {
+        let (state, _data, users) = crate::agent_tools::tests::workspace("note-title").await;
+        let ada = &users[0];
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        crate::repos::establish(&state, general.id).await.unwrap();
+        let repo = state.git.path_of(general.id);
+        let seeded = [(".polybius/Plan.md", "---\ntags: [a]\n---\n# Plan\n\nText\n"), ("notes/Plan.md", "# Plan\n")];
+        let paths: Vec<String> = seeded.iter().map(|(p, _)| (*p).to_owned()).collect();
+        let mut added = Vec::new();
+        for ((_, text), path) in seeded.iter().zip(&paths) {
+            let blob = state.git.write_blob(&repo, text.as_bytes().to_vec()).await.unwrap();
+            added.push(("100644".to_owned(), blob, path));
+        }
+        let (branch, tip) = main_branch(&state.git, &repo).await.unwrap();
+        let identity = Identity::of(ada, &state.public_origin);
+        commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, "Seed", &identity).await.unwrap();
+        let rename = |from: &str, to: &str| {
+            let form = MoveEntry { from: from.to_owned(), to: to.to_owned(), before: None };
+            move_entry(State(state.clone()), CurrentUser(ada.clone()), Path(general.id), Json(form))
+        };
+
+        // A note renamed: its title follows, in the same commit, its front matter and text kept.
+        rename(".polybius/Plan.md", ".polybius/The plan.md").await.unwrap();
+        // A Markdown file outside the notes is not a note: left as it is.
+        rename("notes/Plan.md", "notes/Other.md").await.unwrap();
+        let files = files_in(&state, &repo).await;
+        assert_eq!(files[".polybius/The plan.md"], "---\ntags: [a]\n---\n# The plan\n\nText\n");
+        assert_eq!(files["notes/Other.md"], "# Plan\n");
     }
 
     #[tokio::test]
