@@ -11,7 +11,11 @@
 // Where the browser has no AudioWorklet, or cannot decode a file, an audio element plays it instead, behind the same
 // object (the browser's own rate, its pitch kept).
 //
-// window.polybiusVoice = {create, prepare}: `create()` makes the player (one per page), `prepare(url)` decodes a
+// window.polybiusVoice = {create, prepare}
+// Pauses the voice message playing (an audio file starting: one sound at a time).
+window.polybiusVoicePause = () => {
+	if (made && !made.paused) made.pause()
+}: `create()` makes the player (one per page), `prepare(url)` decodes a
 // file ahead.
 
 // How much decoded sound is kept ahead, in samples (about six minutes at 48 kHz): the one playing is always kept.
@@ -326,6 +330,8 @@ class Voice extends EventTarget {
 	}
 
 	play() {
+		// (An audio file playing pauses: one sound at a time.)
+		window.polybiusAudioFiles?.pause()
 		if (this._element) return this._element.play()
 		// (Within the press: a context wakes only then.)
 		const ctx = audioContext()

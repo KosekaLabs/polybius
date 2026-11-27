@@ -55,9 +55,9 @@ use polybius_protocol::{
     Channel, ChannelKind, Id,
     access::{self, Act, Standing},
     mirror::{
-        AddressRewrite, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
+        AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
         FindingKind, GITHUB, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
-        PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
+        MirrorBaseCheck, PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
     },
     words::{Words, words},
 };
@@ -1274,6 +1274,98 @@ pub async fn edit_base(
         Ok(Json(base_view_of(&state).await))
     })
     .await
+}
+
+/// The account a base names on GitHub (`git@github.com:Org/`, `ssh://git@github.com/Org/`): its login, or why it names
+/// none; `None` for another host.
+fn github_owner(base: &str) -> Option<Result<String, Words>> {
+    let path = if let Some(rest) = base.strip_prefix("ssh://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority.rsplit('@').next().unwrap_or(authority).split(':').next().unwrap_or_default();
+        if !is_github(host) {
+            return None;
+        }
+        path
+    } else {
+        let (before, path) = base.split_once(':')?;
+        if !is_github(before.rsplit('@').next().unwrap_or(before)) {
+            return None;
+        }
+        path
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let valid = |login: &str| {
+        !login.is_empty()
+            && login.len() <= 39
+            && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !login.starts_with('-')
+    };
+    Some(match parts.as_slice() {
+        [login] if valid(login) => Ok((*login).to_owned()),
+        _ => Err(words("On GitHub, a base is an account or an organisation: git@github.com:Org/")),
+    })
+}
+
+fn is_github(host: &str) -> bool {
+    matches!(host.to_ascii_lowercase().as_str(), "github.com" | "ssh.github.com")
+}
+
+/// Whether `login` is an account on GitHub, asked of its public API (no sign-in): its login as GitHub writes it,
+/// whether it is an organisation, and its name; `None` when GitHub could not be asked or did not say.
+async fn github_account(login: &str) -> Option<MirrorBaseCheck> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .user_agent(concat!("Polybius/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default()
+    });
+    let response = client
+        .get(format!("https://api.github.com/users/{login}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    match response.status().as_u16() {
+        404 => Some(MirrorBaseCheck::Missing { login: login.to_owned() }),
+        200 => {
+            let account: serde_json::Value = response.json().await.ok()?;
+            let field = |name: &str| account.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+            Some(MirrorBaseCheck::Found {
+                login: field("login").unwrap_or_else(|| login.to_owned()),
+                organization: field("type").as_deref() == Some("Organization"),
+                name: field("name").filter(|n| !n.trim().is_empty()),
+            })
+        }
+        status => {
+            tracing::info!("GitHub answered {status} when asked about a base's account");
+            None
+        }
+    }
+}
+
+/// `POST /api/mirror/check`: a head writing a base learns, before saving it, whether it is an address a base can be
+/// and, on GitHub, whether its account is there.
+pub async fn check_base(
+    State(state): State<AppState>,
+    access: Access,
+    Json(form): Json<CheckMirrorBase>,
+) -> ApiResult<Json<MirrorBaseCheck>> {
+    access.require(Act::SetMirror)?;
+    let base = clean_base(&state.layout, &form.base).map_err(ApiError::BadRequest)?;
+    let host = match remote_of(&state.layout, &derived_remote(&base, "repository")) {
+        Ok(Remote::Ssh(host)) => host,
+        Ok(Remote::Folder(path)) => path.display().to_string(),
+        Err(problem) => return Err(ApiError::BadRequest(problem.into())),
+    };
+    match github_owner(&base) {
+        Some(Ok(login)) => {
+            Ok(Json(github_account(&login).await.unwrap_or(MirrorBaseCheck::Unknown { host })))
+        }
+        Some(Err(problem)) => Err(ApiError::BadRequest(problem)),
+        None => Ok(Json(MirrorBaseCheck::Unknown { host })),
+    }
 }
 
 /// `POST /api/mirror/key`: a head makes the workspace's key (a new one, if it had one).

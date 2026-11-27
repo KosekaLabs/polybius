@@ -159,42 +159,53 @@ pub fn commits_card(store: Store) -> View {
             Some(key) => view! {
                 div(class="space-y-1/2") {
                     span(class="label") { (tr("Your public signing key")) }
-                    input(
-                        class="field font-mono text-xs",
-                        readonly=true,
-                        aria-label=tr("Your public signing key"),
-                        value=key,
-                        on:focus=|e: web_sys::FocusEvent| {
-                            if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
-                                input.select();
+                    // The key in its field, Copy inside it as on a code block; a new key to its left, GitHub to its right.
+                    div(class="flex items-center gap-1") {
+                        button(
+                            r#type="button",
+                            class="btn btn-glass btn-icon shrink-0",
+                            aria-label=tr("Make a new key"),
+                            title=tr("Make a new key"),
+                            aria-pressed=move || confirming.get().to_string(),
+                            on:click=move |_| confirming.set(!confirming.get_untracked()),
+                        ) {
+                            (icon("refresh", "h-[18px] w-[18px]"))
+                        }
+                        div(class="key-field") {
+                            input(
+                                class="field font-mono text-xs",
+                                readonly=true,
+                                aria-label=tr("Your public signing key"),
+                                value=key,
+                                on:focus=|e: web_sys::FocusEvent| {
+                                    if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                                        input.select();
+                                    }
+                                },
+                            )
+                            button(r#type="button", class="code-action", aria-label=tr("Copy"), title=tr("Copy"), on:click=copy_key) {
+                                (icon("copy", ""))
                             }
-                        },
-                    )
+                        }
+                        a(class="btn btn-glass shrink-0", href=GITHUB_NEW_KEY, target="_blank", rel="noopener noreferrer") {
+                            (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (tr("Open GitHub"))
+                        }
+                    }
                     p(class="hint") {
                         (tr("Add it to your GitHub account: Settings, SSH and GPG keys, New SSH key, with Signing key as its type."))
                     }
-                    div(class="flex flex-wrap gap-1") {
-                        button(r#type="button", class="btn btn-glass", on:click=copy_key) {
-                            (icon("copy", "h-[18px] w-[18px]")) (tr("Copy"))
-                        }
-                        a(class="btn btn-glass", href=GITHUB_NEW_KEY, target="_blank", rel="noopener noreferrer") {
-                            (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (tr("Open GitHub"))
-                        }
-                        (if confirming.get() {
-                            view! {
+                    (if confirming.get() {
+                        view! {
+                            div(class="flex flex-wrap gap-1") {
                                 button(r#type="button", class="btn btn-danger", disabled=move || busy.get(), on:click=rotate) {
                                     (if busy.get() { tr("Making it…") } else { tr("Make a new key") })
                                 }
                                 button(r#type="button", class="btn", on:click=move |_| confirming.set(false)) { (tr("Cancel")) }
                             }
-                        } else {
-                            view! {
-                                button(r#type="button", class="btn btn-glass", on:click=move |_| confirming.set(true)) {
-                                    (icon("refresh", "h-[18px] w-[18px]")) (tr("Rotate"))
-                                }
-                            }
-                        })
-                    }
+                        }
+                    } else {
+                        view! {}
+                    })
                     (if confirming.get() {
                         view! { p(class="hint") { (tr("This key stops signing for good, and GitHub needs the new one. What it signed stays verified.")) } }
                     } else {

@@ -185,8 +185,60 @@ fn name_of(path: &str) -> &str {
         .map_or(name, |ending| &name[..name.len() - ending.len()])
 }
 
-/// A document's chip in a message's text: the pill of a file's chip, with the document's icon and its name (or the
-/// words given), and its heading; pointed at, it says where it is.
+thread_local! {
+    /// The channels the person is in, by their slug (lower case), to read their documents' beginnings.
+    static CHANNEL_IDS: RefCell<std::collections::HashMap<String, polybius_protocol::Id>> = RefCell::new(std::collections::HashMap::new());
+    /// The documents' beginnings, rendered, by `channel/path` (none while fetched).
+    static PAGES: RefCell<std::collections::HashMap<String, Option<String>>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Whether a document's beginning shows on its page (a note, or any text), else its icon.
+fn is_text(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    extension == "md" || extension == "markdown" || polybius_protocol::TEXT_EXTENSIONS.contains(&extension.as_str())
+}
+
+/// A document's beginning, rendered, if it was fetched; else it is fetched (once, from a channel the person is in),
+/// and every page of it in the page (`[data-doc-page]`) filled once it is there.
+fn page_of(link: &DocLink) -> Option<String> {
+    if link.workspace.as_ref().is_some_and(|w| Some(w) != crate::api::workspace().as_ref()) || !is_text(&link.path) {
+        return None;
+    }
+    let key = format!("{}/{}", link.channel.to_lowercase(), link.path);
+    if let Some(known) = PAGES.with_borrow(|pages| pages.get(&key).cloned()) {
+        return known;
+    }
+    let channel = CHANNEL_IDS.with_borrow(|ids| ids.get(&link.channel.to_lowercase()).copied())?;
+    PAGES.with_borrow_mut(|pages| pages.insert(key.clone(), None));
+    let path = format!("/api/channels/{channel}/raw?path={}", encode(&link.path));
+    let markdown = link.path.to_ascii_lowercase().ends_with(".md") || link.path.to_ascii_lowercase().ends_with(".markdown");
+    wasm_bindgen_futures::spawn_local(async move {
+        let Ok(bytes) = crate::api::get_bytes(&path).await else {
+            PAGES.with_borrow_mut(|pages| pages.remove(&key));
+            return;
+        };
+        let mut end = bytes.len().min(6000);
+        while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        let text = String::from_utf8_lossy(&bytes[..end]);
+        let html = if markdown { crate::markdown::render(&text, &[], None) } else { escape(&text) };
+        PAGES.with_borrow_mut(|pages| pages.insert(key.clone(), Some(html.clone())));
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        if let Ok(found) = document.query_selector_all(&format!("[data-doc-page=\"{}\"]", escape(&key))) {
+            for i in 0..found.length() {
+                if let Some(element) = found.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                    element.set_inner_html(&html);
+                }
+            }
+        }
+    });
+    None
+}
+
+/// A document's chip in a message's text: a small page, as an attached document's (`attachments::chip_html`), its
+/// beginning on it (a note's, a text's; a canvas or a page shows its icon), its name (or the words given) and its
+/// heading in its corner; pointed at, it says where it is.
 pub fn chip_html(link: &DocLink, words: Option<&str>) -> String {
     let shown = match (words, &link.heading) {
         (Some(words), _) => words.to_owned(),
@@ -197,11 +249,15 @@ pub fn chip_html(link: &DocLink, words: Option<&str>) -> String {
         Some(heading) => format!("#{}/{}#{heading}", link.channel, link.path),
         None => format!("#{}/{}", link.channel, link.path),
     };
+    let key = format!("{}/{}", link.channel.to_lowercase(), link.path);
+    let code = if link.path.to_ascii_lowercase().ends_with(".md") { " message-body" } else { " file-page-code" };
     format!(
-        r#"<a class="doc-chip" href="{href}" title="{place}"><span class="file-chip-face" aria-hidden="true"><span class="icon" style="--i:url({icon})"></span></span><span class="doc-chip-name">{shown}</span></a>"#,
+        r#"<a class="doc-chip" data-page="" href="{href}" title="{place}"><span class="file-chip-face" aria-hidden="true"><span class="file-page doc-page"><span class="icon" style="--i:url({icon})"></span><span class="file-page-text{code}" data-doc-page="{key}">{page}</span></span></span><span class="doc-chip-name">{shown}</span></a>"#,
         href = escape(&address(link)),
         place = escape(&place),
         icon = crate::ui::icon_url(icon_of(&link.path)),
+        key = escape(&key),
+        page = page_of(link).unwrap_or_default(),
         shown = escape(&shown),
     )
 }
@@ -226,6 +282,14 @@ pub fn follow(href: &str, e: &web_sys::MouseEvent) -> bool {
 
 /// Listens for the documents' links followed in the page, and learns the server's origin to tell its addresses.
 pub fn listen(store: Store) {
+    // (The channels the person is in, by slug, for their documents' pages.)
+    create_effect(move || {
+        let me = store.me_id();
+        let ids = store.channels.with(|channels| {
+            channels.iter().filter(|c| c.members.contains(&me)).map(|c| (c.name.to_lowercase(), c.id)).collect()
+        });
+        CHANNEL_IDS.with_borrow_mut(|known| *known = ids);
+    });
     let Some(window) = web_sys::window() else { return };
     if let Ok(origin) = window.location().origin() {
         ORIGIN.with_borrow_mut(|o| *o = Some(origin));
@@ -416,7 +480,7 @@ mod tests {
     #[test]
     fn a_document_s_chip_shows_its_name_and_says_where_it_is() {
         let html = chip_html(&link("garden", "Development/Ada & Bo.md", Some("Plan")), None);
-        assert!(html.starts_with(r#"<a class="doc-chip" href="/?c=garden&amp;file=Development/Ada%20%26%20Bo.md#Plan""#));
+        assert!(html.starts_with(r#"<a class="doc-chip" data-page="" href="/?c=garden&amp;file=Development/Ada%20%26%20Bo.md#Plan""#));
         assert!(html.contains(r##"title="#garden/Development/Ada &amp; Bo.md#Plan""##), "{html}");
         assert!(
             html.contains("document-text.svg") && html.contains(r#"<span class="doc-chip-name">Ada &amp; Bo › Plan</span>"#)

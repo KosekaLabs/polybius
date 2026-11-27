@@ -100,6 +100,14 @@ impl Folders {
         Err(format!("{given} is not in your own folders: attach only files in your copies, your inbox or your home."))
     }
 
+    /// The agent's home on the server (where its container shows `~`).
+    pub(super) fn home_on_server(&self) -> Result<PathBuf, String> {
+        self.places
+            .iter()
+            .find_map(|(shown, real)| self.home.strip_prefix(shown).ok().map(|rest| real.join(rest)))
+            .ok_or_else(|| "Your home is not among your folders here.".to_owned())
+    }
+
     /// Opens a file the agent names (see `find`) to read it, if it is a file of at most `limit` bytes: from the
     /// workspace's data folder down, one folder at a time, never through a link.
     pub(super) fn open(&self, given: &str, limit: usize) -> Result<(std::fs::File, String), String> {
@@ -341,7 +349,9 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
         .map_err(|e| format!("{e} Your draft stays: fix it with `draft`, then send it again."))?;
     let counted = calls.count()?;
     let attachments: Vec<Id> = draft.attachments.iter().map(|a| a.id).collect();
-    let form = NewMessage { body: words(&draft.body).trim().to_owned(), thread_root, attachments, anchor: None };
+    // (Its files named in its words, `[attached: name]`, stand there; the others after them.)
+    let body = super::own::marks_back(words(&draft.body).trim(), &draft.attachments);
+    let form = NewMessage { body, thread_root, attachments, anchor: None };
     // (Posting it ends the draft, for everyone, and the agent's typing there.)
     let posted = match crate::chat::post_anchored(state, channel.id, agent, form, None).await {
         Ok((posted, _)) => posted,

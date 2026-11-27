@@ -148,6 +148,88 @@ async fn sniff_audio(path: &FsPath) -> Option<&'static str> {
     }
 }
 
+/// The audio and video types a file is played as, in the page (any other file downloads as plain bytes). A sound or a
+/// picture that moves runs nothing, whatever it holds.
+const MEDIA_TYPES: &[&str] = &[
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/wav",
+    "audio/flac",
+    "audio/ogg",
+    "audio/webm",
+    "audio/aiff",
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "video/ogg",
+    "video/x-matroska",
+];
+
+/// What an audio or video file is, from its first bytes, its name's extension telling apart what they share (an MP4
+/// holding sound alone, a WebM): none for anything else (a picture in an MP4's box, HEIC or AVIF, is none).
+pub fn sniff_media(head: &[u8], name: &str) -> Option<&'static str> {
+    let at = |range: std::ops::Range<usize>| head.get(range).unwrap_or_default();
+    let extension = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let extension = extension.as_str();
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        match extension {
+            "weba" => Some("audio/webm"),
+            "mkv" | "mka" => Some("video/x-matroska"),
+            _ => Some("video/webm"),
+        }
+    } else if head.starts_with(b"OggS") {
+        Some(if extension == "ogv" { "video/ogg" } else { "audio/ogg" })
+    } else if at(4..8) == b"ftyp" {
+        match at(8..12) {
+            b"M4A " | b"M4B " | b"M4P " => Some("audio/mp4"),
+            b"qt  " => Some("video/quicktime"),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis" => None,
+            _ => match extension {
+                "m4a" | "m4b" | "aac" => Some("audio/mp4"),
+                "mov" => Some("video/quicktime"),
+                _ => Some("video/mp4"),
+            },
+        }
+    } else if head.starts_with(b"RIFF") && at(8..12) == b"WAVE" {
+        Some("audio/wav")
+    } else if head.starts_with(b"fLaC") {
+        Some("audio/flac")
+    } else if head.starts_with(b"FORM") && matches!(at(8..12), b"AIFF" | b"AIFC") {
+        Some("audio/aiff")
+    } else if head.starts_with(b"ID3") {
+        Some("audio/mpeg")
+    } else if head.len() >= 2 && head[0] == 0xFF && head[1] & 0xF6 == 0xF0 {
+        Some("audio/aac")
+    } else if head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0 && matches!(extension, "mp3" | "mpga" | "mp2") {
+        Some("audio/mpeg")
+    } else {
+        None
+    }
+}
+
+/// A file's type as kept, from its first bytes: an audio or video type it is played as, else plain bytes; and an audio
+/// file's length, measured from its sound (none when it cannot be read).
+pub async fn file_type_of(path: &FsPath, head: &[u8], name: &str) -> (String, Option<i64>) {
+    match sniff_media(head, name) {
+        Some(media) if media.starts_with("audio/") => (media.to_owned(), crate::voice::measured(path).await),
+        Some(media) => (media.to_owned(), None),
+        None => ("application/octet-stream".to_owned(), None),
+    }
+}
+
+/// The first bytes of a stored file, to tell what it is.
+pub async fn head_of(path: &FsPath) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut head = vec![0u8; HEAD];
+    let read = match tokio::fs::File::open(path).await {
+        Ok(mut file) => file.read(&mut head).await.unwrap_or(0),
+        Err(_) => 0,
+    };
+    head.truncate(read);
+    head
+}
+
 /// The type of an image, from its first bytes (a file an agent attaches comes with no type).
 fn sniff_image(head: &[u8]) -> Option<&'static str> {
     let at = |range: std::ops::Range<usize>| head.get(range).unwrap_or_default();
@@ -210,17 +292,21 @@ pub async fn store_from(
     if size > limit as u64 {
         return Err(format!("A file is at most {} MB.", limit / 1024 / 1024));
     }
-    let (kind, mime) = match sniff_image(&head) {
-        Some(image) => (AttachmentKind::Image, image.to_owned()),
-        None => (AttachmentKind::File, "application/octet-stream".to_owned()),
-    };
     let name = clean_name(name);
+    let (kind, mime, duration_ms) = match sniff_image(&head) {
+        Some(image) => (AttachmentKind::Image, image.to_owned(), None),
+        None => {
+            let (mime, duration_ms) = file_type_of(temporary.path(), &head, &name).await;
+            (AttachmentKind::File, mime, duration_ms)
+        }
+    };
     let size = i64::try_from(size).unwrap_or(i64::MAX);
     let id = {
         let conn = state.db.conn().await;
         conn.execute(
-            "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (uploader, name.as_str(), mime.as_str(), size, kind_name(kind), now()),
+            "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            (uploader, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, now()),
         )
         .await
         .map_err(|e| format!("The file could not be kept ({e})."))?;
@@ -231,7 +317,7 @@ pub async fn store_from(
         let _ = state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await;
         return Err("The file could not be kept.".into());
     }
-    Ok(Attachment { id, name, mime, size, kind, duration_ms: None, transcript: None })
+    Ok(Attachment { id, name, mime, size, kind, duration_ms, transcript: None })
 }
 
 /// A name for a temporary file no one else uses at the same time.
@@ -484,15 +570,23 @@ pub async fn upload(
             }
         },
         _ if IMAGE_TYPES.contains(&declared.as_str()) => (AttachmentKind::Image, declared),
-        // Anything else is a file to download, whatever it claims to be.
-        _ => (AttachmentKind::File, "application/octet-stream".to_owned()),
+        // Anything else is a file: played if its first bytes say it is sound or video, else to download, whatever it
+        // claims to be.
+        _ => (AttachmentKind::File, String::new()),
     };
     let size = i64::try_from(stored).unwrap_or(i64::MAX);
     // A voice message's length is its sound's, measured here; the length the browser counted serves only when its
-    // sound cannot be read.
-    let measured = if kind == AttachmentKind::Voice { crate::voice::measured(temporary.path()).await } else { None };
-    let duration_ms =
-        if kind == AttachmentKind::Voice { measured.or(query.duration_ms).map(|ms| ms.clamp(0, 86_400_000)) } else { None };
+    // sound cannot be read. An audio file's is measured too.
+    let (mime, file_length) = if kind == AttachmentKind::File {
+        file_type_of(temporary.path(), &head_of(temporary.path()).await, &name).await
+    } else {
+        (mime, None)
+    };
+    let measured = if kind == AttachmentKind::Voice { crate::voice::measured(temporary.path()).await } else { file_length };
+    let duration_ms = match kind {
+        AttachmentKind::Voice => measured.or(query.duration_ms).map(|ms| ms.clamp(0, 86_400_000)),
+        _ => file_length,
+    };
 
     let inserted = {
         let conn = state.db.conn().await;
@@ -500,7 +594,7 @@ pub async fn upload(
             .execute(
                 "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                (me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, i64::from(measured.is_some()), now()),
+                (me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, i64::from(measured.is_some() || kind == AttachmentKind::File), now()),
             )
             .await
         {
@@ -570,7 +664,7 @@ pub async fn serve(
     let shown = match attachment.kind {
         AttachmentKind::Image => IMAGE_TYPES.contains(&essence.as_str()),
         AttachmentKind::Voice => VOICE_TYPES.contains(&essence.as_str()),
-        AttachmentKind::File => false,
+        AttachmentKind::File => MEDIA_TYPES.contains(&essence.as_str()),
     };
     let fetch = crate::downloads::Fetch::of(request.uri().query(), shown);
     let counted = crate::downloads::counts(request.headers().get(header::RANGE).and_then(|v| v.to_str().ok()));
@@ -612,7 +706,8 @@ const PAGE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 /// What kind of page a file shows as: a Markdown document, a PDF, or none.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageKind {
-    Markdown,
+    /// A Markdown document, or any other text: its beginning.
+    Text,
     Pdf,
 }
 
@@ -621,8 +716,11 @@ fn page_kind(attachment: &Attachment) -> Option<PageKind> {
     let extension = attachment.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     if essence == "application/pdf" || extension == "pdf" {
         Some(PageKind::Pdf)
-    } else if essence == "text/markdown" || matches!(extension.as_str(), "md" | "markdown") {
-        Some(PageKind::Markdown)
+    } else if essence == "text/markdown"
+        || matches!(extension.as_str(), "md" | "markdown")
+        || polybius_protocol::TEXT_EXTENSIONS.contains(&extension.as_str())
+    {
+        Some(PageKind::Text)
     } else {
         None
     }
@@ -658,7 +756,7 @@ pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, P
     let stored = file_path(&files, id);
     let no_page = || ApiError::NotFound("This file has no page to show.".into());
     let (body, content_type) = match page_kind(&attachment).ok_or_else(no_page)? {
-        PageKind::Markdown => {
+        PageKind::Text => {
             let mut bytes = Vec::with_capacity(PAGE_TEXT);
             let file = tokio::fs::File::open(&stored).await.map_err(|_| not_found())?;
             tokio::io::AsyncReadExt::read_to_end(&mut tokio::io::AsyncReadExt::take(file, PAGE_TEXT as u64), &mut bytes)
@@ -900,10 +998,29 @@ mod tests {
             duration_ms: None,
             transcript: None,
         };
-        assert!(page_kind(&file("Plan.md", "application/octet-stream")) == Some(PageKind::Markdown));
-        assert!(page_kind(&file("notes", "text/markdown; charset=utf-8")) == Some(PageKind::Markdown));
+        assert!(page_kind(&file("Plan.md", "application/octet-stream")) == Some(PageKind::Text));
+        assert!(page_kind(&file("notes", "text/markdown; charset=utf-8")) == Some(PageKind::Text));
         assert!(page_kind(&file("Deck.PDF", "")) == Some(PageKind::Pdf));
         assert!(page_kind(&file("scan", "application/pdf")) == Some(PageKind::Pdf));
         assert!(page_kind(&file("photo.png", "image/png")).is_none());
+        assert!(page_kind(&file("main.RS", "application/octet-stream")) == Some(PageKind::Text));
+        assert!(page_kind(&file("notes.txt", "")) == Some(PageKind::Text));
+        assert!(page_kind(&file("archive.zip", "")).is_none());
+    }
+
+    #[test]
+    fn sound_and_video_are_told_by_their_first_bytes() {
+        let ftyp = |brand: &[u8; 4]| [&[0, 0, 0, 0x20][..], b"ftyp", brand, &[0; 4]].concat();
+        assert_eq!(sniff_media(b"ID3\x04\0\0", "song.mp3"), Some("audio/mpeg"));
+        assert_eq!(sniff_media(&[0xFF, 0xFB, 0x90, 0], "song.mp3"), Some("audio/mpeg"));
+        assert_eq!(sniff_media(&[0xFF, 0xFB, 0x90, 0], "data.bin"), None);
+        assert_eq!(sniff_media(&ftyp(b"M4A "), "talk.m4a"), Some("audio/mp4"));
+        assert_eq!(sniff_media(&ftyp(b"isom"), "clip.mp4"), Some("video/mp4"));
+        assert_eq!(sniff_media(&ftyp(b"qt  "), "clip.mov"), Some("video/quicktime"));
+        assert_eq!(sniff_media(&ftyp(b"heic"), "photo.heic"), None);
+        assert_eq!(sniff_media(b"RIFF\0\0\0\0WAVEfmt ", "a.wav"), Some("audio/wav"));
+        assert_eq!(sniff_media(b"fLaC\0", "a.flac"), Some("audio/flac"));
+        assert_eq!(sniff_media(&[0x1A, 0x45, 0xDF, 0xA3], "clip.webm"), Some("video/webm"));
+        assert_eq!(sniff_media(b"PK\x03\x04", "a.zip"), None);
     }
 }

@@ -566,6 +566,37 @@ fn only_voice(source: &str, files: &[Attachment]) -> bool {
     voices == 1
 }
 
+/// How many empty lines come before each block at the top of `source` (its paragraphs, lists, quotes, code blocks,
+/// rules…, in order), as written: between the last line of the block before it that holds something and its own first.
+fn blank_lines_before_blocks(source: &str, options: Options) -> Vec<usize> {
+    let line_of = |at: usize| source.as_bytes()[..at.min(source.len())].iter().filter(|b| **b == b'\n').count();
+    let mut gaps = Vec::new();
+    let mut depth = 0usize;
+    let mut last_line: Option<usize> = None;
+    let mut open: Option<usize> = None;
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        let top = depth == 0;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if top && matches!(event, Event::Start(_) | Event::Rule) {
+            let first = line_of(range.start);
+            gaps.push(last_line.map_or(0, |last| first.saturating_sub(last + 1)));
+            open = Some(range.start);
+        }
+        // (A block's end: its last line that holds something, its trailing empty lines left out.)
+        if depth == 0 && matches!(event, Event::End(_) | Event::Rule) {
+            let start = open.take().unwrap_or(range.start);
+            let text = &source[start.min(source.len())..range.end.min(source.len())];
+            let filled = start + text.trim_end().len();
+            last_line = Some(line_of(filled.saturating_sub(1).max(start)));
+        }
+    }
+    gaps
+}
+
 /// Renders a repository's Markdown document (its README, say) to HTML that is safe to put in the page.
 pub fn render_repo(source: &str, repo: &RepoContext) -> String {
     let mut files = Files { list: None, placed: Vec::new(), from: None, voice_apart: false };
@@ -593,8 +624,31 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
     let mut html_block: Option<String> = None;
     // A code block: what follows its fence (none when indented) and its code, gathered to be rendered whole.
     let mut code: Option<(Option<String>, String)> = None;
+    // How deep in quotes: the outermost one is wrapped with its Copy button.
+    let mut quotes = 0usize;
+    // A message shows as it was written (`as_typed`): a line break is one, and empty lines beyond the first are kept.
+    let as_typed = files.list.is_some();
+    let gaps = if as_typed { blank_lines_before_blocks(source, options) } else { Vec::new() };
+    let (mut depth, mut block) = (0usize, 0usize);
     for event in TextMergeStream::new(Parser::new_ext(source, options)) {
+        if depth == 0 && matches!(event, Event::Start(_) | Event::Rule) {
+            if let Some(&blank) = gaps.get(block)
+                && blank > 1
+            {
+                events.push(Event::Html(CowStr::from(format!(
+                    "<div class=\"blank-lines\" style=\"--lines:{}\" aria-hidden=\"true\"></div>\n",
+                    blank - 1
+                ))));
+            }
+            block += 1;
+        }
         match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match event {
+            Event::SoftBreak if as_typed && in_code == 0 => events.push(Event::HardBreak),
             Event::Start(Tag::HtmlBlock) if repo.is_some() => html_block = Some(String::new()),
             Event::End(TagEnd::HtmlBlock) if repo.is_some() => {
                 let (Some(block), Some(repo)) = (html_block.take(), repo) else { continue };
@@ -702,6 +756,21 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
                     id: CowStr::from(id.into_string()),
                 }));
             }
+            Event::Start(Tag::BlockQuote(kind)) => {
+                if quotes == 0 {
+                    events.push(Event::Html(CowStr::from("<div class=\"quote-block\">")));
+                }
+                quotes += 1;
+                events.push(Event::Start(Tag::BlockQuote(kind)));
+            }
+            Event::End(TagEnd::BlockQuote(kind)) => {
+                events.push(Event::End(TagEnd::BlockQuote(kind)));
+                quotes = quotes.saturating_sub(1);
+                if quotes == 0 {
+                    let copy = code_action("copy", crate::i18n::tr("Copy"), "copy", "");
+                    events.push(Event::Html(CowStr::from(format!("<div class=\"code-actions\">{copy}</div></div>\n"))));
+                }
+            }
             other => events.push(other.into_static()),
         }
     }
@@ -782,7 +851,7 @@ mod tests {
             &[],
             None,
         );
-        assert!(html.contains(r#"<a class="doc-chip" href="/?w=team&amp;c=hq&amp;file=Plans/Next.md""#), "{html}");
+        assert!(html.contains(r#"<a class="doc-chip" data-page="" href="/?w=team&amp;c=hq&amp;file=Plans/Next.md""#), "{html}");
         assert!(html.contains(r#"<a href="https://example.com/?c=hq&amp;file=x.md">"#), "{html}");
         // Outside a message, no chips; in a note, `[[#channel/path]]` is a link to it.
         assert!(!render("[[#garden/Base.md]]", &[], None).contains("doc-chip"));
@@ -790,6 +859,28 @@ mod tests {
         let html = render("Read [[#hq/Log.md#Today]] and [[Other]].", &[], Some(&note));
         assert!(html.contains(r##"<a href="/?c=hq&amp;file=Log.md#Today">"##), "{html}");
         assert!(html.contains(r##"href="#note:docs/Other.md""##), "{html}");
+    }
+
+    #[test]
+    fn a_message_shows_its_lines_as_written() {
+        let message = |text: &str| render_message(text, &[], &[], None).0;
+        assert_eq!(message("one\ntwo"), "<p>one<br />\ntwo</p>\n");
+        assert_eq!(message("one\n\ntwo"), "<p>one</p>\n<p>two</p>\n");
+        let html = message("  one\n\n\n\ntwo\n\n\n- a\n- b\n\n\n```\nx\n\n\ny\n```\n\n");
+        assert!(html.starts_with("<p>one</p>\n<div class=\"blank-lines\" style=\"--lines:2\""), "{html}");
+        assert_eq!(html.matches("blank-lines").count(), 3, "{html}");
+        assert!(html.contains("<code>x\n\n\ny\n</code>"), "{html}");
+        // A document is Markdown as it is: one paragraph, empty lines collapsed.
+        assert_eq!(render("one\ntwo\n\n\n\nthree", &[], None), "<p>one\ntwo</p>\n<p>three</p>\n");
+    }
+
+    #[test]
+    fn a_quote_has_its_copy_button_once() {
+        let html = render("> one\n> > two\n\nafter", &[], None);
+        assert!(html.starts_with("<div class=\"quote-block\">\n<blockquote>\n<p>one</p>"), "{html}");
+        assert_eq!(html.matches("quote-block").count(), 1, "{html}");
+        assert_eq!(html.matches("data-code=\"copy\"").count(), 1, "{html}");
+        assert!(html.contains("</blockquote>\n<div class=\"code-actions\">") && html.ends_with("<p>after</p>\n"), "{html}");
     }
 
     #[test]

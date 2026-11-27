@@ -13,7 +13,7 @@ use polybius_protocol::{
     ChannelKind, Id,
     access::Act,
     mirror::{
-        AddressRewrite, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding, FindingKind, GITHUB, Mirror, MirrorBase, MirrorPlan,
+        AddressRewrite, CheckMirrorBase, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding, FindingKind, GITHUB, Mirror, MirrorBase, MirrorBaseCheck, MirrorPlan,
         MirrorSettings, PublishMirror, Replacement,
     },
 };
@@ -774,6 +774,15 @@ pub fn settings_row(store: Store, channel: Id) -> View {
     }
 }
 
+/// Where the check of a base being written stands.
+#[derive(Clone)]
+enum BaseChecked {
+    Checking,
+    Answer(MirrorBaseCheck),
+    /// Not an address a base can be: why.
+    Wrong(String),
+}
+
 /// The workspace's publishing, in its settings (its heads): the base its channels' repositories are under on a git host,
 /// the host key trusted there, and the workspace's key (its public half with Copy, or the button that makes it).
 pub fn workspace_card(store: Store) -> View {
@@ -798,7 +807,64 @@ pub fn workspace_card(store: Store) -> View {
         let Some(saved) = info.get_clone() else { return false };
         base.with(|b| b.trim() != saved.base) || host_key.with(|k| k.trim() != saved.host_key.trim())
     });
+    // The base being written, checked as it is written (half a second after the last key): whether it can be a base
+    // and, on GitHub, whether its account is there. Each check carries its number, so only the latest one shows.
+    let checked = create_signal(None::<BaseChecked>);
+    let asked = create_signal(0u32);
+    create_effect(move || {
+        let written = base.with(|b| b.trim().to_owned());
+        let saved = info.with(|i| i.as_ref().map(|i| i.base.clone()));
+        let number = asked.get_untracked().wrapping_add(1);
+        asked.set_silent(number);
+        if saved.is_none() || written.is_empty() || saved.as_deref() == Some(written.as_str()) {
+            checked.set(None);
+            return;
+        }
+        checked.set(Some(BaseChecked::Checking));
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(500).await;
+            if !asked.is_alive() || asked.get_untracked() != number {
+                return;
+            }
+            let answer = api::post::<MirrorBaseCheck>("/api/mirror/check", &CheckMirrorBase { base: written }).await;
+            if asked.is_alive() && asked.get_untracked() == number {
+                checked.set(Some(match answer {
+                    Ok(answer) => BaseChecked::Answer(answer),
+                    Err(e) => BaseChecked::Wrong(e.message),
+                }));
+            }
+        });
+    });
+    // (A base known to be wrong is not saved.)
+    let wrong = create_memo(move || {
+        checked.with(|c| matches!(c, Some(BaseChecked::Wrong(_) | BaseChecked::Answer(MirrorBaseCheck::Missing { .. }))))
+    });
+    let check_line = move || match checked.get_clone() {
+        None => view! {},
+        Some(BaseChecked::Checking) => view! { p(class="hint") { (tr("Checking…")) } },
+        Some(BaseChecked::Wrong(problem)) => view! { p(class="hint text-record") { (problem) } },
+        Some(BaseChecked::Answer(MirrorBaseCheck::Found { login, organization, name })) => {
+            let said = match (organization, name) {
+                (true, Some(name)) => trf("Found on GitHub: the organisation {login} ({name}).", &[("login", &login), ("name", &name)]),
+                (true, None) => trf("Found on GitHub: the organisation {login}.", &[("login", &login)]),
+                (false, Some(name)) => trf("Found on GitHub: the account {login} ({name}).", &[("login", &login), ("name", &name)]),
+                (false, None) => trf("Found on GitHub: the account {login}.", &[("login", &login)]),
+            };
+            view! { p(class="hint hint-ok") { (said) } }
+        }
+        Some(BaseChecked::Answer(MirrorBaseCheck::Missing { login })) => {
+            let said = trf("GitHub has no account or organisation named {login}.", &[("login", &login)]);
+            view! { p(class="hint text-record") { (said) } }
+        }
+        Some(BaseChecked::Answer(MirrorBaseCheck::Unknown { host })) => {
+            let said = trf("{host} could not be asked whether this account is there: only GitHub can be, when it answers.", &[("host", &host)]);
+            view! { p(class="hint") { (said) } }
+        }
+    };
     let save = move |_| {
+        if wrong.get_untracked() {
+            return;
+        }
         let Some(saved) = info.get_clone_untracked() else { return };
         let (new_base, new_host_key) = (base.get_clone_untracked(), host_key.get_clone_untracked());
         let moves = new_base.trim() != saved.base;
@@ -883,6 +949,7 @@ pub fn workspace_card(store: Store) -> View {
                 span(class="label") { (tr("Base")) }
                 input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", placeholder="git@example.com:acme/", bind:value=base)
             }
+            (check_line)
             p(class="hint") {
                 (tr("Where the workspace's repositories are on its git host, up to a repository's name. Every channel is then published under it: the base, the repository's name set in the channel's settings (its own name offered), then .git. Each channel is still turned on, and its first publication confirmed, in its own settings."))
             }
@@ -899,7 +966,7 @@ pub fn workspace_card(store: Store) -> View {
             view! {
                 div(class="flex justify-end gap-1") {
                     button(r#type="button", class="btn", on:click=undo) { (tr("Undo")) }
-                    button(r#type="button", class="btn btn-primary", on:click=save) { (tr("Save")) }
+                    button(r#type="button", class="btn btn-primary", disabled=move || wrong.get(), on:click=save) { (tr("Save")) }
                 }
             }
         } else {

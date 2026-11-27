@@ -138,6 +138,41 @@ async fn measure_unmeasured(state: &AppState) -> ApiResult<()> {
     if corrected > 0 {
         tracing::info!("Corrected the length of {corrected} voice messages, measured from their sound.");
     }
+    // Files never looked at (from before sound and video files were played): told what they are, and an audio file's
+    // length measured.
+    let unread: Vec<(Id, String)> = {
+        let conn = state.db.conn().await;
+        let mut rows =
+            conn.query("SELECT id, name FROM attachments WHERE kind = 'file' AND length_measured = 0 ORDER BY id", ()).await?;
+        let mut list = Vec::new();
+        while let Some(row) = rows.next().await? {
+            list.push((row.get(0)?, row.get(1)?));
+        }
+        list
+    };
+    let mut told = 0;
+    for (id, name) in unread {
+        let path = file_path(&state.layout.files(), id);
+        let (mime, duration_ms) = crate::files::file_type_of(&path, &crate::files::head_of(&path).await, &name).await;
+        let media = mime != "application/octet-stream";
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "UPDATE attachments SET mime = CASE WHEN ?1 THEN ?2 ELSE mime END, duration_ms = ?3, length_measured = 1
+                 WHERE id = ?4",
+                (i64::from(media), mime.as_str(), duration_ms, id),
+            )
+            .await?;
+        if media {
+            told += 1;
+            show_again(state, id).await?;
+        }
+    }
+    if told > 0 {
+        tracing::info!("Told {told} files they are sound or video, to be played.");
+    }
     Ok(())
 }
 

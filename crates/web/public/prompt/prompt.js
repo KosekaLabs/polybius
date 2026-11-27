@@ -270,6 +270,32 @@ function fillPageText(node, url) {
 	})
 }
 
+// A file's type as known: what the browser said of it while it uploads, what the server told once it is in (plain bytes,
+// `application/octet-stream`, for anything it does not show).
+const mimeOf = (file) =>
+	String(file.mime || "")
+		.toLowerCase()
+		.split(";")[0]
+		.trim()
+
+// Whether a file is a video (shown as a picture is, by its first frame) or sound (played by its own element, not a
+// voice message's): by its type, else, with none known yet, by its name.
+function isVideo(file) {
+	const mime = mimeOf(file)
+	if (mime) return mime.startsWith("video/")
+	return ["mp4", "mov", "m4v", "webm", "ogv"].includes(extensionOf(file))
+}
+
+function isAudioFile(file) {
+	if (isVoice(file) || isRecording(file)) return false
+	const mime = mimeOf(file)
+	if (mime) return mime.startsWith("audio/")
+	return ["mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "aiff"].includes(extensionOf(file))
+}
+
+// Whether a file's page is a Markdown document's (else a text's or code's, as written).
+const isMarkdown = (file) => ["md", "markdown"].includes(extensionOf(file)) || mimeOf(file) === "text/markdown"
+
 // The extension of a file's name, in lower case ("" if it has none).
 function extensionOf(file) {
 	const found = /\.([a-z0-9]{1,8})$/i.exec(typeof file.name === "string" ? file.name : "")
@@ -809,9 +835,19 @@ function drawChip(chip, file) {
 		return
 	}
 	chip.classList.remove("pbx-voice", "pbx-rec-chip")
-	// (A picture stands as a miniature, taller than a line; another file as a pill with its icon and type.)
-	chip.classList.toggle("pbx-shot", isImage(file) || isPage(file))
+	if (isAudioFile(file)) {
+		drawAudio(chip, face, type, file)
+		return
+	}
+	chip.classList.remove("pbx-audio")
+	delete chip.dataset.audio
+	const video = isVideo(file) && !isImage(file)
+	// (A picture, a video and a document stand as miniatures, taller than a line; any other file as a square with the
+	// icon of its kind and its type.)
+	chip.classList.toggle("pbx-shot", isImage(file) || isPage(file) || video)
 	chip.classList.toggle("pbx-page", isPage(file))
+	chip.classList.toggle("pbx-video", video)
+	chip.classList.toggle("pbx-tile", !isImage(file) && !isPage(file) && !video)
 	chip.removeAttribute("data-finishing")
 	chip.setAttribute("role", "img")
 	delete chip.dataset.voice
@@ -833,11 +869,25 @@ function drawChip(chip, file) {
 			picture.src = file.url
 			face.replaceChildren(picture)
 		}
+	} else if (video && typeof file.url === "string" && file.url) {
+		// A video as a picture: its first frame (the address's `#t` makes every browser draw one), a play glyph over it.
+		const source = `${file.url}#t=0.1`
+		if (shown && shown.tagName === "VIDEO" && shown.dataset.source === source) return
+		const frame = element("video")
+		frame.dataset.source = source
+		frame.muted = true
+		frame.playsInline = true
+		frame.preload = "metadata"
+		frame.disablePictureInPicture = true
+		frame.tabIndex = -1
+		frame.src = source
+		face.replaceChildren(frame, element("span", "pbx-glyph"))
 	} else if (isPage(file)) {
 		// A document as a small page (as its message shows it, `attachments::chip_html`): a PDF's first page, drawn,
-		// its icon under it in case it cannot be; a Markdown document's beginning.
+		// its icon under it in case it cannot be; a Markdown document's beginning, or a text's, as written.
 		if (shown && shown.dataset.page === file.page) return
-		const page = element("span", isPdf(file) ? "pbx-page-face pbx-page-pdf" : "pbx-page-face pbx-page-text")
+		const text = isMarkdown(file) ? "pbx-page-face pbx-page-text" : "pbx-page-face pbx-page-text pbx-page-code"
+		const page = element("span", isPdf(file) ? "pbx-page-face pbx-page-pdf" : text)
 		page.dataset.page = file.page
 		if (isPdf(file)) {
 			const drawn = element("img")
@@ -851,8 +901,83 @@ function drawChip(chip, file) {
 		}
 		face.replaceChildren(page)
 	} else {
+		// A square: the icon of its kind, its type under it.
 		const name = iconFor(file)
-		if (!shown || shown.dataset.icon !== name) face.replaceChildren(icon(name))
+		const label = typeOf(file)
+		if (shown && shown.dataset.icon === name && shown.dataset.type === label) return
+		const tile = element("span", "pbx-tile-face")
+		tile.dataset.icon = name
+		tile.dataset.type = label
+		const said = element("span", "pbx-tile-type")
+		said.textContent = label
+		tile.append(icon(name), said)
+		face.replaceChildren(tile)
+	}
+}
+
+// A length as a sound file shows it: `3:24`, `1:02:09` past an hour.
+function longClockText(seconds) {
+	const whole = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0
+	const hours = Math.floor(whole / 3600)
+	const minutes = Math.floor((whole % 3600) / 60)
+	const rest = String(whole % 60).padStart(2, "0")
+	return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`
+}
+
+// Draws a sound file (an MP3, say: not a voice message) as its message shows it (`attachments::audio_chip_html`):
+// play, where it is and its length, a line to seek along, its speed and its type. It plays in the page's player for
+// sound files (`public/audio/files.js`), from this device's copy while it uploads; its parts act there, never here
+// (`data-audio`, `data-part`). A length not known yet is read from the file.
+function drawAudio(chip, face, type, file) {
+	chip.classList.add("pbx-audio")
+	chip.classList.remove("pbx-shot", "pbx-page", "pbx-video", "pbx-tile")
+	chip.setAttribute("role", "group")
+	const address = typeof file.url === "string" ? file.url : ""
+	if (address) chip.dataset.audio = address
+	else delete chip.dataset.audio
+	const ms = typeof file.audio_ms === "number" ? file.audio_ms : Number(chip.dataset.ms) || 0
+	chip.dataset.ms = String(ms)
+	const drawn = `${address}|${ms}|${typeOf(file)}`
+	if (face.dataset.drawn === drawn) return
+	face.dataset.drawn = drawn
+	const play = element("span", "pbx-audio-play")
+	play.dataset.part = "play"
+	play.setAttribute("role", "button")
+	play.setAttribute("aria-label", tr("Play"))
+	play.title = tr("Play")
+	const time = element("span", "pbx-audio-time")
+	const at = element("span")
+	at.dataset.part = "at"
+	at.textContent = "0:00"
+	const total = element("span")
+	total.dataset.part = "total"
+	total.textContent = ms > 0 ? longClockText(ms / 1000) : "–:––"
+	time.append(at, " / ", total)
+	face.replaceChildren(play, time)
+	const track = element("span", "pbx-audio-track")
+	track.dataset.part = "track"
+	track.setAttribute("role", "slider")
+	track.setAttribute("aria-label", tr("Position in {name}").replace("{name}", file.name || ""))
+	track.append(element("span", "pbx-audio-line"))
+	const speed = element("span", "pbx-audio-speed")
+	speed.dataset.part = "speed"
+	speed.setAttribute("role", "button")
+	speed.setAttribute("aria-label", tr("Playback speed"))
+	speed.title = tr("Playback speed")
+	speed.textContent = "1×"
+	const kind = element("span", "pbx-audio-type")
+	kind.textContent = typeOf(file)
+	type.removeAttribute("data-type")
+	type.replaceChildren(track, speed, kind)
+	window.polybiusAudioFiles?.show(chip)
+	// (Its length, read from the file when the server has not said it yet.)
+	if (!(ms > 0) && address && window.polybiusAudioFiles) {
+		window.polybiusAudioFiles.measure(address).then((read) => {
+			if (!(read > 0) || chip[FILE] !== file || chip.dataset.audio !== address) return
+			chip.dataset.ms = String(read)
+			total.textContent = longClockText(read / 1000)
+			window.polybiusAudioFiles.show(chip)
+		})
 	}
 }
 
@@ -3667,8 +3792,8 @@ function mount(host, options) {
 		if (event.pointerType !== "mouse" || event.buttons) return
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || !editor.contains(chip) || chip === previewed) return
-		// (A voice message's transcript shows from its button, as a menu.)
-		if (isVoice(chip[FILE]) || isRecording(chip[FILE])) return
+		// (A voice message's transcript shows from its button, as a menu; a sound file shows all it has.)
+		if (isVoice(chip[FILE]) || isRecording(chip[FILE]) || isAudioFile(chip[FILE])) return
 		clearTimeout(previewTimer)
 		previewTimer = setTimeout(() => showPreview(chip), HOVER_DELAY)
 	})

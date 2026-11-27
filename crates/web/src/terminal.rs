@@ -1003,6 +1003,27 @@ pub fn listen_for_code_buttons(store: Store, terminals: Terminals) {
         else {
             return;
         };
+        // (A quote's Copy copies its text as it reads, line breaks included.)
+        if let Some(quote) = button.closest(".quote-block").ok().flatten() {
+            e.stop_propagation();
+            e.prevent_default();
+            let text = quote
+                .query_selector("blockquote")
+                .ok()
+                .flatten()
+                .and_then(|q| q.dyn_into::<web_sys::HtmlElement>().ok())
+                .map(|q| q.inner_text())
+                .unwrap_or_default();
+            let shown = button.clone();
+            crate::code::copy_then(text.trim().to_owned(), move |copied| {
+                if copied {
+                    show_copied(shown);
+                } else {
+                    store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
+                }
+            });
+            return;
+        }
         let Some(block) = button.closest(".code-block").ok().flatten() else { return };
         e.stop_propagation();
         e.prevent_default();

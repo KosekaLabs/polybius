@@ -26,7 +26,7 @@ use p256::{
     elliptic_curve::sec1::ToEncodedPoint,
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Id, Message, PushEndpoint, PushKey, PushSubscription, User,
+    Channel, ChannelKind, Id, Message, PushEndpoint, PushKey, PushSubscription, PushTested, User,
     words::{Language, words},
 };
 use serde_json::json;
@@ -176,15 +176,21 @@ fn client() -> &'static reqwest::Client {
 /// Sends `payload` to every device of the people in `user_ids`. A device its push service no longer knows is
 /// forgotten.
 pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) {
-    let Some(keys) = state.push.as_deref() else { return };
+    send_counted(state, user_ids, payload).await;
+}
+
+/// Sends `payload` as `send` does, and says how each device's push service answered.
+async fn send_counted(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) -> PushTested {
+    let mut tested = PushTested::default();
+    let Some(keys) = state.push.as_deref() else { return tested };
     if user_ids.is_empty() {
-        return;
+        return tested;
     }
     let subscriptions = match subscriptions_of(state, user_ids).await {
         Ok(subscriptions) => subscriptions,
         Err(e) => {
             tracing::error!("Could not read the push subscriptions: {e}");
-            return;
+            return tested;
         }
     };
     // (Which workspace it is from, so a tap on it opens that one.)
@@ -217,9 +223,13 @@ pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value
             .header("Authorization", authorization(keys, &origin, &subject))
             .body(body);
         match request.send().await {
-            Ok(response) if response.status().is_success() => tracing::debug!("Notification handed to {origin}"),
+            Ok(response) if response.status().is_success() => {
+                tracing::debug!("Notification handed to {origin}");
+                tested.accepted += 1;
+            }
             Ok(response) if matches!(response.status().as_u16(), 404 | 410) => {
                 tracing::info!("A device's push subscription at {origin} is gone ({}): forgotten", response.status());
+                tested.gone += 1;
                 let _ = state
                     .accounts
                     .conn()
@@ -227,10 +237,25 @@ pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value
                     .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", [subscription.endpoint.as_str()])
                     .await;
             }
-            Ok(response) => tracing::warn!("A push service answered {} for a notification", response.status()),
-            Err(e) => tracing::warn!("Could not reach a push service: {e}"),
+            Ok(response) => {
+                let status = response.status();
+                // (Its reason, as Apple's and Mozilla's give it: `{"reason":"BadJwtToken"}`, or a line of text.)
+                let said = response.text().await.unwrap_or_default();
+                let reason = serde_json::from_str::<serde_json::Value>(&said)
+                    .ok()
+                    .and_then(|v| ["reason", "message", "error"].iter().find_map(|k| v.get(*k)?.as_str().map(str::to_owned)))
+                    .unwrap_or_else(|| said.chars().take(160).collect::<String>().trim().to_owned());
+                tracing::warn!("A push service ({origin}) answered {status} for a notification: {reason}");
+                let host = origin.trim_start_matches("https://");
+                tested.refused.push(format!("{host}: {} {reason}", status.as_u16()).trim().to_owned());
+            }
+            Err(e) => {
+                tracing::warn!("Could not reach a push service ({origin}): {e}");
+                tested.unreachable += 1;
+            }
         }
     }
+    tested
 }
 
 /// A key pair for one message (each message is encrypted with a key of its own).
@@ -427,20 +452,23 @@ pub async fn unsubscribe(
 }
 
 /// `POST /api/push/test`: a notification to every device of the signed-in person, to see that it arrives.
-pub async fn test(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<StatusCode> {
+pub async fn test(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<PushTested>> {
     if state.push.is_none() {
         return Err(ApiError::NotFound("Notifications are not available.".into()));
     }
     let language = Spoken::of(&state.accounts, me.id).await;
     let payload = json!({
-        "title": "Polybius",
+        "title": words("Test notification").render(&language),
         "body": words("Notifications work on this device.").render(&language),
         "tag": "test",
     });
-    let state = state.clone();
-    tokio::spawn(async move { send(&state, &[me.id], &payload).await });
-    Ok(StatusCode::ACCEPTED)
+    // A few seconds first: a system shows no banner for the app in front, so the person has time to leave it.
+    tokio::time::sleep(Duration::from_secs(TEST_DELAY_SECONDS)).await;
+    Ok(Json(send_counted(&state, &[me.id], &payload).await))
 }
+
+/// How long the test notification waits before it is sent.
+const TEST_DELAY_SECONDS: u64 = 5;
 
 #[cfg(test)]
 mod tests {

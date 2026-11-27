@@ -1039,12 +1039,26 @@ const imageOf = (n) => ({key: `i${n}`, name: `p${n}.png`, mime: "image/png", siz
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const keyOf = (key, mods = {}) => ({key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0, ...mods})
 
-await test("a picture in the text stands as a miniature, another file as a pill", () => {
-	const b = mountVoice(linux, "a @F b @F", [imageOf(1), {key: "d", name: "notes.pdf", mime: "application/pdf", size: 9, kind: "file"}])
-	const [picture, other] = b.editor.querySelectorAll(".pbx-chip")
+await test("a picture or a video stands as a miniature, sound as its player, any other file as a square of its kind", () => {
+	const files = [
+		imageOf(1),
+		{key: "d", name: "site.zip", mime: "application/octet-stream", size: 9, kind: "file"},
+		{key: "v", id: 5, name: "clip.mp4", mime: "video/mp4", size: 9, kind: "file", url: "/api/files/5"},
+		{key: "s", id: 6, name: "song.mp3", mime: "audio/mpeg", size: 9, kind: "file", url: "/api/files/6", audio_ms: 3_725_000},
+	]
+	const b = mountVoice(linux, "a @F b @F c @F d @F", files)
+	const [picture, archive, video, sound] = b.editor.querySelectorAll(".pbx-chip")
 	assert.ok(picture.classList.contains("pbx-shot"))
 	assert.equal(picture.querySelector("img").src, "blob:p1")
-	assert.ok(!other.classList.contains("pbx-shot"))
+	assert.ok(archive.classList.contains("pbx-tile") && !archive.classList.contains("pbx-shot"))
+	assert.equal(archive.querySelector(".pbx-tile-type").textContent, "ZIP")
+	assert.ok(video.classList.contains("pbx-shot") && video.classList.contains("pbx-video"))
+	assert.equal(video.querySelector("video").src, "/api/files/5#t=0.1")
+	assert.ok(sound.classList.contains("pbx-audio") && !sound.classList.contains("pbx-voice"))
+	assert.equal(sound.dataset.audio, "/api/files/6")
+	assert.equal(sound.querySelector('[data-part="total"]').textContent, "1:02:05", "no limit to its length")
+	assert.ok(sound.querySelector('[data-part="track"]') && sound.querySelector('[data-part="speed"]'))
+	assert.ok(!sound.querySelector('[data-part="text"]'), "no transcript")
 	b.box.destroy()
 })
 
@@ -1069,7 +1083,7 @@ await test("a Markdown document or a PDF, once uploaded, stands as a small page"
 		await sleep(0)
 		assert.equal(second.querySelector(".pbx-page-text").textContent, "# Plan\nFirst steps")
 		assert.deepEqual(fetched, ["/api/files/2/page"])
-		assert.ok(!third.classList.contains("pbx-page") && !third.classList.contains("pbx-shot"), "a pill while it uploads")
+		assert.ok(third.classList.contains("pbx-tile") && !third.classList.contains("pbx-page"), "a square while it uploads")
 		b.box.destroy()
 	} finally {
 		globalThis.fetch = kept
