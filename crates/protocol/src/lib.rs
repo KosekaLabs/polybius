@@ -2843,20 +2843,27 @@ pub struct UpdateNotice {
     pub words: Option<words::Words>,
 }
 
-/// The web client's previews (`GET /api/previews`): other versions of the interface, each built from a branch
-/// `design/<name>` of the source Polybius updates from and served beside the official one, for the team to try before
-/// one is adopted. Anyone may open one; those who may update build and remove them. `problem` says why the source's
-/// branches could not be read, if they could not (the previews built are listed all the same).
+/// A project's previews (`GET /api/previews` for Polybius's own interface, `GET /api/channels/{id}/previews` for a
+/// channel's): other versions of its web interface, each built from one of its branches (`design/<name>` unless its
+/// recipe says otherwise) and served beside what is official, to try before one is merged. Anyone who sees the project
+/// opens them; who may change it builds and removes them (`may_build`). `app`: opening one replaces Polybius's own
+/// interface on the device (the previews of the source Polybius updates from); else it opens on a page of its own.
+/// `recipe`: the project says how to build one (its `polybius.json`). `problem` says why its branches could not be
+/// read, if they could not (the previews built are listed all the same).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Previews {
     pub previews: Vec<Preview>,
     pub may_build: bool,
     pub problem: Option<String>,
+    #[serde(default)]
+    pub app: bool,
+    #[serde(default)]
+    pub recipe: bool,
 }
 
-/// One preview: its name (its branch's, `design/` taken off), its branch, what was built of it (if it was), the commit
-/// its branch is at in the source now (if the branch is still there), and whether it is being built or its last build
-/// failed.
+/// One preview: its name (its branch's, the recipe's prefix taken off), its branch, what was built of it (if it was),
+/// the commit its branch is at now (if the branch is still there), whether it is being built or its last build failed,
+/// and where it opens, once built.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preview {
     pub name: String,
@@ -2864,6 +2871,8 @@ pub struct Preview {
     pub built: Option<PreviewBuild>,
     pub tip: Option<String>,
     pub state: PreviewState,
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 /// A preview as it was built: from which commit, when, and by whom (a username).
