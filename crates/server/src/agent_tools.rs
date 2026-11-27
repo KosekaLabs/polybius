@@ -1093,7 +1093,7 @@ async fn archive(state: &AppState, caller: &Caller, args: &Value) -> Result<Valu
     let agent = as_now(state, &caller.agent).await?;
     let asker = as_now(state, &caller.asker).await?;
     if !crate::archiving::agent_may(state, agent.id).await {
-        return Err("The heads have not let you archive (Settings, Agents, your Rights): ask one of them.".into());
+        return Err("The heads have not let you archive (your settings, at the end of your profile: Rights): ask one of them.".into());
     }
     let Some(place) = args["channel"].as_str().map(str::trim).filter(|c| !c.is_empty()) else {
         return Err("Say whose repository (`channel`, `#name`).".into());

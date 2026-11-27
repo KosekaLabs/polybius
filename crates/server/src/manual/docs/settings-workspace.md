@@ -1,10 +1,10 @@
 # Workspace settings
 
-The workspace's own settings, for its heads: its name, icon and default branch, inviting people, how its channels' code is published, its agents and everything each may do, the suggestions' model, its people and their roles, and its archived channels. They open from the gear at the end of the workspace's pill, at the top of the sidebar, which only those who may change one of them (the heads) see. A channel's own settings are in that channel (see `repositories` and `conversations`); one's own are personal (`settings-personal`); the server's are in the Server view (`settings-server`).
+The workspace's own settings, for its heads: its name, icon and default branch, inviting people, how its channels' code is published, its people and agents (each one's own settings are in its profile), the suggestions' model, and its archived channels. They open from the gear at the end of the workspace's pill, at the top of the sidebar, which only those who may change one of them (the heads) see. A channel's own settings are in that channel (see `repositories` and `conversations`); one's own are personal (`settings-personal`); the server's are in the Server view (`settings-server`).
 
 ## Where they are
 
-The workspace's pill, at the top of the sidebar, holds its icon and name (to switch workspaces), search, and for a head a gear: it opens the workspace's settings in the stage, and closes them when pressed again. The cards, each shown only to whoever may change it: Workspace, Publishing, Agents, Suggestions, People, Archived channels.
+The workspace's pill, at the top of the sidebar, holds its icon and name (to switch workspaces), search, and for a head a gear: it opens the workspace's settings in the stage, and closes them when pressed again. The cards, each shown only to whoever may change it: Workspace, Publishing, Parties, Suggestions (once the server has a model provider), Archived channels.
 
 ## Workspace
 
@@ -24,13 +24,13 @@ Where the channels' code is published: a public repository on a git host, withou
 - **Workspace key**: one key for an account on the git host that may write to the workspace's repositories (Make the workspace's key, Copy, Make a new key: the account then needs the new key, and the old one stops working). Without it, each channel under the base is pushed with its own deploy key.
 - **Host key**: for a host other than GitHub, its line of `known_hosts`. The channels published under the base trust it.
 
-## Agents
+## Parties
 
-Only the heads see this, make agents, change each one's picture, name and setup, and stop its work. **Stop all agents** stops every agent's work, in every conversation.
+Everyone in the workspace, people first, then agents: each row shows the party's picture, name, role and handle, and a press opens its profile in the stage, on its settings, which are at the end of the profile for whoever may change them. For the heads, **Stop all agents** (when there are several) stops every agent's work, in every conversation, and **New agent** makes one: a Name and a Handle (how people mention it, `@handle`: lowercase letters, digits, dots, hyphens and underscores). It gets its own folders, memory, sessions and rights; sign it in to its own Claude account in its Setup once it is made.
 
-**New agent**: a Name and a Handle (how people mention it, `@handle`: lowercase letters, digits, dots, hyphens and underscores). It gets its own folders, memory, sessions and rights; sign it in to its own Claude account in its Setup once it is made.
+### An agent's settings
 
-Each agent then shows:
+Only the heads see them and change them, at the end of the agent's profile:
 
 - **Picture**, **Name**, **Bio** (shown on its profile, to everyone here; 300 characters, 5 lines) and **Handle** (changing it keeps its folders, memory and rights; the first agent's is set by the server's configuration).
 - **Work**: what it has under way, by conversation; **Stop** ends its turns and their subagents, in every conversation. Below it, its running sessions.
@@ -55,17 +55,9 @@ Each agent then shows:
   - **Approvals**: what it asks to do appears in the conversation, for anyone there (or a head) to approve; or only a head can approve it.
 - **Remove the agent** (not the first one): its messages stay; Erase its memory too, or keep it.
 
-## Suggestions
+### A person's settings
 
-Suggestions in the message box, written by a model as people write. It is no party: it shows nowhere and posts nothing.
-
-- **Suggest as people write**: on for the workspace. Grey words after the caret say how a message might go on: Tab or → takes them, a tap on a phone. Each person can turn them off for themselves (`settings-personal`).
-- **Provider** and **Model**: which of the server's model providers writes them, and its model (a small, quick model without thinking: it answers as each pause in typing comes). Add a model provider first (Server, Admin, Providers).
-- What is written in the box, the conversation's latest messages and the person's own recent ones are sent to it. A provider on the server (Ollama, llama.cpp) keeps every word on the server.
-
-## People
-
-Only the heads see this. People change their own name and picture. Each person of the workspace is listed with their channels.
+Only the heads see them, at the end of a person's profile. People change their own name and picture (`settings-personal`). They show the person's channels:
 
 - **Make head** / **Remove head**: a head runs the workspace (never the last one).
 - In each channel listed, a crown makes someone a lead of that channel, who runs it, or takes it back.
@@ -73,6 +65,14 @@ Only the heads see this. People change their own name and picture. Each person o
 - **Recovery link**: a link to make a new passkey, for someone who lost theirs. It works once, for a day. Send it to them only, through a way one trusts.
 
 Taking someone out of a channel is done in that channel's settings.
+
+## Suggestions
+
+Suggestions in the message box, written by a model as people write. It is no party: it shows nowhere and posts nothing.
+
+- **Suggest as people write**: on for the workspace. Grey words after the caret say how a message might go on: Tab or → takes them, a tap on a phone. Each person can turn them off for themselves (`settings-personal`).
+- **Provider** and **Model**: which of the server's model providers writes them, and its model (a small, quick model without thinking: it answers as each pause in typing comes). Add a model provider first (Server, Admin, Providers).
+- What is written in the box, the conversation's latest messages and the person's own recent ones are sent to it. A provider on the server (Ollama, llama.cpp) keeps every word on the server.
 
 ## Archived channels
 

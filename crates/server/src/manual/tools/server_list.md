@@ -1,4 +1,4 @@
-Use it to find your way around the server when an admin lets you read it (Settings → Agents, Read the server): where a service keeps its files, what a folder holds, how large something is, whether a file is there and when it changed. It shows only names, never contents.
+Use it to find your way around the server when an admin lets you read it (your settings, at the end of your profile: Read the server): where a service keeps its files, what a folder holds, how large something is, whether a file is there and when it changed. It shows only names, never contents.
 
 `path` is the folder's full path on the server, as the server sees it (`~` is the server's home, not yours); a file's path lists that file alone. It answers each entry with its kind (file, folder, link and where it leads, or other), size, the time it was changed (UTC), mode and owner: 2,000 entries at most.
 

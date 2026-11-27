@@ -12,7 +12,7 @@ While it works, it shows what it is doing beside its name (thinking, reading, ed
 
 An agent works contained on the server (bubblewrap): it sees its working folder (`/workspace`), with the workspace's `AGENTS.md` (the workspace's instructions for agents, read only: it proposes changes on a card), its own copy of each channel it reads (where it changes files, runs commands, builds and tests), beside each the channel's repository (read only) and data folder; its home (its sign-in, its files, its proposals, the files of the messages it reads); the shared build slot; the system's programs and toolchains read only; and what the admins let it reach (`server-access`). Nothing else of the server: never the database, the keys, the settings or the command line.
 
-Which channels it reads is the heads' choice (Workspace card): only those of the person asking (the heads' requests reach every channel), or every channel, whoever asks. Archived channels are read only by the agents the heads let (Agents card).
+Which channels it reads is the heads' choice (Workspace card): only those of the person asking (the heads' requests reach every channel), or every channel, whoever asks. Archived channels are read only by the agents the heads let (its settings, in its profile).
 
 Its instructions begin with its harness's own, then Polybius's manual (how its work runs and every tool, in detail, the same in every workspace and changed only by Polybius's updates), then the workspace's `AGENTS.md`, then its memory's core.
 

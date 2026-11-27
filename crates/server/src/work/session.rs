@@ -1944,7 +1944,7 @@ impl Task {
             format!(
                 "Your session before this one rolled over while background commands it started still ran. They were not \
                  stopped: they go on, and you are told as each ends (a watch for each, which `watches` lists). Don't start \
-                 them again (a head can stop one in Settings → Agents → What runs).\n{}",
+                 them again (a head can stop one in your settings, at the end of your profile: What runs).\n{}",
                 listed.join("\n")
             ),
         );
