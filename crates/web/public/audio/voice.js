@@ -11,12 +11,9 @@
 // Where the browser has no AudioWorklet, or cannot decode a file, an audio element plays it instead, behind the same
 // object (the browser's own rate, its pitch kept).
 //
-// window.polybiusVoice = {create, prepare}
-// Pauses the voice message playing (an audio file starting: one sound at a time).
-window.polybiusVoicePause = () => {
-	if (made && !made.paused) made.pause()
-}: `create()` makes the player (one per page), `prepare(url)` decodes a
-// file ahead.
+// window.polybiusVoice = {create, prepare}: `create()` makes the player (one per page), `prepare(url)` decodes a
+// file ahead. window.polybiusVoicePause() pauses the voice message playing (an audio file starting: one sound at a
+// time).
 
 // How much decoded sound is kept ahead, in samples (about six minutes at 48 kHz): the one playing is always kept.
 const KEPT_SAMPLES = 48000 * 60 * 6
@@ -384,3 +381,8 @@ function create() {
 }
 
 window.polybiusVoice = {create, prepare}
+
+// Pauses the voice message playing, if one is (an audio file starting: one sound at a time).
+window.polybiusVoicePause = () => {
+	if (made && !made.paused) made.pause()
+}
