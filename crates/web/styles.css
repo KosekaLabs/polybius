@@ -3175,14 +3175,21 @@
 		background-color: #fff;
 	}
 
+	/* A document's page, laid out as a page is (a page's width, its text and titles at their own sizes), then drawn
+	   small, as a whole: a miniature, its lines as on the page, never a few big words a line. */
 	.message-body .file-page-text,
 	.file-page-text {
+		--page-scale: 0.3;
 		display: block;
-		padding: 1.4em 1.6em;
+		width: calc(100% / var(--page-scale));
+		min-height: calc(100% / var(--page-scale));
+		padding: 1.75rem 2rem;
 		color: rgb(var(--text));
-		font-size: calc(var(--shot, 13em) * 0.034);
+		font-size: 0.875rem;
 		line-height: 1.5;
 		white-space: normal;
+		transform: scale(var(--page-scale));
+		transform-origin: top left;
 		pointer-events: none;
 		user-select: none;
 	}
@@ -3479,7 +3486,9 @@
 
 	.doc-page > .file-page-text {
 		position: absolute;
-		inset: 0;
+		top: 0;
+		left: 0;
+		height: calc(100% / var(--page-scale));
 		background-color: rgb(var(--bg));
 	}
 
@@ -3550,7 +3559,7 @@
 		content: attr(data-type);
 	}
 
-	/* A file's preview over its chip (under it, without room above): its name and size, then the picture or a card
+	/* A file's preview where it shows whole (over its chip, under it, beside it): its name and size, then the picture or a card
 	   with its icon and type. Shown by a tap, it is a button that opens the file. */
 	.file-preview {
 		position: fixed;
@@ -3570,6 +3579,25 @@
 
 	.file-preview[hidden] {
 		display: none;
+	}
+
+	/* Made shorter where the window has no room for it whole (`attachments::place_preview`): its picture, its page or
+	   its card shrinks, its name stays. */
+	:where(.file-preview > :not(.file-preview-name)) {
+		min-height: 0;
+	}
+
+	.file-preview > .file-preview-name {
+		flex-shrink: 0;
+	}
+
+	/* Beside its chip, it grows from that side. */
+	.file-preview[data-side="right"] {
+		transform-origin: left center;
+	}
+
+	.file-preview[data-side="left"] {
+		transform-origin: right center;
 	}
 
 	/* On a computer, a picture's preview is large: most of the window, as far as the picture goes. */
