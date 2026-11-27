@@ -107,6 +107,7 @@ fn folder_name_of(bytes: &[u8]) -> String {
 }
 
 /// Whether a folder's name is such an identifier.
+#[cfg(test)]
 pub fn is_folder_id(name: &str) -> bool {
     name.len() == FOLDER_LENGTH && name.bytes().all(|b| FOLDER_CHARS.contains(&b))
 }
