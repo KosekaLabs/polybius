@@ -41,7 +41,10 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Chat,
+    /// One's own settings (`settings.rs`, `Settings`).
     Settings,
+    /// The workspace's settings, its heads' (`settings.rs`, `WorkspaceSettings`).
+    WorkspaceSettings,
     /// The server: its resources live, and the admin's terminals (`server.rs`).
     Server,
     /// Searching the workspace (`search.rs`).

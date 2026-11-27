@@ -1199,6 +1199,38 @@
 		line-height: 1.45;
 	}
 
+	/* A setting reads in one order everywhere: what it is (its label), a line on what it does (its hint), then what
+	   changes it (a field, a choice, a button). Its hint is written after its control in the code; it shows before it.
+	   A problem with what was typed (a hint in the record colour) stays after the control, where the eye is. */
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > * {
+		order: 2;
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .label {
+		order: 0;
+		margin-bottom: var(--space-1-3);
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint:not(.text-record) {
+		order: 1;
+		margin-top: 0;
+		margin-bottom: var(--space);
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint.text-record {
+		order: 3;
+	}
+
+	/* (Its control keeps its own width: a choice or a button is not stretched across.) */
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > :is(.segmented, .btn, button) {
+		justify-self: start;
+	}
+
 	/* A choice among a few (ui.rs, `segmented`): its segments in a soft tray, all as wide as the widest (the track is a
 	   grid of equal columns, as wide as its widest content needs), and a pill of glass under them that slides to the one
 	   chosen (--at, of --n). Too wide for its place, the tray scrolls sideways rather than squeeze its words. */
@@ -1852,7 +1884,8 @@
 
 	/* Centred by the eye, not by the font's box: a word's lowercase letters (their x-height, the middle of a "c") on
 	   the tag's middle, and a number's digits (their cap height) on it. The line is trimmed to those letters (from the
-	   x-height, or the cap height, down to the baseline), and the tag's height shared equally above and below it. A
+	   x-height, or the cap height, down to the baseline), and the tag's height shared equally above and below it (the
+	   cap height for words that start with a capital, "This device": `.cap-tag`). A
 	   browser without the trim keeps the font's box centred (within half a pixel: Geist's box is centred on the
 	   capitals). */
 	@supports (text-box: trim-both ex alphabetic) {
@@ -1863,7 +1896,8 @@
 		}
 
 		.count-tag,
-		.device-tag {
+		.device-tag,
+		.cap-tag {
 			padding-block: calc((var(--tag-height) - 1cap) / 2);
 			text-box: trim-both cap alphabetic;
 		}
@@ -2315,7 +2349,7 @@
 		width: 75%;
 		height: 75%;
 		animation-name: ball-drift-a;
-		animation-duration: 9s;
+		animation-duration: 4.5s;
 	}
 
 	.ball > :nth-child(1)::before {
@@ -2328,7 +2362,7 @@
 		width: 75%;
 		height: 75%;
 		animation-name: ball-drift-b;
-		animation-duration: 11s;
+		animation-duration: 5.5s;
 	}
 
 	.ball > :nth-child(2)::before {
@@ -2341,7 +2375,7 @@
 		width: 55%;
 		height: 55%;
 		animation-name: ball-drift-c;
-		animation-duration: 13s;
+		animation-duration: 6.5s;
 	}
 
 	.ball > :nth-child(3)::before {
@@ -2351,7 +2385,7 @@
 	/* Each ball drifts out of step with its neighbours. */
 	.swatch:nth-child(2) > .ball > *,
 	:nth-child(2) > .swatch > .ball > * {
-		animation-delay: -4s;
+		animation-delay: -2s;
 	}
 
 	.swatch:nth-child(3) > .ball > *,
@@ -4264,6 +4298,13 @@
 	}
 
 	/* (Its words start where the options' icons do.) */
+	/* A line between groups of choices that need no heading (the languages: Automatic, English, the others). */
+	.menu-rule {
+		height: 1px;
+		margin: var(--space-1-3) var(--space-1-2);
+		background-color: rgb(var(--border));
+	}
+
 	.menu-heading {
 		padding: var(--space-1-2) var(--space) var(--space-1-3) var(--space-1-2);
 		color: rgb(var(--faint));
@@ -5887,28 +5928,39 @@
 		color: rgb(var(--record));
 	}
 
-	/* The server button, in one's own element, left of the gear (accented while its view shows). */
-	.server-button[aria-pressed="true"],
+	/* Search in the workspace's pill, accented while its view shows; for a head, left of the workspace's gear, the
+	 * pill's name keeping clear of both. */
 	.search-button[aria-pressed="true"] {
 		color: rgb(var(--accent));
 	}
 
-	.side-action.server-button {
+	.side-entry:has(> .workspace-gear) > .side-action.search-button {
 		right: calc(var(--side-axis) - 1.125rem + 2.25rem + var(--space-1-3));
 	}
 
-	.side-row.has-action.has-two {
+	.side-entry:has(> .workspace-gear) > .side-row.has-action {
 		padding-right: calc(4.5rem + var(--space-1-3) + var(--space));
 	}
 
 	@media (max-width: 767px) {
-		.side-action.server-button {
+		.side-entry:has(> .workspace-gear) > .side-action.search-button {
 			right: calc(var(--side-axis) - 1.375rem + 2.75rem);
 		}
 
-		.side-row.has-action.has-two {
+		.side-entry:has(> .workspace-gear) > .side-row.has-action {
 			padding-right: calc(5.5rem + var(--space-1-2));
 		}
+	}
+
+	/* The server's own pill, under the workspace's (an admin's): its icon in a soft circle, as a channel's, and the
+	 * update's quiet mark on it while one is out. */
+	.server-entry {
+		margin-top: var(--space-1-3);
+	}
+
+	.server-pill .dot.update-mark {
+		top: 0;
+		right: 0;
 	}
 
 	/* (The Server view's own "Reconnecting…" line, and a browser tab's.) */

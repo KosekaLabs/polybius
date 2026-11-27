@@ -133,27 +133,32 @@ pub fn open(store: Store) {
     }
 }
 
-/// The server button, in one's own element at the sidebar's foot, left of the gear: for whoever has the view.
-pub fn foot_button(store: Store) -> View {
+/// The server's own pill, under the workspace's at the top of the sidebar, for whoever has its view (an admin): its
+/// icon and name, a quiet mark while an update of Polybius is out (for those who may update), and the view it opens.
+pub fn side_pill(store: Store) -> View {
     let has = create_selector(move || has_view(store));
     let current = create_selector(move || store.screen.get() == Screen::Server);
     view! {
         (if has.get() {
             view! {
-                button(
-                    r#type="button",
-                    class="btn btn-icon side-action server-button",
-                    aria-label=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
-                    title=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
-                    aria-pressed=move || current.get().to_string(),
-                    on:click=move |_| open(store),
-                ) {
-                    (icon("server-minimalistic", "h-5 w-5"))
-                    (if store.update_available.get() {
-                        view! { span(class="dot update-mark", aria-hidden="true") }
-                    } else {
-                        view! {}
-                    })
+                div(class="side-entry server-entry") {
+                    button(
+                        r#type="button",
+                        class=move || if current.get() { "row-pill side-row server-pill active" } else { "row-pill side-row server-pill" },
+                        aria-current=move || if current.get() { "page" } else { "false" },
+                        aria-label=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
+                        on:click=move |_| open(store),
+                    ) {
+                        span(class="relative inline-flex flex-none") {
+                            span(class="channel-badge server-badge h-9 w-9") { (icon("server-minimalistic", "h-[18px] w-[18px]")) }
+                            (if store.update_available.get() {
+                                view! { span(class="dot update-mark", aria-hidden="true") }
+                            } else {
+                                view! {}
+                            })
+                        }
+                        span(class="min-w-0 flex-1 truncate") { (tr("Server")) }
+                    }
                 }
             }
         } else {

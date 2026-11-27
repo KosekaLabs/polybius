@@ -382,7 +382,13 @@ thread_local! {
 
 /// The record key's double tap starts a voice message: in the message box last written in, if it is open in the
 /// conversation shown (or its thread), else in the conversation's own message box, else in the last one written in.
+/// Only while a conversation shows: elsewhere (the settings, the server, search) it starts nothing, and says so (a
+/// recording under way is still put in its box from anywhere: `record_key.rs`).
 pub fn record_with_key(store: Store) {
+    if store.screen.get_untracked() != crate::store::Screen::Chat {
+        store.notice.set(Some(tr("Open a conversation or a channel to record a voice message.").into()));
+        return;
+    }
     let shown = store.current.get_untracked();
     let last = LAST_FOCUSED.get();
     let start = RECORDS.with(|r| {

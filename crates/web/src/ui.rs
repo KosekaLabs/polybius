@@ -53,8 +53,9 @@ pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
     }
 }
 
-/// The workspace's icon: the picture the admin set, else Polybius's own on a disc of glass. `size` gives its classes
-/// (`h-9 w-9`), `mark` the size of Polybius's own inside it.
+/// The workspace's icon: the picture a head set, else a workspace's own glyph (buildings) in a soft circle of the
+/// accent, as a channel's hash (never Polybius's mark: the workspace is its people's, not the app's). `size` gives its
+/// classes (`h-9 w-9`), `mark` the size of the glyph inside it.
 pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> View {
     let version = create_selector(move || store.space.with(|s| s.icon));
     view! {
@@ -63,11 +64,7 @@ pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> V
                 let src = crate::api::ws_path(&format!("/api/space/icon?v={version}"));
                 view! { img(class=format!("face-picture rounded-full {size}"), src=src, alt="", draggable="false") }
             }
-            None => view! {
-                span(class=format!("face-picture grid place-items-center rounded-full glass-chip {size}")) {
-                    img(src="/icons/mark.svg", alt="", class=format!("polybius-mark {mark}"))
-                }
-            },
+            None => channel_badge(Some("linear/buildings-2".into()), size, mark),
         })
     }
 }
