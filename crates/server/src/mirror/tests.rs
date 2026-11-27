@@ -708,7 +708,7 @@ async fn a_base_is_checked_as_a_repository_s_address_is() {
     assert_eq!(base_of(&state).await, "git@example.com:acme/");
     assert_eq!(crate::db::setting(&state.db, "mirror_base").await.unwrap().as_deref(), Some("git@example.com:acme/"));
     // From the command line, the same: said, set, and none.
-    assert!(base_words(&state, None).await.unwrap().contains("git@example.com:acme/<its name>.git"));
+    assert!(base_words(&state, None).await.unwrap().contains("git@example.com:acme/<its repository's name>.git"));
     assert!(base_words(&state, Some("https://example.com/acme/")).await.is_err());
     assert_eq!(
         base_words(&state, Some("ssh://git@example.com/acme/")).await.unwrap(),

@@ -1105,7 +1105,8 @@ mod tests {
         for i in (100..15_900).step_by(50) {
             assert!((part[i] - whole[16_000 + i]).abs() < 1e-3, "{i}: {} against {}", part[i], whole[16_000 + i]);
         }
-        assert_eq!(decode(&path, 2.5, None).unwrap().len(), 8_000);
+        // (To its end: half a second, give or take the resampler's last sample.)
+        assert!((7_999..=8_001).contains(&decode(&path, 2.5, None).unwrap().len()));
         std::fs::remove_dir_all(&dir).ok();
     }
 
