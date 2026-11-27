@@ -1263,7 +1263,8 @@ mod tests {
 
         // A folder archived: copied whole, with what it was beside it, then gone from the branch, the rest kept.
         let kept = archive_path(&state, &general, &repo, "drafts/", bo, None).await.unwrap();
-        assert!(kept.starts_with(chosen.join(state.layout.workspace()).join("general")), "{}", kept.display());
+        let place = chosen.join(state.layout.workspace()).join(crate::layout::channel_folder(general.id));
+        assert!(kept.starts_with(&place), "{}", kept.display());
         assert_eq!(std::fs::read_to_string(kept.join("drafts/a.txt")).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(kept.join("drafts/deep/b.txt")).unwrap(), "b");
         let about: serde_json::Value =

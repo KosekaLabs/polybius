@@ -3,7 +3,8 @@
 //! in the settings or with `polybius archive folder DIR` (else `POLYBIUS_ARCHIVE`), checked as the backups' is
 //! (`kept_folder`). Archiving a path (`folders::archive_entry`, the Repo pane's ⋯ → Archive; an agent's `archive` tool,
 //! when the heads let it) copies it as the main branch holds it into
-//! `<archive>/<workspace>/<channel>/<moment>/<path>`, with `<moment>.json` beside it saying what it was and who archived
+//! `<archive>/<workspace>/<channel>/<moment>/<path>` (the workspace and the channel by their folders' identifiers, which
+//! never change: see `layout`), with `<moment>.json` beside it saying what it was, from which channel, and who archived
 //! it, then removes it from the repository in a commit (its history keeps it too). Nothing is ever taken out of the
 //! archive by Polybius: it is the admins' to keep, look into or clear.
 
@@ -155,7 +156,7 @@ pub async fn copy(state: &AppState, channel: &Channel, repo: &FsPath, tip: &str,
             "There is no archive yet: an admin chooses its folder in the settings (Server, Archive).".into(),
         ));
     };
-    let place = archive.join(state.layout.workspace()).join(&channel.name);
+    let place = archive.join(state.layout.workspace()).join(crate::layout::channel_folder(channel.id));
     tokio::fs::create_dir_all(&place).await.map_err(|e| failed("make a channel's folder in the archive", &e))?;
     let now = crate::db::now();
     let mut moment = crate::backups::stamp(now);

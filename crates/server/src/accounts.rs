@@ -341,17 +341,17 @@ pub fn role_of(id: &str) -> Role {
 }
 
 /// Makes the workspace laid out as `layout`, its database `db`, the first of an installation that has none yet: its
-/// slug its folder's name, its name the workspace's own, its ids from 0.
+/// name the workspace's own, its slug its name's, its folder the layout's, its ids from 0.
 async fn first_workspace(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<()> {
-    let slug = layout.workspace();
     let name = crate::space::space(db).await?.name;
+    let slug = crate::workspaces::slug_of(&name);
     accounts
         .conn()
         .await
         .execute(
             "INSERT INTO workspaces (id, slug, name, folder, id_base, created_by, created_at)
-             VALUES (1, ?1, ?2, ?1, 0, NULL, ?3)",
-            (slug, name.as_str(), now()),
+             VALUES (1, ?1, ?2, ?3, 0, NULL, ?4)",
+            (slug.as_str(), name.as_str(), layout.workspace(), now()),
         )
         .await?;
     tracing::info!("The workspace {slug} is the installation's first.");
@@ -849,13 +849,14 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let layout = Layout::new(folder.join(".polybius"), &folder, "atlas", "claude");
         let state = crate::open_workspace(layout.clone()).await.unwrap();
-        // Named from its folder, its name the workspace's own, its ids from 0.
+        // Its name the workspace's own, its slug its name's, its folder the layout's, its ids from 0.
         let name = crate::space::space(&state.db).await.unwrap().name;
+        let slug = crate::workspaces::slug_of(&name);
         assert_eq!(
             workspaces(&state.accounts).await.unwrap(),
-            [WorkspaceRow { id: 1, slug: "atlas".into(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
+            [WorkspaceRow { id: 1, slug: slug.clone(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
         );
-        assert_eq!((state.workspace.id, state.workspace.slug(), state.workspace.id_base), (1, "atlas".to_owned(), 0));
+        assert_eq!((state.workspace.id, state.workspace.slug(), state.workspace.id_base), (1, slug, 0));
         // A second start makes none again.
         drop(state);
         let state = crate::open_workspace(layout).await.unwrap();

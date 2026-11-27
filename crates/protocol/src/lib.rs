@@ -1283,10 +1283,17 @@ impl Channel {
 /// The longest display name of a channel, in characters.
 pub const MAX_CHANNEL_NAME: usize = 64;
 
-/// A channel's display name as it is kept, or what is wrong with it, in words: trimmed at both ends, 1 to 64
+/// A name as it is kept (a channel's, a workspace's): its spaces, tabs and line breaks taken off at both ends, and each
+/// run of them inside made one space (`  Web   site ` is `Web site`).
+pub fn tidy_name(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A channel's display name as it is kept, or what is wrong with it, in words: tidied (`tidy_name`), 1 to 64
 /// characters, only letters and digits (of any script), spaces, `-`, `_` and `.`, and a letter or a digit at each end.
 pub fn channel_display_name(raw: &str) -> Result<String, &'static str> {
-    let name = raw.trim();
+    let name = tidy_name(raw);
+    let name = name.as_str();
     if name.is_empty() {
         return Err("A channel needs a name.");
     }

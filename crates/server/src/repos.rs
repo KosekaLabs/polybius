@@ -238,12 +238,12 @@ impl Git {
     /// Where the channel's hosted repository is (or would be).
     pub fn path_of(&self, channel_id: Id) -> PathBuf {
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        paths.get(&channel_id).cloned().unwrap_or_else(|| self.layout.repository(channel_id, ""))
+        paths.get(&channel_id).cloned().unwrap_or_else(|| self.layout.repository(channel_id))
     }
 
-    /// Notes where the repository of the channel `id`, whose slug is `slug`, is (see `Layout::repository`).
-    pub fn place(&self, id: Id, slug: &str) {
-        let path = self.layout.repository(id, slug);
+    /// Notes where the repository of the channel `id` is (see `Layout::repository`).
+    pub fn place(&self, id: Id) {
+        let path = self.layout.repository(id);
         self.paths.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, path);
     }
 
@@ -1135,7 +1135,7 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
             }
         }
     }
-    state.git.place(id, &channel.name);
+    state.git.place(id);
     let path = state.git.path_of(id);
     if !path.exists() {
         let branch = default_branch(&state.db).await;
@@ -1175,9 +1175,9 @@ async fn only_seeded(git: &Git, repo: &FsPath, commit: &str) -> bool {
 /// Notes where every channel's repository is (see `Git::place`), as the workspace opens, before anything looks for one.
 pub async fn place_all(db: &crate::db::Db, git: &Git) -> ApiResult<()> {
     let conn = db.conn().await;
-    let mut rows = conn.query("SELECT id, name FROM channels", ()).await?;
+    let mut rows = conn.query("SELECT id FROM channels", ()).await?;
     while let Some(row) = rows.next().await? {
-        git.place(row.get(0)?, &row.get::<String>(1)?);
+        git.place(row.get(0)?);
     }
     Ok(())
 }

@@ -279,27 +279,34 @@ pub async fn start(state: &AppState) {
 /// in the accounts, its own range of ids, its folder in `workspaces/`, its name, and `by` (if anyone: the command line
 /// makes it with no one) its first head. It is served at once, its loops started. Answers its state.
 pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::User>, name: &str) -> ApiResult<AppState> {
-    let name = name.trim();
+    let name = polybius_protocol::tidy_name(name);
+    let name = name.as_str();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest("A workspace's name is 1 to 64 characters.".into()));
     }
     let first = install.first().ok_or(ApiError::Internal)?;
-    // Its slug, from its name; its folder, named as its slug is at first (and kept as it is when it is renamed).
+    // Its slug, from its name; its folder, an identifier drawn now that never changes (see `layout`).
     let workspaces = first.layout.data().join("workspaces");
     let rows = accounts::workspaces(&install.accounts).await?;
-    let slug = free_slug(&rows, name, None, |slug| crate::layout::empty_or_absent(&workspaces.join(slug)))?;
+    let slug = free_slug(&rows, name, None)?;
+    let folder = loop {
+        let folder = crate::layout::random_folder();
+        if !rows.iter().any(|w| w.folder == folder) && crate::layout::empty_or_absent(&workspaces.join(&folder)) {
+            break folder;
+        }
+    };
     // Its row: its number, then its ids' range from it.
     let row = {
         let conn = install.accounts.conn().await;
         conn.execute(
-            "INSERT INTO workspaces (slug, name, folder, id_base, created_by, created_at) VALUES (?1, ?2, ?1, 0, ?3, ?4)",
-            (slug.as_str(), name, by.map(|u| u.id), crate::db::now()),
+            "INSERT INTO workspaces (slug, name, folder, id_base, created_by, created_at) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            (slug.as_str(), name, folder.as_str(), by.map(|u| u.id), crate::db::now()),
         )
         .await?;
         let id = conn.last_insert_rowid();
         let id_base = (id - 1).saturating_mul(accounts::ID_SPAN);
         conn.execute("UPDATE workspaces SET id_base = ?1 WHERE id = ?2", (id_base, id)).await?;
-        WorkspaceRow { id, slug: slug.clone(), name: name.to_owned(), folder: slug.clone(), id_base, archived_at: None }
+        WorkspaceRow { id, slug: slug.clone(), name: name.to_owned(), folder, id_base, archived_at: None }
     };
     if let Some(by) = by {
         accounts::join(&install.accounts, row.id, by.id, polybius_protocol::Role::Head).await?;
@@ -371,12 +378,10 @@ pub fn slug_of(name: &str) -> String {
 }
 
 /// A workspace's slug, from its name: the one it makes, else with a number after it, when another workspace (but
-/// `except`, the one renamed) goes by it or has it as its folder, or when `free` says it may not be taken.
-fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>, free: impl Fn(&str) -> bool) -> ApiResult<String> {
+/// `except`, the one renamed) goes by it.
+fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>) -> ApiResult<String> {
     let slug = slug_of(name);
-    let taken = |candidate: &str| {
-        rows.iter().any(|w| Some(w.id) != except && (w.slug == candidate || w.folder == candidate)) || !free(candidate)
-    };
+    let taken = |candidate: &str| rows.iter().any(|w| Some(w.id) != except && w.slug == candidate);
     for n in 1..1000 {
         let candidate = if n == 1 {
             slug.clone()
@@ -392,14 +397,14 @@ fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>, free: impl F
 }
 
 /// The workspace `state` was given the name `name`: its slug follows (its addresses, `/api/w/<slug>/` and `?w=<slug>`;
-/// its folder keeps its name), and so do the addresses of its documents written out in every workspace's messages,
+/// its folder, named by an identifier, never moves), and so do the addresses of its documents written out in every workspace's messages,
 /// message boxes and agents' memories (`?w=<slug>&…`); its people's apps are told, and go by the new one. Answers its
 /// new slug, if it changed.
 pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<String>> {
     let install = &state.install;
     let rows = accounts::workspaces(&install.accounts).await?;
     let from = state.workspace.slug();
-    let to = free_slug(&rows, name, Some(state.workspace.id), |_| true)?;
+    let to = free_slug(&rows, name, Some(state.workspace.id))?;
     install
         .accounts
         .conn()
@@ -606,6 +611,10 @@ pub(crate) mod tests {
         let root = std::env::temp_dir().join(format!("polybius-two-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let layout = crate::layout::Layout::new(root.join("home"), root.join("data"), "first", "claude");
+        // (Named First, its slug `first`, before the installation takes it in.)
+        let (layout, db) = crate::open_database(layout).await.unwrap();
+        crate::db::set_setting(&db, "space_name", Some("First")).await.unwrap();
+        drop(db);
         let first = crate::open_workspace(layout).await.unwrap();
         let install = first.install.clone();
         first
@@ -712,7 +721,10 @@ pub(crate) mod tests {
             [("first", 0), ("second", accounts::ID_SPAN)]
         );
         assert!(two.lab > accounts::ID_SPAN && two.file > accounts::ID_SPAN);
-        assert_eq!(two.second.layout.root(), two.root.join("data/workspaces/second"));
+        // (Its folder named by an identifier, drawn as it was made.)
+        let folder = two.second.layout.workspace().to_owned();
+        assert!(crate::layout::is_folder_id(&folder) && rows[1].folder == folder);
+        assert_eq!(two.second.layout.root(), two.root.join("data/workspaces").join(&folder));
         assert!(two.second.layout.database().is_file());
         assert_eq!(crate::space::space(&two.second.db).await.unwrap().name, "Second");
         // Ada heads both; Bo is in the first only, Cy in the second only.
@@ -735,7 +747,7 @@ pub(crate) mod tests {
         let entries = entries_for(&two.install, two.ada.id).await.unwrap();
         assert_eq!(
             entries.iter().map(|e| (e.slug.as_str(), e.name.as_str(), e.unread)).collect::<Vec<_>>(),
-            [("first", "Polybius", false), ("second", "Second", true)]
+            [("first", "First", false), ("second", "Second", true)]
         );
         // A slug is one workspace's: another called the same takes a number after it.
         let again = create(&two.install, Some(&ada), "Second").await.unwrap();

@@ -1,17 +1,16 @@
 //! A channel's slug follows its name: renamed, a channel takes the slug its new name makes (`Website` makes `website`;
-//! a number after it when another channel has it), and everything that goes by it follows, so that no one is left with a
-//! name that no longer says what the channel is:
+//! a number after it when another channel has it), and everything that names it by its slug follows, so that no one is
+//! left with a name that no longer says what the channel is:
 //!
-//! - its folder (`channels/<slug>/`: its repository, its data folder and its log, the agents' copies), moved whole, and
-//!   where git finds its repository;
-//! - its folder in the archive, and the update source when it is in its folder;
 //! - the links to its documents (`[[#slug/path]]`, and their addresses written out, `?c=slug&…`) in every message and
 //!   message box of the workspace, and in every channel's notes (a commit in each repository that has one, by whoever
 //!   renamed it);
-//! - the agents' memories and the workspace's instructions for agents, which name it (`#slug`) as the agents address it.
+//! - the agents' memories and the workspace's instructions for agents, which name it (`#slug`) as the agents address it;
+//! - its repository's name.
 //!
-//! The agents' sessions under way keep it under its former name in their containers until they end: the next ones have
-//! it under the new.
+//! Nothing on disk moves: its folder is named by an identifier that never changes (`layout::channel_folder`). The agents'
+//! sessions under way keep their copy of it under its former slug in their containers until they end: the next ones
+//! have it under the new.
 
 use std::path::PathBuf;
 
@@ -123,48 +122,10 @@ pub async fn follow(state: &AppState, before: &Channel, name: &str, who: &User) 
     let from = before.name.clone();
     let mut after = before.clone();
     after.name = to.clone();
-    // Nothing is pushed to its repository while it moves.
-    let lock = state.git.push_lock(before.id);
-    let _pushes = lock.lock().await;
-    let (old_folder, new_folder) = (state.layout.channel(before), state.layout.channel(&after));
-    let moved_folder = match (&old_folder, &new_folder) {
-        (Some(old), Some(new)) if old != new && std::fs::symlink_metadata(old).is_ok() => {
-            if std::fs::symlink_metadata(new).is_ok() {
-                tracing::error!("Could not rename #{from} to #{to}: {} is there already", new.display());
-                return Err(crate::error::ApiError::Conflict(
-                    polybius_protocol::words::words("The folder of a channel called {slug} is still there.").with("slug", &to),
-                ));
-            }
-            let real_old = std::fs::canonicalize(old).unwrap_or_else(|_| old.clone());
-            tokio::fs::rename(old, new).await.map_err(|e| {
-                tracing::error!("Could not move {} to {}: {e}", old.display(), new.display());
-                crate::error::ApiError::Internal
-            })?;
-            Some((old.clone(), real_old, new.clone()))
-        }
-        _ => None,
-    };
-    let kept = state.db.conn().await.execute("UPDATE channels SET name = ?1 WHERE id = ?2", (to.as_str(), before.id)).await;
-    if let Err(e) = kept {
-        if let Some((old, _, new)) = &moved_folder {
-            let _ = tokio::fs::rename(new, old).await;
-        }
-        return Err(e.into());
-    }
-    state.git.place(before.id, &to);
+    state.db.conn().await.execute("UPDATE channels SET name = ?1 WHERE id = ?2", (to.as_str(), before.id)).await?;
     crate::repos::rename_repository(state, &after).await;
     tracing::info!("#{from} is #{to} now");
     let mut moved = Moved::default();
-    if let Some((old, real_old, new)) = &moved_folder {
-        for from_path in [old, real_old] {
-            match crate::updates::source_moved(state, from_path, new).await {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(e) => tracing::error!("Could not move the update source with #{to}'s folder: {e:?}"),
-            }
-        }
-    }
-    archive_follows(state, &from, &to).await;
     let workspace = state.workspace.slug();
     let rename = Rename { from: &from, to: &to, workspace: &workspace };
     moved.messages = relink_messages(state, &rename).await;
@@ -172,19 +133,6 @@ pub async fn follow(state: &AppState, before: &Channel, name: &str, who: &User) 
     rename_in_instructions(state, &rename);
     moved.repositories = relink_notes(state, &rename, who).await;
     Ok(Some((to, moved)))
-}
-
-/// The channel's folder in the archive follows its name, when it has one and no folder has the new name yet.
-async fn archive_follows(state: &AppState, from: &str, to: &str) {
-    let Ok(Some(archive)) = crate::archiving::folder(state).await else { return };
-    let place = archive.join(state.layout.workspace());
-    let (old, new) = (place.join(from), place.join(to));
-    if old.is_dir() && std::fs::symlink_metadata(&new).is_err() {
-        match tokio::fs::rename(&old, &new).await {
-            Ok(()) => tracing::info!("The archive's {} is {} now", old.display(), new.display()),
-            Err(e) => tracing::error!("Could not move {} to {} in the archive: {e}", old.display(), new.display()),
-        }
-    }
 }
 
 /// In every workspace, the messages and message boxes linking to the channel's documents follow its new slug (each

@@ -42,6 +42,7 @@ mod files;
 mod folders;
 mod gateway;
 mod harness;
+mod id_folders;
 mod inbox;
 mod instructions;
 #[cfg(test)]
@@ -582,6 +583,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     let _lock = lock_workspace(&layout)?;
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
     deploy::recover(&layout);
+    // (A server's folders named by slugs move to their identifiers, once, before any workspace opens.)
+    let layout = id_folders::migrate(layout).await.context("Could not move the folders to their identifiers.")?;
     // The installation's first workspace (the one its accounts adopted), then every other it has.
     let state = open_workspace(layout.clone()).await?;
     let install = state.install.clone();

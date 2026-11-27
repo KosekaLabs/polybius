@@ -556,8 +556,8 @@ pub async fn edit_channel(
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
         if let Some((slug, moved)) = renamed {
             let text = format!(
-                "Renamed #{} to #{slug} ({}): its folder, its repository and its data folder moved with it; the links to \
-                 its documents followed in {} messages, {} repositories' notes and {} agents' memories.",
+                "Renamed #{} to #{slug} ({}): the links to its documents followed in {} messages, {} repositories' notes \
+                 and {} agents' memories.",
                 before.name,
                 channel.shown_name(),
                 moved.messages,
@@ -1434,7 +1434,10 @@ mod tests {
             ("日本 チーム", "日本 チーム"),
             ("a", "a"),
             ("7", "7"),
-            ("a  b", "a  b"),
+            ("a  b", "a b"),
+            ("\tWeb \t  site\n", "Web site"),
+            ("tab\there", "tab here"),
+            ("line\nbreak", "line break"),
         ] {
             assert_eq!(clean_channel_name(given).unwrap(), kept, "{given}");
         }
@@ -1449,8 +1452,6 @@ mod tests {
             "a/b",
             "a#b",
             "hey!",
-            "tab\there",
-            "line\nbreak",
             "emoji 🙂",
             &"a".repeat(65),
         ] {
@@ -1508,10 +1509,10 @@ mod tests {
         let renamed =
             edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("Site"))).await.unwrap().0;
         assert_eq!((renamed.name.as_str(), renamed.display_name.as_str()), ("site", "Site"));
-        let new_folder = state.layout.channel(&renamed).unwrap();
-        assert!(!old_folder.exists() && new_folder.ends_with("channels/site"));
-        assert_eq!(std::fs::read_to_string(new_folder.join("data/run.log")).unwrap(), "kept");
-        assert_eq!(state.git.path_of(first.id), new_folder.join("repository.git"));
+        // (Its folder, named by its identifier, never moves.)
+        assert_eq!(state.layout.channel(&renamed).unwrap(), old_folder);
+        assert_eq!(std::fs::read_to_string(old_folder.join("data/run.log")).unwrap(), "kept");
+        assert_eq!(state.git.path_of(first.id), old_folder.join("repository.git"));
         assert!(state.git.refs(&state.git.path_of(first.id)).await.is_ok());
         let linked = message_by_id(&state.db, linking.id).await.unwrap().unwrap();
         assert_eq!(
@@ -1536,7 +1537,7 @@ mod tests {
         let again =
             edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("site"))).await.unwrap().0;
         assert_eq!((again.name.as_str(), again.display_name.as_str()), ("site", "site"));
-        assert!(new_folder.join("data/run.log").exists());
+        assert!(old_folder.join("data/run.log").exists());
         // A name it may not have changes nothing.
         let refused = edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("-Site"))).await;
         assert!(matches!(refused, Err(ApiError::BadRequest(_))));

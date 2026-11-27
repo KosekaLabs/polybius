@@ -1105,15 +1105,15 @@ mod tests {
         let (state, root) = new_workspace("mirror").await;
         let layout = state.layout.clone();
         let w = layout.root().to_owned();
-        std::fs::create_dir_all(w.join("channels/general/data/runs")).unwrap();
-        std::fs::write(w.join("channels/general/data/runs/loss.log"), b"0.5").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/data/runs", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1))), b"0.5").unwrap();
         // A build cache in the data folder, marked as Cargo marks its `target`.
-        let cache = w.join("channels/general/data/builds/dev/target");
+        let cache = w.join(format!("channels/{}/data/builds/dev/target", crate::layout::channel_folder(1)));
         std::fs::create_dir_all(cache.join("debug")).unwrap();
         std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55").unwrap();
         std::fs::write(cache.join("debug/engine"), b"binary").unwrap();
-        std::fs::create_dir_all(w.join("channels/general/copies/claude")).unwrap();
-        std::fs::write(w.join("channels/general/copies/claude/work.rs"), b"wip").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/copies/claude", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1))), b"wip").unwrap();
         std::fs::write(layout.instructions(), b"# Rules").unwrap();
         std::fs::write(layout.environment(), b"POLYBIUS_TERMINAL=1\n").unwrap();
         let home = layout.agent_home();
@@ -1130,10 +1130,10 @@ mod tests {
         let chosen = root.join("backups/polybius");
         let place = chosen.clone();
         let earlier = place.join("2026-11-01-000000");
-        let earlier_log = earlier.join("polybius/workspaces/atlas/channels/general/data/runs/loss.log");
+        let earlier_log = earlier.join("polybius/workspaces/atlas").join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1)));
         std::fs::create_dir_all(earlier_log.parent().unwrap()).unwrap();
         std::fs::write(earlier.join("backup.json"), br#"{"made_at":0,"version":"0","size":0}"#).unwrap();
-        let log = w.join("channels/general/data/runs/loss.log");
+        let log = w.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1)));
         std::fs::copy(&log, &earlier_log).unwrap();
         let modified = std::fs::metadata(&log).unwrap().modified().unwrap();
         std::fs::File::open(&earlier_log).unwrap().set_modified(modified).unwrap();
@@ -1148,19 +1148,19 @@ mod tests {
             backup.join("polybius/layout.json"),
             ws.join("workspace.db"),
             ws.join("AGENTS.md"),
-            ws.join("channels/general/repository.git/HEAD"),
-            ws.join("channels/team/repository.git/HEAD"),
-            ws.join("channels/general/data/runs/loss.log"),
+            ws.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(1))),
+            ws.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(3))),
+            ws.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1))),
             ws.join("agents/claude/home/.claude/CLAUDE.md"),
             ws.join("agents/claude/home/tmp/notes.md"),
         ] {
             assert!(present.is_file(), "{} is in the backup", present.display());
         }
         for absent in [
-            ws.join("channels/general/copies"),
+            ws.join(format!("channels/{}/copies", crate::layout::channel_folder(1))),
             ws.join("agents/claude/home/.cache"),
             ws.join("agents/claude/home/tmp/wt/target"),
-            ws.join("channels/general/data/builds/dev/target"),
+            ws.join(format!("channels/{}/data/builds/dev/target", crate::layout::channel_folder(1))),
             ws.join("agents/claude/sessions"),
         ] {
             assert!(std::fs::symlink_metadata(&absent).is_err(), "{} is not in the backup", absent.display());
@@ -1168,7 +1168,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let inode = |path: &FsPath| std::fs::metadata(path).unwrap().ino();
         assert_eq!(
-            inode(&ws.join("channels/general/data/runs/loss.log")),
+            inode(&ws.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1)))),
             inode(&earlier_log),
             "linked to the earlier backup's"
         );
@@ -1185,8 +1185,8 @@ mod tests {
         }
         std::fs::remove_dir_all(from.git.path_of(3)).unwrap();
         let w = from.layout.root().to_owned();
-        std::fs::create_dir_all(w.join("channels/general/data")).unwrap();
-        std::fs::write(w.join("channels/general/data/model.bin"), b"weights").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/data", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1))), b"weights").unwrap();
         std::fs::create_dir_all(from.layout.signing_keys()).unwrap();
         std::fs::write(from.layout.signing_keys().join("1"), b"key").unwrap();
         let place = from_root.join("backups/polybius");
@@ -1198,19 +1198,19 @@ mod tests {
         let (state, root) = new_workspace("restore-into").await;
         let layout = state.layout.clone();
         let w = layout.root().to_owned();
-        std::fs::create_dir_all(w.join("channels/general/copies/claude")).unwrap();
-        std::fs::write(w.join("channels/general/copies/claude/work.rs"), b"wip").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/copies/claude", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1))), b"wip").unwrap();
         assert_ne!(std::fs::read(layout.push_key()).unwrap(), push);
         drop(state);
         let aside = restore(&layout, &place.join(&backup.name)).await.unwrap();
-        assert_eq!(std::fs::read(w.join("channels/general/repository.git/HEAD")).unwrap(), b"backed up 1");
-        assert_eq!(std::fs::read(w.join("channels/design/repository.git/HEAD")).unwrap(), b"backed up 2");
-        assert!(!w.join("channels/team/repository.git").exists(), "not in the backup: set aside");
-        assert!(aside.join("channels/team/repository.git/HEAD").is_file());
-        assert_eq!(std::fs::read(w.join("channels/general/data/model.bin")).unwrap(), b"weights");
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(1)))).unwrap(), b"backed up 1");
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(2)))).unwrap(), b"backed up 2");
+        assert!(!w.join(format!("channels/{}/repository.git", crate::layout::channel_folder(3))).exists(), "not in the backup: set aside");
+        assert!(aside.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(3))).is_file());
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1)))).unwrap(), b"weights");
         assert_eq!(std::fs::read(layout.push_key()).unwrap(), push);
         assert_eq!(std::fs::read(layout.signing_keys().join("1")).unwrap(), b"key");
-        assert_eq!(std::fs::read(w.join("channels/general/copies/claude/work.rs")).unwrap(), b"wip", "the copies stay");
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1)))).unwrap(), b"wip", "the copies stay");
         assert!(layout.database().is_file() && layout.accounts().is_file());
         // The workspace opens again on what came back.
         let state = crate::open_workspace(layout).await.unwrap();

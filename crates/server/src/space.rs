@@ -23,13 +23,13 @@ const ICON_SETTING: &str = "space_icon";
 /// The workspace's name until an admin sets one, unless `POLYBIUS_WORKSPACE_NAME` says otherwise.
 const DEFAULT_NAME: &str = "Polybius";
 
-/// A name: trimmed, 1 to `max` characters, no control characters.
+/// A name: tidied (`tidy_name`), 1 to `max` characters, no control characters.
 fn clean_name(raw: &str, max: usize, what: polybius_protocol::words::Words) -> ApiResult<String> {
-    let name = raw.trim();
+    let name = polybius_protocol::tidy_name(raw);
     if name.is_empty() || name.chars().count() > max || name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest(words("{what} is 1 to {max} characters.").with("what", what).with("max", max)));
     }
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 /// The workspace as it is now.
