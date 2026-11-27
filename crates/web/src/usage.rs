@@ -2,9 +2,11 @@
 //! week's figures, a bar a day for the tokens it read (the part read from the model's cache a lighter step of it), and
 //! the places (conversations, threads) that took the most. Each turn reads the agent's whole context again, most of it
 //! from the cache, so a long session takes more at every turn: this shows which agent takes what, on which days, where,
-//! and how much its subagents take. Read once as the settings open.
+//! and how much its subagents take. Read once as the settings open. Above them, for an agent working through Claude
+//! Code, the usage limits of the Claude account it is signed in with: the 5-hour window and the week's, each with the
+//! share used and when it starts again.
 
-use polybius_protocol::{AgentUsage, Id, UsageDay, UsagePlace};
+use polybius_protocol::{AgentLimits, AgentUsage, Id, UsageDay, UsageLimit, UsagePlace};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -36,7 +38,64 @@ pub fn section(store: Store, agent: Id) -> View {
         }
         Some(usage) => usage_view(&usage, today()),
     };
-    view! { div(class="agent-usage") { (shown) } }
+    view! { div(class="agent-usage space-y-2") { (limits_section(agent)) (shown) } }
+}
+
+/// The usage limits of the agent's Claude account, as Claude Code reports them: nothing for an agent that does not
+/// work through Claude Code (the server refuses), what Claude Code said instead when it reports none.
+fn limits_section(agent: Id) -> View {
+    let limits = create_signal(None::<Result<AgentLimits, ()>>);
+    spawn_local(async move {
+        let got = api::get::<AgentLimits>(&format!("/api/agents/{agent}/limits")).await;
+        if limits.is_alive() {
+            limits.set(Some(got.map_err(|_| ())));
+        }
+    });
+    let shown = move || match limits.get_clone() {
+        None => view! { p(class="hint mt-0") { (tr("Asking Claude Code for its account's limits…")) } },
+        Some(Err(())) => view! {},
+        Some(Ok(found)) if found.limits.is_empty() => {
+            let said = found.problem.unwrap_or_default();
+            view! {
+                p(class="hint mt-0") {
+                    (tr("Claude Code reports no usage limits for its account."))
+                    (if said.is_empty() { String::new() } else { format!(" ({said})") })
+                }
+            }
+        }
+        Some(Ok(found)) => {
+            let rows: Vec<View> = found.limits.iter().map(limit_row).collect();
+            view! {
+                div(class="space-y-1/2") {
+                    div(class="usage-legend") { span { (tr("Limits of its Claude account")) } }
+                    div(class="usage-days") { (rows) }
+                }
+            }
+        }
+    };
+    view! { div { (shown) } }
+}
+
+/// A window of the account's limit: its name, how much of it is used (a meter, full from 90 %), and when it starts
+/// again under it.
+fn limit_row(limit: &UsageLimit) -> View {
+    let name = match (limit.window.as_str(), limit.model.as_deref()) {
+        ("session", _) => tr("5 hours").to_owned(),
+        ("week", _) => tr("Week").to_owned(),
+        (_, Some(model)) => trf("Week, {model}", &[("model", &model)]),
+        (other, None) => other.to_owned(),
+    };
+    let used = trf("{share} %", &[("share", &limit.used)]);
+    let label = trf("{window}: {share} % used", &[("window", &name), ("share", &limit.used)]);
+    let fill = if limit.used >= 90 { "meter-fill full" } else { "meter-fill" };
+    let style = format!("width:{}%", limit.used.min(100));
+    let resets = limit.resets.map_or_else(String::new, |at| trf("Resets {when}", &[("when", &crate::updates::moment(at))]));
+    view! {
+        span(class="usage-day") { (name) }
+        div(class="meter", role="img", aria-label=label) { span(class=fill, style=style) }
+        span(class="usage-figure") { (used) }
+        span(class="usage-detail") { (resets) }
+    }
 }
 
 /// Today, in days since 1970 (UTC), by the browser's clock.

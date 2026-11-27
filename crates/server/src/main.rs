@@ -52,6 +52,7 @@ mod keeper;
 mod kept_folder;
 mod languages;
 mod layout;
+mod limits;
 mod live;
 mod logbook;
 mod memory;
@@ -378,6 +379,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/running/stop", post(running::stop))
         .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
         .route("/agents/{id}/usage", get(usage::view))
+        .route("/agents/{id}/limits", get(limits::view))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
         .route("/agents/{id}/bash-ceiling", get(bash_gate::view).put(bash_gate::edit))
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
