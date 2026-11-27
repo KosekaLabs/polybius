@@ -493,7 +493,7 @@ fn voice_said_html(length: &str, said: &str) -> String {
     )
 }
 
-/// Shows a chip's preview over it (under it, without the room above): the file's name and size, then the picture or a
+/// Shows a chip's preview where it shows whole (`place_preview`): the file's name and size, then the picture or a
 /// card with the file's icon and type. Shown by a tap, a tap on it opens the file.
 fn show_preview(chip: &web_sys::Element, tapped: bool) {
     use crate::markdown::escape;
@@ -586,8 +586,10 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     place_preview();
 }
 
-/// Puts the preview over its chip, centred on it as far as the window allows; under it when the room above, in the
-/// part of the page one sees (on a phone, above the keyboard), is too small for it.
+/// Puts the preview where it shows whole, in the part of the page one sees (on a phone, above the keyboard): over its
+/// chip, centred on it as far as the window allows; else under it; else beside it (to its right, else its left),
+/// level with it as far as the window allows; else, when it fits nowhere whole, on the side with the most room, made
+/// as short as that room (its picture or page shrinks to it). Never cut by the window's edges.
 fn place_preview() {
     let Some(window) = web_sys::window() else { return };
     let (Some(element), Some(chip)) = PREVIEW.with_borrow(|(e, c)| (e.clone(), c.clone())) else { return };
@@ -597,22 +599,47 @@ fn place_preview() {
     let margin = 10.0;
     let gap = 5.0;
     let rect = chip.get_bounding_client_rect();
+    // The part of the page one sees, in the page's own coordinates (a phone's keyboard takes the rest).
+    let (seen_top, seen_left, seen_width, seen_height) = match window.visual_viewport() {
+        Some(seen) => (seen.offset_top(), seen.offset_left(), seen.width(), seen.height()),
+        None => (
+            0.0,
+            0.0,
+            window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0),
+            window.inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(0.0),
+        ),
+    };
+    let seen_right = seen_left + seen_width;
+    let seen_bottom = seen_top + seen_height;
+    let style = element.style();
+    // Its whole height first, at most the window's.
+    let _ = style.set_property("max-height", &format!("{:.0}px", (seen_height - 2.0 * margin).max(80.0)));
     let width = f64::from(element.offset_width());
     let height = f64::from(element.offset_height());
-    // The part of the page one sees, in the page's own coordinates (a phone's keyboard takes the rest).
-    let (seen_top, seen_left, seen_width) = match window.visual_viewport() {
-        Some(seen) => (seen.offset_top(), seen.offset_left(), seen.width()),
-        None => (0.0, 0.0, window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0)),
+    let centred = (rect.left() + rect.width() / 2.0 - width / 2.0).min(seen_right - width - margin).max(seen_left + margin);
+    let level = (rect.top() + rect.height() / 2.0 - height / 2.0).min(seen_bottom - height - margin).max(seen_top + margin);
+    let room_above = rect.top() - gap - (seen_top + margin);
+    let room_below = seen_bottom - margin - (rect.bottom() + gap);
+    let (left, top, side) = if height <= room_above {
+        (centred, rect.top() - gap - height, "above")
+    } else if height <= room_below {
+        (centred, rect.bottom() + gap, "below")
+    } else if rect.right() + gap + width <= seen_right - margin {
+        (rect.right() + gap, level, "right")
+    } else if rect.left() - gap - width >= seen_left + margin {
+        (rect.left() - gap - width, level, "left")
+    } else if room_above >= room_below {
+        let _ = style.set_property("max-height", &format!("{:.0}px", room_above.max(80.0)));
+        let height = f64::from(element.offset_height());
+        (centred, rect.top() - gap - height, "above")
+    } else {
+        let _ = style.set_property("max-height", &format!("{:.0}px", room_below.max(80.0)));
+        (centred, rect.bottom() + gap, "below")
     };
-    let left =
-        (rect.left() + rect.width() / 2.0 - width / 2.0).min(seen_left + seen_width - width - margin).max(seen_left + margin);
-    let above = rect.top() - height - gap;
-    let below = above < seen_top + margin;
-    let top = if below { rect.bottom() + gap } else { above };
-    let style = element.style();
     let _ = style.set_property("left", &format!("{left:.0}px"));
     let _ = style.set_property("top", &format!("{top:.0}px"));
-    let _ = if below { element.set_attribute("data-below", "") } else { element.remove_attribute("data-below") };
+    let _ = element.set_attribute("data-side", side);
+    let _ = if side == "below" { element.set_attribute("data-below", "") } else { element.remove_attribute("data-below") };
 }
 
 fn hide_preview() {
