@@ -1,4 +1,4 @@
-//! Polybius's own keyboard for the message box on a phone (`public/prompt/keyboard.js`): the only one there (the
+//! Polybius's own keyboard for the message box on a phone or a tablet (`public/prompt/keyboard.js`): the only one there (the
 //! system's is never asked for in it), its layout (the interface's language's, or one chosen) and its
 //! haptics as this device asks. It suggests nothing. Kept in the browser's storage under one item that the island reads as
 //! it shows; a change here is told to it at once (an event). Besides the message box, every field of text in the
@@ -93,7 +93,7 @@ fn keep(prefs: Prefs) {
 
 /// The keyboard's card in the settings, for this device.
 pub fn keyboard_card() -> View {
-    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, for every field on a phone. On this device."), keyboard_controls())
+    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, for every field on a phone or a tablet, unless a keyboard is connected. On this device."), keyboard_controls())
 }
 
 /// The keyboard's choices for this device (its layout and its haptics), each applied at once: in its card in the
@@ -161,8 +161,8 @@ mod tests {
         assert!(ISLAND.contains(&format!("const LAYOUT_CHOICES = [{layouts}]")), "{layouts}");
         let d = Prefs::default();
         assert!(ISLAND.contains(&format!("const DEFAULTS = {{layout: \"{}\", haptics: {}}}", d.layout.id(), d.haptics)));
-        // The only keyboard in the message box, on a phone.
-        assert!(ISLAND.contains("const wanted = () => onPhone()\n"));
+        // The only keyboard in the message box, on a touch screen, unless a keyboard plugged in types.
+        assert!(ISLAND.contains("const wanted = () => onTouchScreen() && !hardKeys()\n"));
         // Nothing suggested: no words asked of the conversation or of the server.
         assert!(!ISLAND.contains("suggestions") && !ISLAND.contains("corpus"));
     }

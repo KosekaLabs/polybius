@@ -1,8 +1,9 @@
-// Polybius's own keyboard, for the message box (prompt.js) on a phone: the only one there, its
+// Polybius's own keyboard, for the message box (prompt.js) on a touch screen (a phone, a tablet): the only one there, its
 // layout and haptics as this device's person chose (Settings, Keyboard; kept on this device as `polybius-keyboard`,
 // keyboard.rs). The box asks the browser for no keyboard of
 // its own (`inputmode="none"`), and this one shows instead while the box has the focus: a pane of glass at the
-// screen's bottom, in the theme, the same on every phone, with no bar of the system's above it.
+// screen's bottom, in the theme, the same on every phone and tablet (no wider than a phone's turned on its side, on a
+// tablet: keyboard.css), with no bar of the system's above it.
 //
 // It lies over the app, which goes on behind it and shows through its glass, blurred: nothing is cut at its edge. As it
 // comes, it tells the page once how much of the window's bottom it covers (`--own-keyboard` and the classes
@@ -86,10 +87,9 @@ function prefs() {
 	return readPrefs(text)
 }
 
-// A phone: a finger for a pointer, that cannot hover, on a screen whose shorter side is a phone's (a tablet keeps the
-// system's keyboard).
+// A touch screen: a finger for a pointer, that cannot hover (a phone, a tablet).
 const fingers = matchMedia("(pointer: coarse) and (hover: none)")
-const onPhone = () => fingers.matches && Math.min(screen.width || 0, screen.height || 0) < 600
+const onTouchScreen = () => fingers.matches
 
 // A keyboard plugged in (an iPad's, a Bluetooth one on a phone): while its keys type, a touch screen works as a
 // computer does. A page is never told a keyboard is plugged in, so the keys tell it: one pressed while no keyboard shows
@@ -97,7 +97,10 @@ const onPhone = () => fingers.matches && Math.min(screen.width || 0, screen.heig
 // index.html) comes from a keyboard plugged in. From then on the page's root has `hard-keys`: the message boxes send
 // with Enter and show no send bar (prompt.js), and the fields have the system's keyboard rather than this one (the
 // system's stays down while a keyboard is plugged in). Unplugged, the system's keyboard comes up at the next tap in a
-// field: the touch screen's ways come back with it, and on a phone this keyboard takes its place.
+// field: the touch screen's ways come back with it, and this keyboard takes its place. The device remembers it
+// (`polybius-hard-keys`), so that an iPad whose keyboard stays plugged in starts as a computer, this keyboard never
+// showing for a moment at its first tap.
+const HARD_KEYS = "polybius-hard-keys"
 const page = document.documentElement
 const hardKeys = () => Boolean(page?.classList?.contains("hard-keys"))
 const coarse = matchMedia("(pointer: coarse)")
@@ -105,8 +108,16 @@ const coarse = matchMedia("(pointer: coarse)")
 function setHardKeys(on) {
 	if (hardKeys() === on) return
 	page.classList.toggle("hard-keys", on)
+	try {
+		if (on) localStorage.setItem(HARD_KEYS, "1")
+		else localStorage.removeItem(HARD_KEYS)
+	} catch {}
 	window.dispatchEvent(new CustomEvent(CHANGED))
 }
+
+try {
+	if (coarse.matches && localStorage.getItem(HARD_KEYS) === "1") page?.classList?.add("hard-keys")
+} catch {}
 
 // A key from a keyboard plugged in: a real key (not one a word being composed sends), with no keyboard on screen.
 function keyPressed(event) {
@@ -129,8 +140,9 @@ if (typeof document.addEventListener === "function" && typeof MutationObserver =
 	})
 }
 
-// Whether the message box asks for this keyboard rather than the system's: on a phone, unless a keyboard plugged in types.
-const wanted = () => onPhone() && !hardKeys()
+// Whether the message box asks for this keyboard rather than the system's: on a touch screen, unless a keyboard plugged
+// in types.
+const wanted = () => onTouchScreen() && !hardKeys()
 
 // ====================================================================================================================
 // The layouts. Each row is ten units wide; a key is a unit unless it says otherwise (`w`), and may leave part of its
@@ -1781,7 +1793,7 @@ function onResize() {
 //
 // Besides the message box, every field of text of the page (an input of text, a search, an address, a number, a
 // password, a text area, a text one edits in place such as a voice message's transcript, or a terminal) types with this
-// keyboard on a phone, never with the system's: it asks the browser for none
+// keyboard on a touch screen, never with the system's (unless a keyboard plugged in types): it asks the browser for none
 // (`inputmode="none"`, set as it comes into the page, so that the system's never shows even for a moment), and the
 // keyboard comes as it takes the focus and goes as it loses it (or leaves the page). Only a field marked
 // `data-system-keyboard` keeps the system's. A terminal gets what each key sends (`polybiusType`, set by terminal.rs). It

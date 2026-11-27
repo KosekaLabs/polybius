@@ -473,6 +473,19 @@
 	}
 }
 
+/* ------------------------------------------------------------------------------------------------------------------
+ * A tablet: no wider than a phone on its side, centred at the screen's bottom, its rows a little taller (keys as wide
+ * as the screen would be too far apart for the thumbs).
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+@media (min-width: 700px) and (min-height: 600px) {
+	.pkb {
+		--pkb-row: 52px;
+		max-width: 760px;
+		margin-inline: auto;
+	}
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.pkb,
 	.pkb * {
