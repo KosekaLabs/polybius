@@ -2113,8 +2113,8 @@
 	"Opened {address}": "A ouvert {address}",
 	"Read the page": "A lu la page",
 	"Clicked": "A cliqué",
-	"Clicked “{what}”": "A cliqué sur « {what} »",
-	"Typed “{text}”": "A tapé « {text} »",
+	"Clicked “{what}”": "A cliqué sur « {what} »",
+	"Typed “{text}”": "A tapé « {text} »",
 	"Pressed {key}": "A appuyé sur {key}",
 	"Scrolled up": "A fait défiler vers le haut",
 	"Scrolled to the top": "A fait défiler jusqu’en haut",
@@ -2368,9 +2368,9 @@
 	"The people and agents here. Each one's settings are in its profile.": "Les personnes et les agents d’ici. Les réglages de chacun sont dans son profil.",
 	"Its profile and settings": "Son profil et ses réglages",
 	"{file} is too long.": "{file} est trop long.",
-	"{file} changed meanwhile, in the same lines: open it again to see it as it is.": "{file} a changé entre-temps, aux mêmes lignes : rouvrez-le pour le voir tel qu’il est.",
+	"{file} changed meanwhile, in the same lines: open it again to see it as it is.": "{file} a changé entre-temps, aux mêmes lignes : rouvrez-le pour le voir tel qu’il est.",
 	"Instructions for the agents, in Markdown…": "Les instructions des agents, en Markdown…",
-	"AGENTS.md is saved: the agents read it again.": "AGENTS.md est enregistré : les agents le relisent.",
-	"The instructions every agent here follows, before each channel's own. Only the heads see and change them; an agent proposes a change, for a head to approve.": "Les instructions que suit chaque agent d’ici, avant celles de chaque canal. Seuls les responsables les voient et les changent ; un agent propose un changement, qu’un responsable approuve.",
+	"AGENTS.md is saved: the agents read it again.": "AGENTS.md est enregistré : les agents le relisent.",
+	"The instructions every agent here follows, before each channel's own. Only the heads see and change them; an agent proposes a change, for a head to approve.": "Les instructions que suit chaque agent d’ici, avant celles de chaque canal. Seuls les responsables les voient et les changent ; un agent propose un changement, qu’un responsable approuve.",
 	"The instructions agents follow for work in this channel, after the workspace's. Kept at its repository's root.": "Les instructions que suivent les agents pour le travail dans ce canal, après celles de l’espace. Gardées à la racine de son dépôt."
 }

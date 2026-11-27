@@ -54,7 +54,7 @@ pub fn own_file_told(shown: &Path, size: Option<u64>) -> String {
         told.push_str(&format!(
             " It is {} KB now, and read whole into every session and each of its turns: keep in it only what every \
              session needs, move the rest into files of your home that you read when you need them, and tell a head that \
-             Polybius's memory (Settings, Agents, Memory) would give each session a short core instead.",
+             Polybius's memory (your settings, at the end of your profile: Memory) would give each session a short core instead.",
             size.div_ceil(1024)
         ));
     }
@@ -223,7 +223,7 @@ mod tests {
         std::fs::write(own_file(&config), "x".repeat(usize::try_from(large).unwrap())).unwrap();
         let told = own_file_told(shown, own_file_size(&config));
         assert!(told.contains("It is 33 KB now, and read whole into every session and each of its turns"), "{told}");
-        assert!(told.contains("Polybius's memory (Settings, Agents, Memory)"), "{told}");
+        assert!(told.contains("Polybius's memory (your settings, at the end of your profile: Memory)"), "{told}");
         let _ = std::fs::remove_dir_all(&config);
     }
 

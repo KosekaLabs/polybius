@@ -173,7 +173,7 @@ async fn is_admin(state: &AppState, user: &User) -> bool {
 /// requests, see `for_whom`.)
 pub async fn may_read(state: &AppState, agent: &User, _asker: &User) -> Result<(), String> {
     if !granted(state, agent.id).await {
-        return Err("You may not read the server: no admin has let you (Settings, Agents, Read the server).".into());
+        return Err("You may not read the server: no admin has let you (your settings, at the end of your profile: Read the server).".into());
     }
     Ok(())
 }
