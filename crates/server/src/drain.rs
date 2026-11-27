@@ -208,6 +208,9 @@ struct Followed {
     writers: HashSet<libc::pid_t>,
     exit: Option<String>,
     ended: bool,
+    /// Its writers were gone at one look without a status reaped: a writer that has just ended is a zombie, its files
+    /// closed, until the next look reaps it, so the mark waits one look for its status.
+    waited: bool,
 }
 
 /// Follows a drain's commands until each has ended (or its time is up), marking each as it ends; then ends what is
@@ -232,7 +235,11 @@ fn follow(drain: &Drain, me: libc::pid_t) {
                 None => HashSet::new(),
             };
             if writers.is_empty() {
-                mark(folder, task, one, None);
+                if one.exit.is_none() && !one.writers.is_empty() && !one.waited {
+                    one.waited = true;
+                } else {
+                    mark(folder, task, one, None);
+                }
             } else {
                 one.writers.extend(writers);
             }
