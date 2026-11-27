@@ -59,7 +59,7 @@ pub async fn put(
     use crate::error::ApiError;
     crate::access::require_role(&me, polybius_protocol::access::Act::EditWorkspace)?;
     if form.content.len() > MAX_PROPOSAL {
-        return Err(ApiError::BadRequest(polybius_protocol::words::words("{file} is too long.").with("file", INSTRUCTIONS).into()));
+        return Err(ApiError::BadRequest(polybius_protocol::words::words("{file} is too long.").with("file", INSTRUCTIONS)));
     }
     let layout = state.layout.clone();
     let base = form.base.clone().filter(|b| !b.is_empty());
@@ -75,8 +75,7 @@ pub async fn put(
         Err(Unwritten::Changed) => {
             return Err(ApiError::Conflict(
                 polybius_protocol::words::words("{file} changed meanwhile, in the same lines: open it again to see it as it is.")
-                    .with("file", INSTRUCTIONS)
-                    .into(),
+                    .with("file", INSTRUCTIONS),
             ));
         }
         Err(Unwritten::Failed(problem)) => {
