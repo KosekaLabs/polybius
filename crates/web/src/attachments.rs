@@ -122,6 +122,10 @@ fn page_of(attachment: &Attachment, look: Look) -> Option<String> {
     if let Some(known) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
         return known;
     }
+    // Nothing is fetched outside a browser (the tests).
+    if !cfg!(target_arch = "wasm32") {
+        return None;
+    }
     PAGES.with_borrow_mut(|pages| pages.insert(id, None));
     let path = format!("/api/files/{id}/page");
     spawn_local(async move {
