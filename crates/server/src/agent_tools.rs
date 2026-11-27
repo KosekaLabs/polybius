@@ -1911,7 +1911,7 @@ fn workspace_listing() -> Value {
                 (an agent set up and ready, not at work), in another workspace (connected in another workspace of the server, and \
                 nothing more of it) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
                 recording; an agent thinking, or the kind of tool it uses: reading, editing, executing, searching, \
-                browsing, delegating, planning, remembering, writing, working) and an agent's subagents. Without \
+                browsing, delegating, planning, remembering, memorizing, writing, working) and an agent's subagents. Without \
                 `party`, everyone.",
             "inputSchema": {
                 "type": "object",
