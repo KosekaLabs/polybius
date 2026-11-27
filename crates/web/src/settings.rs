@@ -256,6 +256,7 @@ fn profile(store: Store) -> View {
         }
         (github(store))
         (language_choice(store))
+        (clock_choice(store))
     };
     card(tr("Profile"), "", content)
 }
@@ -435,6 +436,60 @@ fn language_choice(store: Store) -> View {
             span(class="label") { (tr("Language")) }
             p(class="hint") {
                 (trf("On every device you use. Automatic follows the browser's language ({language} here).", &[("language", &browser)]))
+            }
+            div { (control) }
+        }
+    }
+}
+
+/// The clock one reads times on, on every device one uses: the language's own (Automatic), 24 hours or 12, in a menu.
+/// A choice is kept on one's account, then the page reloads with it (and opens the settings again): every time shown,
+/// the messages' and those written in them, follows it.
+fn clock_choice(store: Store) -> View {
+    use crate::{
+        clock::{self, Choice},
+        menu::{Choice as Row, Look, menu},
+    };
+    let picked = create_signal(clock::chosen());
+    let choose = move |choice: Choice| {
+        let before = picked.get_untracked();
+        if choice == before {
+            return;
+        }
+        picked.set(choice);
+        let form = EditProfile { clock: Some(choice.code().to_owned()), ..EditProfile::default() };
+        spawn_local(async move {
+            match api::patch::<User>("/api/me", &form).await {
+                Ok(_) => {
+                    clock::keep(choice);
+                    crate::i18n::reload_for_language();
+                }
+                Err(e) => {
+                    if picked.is_alive() {
+                        picked.set(before);
+                    }
+                    store.fail(e);
+                }
+            }
+        });
+    };
+    let rows = vec![
+        Row::new(Choice::Automatic, tr("Automatic")),
+        Row::new(Choice::TwentyFour, tr("24 hours")).with_detail("14:05").under(""),
+        Row::new(Choice::Twelve, tr("12 hours")).with_detail("2:05 PM").under(""),
+    ];
+    let own = if clock::language_twelve_hour() { tr("12 hours") } else { tr("24 hours") };
+    let control = menu(
+        rows,
+        move || Some(picked.get()),
+        choose,
+        Look { name: tr("Clock"), icon: Some("clock-circle"), placeholder: tr("Clock"), class: "" },
+    );
+    view! {
+        div {
+            span(class="label") { (tr("Clock")) }
+            p(class="hint") {
+                (trf("Every time shown, on every device you use. Automatic follows the language ({clock} here).", &[("clock", &own)]))
             }
             div { (control) }
         }
@@ -1514,14 +1569,17 @@ pub(crate) fn has_workspace_settings(store: Store) -> bool {
 
 /// The workspace's gear, at the end of its pill at the top of the sidebar, after search: for whoever sees its settings
 /// (a head), as one's own gear ends one's own pill at the bottom. It opens them (cross-faded, unless the sidebar slides
-/// away over them on a phone).
+/// away over them on a phone), and closes them when pressed again.
 pub fn workspace_button(store: Store) -> View {
     let has = create_selector(move || has_workspace_settings(store));
     let current = create_selector(move || store.screen.get() == Screen::WorkspaceSettings);
+    // (Pressed again while they show, it closes them, back to the conversation.)
     let open = move |_| {
         if store.sidebar_open.get_untracked() {
             store.screen.set(Screen::WorkspaceSettings);
             store.sidebar_open.set(false);
+        } else if store.screen.get_untracked() == Screen::WorkspaceSettings {
+            crate::ui::cross_fade(move || store.screen.set(Screen::Chat));
         } else {
             crate::ui::cross_fade(move || store.screen.set(Screen::WorkspaceSettings));
         }

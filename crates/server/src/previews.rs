@@ -219,10 +219,11 @@ async fn overview(state: &AppState, me: &User) -> Previews {
                 built: record.map(|r| PreviewBuild { commit: r.commit.clone(), at: r.at, by: r.by.clone() }),
                 tip: branches.get(name).cloned(),
                 state,
+                link: None,
             }
         })
         .collect();
-    Previews { previews, may_build: crate::updates::may_update(me), problem }
+    Previews { previews, may_build: crate::updates::may_update(me), problem, app: true, recipe: false }
 }
 
 /// The source's `design/` branches with a valid name, by preview name, with the commit each is at.

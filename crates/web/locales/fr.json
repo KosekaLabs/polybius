@@ -2354,5 +2354,10 @@
 	"Written by {agent} in your name, as you asked. Open where you asked for it": "Écrit par {agent} en votre nom, à votre demande. Ouvrir là où vous l’avez demandé",
 	"{person} via {agent}": "{person} via {agent}",
 	"An agent writes only in a person's name.": "Un agent n’écrit qu’au nom d’une personne.",
-	"A message in someone's name holds only words.": "Un message au nom de quelqu’un ne contient que du texte."
+	"A message in someone's name holds only words.": "Un message au nom de quelqu’un ne contient que du texte.",
+	"Clock": "Horloge",
+	"24 hours": "24 heures",
+	"12 hours": "12 heures",
+	"Every time shown, on every device you use. Automatic follows the language ({clock} here).": "Toutes les heures affichées, sur chaque appareil que vous utilisez. Automatique suit la langue ({clock} ici).",
+	"A clock is 24 or 12 hours.": "Une horloge est sur 24 ou 12 heures."
 }

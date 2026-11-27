@@ -467,6 +467,26 @@ pub fn open_direct(store: Store, user_id: Id) {
     });
 }
 
+/// Shows someone's profile (one's own, with oneself) in the stage: one's conversation with them opens (started if
+/// there is none yet) on their profile, whose button in its header brings the conversation back.
+pub fn open_profile(store: Store, user_id: Id) {
+    if let Some(id) = direct_with(store, user_id) {
+        store.open(id);
+        crate::ui::cross_fade(move || store.pane.set(crate::store::Pane::Profile));
+        return;
+    }
+    spawn_local(async move {
+        match api::post::<Channel>("/api/directs", &NewDirect { user_id }).await {
+            Ok(channel) => {
+                store.apply(Event::ChannelUpdated(channel.clone()));
+                store.open(channel.id);
+                store.pane.set(crate::store::Pane::Profile);
+            }
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
 /// Where a party's lines show: their entry in the sidebar, or the header of one's direct conversation with them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lines {
@@ -578,7 +598,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                 class="btn btn-icon side-action side-gear",
                 aria-label=move || trf("{name}'s profile", &[("name", &name.get_clone())]),
                 title=tr("Profile"),
-                on:click=move |_| store.dialog.set(Some(Dialog::Profile(user_id))),
+                on:click=move |_| open_profile(store, user_id),
             ) { (icon("user-circle", "h-5 w-5")) }
         }
     }

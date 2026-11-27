@@ -563,6 +563,19 @@ pub struct EditProfile {
     /// each device (`clean_language`).
     #[serde(default)]
     pub language: Option<String>,
+    /// The clock one reads times on, on every device one uses: `24`, `12`, or empty for the language's own
+    /// (`clean_clock`).
+    #[serde(default)]
+    pub clock: Option<String>,
+}
+
+/// A clock as it is kept: `24` or `12`, or empty for the language's own; anything else is refused.
+pub fn clean_clock(raw: &str) -> Result<String, &'static str> {
+    match raw.trim() {
+        "" => Ok(String::new()),
+        code @ ("24" | "12") => Ok(code.to_owned()),
+        _ => Err("A clock is 24 or 12 hours."),
+    }
 }
 
 /// A language's code as it is kept (`fr`, `pt-BR`), or what is wrong with it: a language tag of letters, digits and
@@ -1819,6 +1832,10 @@ pub struct Workspace {
     /// browser's, on each device.
     #[serde(default)]
     pub language: Option<String>,
+    /// The clock the person reads times on, on every device they use (`EditProfile::clock`: `24` or `12`); none: the
+    /// language's own.
+    #[serde(default)]
+    pub clock: Option<String>,
     /// This workspace's slug (in its addresses: `?w=<slug>`, `/api/w/<slug>/…`).
     #[serde(default)]
     pub slug: String,
