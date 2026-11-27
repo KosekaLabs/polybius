@@ -58,6 +58,7 @@ mod layout;
 mod limits;
 mod live;
 mod logbook;
+mod manual;
 mod memory;
 mod message_edits;
 mod mirror;
@@ -357,7 +358,6 @@ fn api() -> Router<AppState> {
         .route("/archive-folder", get(archiving::view).put(archiving::edit))
         .route("/transcription", get(transcribe::view).put(transcribe::edit))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
-        .route("/conduct", get(conduct::view).put(conduct::edit).delete(conduct::reset_to_default))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit))
         .route("/updates/check", post(updates::check_now))
@@ -598,8 +598,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     for workspace in install.all() {
         instructions::recover(&workspace.layout);
     }
-    // (The agents' conduct, once the installation's, is each workspace's.)
-    conduct::move_to_workspaces(&install).await.context("Could not give each workspace the agents' conduct.")?;
+    // (The agents' conduct, once kept apart, is at the head of each workspace's instructions.)
+    conduct::into_instructions(&install).await.context("Could not move the agents' conduct into the workspaces' instructions.")?;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;

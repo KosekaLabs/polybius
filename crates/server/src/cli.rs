@@ -12,7 +12,7 @@ use polybius_protocol::{Id, User};
 
 use crate::{AppState, backups, error::ApiError, layout::Layout};
 
-const HELP: &str = "\
+pub(crate) const HELP: &str = "\
 Polybius: a team's conversations, notes and files, on one server.
 
 Usage: polybius [--data DIR] [COMMAND]
@@ -69,10 +69,6 @@ Commands:
                                hold, and the last clean.
   builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's
                                limit, goes in whole pieces (--dry-run: only says what would go).
-  conduct                      Shows the workspace's agents' conduct: the rules every agent gets first, before the
-                               workspace's own instructions (Polybius's default, the heads' own text, or none).
-  conduct edit FILE            Gives the agents the conduct written in FILE instead of the default.
-  conduct reset                Gives them Polybius's default again (the text given before is forgotten).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
   mirror                       Lists the channels whose code is published (to a public repository, without the
@@ -154,7 +150,7 @@ Commands:
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
 the commands go through it. A server with several workspaces is told which one a workspace's command is for with
---workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror, conduct); with one, it
+--workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror); with one, it
 is that one.
 ";
 
@@ -252,8 +248,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
-            let takes_path = matches!(words.first().map(String::as_str), Some("import" | "export"))
-                || (words.first().is_some_and(|w| w == "conduct") && words.get(1).is_some_and(|w| w == "edit"));
+            let takes_path = matches!(words.first().map(String::as_str), Some("import" | "export"));
             if takes_path && let Some(path) = words.get_mut(2) {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
@@ -368,8 +363,11 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
     crate::workspaces::open_others(&state.install, &state.layout).await;
-    // (As the server does as it starts: the agents' conduct, once the installation's, is each workspace's.)
-    crate::conduct::move_to_workspaces(&state.install).await.context("Could not give each workspace the agents' conduct.")?;
+    // (As the server does as it starts: the agents' conduct, once kept apart, is at the head of each workspace's
+    // instructions.)
+    crate::conduct::into_instructions(&state.install)
+        .await
+        .context("Could not move the agents' conduct into the workspaces' instructions.")?;
     Ok(match execute_as(&state, words, false, root).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
@@ -850,7 +848,6 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             backups::set(state, None, Some(count)).await.map_err(said)?;
             Ok(format!("The last {count} backups are kept."))
         }
-        ("conduct", rest) => crate::conduct::command(state, rest).await,
         ("layout", []) => Ok(crate::layout::described(&state.layout)),
         ("transcription", rest) => crate::transcribe::command(state, rest).await,
         ("builds", []) => crate::builds::described(state).await.map_err(said),

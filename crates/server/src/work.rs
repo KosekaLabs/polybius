@@ -110,8 +110,8 @@ pub async fn message_session_as(
     session::message(crate::jobs::Seat::new(at, agent), text, kind, from).await
 }
 
-/// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed,
-/// or the agents' conduct): those at work at once, the others with their next input (see `session::tell_all`).
+/// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
+/// those at work at once, the others with their next input (see `session::tell_all`).
 /// Answers how many sessions it reaches.
 pub async fn tell_every_session(text: &str) -> usize {
     session::tell_all(text).await
@@ -971,9 +971,7 @@ fn instructions(
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
          agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
          {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
-         asked to approve it when your work ends. The agents' conduct (the rules given before it, above) is the same: to \
-         change it, write its whole new version to {conduct}; a head is asked to approve it when your work ends, and \
-         nothing changes until one does. Each channel you are given is there under its repository's name: `<name>` is \
+         asked to approve it when your work ends. Each channel you are given is there under its repository's name: `<name>` is \
          your copy of it, on its own main branch (named below), where you work; `<name>.git`, beside it, is the \
          repository itself, all its branches and history, read only; and `<name>.data` is the channel's data folder, when \
          you are given it (those are listed further down). Yours:\n\
@@ -1000,7 +998,6 @@ fn instructions(
         root = view::WORKSPACE,
         instructions = INSTRUCTIONS,
         proposal = view.proposal().display(),
-        conduct = view.proposal().with_file_name(crate::conduct::FILE).display(),
         listed = listed.join("\n"),
         slot = view::TOOLS,
         home = view.home().display(),
@@ -1054,9 +1051,8 @@ pub(crate) async fn take_proposal(state: &AppState, max: usize) -> Result<Option
     take_proposal_of(state, INSTRUCTIONS, max).await
 }
 
-/// The same, for the proposal in the file `file` of the agent's proposals (the workspace's instructions, or the agents'
-/// conduct: see `conduct::offer`).
-pub(crate) async fn take_proposal_of(state: &AppState, file: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+/// The same, for the proposal in the file `file` of the agent's proposals.
+async fn take_proposal_of(state: &AppState, file: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
     use base64::Engine;
     let (agent, proposals) = (state.layout.agent(), state.layout.proposals());
     // (Nothing there: no container to start.)
@@ -1987,7 +1983,8 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
-    let system = system_prompt(state, system).await;
+    let listed = tools.as_ref().map(crate::agent_tools::Tools::listed);
+    let system = system_prompt(&system, listed.as_ref());
     Ok(Setup { copies, identity, place, permissions, desk, tools, system, view, gpu, speaks })
 }
 
@@ -2004,12 +2001,16 @@ fn to_post(speaks: bool, at: crate::jobs::Seat, answer: Result<String, String>) 
     })
 }
 
-/// The system prompt the agent is given, after its harness's own: the agents' conduct first, as the heads set it (see
-/// `conduct`), then what Polybius tells it of the workspace and of this piece of work (`told`), then how its sessions go
-/// on. (Read as a session starts: a change to the conduct applies from the next one.)
-async fn system_prompt(state: &AppState, told: String) -> String {
-    let told = format!("{told}\n\n{}", crate::jobs::CONTINUING);
-    crate::conduct::first(crate::conduct::text(&state.db).await.as_deref(), &told)
+/// The system prompt the agent is given, after its harness's own: Polybius's manual first (see `manual`: how its work
+/// runs, and each of the tools of `listing`, the tool server's as this agent is given them), then what Polybius tells it
+/// of the workspace and of this piece of work (`told`), then how its sessions go on. Rules of behaviour are not
+/// Polybius's to give: they are each workspace's, in its `AGENTS.md`, which the harness reads.
+fn system_prompt(told: &str, listing: Option<&serde_json::Value>) -> String {
+    let manual = crate::manual::prompt(listing, &format!("mcp__{}__", crate::agent_tools::SERVER));
+    format!(
+        "# Polybius's manual for agents\n\n{manual}\n\n# This workspace and this piece of work\n\n{told}\n\n{}",
+        crate::jobs::CONTINUING
+    )
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -2300,7 +2301,6 @@ pub async fn work(
     keep_lanes(state, &copies).await;
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
-    crate::conduct::offer(state, channel, job.place().1, &asker, me).await;
     // An update it asked for once its work ended starts now, from what just came in (see `updates::after_turn`).
     if crate::updates::after_turn_pending(job.seat()) {
         let (state, seat, failed) = (state.clone(), job.seat(), answer.is_err());
@@ -2341,7 +2341,6 @@ async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel
         }
     }
     crate::instructions::offer(state, channel, job.place().1, asker, me).await;
-    crate::conduct::offer(state, channel, job.place().1, asker, me).await;
     Done { resumes: true, ..Done::ended(crate::ended::cut_short(&me.display_name), changes) }
 }
 
@@ -4671,7 +4670,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_agents_conduct_comes_first_and_the_rest_follows() {
+    async fn the_manual_comes_first_and_the_rest_follows() {
         let (state, data) = landing_workspace("conduct").await;
         let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
@@ -4698,22 +4697,19 @@ pub(crate) mod tests {
             Some(tools),
             None,
         );
-        // The default, first, under its heading; then what Polybius tells it, its tools included; then how it goes on.
-        let system = system_prompt(&state, told.clone()).await;
-        assert!(system.starts_with("# Agents' conduct\n\n"), "{system}");
-        let conduct = system.find(crate::conduct::DEFAULT.lines().next().unwrap()).unwrap();
-        let rest = system.find("You are Claude, an agent of this team's workspace").unwrap();
+        // Polybius's manual first, under its heading, with the tools given; then what Polybius tells it of this work; then
+        // how it goes on. No rules of behaviour: those are the workspace's own, in its AGENTS.md.
+        let listed = crate::agent_tools::every_tool();
+        let system = system_prompt(&told, Some(&listed));
+        assert!(system.starts_with("# Polybius's manual for agents\n\n"), "{system}");
+        let manual = system.find("## Your workspace tools").unwrap();
+        let rest = system.find("# This workspace and this piece of work\n\nYou are Claude, an agent of this team's workspace").unwrap();
         let tools = system.find("Your workspace tools (`mcp__polybius-workspace__…`)").unwrap();
-        assert!(conduct < rest && rest < tools, "{system}");
+        assert!(manual < rest && rest < tools, "{system}");
+        assert!(system.contains("### `docs` (`mcp__polybius-workspace__docs`)"), "{system}");
         assert!(system.ends_with(crate::jobs::CONTINUING), "{system}");
-        // The admins' own, in its place; none at all when it is off.
-        let mine = polybius_protocol::EditConduct { mode: None, text: Some("Sing your answers.".into()) };
-        crate::conduct::set(&state.db, &mine).await.unwrap();
-        let system = system_prompt(&state, told.clone()).await;
-        assert!(system.contains("Sing your answers.") && !system.contains("# How you work here"), "{system}");
-        let off = polybius_protocol::EditConduct { mode: Some(polybius_protocol::ConductMode::Off), text: None };
-        crate::conduct::set(&state.db, &off).await.unwrap();
-        assert_eq!(system_prompt(&state, told.clone()).await, format!("{told}\n\n{}", crate::jobs::CONTINUING));
+        // Without its tools, the manual alone.
+        assert!(!system_prompt(&told, None).contains("## Your workspace tools"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

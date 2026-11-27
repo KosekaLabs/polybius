@@ -42,7 +42,6 @@
 //! | `providers.rs` adding, changing or removing a provider every workspace shares | `ShareProviders` | admins |
 //! | `transcribe.rs` view, choose the speech-to-text model | `SetTranscription` | admins |
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
-//! | `conduct.rs` view, edit, reset (the agents' conduct, the workspace's own); `cli.rs` `conduct` | `SetAgentConduct` | heads (the command line: the server's holder) |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
 //! | `access.rs` make or unmake a head; `cli.rs` `workspace head/unhead` | `MakeHead` | heads (the command line: the server's holder) |
@@ -179,7 +178,6 @@ pub enum Act {
     SignInAgent,
     SeeServerPaths,
     WatchServer,
-    SetAgentConduct,
     AllowMirror,
     CreateWorkspace,
     ShareProviders,
@@ -233,7 +231,7 @@ impl Act {
             | SetTranscription => Scope::Installation,
             EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
             | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel | SetMirror
-            | ManageProviders | SetSuggestions | SetAgentConduct => Scope::Workspace,
+            | ManageProviders | SetSuggestions => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
         }
     }
@@ -255,7 +253,6 @@ impl Act {
             SignInAgent => words("sign an agent in or out"),
             SeeServerPaths => words("see where things are on the server"),
             WatchServer => words("watch the server"),
-            SetAgentConduct => words("set the agents' conduct"),
             AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it by hand"),
             CreateWorkspace => words("make a workspace"),
             ShareProviders => words("add or change the model providers every workspace shares"),
@@ -404,7 +401,7 @@ mod tests {
         Act::ShareProviders,
         Act::SetTranscription,
     ];
-    const WORKSPACE: [Act; 17] = [
+    const WORKSPACE: [Act; 16] = [
         Act::EditWorkspace,
         Act::Invite,
         Act::SeeParties,
@@ -420,7 +417,6 @@ mod tests {
         Act::ReachEveryChannel,
         Act::SetMirror,
         Act::ManageProviders,
-        Act::SetAgentConduct,
         Act::SetSuggestions,
     ];
     const CHANNEL: [Act; 5] = [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate];

@@ -361,6 +361,11 @@ impl Tools {
         self
     }
 
+    /// The tools as the tool server lists them to this agent.
+    pub fn listed(&self) -> Value {
+        listing(self.reads_server, self.offered)
+    }
+
     /// Whether the tools that read the server are offered.
     pub fn reads_server(&self) -> bool {
         self.reads_server
@@ -606,6 +611,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "jobs" => crate::agent_jobs::jobs(state, caller, arguments).await,
         "watch" => crate::agent_jobs::watch(state, caller, calls, arguments).await,
         "watches" => crate::agent_jobs::watches(state, caller, arguments).await,
+        "docs" => crate::manual::docs(arguments),
         tool if browsing::TOOLS.contains(&tool) => browsing::call(state, caller, tool, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
@@ -1550,6 +1556,7 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
+        tools.push(crate::manual::listing());
         tools.extend(browsing::listing());
         if reads_server {
             tools.extend(crate::server_read::listing());
@@ -1563,6 +1570,13 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
         }
     }
     listed
+}
+
+/// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
+/// included).
+#[cfg(test)]
+pub fn every_tool() -> Value {
+    listing(true, Offered::WithMemory)
 }
 
 /// `rollover`, for an agent whose memory is its own file.
@@ -2483,6 +2497,7 @@ pub(crate) mod tests {
                 "jobs",
                 "watch",
                 "watches",
+                "docs",
                 "browser_tabs",
                 "browser_open",
                 "browser_read",
@@ -2504,12 +2519,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[52..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[53..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[55..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[56..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();

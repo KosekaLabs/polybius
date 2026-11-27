@@ -330,6 +330,10 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
             return Err(ApiError::Internal);
         }
     };
+    // Its instructions for agents begin as Polybius's default rules, for its heads to make their own.
+    if let Err(e) = crate::conduct::seed(&state.db, &state.layout).await {
+        tracing::warn!("The workspace {slug} has no instructions for agents yet: {e}");
+    }
     start(&state).await;
     tracing::info!("The workspace {slug} ({name}) was made");
     if let Some(by) = by {

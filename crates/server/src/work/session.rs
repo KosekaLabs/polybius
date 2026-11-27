@@ -2356,7 +2356,6 @@ impl Task {
     /// A new version of the workspace's instructions it proposed goes to the admin.
     async fn offer(&self) {
         crate::instructions::offer(&self.state, &self.channel, self.at.place.1, &self.handle.asker(), &self.me).await;
-        crate::conduct::offer(&self.state, &self.channel, self.at.place.1, &self.handle.asker(), &self.me).await;
     }
 
     /// Posts how a turn or the session ended in the place: the agent's answer as the agent, then Polybius's notice.
@@ -2528,9 +2527,9 @@ mod tests {
         // A session at work takes it into its turn under way, at once.
         send_noted(place, "slow", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Turn) {}
-        assert_eq!(tell_among(ours, crate::conduct::CHANGED).await, 1);
+        assert_eq!(tell_among(ours, "The rules changed.").await, 1);
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
-        assert_eq!(said()[5..], ["slow".to_owned(), crate::conduct::CHANGED.to_owned()]);
+        assert_eq!(said()[5..], ["slow".to_owned(), "The rules changed.".to_owned()]);
         assert!(take_waiting(place).is_empty());
         // A session that closed hears nothing, and a new one begins with nothing waiting.
         resident::close(place).await;

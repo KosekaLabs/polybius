@@ -1,5 +1,5 @@
 //! Waiting for you: every card still open that the person may decide (an agent's request, a proposal for the
-//! instructions or the conduct, a terminal's read, commits held for the heads), gathered in one view of the stage
+//! workspace's instructions, a terminal's read, commits held for the heads), gathered in one view of the stage
 //! wherever and however long ago each was posted, so none is lost far back in a conversation. Each card can be decided
 //! right there, or opened where it was posted. The sidebar shows its pill, with how many wait, only while one does.
 
