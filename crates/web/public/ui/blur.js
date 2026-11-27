@@ -10,7 +10,8 @@
 //   data-size-var="--name"                           the element's height, in px, kept in --name on its parent
 //
 // The method, the same everywhere (Amon, 2026-11-27: "the methodology needs to be the same everywhere in the app"): a
-// field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows evenly from nothing to the
+// field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows from nothing, along its curve
+// (`--blur-curve`, themes.css: as the cube of the distance), to the
 // full blur (`--blur-radius`) and the tint comes in with it, then, past the ramp, full blur and full tint to the field's
 // far edge: what a bar floats over is always fully blurred, whatever its size, and the ramp says only how far before
 // the bar the blur begins. A field without a ramp of its own is all ramp. Only the ramp's length differs from place to
