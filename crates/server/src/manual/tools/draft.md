@@ -4,6 +4,6 @@ Use it to write your answer where you were asked: the place's members see your d
 
 Your draft outlives a Stop or a restart: a session that runs again is told its draft, words and files, and goes on from it. A draft is one per place: setting it again replaces its text.
 
-It answers how many characters it holds, its files and where it is (`kept, not sent yet`).
+It answers `to`, `thread`, `draft` (`kept, not sent yet`, or `empty, so gone`), `characters` (how many it holds) and `files` (their names). A draft that would pass 16,000 characters is refused: send it, then write the rest in another.
 
 Example: `draft` `to` "@ada" `text` "Done: the header now…", then `attach` a picture, then `send` `to` "@ada".

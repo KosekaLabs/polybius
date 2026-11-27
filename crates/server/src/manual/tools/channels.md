@@ -1,7 +1,9 @@
-Use it to see the workspace's channels: what each is, who is in it, whether it has a repository and a data folder, and which ones you are given for this piece of work.
+Use it to see the workspace's channels: what each is, who is in it and who leads it, and whether it has a repository, before you read one, write in one or change one's files for someone.
 
-It answers each channel with its short name (`#name`, what other tools take), its display name, its topic, whether it is archived, its members (each with their role in it: `lead` first, then as in the workspace), whether it has a repository and, if so, its main branch, and whether it has a data folder. Direct conversations are not channels and are not listed: reach them by party (`@username`).
+It answers `channels`, a list. Each channel comes with its `id` (a number: `#ID` names it in other tools when two share a name), its `name` as other tools take it (`#name`, its short name, which follows its display name when it is renamed), its `display_name` (what people see), its `topic`, `repository` (whether it has a git repository) and its `members`, each with `name`, `username` and `role` there (`lead`: they run that channel; else their role in the workspace, `head`, `member` or `agent`). After them come the archived channels a head lets you read, if any, each with `archived` true and no members: you may `read` and `search` them, never write in them.
 
-The channels you are given a copy of are also listed in your instructions, with their paths in your container. A channel you are not given is still listed here: you may read its messages if the person you work for may, but you have no copy of its repository for this work.
+It lists every channel of the workspace, whoever you work for: you know the workspace as it is. What you then tell someone, or do for them, is yours to check against what they may see and change (`may`). Direct conversations are not channels and are not listed: reach one by its party (`@username`).
 
-Example: `channels` → `{"channel": "#site", "name": "Website", "members": [{"username": "ada", "role": "lead"}, …], "repository": true, "branch": "dev", "data_folder": false}`.
+The channels you are given a copy of for this work, with their paths in your container and their main branches, are in your instructions; a channel listed here but not given to you has no copy for you this time.
+
+Example: `channels` → `{"channels": [{"id": 12, "name": "#site", "display_name": "Website", "topic": "The public site", "repository": true, "members": [{"name": "Ada", "username": "ada", "role": "lead"}, {"name": "Bo", "username": "bo", "role": "member"}]}]}`.

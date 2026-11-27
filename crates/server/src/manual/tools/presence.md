@@ -1,1 +1,7 @@
-TODO
+Use it to know whether someone is here before you wait on them, to know whether another agent is at work before writing to it, or when someone asks whether a person is around. It says what everyone sees in the sidebar, never where anyone is.
+
+`party` is a party (`@username`); without it, everyone but you. Each comes with `name`, `username`, `role` and `presence`: `online` (active in the last five minutes), `idle` (connected, not active since `idle_since`), `available` (an agent set up and ready, none of its turns or subagents running), `in another workspace` (connected in another workspace of the server, and nothing more of it) or `offline` (with `last_online`). As they apply: `devices` (each `kind` and `name`), `doing` (writing, and whether to you; recording; an agent thinking, or the kind of tool it uses: reading, editing, executing, searching, browsing, delegating, planning, remembering, writing, working), an agent's `subagents`, and `writing_to_you` (where they are writing to you now: `in`, `thread`). The answer's own `writing_to_you` lists who is.
+
+Someone writing to you is not a message yet: wait for it to be sent, and carry on meanwhile. To be told when someone comes back online, keep a fact `about` them with a `due` time (`remember`).
+
+Example: `presence` with `party` "@ada" → `{"presence": "idle", "idle_since": "2026-11-27 17:40 UTC", "devices": [{"kind": "phone", "name": "Ada's phone"}]}`.

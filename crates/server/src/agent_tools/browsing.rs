@@ -262,7 +262,7 @@ pub fn listing() -> Vec<Value> {
                 "properties": {
                     "tab": tab,
                     "element": element,
-                    "text": { "type": "string" },
+                    "text": { "type": "string", "description": "What to type, as a person would type it." },
                     "keep": { "type": "boolean", "description": "Add to what the field holds rather than replace it." },
                     "submit": { "type": "boolean", "description": "Press Enter after." },
                 },
@@ -277,7 +277,7 @@ pub fn listing() -> Vec<Value> {
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab, "key": { "type": "string" } },
+                "properties": { "tab": tab, "key": { "type": "string", "description": "The key, by one of the names above (`Enter`, `Escape`…)." } },
                 "required": ["tab", "key"],
             },
         }),
@@ -300,7 +300,7 @@ pub fn listing() -> Vec<Value> {
             "description": "Goes back or forward in a tab's pages, or loads its page again; gives the page as text after.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab, "way": { "type": "string", "enum": ["back", "forward", "reload"] } },
+                "properties": { "tab": tab, "way": { "type": "string", "enum": ["back", "forward", "reload"], "description": "Back, forward, or the same page loaded again." } },
                 "required": ["tab", "way"],
             },
         }),
@@ -330,7 +330,7 @@ pub fn listing() -> Vec<Value> {
             "description": "Names a tab (without `name`, it goes by its page's title again).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab, "name": { "type": "string" } },
+                "properties": { "tab": tab, "name": { "type": "string", "description": "The tab's new name (not given: its page's title)." } },
                 "required": ["tab"],
             },
         }),

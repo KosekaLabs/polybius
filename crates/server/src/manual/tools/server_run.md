@@ -1,1 +1,9 @@
-TODO
+Use it to look into the server's state when an admin lets you read it: what runs (`ps`), how full the disks are (`df`, `du`), a service's state and logs (`systemctl --user status`, `journalctl --user -u … -n 100`), the graphics cards (`nvidia-smi`), the network (`ss`, `ip`, `tailscale status`), containers (`docker ps`, `docker logs`), a repository on the server (`git -C /full/path log`).
+
+`command` is the program, by name; `args` its arguments, one per item, as a shell would split them (no quoting needed). The programs: ls, stat, file, wc, du, df, find, ps, free, uptime, uname, id, whoami, lsblk, findmnt, ss, head, tail, grep, journalctl, systemctl, nvidia-smi, ip, docker, tailscale, git, and env (no arguments). It runs the program directly, as the server's own user: no shell, so no pipes, redirection, globbing or variables.
+
+Arguments are checked: nothing that writes, changes, kills, follows forever (`-f`) or runs another program (`find -exec`) is taken. `journalctl` and `systemctl` take their reading options and verbs (`status`, `show`, `cat`, `list-…`, `is-…`), with `--user` or the system's; give `journalctl` `-n` or `--since`. `git` takes `-C /full/path` and `log`, `show`, `status`, `diff`, `branch`, `ls-files`, `rev-parse`, `cat-file`, `for-each-ref`; `docker` `ps`, `images`, `inspect`, `logs`; `tailscale` `status`, `serve status`; `nvidia-smi` its queries. Paths are full paths; `..` is refused; secret files are refused and secret-looking values hidden. 20 seconds and 200 KB of output at most.
+
+It answers the exit code, the output and the errors. What you read of the server may be passed on only to an admin, or to anyone when an admin lets you read it for anyone's requests: `may` says so for a person (`may_have_server_reads`). Each call is recorded with whom you work for, and admins see it.
+
+Example: `server_run` with `command` "journalctl" and `args` ["--user", "-u", "polybius", "-n", "80"] → the last lines of Polybius's own log.
