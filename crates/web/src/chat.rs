@@ -1384,7 +1384,7 @@ fn conversation_header(store: Store) -> View {
         })
     });
     view! {
-        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
             // (Its picture and name stand where the messages' do, below: the same inset from the column's edge, the same
             // gap; its last button as far in from the other edge.)
             div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 px-[var(--msg-inset)]") {
@@ -1648,11 +1648,9 @@ pub fn Conversation() -> View {
 
     view! {
         section(class="conversation-stage relative h-full min-w-0") {
-            // Messages and a profile scroll under the header, and over the message box, through their blurs: one pair
-            // for the whole conversation, never drawn again as the chat and the profile switch under them (the message
-            // box's height stays, from the chat: `data-size-var-on`). The folder's panes sit between them and need none.
-            div(class=move || if pane.get() == Pane::Folder { "menu-blur upper invisible" } else { "menu-blur upper" }, data-blur="to top", aria-hidden="true")
-            div(class=move || if pane.get() == Pane::Folder { "menu-blur lower invisible" } else { "menu-blur lower" }, data-blur="to bottom", aria-hidden="true")
+            // (Messages, a profile and a channel's details scroll under the header and over the message box through
+            // the stage's blurs, app.rs: the message box's height stays, from the chat, `data-size-var-on`. The
+            // folder's panes have bars of their own, and the stage shows no blur over them.)
             // On a phone, where no button brings the sidebar in, a soft glow of the theme's accent at the screen's top,
             // above the header, says something is unread in another conversation: it fades in as the first such thing
             // comes, and is there already when one opens a conversation with something unread elsewhere (styles.css).

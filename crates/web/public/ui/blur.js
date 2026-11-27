@@ -9,7 +9,7 @@
 //                                                    a menu's text, which never stops at a hard edge as it scrolls
 //   data-size-var="--name"                           the element's height, in px, kept in --name on its parent
 //
-// The method, the same everywhere (Amon, 2026-11-27: "the methodology needs to be the same everywhere in the app"): a
+// The method, the same everywhere: a
 // field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows from nothing, along its curve
 // (`--blur-curve`, themes.css: as the square of the distance), to the
 // full blur (`--blur-radius`) and the tint comes in with it, then, past the ramp, full blur and full tint to the field's
@@ -253,18 +253,30 @@ function scrollEdges(scroller) {
 }
 
 // data-size-var: the height as laid out, in whole px, on the parent (or on the closest ancestor `data-size-var-on`
-// names, if it is in one, for what is shared above the parent: the stage's blur over the message box), as soon as it
-// changes.
+// names, if it is in one, for what is shared above the parent: the stage's blurs, under its header and over its message
+// box), as soon as it changes. Shared above the parent, only the view that shows writes it: one kept in the page under
+// another (in a `view-layer` away) writes nothing, and writes again as soon as it shows.
 function sizeVar(element, name) {
 	if (!name || !name.startsWith("--")) return () => {}
 	const on = element.getAttribute("data-size-var-on")
+	const host = (on && element.parentElement?.closest(on)) || element.parentElement
+	const shared = host && host !== element.parentElement
 	const write = () => {
-		const host = (on && element.parentElement?.closest(on)) || element.parentElement
-		if (host) host.style.setProperty(name, `${element.offsetHeight}px`)
+		if (!host || (shared && element.closest(".view-layer.away"))) return
+		host.style.setProperty(name, `${element.offsetHeight}px`)
 	}
 	const unwatch = watchSize(element, write)
+	let layers = null
+	if (shared) {
+		layers = new MutationObserver(write)
+		for (let layer = element.closest(".view-layer"); layer && host.contains(layer); layer = layer.parentElement?.closest(".view-layer"))
+			layers.observe(layer, {attributes: true, attributeFilter: ["class"]})
+	}
 	write()
-	return unwatch
+	return () => {
+		unwatch()
+		layers?.disconnect()
+	}
 }
 
 // Sets an element up for the first of its marks that applies, once.

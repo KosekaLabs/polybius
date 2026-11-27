@@ -85,8 +85,7 @@ pub fn WaitingView() -> View {
     };
     view! {
         section(class="waiting-page relative h-full") {
-            div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
                 div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
                     (crate::ui::channel_badge(Some("inbox-unread".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
                     h1(class="min-w-0 flex-1 truncate px-1/3 text-[15px] font-semibold leading-tight tracking-tight") { (tr("Waiting for you")) }
@@ -94,7 +93,7 @@ pub fn WaitingView() -> View {
             }
             div(
                 class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
                 aria-live="polite",
             ) {
                 div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") { (body) }

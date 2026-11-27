@@ -265,8 +265,7 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
                 })
             }
         }
-        div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
-        div(class="notes-foot", data-size-var="--composer-height") {
+        div(class="notes-foot", data-size-var="--composer-height", data-size-var-on=".main-area") {
             button(
                 r#type="button",
                 class="btn btn-icon btn-glass notes-new",
@@ -1064,8 +1063,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                     ) { (said.get_clone()) }
                 }
             }
-            div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
-            div(class="notes-foot", data-size-var="--composer-height") { (recorder_view) }
+                div(class="notes-foot", data-size-var="--composer-height", data-size-var-on=".main-area") { (recorder_view) }
         }
     }
 }

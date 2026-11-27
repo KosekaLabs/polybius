@@ -672,20 +672,38 @@
 		}
 	}
 
-	/* Views kept in the page while another shows in their place (ui.rs, `layer_class`): laid over one another, the one
-	   not shown hidden (and inert), each kept as it was left. No opacity or transform here: either would make the layer
-	   the backdrop of the glass inside it, which would then blur nothing. */
-	/* A view of the stage, or of a conversation (its chat, files, a profile): switching shows one and hides the other at
-	   once, only their content, under the blurs, which stay as they are (ui.rs, `cross_fade`). (No fade: a view fading
-	   would be a layer of its own meanwhile, its message box under the blur over it.) */
+	/* Views kept in the page while another shows in their place (ui.rs, `layer_class`): a view of the stage, or of a
+	   conversation (its chat, files, a profile, a channel's details), laid over one another, the one not shown hidden
+	   (and inert), each kept as it was left. Switching cross-fades them, quickly (a view's time, --mid), under the
+	   stage's blurs, which stay as they are (app.rs). The fade is on each layer's children, never on the layer: a layer
+	   fading would be a group of its own meanwhile, its header and message box under the blurs that lie over the
+	   layers. (The layer that goes stays visible until its fade ends.) */
 	.view-layer {
 		position: absolute;
 		inset: 0;
+		transition: visibility 0s linear 0s;
+	}
+
+	.view-layer > * {
+		transition: opacity var(--mid) var(--ease);
 	}
 
 	.view-layer.away {
 		visibility: hidden;
 		pointer-events: none;
+		transition-delay: var(--mid);
+	}
+
+	.view-layer.away > * {
+		opacity: 0;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.view-layer,
+		.view-layer.away,
+		.view-layer > * {
+			transition: none;
+		}
 	}
 
 	/* Where a dialog floats (ui.rs, `dialog`): a space from the window's edges, and clear of a phone's notch, rounded
@@ -861,6 +879,25 @@
 		.menu-blur.edge-blur {
 			display: block;
 		}
+	}
+
+	/* The stage's own two blurs (app.rs): one under the header, one over the foot, whatever view shows in the stage;
+	   the views carry none of their own. Over a message box (a conversation, the search) the lower one is the box's;
+	   where nothing is below (the settings, the cards waiting), it is the window's edge, short, over the home indicator
+	   on a phone; over a channel's files (panes with bars of their own) and the server's resources (the key numbers'
+	   bar, the terminals' pane) neither shows. */
+	.main-area[data-foot="edge"] > .stage-blur.lower {
+		--blur-ramp: var(--header-ramp);
+		bottom: 0;
+		z-index: 20;
+		height: calc(var(--safe-bottom) + var(--header-ramp));
+		transform: none;
+	}
+
+	.main-area[data-head="none"] > .stage-blur.upper,
+	.main-area[data-foot="none"] > .stage-blur.lower,
+	.main-area[data-screen="server"]:has(> .view-layer:not(.away) .server-view:not(.settings)) > .stage-blur {
+		visibility: hidden;
 	}
 
 	/* What went wrong in a place (composer.rs, `fault_bar`): a pill of glass over the message box, in the record colour,
@@ -3764,7 +3801,7 @@
 	/* A voice message's transcript, in its menu (`attachments::voice_said_html`, and the message box's, prompt.js): it
 	   scrolls edge to edge of the menu, under its header, a pill of glass the menu's whole width ("Voice message" on its
 	   left, its length on its right) that blurs what passes under it, as the conversation's header buttons do. No blur
-	   gradient inside the menu (Amon, 2026-11-27: too much in so small a window). `--said-inset` is the menu's padding,
+	   gradient inside the menu (too much in so small a window). `--said-inset` is the menu's padding,
 	   which it reaches over. */
 	.voice-said {
 		--said-pill: 2rem;

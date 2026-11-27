@@ -384,7 +384,7 @@ fn header(
         })
     };
     view! {
-        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
             div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
                 (crate::ui::channel_badge(Some("server-minimalistic".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
                 div(class="min-w-0 flex-1 px-1/3") {
@@ -431,7 +431,7 @@ pub fn ServerView() -> View {
             view! {
                 div(
                     class="server-settings glass-page absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                    style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                    style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
                 ) {
                     div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
                 }
@@ -516,11 +516,9 @@ pub fn ServerView() -> View {
                 (terminals_pane)
             }
             div(class="server-settings-layer", "inert"=move || crate::ui::inert(side.get() != Side::Settings)) {
-                // (The cards pass under the header through its blur gradient, as the settings' do, on a computer as on
-                // a phone.)
-                div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
+                // (The cards pass under the header and down to the window's edge through the stage's blurs, as the
+                // settings' do: app.rs.)
                 (settings)
-                div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
             }
             (down)
         }
