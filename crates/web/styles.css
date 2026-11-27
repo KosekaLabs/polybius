@@ -1521,13 +1521,15 @@
 	 * --top-edge.) */
 	.pane-head {
 		box-sizing: content-box;
-		height: var(--entry-height);
+		min-height: var(--entry-height);
 		padding-top: var(--top-inset);
 	}
 
-	/* With the server's pill under the workspace's (an admin's), two entries tall; the list starts under both. */
-	.pane-head:has(> .server-entry) {
-		height: calc(var(--entry-height) * 2 + var(--space-1-3));
+	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Waiting for you, the channels', the
+	 * parties'): one entry apart by the same gap, so a pill added under the header's sits as the lists' do. The header
+	 * grows with what it holds (its height is measured, `--bar-top`), and the list starts under it all. */
+	.pane-head > .side-entry + .side-entry {
+		margin-top: var(--space-1-5);
 	}
 
 	/* The header of the main area (a conversation's, a channel's, the settings', the Server view's): its line, as tall
@@ -6011,10 +6013,6 @@
 
 	/* The server's own pill, under the workspace's (an admin's): its icon in a soft circle, as a channel's, and the
 	 * update's quiet mark on it while one is out. */
-	.server-entry {
-		margin-top: var(--space-1-3);
-	}
-
 	.server-pill .dot.update-mark {
 		top: 0;
 		right: 0;
