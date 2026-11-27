@@ -6909,7 +6909,11 @@
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		padding-top: calc(var(--folders-top, 3rem) + var(--space));
-		padding-bottom: calc(var(--folders-foot, 4rem) + var(--header-ramp));
+		padding-bottom: calc(var(--keyboard-lift, 0px) + var(--folders-foot, 4rem) + var(--header-ramp));
+		/* (While Polybius's own keyboard is up, the folders scroll up above it and the search over it: a folder being
+		   named stays whole in view, the ones above passing under the blur at the top. `data-keyboard-room="own"`.) */
+		scroll-padding-top: calc(var(--folders-top, 3rem) + var(--space));
+		scroll-padding-bottom: calc(var(--keyboard-lift, 0px) + var(--folders-foot, 4rem) + var(--space));
 	}
 
 	/* Its handle floats at its top, and its search at its foot (rising with Polybius's own keyboard), the folders
@@ -7287,6 +7291,7 @@
 		font-size: 0.8125rem;
 		font-weight: 500;
 		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
 	}
 
 	.note-sheet {
@@ -7529,6 +7534,9 @@
 	   (on the compositor, as the message box does); the + at its start, then the strip that slides sideways, fading
 	   at its ends as its buttons pass them. */
 	.note-tools {
+		/* How high its foot stands over Polybius's own keyboard while it is up: clear of the keyboard's grip line
+		   (keyboard.css, .pkb-grip, 26px). */
+		--note-tools-rise: 32px;
 		position: absolute;
 		left: 0;
 		right: 0;
@@ -7555,7 +7563,7 @@
 	}
 
 	:root.own-keyboard-up .note-tools {
-		transform: translateY(calc(-1 * var(--keyboard-lift, 0px) + var(--safe-bottom, 0px) + var(--space) - 14px));
+		transform: translateY(calc(-1 * var(--keyboard-lift, 0px) + var(--safe-bottom, 0px) + var(--space) - var(--note-tools-rise)));
 	}
 
 	.note-tools-strip {
@@ -7705,7 +7713,7 @@
 	}
 
 	:root.own-keyboard-up .note-scroll {
-		--note-suggest-room: 5rem;
+		--note-suggest-room: 6rem;
 	}
 
 	/* Its lower blur, with no message box under the note: a short ramp at the window's bottom, and, with Polybius's own
@@ -7719,13 +7727,13 @@
 	}
 
 	:root.own-keyboard-up .note-open-layer > .menu-blur.lower {
-		height: calc(var(--header-ramp) + 5rem + var(--note-tools-height, 3rem) + var(--own-keyboard, 0px));
+		height: calc(var(--header-ramp) + 6rem + var(--note-tools-height, 3rem) + var(--own-keyboard, 0px));
 	}
 
 	/* The suggestions over the keyboard stand above the bar, clear of it and its shadow, while a note is open (the bar's
-	   foot sits 14px over the keyboard, .note-tools). */
+	   foot stands 32px over the keyboard, .note-tools). */
 	:root:has(.note-tools) .pkb-suggest.pkb-suggest-field {
-		bottom: calc(var(--own-keyboard, 0px) + 14px + var(--note-tools-height, 3rem) + 12px);
+		bottom: calc(var(--own-keyboard, 0px) + 32px + var(--note-tools-height, 3rem) + 12px);
 	}
 
 	.note-title-field,

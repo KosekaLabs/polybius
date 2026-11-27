@@ -521,6 +521,15 @@
 	pointer-events: none;
 }
 
+/* On a phone, the sidebar coming in (open, or a finger drawing it in) puts the suggestions away at once; they come back
+   as it goes. */
+@media (max-width: 767px) {
+	:root:has(.sidebar-veil.open, .sidebar-veil[data-dragging]) .pkb-suggest {
+		opacity: 0;
+		pointer-events: none;
+	}
+}
+
 .pkb-suggest-pill {
 	min-width: 0;
 	max-width: 34vw;

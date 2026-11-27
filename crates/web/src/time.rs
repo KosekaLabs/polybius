@@ -86,3 +86,19 @@ pub fn short_day(at: Timestamp) -> String {
         }
     }
 }
+
+/// The day a moment fell on, abbreviated, for an open note's bar: `Today`, `Yesterday`, or `Wed, Nov 25` (the year
+/// added when it is not this one's; as the language shown writes it).
+pub fn abbreviated_day(at: Timestamp) -> String {
+    match day_of(at) {
+        Day::Today => crate::i18n::tr("Today").to_owned(),
+        Day::Yesterday => crate::i18n::tr("Yesterday").to_owned(),
+        Day::On(_) => {
+            let mut parts = vec![("weekday", "short"), ("day", "numeric"), ("month", "short")];
+            if date(at).get_full_year() != Date::new_0().get_full_year() {
+                parts.push(("year", "numeric"));
+            }
+            date(at).to_locale_date_string(&crate::i18n::locale(), &options(&parts)).into()
+        }
+    }
+}
