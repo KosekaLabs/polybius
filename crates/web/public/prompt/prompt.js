@@ -15,8 +15,8 @@
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start, the send button at its
 // end) or "bubble", for a box that is a bubble of a conversation: no glass of its own, the attach button always at its
-// start and the record button always at its end, and no send button. There, Enter sends on a computer (Shift+Enter
-// breaks the line); on a touch screen, the bar above Polybius's keyboard sends while it is up, else a thin bar under
+// start and the record button always at its end, and no send button. There, Enter sends on a computer, and on a touch
+// screen while a keyboard plugged in types (Shift+Enter breaks the line); else, on a touch screen, the bar above Polybius's keyboard sends while it is up, else a thin bar under
 // the text, while there is something to send (swiped up, or tapped twice). `tools: false` leaves out the attach and record
 // buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
@@ -111,6 +111,9 @@ const PLAIN_ONLY = (() => {
 
 const coarsePointer = matchMedia("(pointer: coarse)")
 const isTouch = () => coarsePointer.matches
+// Typing as on a touch screen: a finger for a pointer, and no keyboard plugged in typing (`hard-keys`, keyboard.js: an
+// iPad with its keyboard sends with Enter and shows no send bar, as a computer).
+const touchTyping = () => isTouch() && !document.documentElement.classList.contains("hard-keys")
 
 // ====================================================================================================================
 // What every box on the page shares: the stylesheet, the internal clipboard and whether Ctrl or Cmd is held.
@@ -1576,7 +1579,7 @@ function mount(host, options) {
 	editor.setAttribute("aria-label", placeholderText || tr("Message"))
 	editor.setAttribute("aria-placeholder", placeholderText)
 	editor.setAttribute("autocapitalize", "sentences")
-	editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
+	editor.setAttribute("enterkeyhint", touchTyping() ? "enter" : "send")
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
@@ -1598,7 +1601,7 @@ function mount(host, options) {
 		send,
 		...(bubble && takesFiles ? [sendBar] : [])
 	)
-	root.toggleAttribute("data-touch", isTouch())
+	root.toggleAttribute("data-touch", touchTyping())
 	root.append(mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
@@ -2718,6 +2721,9 @@ function mount(host, options) {
 		drawsCaret = own
 		editor.spellcheck = !own
 		root.toggleAttribute("data-own-keyboard", own)
+		// (A keyboard plugged in, or no longer: Enter and the send bar follow.)
+		root.toggleAttribute("data-touch", touchTyping())
+		editor.setAttribute("enterkeyhint", touchTyping() ? "enter" : "send")
 		if (own && focused()) ownKeyboard().show(keyboardHooks)
 		scheduleCaret(false)
 	}
@@ -3206,7 +3212,7 @@ function mount(host, options) {
 		if (key === "Enter") {
 			if (disabled) return
 			event.preventDefault()
-			if (event.shiftKey || isTouch() || caretInCode()) insertNewline()
+			if (event.shiftKey || touchTyping() || caretInCode()) insertNewline()
 			else submit()
 			return
 		}
@@ -3864,10 +3870,7 @@ function mount(host, options) {
 		}
 	})
 
-	listen(coarsePointer, "change", () => {
-		editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
-		applyInputMode()
-	})
+	listen(coarsePointer, "change", applyInputMode)
 
 	// ---- Events: files dropped anywhere on the box -----------------------------------------------------------------
 
