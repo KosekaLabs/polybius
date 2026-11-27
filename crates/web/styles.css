@@ -3156,6 +3156,18 @@
 		vertical-align: top;
 	}
 
+	/* One that leads its line (markdown.rs, `lead_miniatures`) stands at the line's start as a block of lines: the text
+	   after it goes on beside it, line under line, then under it once past its foot, as in the message box. */
+	a.file-chip.lead[data-image],
+	a.file-chip.lead[data-page] {
+		float: left;
+	}
+
+	/* (A message holds its miniatures whole: the next message starts under them.) */
+	.message-body {
+		display: flow-root;
+	}
+
 	a.file-chip[data-image] .file-chip-face {
 		display: grid;
 		place-items: center;
@@ -6588,10 +6600,12 @@
 	}
 
 	/* The calendar: a column per week, a square per day, 2 pixels of surface between them. It scrolls sideways where it
-	 * does not fit (a phone), its newest weeks in view. */
+	 * does not fit (a phone), its newest weeks in view. A scroller cuts what passes its edges: room on each side, taken
+	 * back by the margins, so the ring of a square at the edge (below) shows whole, the calendar where it was. */
 	.heat-scroll {
 		overflow-x: auto;
-		padding: var(--space-1-3) 0;
+		margin: 0 -3px;
+		padding: var(--space-1-3) 3px;
 		scrollbar-width: thin;
 	}
 

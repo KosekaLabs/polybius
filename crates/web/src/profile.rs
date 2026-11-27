@@ -1,5 +1,5 @@
-//! A party's profile, in a glass dialog over the app (from the button on their sidebar entry, a long press on it, or
-//! their direct conversation's header): their picture, name, role, handle, bio and GitHub account; for an agent, what it
+//! A party's profile, in the stage, in one's direct conversation with them (`Pane::Profile`, from the button on their
+//! sidebar entry, a long press on it, or their direct conversation's header: `parties::open_profile`): their picture, name, role, handle, bio and GitHub account; for an agent, what it
 //! knows of the one looking (`memory.rs`); a person's devices (each with its theme, `devices.rs`); then, for all the projects one shares with them or for one of them, the
 //! commits that count as theirs over the last 53 weeks (a calendar, as GitHub draws one); and the time they spent in
 //! Polybius (as a phone's screen time), over a period of its own filter (all time, a year, a quarter, a month or a
@@ -535,7 +535,7 @@ fn tip_of(element: &web_sys::Element, frame: &web_sys::Element) -> Option<Tip> {
     Some(Tip { value: value.to_owned(), label: label.to_owned(), x, y: mark_box.top() - frame_box.top() })
 }
 
-/// A party's profile, for the dialog.
+/// A party's profile, for the stage.
 pub fn party_profile(store: Store, id: Id) -> View {
     let project = create_signal(None::<Id>);
     let profile = create_signal(None::<PartyProfile>);

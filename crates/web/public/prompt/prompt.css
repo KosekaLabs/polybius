@@ -481,6 +481,13 @@
 	vertical-align: top;
 }
 
+/* One that leads its line (nothing before it there but other such files: prompt.js, `pbx-lead`) stands at the line's
+   start as a block of lines: the text after it goes on beside it, line under line, then under it once past its foot,
+   and the caret after it stands on its first line, to its right. */
+.pbx-chip.pbx-shot.pbx-lead {
+	float: left;
+}
+
 .pbx-shot .pbx-chip-face {
 	display: grid;
 	place-items: center;

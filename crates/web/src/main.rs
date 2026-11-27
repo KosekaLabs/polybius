@@ -15,6 +15,7 @@ mod builds;
 mod calls;
 mod channels;
 mod chat;
+mod clock;
 mod code;
 mod commits;
 mod composer;

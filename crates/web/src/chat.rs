@@ -131,7 +131,11 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
             // (The timer stays where it is until the finger lifts: it is never dropped while it runs.)
             let timeout = Timeout::new(HOLD_MS, move || {
                 HELD_PRESS.set(true);
-                store.dialog.set(Some(dialog));
+                // (A profile shows in the stage, in one's conversation with them.)
+                match dialog {
+                    Dialog::Profile(user) => crate::parties::open_profile(store, user),
+                    other => store.dialog.set(Some(other)),
+                }
             });
             WAIT.with_borrow_mut(|w| *w = Some((timeout, e.client_x(), e.client_y())));
         }
@@ -274,10 +278,13 @@ pub fn Sidebar() -> View {
     let channels = create_selector(move || store.channels.with(|cs| listed_channels(cs)));
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
     // (Cross-faded, unless the sidebar slides away over it on a phone.)
+    // (Pressed again while they show, it closes them, back to the conversation.)
     let open_settings = move |_| {
         if store.sidebar_open.get_untracked() {
             store.screen.set(Screen::Settings);
             store.sidebar_open.set(false);
+        } else if store.screen.get_untracked() == Screen::Settings {
+            crate::ui::cross_fade(move || store.screen.set(Screen::Chat));
         } else {
             crate::ui::cross_fade(move || store.screen.set(Screen::Settings));
         }
@@ -1406,14 +1413,21 @@ fn conversation_header(store: Store) -> View {
                                 } else {
                                     tr("Your profile").to_owned()
                                 };
+                                // (On the profile, it brings the conversation back.)
+                                let on_profile = create_selector(move || store.pane.get() == Pane::Profile);
                                 view! {
                                     button(
                                         r#type="button",
                                         class="btn btn-icon btn-glass h-10 w-10",
-                                        aria-label=label,
-                                        title=tr("Profile"),
-                                        on:click=move |_| store.dialog.set(Some(Dialog::Profile(user))),
-                                    ) { (icon("user-circle", "h-5 w-5")) }
+                                        aria-label=move || if on_profile.get() { tr("Back to the conversation").to_owned() } else { label.clone() },
+                                        title=move || if on_profile.get() { tr("Conversation") } else { tr("Profile") },
+                                        on:click=move |_| {
+                                            let to = if on_profile.get_untracked() { Pane::Chat } else { Pane::Profile };
+                                            crate::ui::cross_fade(move || store.pane.set(to));
+                                        },
+                                    ) {
+                                        (if on_profile.get() { icon("chat-round-line", "h-5 w-5") } else { icon("user-circle", "h-5 w-5") })
+                                    }
                                 }
                             }
                             None => view! {},
@@ -1434,7 +1448,7 @@ fn conversation_header(store: Store) -> View {
                                     _ => "",
                                 },
                                 on:click=move |_| match profile_target {
-                                    Some(user) => store.dialog.set(Some(Dialog::Profile(user))),
+                                    Some(_) => crate::ui::cross_fade(move || store.pane.set(Pane::Profile)),
                                     None => store.dialog.set(Some(Dialog::Channel(id))),
                                 },
                             ) { (lines) }
@@ -1531,6 +1545,28 @@ pub fn Conversation() -> View {
                 Pane::Folder if !folder_made.get_untracked() => folder_made.set(true),
                 _ => {}
             });
+            // The other party's profile (one's own in one's notes to self), made each time it shows: as the settings
+            // show in the stage, scrolling under the header and its blur.
+            let profile = move || {
+                if pane.get() != Pane::Profile {
+                    return view! {};
+                }
+                let Some(user) = current.and_then(|id| store.channel(id)).filter(|c| c.kind == ChannelKind::Direct).map(
+                    |c| store.other_member(&c).unwrap_or_else(|| store.me_id()),
+                ) else {
+                    return view! {};
+                };
+                untrack(|| {
+                    view! {
+                        div(
+                            class="profile-stage absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                        ) {
+                            div(class="mx-auto w-full max-w-2xl") { (crate::profile::party_profile(store, user)) }
+                        }
+                    }
+                })
+            };
             let chat = move || {
                 if !chat_made.get() {
                     return view! {};
@@ -1548,14 +1584,16 @@ pub fn Conversation() -> View {
             view! {
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Chat), "inert"=move || crate::ui::inert(pane.get() != Pane::Chat)) { (chat) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Folder), "inert"=move || crate::ui::inert(pane.get() != Pane::Folder)) { (folder) }
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Profile), "inert"=move || crate::ui::inert(pane.get() != Pane::Profile)) { (profile) }
             }
         })
     };
 
     view! {
         section(class="relative h-full min-w-0") {
-            // Messages scroll under the header, through its blur; the folder's panes sit below it and need none.
-            div(class=move || if pane.get() == Pane::Chat { "menu-blur upper" } else { "menu-blur upper invisible" }, data-blur="to top", aria-hidden="true")
+            // Messages and a profile scroll under the header, through its blur; the folder's panes sit below it and need
+            // none.
+            div(class=move || if pane.get() == Pane::Folder { "menu-blur upper invisible" } else { "menu-blur upper" }, data-blur="to top", aria-hidden="true")
             // On a phone, where no button brings the sidebar in, a soft glow of the theme's accent at the screen's top,
             // above the header, says something is unread in another conversation: it fades in as the first such thing
             // comes, and is there already when one opens a conversation with something unread elsewhere (styles.css).

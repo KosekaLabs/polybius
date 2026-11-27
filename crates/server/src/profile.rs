@@ -90,6 +90,12 @@ pub fn language_key(user: Id) -> String {
     format!("language:{user}")
 }
 
+/// The setting keeping the clock a person reads times on (`EditProfile::clock`: `24` or `12`), absent for their
+/// language's own: kept as the language is.
+pub fn clock_key(user: Id) -> String {
+    format!("clock:{user}")
+}
+
 /// `PATCH /api/me`: changes the name shown, the username, one's bio, whether one's drafts show live, and the language
 /// of one's interface, each only if given.
 pub async fn edit(
@@ -105,6 +111,11 @@ pub async fn edit(
             .language
             .as_deref()
             .map(|raw| polybius_protocol::clean_language(raw).map_err(|problem| ApiError::BadRequest(problem.into())))
+            .transpose()?;
+        let clock = form
+            .clock
+            .as_deref()
+            .map(|raw| polybius_protocol::clean_clock(raw).map_err(|problem| ApiError::BadRequest(problem.into())))
             .transpose()?;
         let _gate = state.writes.lock().await;
         // (A username is the server's: no one else here, and no workspace's agent, has it.)
@@ -126,6 +137,10 @@ pub async fn edit(
         if let Some(language) = &language {
             let kept = (!language.is_empty()).then_some(language.as_str());
             crate::db::set_setting(&state.accounts, &language_key(me.id), kept).await?;
+        }
+        if let Some(clock) = &clock {
+            let kept = (!clock.is_empty()).then_some(clock.as_str());
+            crate::db::set_setting(&state.accounts, &clock_key(me.id), kept).await?;
         }
         Ok(Json(updated(&state, me.id).await?))
     })
@@ -335,6 +350,36 @@ mod tests {
         let renamed = Json(EditProfile { display_name: Some("Bo B".into()), ..EditProfile::default() });
         assert_eq!(edit(State(state.clone()), me().await, renamed).await.unwrap().0.bio, "é".repeat(300));
         assert_eq!(edit(State(state.clone()), me().await, with_bio(" ")).await.unwrap().0.bio, "");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn ones_clock_follows_one_and_only_one() {
+        let (state, data, users) = crate::deploy::tests::people("clock").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let current = |id: Id| {
+            let state = state.clone();
+            async move { CurrentUser(user_by_id(&state.db, id).await.unwrap().unwrap()) }
+        };
+        let with_clock = |code: &str| Json(EditProfile { clock: Some(code.into()), ..EditProfile::default() });
+        let clock_of = |id: Id| {
+            let state = state.clone();
+            async move { crate::chat::workspace(State(state), current(id).await).await.unwrap().0.clock }
+        };
+        assert_eq!(clock_of(bo.id).await, None);
+        let _ = edit(State(state.clone()), current(bo.id).await, with_clock(" 24 ")).await.unwrap();
+        assert_eq!(clock_of(bo.id).await.as_deref(), Some("24"));
+        assert_eq!(clock_of(ada.id).await, None);
+        for refused in ["13", "24h", "am"] {
+            let result = edit(State(state.clone()), current(bo.id).await, with_clock(refused)).await;
+            assert!(matches!(result, Err(ApiError::BadRequest(_))), "{refused:?}");
+        }
+        assert_eq!(clock_of(bo.id).await.as_deref(), Some("24"));
+        let _ = edit(State(state.clone()), current(bo.id).await, with_clock("12")).await.unwrap();
+        assert_eq!(clock_of(bo.id).await.as_deref(), Some("12"));
+        let _ = edit(State(state.clone()), current(bo.id).await, with_clock("")).await.unwrap();
+        assert_eq!(clock_of(bo.id).await, None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

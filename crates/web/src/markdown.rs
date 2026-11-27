@@ -774,9 +774,35 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
             other => events.push(other.into_static()),
         }
     }
+    lead_miniatures(&mut events);
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
     out
+}
+
+/// Marks each miniature (a picture's, a video's, a page's) that leads its line, nothing before it there but other such
+/// miniatures: it stands at the line's start as a block of lines, the text after it beside it, line under line, then
+/// under it once past its foot (styles.css, `a.file-chip.lead`), as in the message box (prompt.css, `pbx-lead`).
+fn lead_miniatures(events: &mut [Event<'static>]) {
+    const CHIP: &str = r#"<a class="file-chip" "#;
+    let mut leads = false;
+    for event in events.iter_mut() {
+        match event {
+            Event::Start(Tag::Paragraph | Tag::Item | Tag::TableCell | Tag::Heading { .. })
+            | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::TableCell | TagEnd::Heading(_))
+            | Event::HardBreak
+            | Event::SoftBreak => leads = true,
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {}
+            Event::Text(text) if text.trim().is_empty() => {}
+            Event::InlineHtml(html)
+                if leads && html.starts_with(CHIP) && (html.contains(" data-image=") || html.contains(" data-page=")) =>
+            {
+                *html = CowStr::from(html.replacen(CHIP, r#"<a class="file-chip lead" "#, 1));
+            }
+            _ => leads = false,
+        }
+    }
 }
 
 #[cfg(test)]

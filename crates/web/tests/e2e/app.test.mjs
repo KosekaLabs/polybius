@@ -336,7 +336,10 @@ const BLUR_PROBLEMS = `((within) => {
 		if (near > 0.05) problems.push(what + ": blurred at its near edge already (" + near.toFixed(2) + " px)")
 		if (end < cap * 0.97) problems.push(what + ": only " + end.toFixed(2) + " px of blur at its ramp's end, not " + cap)
 		if (far < cap * 0.97) problems.push(what + ": only " + far.toFixed(2) + " px of blur at its far edge, not " + cap)
-		if (Math.abs(half - cap / 2) > cap * 0.15) problems.push(what + ": " + half.toFixed(2) + " px halfway up its ramp, not an even ramp")
+		// (Halfway up a ramp, the blur its curve gives there: half the full blur on an even ramp, a quarter on a square.)
+		const curve = px(style.getPropertyValue("--blur-curve")) || 1
+		const expected = cap * Math.pow(0.5, curve)
+		if (Math.abs(half - expected) > cap * 0.15) problems.push(what + ": " + half.toFixed(2) + " px halfway up its ramp, not " + expected.toFixed(2) + " as its curve says")
 		const tint = [...field.children].find((l) => l.classList.contains("fog-tint"))
 		if (tint && getComputedStyle(tint).display !== "none") {
 			const full = /(?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(tint.style.maskImage || tint.style.webkitMaskImage || "")

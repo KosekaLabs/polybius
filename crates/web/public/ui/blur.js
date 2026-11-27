@@ -62,19 +62,25 @@ function token(style, name, fallback) {
 	return Number.isFinite(value) ? value : fallback
 }
 
-// The layers that follow a slope (px of blur per px of distance) in increments of `step`, up to `cap`, over `reach` px:
-// each layer's radius and the stretch over which it turns from transparent to opaque.
-function layersFor(reach, slope, step, cap) {
+// The layers of a ramp `ramp` px long, in a field `reach` px long, whose blur grows from nothing to `cap` as the
+// distance's power `curve` (1: evenly; 2: as its square, slowly at first, so that the eye sees it come in evenly, as it
+// notices the first pixel of blur far more than the last): each layer's radius and the stretch over which it turns from
+// transparent to opaque. Evenly, the blur goes up in steps of `step`; on a curve, in steps that double from `step`, so
+// that its first steps are too small to see. Past the ramp, the blur stays full.
+function layersFor(reach, ramp, curve, step, cap) {
 	const layers = []
-	if (!(reach > 0) || !(slope > 0) || !(step > 0) || !(cap > 0)) return layers
+	if (!(reach > 0) || !(ramp > 0) || !(step > 0) || !(cap > 0) || !(curve >= 1)) return layers
+	const at = (blur) => ramp * Math.pow(blur / cap, 1 / curve)
 	let reached = 0
+	let next = step
 	while (reached < cap) {
-		const from = reached / slope
+		const from = at(reached)
 		// (A hair's tolerance: the steps' sums are not exact in floating point.)
-		if (from >= reach - 0.01) break
-		const target = Math.min(reached + step, cap)
-		layers.push({radius: Math.sqrt(target * target - reached * reached), from, to: target / slope})
+		if (from >= reach - 0.01 || cap - reached < 0.001) break
+		const target = Math.min(next, cap)
+		layers.push({radius: Math.sqrt(target * target - reached * reached), from, to: at(target)})
 		reached = target
+		next = curve > 1 ? target * 2 : target + step
 	}
 	return layers
 }
@@ -116,9 +122,9 @@ class Ramp {
 		const style = getComputedStyle(this.field)
 		const cap = token(style, "--blur-radius", 8)
 		const ramp = rampOf(style, reach)
-		const slope = cap / ramp
-		const step = token(style, "--blur-step", 1.6)
-		const plan = layersFor(reach, slope, step, cap)
+		const curve = token(style, "--blur-curve", 1)
+		const step = curve > 1 ? token(style, "--blur-first", 0.25) : token(style, "--blur-step", 1.6)
+		const plan = layersFor(reach, ramp, curve, step, cap)
 
 		while (this.layers.length < plan.length) {
 			const layer = document.createElement("div")

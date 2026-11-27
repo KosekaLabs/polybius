@@ -627,7 +627,11 @@ function withChips(nodes, queue) {
 					if (file) {
 						const previous = queue.text[queue.at - 1]
 						if (previous === undefined || previous === "\n" || previous === OBJECT) out.push({anchor: true})
-						out.push({chip: file})
+						// (It leads its line when nothing but other leading files stands before it there: a picture that
+						// leads stands at the line's start, the text after it on the lines beside it.)
+						const lead = previous === undefined || previous === "\n" || (previous === OBJECT && queue.lead)
+						queue.lead = lead
+						out.push({chip: file, lead})
 						if (queue.at === queue.text.length - 1) out.push({anchor: true})
 					}
 					queue.at++
@@ -646,7 +650,7 @@ function treePrint(nodes) {
 	let out = ""
 	for (const node of nodes) {
 		if (typeof node === "string") out += node
-		else if (node.chip) out += "\u0001c"
+		else if (node.chip) out += node.lead ? "\u0001C" : "\u0001c"
 		else if (node.anchor) out += "\u0001a"
 		else if (node.tail) out += "\u0001t"
 		else out += `\u0002${node.tag.toUpperCase()}.${node.cls}|${node.href ?? ""}\u0003${treePrint(node.kids)}\u0004`
@@ -659,7 +663,8 @@ function domPrint(parent) {
 	for (let node = parent.firstChild; node; node = node.nextSibling) {
 		if (node.nodeType === Node.TEXT_NODE) out += node.data
 		else if (node.nodeType !== Node.ELEMENT_NODE) continue
-		else if (node.classList.contains("pbx-chip")) out += node[FILE] ? "\u0001c" : "\u0001?"
+		else if (node.classList.contains("pbx-chip"))
+			out += node[FILE] ? (node.classList.contains("pbx-lead") ? "\u0001C" : "\u0001c") : "\u0001?"
 		// (An anchor something was typed into is drawn again, without it.)
 		else if (node.classList.contains("pbx-anchor")) out += node.textContent === ANCHOR ? "\u0001a" : "\u0001?"
 		else if (node.tagName === "BR") out += node.hasAttribute("data-pbx-tail") ? "\u0001t" : "\u0001b"
@@ -1178,6 +1183,7 @@ function buildTree(nodes, parent, cache, previous) {
 			let chip = previous.get(node.chip)
 			if (!chip || cache.has(node.chip)) chip = makeChip(node.chip)
 			else drawChip(chip, node.chip)
+			chip.classList.toggle("pbx-lead", !!node.lead)
 			cache.set(node.chip, chip)
 			parent.append(chip)
 		} else if (node.anchor) {
