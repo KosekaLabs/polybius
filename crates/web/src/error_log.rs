@@ -78,7 +78,7 @@ pub fn error_log_card(store: Store) -> View {
             }
             (lines)
             div(class="flex flex-wrap gap-1/3") { (days) }
-            p(class="hint") { (tr("Each day in a file of its own, in UTC. The agents read it too, with their errors tool.")) }
+            p(class="hint") { (tr("Each day in a file of its own, in UTC. The agents read it too, with their logs tool.")) }
         }
     };
     card(tr("Errors"), "", view! { div(class="space-y-1") { (body) } })

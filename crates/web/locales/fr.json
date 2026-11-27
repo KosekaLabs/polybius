@@ -112,7 +112,7 @@
 	"Builds and removes the previews of design branches.": "Construit et supprime les aperçus des branches de design.",
 	"Downloading the model… {percent} % of {size}.": "Téléchargement du modèle… {percent} % de {size}.",
 	"Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.": "Chacune construit la version, sauvegarde la base de données, puis redémarre Polybius dessus : tout le monde est déconnecté quelques secondes.",
-	"Each day in a file of its own, in UTC. The agents read it too, with their errors tool.": "Chaque jour dans son propre fichier, en UTC. Les agents le lisent aussi, avec leur outil errors.",
+	"Each day in a file of its own, in UTC. The agents read it too, with their logs tool.": "Chaque jour dans son propre fichier, en UTC. Les agents le lisent aussi, avec leur outil logs.",
 	"Errors": "Erreurs",
 	"Everything": "Tout",
 	"Limits of its Claude account": "Limites de son compte Claude",
