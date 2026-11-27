@@ -990,9 +990,9 @@ pub struct Space {
     /// for Polybius's own.
     #[serde(default)]
     pub icon: Option<i64>,
-    /// The branch a new repository starts on (a head sets it; `main` until then). Each repository's main branch is
+    /// The branch a new repository starts on (a head sets it; `dev` until then). Each repository's main branch is
     /// where its own `HEAD` points: an imported project keeps its own.
-    #[serde(default = "main_branch")]
+    #[serde(default = "dev_branch")]
     pub default_branch: String,
     /// Whether the agent reads only the channels of the person asking (the heads' requests read all): only their
     /// repositories are given to it, listed and read. Off, it reads every channel, whoever asks.
@@ -1007,8 +1007,8 @@ pub struct Space {
     pub suggestions: bool,
 }
 
-fn main_branch() -> String {
-    "main".to_owned()
+fn dev_branch() -> String {
+    "dev".to_owned()
 }
 
 /// What `PATCH /api/space` takes: a head renames the space, sets the branch new repositories start on, or what the

@@ -1486,11 +1486,11 @@ mod tests {
         let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
         let (linking, _) = post_as(&state, second.id, ada, form).await.unwrap();
         let repo = state.git.path_of(second.id);
-        let tip = state.git.run(&repo, &["rev-parse", "refs/heads/main"], None, 100).await.unwrap().text().trim().to_owned();
+        let tip = state.git.run(&repo, &["rev-parse", "refs/heads/dev"], None, 100).await.unwrap().text().trim().to_owned();
         let note = format!("{}\n# See [[#website-redesign/Base.md]]\n", crate::repos::DEFAULT_GITIGNORE);
         let identity = crate::repos::Identity::of(ada, "https://x.example");
         let files = [(".gitignore".to_owned(), note)];
-        crate::edits::commit_texts(&state.git, &repo, "main", &tip, &files, "docs: a link", &identity).await.unwrap();
+        crate::edits::commit_texts(&state.git, &repo, "dev", &tip, &files, "docs: a link", &identity).await.unwrap();
         state
             .db
             .conn()
@@ -1519,7 +1519,7 @@ mod tests {
             linked.body,
             "Read [[#site/Base.md]] and https://x.example/?c=site&file=Plan.md, not [[#website-redesign-2/Base.md]]"
         );
-        let shown = state.git.run(&repo, &["show", "main:.gitignore"], None, 1 << 20).await.unwrap().text();
+        let shown = state.git.run(&repo, &["show", "dev:.gitignore"], None, 1 << 20).await.unwrap().text();
         assert!(shown.ends_with("# See [[#site/Base.md]]\n"), "{shown}");
         let memory: String = {
             let conn = state.db.conn().await;
