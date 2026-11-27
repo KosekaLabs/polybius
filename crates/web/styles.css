@@ -2993,8 +2993,10 @@
 	/* A picture in a message stands exactly as the message box showed it (`prompt.css`, `.pbx-shot`): as tall on every
 	   picture, its margins included, as a whole number of the text's lines (eight, five on a phone), so the text beside
 	   it and under it keeps to its lines; as wide as the picture is, at most half the message's width, never cut (one
-	   wider shown whole, smaller, within it); at the left of its line, the text wrapping around it as in a document (the
-	   message holds it: `.message-body`, or `.msg-files` for the files after its text). (The message's line is 1.625 of
+	   wider shown whole, smaller, within it); in the text's flow where it was put, as a word is: after the words before
+	   it, on their line if it fits there, else on the next line, never before them, its top on its line's top and the
+	   words beside it on that first line (the message holds it: `.message-body`, or `.msg-files` for the files after
+	   its text). (The message's line is 1.625 of
 	   its text's size, Tailwind's `leading-relaxed`, `--msg-em`; the margins, 0.45 of it, as in the box.) */
 	.message-body,
 	.msg-files {
@@ -3011,7 +3013,6 @@
 	}
 
 	a.file-chip[data-image] {
-		float: left;
 		max-width: 50%;
 		height: var(--shot, 13em);
 		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
@@ -3019,7 +3020,7 @@
 		border-radius: 0.7em;
 		background-image: none;
 		line-height: normal;
-		vertical-align: bottom;
+		vertical-align: top;
 	}
 
 	a.file-chip[data-image] .file-chip-face {
@@ -3048,14 +3049,13 @@
 	/* A document (Markdown, `attachments::chip_html`) stands as a picture's miniature does, as a small page: its
 	   beginning, rendered small on the page's paper, fading out at its foot, its type in a corner. */
 	a.file-chip[data-page] {
-		float: left;
 		height: var(--shot, 13em);
 		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
 		line-height: normal;
-		vertical-align: bottom;
+		vertical-align: top;
 	}
 
 	a.file-chip[data-page] .file-chip-face {
@@ -3198,7 +3198,6 @@
 	}
 
 	a.file-chip[data-tile] {
-		float: left;
 		width: var(--tile, 6em);
 		height: var(--tile, 6em);
 		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
@@ -3206,7 +3205,7 @@
 		border-radius: 0.7em;
 		background-image: none;
 		line-height: normal;
-		vertical-align: bottom;
+		vertical-align: top;
 	}
 
 	a.file-chip[data-tile] .file-chip-face {
@@ -3383,7 +3382,6 @@
 	/* A channel's document named in a message (`doc_links::chip_html`): a small page as an attached document's, its
 	   beginning on it (a canvas's or a page's icon instead), its name (and heading) in its corner. */
 	a.doc-chip[data-page] {
-		float: left;
 		max-width: none;
 		height: var(--shot, 13em);
 		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
@@ -3391,7 +3389,7 @@
 		border-radius: 0.7em;
 		background-image: none;
 		line-height: normal;
-		vertical-align: bottom;
+		vertical-align: top;
 	}
 
 	a.doc-chip[data-page] .file-chip-face {
