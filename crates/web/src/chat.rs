@@ -1570,6 +1570,20 @@ pub fn Conversation() -> View {
     // once, each as it was left (scrolled, half written, a note open).
     let current = create_selector(move || store.current.get());
     let pane = create_selector(move || store.pane.get());
+    // A conversation shown again (opened, or come back to from the settings, the server, the search, its files or a
+    // profile, a recording going on meanwhile or not): its message box takes the focus, the caret after all it holds,
+    // so Enter sends it. On a computer: on a touch screen it would bring the keyboard up each time.
+    let shown = create_selector(move || {
+        if store.screen.get() == Screen::Chat && pane.get() == Pane::Chat { current.get() } else { None }
+    });
+    create_effect(move || {
+        if let Some(id) = shown.get()
+            && !crate::ui::touch_only()
+        {
+            // (Once the views have swapped: the box was inert until then.)
+            Timeout::new(0, move || crate::composer::focus_shown(store, id)).forget();
+        }
+    });
     let body = move || {
         let current = current.get();
         untrack(move || {

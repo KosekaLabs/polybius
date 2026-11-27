@@ -405,6 +405,29 @@ pub fn record_with_key(store: Store) {
     }
 }
 
+/// A conversation shown again in the stage (opened, or come back to from elsewhere): its message box takes the focus,
+/// its caret after its last character or file, so Enter sends what it holds. Not while a dialog is open over it, nor
+/// with the focus already in a field shown (another box, a thread's).
+pub fn focus_shown(store: Store, channel_id: Id) {
+    if store.dialog.get_untracked().is_some() {
+        return;
+    }
+    let Some(prompt) = prompt_of((channel_id, None)) else { return };
+    let typing_elsewhere = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element()).is_some_and(|e| {
+        let tag = e.tag_name();
+        let editable =
+            tag == "INPUT" || tag == "TEXTAREA" || e.get_attribute("contenteditable").is_some_and(|c| c != "false");
+        // (A field of a view gone, inert now, is not where one types.)
+        editable && e.closest("[inert]").ok().flatten().is_none()
+    });
+    if typing_elsewhere {
+        return;
+    }
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &JsValue::from_str("end"), &JsValue::TRUE);
+    call(&prompt, "focus", &[options.into()]);
+}
+
 fn prompt_of(key: DraftKey) -> Option<JsValue> {
     PROMPTS.with(|p| p.borrow().get(&key).cloned())
 }

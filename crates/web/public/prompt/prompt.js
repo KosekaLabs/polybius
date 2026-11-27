@@ -11,7 +11,7 @@
 //                                                  onChange, onAttach, onFiles, onRecord, onDiscard, onPlay, onSpeed,
 //                                                  onSeek, onEscape})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
-//   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
+//   box.clear()  box.focus()  box.focus({end: true})  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.setSuggesting(flag)  box.offerSuggestion(text, rest)  box.destroy()
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start, the send button at its
@@ -4375,12 +4375,14 @@ function mount(host, options) {
 		updateReady()
 	}
 
-	function focus() {
+	// The box takes focus, its caret where it last was (or, with `{end: true}`, after its last character or file: a
+	// conversation shown again, ready for Enter to send what it holds).
+	function focus(options) {
 		if (destroyed) return
 		editor.focus({preventScroll: true})
 		if (!focused()) return
 		const length = model.text.length
-		const range = remembered
+		const range = remembered && !(options && options.end)
 			? {start: clamp(remembered.start, 0, length), end: clamp(remembered.end, 0, length), backward: remembered.backward}
 			: atEnd()
 		writeSelection(range)
