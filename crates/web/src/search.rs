@@ -139,7 +139,7 @@ fn marked(text: &str, words: &[String]) -> View {
 
 /// Opens the conversation holding `message`, at it (its thread, for a reply): once it shows, it is scrolled to the
 /// middle and lit a moment. Older messages are loaded until it is there, if it is older than the first page.
-fn open_message(store: Store, message: &Message) {
+pub(crate) fn open_message(store: Store, message: &Message) {
     let (channel, id, root) = (message.channel_id, message.id, message.thread_root);
     store.open(channel);
     if let Some(root) = root {

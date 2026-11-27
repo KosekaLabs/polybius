@@ -314,6 +314,7 @@ pub fn Sidebar() -> View {
             }
             // The server, in a pill of its own under the workspace's, for whoever has its view (an admin).
             (crate::server::side_pill(store))
+            (crate::waiting::side_pill(store))
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {

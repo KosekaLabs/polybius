@@ -79,6 +79,7 @@ mod updates;
 mod usage;
 mod transcription;
 mod version;
+mod waiting;
 mod wakeups;
 mod welcome;
 mod whereabouts;

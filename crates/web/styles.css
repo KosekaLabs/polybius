@@ -4515,11 +4515,14 @@
 			transform var(--fast) var(--ease-soft);
 	}
 
-	/* A notice at the bottom of what can be seen, above a phone's keyboard: the window's bottom, or, with the keyboard
-	   over a page it does not shrink (index.html), the bottom of the part that can be seen. */
+	/* A notice at the top of what can be seen, where every notice of Polybius's shows ("Polybius was updated" too),
+	   never over the message box: as far from the window's top as the sidebar, under "Polybius was updated" when that
+	   shows; with the keyboard over a page it does not shrink (index.html), from the top of the part that can be seen. */
 	.toast {
+		--toast-top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		--spawn-shift: -6px;
 		position: fixed;
-		bottom: calc(1.25rem + var(--safe-bottom));
+		top: var(--toast-top);
 		left: 0;
 		right: 0;
 		z-index: 80;
@@ -4532,13 +4535,15 @@
 		padding: var(--space-1-2) var(--space-1-2) var(--space-1-2) var(--space-2);
 		border-radius: 9999px;
 		font-size: 0.875rem;
-		animation: rise var(--motion) both;
+		animation: spawn var(--spawn) var(--ease) both;
 	}
 
 	:root.overlaid .toast {
-		top: calc(var(--app-top, 0px) + var(--app-height, 100dvh) - 1.25rem - var(--safe-bottom));
-		bottom: auto;
-		translate: 0 -100%;
+		--toast-top: calc(var(--app-top, 0px) + var(--space));
+	}
+
+	:root:has(.update-pill) .toast {
+		top: calc(var(--toast-top) + 2.75rem);
 	}
 
 	/* A notice goes away by itself (app.rs): a ring around its close button empties clockwise from 12 o'clock over 5
@@ -6105,6 +6110,21 @@
 		color: rgb(var(--faint));
 		font-size: 0.75rem;
 		line-height: 1.4;
+	}
+
+	/* Waiting for you: where and when a card was posted, and the way there, above it. */
+	.waiting-where {
+		align-items: center;
+		padding: 0 var(--space-1-2);
+		margin-bottom: var(--space-1-2);
+	}
+
+	.waiting-open {
+		margin-left: auto;
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		font-size: 0.75rem;
 	}
 
 	.search-text {

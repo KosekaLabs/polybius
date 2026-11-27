@@ -112,7 +112,7 @@ pub fn pill(store: Store) -> View {
         (if outdated.get() {
             view! {
                 // (As far from the top of the window as the sidebar, the phone's safe area added the same way.)
-                div(class="glass spawn fixed inset-x-0 top-[calc(var(--space)+env(safe-area-inset-top,0px))] z-[85] mx-auto flex w-max max-w-[calc(100vw_-_2*var(--space))] items-center gap-1/2 rounded-full py-1/4 pl-1 pr-1/4 text-sm text-text", role="status") {
+                div(class="update-pill glass spawn fixed inset-x-0 top-[calc(var(--space)+env(safe-area-inset-top,0px))] z-[85] mx-auto flex w-max max-w-[calc(100vw_-_2*var(--space))] items-center gap-1/2 rounded-full py-1/4 pl-1 pr-1/4 text-sm text-text", role="status") {
                     span(class="truncate") { (tr("Polybius was updated")) }
                     button(r#type="button", class="btn btn-small btn-primary shrink-0", on:click=|_| {
                         // What is being written reaches the server first (a change waiting its turn goes now, and has

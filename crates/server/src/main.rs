@@ -371,6 +371,7 @@ fn api() -> Router<AppState> {
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
+        .route("/agent/waiting", get(approvals::waiting_cards))
         .route("/agents", post(agents::create_route))
         .route("/agents/work", get(jobs::work))
         .route("/agents/{id}", patch(agents::rename_route))
