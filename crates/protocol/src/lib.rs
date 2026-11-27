@@ -2970,6 +2970,32 @@ pub struct UsagePlace {
     pub subagent_tokens: u64,
 }
 
+/// An agent's usage limits on the Claude account it is signed in with (`GET /api/agents/{id}/limits`, a head): each of
+/// its windows, as Claude Code reports them for that account; none when it has none (an API key, an account without a
+/// subscription), with what Claude Code said instead (`problem`). Asked of Claude Code at most every few minutes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLimits {
+    pub limits: Vec<UsageLimit>,
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// When it was asked (milliseconds since 1970).
+    #[serde(default)]
+    pub asked: i64,
+}
+
+/// One window of an account's usage limit: the 5-hour one (`session`), the week's for all models (`week`), or the
+/// week's for one model (`model`, its name in `model`); the share of it used, in percent, and when it starts again
+/// (milliseconds since 1970), when Claude Code says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    pub window: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub used: u32,
+    #[serde(default)]
+    pub resets: Option<i64>,
+}
+
 /// What one agent asked of one provider through the gateway in the last 30 days.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderUsage {
