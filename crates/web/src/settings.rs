@@ -1559,8 +1559,8 @@ pub(crate) fn has_server_settings(store: Store) -> bool {
 }
 
 /// What the workspace's settings are for: whoever may do one of them (a head) sees them, and their gear.
-const WORKSPACE_ACTS: [Act; 7] =
-    [Act::EditWorkspace, Act::SetMirror, Act::ManageAgent, Act::SetAgentConduct, Act::SetSuggestions, Act::SeeParties, Act::SeeArchived];
+const WORKSPACE_ACTS: [Act; 6] =
+    [Act::EditWorkspace, Act::SetMirror, Act::ManageAgent, Act::SetSuggestions, Act::SeeParties, Act::SeeArchived];
 
 /// Whether the person sees the workspace's settings (a head).
 pub(crate) fn has_workspace_settings(store: Store) -> bool {
@@ -1604,7 +1604,7 @@ pub fn workspace_button(store: Store) -> View {
     }
 }
 
-/// The workspace's settings, its heads': the workspace itself, how its code is published, its agents, their conduct,
+/// The workspace's settings, its heads': the workspace itself, how its code is published, its agents,
 /// the suggestions, its people and its archived channels, each for whoever may change it.
 #[component]
 pub fn WorkspaceSettings() -> View {
@@ -1617,7 +1617,6 @@ pub fn WorkspaceSettings() -> View {
         shown(may(Act::EditWorkspace), &|| space_card(store)),
         shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)),
         shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)),
-        shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)),
         shown(may(Act::SetSuggestions), &|| crate::suggestions::suggestions_card(store)),
         shown(may(Act::SeeParties), &|| crate::manage::members_card(store)),
         shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)),

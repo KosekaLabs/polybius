@@ -19,7 +19,6 @@ mod clock;
 mod code;
 mod commits;
 mod composer;
-mod conduct;
 mod context_window;
 mod crash;
 mod data_folder;

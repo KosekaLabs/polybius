@@ -698,31 +698,6 @@ pub async fn propose(
     post(state, place, &card).await
 }
 
-/// Posts a card proposing a new version of the agents' conduct (`base`: the text given now, none if none; `content`:
-/// the whole new version), for a head to decide, whenever one does (see `conduct`).
-pub async fn propose_conduct(
-    state: &AppState,
-    place: &Place,
-    diff: &crate::instructions::Diff,
-    base: Option<&str>,
-    content: &str,
-) -> ApiResult<Id> {
-    let lines = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
-    let shown = format!("\n({} added, {} removed: the card shows them.)\n", lines(diff.added), lines(diff.removed));
-    let card = Card {
-        kind: CONDUCT,
-        tool: "Agents' conduct",
-        action: "Change the agents' conduct",
-        summary: &diff.text,
-        deciders: THE_HEADS,
-        shown,
-        proposal: Some((base, content)),
-        by_polybius: false,
-        hash: None,
-    };
-    post(state, place, &card).await
-}
-
 /// A request to read one of the admin's terminals: which one (its id, and its name as the card shows it), whether it
 /// had ended (what it showed last, kept until an admin deletes it), how many of its last lines, and why the agent asks.
 pub struct TerminalAsk {
@@ -1221,7 +1196,7 @@ pub(crate) async fn decide_with(
         return decide_proposal(state, id, me, allow).await;
     }
     if kind == CONDUCT {
-        return decide_conduct(state, id, me, allow).await;
+        return decide_conduct(state, id, me).await;
     }
     if kind == AUTHORSHIP {
         return decide_held_commits(state, id, me, allow).await;
@@ -1253,8 +1228,6 @@ fn reaches(standing: &access::Standing, member: bool, kind: &str) -> bool {
 fn power_for(kind: &str, deciders: &str) -> Option<Act> {
     if kind == TERMINAL {
         Some(Act::UseTerminal)
-    } else if kind == CONDUCT {
-        Some(Act::SetAgentConduct)
     } else if deciders != "members" || kind != PERMISSION {
         Some(Act::DecideForHeads)
     } else {
@@ -1457,73 +1430,19 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
 
-/// A head (`me`, checked already) decides a proposal for the agents' conduct, whenever. Approved, it becomes the text
-/// given (merged with what changed since, or outdated if the two clash: see `conduct::apply`), and the agent is told;
-/// denied, nothing changes.
-async fn decide_conduct(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+/// A head (`me`, checked already) decides a proposal for the agents' conduct, from before the conduct went into each
+/// workspace's `AGENTS.md` (see `conduct`): there is no conduct to change any more, so it no longer applies, whatever
+/// the decision, and the card says so.
+async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<PermissionRequest>> {
     let _one = PROPOSALS.lock().await;
-    let (base, content, state_now, channel_id, thread_root, agent_id) = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT p.base, p.content, r.state, m.channel_id, m.thread_root, m.author_id
-                 FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
-                 JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
-                [id],
-            )
-            .await?;
-        let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
-        let base: Option<String> = row.get(0)?;
-        let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.get::<Id>(3)?, row.get::<Option<Id>>(4)?, row.get::<Id>(5)?)
-    };
-    if state_now != "pending" {
+    let said = "Outdated: the agents' conduct is now part of the workspace's AGENTS.md, so nothing changed. Propose a new \
+                version of AGENTS.md instead."
+        .to_owned();
+    if !settle_saying(&state.db, id, "outdated", None, Some(said)).await? {
         return Err(decided_already(&state.db, id).await);
     }
-    let applied = if allow { crate::conduct::apply(&state.db, base.as_deref(), &content).await? } else { None };
-    let outcome = match (allow, applied) {
-        (false, _) => "denied",
-        (true, Some(_)) => "allowed",
-        (true, None) => "outdated",
-    };
-    let by = (outcome != "outdated").then_some(me);
-    let said = match (outcome, applied) {
-        (_, Some(true)) => Some(format!(
-            "Approved by {}. The agents' conduct had changed since it was proposed: the proposal was merged into it.",
-            me.display_name
-        )),
-        ("outdated", _) => Some(
-            "Outdated: the agents' conduct changed since, and the proposal clashes with the change, so nothing changed."
-                .to_owned(),
-        ),
-        _ => None,
-    };
-    if !settle_saying(&state.db, id, outcome, by, said).await? {
-        return Err(decided_already(&state.db, id).await);
-    }
-    tracing::info!("{} {outcome} the agent's proposal {id} for the agents' conduct", me.username);
+    tracing::info!("{} decided the old proposal {id} for the agents' conduct: outdated", me.username);
     retell(state, id).await;
-    let told = match outcome {
-        "denied" => {
-            format!("{} denied your proposal for the agents' conduct (request {id}): nothing changed.", me.display_name)
-        }
-        "outdated" => format!(
-            "Your proposal for the agents' conduct (request {id}) no longer applies: the conduct changed since, and the two \
-             clash. Nothing changed."
-        ),
-        _ => format!(
-            "{} approved your proposal for the agents' conduct (request {id}): it is given from each agent's next session.",
-            me.display_name
-        ),
-    };
-    late::note(state, id, me, &told).await;
-    if outcome == "allowed"
-        && let (Some(channel), Some(agent)) =
-            (crate::chat::channel_by_id(&state.db, channel_id).await?, crate::auth::user_by_id(&state.db, agent_id).await?)
-    {
-        let body = words("The agents' conduct changed, approved by {name}.").with("name", &me.display_name);
-        crate::ended::notice(state, &channel, &agent, thread_root, &body.into()).await;
-    }
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
@@ -1883,78 +1802,6 @@ mod tests {
         assert_eq!(short["n"], 3);
         assert_eq!(lowercase_first("Run this command"), "run this command");
         assert_eq!(lowercase_first(""), "");
-    }
-
-    #[tokio::test]
-    async fn only_a_head_decides_a_proposal_for_the_conduct() {
-        let _cards = CARDS_IN_TESTS.lock().await;
-        let data = std::env::temp_dir().join(format!("polybius-conduct-proposal-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data);
-        std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
-        state
-            .db
-            .conn()
-            .await
-            .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
-                 INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
-            )
-            .await
-            .unwrap();
-        let users = crate::auth::all_users(&state.db).await.unwrap();
-        let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
-        let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        let place = Place { channel, thread_root: None, asker: bo.clone(), agent: claude.clone() };
-        let given = || {
-            let db = state.db.clone();
-            async move { crate::conduct::text(&db).await.unwrap_or_default() }
-        };
-        let edit = |text: &str| {
-            let db = state.db.clone();
-            let form = polybius_protocol::EditConduct { mode: None, text: Some(text.to_owned()) };
-            async move { crate::conduct::set(&db, &form).await.unwrap() }
-        };
-        let proposed = |base: String, content: &'static str| {
-            let (state, place) = (state.clone(), place.clone());
-            async move {
-                let diff = crate::instructions::diff(&base, content);
-                propose_conduct(&state, &place, &diff, Some(&base), content).await.unwrap()
-            }
-        };
-        let decide_as = |who: &User, id: Id, allow: bool| {
-            decide(State(state.clone()), CurrentUser(who.clone()), Path(id), Json(Decide { allow }))
-        };
-        edit("One.\nTwo.\nThree.\nFour.\nFive.\n").await;
-
-        // Neither a member (even the one who asked) nor the agent decides it; nothing changes meanwhile.
-        let id = proposed(given().await, "One.\nTwo.\nThree.\nFour.\nFive.\nSix.\n").await;
-        assert!(matches!(decide_as(&bo, id, true).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(decide_as(&claude, id, true).await, Err(ApiError::Forbidden(_))));
-        assert_eq!(given().await, "One.\nTwo.\nThree.\nFour.\nFive.\n");
-        // A head approves: it is the text given.
-        let card = decide_as(&ada, id, true).await.unwrap().0;
-        assert_eq!((card.state.as_str(), card.deciders.as_str(), card.tool.as_str()), ("allowed", "heads", "Agents' conduct"));
-        assert_eq!(given().await, "One.\nTwo.\nThree.\nFour.\nFive.\nSix.\n");
-        // Denied: nothing changes.
-        let id = proposed(given().await, "Nothing.\n").await;
-        assert_eq!(decide_as(&ada, id, false).await.unwrap().0.state, "denied");
-        assert_eq!(given().await, "One.\nTwo.\nThree.\nFour.\nFive.\nSix.\n");
-        // Changed since, far from it: merged. Changed since where it changes too: outdated, nothing changes.
-        let base = given().await;
-        let id = proposed(base.clone(), "One.\nTwo.\nThree.\nFour.\nFive.\nSix!\n").await;
-        edit("Zero.\nOne.\nTwo.\nThree.\nFour.\nFive.\nSix.\n").await;
-        assert_eq!(decide_as(&ada, id, true).await.unwrap().0.state, "allowed");
-        assert_eq!(given().await, "Zero.\nOne.\nTwo.\nThree.\nFour.\nFive.\nSix!\n");
-        let id = proposed(given().await, "Zero.\nOne.\nTwo.\nThree.\nFour.\nFive.\nSix?\n").await;
-        edit("Zero.\nOne.\nTwo.\nThree.\nFour.\nFive.\nSix;\n").await;
-        let _ = decide_as(&ada, id, true).await;
-        assert_eq!(state_of_request(&state.db, id).await, "outdated");
-        assert_eq!(given().await, "Zero.\nOne.\nTwo.\nThree.\nFour.\nFive.\nSix;\n");
-        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
