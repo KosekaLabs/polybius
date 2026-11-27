@@ -422,8 +422,7 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
             .map(|line| {
-                line.trim()
-                    .split_whitespace()
+                line.split_whitespace()
                     .take_while(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
                     .collect::<Vec<_>>()
                     .join(" ")

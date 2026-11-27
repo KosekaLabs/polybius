@@ -1850,10 +1850,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    async fn state_of_request(db: &crate::db::Db, id: Id) -> String {
-        recorded(db, id).await.unwrap().unwrap().0
-    }
-
     #[tokio::test]
     async fn only_the_admin_decides_a_proposal() {
         let _cards = CARDS_IN_TESTS.lock().await;
