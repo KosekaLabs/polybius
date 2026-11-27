@@ -29,6 +29,8 @@ const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/po
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
 const STEP_MS = 20_000
+// The app's first load in a fresh browser: a debug build is a large program to compile, slow on a busy machine.
+const LOAD_MS = 90_000
 
 let checks = 0
 let failures = 0
@@ -446,7 +448,7 @@ async function person(invite, alone = false, speaks = false) {
 
 // An account made on `page` (opened on an invite) with its passkey.
 async function signUp(page, name, username) {
-	await page.until(`!!document.querySelector('input[autocomplete="username"]')`, "the sign-up form")
+	await page.until(`!!document.querySelector('input[autocomplete="username"]')`, "the sign-up form", LOAD_MS)
 	// (The name on commits follows the name shown; the address on them is asked for.)
 	for (const [field, value] of [['[autocomplete="name"]', name], ['[autocomplete="username"]', username], ['[name="commit-email"]', `${username}@example.com`]]) {
 		await page.eval(`(() => { const input = document.querySelector('input${field}');
