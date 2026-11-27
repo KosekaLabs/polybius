@@ -799,7 +799,7 @@ async fn may_write_for(state: &AppState, caller: &Caller, place: &Target) -> Res
     }
     if !crate::signing::agents_write(state, &asker).await {
         return Err(format!(
-            "{} does not let the agents write in their name (their settings, Commits): write as yourself, or ask them              to turn it on.",
+            "{} does not let the agents write in their name (their settings, In your name): write as yourself, or ask them to turn it on.",
             asker.display_name
         ));
     }
@@ -1667,7 +1667,7 @@ fn workspace_listing() -> Value {
                     "wake": wake,
                     "in_their_name": {
                         "type": "boolean",
-                        "description": "true: posts it in the name of the person you work for, as they asked you to                             (only when they did, and only where they may write: a channel they are in, or their direct                             conversation with someone). It is their message (their name, the notifications as from them),                             shown as written by you for them. Only if they let the agents write for them (their settings).",
+                        "description": "true: posts it in the name of the person you work for, as they asked you to (only when they did, and only where they may write: a channel they are in, or their direct conversation with someone). It is their message (their name, the notifications as from them), shown as written by you for them. Only if they let the agents write for them (their settings).",
                     },
                 },
                 "required": ["to", "text"],

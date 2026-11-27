@@ -918,8 +918,9 @@ fn via_chip(store: Store, via: Via, author: Id, mine: bool) -> View {
                 }
             };
             let tip = trf("Written by {agent} in your name, as you asked. Open where you asked for it", &[("agent", &agent)]);
+            let label = tip.clone();
             view! {
-                button(r#type="button", class="via-chip", title=tip.clone(), aria-label=tip, on:click=open) {
+                button(r#type="button", class="via-chip", title=tip, aria-label=label, on:click=open) {
                     (icon("stars-minimalistic", "h-3 w-3"))
                     (said)
                 }
@@ -1636,7 +1637,7 @@ fn conversation_body(
         div(
             r#ref=list,
             class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
+            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
             on:scroll=move |_| older_ahead(),
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
@@ -1757,7 +1758,7 @@ pub fn ThreadPanel() -> View {
                             r#ref=list,
                             class="under-bars from-top absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1/2",
                             data-scroll-edges="fade",
-                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
+                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
                         ) {
                             (root_view)
                             div(class="day-pill glass-chip") {
