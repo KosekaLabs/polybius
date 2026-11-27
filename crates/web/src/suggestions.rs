@@ -73,9 +73,7 @@ pub fn suggestions_card(store: Store) -> View {
     let body = move || {
         let Some(now) = info.get_clone() else { return view! {} };
         if now.providers.is_empty() {
-            return view! {
-                p(class="text-sm text-muted") { (tr("Add a model provider first (Server, Admin, Providers): the suggestions are written by one of its models.")) }
-            };
+            return view! {};
         }
         let on = now.on;
         let switch = crate::ui::switch(
@@ -133,11 +131,15 @@ pub fn suggestions_card(store: Store) -> View {
             }
         }
     };
-    card(
+    // (Shown only once there is a model provider to write them: before, there is nothing to set here.)
+    let card = card(
         tr("Suggestions"),
         tr("Suggestions in the message box, written by a model as people write. It is no party: it shows nowhere and posts nothing."),
         view! { div(class="space-y-2") { (body) } },
-    )
+    );
+    view! {
+        div(class=move || if info.with(|i| i.as_ref().is_some_and(|i| !i.providers.is_empty())) { "" } else { "hidden" }) { (card) }
+    }
 }
 
 /// One's own switch (everyone, while a head has the suggestions on).

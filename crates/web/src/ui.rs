@@ -510,6 +510,15 @@ pub fn before_reorder() {
     }
 }
 
+/// Whether an element shows: in sight (`in_sight`), and not in a view kept hidden under another (`layer_class`).
+pub fn shown(node: NodeRef) -> bool {
+    in_sight(node)
+        && node
+            .try_get()
+            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            .is_some_and(|e| e.closest(".view-layer.away").ok().flatten().is_none())
+}
+
 /// Whether an element is in sight: the page shows, and part of the element is inside the window. What asks the server
 /// every few seconds only to keep something on screen current asks this first, and skips its question otherwise.
 pub fn in_sight(node: NodeRef) -> bool {

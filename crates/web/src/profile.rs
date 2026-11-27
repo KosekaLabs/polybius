@@ -650,6 +650,7 @@ pub fn party_profile(store: Store, id: Id) -> View {
                     None => view! {},
                 })
             }
+            (crate::manage::party_settings(store, id))
         }
     }
 }

@@ -1572,9 +1572,8 @@ pub fn WorkspaceSettings() -> View {
     let cards = vec![
         shown(may(Act::EditWorkspace), &|| space_card(store)),
         shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)),
-        shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)),
         shown(may(Act::SetSuggestions), &|| crate::suggestions::suggestions_card(store)),
-        shown(may(Act::SeeParties), &|| crate::manage::members_card(store)),
+        shown(may(Act::SeeParties) || may(Act::ManageAgent), &|| crate::manage::parties_card(store)),
         shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)),
     ];
     view! {
