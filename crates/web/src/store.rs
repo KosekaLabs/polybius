@@ -1140,9 +1140,6 @@ impl Store {
                         self.open(next);
                     }
                 }
-                if self.dialog.get_untracked() == Some(Dialog::Channel(channel_id)) {
-                    self.dialog.set(None);
-                }
             }
             Event::FolderChanged { channel_id, path, content: false } => self.folder_changed.set(Some((channel_id, path))),
             Event::FolderChanged { channel_id, path, content: true } => self.note_saved.set(Some((channel_id, path))),

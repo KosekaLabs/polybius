@@ -392,8 +392,6 @@ fn place_in_list(store: Store, id: Id) -> View {
     }
 }
 
-/// A channel's settings: its display name, picture or icon and topic, who leads it, its folder, its people, and for a
-/// head its place among the channels. Its leads and the heads change them; the others see them.
 /// Shows a channel's details and settings in the stage, as a direct conversation shows its profile: the channel opens
 /// (if another was), on its details, whose button in its header brings the conversation back.
 pub fn open_details(store: Store, id: Id) {
@@ -414,6 +412,8 @@ pub fn toggle_details(store: Store, id: Id) {
 
 /// A channel's details and settings, in the stage (`Pane::Details`): what its leads and the heads change, and what
 /// anyone in it sees (its people, its files, its versioning).
+/// Its display name, picture or icon and topic, who leads it, its folder, its people, and for a head its place among the
+/// channels: its leads and the heads change them; the others see them.
 pub(crate) fn channel_settings(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { (tr("This channel is gone.")) } };
