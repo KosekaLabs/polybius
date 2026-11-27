@@ -473,17 +473,16 @@ fn is_shown(chip: &web_sys::Element) -> bool {
 }
 
 /// A voice message's transcript in its menu (`said`, its paragraph, escaped), under its header: "Voice message" and its
-/// length (`length`, escaped). The transcript scrolls edge to edge of the menu, under the header and the menu's bottom
-/// edge, each over a blur gradient (`data-blur`, blur.js), as a conversation's messages pass under its header: only
-/// the header's words stay sharp over it. The message box draws the same (prompt.js, `drawPreview`).
+/// length (`length`, escaped), in a pill of glass the menu's whole width, its length on the right. The transcript
+/// scrolls edge to edge of the menu, under that pill, which blurs it as the conversation's header buttons blur what
+/// passes under them (no blur gradient inside so small a window). The message box draws the same (prompt.js,
+/// `drawPreview`).
 fn voice_said_html(length: &str, said: &str) -> String {
     let name = crate::markdown::escape(tr("Voice message"));
     format!(
         concat!(
             r#"<div class="voice-said">"#,
             r#"<div class="voice-said-scroll">{said}</div>"#,
-            r#"<div class="voice-said-blur upper" data-blur="to top" aria-hidden="true"></div>"#,
-            r#"<div class="voice-said-blur lower" data-blur="to bottom" aria-hidden="true"></div>"#,
             r#"<div class="voice-said-head"><span>{name}</span><span class="voice-said-length">{length}</span></div>"#,
             r#"</div>"#,
         ),
@@ -523,8 +522,7 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     hide_preview();
     let read = |name: &str| escape(&chip.get_attribute(name).unwrap_or_default());
     // A voice message's: its length, and its transcript, to read (sent, it is no longer corrected). A long one
-    // scrolls under its header ("Voice message" and its length) and the menu's bottom edge, through blur gradients as
-    // a conversation's messages pass under its header (`voice_said_html`).
+    // scrolls under its header, a pill of glass ("Voice message" and its length: `voice_said_html`).
     if chip.has_attribute("data-voice") {
         let said = if chip.has_attribute("data-transcript") {
             format!(r#"<p class="voice-said-text">{}</p>"#, read("data-transcript"))

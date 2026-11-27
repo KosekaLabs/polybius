@@ -1088,8 +1088,8 @@ function drawRecording(chip, face, type, file) {
 
 // Draws the preview of a file: its name and size above, then the picture, or a card with its icon and type. `placed`
 // is called once a picture is in, since its size moves the preview. A voice message's shows its transcript under its
-// header ("Voice message" and its length): it scrolls edge to edge of the menu, under the header and the menu's bottom
-// edge, each over a blur gradient (`data-blur`, blur.js; styled in Polybius's styles.css, `.voice-said`, as a sent
+// header ("Voice message" and its length, a pill of glass the menu's whole width that blurs what passes under it): it
+// scrolls edge to edge of the menu (styled in Polybius's styles.css, `.voice-said`, as a sent
 // message's, `attachments::voice_said_html`); and, with `correct` (still in the box, its transcript made), the
 // transcript is corrected right there: typed into (Enter starts a new line, for paragraphs), kept when it loses focus
 // or on ⌘/Ctrl+Enter, put back on Escape.
@@ -1116,19 +1116,13 @@ function drawPreview(preview, file, placed, correct) {
 			said.setAttribute("aria-label", tr("Transcript"))
 		}
 		scroll.append(said)
-		const blur = (where, direction) => {
-			const field = element("div", `voice-said-blur ${where}`)
-			field.setAttribute("data-blur", direction)
-			field.setAttribute("aria-hidden", "true")
-			return field
-		}
 		const head = element("div", "voice-said-head")
 		const label = element("span")
 		label.textContent = isRecording(file) ? tr("Recording") : tr("Voice message")
 		const length = element("span", "voice-said-length")
 		length.textContent = isRecording(file) ? file.voice_label || "0:00" : clockText(file.voice_ms / 1000)
 		head.append(label, length)
-		box.append(scroll, blur("upper", "to top"), blur("lower", "to bottom"), head)
+		box.append(scroll, head)
 		preview.replaceChildren(box)
 		return
 	}
