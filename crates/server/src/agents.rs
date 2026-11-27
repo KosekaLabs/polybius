@@ -982,8 +982,13 @@ pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User, wa
             Ok(Some(channel)) => channel,
             _ => return,
         };
+        // (Its writer: the agent, also when it wrote in its asker's name.)
+        let writer = message.via.map_or(message.author_id, |via| via.agent_id);
         for agent in all(&state).await {
-            if agent.id == message.author_id || !addressed(&message.body, &channel, agent.id, &agent.username) {
+            if agent.id == message.author_id
+                || agent.id == writer
+                || !addressed(&message.body, &channel, agent.id, &agent.username)
+            {
                 continue;
             }
             if !wake {
@@ -992,10 +997,10 @@ pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User, wa
                 crate::work::note_for(&state, place, agent.id, asker, &said).await;
                 continue;
             }
-            if !wake_allowed(message.author_id, agent.id) {
+            if !wake_allowed(writer, agent.id) {
                 tracing::warn!(
                     "Agent {} has woken {} {AGENT_WAKES} times within the hour: message {} does not wake it",
-                    message.author_id,
+                    writer,
                     agent.username,
                     message.id
                 );
@@ -1750,6 +1755,7 @@ mod tests {
             by_polybius: false,
             notice: None,
             sent_from: None,
+            via: None,
         };
         // The placed one in the text, the others after it.
         assert_eq!(
@@ -1891,6 +1897,7 @@ mod tests {
             by_polybius: false,
             notice: None,
             sent_from: None,
+            via: None,
         };
         // Read up to message 5 at the time 2,000.
         assert!(edited(&message(5, Some(2_001)), 5, 2_000));

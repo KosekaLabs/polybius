@@ -9,7 +9,7 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, Id, Message, ReadMark, access::Act};
+use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, Id, Message, ReadMark, Via, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -455,6 +455,9 @@ fn message_view(
     });
     let name = create_selector(move || store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
+    // Written by an agent in its author's name, at their request: theirs, and shown, on the message itself, as written
+    // through that agent (its frame, the agent's picture on theirs, the agent named beside them).
+    let via = initial.via;
     // A push is said by a card, and is not edited.
     let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push, author));
     // A notice of Polybius's own (about the agent, its author: its work stopped, failed or was cut short, where its
@@ -757,6 +760,13 @@ fn message_view(
                 img(src="/icons/mark.svg", alt="", class="polybius-mark h-4 w-4")
             }
         }
+    } else if with_header && let Some(via) = via {
+        view! {
+            span(class="via-face relative inline-flex flex-none") {
+                (avatar(store, author, "h-9 w-9 text-xs"))
+                span(class="via-badge", aria-hidden="true") { (avatar(store, via.agent_id, "h-[18px] w-[18px] text-[8px]")) }
+            }
+        }
     } else if with_header {
         avatar(store, author, "h-9 w-9 text-xs")
     } else {
@@ -777,6 +787,10 @@ fn message_view(
                     span(class="text-sm font-semibold text-text") { (name.get_clone()) }
                     (crate::parties::role_tag_in(store, author, Some(channel_id)))
                 }
+                (match via {
+                    Some(via) => via_chip(store, via, author, mine),
+                    None => view! {},
+                })
                 span(class="text-xs text-faint") { (time::clock(at)) }
             }
         }
@@ -786,7 +800,12 @@ fn message_view(
 
     // (Its inset and the space between its blocks are the message's own: `.msg`, `.msg-blocks`; a message following
     // another in its group sits close to it, `.msg-follow`.)
-    let base = if with_header { "msg group mt-1" } else { "msg msg-follow group" };
+    let base = match (with_header, via.is_some()) {
+        (true, false) => "msg group mt-1",
+        (true, true) => "msg msg-via group mt-1",
+        (false, false) => "msg msg-follow group",
+        (false, true) => "msg msg-via msg-follow group",
+    };
     // (While it is edited in place, its tools are put away: they would float over the box and its save button.)
     let class = move || match (editing.get() == Some(id), held.get(), pressing.get()) {
         (true, _, _) => format!("{base} msg-editing"),
@@ -883,6 +902,38 @@ fn message_view(
     }
 }
 
+/// Who wrote a message in its author's name, beside their name: the agent's name, "via" it, telling on hover who wrote
+/// it for whom; for its author, it opens the conversation where they asked for it.
+fn via_chip(store: Store, via: Via, author: Id, mine: bool) -> View {
+    let agent = store.user(via.agent_id).map_or_else(|| tr("an agent").to_owned(), |u| u.display_name);
+    let person = store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
+    let said = trf("via {agent}", &[("agent", &agent)]);
+    let tip = trf("Written by {agent} in {person}'s name, as {person} asked", &[("agent", &agent), ("person", &person)]);
+    match via.asked_in.filter(|_| mine) {
+        Some(place) => {
+            let open = move |_| {
+                store.open(place);
+                if let Some(root) = via.asked_thread {
+                    store.open_thread(root);
+                }
+            };
+            let tip = trf("Written by {agent} in your name, as you asked. Open where you asked for it", &[("agent", &agent)]);
+            view! {
+                button(r#type="button", class="via-chip", title=tip.clone(), aria-label=tip, on:click=open) {
+                    (icon("stars-minimalistic", "h-3 w-3"))
+                    (said)
+                }
+            }
+        }
+        None => view! {
+            span(class="via-chip", title=tip) {
+                (icon("stars-minimalistic", "h-3 w-3"))
+                (said)
+            }
+        },
+    }
+}
+
 /// Messages laid out: a day pill at each new day, one header per group of messages from the same person.
 #[derive(Clone, PartialEq)]
 struct Row {
@@ -905,6 +956,7 @@ fn rows(messages: &[Message]) -> Vec<Row> {
                     || p.push.is_some() != message.push.is_some()
                     || p.by_polybius != message.by_polybius
                     || p.is_update() != message.is_update()
+                    || p.via.map(|v| v.agent_id) != message.via.map(|v| v.agent_id)
             });
         rows.push(Row { message: message.clone(), with_header, day: new_day.then(|| time::day(message.created_at)) });
         previous = Some(message);

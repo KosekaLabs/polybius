@@ -342,15 +342,27 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
             (ChannelKind::Channel, None) => words("{name} in {channel}"),
             (ChannelKind::Channel, Some(_)) => words("{name} replied in {channel}"),
         };
-        let title = title.with("name", &author.display_name).with("channel", channel.shown_name());
+        let title = title.with("channel", channel.shown_name());
+        // A message an agent wrote in its author's name says so: theirs, through the agent.
+        let through = match message.via {
+            Some(via) => crate::auth::user_by_id(&state.db, via.agent_id).await.ok().flatten(),
+            None => None,
+        };
         let tag = match message.thread_root {
             Some(root) => format!("t{root}"),
             None => format!("c{}", channel.id),
         };
         // Each in their own language.
         for (language, recipients) in by_language(&state, recipients).await {
+            let name = match &through {
+                Some(agent) => words("{person} via {agent}")
+                    .with("person", &author.display_name)
+                    .with("agent", &agent.display_name)
+                    .render(&language),
+                None => author.display_name.clone(),
+            };
             let payload = json!({
-                "title": title.render(&language),
+                "title": title.clone().with("name", &name).render(&language),
                 "body": preview(&message, &language),
                 "channel": channel.id,
                 "thread": message.thread_root,

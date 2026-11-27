@@ -1,6 +1,7 @@
-//! The commits the agents make for one (Settings, the card under one's profile): the name and address on them, whether
-//! Polybius signs them with one's own key, whether the agents commit in one's name, and the public key to add to
-//! GitHub as a signing key (copied, and rotated). The server keeps the private half: it never leaves it.
+//! What the agents do in one's name (Settings, the card under one's profile): the commits they make for one (the name
+//! and address on them, whether Polybius signs them with one's own key, whether the agents commit in one's name, and
+//! the public key to add to GitHub as a signing key, copied and rotated), and whether they may write messages in one's
+//! name when one asks. The server keeps the private half: it never leaves it.
 
 use polybius_protocol::{CommitSettings, EditCommits};
 use sycamore::prelude::*;
@@ -119,6 +120,17 @@ pub fn commits_card(store: Store) -> View {
             }
         });
         switched(EditCommits { agents_commit: Some(on), ..EditCommits::default() });
+    };
+    let set_writes = move |on: bool| {
+        if settings.with_untracked(|s| s.as_ref().is_none_or(|s| s.agents_write == on)) {
+            return;
+        }
+        settings.update(|s| {
+            if let Some(s) = s {
+                s.agents_write = on;
+            }
+        });
+        switched(EditCommits { agents_write: Some(on), ..EditCommits::default() });
     };
     let rotate = move |_| {
         busy.set(true);
@@ -292,9 +304,18 @@ pub fn commits_card(store: Store) -> View {
                 (tr("Off, an agent commits in its own name for you, signed with its own key, and says you asked."))
             }
         }
+        div(class="space-y-1/2") {
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { (tr("Let agents write messages for me")) }
+                (crate::ui::switch(move || settings.with(|s| s.as_ref().is_some_and(|s| s.agents_write)), set_writes, tr("Let agents write messages for me")))
+            }
+            p(class="hint") {
+                (tr("When you ask an agent to write to someone for you, in a channel or a direct conversation, the message goes in your name, marked as written by that agent. Off, an agent writes only as itself."))
+            }
+        }
         (key_part)
     };
-    card(tr("Commits"), tr("How the commits the agents make for you are made."), content)
+    card(tr("In your name"), tr("What the agents do in your name: the commits they make for you, and the messages they write for you."), content)
 }
 
 #[cfg(test)]
