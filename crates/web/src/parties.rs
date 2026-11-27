@@ -576,7 +576,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
     let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
     let lines = party_lines(store, user_id, now, Lines::Entry);
-    let held = crate::chat::hold_to_open(store, Dialog::Profile(user_id));
+    let held = crate::chat::hold_to_open(store, crate::chat::Held::Profile(user_id));
     view! {
         div(class="side-entry with-profile") {
             (stop_voice)
