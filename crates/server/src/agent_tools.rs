@@ -1603,8 +1603,7 @@ fn workspace_listing() -> Value {
         {
             "name": "parties",
             "description": "Everyone in the workspace, people and agents: each is a party, with a role in the workspace \
-                (head: they run it; member; agent), the channels they are in (of those you may know of for the person \
-                you work for), and for each whether you may change its repository when they ask (they are in it; a head \
+                (head: they run it; member; agent), every channel they are in, and for each whether you may change its repository when they ask (they are in it; a head \
                 may have any channel changed), whether they may update Polybius, and for a person when they joined the \
                 workspace (`joined`) and who invited them (`invited_by`; none for the invite the server printed at its \
                 start).",
@@ -1612,8 +1611,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "channels",
-            "description": "The workspace's channels (every one, or only those of the person you work for, as the heads \
-                set it): its id, its short name (`#name`, which follows the name people see when it is renamed), the name people see, its topic, whether \
+            "description": "Every channel of the workspace: its id, its short name (`#name`, which follows the name people see when it is renamed), the name people see, its topic, whether \
                 it has a repository, and its members with their roles there (lead: they run it); then the archived \
                 channels the heads let you read, if any (`archived`, no members; read only).",
             "inputSchema": { "type": "object", "properties": {} },
@@ -1869,7 +1867,9 @@ fn workspace_listing() -> Value {
                 "type": "object",
                 "properties": {
                     "channel": { "type": "string", "description": "The channel, `#name`." },
-                    "action": { "type": "string", "enum": ["generation", "phase", "revision", "major", "minor", "patch"] },
+                    "action": { "type": "string", "enum": ["generation", "phase", "revision", "major", "minor", "patch"],
+                        "description": "What to cut: `generation`, `phase` or `revision` (Phased Versioning); `major`, \
+                        `minor` or `patch` (Semantic Versioning)." },
                     "name": { "type": "string", "description": "The new phase's name (`phase`): lowercase letters." },
                     "number": { "type": "integer", "description": "The generation's number (`generation`), if not the next." },
                     "branch": { "type": "string", "description": "The version branch (`phase`, `revision`): its latest if not given." },

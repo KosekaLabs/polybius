@@ -56,7 +56,8 @@ pub fn listing() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["episode", "fact", "skill"] },
+                    "kind": { "type": "string", "enum": ["episode", "fact", "skill"], "description": "A `fact` (true now, \
+                        under a key), an `episode` (what happened) or a `skill` (how something is done here)." },
                     "text": { "type": "string", "description": "What to remember, plainly: 4,000 characters at most (a \
                         skill's Markdown, 16,000)." },
                     "key": { "type": "string", "description": "A fact's key or a skill's slug: letters, digits, dots, \
@@ -88,7 +89,8 @@ pub fn listing() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Words to look for." },
-                    "kind": { "type": "string", "enum": ["episode", "fact", "skill"] },
+                    "kind": { "type": "string", "enum": ["episode", "fact", "skill"], "description": "Only memories of \
+                        this kind." },
                     "about": { "type": "string", "description": "Only what is about this party (@username)." },
                     "since": { "type": "string", "description": "Only what was written from this time on, in UTC \
                         (`2026-11-16` or `2026-11-16 14:00`)." },
