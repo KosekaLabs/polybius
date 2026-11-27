@@ -72,21 +72,71 @@ pub struct Replacement {
     pub regex: bool,
 }
 
-/// Where a channel named `channel` (its short name, which never changes: `website-redesign`) is published when it has
-/// no address of its own and the workspace's base is `base` (which ends where a repository's name starts, in `/` or
-/// `:`): the base, the channel's name, `.git`. `git@example.com:acme/` and `site` give `git@example.com:acme/site.git`.
-pub fn derived_remote(base: &str, channel: &str) -> String {
-    format!("{base}{channel}.git")
+/// Where a channel is published under the workspace's base `base` (which ends where a repository's name starts, in `/`
+/// or `:`), its repository there named `repository`: the base, the name, `.git`. `git@example.com:acme/` and `site`
+/// give `git@example.com:acme/site.git`.
+pub fn derived_remote(base: &str, repository: &str) -> String {
+    format!("{base}{repository}.git")
+}
+
+/// The name a channel's repository is offered under the workspace's base, from the channel's name as people see it:
+/// its letters (their accents taken off) and digits in lowercase, with one hyphen for each run of anything else
+/// (`Website Redesign` gives `website-redesign`); `repository` when that leaves nothing. Once published, it is kept as it
+/// is: a rename of the channel never moves it.
+pub fn repository_name_of(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let plain = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' => 'e',
+            'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+            'ñ' | 'ń' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+            'ý' | 'ÿ' => 'y',
+            c => c,
+        };
+        if plain.is_ascii_alphanumeric() {
+            out.push(plain);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-');
+    let out: String = out.chars().take(100).collect();
+    let out = out.trim_end_matches('-').to_owned();
+    if out.is_empty() { "repository".to_owned() } else { out }
+}
+
+/// A repository's name under the base, checked: letters, digits, `-`, `_` and `.`, 100 at most, not `.` or `..`, and
+/// without `.git` (Polybius adds it). Answers it trimmed, or what is wrong.
+pub fn clean_repository_name(given: &str) -> Result<String, &'static str> {
+    let name = given.trim().trim_end_matches(".git");
+    if name.is_empty() {
+        return Err("Give the repository's name.");
+    }
+    if name.len() > 100 || name == "." || name == ".." || name.starts_with('.') {
+        return Err("A repository's name is letters, digits, `-`, `_` and `.` (100 at most), not starting with a dot.");
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err("A repository's name is letters, digits, `-`, `_` and `.` (100 at most), not starting with a dot.");
+    }
+    Ok(name.to_owned())
 }
 
 /// How a channel's code is published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorSettings {
-    /// Where it goes: a git address over SSH (`git@github.com:Org/repo.git`, `ssh://git@host/repo.git`), or a folder on
-    /// the server. Empty: no address of its own (under the workspace's base if it has one, see `derived_remote`; else
-    /// nowhere yet).
+    /// Where it goes while the workspace has no base: a git address over SSH (`git@github.com:Org/repo.git`,
+    /// `ssh://git@host/repo.git`), or a folder on the server. Empty: nowhere yet. With a base, always empty: every
+    /// channel goes under it (`repository`).
     #[serde(default)]
     pub remote: String,
+    /// While the workspace has a base, the name of the channel's repository under it (`site`: see `derived_remote`).
+    /// Empty: not chosen yet (`repository_name_of` its name is offered, and kept as it is turned on).
+    #[serde(default)]
+    pub repository: String,
     /// The branches published, by name or pattern (`dev`, `v[0-9]*`).
     pub branches: Vec<String>,
     /// What is left out, as patterns (see the module's notes), besides what a branch's `.internal` names.
@@ -148,14 +198,17 @@ pub struct Mirror {
     pub settings: MirrorSettings,
     /// What the settings are by default, to go back to.
     pub defaults: MirrorSettings,
-    /// Where it goes while the channel has no address of its own: under the workspace's base (see `derived_remote`).
-    /// None if the workspace has no base.
+    /// The workspace's base, if it has one: every channel is published under it, its repository named by `settings`'
+    /// `repository` (else `suggested`).
     #[serde(default)]
-    pub default_remote: Option<String>,
+    pub base: Option<String>,
+    /// The repository's name offered under the base while none is chosen (`repository_name_of` the channel's name).
+    #[serde(default)]
+    pub suggested: String,
     /// The channel's deploy key's public half, to add to the repository with write access (none until made).
     pub public_key: Option<String>,
     /// The workspace's key's public half, when this publication pushes with it instead of the channel's deploy key:
-    /// the channel has no address of its own, the workspace has a base, and a key.
+    /// the workspace has a base, and a key.
     #[serde(default)]
     pub workspace_key: Option<String>,
     /// Where it was last published, if ever.
@@ -169,21 +222,28 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    /// Where it goes now: the channel's own address, else under the workspace's base; empty: nowhere yet.
-    pub fn destination(&self) -> &str {
-        match self.settings.remote.as_str() {
-            "" => self.default_remote.as_deref().unwrap_or_default(),
-            own => own,
+    /// Where it goes now: under the workspace's base, if it has one, else the channel's own address; empty: nowhere
+    /// yet.
+    pub fn destination(&self) -> String {
+        match &self.base {
+            Some(base) => {
+                let name = if self.settings.repository.is_empty() { &self.suggested } else { &self.settings.repository };
+                derived_remote(base, name)
+            }
+            None => self.settings.remote.clone(),
         }
     }
 }
 
 /// What `PATCH /api/channels/{id}/mirror` takes: what changes. `on`, `allow` and `host_key` take a head or an admin,
-/// the rest a head. Changing the remote turns it off (an empty one: back under the workspace's base).
+/// the rest a head. Changing where it goes (its address; under a base, its repository's name) turns it off. `remote`
+/// only while the workspace has no base, `repository` only while it has one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditMirror {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -282,13 +342,13 @@ pub struct PublishMirror {
     pub commits: Option<u64>,
 }
 
-/// What `GET /api/mirror` answers (the workspace's heads): where the workspace's channels are published unless a
-/// channel says otherwise, and the key they push with.
+/// What `GET /api/mirror` answers (the workspace's heads): where the workspace's channels are published (with a base,
+/// every one under it, each naming only its repository there), and the key they push with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorBase {
     /// The address the channels' repositories are under on the workspace's git host (`git@example.com:acme/`,
     /// `ssh://git@example.com/acme/`), ending where a repository's name starts. Empty: none, each channel names its own
-    /// repository.
+    /// repository by its full address.
     #[serde(default)]
     pub base: String,
     /// The base's host key, as `known_hosts` lines, for a host other than GitHub (whose key Polybius knows): every
@@ -299,8 +359,8 @@ pub struct MirrorBase {
     /// made). The channels published under the base push with it; without one, each with its own deploy key.
     #[serde(default)]
     pub public_key: Option<String>,
-    /// The channels published under the base now (no address of their own, turned on): changing the base turns each
-    /// off, until it is turned on and its first publication to the new repository confirmed.
+    /// The channels published under the base now (turned on): changing the base turns each off, until it is turned on
+    /// and its first publication to the new repository confirmed.
     #[serde(default)]
     pub channels: Vec<Id>,
 }
@@ -319,6 +379,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_repository_is_named_from_its_channel_and_checked() {
+        assert_eq!(repository_name_of("Website Redesign"), "website-redesign");
+        assert_eq!(repository_name_of("  Équipe — R&D!  "), "equipe-r-d");
+        assert_eq!(repository_name_of("---"), "repository");
+        assert_eq!(clean_repository_name(" polybius.git ").unwrap(), "polybius");
+        assert_eq!(clean_repository_name("my_repo.v2").unwrap(), "my_repo.v2");
+        assert!(clean_repository_name("").is_err());
+        assert!(clean_repository_name("a/b").is_err());
+        assert!(clean_repository_name(".hidden").is_err());
+        assert_eq!(derived_remote("git@github.com:KosekaLabs/", "polybius"), "git@github.com:KosekaLabs/polybius.git");
+    }
+
+    #[test]
     fn a_channel_without_an_address_goes_under_the_base() {
         assert_eq!(derived_remote("git@example.com:acme/", "site"), "git@example.com:acme/site.git");
         assert_eq!(
@@ -327,6 +400,7 @@ mod tests {
         );
         let settings = MirrorSettings {
             remote: String::new(),
+            repository: String::new(),
             branches: Vec::new(),
             exclude: Vec::new(),
             rewrites: Vec::new(),
@@ -341,7 +415,8 @@ mod tests {
             channel_id: 1,
             settings: settings.clone(),
             defaults: settings,
-            default_remote: None,
+            base: None,
+            suggested: "site".into(),
             public_key: None,
             workspace_key: None,
             published: None,
@@ -350,16 +425,21 @@ mod tests {
             may_allow: true,
         };
         assert_eq!(mirror.destination(), "", "nowhere yet");
-        mirror.default_remote = Some("git@example.com:acme/site.git".into());
-        assert_eq!(mirror.destination(), "git@example.com:acme/site.git");
-        // Its own address comes first.
+        // Without a base, its own address.
         mirror.settings.remote = "git@example.com:elsewhere/site.git".into();
         assert_eq!(mirror.destination(), "git@example.com:elsewhere/site.git");
-        // What a server from before the base sends still reads.
+        // With one, under it, by the name offered, then by the name chosen.
+        mirror.settings.remote.clear();
+        mirror.base = Some("git@example.com:acme/".into());
+        assert_eq!(mirror.destination(), "git@example.com:acme/site.git");
+        mirror.settings.repository = "web".into();
+        assert_eq!(mirror.destination(), "git@example.com:acme/web.git");
+        // What a server from before sends still reads.
         let sent = serde_json::to_value(&mirror).unwrap();
         let mut older = sent.clone();
-        older.as_object_mut().unwrap().remove("default_remote");
+        older.as_object_mut().unwrap().remove("base");
+        older.as_object_mut().unwrap().remove("suggested");
         older.as_object_mut().unwrap().remove("workspace_key");
-        assert_eq!(serde_json::from_value::<Mirror>(older).unwrap().default_remote, None);
+        assert_eq!(serde_json::from_value::<Mirror>(older).unwrap().base, None);
     }
 }

@@ -268,7 +268,7 @@ async fn next_part(
     let cut = tokio::task::spawn_blocking(move || -> Result<Option<f64>, String> {
         let source = std::fs::File::open(&path).map_err(|e| e.to_string())?;
         // (The recording so far ends where its last piece does, maybe in the middle of a block: decoded up to there.)
-        let (samples, rate) = super::decode_from(Box::new(source))?;
+        let (samples, rate) = super::decode_from(Box::new(source), 0.0, None)?;
         Ok(cut_after(&samples, rate, done))
     })
     .await

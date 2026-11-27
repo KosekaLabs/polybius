@@ -87,9 +87,12 @@ Commands:
                                publication to a repository needs --confirm with the number of commits it pushes, as
                                the dry run says.
   mirror base [ADDRESS|none]   Says the workspace's base, or sets it: where its channels' repositories are on a git
-                               host (git@example.com:acme/). A channel with no address of its own is published to
-                               the base followed by its name and .git. Changing it turns off every channel published
-                               under it, until each is turned on again and its first publication there confirmed.
+                               host (git@example.com:acme/). Every channel is then published to the base followed by
+                               its repository's name and .git (none: each has its whole address again). A channel
+                               turned on whose repository changes with it is turned off, until it is turned on again
+                               and its first publication there confirmed.
+  mirror repository CHANNEL NAME
+                               Names the channel's repository under the workspace's base (turned off if it changes).
   mirror host-key [LINE|none]  Says the host key the channels under the base trust, or sets it (a line of
                                known_hosts, for a host other than GitHub).
   mirror key [new]             Prints the workspace's key's public half, made first if it has none (new: made anew),
@@ -279,8 +282,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 bail!("Making an admin, or unmaking one, takes root on the server: sudo polybius admin {verb} USERNAME");
             }
             if !root && words.first().is_some_and(|w| w == "commits") && words.len() > 1 {
-                bail!("Setting the name and address on someone's commits takes root on the server: sudo polybius commits \
-                       USERNAME NAME ADDRESS");
+                bail!(
+                    "Setting the name and address on someone's commits takes root on the server: sudo polybius commits \
+                       USERNAME NAME ADDRESS"
+                );
             }
             let asked = if root {
                 let stream = tokio::net::UnixStream::connect(layout.command_socket()).await.ok();
@@ -619,7 +624,8 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let made = crate::workspaces::create(&state.install, None, &name).await.map_err(said)?;
             Ok(format!(
                 "Made the workspace {} ({name}). Invite its first person, its head, with `polybius invite --workspace {}`.",
-                made.workspace.slug(), made.workspace.slug()
+                made.workspace.slug(),
+                made.workspace.slug()
             ))
         }
         ("admin", []) => {
@@ -687,6 +693,10 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let count = count.parse::<u64>().map_err(|_| format!("{count} is not a number of commits."))?;
             let (id, _) = channel_for(state, None, channel).await?;
             crate::mirror::publish_words(state, id, Some(count)).await
+        }
+        ("mirror", ["repository", channel, name]) => {
+            let (id, _) = channel_for(state, None, channel).await?;
+            crate::mirror::repository_words(state, id, name).await
         }
         ("mirror", ["base"]) => crate::mirror::base_words(state, None).await,
         ("mirror", ["base", address]) => crate::mirror::base_words(state, Some(address)).await,

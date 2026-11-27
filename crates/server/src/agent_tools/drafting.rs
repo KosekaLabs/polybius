@@ -102,7 +102,7 @@ impl Folders {
 
     /// Opens a file the agent names (see `find`) to read it, if it is a file of at most `limit` bytes: from the
     /// workspace's data folder down, one folder at a time, never through a link.
-    fn open(&self, given: &str, limit: usize) -> Result<(std::fs::File, String), String> {
+    pub(super) fn open(&self, given: &str, limit: usize) -> Result<(std::fs::File, String), String> {
         let path = self.find(given)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let relative = path.strip_prefix(&self.data).map_err(|_| format!("{given} is not in your own folders."))?;

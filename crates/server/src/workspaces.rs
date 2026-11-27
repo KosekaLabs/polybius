@@ -49,6 +49,11 @@ impl Here {
         self.slug.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// Whether `id` (a channel's, a message's…) is one of this workspace's: its ids are its own range (`ID_SPAN`).
+    pub fn holds(&self, id: Id) -> bool {
+        (self.id_base..self.id_base.saturating_add(accounts::ID_SPAN)).contains(&id)
+    }
+
     fn set_slug(&self, slug: &str) {
         *self.slug.write().unwrap_or_else(std::sync::PoisonError::into_inner) = slug.to_owned();
     }

@@ -97,6 +97,7 @@ fn short(id: &str) -> &str {
 #[derive(Clone, Copy)]
 struct Form {
     remote: Signal<String>,
+    repository: Signal<String>,
     branches: Signal<String>,
     exclude: Signal<String>,
     rewrites: Signal<String>,
@@ -111,6 +112,7 @@ impl Form {
     fn new() -> Self {
         Form {
             remote: create_signal(String::new()),
+            repository: create_signal(String::new()),
             branches: create_signal(String::new()),
             exclude: create_signal(String::new()),
             rewrites: create_signal(String::new()),
@@ -125,6 +127,7 @@ impl Form {
     /// Puts the settings in the form.
     fn fill(self, settings: &MirrorSettings) {
         self.remote.set(settings.remote.clone());
+        self.repository.set(settings.repository.clone());
         self.branches.set(lines_of(&settings.branches));
         self.exclude.set(lines_of(&settings.exclude));
         self.rewrites.set(rewrites_text(&settings.rewrites));
@@ -135,10 +138,16 @@ impl Form {
         self.host_key.set(settings.host_key.clone());
     }
 
-    /// What changed from `saved`, as an edit (the admin's fields only if `admin`).
-    fn changes(self, saved: &MirrorSettings, admin: bool) -> EditMirror {
+    /// What changed from `saved`, as an edit (the admin's fields only if `admin`; under the workspace's base, the
+    /// repository's name there, else its whole address).
+    fn changes(self, saved: &MirrorSettings, admin: bool, base: bool) -> EditMirror {
         let differs = |now: String, was: String| (now.trim() != was.trim()).then_some(now);
-        let remote = differs(self.remote.get_clone(), saved.remote.clone());
+        let (remote, repository) = if base {
+            let now = self.repository.get_clone();
+            (None, (!now.trim().is_empty()).then(|| differs(now, saved.repository.clone())).flatten())
+        } else {
+            (differs(self.remote.get_clone(), saved.remote.clone()), None)
+        };
         let branches = differs(self.branches.get_clone(), lines_of(&saved.branches)).map(|t| list_of(&t));
         let exclude = differs(self.exclude.get_clone(), lines_of(&saved.exclude)).map(|t| list_of(&t));
         let rewrites = differs(self.rewrites.get_clone(), rewrites_text(&saved.rewrites)).map(|t| rewrites_of(&t));
@@ -154,7 +163,7 @@ impl Form {
         } else {
             (None, None)
         };
-        EditMirror { remote, branches, exclude, rewrites, fallback, replacements, words, allow, host_key, on: None }
+        EditMirror { remote, repository, branches, exclude, rewrites, fallback, replacements, words, allow, host_key, on: None }
     }
 }
 
@@ -184,21 +193,40 @@ fn field(label: &'static str, hint: &'static str, value: Signal<String>, rows: O
 
 /// Where the publication goes: the repository's own address; left empty, under the workspace's base (`default`, shown
 /// in its place), if it has one.
-fn repository_field(value: Signal<String>, default: Option<String>, locked: bool) -> View {
-    let hint = match &default {
-        Some(address) => trf(
-            "Left empty, it goes under the workspace's base, to {address}. An address written here comes first.",
-            &[("address", address)],
-        ),
-        None => tr("Its SSH address, such as git@github.com:Org/repo.git.").to_owned(),
-    };
-    let placeholder = default.unwrap_or_default();
-    view! {
-        label(class="block") {
-            span(class="label") { (tr("Repository")) }
-            input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", placeholder=placeholder, readonly=locked, bind:value=value)
-            p(class="hint") { (hint) }
+/// Where it goes: under the workspace's base (`base`), its repository's name there (`name`, `suggested` offered while
+/// none is chosen); else its whole address (`remote`).
+fn repository_field(
+    remote: Signal<String>,
+    name: Signal<String>,
+    base: Option<String>,
+    suggested: String,
+    locked: bool,
+) -> View {
+    match base {
+        Some(base) => {
+            let hint = trf(
+                "Every channel of the workspace is published under its base, {base}: name its repository there. Once it is turned on, the name stays, whatever the channel is called.",
+                &[("base", &base)],
+            );
+            view! {
+                label(class="block") {
+                    span(class="label") { (tr("Repository")) }
+                    span(class="flex items-center gap-1/3") {
+                        span(class="font-mono text-xs text-muted flex-none") { (base) }
+                        input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", placeholder=suggested, readonly=locked, bind:value=name)
+                        span(class="font-mono text-xs text-muted flex-none") { ".git" }
+                    }
+                    p(class="hint") { (hint) }
+                }
+            }
         }
+        None => view! {
+            label(class="block") {
+                span(class="label") { (tr("Repository")) }
+                input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", readonly=locked, bind:value=remote)
+                p(class="hint") { (tr("Its SSH address, such as git@github.com:Org/repo.git. With a base for the workspace (its settings, Publishing), every channel goes under it.")) }
+            }
+        },
     }
 }
 
@@ -466,9 +494,10 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
     let (may_set, may_allow) = info.with_untracked(|i| i.as_ref().map_or((false, false), |i| (i.may_set, i.may_allow)));
     let plan = create_signal(None::<MirrorPlan>);
     let running = create_signal(false);
+    let under_base = info.with_untracked(|i| i.as_ref().is_some_and(|i| i.base.is_some()));
     let changed = create_memo(move || {
         let Some(saved) = saved.get_clone() else { return false };
-        changes_anything(&form.changes(&saved, may_allow))
+        changes_anything(&form.changes(&saved, may_allow, under_base))
     });
     let send = move |edit: EditMirror| {
         spawn_local(async move {
@@ -484,7 +513,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
     };
     let save = move |_| {
         if let Some(saved) = saved.get_clone_untracked() {
-            send(form.changes(&saved, may_allow));
+            send(form.changes(&saved, may_allow, under_base));
         }
     };
     let undo = move |_| {
@@ -514,7 +543,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
     };
     let publish = move |commits: Option<u64>| {
         if let Some(n) = commits {
-            let remote = info.with_untracked(|i| i.as_ref().map(|i| i.destination().to_owned()).unwrap_or_default());
+            let remote = info.with_untracked(|i| i.as_ref().map(Mirror::destination).unwrap_or_default());
             let question = pluralf(
                 n,
                 "This pushes {n} commit to {remote}, for everyone to see. Publish it?",
@@ -556,7 +585,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         } else {
             tr("Off: nothing leaves the server until a head or an admin turns it on.")
         };
-        let destination = mirror.destination().to_owned();
+        let destination = mirror.destination();
         let published = match mirror.published.filter(|p| p.remote == destination && !p.remote.is_empty()) {
             Some(p) => trf("Published {when} to {remote}.", &[("when", &crate::updates::moment(p.at)), ("remote", &p.remote)]),
             None => tr("Never published to this repository.").to_owned(),
@@ -571,8 +600,9 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         }
     };
     let locked = !may_set;
-    let default_remote = info.with_untracked(|i| i.as_ref().and_then(|i| i.default_remote.clone()));
-    let repository = repository_field(form.remote, default_remote, locked);
+    let (base, suggested) =
+        info.with_untracked(|i| i.as_ref().map(|i| (i.base.clone(), i.suggested.clone())).unwrap_or_default());
+    let repository = repository_field(form.remote, form.repository, base, suggested, locked);
     let fields = view! {
         (repository)
         (field(
@@ -648,8 +678,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         untrack(|| key_view(store, channel, key, workspace_key, info))
     };
     let actions = move || {
-        let first =
-            info.with(|i| i.as_ref().is_none_or(|i| i.published.as_ref().is_none_or(|p| p.remote != i.destination())));
+        let first = info.with(|i| i.as_ref().is_none_or(|i| i.published.as_ref().is_none_or(|p| p.remote != i.destination())));
         let ready = plan.with(|p| p.as_ref().map(|p| (p.commits, p.findings_total == 0 && !p.branches.is_empty())));
         let publish_button = match (on.get(), first, ready) {
             // The first: a head or an admin, after a dry run that found nothing.
@@ -704,11 +733,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
 /// The row in a channel's settings (the heads and the admins, for a channel whose repository is hosted here), opening
 /// its publication.
 pub fn settings_row(store: Store, channel: Id) -> View {
-    let hosted = untrack(|| {
-        store.channel(channel).is_some_and(|c| {
-            c.kind == ChannelKind::Channel && c.repository.is_some()
-        })
-    });
+    let hosted = untrack(|| store.channel(channel).is_some_and(|c| c.kind == ChannelKind::Channel && c.repository.is_some()));
     let may = untrack(|| store.may(Act::SetMirror) || store.may(Act::AllowMirror));
     if !hosted || !may {
         return view! {};
@@ -859,7 +884,7 @@ pub fn workspace_card(store: Store) -> View {
                 input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", placeholder="git@example.com:acme/", bind:value=base)
             }
             p(class="hint") {
-                (tr("Where the workspace's repositories are on its git host, up to a repository's name. A channel with no repository address of its own is published there under its own name: the base, the channel's name, then .git. Each channel is still turned on, and its first publication confirmed, in its own settings."))
+                (tr("Where the workspace's repositories are on its git host, up to a repository's name. Every channel is then published under it: the base, the repository's name set in the channel's settings (its own name offered), then .git. Each channel is still turned on, and its first publication confirmed, in its own settings."))
             }
             (under)
         }

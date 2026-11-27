@@ -936,7 +936,11 @@ pub fn running_jobs(agent: Id) -> Vec<(i64, String, Place, i64)> {
         .filter(|l| l.standing.agent == agent)
         .filter_map(|l| match &l.standing.spec {
             Spec::Job(spec) => {
-                let what = if spec.purpose.trim().is_empty() { spec.command.chars().take(120).collect() } else { spec.purpose.clone() };
+                let what = if spec.purpose.trim().is_empty() {
+                    spec.command.chars().take(120).collect()
+                } else {
+                    spec.purpose.clone()
+                };
                 Some((l.standing.id, what, l.standing.place, l.standing.started_at))
             }
             Spec::Watch(_) => None,
@@ -946,10 +950,10 @@ pub fn running_jobs(agent: Id) -> Vec<(i64, String, Place, i64)> {
 
 /// What each agent's jobs running now are doing, for its status between its turns (`presence`): building when one of
 /// them builds, checks or tests something (`builds`), else running.
-pub fn background() -> HashMap<Id, polybius_protocol::ToolUse> {
+pub fn background(workspace: Id) -> HashMap<Id, polybius_protocol::ToolUse> {
     use polybius_protocol::ToolUse;
     let mut doing: HashMap<Id, ToolUse> = HashMap::new();
-    for live in live().values() {
+    for live in live().values().filter(|live| live.state.workspace.id == workspace) {
         let Spec::Job(spec) = &live.standing.spec else { continue };
         let kind = if builds(&spec.command) { ToolUse::Building } else { ToolUse::Running };
         let shown = doing.entry(live.standing.agent).or_insert(kind);
@@ -964,8 +968,22 @@ pub fn background() -> HashMap<Id, polybius_protocol::ToolUse> {
 /// driver's build, check or test, anywhere in it (after `nice`, `cd …;`, `&&` and the like).
 pub fn builds(command: &str) -> bool {
     const TOOLS: [&str; 16] = [
-        "trunk", "make", "cmake", "ninja", "meson", "rustc", "gcc", "g++", "clang", "clang++", "nvcc", "tsc", "webpack",
-        "bazel", "obuild", "wasm-pack",
+        "trunk",
+        "make",
+        "cmake",
+        "ninja",
+        "meson",
+        "rustc",
+        "gcc",
+        "g++",
+        "clang",
+        "clang++",
+        "nvcc",
+        "tsc",
+        "webpack",
+        "bazel",
+        "obuild",
+        "wasm-pack",
     ];
     const DRIVERS: [&str; 11] = ["cargo", "npm", "pnpm", "yarn", "bun", "go", "docker", "vite", "gradle", "mvn", "dotnet"];
     const VERBS: [&str; 10] = ["build", "check", "clippy", "test", "nextest", "bench", "doc", "install", "ci", "compile"];
