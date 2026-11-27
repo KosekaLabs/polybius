@@ -295,7 +295,7 @@ async function test(page, name, body) {
 
 // ---- The blur gradients -----------------------------------------------------------------------------------------------
 
-// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (Amon, 2026-11-27: the
+// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (the
 // same everywhere, never a tint alone, never a blur that starts too low to be seen): each field shown grows from no
 // blur at its near edge to the full blur (`--blur-radius`, the same in every field) at its ramp's end (`--blur-ramp`,
 // else the whole field), and stays full from there to its far edge, its tint full from the ramp's end too; a ramp is
@@ -884,9 +884,9 @@ async function steps(page) {
 		await page.until(`!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to pause")
 	})
 
-	// (Amon, 2026-11-27: the transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
-	// without anyone seeing it before him.)
-	// (Amon, 2026-11-27, later: no gradient inside the transcript menu; its header is a pill of glass, the menu's whole
+	// (The transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
+	// unseen by any test.)
+	// (Later: no gradient inside the transcript menu; its header is a pill of glass, the menu's whole
 	// width, its length on the right.)
 	await test(page, "every blur gradient follows one method: the conversation's, and a voice message's transcript menu", async () => {
 		await page.until(`document.querySelectorAll(".menu-blur.fog-field").length >= 2`, "the conversation's blurs set up")

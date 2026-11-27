@@ -345,9 +345,10 @@ pub fn inert(hidden: bool) -> Option<&'static str> {
     hidden.then_some("")
 }
 
-/// Runs `change` (a switch from one view to another) at once: the views it swaps (each a `view-layer`) show and hide
-/// under the blurs, which stay as they are, never pictured, hidden or drawn again. (A view transition pictured the
-/// page, and a browser may picture it without its blurs: they went for a moment, then came back at once.)
+/// Runs `change` (a switch from one view to another) at once: the views it swaps (each a `view-layer`) cross-fade
+/// (styles.css) under the stage's blurs, which stay as they are, never pictured, hidden or drawn again. (A view
+/// transition pictured the page, and a browser may picture it without its blurs: they went for a moment, then came
+/// back at once.)
 pub fn cross_fade(change: impl FnOnce() + 'static) {
     change();
 }

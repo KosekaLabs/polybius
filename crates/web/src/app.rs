@@ -478,6 +478,26 @@ pub fn App() -> View {
     // be made afresh.
     let settings_made = kept_while_away(store, Screen::Settings);
     let space_settings_made = kept_while_away(store, Screen::WorkspaceSettings);
+    // The stage's two blurs, one under the headers and one over its foot, whatever shows in it: what passes under them
+    // at the top (a header, or nothing: a channel's files, whose panes have their own bars) and at the bottom (a message
+    // box, the window's edge, or nothing). The views in the stage carry none of their own (styles.css, `.stage-blur`).
+    let stage_head = move || match (screen.get(), store.pane.get()) {
+        (Screen::Chat, Pane::Folder) => "none",
+        _ => "header",
+    };
+    let stage_foot = move || match (screen.get(), store.pane.get()) {
+        (Screen::Chat, Pane::Folder) => "none",
+        (Screen::Chat, _) | (Screen::Search, _) => "composer",
+        _ => "edge",
+    };
+    let stage_screen = move || match screen.get() {
+        Screen::Chat => "chat",
+        Screen::Settings => "settings",
+        Screen::WorkspaceSettings => "workspace-settings",
+        Screen::Server => "server",
+        Screen::Search => "search",
+        Screen::Waiting => "waiting",
+    };
 
     view! {
         (match phase.get() {
@@ -510,7 +530,12 @@ pub fn App() -> View {
                     }
                     // On a computer, the gap beside the sidebar: dragged, it widens or narrows it.
                     crate::sidebar_width::SidebarEdge()
-                    main(class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" }) {
+                    main(
+                        class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" },
+                        data-screen=stage_screen,
+                        data-head=stage_head,
+                        data-foot=stage_foot,
+                    ) {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Chat), "inert"=move || crate::ui::inert(screen.get() != Screen::Chat)) {
                             Conversation()
                         }
@@ -531,6 +556,10 @@ pub fn App() -> View {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Waiting), "inert"=move || crate::ui::inert(screen.get() != Screen::Waiting)) {
                             (move || if waiting_made.get() { untrack(|| view! { crate::waiting::WaitingView() }) } else { view! {} })
                         }
+                        // (Over the views, under their headers and message boxes: they never go as one view gives
+                        // way to another, only their heights follow what shows.)
+                        div(class="menu-blur upper stage-blur", data-blur="to top", aria-hidden="true")
+                        div(class="menu-blur lower stage-blur", data-blur="to bottom", aria-hidden="true")
                     }
                     // On a phone or a narrow window the thread covers the conversation, over a blur too.
                     (if thread_veil.get().is_some() {

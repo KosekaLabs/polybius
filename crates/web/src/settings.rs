@@ -1623,8 +1623,7 @@ pub fn WorkspaceSettings() -> View {
     ];
     view! {
         section(class="settings-page relative h-full") {
-            div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
                 div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Workspace settings")) }
                     button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
@@ -1634,12 +1633,10 @@ pub fn WorkspaceSettings() -> View {
             }
             div(
                 class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
             }
-            // (On a phone, the cards pass under a blur at the window's bottom, to the home indicator.)
-            div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
         }
     }
 }
@@ -1700,8 +1697,7 @@ pub fn Settings() -> View {
     // (Nothing in it is selected by a long press or a drag but what is typed in its fields: `.settings-page`.)
     view! {
         section(class="settings-page relative h-full") {
-            div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
                 div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Settings")) }
                     button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
@@ -1712,7 +1708,7 @@ pub fn Settings() -> View {
             // (A page of glass panes that scroll: theirs is glass without a blur of its own, `.glass-page`.)
             div(
                 class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
                     (profile_card)
@@ -1740,8 +1736,6 @@ pub fn Settings() -> View {
                     }
                 }
             }
-            // (On a phone, the cards pass under a blur at the window's bottom, to the home indicator.)
-            div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
         }
     }
 }
