@@ -63,16 +63,15 @@
 	   scrolls under the bar). What scrolls rests just past each. */
 	--header-ramp: calc(var(--space) * 6.4);
 	--composer-ramp: calc(var(--space) * 4.4);
-	--bar-ramp: var(--space-2);
+	--bar-ramp: var(--space-3);
 
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
 	--blur-radius: 8px;
 	--blur-saturate: 1.25;
 	--blur: blur(var(--blur-radius)) saturate(var(--blur-saturate));
-	--blur-slope: 0.06;
 	--blur-step: 1.6px;
-	--blur-slope-tight: 0.2;
-	--blur-step-fine: 0.6px;
+	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
+	--echo-ramp: 80px;
 	--scroll-edge: 10px;
 	--scroll-edge-clear: 2px;
 	--scroll-blur: 12px;
@@ -160,7 +159,6 @@
 @supports (-moz-appearance: none) {
 	:root {
 		--blur-step: 4px;
-		--blur-step-fine: 1.2px;
 	}
 }
 

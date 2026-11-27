@@ -1442,15 +1442,12 @@ function setPrefixed(node, property, value) {
 const GECKO = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("-moz-appearance", "none")
 const ECHO_STEPS = GECKO ? [0, 0.07, 0.3, 1] : [0, 0.02, 0.07, 0.16, 0.3, 0.5, 0.75, 1]
 // The blur grows slowly from the edge, then faster (its share of the full blur is the distance's share to this power),
-// over a ramp this many times the plain one (the glass's full blur over the tight slope), so it starts all but unseen.
+// over its ramp (`--echo-ramp`), so it starts all but unseen.
 const ECHO_EASE = 2.4
-const ECHO_STRETCH = 2
 
 // How far from the edge the blur reaches its full strength, in px.
 function echoRamp(style) {
-	const cap = cssNumber(style, "--blur-radius", 8)
-	const slope = Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
-	return (cap / slope) * ECHO_STRETCH
+	return Math.max(cssNumber(style, "--echo-ramp", 80), 1)
 }
 
 // Where each step of a band shows, in px from the box's edge (`direction`: away from the box), the text going on

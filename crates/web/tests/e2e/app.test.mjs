@@ -293,6 +293,82 @@ async function test(page, name, body) {
 	}
 }
 
+// ---- The blur gradients -----------------------------------------------------------------------------------------------
+
+// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (Amon, 2026-11-27: the
+// same everywhere, never a tint alone, never a blur that starts too low to be seen): each field shown grows from no
+// blur at its near edge to the full blur (`--blur-radius`, the same in every field) at its ramp's end (`--blur-ramp`,
+// else the whole field), and stays full from there to its far edge, its tint full from the ramp's end too; a ramp is
+// at least 16 px (or the whole field). And no rule of the app's styles makes a blur gradient of its own (a backdrop
+// filter under a mask) outside blur.js's classes. Each problem in words; none: an empty list.
+const BLUR_PROBLEMS = `((within) => {
+	const problems = []
+	const px = (value) => parseFloat(value)
+	const root = getComputedStyle(document.documentElement)
+	const cap = px(root.getPropertyValue("--blur-radius"))
+	if (!(cap > 0)) problems.push("no --blur-radius")
+	const name = (e) => e.className && typeof e.className === "string" ? "." + e.className.trim().split(/\\s+/).join(".") : e.tagName
+	const fields = [...(within || document).querySelectorAll("[data-blur]")].filter((f) => f.getClientRects().length && getComputedStyle(f).display !== "none" && getComputedStyle(f).visibility !== "hidden")
+	for (const field of fields) {
+		const style = getComputedStyle(field)
+		const vertical = /top|bottom/.test(field.dataset.blur)
+		const size = vertical ? field.clientHeight : field.clientWidth
+		if (!size) continue
+		const ramp = px(style.getPropertyValue("--blur-ramp")) > 0 ? Math.min(px(style.getPropertyValue("--blur-ramp")), size) : size
+		const what = name(field) + " (" + size + " px, ramp " + ramp + " px)"
+		if (!field.classList.contains("fog-field")) { problems.push(what + ": not set up by blur.js"); continue }
+		if (px(style.getPropertyValue("--blur-radius")) !== cap) problems.push(what + ": a full blur of its own")
+		if (ramp < Math.min(16, size) - 0.5) problems.push(what + ": a ramp under 16 px")
+		for (const own of ["filter", "backdropFilter", "maskImage", "webkitMaskImage"]) {
+			if (style[own] && style[own] !== "none") problems.push(what + ": the field itself has a " + own)
+		}
+		if (px(style.opacity) < 1) problems.push(what + ": the field itself is see-through")
+		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer") && !l.classList.contains("fog-tint") && l.style.display !== "none")
+		const parts = layers.map((l) => {
+			const radius = px(/blur\\(([\\d.]+)px\\)/.exec(l.style.backdropFilter || l.style.webkitBackdropFilter || "")?.[1])
+			const stops = /transparent ([\\d.]+)px, (?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(l.style.maskImage || l.style.webkitMaskImage || "")
+			return {radius, from: stops ? px(stops[1]) : NaN, to: stops ? px(stops[2]) : NaN}
+		})
+		if (parts.some((p) => !(p.radius > 0) || !(p.to > p.from))) { problems.push(what + ": a layer that is not a step of the ramp"); continue }
+		// The blur at a distance from the near edge: the layers' radii added as blurs add up, each by how far in it is.
+		const at = (d) => Math.sqrt(parts.reduce((sum, p) => sum + (p.radius * Math.min(1, Math.max(0, (d - p.from) / (p.to - p.from)))) ** 2, 0))
+		const near = at(0), end = at(ramp), far = at(size), half = at(ramp / 2)
+		if (near > 0.05) problems.push(what + ": blurred at its near edge already (" + near.toFixed(2) + " px)")
+		if (end < cap * 0.97) problems.push(what + ": only " + end.toFixed(2) + " px of blur at its ramp's end, not " + cap)
+		if (far < cap * 0.97) problems.push(what + ": only " + far.toFixed(2) + " px of blur at its far edge, not " + cap)
+		if (Math.abs(half - cap / 2) > cap * 0.15) problems.push(what + ": " + half.toFixed(2) + " px halfway up its ramp, not an even ramp")
+		const tint = [...field.children].find((l) => l.classList.contains("fog-tint"))
+		if (tint && getComputedStyle(tint).display !== "none") {
+			const full = /(?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(tint.style.maskImage || tint.style.webkitMaskImage || "")
+			if (!full || Math.abs(px(full[1]) - ramp) > 1) problems.push(what + ": its tint does not come in with its blur")
+		}
+	}
+	// No blur gradient made by hand: a backdrop filter under a mask, outside blur.js's classes. (The keyboard's pull is
+	// a glow, made see-through at each move: a field's layers under it would blur nothing.)
+	const allowed = /fog-|\\.pkb-pull/
+	const walk = (rules) => {
+		for (const rule of rules) {
+			if (rule.cssRules) walk(rule.cssRules)
+			if (!rule.style || !rule.selectorText) continue
+			const backdrop = rule.style.getPropertyValue("backdrop-filter") || rule.style.getPropertyValue("-webkit-backdrop-filter")
+			const mask = rule.style.getPropertyValue("mask-image") || rule.style.getPropertyValue("-webkit-mask-image")
+			if (backdrop && backdrop !== "none" && mask && mask !== "none" && !allowed.test(rule.selectorText)) {
+				problems.push("a blur gradient made by hand, outside blur.js: " + rule.selectorText)
+			}
+		}
+	}
+	for (const sheet of document.styleSheets) {
+		try { walk(sheet.cssRules) } catch {}
+	}
+	return problems
+})`
+
+// Fails with every problem of the blur gradients shown (in `within`, a selector, else the whole page).
+async function blursFollowTheMethod(page, within) {
+	const problems = await page.eval(`${BLUR_PROBLEMS}(${within ? `document.querySelector(${JSON.stringify(within)})` : "null"})`)
+	assert.deepEqual(problems, [], `the blur gradients stray from blur.js's method:\n  ${problems.join("\n  ")}`)
+}
+
 // ---- The run ----------------------------------------------------------------------------------------------------------
 
 async function main() {
@@ -799,6 +875,19 @@ async function steps(page) {
 		await page.until(`!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to pause")
 	})
 
+	// (Amon, 2026-11-27: the transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
+	// without anyone seeing it before him.)
+	await test(page, "every blur gradient follows one method: the conversation's, and a voice message's transcript menu", async () => {
+		await page.until(`document.querySelectorAll(".menu-blur.fog-field").length >= 2`, "the conversation's blurs set up")
+		await blursFollowTheMethod(page)
+		await page.click('[data-e2e="voice"] .voice-chip-text')
+		await page.until(`!!document.querySelector(".file-preview:not([hidden]) .voice-said-blur.upper.fog-field")`, "the transcript menu, its blurs set up")
+		await page.still(".file-preview:not([hidden]) .voice-said")
+		await blursFollowTheMethod(page, ".file-preview:not([hidden])")
+		await page.click('[data-e2e="voice"] .voice-chip-text')
+		await page.until(`!document.querySelector(".file-preview:not([hidden]) .voice-said")`, "the transcript menu closed")
+	})
+
 	// (A phone can take the microphone back in the middle of a recording: what was recorded went out by itself, and its
 	// pill stood frozen in the box for a few seconds.)
 	await test(page, "a recording the device cuts off stays in the box, unsent", async () => {
@@ -1019,6 +1108,8 @@ async function steps(page) {
 			"the note kept on the server"
 		)
 		assert.match(kept, /^# Plan/)
+		// The files pass under the pane's tools through a blur gradient like every other.
+		await blursFollowTheMethod(page)
 		await mark("button, [role=tab], [role=radio]", "Chat", "chat")
 		await page.click('[data-e2e="chat"]')
 		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
@@ -1063,11 +1154,21 @@ async function steps(page) {
 			await page.click(`[data-e2e="mode-${shown}"]`)
 			await page.until(`document.documentElement.getAttribute("data-mode") === "${shown}"`, `the ${shown} mode`)
 		}
-		// A language chosen is kept on the account, and the page comes back in it, on the settings.
-		await mark("button, [role=radio], [role=tab]", "Français", "french")
+		// A language chosen in its menu is kept on the account, and the page comes back in it, on the settings.
+		const languageMenu = async (name) => {
+			await page.until(
+				`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith(${JSON.stringify(name)}));
+					if (!pill) return null; pill.setAttribute("data-e2e", "language"); return true })()`,
+				`the ${name} menu`
+			)
+			await page.click('[data-e2e="language"]')
+		}
+		await languageMenu("Language")
+		await mark("[role=option]", "Français", "french")
 		await page.click('[data-e2e="french"]')
 		await page.until(heading("Paramètres"), "the settings in French", 30_000)
-		await mark("button, [role=radio], [role=tab]", "English", "english")
+		await languageMenu("Langue")
+		await mark("[role=option]", "English", "english")
 		await page.click('[data-e2e="english"]')
 		await page.until(heading("Settings"), "the settings in English again", 30_000)
 	})
