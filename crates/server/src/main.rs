@@ -309,6 +309,7 @@ fn api() -> Router<AppState> {
         .route("/push/test", post(push::test))
         .route("/workspace", get(chat::workspace))
         .route("/space", patch(space::edit))
+        .route("/space/instructions", get(instructions::get).put(instructions::put))
         .route(
             "/space/icon",
             get(space::icon).put(space::set_icon).delete(space::remove_icon).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),

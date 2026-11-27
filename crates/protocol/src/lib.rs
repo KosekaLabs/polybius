@@ -1037,6 +1037,16 @@ pub struct EditSpace {
     pub agent_reads_own_channels: Option<bool>,
 }
 
+/// The workspace's instructions for agents (`AGENTS.md`), as its heads edit them in its settings (`GET` and `PUT
+/// /api/space/instructions`): the text (empty: no file), and, when saved, the text the editing began from (`base`), so
+/// a change made meanwhile (an agent's proposal approved) is merged with it rather than lost.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instructions {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
 /// A passkey ceremony begun (`POST /api/passkeys/.../start`): its id, to give back with the answer, and the options for
 /// the browser (`navigator.credentials.create` or `.get`), as WebAuthn's JSON (byte strings in base64url), as text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
