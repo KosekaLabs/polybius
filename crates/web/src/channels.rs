@@ -547,6 +547,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
                 }
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.pane.set(Pane::Folder))) { (tr("Open")) }
             }
+            (crate::instructions::channel_section(store, id, false))
             (if may_manage {
                 versioning_field(
                     move || store.channel(id).map(|c| c.versioning),

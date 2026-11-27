@@ -1267,6 +1267,15 @@
 		}
 	}
 
+	/* An AGENTS.md, edited in place (instructions.rs): code's type, tall enough to read a page of it. */
+	textarea.field.instructions-field {
+		min-height: 18rem;
+		font-family: var(--font-mono);
+		font-size: 0.8125rem;
+		line-height: 1.55;
+		resize: vertical;
+	}
+
 	/* The Parties card's list (manage.rs, `parties_card`): a row a party, a press away from its profile's settings. */
 	.party-list {
 		display: grid;

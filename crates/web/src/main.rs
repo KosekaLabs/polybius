@@ -30,6 +30,7 @@ mod error_log;
 mod highlight;
 mod i18n;
 mod icons;
+mod instructions;
 mod keep;
 mod keyboard;
 mod live;
