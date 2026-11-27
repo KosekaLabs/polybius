@@ -1267,6 +1267,28 @@
 		}
 	}
 
+	/* The Parties card's list (manage.rs, `parties_card`): a row a party, a press away from its profile's settings. */
+	.party-list {
+		display: grid;
+		gap: 2px;
+	}
+
+	.party-row {
+		display: flex;
+		width: 100%;
+		align-items: center;
+		gap: var(--space);
+		padding: calc(var(--space) / 2);
+		border-radius: var(--radius);
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	.party-row:hover,
+	.party-row:focus-visible {
+		outline: none;
+		background-color: var(--hover);
+	}
+
 	/* A form's Save, always in its place: greyed until something changes, so nothing moves when it can be pressed
 	   (`.btn-primary:disabled`). */
 	.form-foot {

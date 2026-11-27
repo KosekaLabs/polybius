@@ -22,7 +22,7 @@ use crate::{
     api,
     i18n::{plural, pluralf, tr, trf},
     settings::{card, picked_file, square_picture},
-    store::{Screen, Store},
+    store::Store,
     ui::{avatar, icon, with_code},
     updates::update_switch,
 };
@@ -80,14 +80,17 @@ impl Work {
                 busy
             })
         });
+        // (Asked first as it is made, then while its place shows: the Parties card, an agent's profile.)
         create_effect(move || {
             agents_busy.track();
-            if store.screen.get() == Screen::WorkspaceSettings {
+            store.screen.track();
+            store.pane.track();
+            if work.card.try_get().is_none() || crate::ui::shown(work.card) {
                 work.refresh();
             }
         });
         let ticker = Interval::new(WORK_EVERY_MS, move || {
-            if work.list.is_alive() && store.screen.get_untracked() == Screen::WorkspaceSettings && crate::ui::in_sight(work.card) {
+            if work.list.is_alive() && crate::ui::shown(work.card) {
                 work.refresh();
             }
         });
@@ -271,31 +274,103 @@ fn right(name: &'static str, what: &'static str, switch: View) -> View {
     }
 }
 
-/// The agents (the heads only): each one's picture, name, username, work under way (with its Stop) and rights; with
-/// several agents, Stop all agents at the top.
-pub fn agents_card(store: Store) -> View {
+/// Everyone in the workspace (whoever may see them): each party's picture, name, handle and role, a press away from
+/// its profile, where its settings are (`party_settings`), for whoever may change them. For the heads, Stop all agents
+/// (with several at work) and a new agent.
+pub fn parties_card(store: Store) -> View {
     let me = store.me_id();
+    let people = create_selector(move || store.users.with(|all| listed(all, me, Role::Member)));
     let agents = create_selector(move || store.users.with(|all| listed(all, me, Role::Agent)));
+    let manages_agents = untrack(|| store.may(Act::ManageAgent));
     let work = Work::follow(store);
     let several = create_selector(move || agents.with(|all| all.len() > 1));
-    let content = view! {
-        (if agents.with(Vec::is_empty) {
-            view! { p(class="hint") { (tr("No agent is in the workspace.")) } }
-        } else {
-            view! {}
-        })
-        (if several.get() { stop_all_row(store, work) } else { view! {} })
-        ul(class="divide-y divide-border") {
-            Keyed(list=agents, view=move |id| agent_row(store, id, work), key=|id| *id)
+    let row = move |id: Id| {
+        let who = create_selector(move || store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default());
+        view! {
+            li {
+                button(
+                    r#type="button",
+                    class="party-row",
+                    title=tr("Its profile and settings"),
+                    on:click=move |_| open_settings(store, id),
+                ) {
+                    (avatar(store, id, "h-9 w-9 text-xs"))
+                    span(class="min-w-0 flex-1 text-left leading-tight") {
+                        span(class="flex min-w-0 items-center gap-1/2") {
+                            span(class="truncate font-medium") { (who.with(|(name, _)| name.clone())) }
+                            (crate::parties::role_tag_of(store, id))
+                        }
+                        span(class="block truncate text-xs text-faint") { (who.with(|(_, handle)| handle.clone())) }
+                    }
+                    (icon("alt-arrow-right", "h-4 w-4 text-faint"))
+                }
+            }
         }
-        (new_agent(store))
     };
-    let card = card(
-        tr("Agents"),
-        tr("Only the heads see this, make agents, change each one's picture, name and setup, and stop its work."),
-        content,
-    );
+    let content = view! {
+        (if manages_agents && several.get() { stop_all_row(store, work) } else { view! {} })
+        div {
+            span(class="label") { (tr("People")) }
+            (if people.with(Vec::is_empty) {
+                view! { p(class="hint mt-0") { (tr("No one else is in the workspace yet. Invite someone in the Workspace card.")) } }
+            } else {
+                view! {}
+            })
+            ul(class="party-list") { Keyed(list=people, view=row, key=|id| *id) }
+        }
+        div {
+            span(class="label") { (tr("Agents")) }
+            (if agents.with(Vec::is_empty) {
+                view! { p(class="hint mt-0") { (tr("No agent is in the workspace.")) } }
+            } else {
+                view! {}
+            })
+            ul(class="party-list") { Keyed(list=agents, view=row, key=|id| *id) }
+        }
+        (if manages_agents { new_agent(store) } else { view! {} })
+    };
+    let card = card(tr("Parties"), tr("The people and agents here. Each one's settings are in its profile."), content);
     view! { div(r#ref=work.card) { (card) } }
+}
+
+/// Opens a party's profile, on its settings.
+pub fn open_settings(store: Store, id: Id) {
+    crate::parties::open_profile(store, id);
+    // (Once the profile is in: its settings are at its end.)
+    gloo_timers::callback::Timeout::new(400, move || {
+        let target = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(&format!("settings-of-{id}")));
+        if let Some(target) = target {
+            let options = web_sys::ScrollIntoViewOptions::new();
+            options.set_behavior(web_sys::ScrollBehavior::Smooth);
+            options.set_block(web_sys::ScrollLogicalPosition::Start);
+            target.scroll_into_view_with_scroll_into_view_options(&options);
+        }
+    })
+    .forget();
+}
+
+/// A party's settings, at the end of its profile, for whoever may change them: an agent's (the heads: its picture,
+/// name, handle and bio, its work and its Stop, its rights, wake-ups, usage and memory) or a person's (the heads: their
+/// role, their channels and the crowns that make them a lead there, a recovery link). Nothing for anyone else, nor on
+/// one's own profile (one's own settings are one's own).
+pub fn party_settings(store: Store, id: Id) -> View {
+    let (agent, me) = (store.user(id).is_some_and(|u| u.is_agent), store.me_id());
+    let may = untrack(|| if agent { store.may(Act::ManageAgent) } else { store.may(Act::SeeParties) });
+    if !may || id == me {
+        return view! {};
+    }
+    let body = if agent {
+        let work = Work::follow(store);
+        view! { div(r#ref=work.card) { (agent_row(store, id, work)) } }
+    } else {
+        person_settings(store, id)
+    };
+    view! {
+        section(id=format!("settings-of-{id}"), class="glass pane space-y-2 p-2 sm:p-2") {
+            h2(class="text-lg font-semibold tracking-tight") { (tr("Settings")) }
+            (body)
+        }
+    }
 }
 
 /// Making another agent (the heads): its name and its handle. It answers from where the server's configuration says,
@@ -600,7 +675,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
     view! {
-        li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
+        div(class="space-y-2") {
             form(class="space-y-1", on:submit=save) {
                 div(class="identity") {
                     (picture)
@@ -754,15 +829,16 @@ pub fn agents_server_card(store: Store) -> View {
 
 /// The people (the heads only): each one's picture, name, handle and role (with Make head, or Remove head), the channels
 /// they are in and those they lead, and their rights.
-pub fn members_card(store: Store) -> View {
-    let me = store.me_id();
-    let members = create_selector(move || store.users.with(|all| listed(all, me, Role::Member)));
+/// A person's settings (the heads), in their profile: their channels, as the server lists them, followed as who is in
+/// one's channels, or leads them, changes.
+fn person_settings(store: Store, id: Id) -> View {
     let places = create_signal(None::<Vec<PartyChannels>>);
     // The channels one is in: their pictures show (only to their members), and who is in them changing asks again.
     let mine = create_selector(move || {
         store.channels.with(|all| all.iter().map(|c| (c.id, c.members.clone(), c.leads.clone())).collect::<Mine>())
     });
-    let load = move || {
+    create_effect(move || {
+        mine.track();
         spawn_local(async move {
             match api::get::<Vec<PartyChannels>>("/api/parties").await {
                 Ok(list) if places.is_alive() => places.set(Some(list)),
@@ -770,33 +846,11 @@ pub fn members_card(store: Store) -> View {
                 Err(e) => store.fail(e),
             }
         });
-    };
-    // Asked again when someone joins, and when who is in, or leads, one of one's channels changes.
-    create_effect(move || {
-        members.track();
-        mine.track();
-        load();
     });
-    let content = view! {
-        (if members.with(Vec::is_empty) {
-            view! { p(class="hint") { (tr("No one else is in the workspace yet. Invite someone in the Workspace card.")) } }
-        } else {
-            view! {}
-        })
-        ul(class="divide-y divide-border") {
-            Keyed(list=members, view=move |id| member_row(store, id, places, mine), key=|id| *id)
-        }
-    };
-    card(
-        tr("People"),
-        tr(
-            "Only the heads see this. People change their own name and picture. A head runs the workspace; a crown makes someone a lead of that channel, who runs it.",
-        ),
-        content,
-    )
+    member_row(store, id, places, mine)
 }
 
-/// One's channels, as the People card follows them: each one's id, who is in it and who leads it.
+/// One's channels, as a person's settings follow them: each one's id, who is in it and who leads it.
 type Mine = Vec<(Id, Vec<Id>, Vec<Id>)>;
 
 /// Makes someone a lead of a channel, or no longer, and marks it so in the list (the heads).
@@ -985,7 +1039,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
         view! {}
     };
     view! {
-        li(class="space-y-1 py-2 first:pt-0 last:pb-0") {
+        div(class="space-y-1") {
             div(class="flex items-center gap-1") {
                 (avatar(store, id, "h-10 w-10 text-sm"))
                 span(class="min-w-0 flex-1 leading-tight") {
