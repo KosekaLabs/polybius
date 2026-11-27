@@ -773,18 +773,16 @@ fn space_card(store: Store) -> View {
             })
         }
         div {
+            span(class="label") { (tr("Default branch")) }
+            p(class="hint") { (tr("The branch a new channel's repository starts on. Each repository keeps its own main branch: an imported project keeps the one it had.")) }
             form(class="flex items-end gap-1", on:submit=set_branch) {
-                label(class="block min-w-0 flex-1") {
-                    span(class="label") { (tr("Default branch")) }
-                    input(class="field", maxlength="100", autocapitalize="off", autocomplete="off", "spellcheck"="false", bind:value=branch)
-                }
+                input(class="field min-w-0 flex-1", aria-label=tr("Default branch"), maxlength="100", autocapitalize="off", autocomplete="off", "spellcheck"="false", bind:value=branch)
                 (if branch.with(|b| saved_branch.with(|s| b.trim() != s && !b.trim().is_empty())) {
                     view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
                 } else {
                     view! {}
                 })
             }
-            p(class="hint") { (tr("The branch a new channel's repository starts on. Each repository keeps its own main branch: an imported project keeps the one it had.")) }
         }
         div(class="space-y-1/2") {
             div(class="setting-row") {
@@ -922,6 +920,7 @@ fn backups_card(store: Store) -> View {
     };
     let content = view! {
         form(class="space-y-1", on:submit=save) {
+            p(class="hint") { (tr("A copy of the whole workspace, once a day: its conversations, files and repositories. Unchanged files are shared between copies, so each takes little room. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your backups' folder, say); leave it empty for no backups.")) }
             label(class="block") {
                 span(class="label") { (tr("Folder")) }
                 input(class="field", placeholder="/var/backups/polybius", bind:value=folder)
@@ -937,7 +936,6 @@ fn backups_card(store: Store) -> View {
                     view! {}
                 })
             }
-            p(class="hint") { (tr("A copy of the whole workspace, once a day: its conversations, files and repositories. Unchanged files are shared between copies, so each takes little room. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your backups' folder, say); leave it empty for no backups.")) }
         }
         div(class="space-y-1") {
             (listing)
@@ -987,6 +985,7 @@ fn archive_card(store: Store) -> View {
     };
     let content = view! {
         form(class="space-y-1", on:submit=save) {
+            p(class="hint") { (tr("Where files and folders archived from a channel's repository are kept, outside the workspace: by workspace, channel and moment, each with who archived it. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your archives' folder, say); leave it empty for no archive.")) }
             div(class="flex items-end gap-1") {
                 label(class="block min-w-0 flex-1") {
                     span(class="label") { (tr("Folder")) }
@@ -998,7 +997,6 @@ fn archive_card(store: Store) -> View {
                     view! {}
                 })
             }
-            p(class="hint") { (tr("Where files and folders archived from a channel's repository are kept, outside the workspace: by workspace, channel and moment, each with who archived it. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your archives' folder, say); leave it empty for no archive.")) }
         }
     };
     card(tr("Archive"), "", content)
