@@ -787,10 +787,12 @@ fn message_view(
     // (Its inset and the space between its blocks are the message's own: `.msg`, `.msg-blocks`; a message following
     // another in its group sits close to it, `.msg-follow`.)
     let base = if with_header { "msg group mt-1" } else { "msg msg-follow group" };
-    let class = move || match (held.get(), pressing.get()) {
-        (true, _) => format!("{base} msg-held"),
-        (false, true) => format!("{base} msg-pressing"),
-        (false, false) => base.to_owned(),
+    // (While it is edited in place, its tools are put away: they would float over the box and its save button.)
+    let class = move || match (editing.get() == Some(id), held.get(), pressing.get()) {
+        (true, _, _) => format!("{base} msg-editing"),
+        (false, true, _) => format!("{base} msg-held"),
+        (false, false, true) => format!("{base} msg-pressing"),
+        (false, false, false) => base.to_owned(),
     };
 
     view! {
