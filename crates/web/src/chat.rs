@@ -1561,7 +1561,7 @@ pub fn Conversation() -> View {
                     view! {
                         div(
                             class="profile-stage absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
                         ) {
                             div(class="mx-auto w-full max-w-2xl") { (crate::profile::party_profile(store, user)) }
                         }
@@ -1591,10 +1591,12 @@ pub fn Conversation() -> View {
     };
 
     view! {
-        section(class="relative h-full min-w-0") {
-            // Messages and a profile scroll under the header, through its blur; the folder's panes sit below it and need
-            // none.
+        section(class="conversation-stage relative h-full min-w-0") {
+            // Messages and a profile scroll under the header, and over the message box, through their blurs: one pair
+            // for the whole conversation, never drawn again as the chat and the profile switch under them (the message
+            // box's height stays, from the chat: `data-size-var-on`). The folder's panes sit between them and need none.
             div(class=move || if pane.get() == Pane::Folder { "menu-blur upper invisible" } else { "menu-blur upper" }, data-blur="to top", aria-hidden="true")
+            div(class=move || if pane.get() == Pane::Folder { "menu-blur lower invisible" } else { "menu-blur lower" }, data-blur="to bottom", aria-hidden="true")
             // On a phone, where no button brings the sidebar in, a soft glow of the theme's accent at the screen's top,
             // above the header, says something is unread in another conversation: it fades in as the first such thing
             // comes, and is there already when one opens a conversation with something unread elsewhere (styles.css).
@@ -1698,7 +1700,6 @@ fn conversation_body(
                 (drafts_view)
             }
         }
-        div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
         (composer_view)
     }
 }

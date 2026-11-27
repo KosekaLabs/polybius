@@ -246,12 +246,15 @@ function scrollEdges(scroller) {
 	}
 }
 
-// data-size-var: the height as laid out, in whole px, on the parent, as soon as it changes.
+// data-size-var: the height as laid out, in whole px, on the parent (or on the closest ancestor `data-size-var-on`
+// names, if it is in one, for what is shared above the parent: the stage's blur over the message box), as soon as it
+// changes.
 function sizeVar(element, name) {
 	if (!name || !name.startsWith("--")) return () => {}
+	const on = element.getAttribute("data-size-var-on")
 	const write = () => {
-		const parent = element.parentElement
-		if (parent) parent.style.setProperty(name, `${element.offsetHeight}px`)
+		const host = (on && element.parentElement?.closest(on)) || element.parentElement
+		if (host) host.style.setProperty(name, `${element.offsetHeight}px`)
 	}
 	const unwatch = watchSize(element, write)
 	write()
