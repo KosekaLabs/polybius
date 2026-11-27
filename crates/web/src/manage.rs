@@ -83,12 +83,12 @@ impl Work {
         });
         create_effect(move || {
             agents_busy.track();
-            if store.screen.get() == Screen::Settings {
+            if store.screen.get() == Screen::WorkspaceSettings {
                 work.refresh();
             }
         });
         let ticker = Interval::new(WORK_EVERY_MS, move || {
-            if work.list.is_alive() && store.screen.get_untracked() == Screen::Settings && crate::ui::in_sight(work.card) {
+            if work.list.is_alive() && store.screen.get_untracked() == Screen::WorkspaceSettings && crate::ui::in_sight(work.card) {
                 work.refresh();
             }
         });

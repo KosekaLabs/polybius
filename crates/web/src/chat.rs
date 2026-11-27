@@ -292,7 +292,7 @@ pub fn Sidebar() -> View {
         // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size;
         // it sits in the top corner as one's own picture sits in the bottom one (`.pane-head`, `.side-foot`).
         // The header is the same element as one's own at the bottom, mirrored: a pill with the workspace's picture and
-        // name, and search inside it where the gear is in one's own.
+        // name, search inside it, and for a head the workspace's gear where one's own gear is in one's own.
         div(class="pane-bar top pane-head px-1 pb-1", data-size-var="--bar-top") {
             div(class="side-entry") {
                 // The workspace's picture and name, cut short when long: the switcher of one's workspaces when there are
@@ -300,9 +300,13 @@ pub fn Sidebar() -> View {
                 (crate::workspaces::switcher(store))
                 // Search, at the pill's end: the whole workspace, in a view of the main area (`search.rs`). (Nothing
                 // puts the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the
-                // conversation beside it, does.)
+                // conversation beside it, does.) For a head, the workspace's settings after it, as one's own gear
+                // ends one's own pill at the bottom.
                 (crate::search::header_button(store))
+                (crate::settings::workspace_button(store))
             }
+            // The server, in a pill of its own under the workspace's, for whoever has its view (an admin).
+            (crate::server::side_pill(store))
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {
@@ -354,12 +358,7 @@ pub fn Sidebar() -> View {
                 (crate::player::stop_over_picture(store, move || notes.get()))
                 button(
                     r#type="button",
-                    class=move || match (notes_open(), crate::server::has_view(store)) {
-                        (true, true) => "row-pill side-row has-action has-two active",
-                        (true, false) => "row-pill side-row has-action active",
-                        (false, true) => "row-pill side-row has-action has-two",
-                        (false, false) => "row-pill side-row has-action",
-                    },
+                    class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
                     title=tr("Your notes to self"),
                     aria-current=move || if notes_open() { "page" } else { "false" },
                     on:click=move |_| crate::parties::open_direct(store, me),
@@ -387,9 +386,6 @@ pub fn Sidebar() -> View {
                         })
                     }
                 }
-                // The server's view, left of the gear, for whoever has it (with a quiet mark while an update of Polybius
-                // is out, for those who may update: the updates are among its settings).
-                (crate::server::foot_button(store))
                 button(
                     r#type="button",
                     class="btn btn-icon side-action settings-button",

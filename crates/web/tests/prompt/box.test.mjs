@@ -169,19 +169,20 @@ await test("arrows on a line without a chip are the browser's", () => {
 	assert.equal(b.key("Home"), false)
 })
 
-await test("Backspace and Delete step over a chip beside the caret, deleting nothing; picked, it goes, and undo brings it back", () => {
+await test("Backspace and Delete beside a chip do nothing, the caret staying on its side; picked, it goes, and undo brings it back", () => {
 	const b = mount(linux, "ab@Fcd")
 	b.place(3)
 	b.remove("deleteContentBackward")
 	assert.equal(b.content(), "ab@Fcd")
-	assert.equal(b.at(), 2, "the caret stepped over it")
+	assert.equal(b.at(), 3, "the caret never jumps over it")
 	b.remove("deleteContentBackward")
-	assert.equal(b.content(), "a@Fcd", "then the text before it goes")
+	assert.equal(b.content(), "ab@Fcd", "nor does the text before it go")
+	assert.equal(b.at(), 3)
 	const c = mount(linux, "ab@Fcd")
 	c.place(2)
 	c.remove("deleteContentForward")
 	assert.equal(c.content(), "ab@Fcd")
-	assert.equal(c.at(), 3)
+	assert.equal(c.at(), 2)
 	// Clicked, it is picked (its outline shows); Backspace then takes it.
 	const chip = c.editor.querySelector(".pbx-chip")
 	c.editor.dispatch("click", {target: chip, ctrlKey: false, metaKey: false})
@@ -193,7 +194,7 @@ await test("Backspace and Delete step over a chip beside the caret, deleting not
 	assert.equal(c.content(), "ab@Fcd")
 })
 
-await test("Backspace before a chip starting a line joins the lines; Delete there steps over the chip", () => {
+await test("Backspace before a chip starting a line joins the lines; Delete there does nothing", () => {
 	const b = mount(linux, "x\n@Fy")
 	b.place(2)
 	b.remove("deleteContentBackward")
@@ -203,7 +204,7 @@ await test("Backspace before a chip starting a line joins the lines; Delete ther
 	c.place(2)
 	c.remove("deleteContentForward")
 	assert.equal(c.content(), "x\n@Fy")
-	assert.equal(c.at(), 3)
+	assert.equal(c.at(), 2)
 })
 
 await test("deleting at the very start or end next to a chip", () => {
@@ -216,7 +217,7 @@ await test("deleting at the very start or end next to a chip", () => {
 	assert.equal(b.content(), "@F")
 	b.remove("deleteContentBackward")
 	assert.equal(b.content(), "@F")
-	assert.equal(b.at(), 0)
+	assert.equal(b.at(), 1, "the caret stays after it")
 })
 
 await test("Shift and the arrows select across a chip; typing replaces the selection", () => {

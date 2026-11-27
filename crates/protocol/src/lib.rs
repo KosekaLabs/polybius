@@ -52,14 +52,14 @@ impl Theme {
         }
     }
 
-    /// Its name, as people read it.
+    /// Its name, as people read it (Sage reads Moss, and Tide Lagoon: renamed, their ids kept).
     pub fn name(self) -> &'static str {
         match self {
             Theme::Mono => "Mono",
             Theme::Clay => "Clay",
             Theme::Honey => "Honey",
-            Theme::Sage => "Sage",
-            Theme::Tide => "Tide",
+            Theme::Sage => "Moss",
+            Theme::Tide => "Lagoon",
             Theme::Heather => "Heather",
             Theme::Rose => "Rose",
         }
