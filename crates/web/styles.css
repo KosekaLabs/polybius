@@ -25,6 +25,15 @@
 	initial-value: 0;
 }
 
+/* A blur gradient's ramp (blur.js): how far its blur grows from nothing to the full blur, past which what a bar floats
+   over is fully blurred. Registered, so that blur.js reads it in px whatever it is written in; not inherited, so that
+   a field inside another has only its own. */
+@property --blur-ramp {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
 /* A key number's share (server.rs, `.summary-gauge`), registered so that its ring turns smoothly to the next sample. */
 @property --share {
 	syntax: "<number>";
@@ -344,6 +353,7 @@
 	}
 
 	.pane-blur {
+		--blur-ramp: var(--bar-ramp);
 		position: absolute;
 		left: 0;
 		right: 0;
@@ -809,12 +819,14 @@
 	}
 
 	.menu-blur.upper {
+		--blur-ramp: var(--header-ramp);
 		top: 0;
 		z-index: 20;
 		height: calc(var(--header-height, 64px) + var(--header-ramp));
 	}
 
 	.menu-blur.lower {
+		--blur-ramp: var(--composer-ramp);
 		bottom: 0;
 		z-index: 4;
 		height: calc(var(--composer-height, 90px) + var(--composer-ramp));
@@ -835,6 +847,7 @@
 	/* On a phone, a view that scrolls down to the window's bottom without a message box (the settings, the server's
 	   stats) passes under a blur there too, short, over the home indicator (and as tall as a bar of buttons more). */
 	.menu-blur.edge-blur {
+		--blur-ramp: var(--header-ramp);
 		bottom: 0;
 		z-index: 20;
 		display: none;
@@ -3737,7 +3750,7 @@
 	   header's words stay sharp over the text going by. `--said-inset` is the menu's padding, which it reaches over. */
 	.voice-said {
 		--said-head: 2.125rem;
-		--said-ramp: var(--space);
+		--said-ramp: var(--space-2);
 		position: relative;
 		margin: calc(-1 * var(--said-inset, var(--space-1-2)));
 		overflow: hidden;
@@ -3748,8 +3761,8 @@
 	.voice-said-scroll {
 		max-height: 14rem;
 		overflow-y: auto;
-		padding: var(--said-head) calc(var(--said-inset, var(--space-1-2)) + var(--space-1-2)) var(--said-ramp);
-		scroll-padding-top: var(--said-head);
+		padding: calc(var(--said-head) + var(--said-ramp)) calc(var(--said-inset, var(--space-1-2)) + var(--space-1-2)) var(--said-ramp);
+		scroll-padding-top: calc(var(--said-head) + var(--said-ramp));
 	}
 
 	.voice-said-text {
@@ -3773,6 +3786,7 @@
 	}
 
 	.voice-said-blur {
+		--blur-ramp: var(--said-ramp);
 		position: absolute;
 		left: 0;
 		right: 0;
@@ -5640,6 +5654,7 @@
 	   computer (on a phone they do not show). */
 	@media (min-width: 768px) {
 		.server-view .server-blur {
+			--blur-ramp: var(--bar-ramp);
 			height: calc(var(--details-top) + var(--bar-ramp));
 		}
 	}
@@ -5748,6 +5763,7 @@
 	/* The blur the cards pass under behind the terminals: from a bar's ramp above the pane down to the window's bottom,
 	   growing as the message box's does, under the pane's glass. */
 	.server-view .terminal-blur {
+		--blur-ramp: var(--bar-ramp);
 		bottom: 0;
 		z-index: 20;
 		display: none;
@@ -6212,6 +6228,7 @@
 	/* (A pixel short of the pane's top, its glass's lit rim: .pane-blur. Over the tabs, icons included: an icon is
 	   masked, and a masked box is painted as a positioned one, over a blur coming before it with no order of its own.) */
 	.terminal-tabs-blur {
+		--blur-ramp: var(--bar-ramp);
 		position: absolute;
 		z-index: 1;
 		top: 1px;
@@ -7046,52 +7063,17 @@
 		font-weight: 500;
 	}
 
-	/* ...under a blur that grows as it goes: four layers over its lower part, each blurring more, each coming in while
-	   the one before is still coming in, so no step shows. They reach past the text's sides and foot (the card hides
-	   what overflows), so that no edge of a blur shows either. Where a backdrop cannot be blurred, the fading alone. */
+	/* ...under a blur gradient (data-blur, blur.js: the same as everywhere) over its lower part, all ramp, without the
+	   tint (nothing floats over it: the words only go soft and fade). It reaches past the text's sides and foot (the
+	   card hides what overflows), so that no edge of a blur shows either. */
 	.note-fog {
 		position: absolute;
 		inset: 48% -1.125rem -0.75rem;
 		pointer-events: none;
 	}
 
-	.note-fog > span {
-		position: absolute;
-		inset: 0;
-	}
-
-	.note-fog > span:nth-child(1) {
-		-webkit-backdrop-filter: blur(0.75px);
-		backdrop-filter: blur(0.75px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 30%);
-		mask-image: linear-gradient(to bottom, transparent 0%, #000 30%);
-	}
-
-	.note-fog > span:nth-child(2) {
-		-webkit-backdrop-filter: blur(1.75px);
-		backdrop-filter: blur(1.75px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 20%, #000 52%);
-		mask-image: linear-gradient(to bottom, transparent 20%, #000 52%);
-	}
-
-	.note-fog > span:nth-child(3) {
-		-webkit-backdrop-filter: blur(3.5px);
-		backdrop-filter: blur(3.5px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 42%, #000 76%);
-		mask-image: linear-gradient(to bottom, transparent 42%, #000 76%);
-	}
-
-	.note-fog > span:nth-child(4) {
-		-webkit-backdrop-filter: blur(6px);
-		backdrop-filter: blur(6px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 64%, #000 100%);
-		mask-image: linear-gradient(to bottom, transparent 64%, #000 100%);
-	}
-
-	@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-		.note-fog {
-			display: none;
-		}
+	.note-fog .fog-tint {
+		display: none;
 	}
 
 	/* The last line: the day, in small capitals, level with the menu's button at the card's corner. */

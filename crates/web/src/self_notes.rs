@@ -336,7 +336,7 @@ fn card(
                 (title)
                 div(class="note-body") {
                     div(class="note-fade") { (voices) (files) (words) }
-                    div(class="note-fog") { span {} span {} span {} span {} }
+                    div(class="note-fog", data-blur="to bottom", aria-hidden="true")
                 }
                 div(class="note-foot") {
                     span(class="note-date") { (day) }
