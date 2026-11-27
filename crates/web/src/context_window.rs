@@ -118,7 +118,7 @@ pub fn window_menu(store: Store, agent: Id) -> View {
         }
     };
     // A window typed is saved when the field is left or Enter is pressed; anything else puts the window back.
-    let typed_in = move |_| match typed_window(&typed.get_clone_untracked()) {
+    let typed_in = move |()| match typed_window(&typed.get_clone_untracked()) {
         Some(tokens) => set(Some(tokens)),
         None => typed.set(window.get_untracked().flatten().map(in_thousands).unwrap_or_default()),
     };
@@ -126,18 +126,21 @@ pub fn window_menu(store: Store, agent: Id) -> View {
         div(class="flex shrink-0 flex-wrap items-center justify-end gap-1") {
             (move || if chosen().is_some() {
                 view! {
-                    div(class="flex items-center gap-1/2", role="group", aria-label=tr("Context window, in thousands of tokens")) {
-                        span(class="mr-1/2 inline-flex items-center gap-1/3 text-sm text-muted", title=tr("Context window")) {
+                    div(class="flex items-center gap-1") {
+                        span(class="inline-flex items-center text-sm text-muted", title=tr("Context window")) {
                             (icon("brain", "h-4 w-4"))
                         }
-                        button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("50K less"), title=tr("50K less"), disabled=move || chosen().is_none_or(|t| t <= MIN_CONTEXT_WINDOW), on:click=move |_| step(false)) {
-                            (icon("minus-circle", "h-4 w-4"))
-                        }
-                        input(class="field w-16 px-1 text-center tabular-nums", r#type="text", inputmode="numeric", aria-label=tr("Context window, in thousands of tokens"), title=trf("From {min} to {max}", &[("min", &compact(MIN_CONTEXT_WINDOW)), ("max", &compact(MAX_CONTEXT_WINDOW))]), bind:value=typed, on:change=typed_in)
-                        span(class="text-sm text-muted") { (tr("K")) }
-                        button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("50K more"), title=tr("50K more"), disabled=move || chosen().is_none_or(|t| t >= MAX_CONTEXT_WINDOW), on:click=move |_| step(true)) {
-                            (icon("add-circle", "h-4 w-4"))
-                        }
+                        (crate::ui::stepper(
+                            tr("Context window, in thousands of tokens").into(),
+                            Some(trf("From {min} to {max}", &[("min", &compact(MIN_CONTEXT_WINDOW)), ("max", &compact(MAX_CONTEXT_WINDOW))])),
+                            Some(tr("K").into()),
+                            (tr("50K more").into(), tr("50K less").into()),
+                            typed,
+                            || false,
+                            move |up| chosen().is_some_and(|t| if up { t < MAX_CONTEXT_WINDOW } else { t > MIN_CONTEXT_WINDOW }),
+                            step,
+                            move || typed_in(()),
+                        ))
                     }
                 }
             } else {
@@ -195,22 +198,23 @@ pub fn idle_stepper(store: Store, agent: Id) -> View {
         }
     };
     // A mark typed is saved when the field is left or Enter is pressed; anything else puts the mark back.
-    let typed_in = move |_| match typed_window(&typed.get_clone_untracked()) {
+    let typed_in = move |()| match typed_window(&typed.get_clone_untracked()) {
         Some(tokens) => set(within(tokens)),
         None => typed.set(mark.get_untracked().map(in_thousands).unwrap_or_default()),
     };
     let label = tr("Rolls over once idle, in thousands of tokens");
     view! {
-        div(class="flex shrink-0 items-center gap-1/2", role="group", aria-label=label) {
-            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("50K less"), title=tr("50K less"), disabled=move || mark.get().is_none_or(|t| t <= MIN_IDLE_ROLLOVER), on:click=move |_| step(false)) {
-                (icon("minus-circle", "h-4 w-4"))
-            }
-            input(class="field w-16 px-1 text-center tabular-nums", r#type="text", inputmode="numeric", aria-label=label, title=trf("From {min} to {max}", &[("min", &compact(MIN_IDLE_ROLLOVER)), ("max", &compact(MAX_IDLE_ROLLOVER))]), disabled=move || mark.get().is_none(), bind:value=typed, on:change=typed_in)
-            span(class="text-sm text-muted") { (tr("K")) }
-            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("50K more"), title=tr("50K more"), disabled=move || mark.get().is_none_or(|t| t >= MAX_IDLE_ROLLOVER), on:click=move |_| step(true)) {
-                (icon("add-circle", "h-4 w-4"))
-            }
-        }
+        (crate::ui::stepper(
+            label.into(),
+            Some(trf("From {min} to {max}", &[("min", &compact(MIN_IDLE_ROLLOVER)), ("max", &compact(MAX_IDLE_ROLLOVER))])),
+            Some(tr("K").into()),
+            (tr("50K more").into(), tr("50K less").into()),
+            typed,
+            move || mark.get().is_none(),
+            move |up| mark.get().is_some_and(|t| if up { t < MAX_IDLE_ROLLOVER } else { t > MIN_IDLE_ROLLOVER }),
+            step,
+            move || typed_in(()),
+        ))
     }
 }
 

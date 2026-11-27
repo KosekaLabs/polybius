@@ -11,7 +11,6 @@ use polybius_protocol::{
     channel_display_name,
 };
 use sycamore::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -76,36 +75,30 @@ fn name_problem_words(problem: &'static str) -> &'static str {
     }
 }
 
-/// The channel's name, topic and icon fields, shared by the creation and the settings: `face` draws its picture or
-/// icon, `under_name` says more under the name. The name is checked as it is written.
+/// The channel's name, topic and icon fields, shared by the creation and the settings, laid out as every picture
+/// beside its names (`.identity`): `face` is its picture or icon on the left (a button), the name over the topic on
+/// its right. The name is checked as it is written, what is wrong said on its label's line (nothing moves).
 fn identity_fields(
     name: Signal<String>,
     topic: Signal<String>,
     chosen_icon: Signal<Option<String>>,
     picking: Signal<bool>,
     locked: bool,
-    face: impl Fn() -> View + 'static,
-    under_name: View,
+    face: View,
 ) -> View {
     let problem = name_problem(name);
     view! {
-        div(class="flex items-start gap-1") {
-            // The picture sits beside the name's field, centred on it: an unseen copy of the field's label above it
-            // takes the label's height (the picture is as tall as the field).
-            div(class="flex flex-none flex-col") {
-                span(class="label invisible w-0 overflow-hidden whitespace-nowrap px-0", aria-hidden="true") { (tr("Name")) }
-                button(
-                    r#type="button",
-                    class="rounded-full transition-transform hover:scale-105 disabled:hover:scale-100",
-                    disabled=locked,
-                    aria-label=tr("Choose the icon"),
-                    title=tr("Choose the icon"),
-                    on:click=move |_| picking.set(!picking.get()),
-                ) { (face()) }
-            }
-            div(class="min-w-0 flex-1 space-y-1") {
-                label(class="block") {
-                    span(class="label") { (tr("Name")) }
+        div(class="identity") {
+            (face)
+            div(class="identity-fields") {
+                label(class="block", title=tr("Letters, digits, spaces, hyphens, underscores and dots.")) {
+                    span(class="label flex justify-between gap-1") {
+                        span { (tr("Name")) }
+                        (match problem.get() {
+                            Some(problem) => view! { span(class="truncate font-normal text-record", aria-live="polite") { (problem) } },
+                            None => view! {},
+                        })
+                    }
                     input(
                         class="field",
                         placeholder=tr("Website redesign"),
@@ -114,11 +107,6 @@ fn identity_fields(
                         aria-invalid=move || problem.get().is_some().to_string(),
                         bind:value=name,
                     )
-                    (match problem.get() {
-                        Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
-                        None => view! {},
-                    })
-                    (under_name)
                 }
                 label(class="block") {
                     span(class="label") { (tr("Topic")) }
@@ -241,8 +229,7 @@ fn new_channel(store: Store) -> View {
                 chosen_icon,
                 picking,
                 false,
-                move || channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
-                view! { p(class="hint") { (tr("Letters, digits, spaces, hyphens, underscores and dots.")) } },
+                icon_button(picking, false, view! { (channel_badge(chosen_icon.get_clone(), "h-24 w-24", "h-10 w-10")) }),
             ))
             div {
                 span(class="label") { (tr("People")) }
@@ -260,9 +247,24 @@ fn new_channel(store: Store) -> View {
     }
 }
 
-/// The channel's picture, in its settings: uploaded (made square, as a profile picture is), changed or removed.
-fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View {
-    let picker = create_node_ref();
+/// A channel's icon as a button that opens the icon picker (making a channel, or a channel without a picture's way
+/// to choose one): grows a touch under the pointer.
+fn icon_button(picking: Signal<bool>, locked: bool, face: View) -> View {
+    view! {
+        button(
+            r#type="button",
+            class="flex-none self-start rounded-full transition-transform hover:scale-105 disabled:hover:scale-100",
+            disabled=locked,
+            aria-label=tr("Choose the icon"),
+            title=tr("Choose the icon"),
+            on:click=move |_| picking.set(!picking.get()),
+        ) { (face) }
+    }
+}
+
+/// The channel's picture, in its settings (`ui::picture_editor`): uploaded (made square, as a profile picture is),
+/// changed or removed. `face` shows it (or its icon).
+fn channel_picture(store: Store, id: Id, has_picture: ReadSignal<bool>, face: View) -> View {
     let uploading = create_signal(false);
     let on_picture = move |e: web_sys::Event| {
         let Some(file) = picked_file(&e) else { return };
@@ -278,7 +280,7 @@ fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View 
             }
         });
     };
-    let remove = move |_| {
+    let remove = move || {
         spawn_local(async move {
             match api::delete::<Channel>(&format!("/api/channels/{id}/picture")).await {
                 Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
@@ -286,22 +288,14 @@ fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View 
             }
         });
     };
-    view! {
-        div(class="flex flex-wrap gap-1 pt-1/2") {
-            input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-            button(r#type="button", class="btn btn-small btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-            }) {
-                (icon("camera-add", "h-4 w-4"))
-                (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Upload a picture") })
-            }
-            (if has_picture.get() {
-                view! { button(r#type="button", class="btn btn-small btn-danger", on:click=remove) { (tr("Remove the picture")) } }
-            } else {
-                view! {}
-            })
-        }
-    }
+    crate::ui::picture_editor(
+        face,
+        move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Upload a picture").to_string() },
+        move || has_picture.get(),
+        move || uploading.get(),
+        on_picture,
+        remove,
+    )
 }
 
 /// Makes someone in the channel one of its leads, or no longer (its leads and the heads).
@@ -505,13 +499,24 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
     });
     // Its picture, unless an icon was just chosen to take its place.
     let shown_face = move || match picture.get().filter(|_| !icon_changed()) {
-        Some(version) => channel_face(id, Some(version), None, "h-11 w-11", "h-5 w-5"),
-        None => channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
+        Some(version) => channel_face(id, Some(version), None, "h-24 w-24", "h-10 w-10"),
+        None => channel_badge(chosen_icon.get_clone(), "h-24 w-24", "h-10 w-10"),
     };
-    let under_name = view! {
-        (if may_manage { picture_buttons(store, id, has_picture) } else { view! {} })
+    // Its leads and the heads change its picture (the picture is the button) and choose its icon (shown while it has
+    // no picture, and chosen from beside the picture's Remove); the others see them.
+    let face_view = if may_manage {
+        view! {
+            div(class="flex flex-none flex-col items-center") {
+                (channel_picture(store, id, has_picture, view! { (shown_face) }))
+                button(r#type="button", class="btn btn-small", on:click=move |_| picking.set(!picking.get())) {
+                    (icon("palette", "h-4 w-4")) (tr("Icon"))
+                }
+            }
+        }
+    } else {
+        view! { div(class="flex-none") { (shown_face) } }
     };
-    let identity = identity_fields(name, topic, chosen_icon, picking, !may_manage, shown_face, under_name);
+    let identity = identity_fields(name, topic, chosen_icon, picking, !may_manage, face_view);
 
     view! {
         div(class="space-y-2") {
@@ -520,13 +525,13 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
             })
             form(class="space-y-2", on:submit=save) {
                 (identity)
-                (if changed() {
+                (if may_manage {
                     view! {
-                        div(class="flex justify-end gap-1") {
-                            button(r#type="button", class="btn", on:click=move |_| {
+                        div(class="form-foot") {
+                            button(r#type="button", class="btn", disabled=move || !changed(), on:click=move |_| {
                                 if let Some((n, t, i)) = saved.get_clone() { name.set(n); topic.set(t); chosen_icon.set(i); }
                             }) { (tr("Undo")) }
-                            button(r#type="submit", class="btn btn-primary", disabled=move || name.with(|n| channel_display_name(n).is_err())) { (tr("Save")) }
+                            button(r#type="submit", class="btn btn-primary", disabled=move || !changed() || name.with(|n| channel_display_name(n).is_err())) { (tr("Save")) }
                         }
                     }
                 } else {

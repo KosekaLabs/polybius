@@ -1122,14 +1122,26 @@
 			var(--glass-lift);
 	}
 
+	/* What destroys or stops, in the record colour. Its words make a pill of that colour, a shade deeper under the
+	   pointer: red words alone read as a link. An icon alone (a bin) is red bare, its pill showing only under the
+	   pointer. */
 	.btn-danger {
 		color: rgb(var(--record));
+	}
+
+	.btn-danger:not(.btn-icon) {
+		background-color: color-mix(in srgb, rgb(var(--record)) 12%, transparent);
 	}
 
 	.btn-danger:hover,
 	.btn-danger:focus-visible {
 		background-color: var(--record-soft);
 		color: rgb(var(--record));
+	}
+
+	.btn-danger:not(.btn-icon):hover,
+	.btn-danger:not(.btn-icon):focus-visible {
+		background-color: color-mix(in srgb, rgb(var(--record)) 22%, transparent);
 	}
 
 	/* A field: a pill of soft glass. */
@@ -1173,6 +1185,171 @@
 		-webkit-appearance: none;
 		appearance: none;
 		margin: 0;
+	}
+
+	/* A picture that changes (ui.rs, `picture_editor`): the picture is the button; under the pointer (or while it
+	   uploads) a camera comes over it, the picture softly blurred and dimmed behind it, fading in and out. Its Remove
+	   just below it. */
+	.picture-edit {
+		display: flex;
+		flex: none;
+		flex-direction: column;
+		align-items: center;
+		gap: var(--space);
+	}
+
+	.picture-change {
+		position: relative;
+		display: block;
+		border-radius: 9999px;
+		cursor: pointer;
+	}
+
+	.picture-veil {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-items: center;
+		border-radius: inherit;
+		background-color: rgb(0 0 0 / 0.3);
+		color: #fff;
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		opacity: 0;
+		transition: opacity var(--mid) var(--ease);
+	}
+
+	.picture-change:hover > .picture-veil,
+	.picture-change:focus-visible > .picture-veil,
+	.picture-change.busy > .picture-veil {
+		opacity: 1;
+	}
+
+	.picture-change:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 2px var(--warm-border);
+	}
+
+	/* A picture beside what names it (one's profile, an agent's, a channel's): the picture on the left; on its right,
+	   the name and the handle side by side, and under them the bio (or the topic). On a narrow phone, the picture
+	   above them. */
+	.identity {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-2);
+	}
+
+	.identity-fields {
+		display: grid;
+		flex: 1;
+		min-width: 0;
+		gap: var(--space);
+	}
+
+	.identity-names {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		gap: var(--space);
+	}
+
+	.identity-names > :only-child {
+		grid-column: 1 / -1;
+	}
+
+	@media (max-width: 539px) {
+		.identity {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.identity > .picture-edit {
+			align-self: center;
+		}
+	}
+
+	/* A form's Save, always in its place: greyed until something changes, so nothing moves when it can be pressed
+	   (`.btn-primary:disabled`). */
+	.form-foot {
+		display: flex;
+		justify-content: flex-end;
+		gap: var(--space);
+	}
+
+	/* A number that steps (ui.rs, `stepper`): the value, its unit just after it (dimmer, part of the field, never typed),
+	   and a step up over a step down inside the field on its right, each showing its own little pill under the
+	   pointer. As wide as it holds, never wider. */
+	.field.stepper {
+		display: inline-flex;
+		width: auto;
+		align-items: center;
+		gap: 0.15em;
+		padding: 0 3px 0 calc(var(--space) * 1.5);
+		cursor: text;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.field.stepper.disabled {
+		opacity: 0.6;
+	}
+
+	.stepper-value {
+		min-width: 1ch;
+		height: 100%;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: right;
+	}
+
+	.stepper-value:focus {
+		outline: none;
+	}
+
+	.stepper-unit {
+		color: rgb(var(--faint));
+		user-select: none;
+	}
+
+	.stepper-steps {
+		display: flex;
+		flex-direction: column;
+		justify-content: center;
+		gap: 1px;
+		height: 100%;
+		margin-left: var(--space);
+	}
+
+	.stepper-step {
+		display: grid;
+		width: 1.5rem;
+		height: calc(50% - 3px);
+		place-items: center;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+		cursor: pointer;
+		transition-property: background-color, color;
+		transition-duration: var(--fast);
+		transition-timing-function: var(--ease);
+	}
+
+	.stepper-steps > .stepper-step:first-child {
+		margin-top: 3px;
+	}
+
+	.stepper-steps > .stepper-step:last-child {
+		margin-bottom: 3px;
+	}
+
+	.stepper-step:hover {
+		background-color: var(--hover);
+		color: rgb(var(--text));
+	}
+
+	.stepper-step:disabled {
+		opacity: 0.35;
+		pointer-events: none;
 	}
 
 	/* A field for a handle: the @ and the name in one line of the same type, with no gap. */

@@ -273,15 +273,9 @@ pub fn commits_card(store: Store) -> View {
                                 (tr("GitHub shows a signed commit as Verified only if this address is one of your GitHub account's. Empty, it goes back to the one suggested."))
                             }
                         }
-                        (if changed() {
-                            view! {
-                                div(class="flex justify-end") {
-                                    button(r#type="submit", class="btn btn-primary") { (tr("Save")) }
-                                }
-                            }
-                        } else {
-                            view! {}
-                        })
+                        div(class="form-foot") {
+                            button(r#type="submit", class="btn btn-primary", disabled=move || !changed()) { (tr("Save")) }
+                        }
                     }
                 }
             }
