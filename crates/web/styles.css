@@ -675,6 +675,9 @@
 	/* Views kept in the page while another shows in their place (ui.rs, `layer_class`): laid over one another, the one
 	   not shown hidden (and inert), each kept as it was left. No opacity or transform here: either would make the layer
 	   the backdrop of the glass inside it, which would then blur nothing. */
+	/* A view of the stage, or of a conversation (its chat, files, a profile): switching shows one and hides the other at
+	   once, only their content, under the blurs, which stay as they are (ui.rs, `cross_fade`). (No fade: a view fading
+	   would be a layer of its own meanwhile, its message box under the blur over it.) */
 	.view-layer {
 		position: absolute;
 		inset: 0;

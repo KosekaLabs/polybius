@@ -1310,6 +1310,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         div(
             class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             data-size-var="--composer-height",
+            // (In a conversation, on its stage, whose blur over the message box stays whatever shows: chat or profile.)
+            data-size-var-on=".conversation-stage",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (fault)

@@ -345,11 +345,11 @@ pub fn inert(hidden: bool) -> Option<&'static str> {
     hidden.then_some("")
 }
 
-/// Runs `change` (a switch from one view to another) as a quick cross-fade where the browser has view transitions,
-/// else at once. The page is pictured before and after, so the glass and its blurs fade as they look. One runs at a
-/// time, and none is left hanging (`transition.rs`).
+/// Runs `change` (a switch from one view to another) at once: the views it swaps (each a `view-layer`) show and hide
+/// under the blurs, which stay as they are, never pictured, hidden or drawn again. (A view transition pictured the
+/// page, and a browser may picture it without its blurs: they went for a moment, then came back at once.)
 pub fn cross_fade(change: impl FnOnce() + 'static) {
-    crate::transition::run(crate::transition::Kind::Switch, change);
+    change();
 }
 
 /// Says that the lists one drags to reorder (`public/ui/reorder.js`) are about to change their order: their entries are
