@@ -949,6 +949,12 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
             asker.display_name
         ));
     }
+    // (A restart ends every call: no update while one is under way, in any workspace of the server.)
+    if crate::deploy::calls_under_way(state) {
+        return Err("Not now: a call is under way, and the restart would end it. `presence` shows the calls; update \
+                    once they have ended."
+            .into());
+    }
     if caller.seat().is_some_and(crate::resident::in_background) {
         return Err(format!(
             "Not now: your subagents or background commands are still running here, and the restart would wait for them. \
@@ -1764,8 +1770,8 @@ fn workspace_listing() -> Value {
             "name": "update",
             "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
                 tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
-                and the person you work for has a terminal on the server (people update only from there), and not while your own subagents or \
-                background commands run. It starts in the background and answers at once; Polybius restarts only once \
+                and the person you work for has a terminal on the server (people update only from there), and not while a call is under way (a restart ends it) or your own \
+                subagents or background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
                 or check on it): once it is back, Polybius wakes you to carry on. Its notice says how it goes. With \
                 `after_turn`, it starts only once this turn ends and your commits of it are in, so that it takes them: \
@@ -1910,8 +1916,8 @@ fn workspace_listing() -> Value {
                 (an agent set up and ready, not at work), in another workspace (connected in another workspace of the server, and \
                 nothing more of it) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
                 recording; an agent thinking, or the kind of tool it uses: reading, editing, executing, searching, \
-                browsing, delegating, planning, remembering, memorizing, writing, working) and an agent's subagents. Without \
-                `party`, everyone.",
+                browsing, delegating, planning, remembering, memorizing, writing, working), an agent's subagents, and the calls \
+                under way (where and who, for those you may see; how many others). Without `party`, everyone.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "party": { "type": "string", "description": "A party, as @username." } },
