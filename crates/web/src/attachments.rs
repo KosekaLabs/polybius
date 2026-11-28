@@ -117,6 +117,11 @@ thread_local! {
 
 /// A Markdown document's beginning, rendered, if it was fetched; else it is fetched (once), and every miniature of it
 /// on the page (`[data-page-of]`) is filled once it is there.
+///
+/// (A miniature's HTML never holds it: a page's blocks, its titles and paragraphs, inside a miniature standing in a
+/// message's paragraph would make the browser close that paragraph, and the miniature with it, as it reads the HTML,
+/// the rest of the page spilling out into the conversation. It goes into the miniature as the miniature's own HTML,
+/// once the miniature is on the page: `fill_pages`.)
 fn page_of(attachment: &Attachment, look: Look) -> Option<String> {
     let id = attachment.id;
     if let Some(known) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
@@ -148,6 +153,30 @@ fn page_of(attachment: &Attachment, look: Look) -> Option<String> {
         }
     });
     None
+}
+
+/// Fills the miniatures of documents under `root` (`root` too) that are still empty with their beginning, if it was
+/// fetched (else it fills them as it arrives: `page_of`).
+fn fill_pages(root: &web_sys::Element) {
+    let fill = |element: &web_sys::Element| {
+        if !element.inner_html().is_empty() {
+            return;
+        }
+        let Some(id) = element.get_attribute("data-page-of").and_then(|id| id.parse::<Id>().ok()) else { return };
+        if let Some(Some(html)) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
+            element.set_inner_html(&html);
+        }
+    };
+    if root.has_attribute("data-page-of") {
+        fill(root);
+    }
+    if let Ok(found) = root.query_selector_all("[data-page-of]") {
+        for i in 0..found.length() {
+            if let Some(element) = found.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                fill(&element);
+            }
+        }
+    }
 }
 
 /// A document's beginning: its first `PAGE_BYTES`, cut between two characters.
@@ -291,7 +320,8 @@ pub fn chip_html(attachment: &Attachment) -> String {
             r#"<span class="file-page"><span class="file-page-text{}" data-page-of="{}">{}</span></span>"#,
             if look == Look::Markdown { " message-body" } else { " file-page-code" },
             attachment.id,
-            page_of(attachment, look).unwrap_or_default()
+            // (Fetched now if it was not yet; it goes in once the miniature is on the page: `page_of`.)
+            page_of(attachment, look).map(|_| "").unwrap_or_default()
         ),
         Look::Tile | Look::Audio => {
             format!(r#"<span class="file-tile">{}<span class="file-tile-type">{}</span></span>"#, icon(icon_name(attachment)), escape(&label))
@@ -695,6 +725,29 @@ fn open_chip(chip: &web_sys::Element) {
 pub fn listen_for_chips() {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
+    // A document's miniature put on the page is filled with its beginning (`page_of`).
+    let added = Closure::<dyn FnMut(js_sys::Array)>::new(|records: js_sys::Array| {
+        for record in records.iter() {
+            let Ok(nodes) = js_sys::Reflect::get(&record, &JsValue::from_str("addedNodes")) else { continue };
+            let Ok(nodes) = nodes.dyn_into::<web_sys::NodeList>() else { continue };
+            for i in 0..nodes.length() {
+                if let Some(element) = nodes.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                    fill_pages(&element);
+                }
+            }
+        }
+    });
+    if let (Ok(observer), Some(body)) = (web_sys::MutationObserver::new(added.as_ref().unchecked_ref()), document.body()) {
+        let options = web_sys::MutationObserverInit::new();
+        options.set_child_list(true);
+        options.set_subtree(true);
+        let _ = observer.observe_with_options(&body, &options);
+        std::mem::forget(observer); // watches as long as the page
+    }
+    added.forget(); // lives as long as the page
+    if let Some(body) = document.body() {
+        fill_pages(&body);
+    }
     let on_press = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
         LAST_POINTER.with_borrow_mut(|p| *p = e.pointer_type());
         let on_shown = chip_at(e.target()).is_some_and(|chip| is_shown(&chip));
