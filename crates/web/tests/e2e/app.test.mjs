@@ -35,6 +35,7 @@ const LOAD_MS = 90_000
 let checks = 0
 let failures = 0
 let picture = ""
+let report = ""
 // What the server's transcription hears in a voice message.
 const HEARD = "Hello from the fake microphone"
 // The browser's DevTools address and the site's, for a second person's page.
@@ -390,6 +391,9 @@ async function main() {
 		picture,
 		Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
 	)
+	// A Markdown document to attach: a title, a paragraph, a table, a block of code.
+	report = join(data, "report.md")
+	writeFileSync(report, "# Report title\n\nA paragraph of the report.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```sh\necho hi\n```\n")
 	cleanups.push(() => rmSync(data, {recursive: true, force: true}))
 	// The server's transcription: a command that hears the same words in every recording (no model to download).
 	const transcriber = join(data, "transcribe.sh")
@@ -1165,6 +1169,30 @@ async function steps(page) {
 		await mark("button, [role=tab], [role=radio]", "Chat", "chat-again")
 		await page.click('[data-e2e="chat-again"]')
 		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+	})
+
+	// (A document's page used to be written into its miniature's HTML: in a message's paragraph, its title or its
+	// paragraphs made the browser close that paragraph and the miniature with it, the page spilling out into the
+	// conversation, each time the conversation was shown again.)
+	await test(page, "a document's page stays inside its miniature", async () => {
+		const {root} = await page.send("DOM.getDocument", {depth: 0})
+		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})
+		await page.send("DOM.setFileInputFiles", {nodeId, files: [report]})
+		await page.until(`(() => { const chip = document.querySelector(".pbx-editor .pbx-chip"); return chip && !chip.hasAttribute("data-pending") })()`, "the document in the box, uploaded")
+		await page.eval(`document.querySelector(".pbx-editor").focus()`)
+		await page.send("Input.insertText", {text: "A report"})
+		await page.key("Enter", "Enter", 13)
+		const inside = `(() => { const page = [...document.querySelectorAll(".file-chip[data-page] .file-page-text h1")].some((h) => h.textContent.trim() === "Report title");
+			const strays = [...document.querySelectorAll("h1, p, table, pre")].filter((e) => (e.textContent.includes("Report title") || e.textContent.includes("A paragraph of the report")) && !e.closest(".file-chip, .pbx-editor, .file-preview"));
+			return page && strays.length === 0 })()`
+		await page.until(inside, "the document's page inside its miniature", 30_000)
+		// Shown again, its page already fetched.
+		await mark("button, [role=tab], [role=radio]", "Repo", "files-report")
+		await page.click('[data-e2e="files-report"]')
+		await mark("button, [role=tab], [role=radio]", "Chat", "chat-report")
+		await page.click('[data-e2e="chat-report"]')
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+		await page.until(inside, "the document's page inside its miniature, shown again")
 	})
 
 	// Whether a heading of the page reads `words`.
