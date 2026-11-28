@@ -157,8 +157,8 @@ impl Layout {
     }
 
     /// The layout of a workspace kept whole in the one folder `data`, as a development checkout's is (and a test's):
-    /// the program's folder `.polybius` in it, the workspace `main`, the agent `claude`.
-    #[cfg(test)]
+    /// the program's folder `.polybius` in it, the workspace `main`, the agent `claude` (the tests', and the
+    /// self-test's).
     pub fn within(data: impl Into<PathBuf>) -> Self {
         let data = data.into();
         Self::new(data.join(program::FOLDER), data, TEST_WORKSPACE, DEFAULT_AGENT)
