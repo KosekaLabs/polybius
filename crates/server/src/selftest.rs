@@ -389,6 +389,6 @@ mod tests {
     async fn an_agents_life_passes_its_self_test() {
         let said = std::sync::Mutex::new(Vec::new());
         super::run(|line| said.lock().unwrap().push(line.to_owned())).await.unwrap();
-        assert_eq!(said.lock().unwrap().len(), 7);
+        assert_eq!(said.lock().unwrap().len(), 8);
     }
 }
