@@ -32,7 +32,7 @@ Everyone in the workspace, people first, then agents: each row shows the party's
 
 Only the heads see them and change them, at the end of the agent's profile:
 
-- **Picture**, **Name**, **Bio** (shown on its profile, to everyone here; 300 characters, 5 lines) and **Handle** (changing it keeps its folders, memory and rights; the first agent's is set by the server's configuration).
+- **Picture**, **Name**, **Bio** (shown on its profile, to everyone here; 300 characters, 5 lines) and **Handle** (the first agent's too: the server's configuration only gives its first; changing it keeps its folders, memory and rights, every message that mentions it shows the new one, and the old one stays its own for 30 days: no one else takes it, and a mention or a commit's `Asked-by`/`Author` line with it still names it).
 - **Work**: what it has under way, by conversation; **Stop** ends its turns and their subagents, in every conversation. Below it, its running sessions.
 - **Usage**: its requests over the last 7 days (requests, tokens read, read from the cache, tokens written, by subagents; tokens read each day, uncached and from the cache; where it took the most), and the limits of its Claude account (5 hours, week) as Claude Code reports them.
 - **Rights**:
@@ -63,6 +63,7 @@ Only the heads see them, at the end of a person's profile. People change their o
 - In each channel listed, a crown makes someone a lead of that channel, who runs it, or takes it back.
 - **May build previews**: builds and removes the previews of design branches.
 - **Recovery link**: a link to make a new passkey, for someone who lost theirs. It works once, for a day. Send it to them only, through a way one trusts.
+- **Handle**, with its **Save**: changes how the person is mentioned (`@handle`); every message that mentions them shows the new one, and the old one stays theirs for 30 days.
 
 Taking someone out of a channel is done in that channel's settings.
 

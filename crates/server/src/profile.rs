@@ -78,6 +78,24 @@ pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
     user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)
 }
 
+/// Gives the person `person` the username `username` (as `clean_username` gives it), under the writes' gate: it is
+/// the server's, so no one else, and no workspace's agent, has it or had it a while ago. Their old one stays theirs a
+/// while (see `mentions::RETIRED_FOR`), and every message mentioning them reads with the new one. The workspaces' copies
+/// are written by the caller (`updated`).
+pub async fn rename(state: &AppState, person: &User, username: &str) -> ApiResult<()> {
+    if username == person.username {
+        return Ok(());
+    }
+    if crate::accounts::username_taken(&state.accounts, username, Some(person.id)).await? {
+        return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
+    }
+    let change = crate::accounts::Change { username: Some(username), ..Default::default() };
+    crate::accounts::change(&state.accounts, person.id, change).await?;
+    crate::mentions::retire(&state.accounts, person.id, None, &person.username, username).await?;
+    tracing::info!("@{} is now @{username}", person.username);
+    Ok(())
+}
+
 /// A bio as it is kept (trimmed), or why it is refused.
 pub fn clean_bio(raw: &str) -> ApiResult<String> {
     polybius_protocol::clean_bio(raw).map_err(|problem| ApiError::BadRequest(problem.into()))
@@ -118,18 +136,11 @@ pub async fn edit(
             .map(|raw| polybius_protocol::clean_clock(raw).map_err(|problem| ApiError::BadRequest(problem.into())))
             .transpose()?;
         let _gate = state.writes.lock().await;
-        // (A username is the server's: no one else here, and no workspace's agent, has it.)
-        if let Some(username) = username.as_deref().filter(|u| *u != me.username)
-            && crate::accounts::username_taken(&state.accounts, username, Some(me.id)).await?
-        {
-            return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
+        if let Some(username) = username.as_deref() {
+            rename(&state, &me, username).await?;
         }
-        let change = crate::accounts::Change {
-            username: username.as_deref(),
-            display_name: display_name.as_deref(),
-            bio: bio.as_deref(),
-            ..Default::default()
-        };
+        let change =
+            crate::accounts::Change { display_name: display_name.as_deref(), bio: bio.as_deref(), ..Default::default() };
         crate::accounts::change(&state.accounts, me.id, change).await?;
         if let Some(shared) = form.live_drafts {
             crate::drafts::share(&state, me.id, shared).await?;

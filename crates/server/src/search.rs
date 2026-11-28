@@ -53,7 +53,7 @@ pub async fn search(
     }
     let places = crate::chat::conversations_of(&state.db, me.id).await?;
     let ids: Vec<Id> = places.iter().map(|c| c.id).collect();
-    let found = crate::chat::search_ids(&state.db, &ids, &words, Id::MAX, MESSAGES).await?;
+    let found = crate::chat::search_ids(&state, &ids, &words, Id::MAX, MESSAGES).await?;
     let mut messages = crate::chat::messages_by_ids(&state.db, &found).await?;
     messages.sort_by_key(|m| std::cmp::Reverse(m.id));
 

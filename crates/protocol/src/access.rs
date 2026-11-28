@@ -44,6 +44,7 @@
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
+//! | `parties.rs` someone else's handle (a person's; an agent's: `agents.rs` `rename`, `ManageAgent`) | `RenameParty` | heads |
 //! | `access.rs` make or unmake a head; `cli.rs` `workspace head/unhead` | `MakeHead` | heads (the command line: the server's holder) |
 //! | `chat.rs` `create_channel` | `CreateChannel` | heads |
 //! | `order.rs` `reorder` | `OrderChannels` | heads |
@@ -186,6 +187,7 @@ pub enum Act {
     EditWorkspace,
     Invite,
     SeeParties,
+    RenameParty,
     MakeHead,
     CreateChannel,
     OrderChannels,
@@ -229,9 +231,9 @@ impl Act {
             | CreateWorkspace
             | ShareProviders
             | SetTranscription => Scope::Installation,
-            EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
-            | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel | SetMirror
-            | ManageProviders | SetSuggestions => Scope::Workspace,
+            EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
+            | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
+            | SetMirror | ManageProviders | SetSuggestions => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
         }
     }
@@ -260,6 +262,7 @@ impl Act {
             EditWorkspace => words("change the workspace"),
             Invite => words("invite people"),
             SeeParties => words("see everyone's channels"),
+            RenameParty => words("change someone else's handle"),
             MakeHead => words("make someone a head, or no longer"),
             CreateChannel => words("make a channel"),
             OrderChannels => words("set the channels' order"),
@@ -401,10 +404,11 @@ mod tests {
         Act::ShareProviders,
         Act::SetTranscription,
     ];
-    const WORKSPACE: [Act; 16] = [
+    const WORKSPACE: [Act; 17] = [
         Act::EditWorkspace,
         Act::Invite,
         Act::SeeParties,
+        Act::RenameParty,
         Act::MakeHead,
         Act::CreateChannel,
         Act::OrderChannels,

@@ -1067,6 +1067,8 @@ async fn post_anchored_from(
     };
     crate::files::check_unsent(&state.db, me.id, &attachments).await?;
     let body = place_files(&state.db, me.id, &attachments, body).await?;
+    // (Its mentions kept by id: see `mentions`.)
+    let body = crate::mentions::keep(state, &body).await;
     let message_id = {
         let conn = state.db.conn().await;
         let sent_from = sent_from.and_then(|d| serde_json::to_string(&d).ok());
@@ -1204,6 +1206,7 @@ pub async fn retell(state: &AppState, message_id: Id) -> ApiResult<()> {
 /// What a message carries besides its row: its attachments, the pull request it is the card of, the line of a pull
 /// request's changes it comments on, and the agent's request it is the card of.
 async fn complete(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
+    crate::mentions::show(db, messages).await;
     crate::files::attach(db, messages).await?;
     crate::pulls::attach(db, messages).await?;
     crate::comments::attach(db, messages).await?;
@@ -1265,6 +1268,7 @@ pub async fn edit_message(
         // The text it had and the edit are kept (see `message_edits`), with the new text, the files added and those
         // taken off, as one change, read and written under the gate so no other edit comes between. An edit that
         // changes nothing is none.
+        let kept = crate::mentions::keep(&state, &body).await;
         let before = {
             let _gate = state.writes.lock().await;
             let gone = || ApiError::NotFound("This message does not exist.".into());
@@ -1287,7 +1291,7 @@ pub async fn edit_message(
                 } else {
                     crate::message_edits::record(&conn, &current, &current.body, &body, at).await?;
                 }
-                conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (body.as_str(), at, id)).await?;
+                conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (kept.as_str(), at, id)).await?;
                 for file in &added {
                     let taken = conn
                         .execute(
@@ -1413,20 +1417,29 @@ pub async fn messages_by_ids(db: &Db, ids: &[Id]) -> ApiResult<Vec<Message>> {
 
 /// The messages of the conversations `channels` holding every one of `words` (in their text, or a voice message's
 /// transcript; letters' case aside), older than `before`: their ids, newest first, `limit` at most.
-pub async fn search_ids(db: &Db, channels: &[Id], words: &[String], before: Id, limit: i64) -> ApiResult<Vec<Id>> {
+pub async fn search_ids(state: &AppState, channels: &[Id], words: &[String], before: Id, limit: i64) -> ApiResult<Vec<Id>> {
     if channels.is_empty() || words.is_empty() {
         return Ok(Vec::new());
     }
+    let db = &state.db;
     let mut params: Vec<turso::Value> = channels.iter().map(|id| turso::Value::Integer(*id)).collect();
     let places: Vec<String> = (1..=channels.len()).map(|n| format!("?{n}")).collect();
     let places = places.join(", ");
     let mut found = String::new();
-    for word in words {
+    // (A party's handle also finds the messages that mention it: they keep its id, see `mentions`.)
+    for (word, reference) in crate::mentions::searched(state, words).await {
         params.push(turso::Value::Text(word.to_lowercase()));
         let n = params.len();
+        let mentioned = match reference {
+            Some(reference) => {
+                params.push(turso::Value::Text(reference));
+                format!(" OR instr(m.body, ?{}) > 0", params.len())
+            }
+            None => String::new(),
+        };
         found.push_str(&format!(
-            " AND (instr(lower(m.body), ?{n}) > 0 OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id \
-             AND instr(lower(coalesce(a.transcript, '')), ?{n}) > 0))"
+            " AND (instr(lower(m.body), ?{n}) > 0{mentioned} OR EXISTS (SELECT 1 FROM attachments a WHERE \
+             a.message_id = m.id AND instr(lower(coalesce(a.transcript, '')), ?{n}) > 0))"
         ));
     }
     params.push(turso::Value::Integer(before));

@@ -1363,7 +1363,7 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
             .collect(),
     };
     let ids: Vec<Id> = places.iter().map(|(c, _)| c.id).collect();
-    let mut found = crate::chat::search_ids(&state.db, &ids, &words, before, limit + 1).await.map_err(failed)?;
+    let mut found = crate::chat::search_ids(state, &ids, &words, before, limit + 1).await.map_err(failed)?;
     let older = found.len() as i64 > limit;
     found.truncate(limit as usize);
     let mut messages = crate::chat::messages_by_ids(&state.db, &found).await.map_err(failed)?;
