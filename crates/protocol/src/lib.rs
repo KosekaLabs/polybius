@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod access;
+pub mod handles;
 pub mod marks;
 pub mod memory;
 pub mod mirror;
@@ -610,6 +611,9 @@ pub struct EditParty {
     pub display_name: Option<String>,
     #[serde(default)]
     pub bio: Option<String>,
+    /// A person's handle (a head only; an agent's changes with `RenameAgent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 /// An agent's scheduled wake-ups (`GET` and `PUT /api/agents/{id}/wake-ups`, the heads only): whether it wakes up on

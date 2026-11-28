@@ -227,7 +227,7 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceS
     );
     let in_threads = format!(
         "SELECT m.channel_id, m.thread_root, r.message_id, c.kind = 'direct', root.author_id = mb.user_id, MAX(m.id),
-                MAX(CASE WHEN instr(lower(m.body), '@' || lower(me.username)) > 0 THEN m.id END)
+                MAX(CASE WHEN (instr(lower(m.body), '@' || lower(me.username)) > 0 OR instr(m.body, '<@' || me.id || '>') > 0) THEN m.id END)
          FROM members mb
          JOIN channels c ON c.id = mb.channel_id
          JOIN users me ON me.id = mb.user_id
@@ -271,7 +271,7 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceS
                      LEFT JOIN reads r
                        ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
                      WHERE mb.user_id = ?1 AND c.archived_at IS NULL AND r.message_id IS NULL AND {NEW_TO_THEM}
-                       AND instr(lower(m.body), '@' || lower(me.username)) > 0
+                       AND (instr(lower(m.body), '@' || lower(me.username)) > 0 OR instr(m.body, '<@' || me.id || '>') > 0)
                      ORDER BY m.id DESC"
                 ),
                 [user_id],
@@ -281,7 +281,9 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceS
             let place: Place = (row.get(0)?, Some(row.get(1)?));
             let (id, body, username): (Id, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
             // (Newest first: the first one that mentions them is the thread's.)
-            if asked.contains(&place) && mentions(&body, &username) {
+            if asked.contains(&place)
+                && (mentions(&body, &username) || polybius_protocol::handles::referred(&body).contains(&user_id))
+            {
                 asked.retain(|other| *other != place);
                 found.push(stand(place, None, Some(id)));
             }

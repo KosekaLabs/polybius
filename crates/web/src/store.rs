@@ -1147,6 +1147,20 @@ impl Store {
                 if self.me_id() == user.id {
                     self.me.set(Some(user.clone()));
                 }
+                // Renamed: the messages shown mention them by their new handle (as they read once loaded again).
+                let before = self.users.with_untracked(|all| all.iter().find(|u| u.id == user.id).map(|u| u.username.clone()));
+                if let Some(old) = before.filter(|old| *old != user.username) {
+                    let old = old.to_lowercase();
+                    for shown in [self.conversation.messages, self.thread.messages] {
+                        if shown.with_untracked(|all| all.iter().any(|m| m.body.to_lowercase().contains(&format!("@{old}")))) {
+                            shown.update(|all| {
+                                for m in all.iter_mut() {
+                                    m.body = polybius_protocol::handles::renamed(&m.body, &old, &user.username);
+                                }
+                            });
+                        }
+                    }
+                }
                 self.users.update(|list| match list.iter_mut().find(|u| u.id == user.id) {
                     Some(existing) => *existing = user,
                     None => list.push(user),

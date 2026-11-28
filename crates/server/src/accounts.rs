@@ -243,6 +243,17 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         PRIMARY KEY (workspace_id, user_id, provider_id, day)
     );
     ",
+    // 7: the handles renamed a while ago, still their party's until a time (see `mentions`): a person's (no
+    // workspace), or an agent's in its workspace.
+    "
+    CREATE TABLE retired_handles (
+        handle TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        workspace_id INTEGER,
+        until INTEGER NOT NULL
+    );
+    CREATE INDEX retired_handles_by_handle ON retired_handles(handle);
+    ",
 ];
 
 /// The powers over the server, kept here.
@@ -574,7 +585,10 @@ pub async fn username_taken(accounts: &Db, username: &str, except: Option<Id>) -
             return Ok(true);
         }
     }
-    Ok(false)
+    drop(rows);
+    drop(conn);
+    // (A handle renamed a while ago is still its party's: see `mentions::RETIRED_FOR`.)
+    Ok(crate::mentions::retired_holder(accounts, username, None, except).await?.is_some())
 }
 
 /// How many people the installation has.
@@ -731,6 +745,8 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
     let kept = if handle.contains('~') { handle } else { format!("{handle}~{agent}") };
     conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
     conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
+    // (Its handles are free again, those it had before too.)
+    conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
     drop(conn);
     db.conn()
         .await

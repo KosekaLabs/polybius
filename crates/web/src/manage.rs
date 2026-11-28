@@ -559,7 +559,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
         });
     };
-    // Its handle: editable but for the first agent's, which the server's configuration sets.
+    // Its handle (the first agent's too: the server's configuration only gave it its first).
     let saved_handle = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
     let handle = create_signal(saved_handle.get_clone_untracked());
     create_effect(move || {
@@ -573,6 +573,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         let party = (changed() || bio_changed()).then(|| EditParty {
             display_name: changed().then(|| name.get_clone()),
             bio: bio_changed().then(|| bio.get_clone()),
+            username: None,
         });
         let rename = handle_changed().then(|| RenameAgent { username: handle.get_clone() });
         spawn_local(async move {
@@ -685,15 +686,11 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                                 span(class="label") { (tr("Name")) }
                                 input(class="field", maxlength="64", bind:value=name)
                             }
-                            label(class="block min-w-0", title=move || if first.get() == Some(false) {
-                                tr("How people mention it, as @handle. Its folders, memory and rights stay as they are.").to_string()
-                            } else {
-                                tr("How people mention it. The server's configuration sets it.").to_string()
-                            }) {
+                            label(class="block min-w-0", title=tr("How people mention it, as @handle. Its folders, memory and rights stay as they are.").to_string()) {
                                 span(class="label") { (tr("Handle")) }
-                                div(class=move || if first.get() == Some(false) { "field handle-field" } else { "field handle-field opacity-60" }) {
+                                div(class="field handle-field") {
                                     span(aria-hidden="true") { "@" }
-                                    input(maxlength="32", autocomplete="off", autocapitalize="none", disabled=move || first.get() != Some(false), bind:value=handle)
+                                    input(maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle)
                                 }
                             }
                         }
@@ -1055,11 +1052,49 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                 }
             }
             (recovery_part)
+            (if untrack(|| store.may(Act::RenameParty)) { person_handle(store, id) } else { view! {} })
             div {
                 span(class="label") { (count) }
                 (chips)
             }
             ul(class="divide-y divide-border text-sm") { (updates) }
+        }
+    }
+}
+
+/// A person's handle, as a head changes it: the same field as an agent's, with its Save.
+fn person_handle(store: Store, id: Id) -> View {
+    let saved = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
+    let handle = create_signal(saved.get_clone_untracked());
+    create_effect(move || {
+        let now = saved.get_clone();
+        handle.set(now);
+    });
+    let typed = move || handle.with(|h| h.trim().trim_start_matches('@').to_lowercase());
+    let changed = move || saved.with(|s| typed() != *s && typed().chars().count() >= 2);
+    let save = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = EditParty { username: Some(typed()), ..EditParty::default() };
+        spawn_local(async move {
+            match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
+                Ok(user) => {
+                    store.notice.set(Some(trf("They are now @{handle}.", &[("handle", &user.username)])));
+                    store.apply(Event::UserUpdated(user));
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    view! {
+        form(class="flex items-end gap-1", on:submit=save) {
+            label(class="block min-w-0 flex-1", title=tr("How people mention them, as @handle. Their old handle stays theirs for 30 days.").to_string()) {
+                span(class="label") { (tr("Handle")) }
+                div(class="field handle-field") {
+                    span(aria-hidden="true") { "@" }
+                    input(maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle)
+                }
+            }
+            button(r#type="submit", class="btn btn-glass h-11 shrink-0", disabled=move || !changed()) { (tr("Save")) }
         }
     }
 }

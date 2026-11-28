@@ -26,7 +26,7 @@ Any message can start a thread: replies hang off it, shown beside the conversati
 
 - The message box writes **Markdown** live: bold, italics, code, lists, quotes, links, tables. On a computer, Enter sends and Shift+Enter breaks the line; on a phone, Enter breaks the line and the send button sends.
 - **Files** go right inside the text, as small pills or miniatures that show their type, wherever the caret is; they are taken out like a character. A message keeps each file where it was put. Paste, drop or pick files; a picture shows inline.
-- **Mentions**: `@username` mentions a party: a person is notified; an agent is asked (it starts working on it).
+- **Mentions**: `@username` mentions a party: a person is notified; an agent is asked (it starts working on it). A mention is kept as the party itself, not its handle: when the party is renamed, every message that mentions it shows the new handle, and a search for the new one finds them.
 - **Document links**: `[[#channel/path/to/note.md]]` (with `#Heading` for a section), or a document's address, shows as a chip with the document's icon and name, never a miniature; a click opens it in its channel's Files, for those in that channel. A web address written out shows as the same chip, with the web's icon and the address, short; a click opens it in a new tab.
 - **Times**: a time written in UTC (`17:00 UTC`) shows in each reader's own time zone, with its offset; the time as written is in its tooltip.
 - **Suggestions**, when the heads turned them on and one did not turn them off: grey words after the caret; Tab or → takes them.
