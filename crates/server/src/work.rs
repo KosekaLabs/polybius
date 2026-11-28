@@ -2013,6 +2013,67 @@ fn system_prompt(told: &str, listing: Option<&serde_json::Value>) -> String {
     )
 }
 
+/// The longest of what an agent may be told in a piece of work, for the self-test: well past what a command line takes
+/// as one argument (128 KiB on Linux), so that it shows the harness never puts it there.
+pub(crate) const LONGEST_TOLD: usize = 512 * 1024;
+
+/// Starts Claude Code's command line as a session's would be, with `program` in its place (one that only ends) and the
+/// whole manual with every tool, then `LONGEST_TOLD` more: whether it starts, in `folder` (for the self-test, see
+/// `selftest`).
+pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), String> {
+    use crate::harness::{Harness, SessionSpec};
+    let layout = Layout::within(folder);
+    let place = (1, None);
+    let sessions = layout.session(place);
+    let given = view::Given {
+        layout: &layout,
+        agent: "agent",
+        copies: &[],
+        archived: &[],
+        data: &[],
+        mounts: &[],
+        masks: &[],
+        sessions: &sessions,
+        place,
+        resident: true,
+    };
+    let view = view::View::of(&given);
+    let told = "Told at length. ".repeat(LONGEST_TOLD / 16);
+    let system = system_prompt(&told, Some(&crate::agent_tools::every_tool()));
+    let spec = SessionSpec {
+        view: &view,
+        folder: &sessions,
+        session: "self-test",
+        resuming: false,
+        resident: true,
+        permissions: "bypass",
+        system: &system,
+        model: Some("a-model"),
+        effort: Some("high"),
+        desk: None,
+        tools: None,
+    };
+    let launch = crate::harness::claude_code::ClaudeCode::at(program).launch(&spec)?;
+    let status = std::process::Command::new(&launch.program)
+        .args(&launch.args)
+        .envs(launch.env.iter().map(|(k, v)| (*k, v)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("Claude Code's command line did not start, told {} KiB ({e})", system.len() / 1024))?;
+    if !status.success() {
+        return Err(format!("its stand-in ended with {status}"));
+    }
+    let told = launch.mounts.iter().find(|m| m.container == FsPath::new(crate::harness::claude_code::SYSTEM_SHOWN));
+    match told.map(|m| std::fs::read_to_string(&m.host)) {
+        Some(Ok(written)) if written == system => Ok(()),
+        Some(Ok(_)) => Err("what the agent is told was not written whole".into()),
+        Some(Err(e)) => Err(format!("what the agent is told could not be read back ({e})")),
+        None => Err("what the agent is told is not shown in its container".into()),
+    }
+}
+
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
 /// `job`'s place, and its commits come into the channels' repositories. `job` tells its members how it goes; it asks
 /// what it needs approved in the same place.
@@ -4289,7 +4350,8 @@ pub(crate) mod tests {
     #[test]
     fn claude_code_is_launched_as_it_was() {
         use crate::harness::{Harness, SessionSpec};
-        let layout = &Layout::within("/srv/workspace");
+        let root = std::env::temp_dir().join(format!("polybius-launch-{}", std::process::id()));
+        let layout = &Layout::within(&root);
         let plain = plain_view(layout, &[], &[]);
         let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
         let folder = layout.session((1, None));
@@ -4322,8 +4384,8 @@ pub(crate) mod tests {
             "--permission-prompts",
             "none",
             "--strict-mcp-config",
-            "--append-system-prompt",
-            "Told.",
+            "--append-system-prompt-file",
+            "/run/polybius/system-prompt.md",
             "--model",
             "claude-opus-5-5",
         ];
@@ -4361,6 +4423,12 @@ pub(crate) mod tests {
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/opt/claude/versions/1", "/opt/claude/versions/1"]));
+        // What it is told, in a file of the place's folder (never on its command line), shown read only.
+        let told = folder.join(crate::harness::claude_code::SYSTEM_FILE);
+        assert_eq!(std::fs::read_to_string(&told).unwrap(), "Told.");
+        let told = told.display().to_string();
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", told.as_str(), "/run/polybius/system-prompt.md"]), "{args:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with nothing given (for other
