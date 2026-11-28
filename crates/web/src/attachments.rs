@@ -963,6 +963,41 @@ thread_local! {
     static WARM_COUNT: Cell<u32> = const { Cell::new(0) };
     /// Whether the page may open the microphone without asking the person (it did, or the browser says so).
     static GRANTED: Cell<bool> = const { Cell::new(false) };
+    /// Every microphone stream the page opened to record, with when (`sweep_microphone` closes those left open).
+    static OPENED: RefCell<Vec<(web_sys::MediaStream, f64)>> = const { RefCell::new(Vec::new()) };
+    /// The streams recordings under way record from, by their id.
+    static RECORDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How long a stream just opened is left alone by `sweep_microphone`, in milliseconds: the recording it is for may not
+/// have begun yet.
+const OPENING_MS: f64 = 5_000.0;
+
+/// Keeps a stream the page opened, for `sweep_microphone`.
+fn opened(stream: &web_sys::MediaStream) {
+    OPENED.with_borrow_mut(|opened| opened.push((stream.clone(), js_sys::Date::now())));
+}
+
+/// Closes every microphone stream the page opened to record that no recording takes any more: whatever path left one
+/// open, the microphone (and the browser's light for it) is never left on with nothing recording. Run every few
+/// seconds (`App`); the microphone opened ahead (`warm_microphone`) is left to its own end.
+pub fn sweep_microphone() {
+    if WARM.with_borrow(Option::is_some) {
+        return;
+    }
+    let now = js_sys::Date::now();
+    let recording = RECORDING.with_borrow(Clone::clone);
+    let left: Vec<web_sys::MediaStream> = OPENED.with_borrow_mut(|opened| {
+        let (keep, close): (Vec<_>, Vec<_>) = std::mem::take(opened)
+            .into_iter()
+            .filter(|(stream, _)| stream.active())
+            .partition(|(stream, at)| recording.contains(&stream.id()) || now - at < OPENING_MS);
+        *opened = keep;
+        close.into_iter().map(|(stream, _)| stream).collect()
+    });
+    for stream in left {
+        close_stream(&stream);
+    }
 }
 
 /// How long the microphone opened ahead waits for its recording, in milliseconds, before it is closed again.
@@ -982,7 +1017,12 @@ pub fn warm_microphone() {
     let Ok(asked) = devices.get_user_media_with_constraints(&constraints) else { return };
     let count = WARM_COUNT.get().wrapping_add(1);
     WARM_COUNT.set(count);
-    WARM.set(Some((asked, count)));
+    WARM.set(Some((asked.clone(), count)));
+    spawn_local(async move {
+        if let Ok(stream) = JsFuture::from(asked).await.and_then(|s| s.dyn_into::<web_sys::MediaStream>()) {
+            opened(&stream);
+        }
+    });
     spawn_local(async move {
         gloo_timers::future::TimeoutFuture::new(WARM_MS).await;
         let unused = WARM.with_borrow_mut(|warm| match warm {
@@ -1023,6 +1063,8 @@ fn take_warm() -> Option<js_sys::Promise> {
 
 /// Closes a stream's tracks (the microphone's light goes out once none is open).
 fn close_stream(stream: &web_sys::MediaStream) {
+    let id = stream.id();
+    RECORDING.with_borrow_mut(|recording| recording.retain(|r| *r != id));
     for track in stream.get_tracks().iter() {
         if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
             track.stop();
@@ -1103,11 +1145,7 @@ impl Recording {
         }
         ENDING.with(|ending| ending.borrow_mut().push(Rc::clone(self)));
         let _ = self.recorder.stop();
-        for track in self.stream.get_tracks().iter() {
-            if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
-                track.stop();
-            }
-        }
+        close_stream(&self.stream);
         crate::player::microphone(false);
     }
 }
@@ -1236,6 +1274,7 @@ impl Recorder {
         let stream: web_sys::MediaStream = match asked.await {
             Ok(stream) => {
                 GRANTED.set(true);
+                opened(&stream);
                 stream
             }
             Err(e) => {
@@ -1359,6 +1398,7 @@ impl Recorder {
                 elapsed.set(ticking.borrow().total_ms() / 1000.0);
             }
         });
+        RECORDING.with_borrow_mut(|recording| recording.push(stream.id()));
         Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop) })
     }
 

@@ -383,6 +383,12 @@ pub fn App() -> View {
     provide_context(recorder);
     // Two taps of the right Option (Alt, AltGr) key record too, on a computer.
     crate::record_key::install(store, recorder);
+    // The microphone is never left open with nothing recording and no call: every few seconds, what was is closed.
+    let sweep = gloo_timers::callback::Interval::new(3_000, move || {
+        crate::attachments::sweep_microphone();
+        crate::calls::sweep(store);
+    });
+    on_cleanup(move || drop(sweep));
     // The members of the place where it records hear of it, and see it in its live draft, wherever the person is.
     let told = std::rc::Rc::new(std::cell::Cell::new(None::<crate::store::DraftKey>));
     create_effect(move || {

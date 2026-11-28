@@ -139,6 +139,14 @@ pub fn start(store: Store, channel_id: Id, choices: Choices, answer: bool) {
     });
 }
 
+/// Lets the microphone and the camera go while the page is in no call (run every few seconds, `App`): whatever path
+/// left them open, they are never held with no call.
+pub fn sweep(store: Store) {
+    if store.in_call.get_untracked().is_none() && script().is_some() {
+        let _ = run("idle", &[]);
+    }
+}
+
 /// Leaves the call this page is in.
 pub fn hang_up(store: Store) {
     let Some(current) = store.in_call.get_untracked() else { return };
