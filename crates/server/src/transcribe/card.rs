@@ -163,6 +163,16 @@ struct Resident {
     output: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 }
 
+/// Ends a worker let go of, if any, and reaps its process (a `Child` merely dropped is killed but may stay a zombie of
+/// the server's until it ends).
+fn end(worker: Option<Resident>) {
+    if let Some(mut worker) = worker {
+        tokio::spawn(async move {
+            let _ = worker.child.kill().await;
+        });
+    }
+}
+
 /// What the worker is asked: the recording at `audio`, from `from` seconds to `to` (its end if none), in `language`
 /// (as Whisper names it) if given, else the one it hears.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -240,7 +250,7 @@ pub async fn follow(state: &AppState) {
         && let Some(r) = resident.as_mut()
         && r.child.try_wait().ok().flatten().is_some()
     {
-        *resident = None;
+        end(resident.take());
         failed("its process ended".into());
     }
     if now().held.is_some() {
@@ -318,7 +328,7 @@ fn release(why: &str) {
         }
     }
     if let Ok(mut resident) = RESIDENT.try_lock() {
-        *resident = None;
+        end(resident.take());
     }
 }
 
@@ -345,7 +355,7 @@ pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Optio
                     // (The worker is well: the recording was not.)
                     Ok(Err(problem)) => return Err(problem),
                     Err(problem) => {
-                        *resident = None;
+                        end(resident.take());
                         // (Unless the busy file or the switch ended it, which said why.)
                         if now().held.is_some() {
                             tracing::warn!("Transcription on the graphics card failed: {problem}");
