@@ -170,8 +170,8 @@ fn doc_chips(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
     autolinks(rest, usernames, true, out);
 }
 
-/// Splits text on bare web addresses (`https://…`), making them links (one of a channel's documents on this server, as
-/// its chip, when `chips`); the rest goes on to the mentions.
+/// Splits text on bare web addresses (`https://…`), making them links (as their chips when `chips`, in a message: one
+/// of a channel's documents on this server as its own); the rest goes on to the mentions.
 fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<'static>>) {
     let mut rest = text;
     loop {
@@ -187,6 +187,12 @@ fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<
         let url = rest[start..start + len].to_owned();
         if let Some(link) = crate::doc_links::from_href(&url).filter(|_| chips) {
             out.push(Event::InlineHtml(CowStr::from(crate::doc_links::chip_html(&link, None))));
+            rest = &rest[start + len..];
+            continue;
+        }
+        // In a message, a web address shows as a pill too, never a miniature of the page.
+        if chips && safe_url(&url) {
+            out.push(Event::InlineHtml(CowStr::from(crate::doc_links::web_chip_html(&url))));
             rest = &rest[start + len..];
             continue;
         }
@@ -870,15 +876,16 @@ mod tests {
         assert!(html.contains(r#"href="/?c=hq&amp;file=Log.md#Today""#) && html.contains(">the log</span>"), "{html}");
         // In code, and what names no channel's document, stay as written.
         assert!(html.contains("<code>[[#hq/Log.md]]</code>") && html.contains("[[Plain]] and [[#hq/../x.md]]."), "{html}");
-        // A document's address written out shows as its chip; any other address stays a link.
+        // A document's address written out shows as its chip; any other address as its web chip.
         let (html, _) = render_message(
             "Open https://chat.example.com/?w=team&c=hq&file=Plans%2FNext.md, or https://example.com/?c=hq&file=x.md.",
             &[],
             &[],
             None,
         );
-        assert!(html.contains(r#"<a class="doc-chip" data-page="" href="/?w=team&amp;c=hq&amp;file=Plans/Next.md""#), "{html}");
-        assert!(html.contains(r#"<a href="https://example.com/?c=hq&amp;file=x.md">"#), "{html}");
+        assert!(html.contains(r#"<a class="doc-chip" href="/?w=team&amp;c=hq&amp;file=Plans/Next.md""#), "{html}");
+        assert!(html.contains(r#"<a class="doc-chip" href="https://example.com/?c=hq&amp;file=x.md" "#), "{html}");
+        assert!(html.contains(">example.com/?c=hq&amp;file=x.md</span>"), "{html}");
         // Outside a message, no chips; in a note, `[[#channel/path]]` is a link to it.
         assert!(!render("[[#garden/Base.md]]", &[], None).contains("doc-chip"));
         let note = NoteContext { channel_id: 1, path: "docs/Plan.md" };
