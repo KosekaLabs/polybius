@@ -252,6 +252,7 @@ pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Valu
     };
     let now = now();
     let writing = writing_to(state, &caller.agent).await;
+    let calls = calls_seen(state, caller).await;
     let listed: Vec<Value> = chosen
         .iter()
         .map(|user| {
@@ -291,6 +292,9 @@ pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Valu
             if !to_me.is_empty() {
                 shown["writing_to_you"] = json!(to_me);
             }
+            if let Some((place, _)) = calls.seen.iter().find(|(_, call)| call.legs.iter().any(|l| l.user_id == user.id)) {
+                shown["in_call"] = json!(place);
+            }
             shown
         })
         .collect();
@@ -299,13 +303,55 @@ pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Valu
         .filter_map(|(who, ..)| chosen.iter().find(|u| u.id == *who).map(|u| format!("@{}", u.username)))
         .collect();
     writers.dedup();
-    Ok(json!({
+    let mut answer = json!({
         "parties": listed,
         "writing_to_you": writers,
         "note": "Online: active in the last five minutes; idle: connected, not active since; offline: no page open. \
                  Writing to you: in their direct conversation with you, or a message mentioning you in a channel, \
-                 not sent yet (once sent, it reaches you as usual).",
-    }))
+                 not sent yet (once sent, it reaches you as usual). Calls: those under way on the server (a restart \
+                 ends them all: never update during one).",
+    });
+    if !calls.listed.is_empty() {
+        answer["calls"] = json!(calls.listed);
+    }
+    if calls.elsewhere > 0 {
+        answer["calls_elsewhere"] = json!(calls.elsewhere);
+    }
+    Ok(answer)
+}
+
+/// The calls under way, as `presence` shows them: those in conversations the person the agent works for is in (`seen`:
+/// each with its place's name, and `listed`: as shown), and how many others run on the server (`elsewhere`: never
+/// where, or who is in them).
+struct CallsSeen {
+    seen: Vec<(String, polybius_protocol::Call)>,
+    listed: Vec<Value>,
+    elsewhere: usize,
+}
+
+async fn calls_seen(state: &AppState, caller: &Caller) -> CallsSeen {
+    let (calls, here) = state.live.calls(|c| (c.of(caller.asker.id), c.count()));
+    let on_server: usize = state.install.all().iter().map(|w| w.live.calls(|c| c.count())).sum::<usize>().max(here);
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let handle = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("#{id}"), |u| format!("@{}", u.username));
+    let mut seen = Vec::new();
+    let mut listed = Vec::new();
+    for call in calls {
+        let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, call.channel_id).await else { continue };
+        let place = super::place_name(state, &channel, caller.agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
+        let mut ids: Vec<Id> = call.legs.iter().map(|l| l.user_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let people: Vec<String> = ids.into_iter().map(handle).collect();
+        let mut shown = json!({ "in": place, "people": people, "since": time(call.started_at, false) });
+        if !call.ringing.is_empty() {
+            shown["ringing"] = json!(call.ringing.iter().map(|id| handle(*id)).collect::<Vec<_>>());
+        }
+        listed.push(shown);
+        seen.push((place, call));
+    }
+    let elsewhere = on_server - seen.len();
+    CallsSeen { seen, listed, elsewhere }
 }
 
 /// Who is writing to the agent now, and where (as the tools name the place, with the thread): a person typing in
@@ -990,6 +1036,31 @@ mod tests {
         // A message deleted takes who fetched its files with it.
         crate::files::delete_for(&state.db, &state.layout.files(), &[sent.id]).await.unwrap();
         assert!(crate::downloads::fetches(&state.db, 1).await.unwrap().is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn presence_shows_the_calls_the_asker_may_see_and_counts_the_others() {
+        let (state, data, users) = workspace("presence-calls").await;
+        let calls = Calls::default();
+        let bo = caller(&users, 1);
+        let (b, c) = (users[1].id, users[2].id);
+        let got = call(&state, &bo, &calls, "presence", &json!({})).await.unwrap();
+        assert_eq!((got.get("calls"), got.get("calls_elsewhere")), (None, None));
+        // A call in #team (Bo's), Bo and Cy in it; another in #design (Cy's alone).
+        let team = crate::calls::Place { channel_id: 3, direct: false, members: vec![b, c, users[3].id], people: vec![b, c] };
+        let design = crate::calls::Place { channel_id: 2, direct: false, members: vec![c], people: vec![c] };
+        state.live.calls(|calls| {
+            calls.start(&team, b, 1, false, 0);
+            calls.join(3, c, 2, false);
+            calls.start(&design, c, 3, false, 0);
+        });
+        let got = call(&state, &bo, &calls, "presence", &json!({})).await.unwrap();
+        assert_eq!(got["calls"], json!([{ "in": "#team", "people": ["@bo", "@cy"], "since": time(0, false) }]));
+        assert_eq!(got["calls_elsewhere"], 1);
+        let party = |name: &str| got["parties"].as_array().unwrap().iter().find(|p| p["username"] == name).cloned().unwrap();
+        assert_eq!((party("bo")["in_call"].as_str(), party("ada").get("in_call")), (Some("#team"), None));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

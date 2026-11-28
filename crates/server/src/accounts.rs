@@ -243,6 +243,17 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         PRIMARY KEY (workspace_id, user_id, provider_id, day)
     );
     ",
+    // 7: the handles renamed a while ago, still their party's until a time (see `mentions`): a person's (no
+    // workspace), or an agent's in its workspace.
+    "
+    CREATE TABLE retired_handles (
+        handle TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        workspace_id INTEGER,
+        until INTEGER NOT NULL
+    );
+    CREATE INDEX retired_handles_by_handle ON retired_handles(handle);
+    ",
 ];
 
 /// The powers over the server, kept here.

@@ -60,6 +60,7 @@ mod live;
 mod logbook;
 mod manual;
 mod memory;
+mod mentions;
 mod message_edits;
 mod mirror;
 mod monitor;

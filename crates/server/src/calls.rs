@@ -78,6 +78,11 @@ impl Calls {
         !self.running.is_empty()
     }
 
+    /// How many calls are under way.
+    pub fn count(&self) -> usize {
+        self.running.len()
+    }
+
     /// The conversation's call, if one runs (for tests).
     #[cfg(test)]
     fn call(&self, channel_id: Id) -> Option<&Call> {

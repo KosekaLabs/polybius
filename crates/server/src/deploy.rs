@@ -1226,7 +1226,7 @@ async fn wait_for_calls(state: &AppState) {
 }
 
 /// Whether a call is under way, in any workspace.
-fn calls_under_way(state: &AppState) -> bool {
+pub(crate) fn calls_under_way(state: &AppState) -> bool {
     state.install.all().iter().any(|workspace| workspace.live.calls(|calls| calls.any()))
 }
 

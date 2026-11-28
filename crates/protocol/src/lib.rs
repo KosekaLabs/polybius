@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod access;
+pub mod handles;
 pub mod marks;
 pub mod memory;
 pub mod mirror;
