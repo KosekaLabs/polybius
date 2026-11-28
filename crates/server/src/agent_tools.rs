@@ -68,7 +68,7 @@ mod voice;
 #[cfg(test)]
 pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
-pub(crate) use sessions::wake;
+pub(crate) use sessions::{wake, wake_kept};
 pub use sessions::{Told, told_back};
 pub use terminal_read::LONGEST_WAIT;
 
