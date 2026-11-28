@@ -3097,7 +3097,8 @@
 	/* A file in a message's text, where it was placed, as the message box shows it (`attachments::chip_html`): a pill
 	   with its miniature or icon and its type, wrapping like a word. Its name and size show in its preview (a mouse
 	   resting on it, or a tap); a click opens it. A channel's document named in a message (`doc_links::chip_html`) is
-	   the same pill, with its icon and its name; a click opens it in place. */
+	   the same pill, with its icon and its name, never a miniature; a click opens it in place. A web address is the
+	   same pill again, with the web's icon and the address, short (`doc_links::web_chip_html`). */
 	a.file-chip,
 	a.doc-chip {
 		position: relative;
@@ -3779,69 +3780,6 @@
 			background-color: var(--hover);
 			color: rgb(var(--text));
 		}
-	}
-
-	/* A channel's document named in a message (`doc_links::chip_html`): a small page as an attached document's, its
-	   beginning on it (a canvas's or a page's icon instead), its name (and heading) in its corner. */
-	a.doc-chip[data-page] {
-		max-width: none;
-		height: var(--shot, 13em);
-		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
-		padding: 0;
-		border-radius: 0.7em;
-		background-image: none;
-		line-height: normal;
-		vertical-align: top;
-	}
-
-	a.doc-chip[data-page] .file-chip-face {
-		display: block;
-		width: calc(var(--shot, 13em) * 0.72);
-		height: 100%;
-		margin: 0;
-		border-radius: 0;
-	}
-
-	.doc-page {
-		position: relative;
-		display: grid;
-		place-items: center;
-	}
-
-	.doc-page > .icon {
-		width: 32%;
-		height: auto;
-		aspect-ratio: 1;
-	}
-
-	.doc-page > .file-page-text {
-		position: absolute;
-		top: 0;
-		left: 0;
-		height: calc(100% / var(--page-scale));
-		background-color: rgb(var(--bg));
-	}
-
-	.doc-page > .file-page-text:empty {
-		display: none;
-	}
-
-	a.doc-chip[data-page] .doc-chip-name {
-		position: absolute;
-		right: 0.45em;
-		bottom: 0.35em;
-		left: 0.45em;
-		width: fit-content;
-		max-width: calc(100% - 0.9em);
-		margin-left: auto;
-		overflow: hidden;
-		padding: 0 0.55em;
-		border-radius: 9999px;
-		background-color: color-mix(in srgb, rgb(var(--muted)) 16%, var(--glass));
-		font-size: 0.8em;
-		line-height: 1.7;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 
 	/* Its preview: the document's beginning, to read, fading out at its foot. */
