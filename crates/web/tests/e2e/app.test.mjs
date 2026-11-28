@@ -1182,8 +1182,9 @@ async function steps(page) {
 		await page.eval(`document.querySelector(".pbx-editor").focus()`)
 		await page.send("Input.insertText", {text: "A report"})
 		await page.key("Enter", "Enter", 13)
+		// (A stray is a block of the page outside every miniature, not the message's paragraph that holds one.)
 		const inside = `(() => { const page = [...document.querySelectorAll(".file-chip[data-page] .file-page-text h1")].some((h) => h.textContent.trim() === "Report title");
-			const strays = [...document.querySelectorAll("h1, p, table, pre")].filter((e) => (e.textContent.includes("Report title") || e.textContent.includes("A paragraph of the report")) && !e.closest(".file-chip, .pbx-editor, .file-preview"));
+			const strays = [...document.querySelectorAll("h1, p, table, pre")].filter((e) => (e.textContent.includes("Report title") || e.textContent.includes("A paragraph of the report")) && !e.closest(".file-chip, .pbx-editor, .file-preview") && !e.querySelector(".file-chip"));
 			return page && strays.length === 0 })()`
 		await page.until(inside, "the document's page inside its miniature", 30_000)
 		// Shown again, its page already fetched.
