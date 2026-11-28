@@ -398,6 +398,10 @@ window.polybiusCall = {
 		state.leg = null
 	},
 	// Leaves: every connection closed, the microphone and the camera let go.
+	// Lets the microphone and the camera go when the page is in no call (`calls::sweep`): never held with no call.
+	idle() {
+		if (state.local || state.screen) stopLocal()
+	},
 	hangUp() {
 		for (const leg of [...state.peers.keys()]) drop(leg)
 		stopLocal()
