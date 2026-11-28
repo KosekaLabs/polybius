@@ -7,7 +7,9 @@
 //!   Polybius chose (`--session-id`). Its permission mode is Polybius's (see `agents::PERMISSIONS`); what the mode would
 //!   ask about is asked through Polybius's prompt tool, or refused (`approval_arguments`). Its MCP servers are the
 //!   approvals relay and the workspace tools, nothing else (`--strict-mcp-config`); what Polybius tells the agent comes
-//!   after Claude Code's own system prompt. Its own compaction is off: Polybius rolls sessions over (see `rollover`).
+//!   after Claude Code's own system prompt, from a file (`--append-system-prompt-file`, see `SYSTEM_FILE`): on the
+//!   command line, its manual alone would pass the 128 KiB the kernel lets one argument hold. Its own compaction is off:
+//!   Polybius rolls sessions over (see `rollover`).
 //! - **Read** line by line (`Stream`): every turn starts with a `system`/`init` and ends with a `result`, one turn at a
 //!   time; its tool uses come in `assistant` messages and their results in `user` ones (a subagent's carry the
 //!   `parent_tool_use_id` of the use that started it); its background tasks in `system` events
@@ -36,6 +38,15 @@ const SHELL_TOOL: &str = "Bash";
 /// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius` (see
 /// `approvals::server`).
 const PROMPT_TOOL: &str = "mcp__polybius__approve";
+
+/// Where the container shows what Polybius tells the agent after Claude Code's own system prompt (`SessionSpec::system`),
+/// read only: a file of the place's own folder (`SYSTEM_FILE`), given to Claude Code by its path. (Never on the command
+/// line: Linux refuses to start a program with one argument over 128 KiB, `E2BIG`, and the manual is longer than that.)
+pub const SYSTEM_IN_CONTAINER: &str = "/run/polybius/system-prompt.md";
+
+/// The file in the place's own folder (`SessionSpec::folder`) that holds what the agent is told (see
+/// `SYSTEM_IN_CONTAINER`).
+pub const SYSTEM_FILE: &str = "system-prompt.md";
 
 /// Claude Code's folders that hold a conversation's sessions (its transcripts, tasks, plans and shell state): each
 /// place has its own, bound over the agent's (see `work::place_sessions`, `work::view`).
@@ -105,6 +116,8 @@ impl Harness for ClaudeCode {
 
     fn launch(&self, spec: &SessionSpec<'_>) -> Result<Launch, String> {
         let mut launch = self.container(spec.view, spec.desk.is_some(), spec.tools.is_some());
+        let system = write_system(spec.folder, spec.system)?;
+        launch.mounts.push(crate::work::view::Bind { host: system, container: SYSTEM_IN_CONTAINER.into(), rw: false });
         launch.args = arguments(spec);
         Ok(launch)
     }
@@ -112,6 +125,21 @@ impl Harness for ClaudeCode {
     fn protocol(&self, resident: bool) -> Box<dyn Protocol> {
         Box::new(Stream { resident })
     }
+}
+
+/// Writes what the agent is told into the place's folder (`SYSTEM_FILE`), whole, by a new file renamed over the old: a
+/// session already started keeps the one it was shown. Answers its path.
+fn write_system(folder: &Path, system: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("{} could not be made ({e})", folder.display()))?;
+    let file = folder.join(SYSTEM_FILE);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let fresh = folder.join(format!(".{SYSTEM_FILE}.{}-{nanos}", std::process::id()));
+    std::fs::write(&fresh, system).map_err(|e| format!("{} could not be written ({e})", fresh.display()))?;
+    std::fs::rename(&fresh, &file).map_err(|e| {
+        let _ = std::fs::remove_file(&fresh);
+        format!("{} could not be written ({e})", file.display())
+    })?;
+    Ok(file)
 }
 
 /// Claude Code's program, resolved (it is bound by its real folder in a container).
@@ -136,7 +164,7 @@ fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
     add(&["--permission-mode", mode(spec.permissions)]);
     args.extend(approval_arguments(spec.desk));
     args.extend(mcp_arguments(spec.desk, spec.tools));
-    args.extend(["--strict-mcp-config", "--append-system-prompt", spec.system].map(str::to_owned));
+    args.extend(["--strict-mcp-config", "--append-system-prompt-file", SYSTEM_IN_CONTAINER].map(str::to_owned));
     if let Some(model) = spec.model {
         args.extend(["--model".to_owned(), model.to_owned()]);
     }

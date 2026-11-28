@@ -3,7 +3,8 @@
 //! tokens), in a folder of its own. A message is answered in a turn of its own, the agent shown at work only while it
 //! runs; a message sent during a turn goes into it; a background task leaves the agent available, and its end begins a
 //! turn by itself; a session waiting on its background task is kept warm, unseen; its context is measured; a session
-//! its keeper holds lives on through a restart and is taken back where it was; an idle one closes. Any step that fails
+//! its keeper holds lives on through a restart and is taken back where it was; an idle one closes; and Claude Code's
+//! command line, for a session told the most an agent is told, is one a program starts with. Any step that fails
 //! stops the update: a version that breaks the agents is never installed.
 
 use std::{
@@ -219,7 +220,8 @@ impl Test {
     }
 
     async fn steps(&self, print: &impl Fn(&str)) -> Result<(), String> {
-        let steps: [(&str, StepFn<'_>); 7] = [
+        let steps: [(&str, StepFn<'_>); 8] = [
+            ("Claude Code starts, however long what the agent is told", Box::pin(self.started_at_length())),
             ("A message is answered in a turn of its own, the agent available after it", Box::pin(self.a_turn())),
             ("A message sent during a turn goes into it, the agent at work meanwhile", Box::pin(self.during_a_turn())),
             ("A background task leaves the agent available, and its end begins a turn", Box::pin(self.background())),
@@ -348,6 +350,30 @@ impl Test {
         Ok(())
     }
 
+    /// Claude Code's command line for a session told the manual whole (longer than the 128 KiB Linux lets one argument
+    /// hold): a program starts with it, and what the agent is told is in the file it names, whole.
+    async fn started_at_length(&self) -> Result<(), String> {
+        let launch = crate::work::longest_launch(&self.folder.join("launch"))?;
+        let status = Command::new(&launch.program)
+            .args(&launch.args)
+            .envs(launch.env.iter().map(|(k, v)| (*k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map_err(|e| format!("Claude Code could not be started with its command line ({e})"))?;
+        check(status.success(), || format!("its command line's program ended with {status}"))?;
+        let at = launch.args.iter().position(|a| a == "--append-system-prompt-file");
+        let shown = at.and_then(|at| launch.args.get(at + 1));
+        let file = shown.and_then(|shown| launch.mounts.iter().find(|m| m.container.as_os_str() == shown.as_str()));
+        let file = file.ok_or_else(|| format!("what the agent is told is not in a file it is shown ({:?})", launch.args))?;
+        let told = std::fs::read_to_string(&file.host).map_err(|e| format!("what the agent is told is unread ({e})"))?;
+        check(told.len() > 128 * 1024 && told.contains("## Your workspace tools"), || {
+            format!("what the agent is told is not whole ({} bytes)", told.len())
+        })
+    }
+
     async fn idle(&self) -> Result<(), String> {
         let limits = Limits { idle: Duration::from_millis(600), ..LIMITS };
         let (seat, mut events) = self.spawn(9_000_007, limits)?;
@@ -378,6 +404,6 @@ mod tests {
     async fn an_agents_life_passes_its_self_test() {
         let said = std::sync::Mutex::new(Vec::new());
         super::run(|line| said.lock().unwrap().push(line.to_owned())).await.unwrap();
-        assert_eq!(said.lock().unwrap().len(), 7);
+        assert_eq!(said.lock().unwrap().len(), 8);
     }
 }

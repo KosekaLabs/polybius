@@ -1573,8 +1573,7 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
 }
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
-/// included).
-#[cfg(test)]
+/// included): for the tests, and the agents' self-test.
 pub fn every_tool() -> Value {
     listing(true, Offered::WithMemory)
 }

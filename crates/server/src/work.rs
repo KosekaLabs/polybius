@@ -2013,6 +2013,45 @@ fn system_prompt(told: &str, listing: Option<&serde_json::Value>) -> String {
     )
 }
 
+/// Claude Code's launch for a session in `folder` (a workspace's own, made for it) told the most an agent is told: the
+/// manual with every tool, and a long account of its work (`told`, 64 KiB). For the agents' self-test, which starts a
+/// program with its command line: a version whose command line Linux refuses never comes in (see `selftest`).
+pub(crate) fn longest_launch(folder: &FsPath) -> Result<crate::harness::Launch, String> {
+    use crate::harness::Harness;
+    let layout = Layout::new(folder.join("home"), folder, "self-test", "claude");
+    let place = (1, None);
+    let sessions = layout.session(place);
+    let given = view::Given {
+        layout: &layout,
+        agent: "claude",
+        copies: &[],
+        archived: &[],
+        data: &[],
+        mounts: &[],
+        masks: &[],
+        sessions: &sessions,
+        place,
+        resident: true,
+    };
+    let shown = view::View::of(&given);
+    let told = "What Polybius tells the agent of its work. ".repeat(64 * 1024 / 43);
+    let system = system_prompt(&told, Some(&crate::agent_tools::every_tool()));
+    let spec = crate::harness::SessionSpec {
+        view: &shown,
+        folder: &sessions,
+        session: "self-test",
+        resuming: true,
+        resident: true,
+        permissions: "bypass",
+        system: &system,
+        model: Some("claude-opus-5-5"),
+        effort: Some("high"),
+        desk: None,
+        tools: None,
+    };
+    crate::harness::claude_code::ClaudeCode::at(FsPath::new("/bin/true")).launch(&spec)
+}
+
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
 /// `job`'s place, and its commits come into the channels' repositories. `job` tells its members how it goes; it asks
 /// what it needs approved in the same place.
@@ -4289,7 +4328,9 @@ pub(crate) mod tests {
     #[test]
     fn claude_code_is_launched_as_it_was() {
         use crate::harness::{Harness, SessionSpec};
-        let layout = &Layout::within("/srv/workspace");
+        let root = std::env::temp_dir().join(format!("polybius-launched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = &Layout::within(&root);
         let plain = plain_view(layout, &[], &[]);
         let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
         let folder = layout.session((1, None));
@@ -4322,12 +4363,19 @@ pub(crate) mod tests {
             "--permission-prompts",
             "none",
             "--strict-mcp-config",
-            "--append-system-prompt",
-            "Told.",
+            "--append-system-prompt-file",
+            "/run/polybius/system-prompt.md",
             "--model",
             "claude-opus-5-5",
         ];
         assert_eq!(once.args, expected);
+        // What it is told, from a file of the place's own folder, shown read only in the container.
+        let told = folder.join(crate::harness::claude_code::SYSTEM_FILE);
+        assert_eq!(std::fs::read_to_string(&told).unwrap(), "Told.");
+        assert_eq!(
+            once.mounts,
+            [view::Bind { host: told.clone(), container: "/run/polybius/system-prompt.md".into(), rw: false }]
+        );
         // Resident: its messages as JSON lines, each echoed as it takes it; a session that goes on is resumed.
         let resident = code.launch(&spec(true, true)).unwrap();
         assert_eq!(
@@ -4361,6 +4409,20 @@ pub(crate) mod tests {
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/opt/claude/versions/1", "/opt/claude/versions/1"]));
+        let told = told.display().to_string();
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", told.as_str(), "/run/polybius/system-prompt.md"]));
+        // However long what it is told (the manual alone is over 128 KiB, more than Linux lets one argument hold), its
+        // command line stays short, and a session already started keeps the file it was shown.
+        let long = "Told at length. ".repeat(40_000);
+        let shown = std::fs::File::open(&told).unwrap();
+        let spec_long = SessionSpec { system: &long, ..spec(false, true) };
+        let at_length = code.launch(&spec_long).unwrap();
+        assert!(at_length.args.iter().all(|a| a.len() < 16 * 1024), "{:?}", at_length.args.iter().map(String::len).max());
+        assert_eq!(std::fs::read_to_string(&told).unwrap(), long);
+        assert_eq!(std::io::read_to_string(shown).unwrap(), "Told.");
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("system-prompt.md")], "no fresh file is left behind");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with nothing given (for other
