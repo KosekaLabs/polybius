@@ -1327,6 +1327,11 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
         if let Err(problem) = &run {
             state.live.send(crate::chat::audience(&channel), thinking(false));
             tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);
+            if !problem.ends_with("stopped it") {
+                let text = format!("{}'s scheduled wake-up could not start its session ({problem}).", agent.display_name);
+                let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, &agent.display_name, text);
+                crate::logbook::write_workspace(state, entry.in_place(&channel, place.1)).await;
+            }
         }
         return run;
     }

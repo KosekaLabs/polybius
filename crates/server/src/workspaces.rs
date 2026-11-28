@@ -266,6 +266,7 @@ pub async fn start(state: &AppState) {
     crate::wakeups::start(state);
     crate::due::start(state);
     crate::agent_jobs::start(state);
+    crate::told::retry_undelivered(state);
     crate::presence::start(state).await;
     crate::screentime::start(state).await;
     crate::drafts::start(state).await;
