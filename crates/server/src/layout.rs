@@ -37,8 +37,7 @@ const DEFAULT_WEB: &str = "crates/web/dist";
 pub const RECORD: &str = "layout.json";
 /// The version `RECORD` gives the layout.
 const VERSION: u32 = 2;
-/// The workspace's folder name in a test's layout (`Layout::within`).
-#[cfg(test)]
+/// The workspace's folder name in a test's layout and the self-test's (`Layout::within`).
 const TEST_WORKSPACE: &str = "main";
 /// The characters a folder's identifier is made of.
 const FOLDER_CHARS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
