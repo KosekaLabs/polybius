@@ -349,7 +349,7 @@
 	"One of these channels does not exist, or is archived.": "L’un de ces canaux n’existe pas, ou est archivé.",
 	"One pattern a line, as in a .gitignore: the team's notes by default. A branch's .internal file names more.": "Un motif par ligne, comme dans un .gitignore : les notes de l’équipe par défaut. Le fichier .internal d’une branche en nomme d’autres.",
 	"Only a head can {what}.": "Seul un responsable peut {what}.",
-	"Only a person's handle is changed here: an agent's, in its settings.": "Seul l’identifiant d’une personne se change ici : celui d’un agent, dans ses réglages.",
+	"Only a person's handle is changed here: an agent's, in its settings.": "Seul l’identifiant d’une personne se change ici : celui d’un agent, dans ses réglages.",
 	"Only a head takes a head out of a channel.": "Seul un responsable retire un responsable d’un canal.",
 	"Only a skill has a line of its own.": "Seul un savoir-faire a sa propre ligne de résumé.",
 	"Only a voice message has a transcript.": "Seul un message vocal a une transcription.",
