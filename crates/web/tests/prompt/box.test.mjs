@@ -978,6 +978,32 @@ await test("in a conversation, no send button: Enter sends on a computer, Shift+
 	b.box.destroy()
 })
 
+await test("Enter sends wherever the caret is, a code block too, and with the focus outside the box", () => {
+	const b = mountVoice(linux, "```\ncode", [])
+	b.place(6)
+	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	assert.equal(b.named("onSubmit").length, 1, "Enter in a code block sends")
+	assert.equal(b.shown(), "```\ncode", "and breaks no line")
+	b.box.destroy()
+
+	// (Other tests' boxes are still there: this one is the one used last.)
+	const away = mountVoice(linux, "hello", [])
+	away.editor.dispatch("focus")
+	away.editor.blur()
+	const pressed = linux.window.dispatch("keydown", {key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false})
+	assert.ok(pressed.defaultPrevented, "Enter with the focus elsewhere is the box's")
+	assert.deepEqual(plain(away.named("onSubmit").map(([, content]) => content)), [{text: "hello", files: []}])
+	// With Shift, or in a field of its own, it is left alone.
+	linux.window.dispatch("keydown", {key: "Enter", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, isComposing: false})
+	const field = new FakeElement("input")
+	field.focus()
+	const typed = linux.window.dispatch("keydown", {key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false})
+	assert.ok(!typed.defaultPrevented, "a field keeps its Enter")
+	field.blur()
+	assert.equal(away.named("onSubmit").length, 1)
+	away.box.destroy()
+})
+
 await test("the send bar: a swipe up far enough, or two quick taps, send; anything less does not", async () => {
 	const b = mountVoice(linux, "hello", [])
 	const bar = b.host.querySelector(".pbx-sendbar")

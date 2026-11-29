@@ -164,14 +164,41 @@ function setLinksLive(live) {
 }
 
 const onModifierKey = (event) => setLinksLive(event.ctrlKey || event.metaKey)
+
+// Enter sends, wherever the focus is in a conversation: the box focused or not, what it holds is sent (nothing, if it
+// holds only spaces). Only a field, a menu or a dialog that takes Enter itself keeps it, and a button or link reached
+// with the keyboard (the focus showing on it); a button the mouse pressed lets Enter send. The box is the one used
+// last, else the one shown.
+let lastBox = null
+const OWN_ENTER =
+	'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role=dialog], [role=menu], [role=listbox], [role=option], [role=menuitem], [role=combobox]'
+function onEnterAnywhere(event) {
+	if (event.key !== "Enter" || event.defaultPrevented || event.isComposing) return
+	if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return
+	const at = document.activeElement
+	if (at && at !== document.body) {
+		if (at.closest(OWN_ENTER)) return
+		if (at.closest("button, a[href], [role=button], [role=tab], [role=radio], summary") && at.matches(":focus-visible")) return
+	}
+	if (document.querySelector("[role=dialog]:not([hidden])")) return
+	const shown = (box) => box.editor.isConnected && box.editor.getClientRects().length > 0
+	const box = lastBox && boxes.has(lastBox) && shown(lastBox) ? lastBox : [...boxes].find(shown)
+	if (!box) return
+	event.preventDefault()
+	box.sendFromAway()
+}
 const onWindowBlur = () => setLinksLive(false)
 
 function watchModifiers(on) {
 	const method = on ? "addEventListener" : "removeEventListener"
 	window[method]("keydown", onModifierKey, true)
+	window[method]("keydown", onEnterAnywhere)
 	window[method]("keyup", onModifierKey, true)
 	window[method]("blur", onWindowBlur)
-	if (!on) linksLive = false
+	if (!on) {
+		linksLive = false
+		lastBox = null
+	}
 }
 
 // ====================================================================================================================
@@ -3270,7 +3297,8 @@ function mount(host, options) {
 		if (key === "Enter") {
 			if (disabled) return
 			event.preventDefault()
-			if (event.shiftKey || touchTyping() || caretInCode()) insertNewline()
+			// (Enter sends whatever the box holds, wherever the caret is, in a code block too: Shift+Enter breaks the line.)
+			if (event.shiftKey || touchTyping()) insertNewline()
 			else submit()
 			return
 		}
@@ -3873,6 +3901,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "focus", () => {
+		lastBox = instance
 		root.setAttribute("data-focus", "")
 		if (suggesting) suggestionFollows()
 		scheduleCaret(false)
@@ -4586,7 +4615,14 @@ function mount(host, options) {
 
 	// ---- Starting ----------------------------------------------------------------------------------------------------
 
-	const instance = {showLinks: (live) => root.toggleAttribute("data-linky", live)}
+	const instance = {
+		showLinks: (live) => root.toggleAttribute("data-linky", live),
+		editor,
+		// (Enter pressed with the focus elsewhere in the conversation: see `onEnterAnywhere`.)
+		sendFromAway: () => {
+			if (!disabled && !lifting) submit()
+		},
+	}
 	if (!boxes.size) watchModifiers(true)
 	boxes.add(instance)
 	instance.showLinks(linksLive)
