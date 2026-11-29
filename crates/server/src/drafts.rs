@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Activity, Attachment, Draft, DraftUpdate, Event, Id, PlaceActivity, Timestamp};
+use polybius_protocol::{Activity, Attachment, Draft, DraftUpdate, Event, Id, PlaceActivity, RecordingShown, Timestamp};
 
 use crate::{AppState, db::Db, presence::Audience};
 
@@ -46,6 +46,8 @@ struct Kept {
     attachments: Vec<Attachment>,
     /// The live connection recording a voice message there, if one is (only it can stop it, or its closing).
     recording: Option<u64>,
+    /// That recording, as the writer's other devices show it.
+    recording_shown: Option<RecordingShown>,
     started_at: Timestamp,
     updated_at: Timestamp,
     /// The place's other members when it was last told (its writer left out): those of them who see it heard of it.
@@ -105,14 +107,15 @@ fn shown(key: Key, kept: &Kept) -> Draft {
         body: kept.body.clone(),
         attachments: kept.attachments.clone(),
         recording: kept.recording.is_some(),
+        recording_shown: kept.recording.and(kept.recording_shown.clone()),
         started_at: kept.started_at,
         updated_at: kept.updated_at,
     }
 }
 
-/// What of a draft its writer's other pages show: its text, its files and whether it records.
-fn same_as(draft: &Draft) -> (String, Vec<Id>, bool) {
-    (draft.body.clone(), ids(&draft.attachments), draft.recording)
+/// What of a draft its writer's other pages show: its text, its files and the recording under way.
+fn same_as(draft: &Draft) -> (String, Vec<Id>, bool, Option<RecordingShown>) {
+    (draft.body.clone(), ids(&draft.attachments), draft.recording, draft.recording_shown.clone())
 }
 
 fn ended(key: Key, posted: Option<Id>) -> Event {
@@ -188,6 +191,12 @@ impl Drafts {
             Some(other) if other != connection => Some(other),
             _ => None,
         };
+        // (As the recording connection last said it; another's change leaves it.)
+        let recording_shown = match recording {
+            Some(by) if by == connection => update.recording_shown.clone(),
+            Some(_) => before.as_ref().and_then(|k| k.recording_shown.clone()),
+            None => None,
+        };
         let new_words = words(&body);
         let old_words = before.as_ref().map(|k| words(&k.body)).unwrap_or_default();
         let typing = if new_words.trim().is_empty() {
@@ -201,6 +210,7 @@ impl Drafts {
             body,
             attachments,
             recording,
+            recording_shown,
             started_at: before.as_ref().map_or(now, |k| k.started_at),
             updated_at: now,
             audience: audience.clone(),
@@ -214,7 +224,11 @@ impl Drafts {
             before.as_ref().is_none_or(|k| k.body != next.body || ids(&k.attachments) != ids(&next.attachments));
         let changed = changed_content || before.as_ref().is_some_and(|k| k.recording.is_some() != next.recording.is_some());
         if !changed {
-            // (The audience is kept as it was told.)
+            // (The audience is kept as it was told; the recording, paused or going on, as it is now: only the writer's
+            // other pages show it.)
+            if let Some(kept) = self.kept.get_mut(&key) {
+                kept.recording_shown = next.recording_shown;
+            }
             return Outcome { told: Vec::new(), typing, began };
         }
         if changed_content {
@@ -271,18 +285,19 @@ impl Drafts {
         told
     }
 
+    /// Where `user`'s live connection `connection` records.
+    pub fn recorded_by(&self, user: Id, connection: u64) -> Vec<Key> {
+        self.kept.iter().filter(|(key, kept)| key.0 == user && kept.recording == Some(connection)).map(|(k, _)| *k).collect()
+    }
+
     /// A live connection of `user`'s closed: what it was recording stops.
     pub fn disconnected(&mut self, user: Id, connection: u64, now: Timestamp) -> Told {
-        let recorded: Vec<Key> = self
-            .kept
-            .iter()
-            .filter(|(key, kept)| key.0 == user && kept.recording == Some(connection))
-            .map(|(k, _)| *k)
-            .collect();
+        let recorded = self.recorded_by(user, connection);
         let mut told = Vec::new();
         for key in recorded {
             let Some(kept) = self.kept.get_mut(&key) else { continue };
             kept.recording = None;
+            kept.recording_shown = None;
             kept.updated_at = now;
             if kept.is_empty() {
                 told.extend(self.end(key, None));
@@ -340,7 +355,7 @@ impl Drafts {
         self.private.extend(private);
         for (key, body, attachments, started_at, updated_at, members) in drafts {
             let audience: Arc<[Id]> = members.into_iter().filter(|m| *m != key.0).collect();
-            let kept = Kept { body, attachments, recording: None, started_at, updated_at, audience };
+            let kept = Kept { body, attachments, recording: None, recording_shown: None, started_at, updated_at, audience };
             if !kept.is_empty() {
                 self.kept.insert(key, kept);
             }
@@ -469,8 +484,17 @@ pub async fn posted(state: &AppState, user: Id, channel_id: Id, thread_roots: &[
 /// A live connection of `user`'s closed: what it was recording stops.
 pub fn disconnected(state: &AppState, user: Id, connection: u64) {
     let now = crate::db::now();
+    let stopped = state.live.drafts(|d| d.recorded_by(user, connection));
     let told = state.live.drafts(|d| d.disconnected(user, connection, now));
     tell(state, told);
+    // (Its writer's other pages no longer show it recording.)
+    for key in stopped {
+        let event = match state.live.drafts(|d| d.draft(key)) {
+            Some(draft) => Event::Draft(draft),
+            None => ended(key, None),
+        };
+        state.live.send(Some(vec![user]), event);
+    }
 }
 
 /// Whether `user` shares their drafts live, stored and told.
@@ -644,7 +668,7 @@ mod tests {
     }
 
     fn update(body: &str) -> DraftUpdate {
-        DraftUpdate { channel_id: HERE, thread_root: None, body: body.to_owned(), attachments: Vec::new(), recording: false }
+        DraftUpdate { channel_id: HERE, body: body.to_owned(), ..DraftUpdate::default() }
     }
 
     fn file(id: Id) -> Attachment {
@@ -860,6 +884,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_shows_its_time_and_live_key_as_its_device_says_them() {
+        let mut drafts = drafts();
+        let shown = |from, held_ms| RecordingShown { from, held_ms, live: "k1".into() };
+        let recording = |held| DraftUpdate { recording: true, recording_shown: Some(shown(100, held)), ..update("") };
+        drafts.update(ADA, 1, recording(None), Vec::new(), &members(), 0);
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, Some(shown(100, None)));
+        // Paused: kept, though nobody else is told (only her other pages show it).
+        assert!(drafts.update(ADA, 1, recording(Some(4_000)), Vec::new(), &members(), 5).told.is_empty());
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, Some(shown(100, Some(4_000))));
+        // Another device's change leaves it as the recording one said it.
+        drafts.update(ADA, 2, update("Hi"), Vec::new(), &members(), 6);
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, Some(shown(100, Some(4_000))));
+        // Its connection closing ends it.
+        assert_eq!(drafts.recorded_by(ADA, 1), vec![(ADA, HERE, None)]);
+        drafts.disconnected(ADA, 1, 7);
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, None);
+    }
+
+    #[test]
     fn sending_ends_the_draft_as_the_message() {
         let mut drafts = drafts();
         drafts.update(ADA, 1, DraftUpdate { thread_root: Some(40), ..update("In the thread") }, Vec::new(), &members(), 0);
@@ -996,7 +1039,7 @@ mod tests {
             thread_root: None,
             body: "Plan \u{FFFC}".into(),
             attachments: vec![1, 2],
-            recording: false,
+            ..DraftUpdate::default()
         };
         take(&state, 1, 1, draft, general.clone()).await;
         let events = heard.drain();

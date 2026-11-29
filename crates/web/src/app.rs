@@ -390,20 +390,25 @@ pub fn App() -> View {
     });
     on_cleanup(move || drop(sweep));
     // The members of the place where it records hear of it, and see it in its live draft, wherever the person is.
+    // The person's other devices show it in the same box, its time and what is heard so far, told again as it pauses
+    // or goes on.
     let told = std::rc::Rc::new(std::cell::Cell::new(None::<crate::store::DraftKey>));
     create_effect(move || {
         let now = recorder.recording_in();
+        // (Tracks whether it is paused, and which recording it is: told again as either changes.)
+        let shown = now.map(|_| recorder.shown().unwrap_or_default());
         let before = told.replace(now);
-        if before == now {
-            return;
-        }
-        if let Some(place) = before {
+        if let Some(place) = before
+            && before != now
+        {
             crate::activity::recording(place, false);
-            crate::drafts::recording(place, false);
+            crate::drafts::recording(place, None);
         }
         if let Some(place) = now {
-            crate::activity::recording(place, true);
-            crate::drafts::recording(place, true);
+            if before != now {
+                crate::activity::recording(place, true);
+            }
+            crate::drafts::recording(place, shown);
         }
     });
     crate::terminal::listen_for_code_buttons(store, terminals);

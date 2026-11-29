@@ -148,6 +148,11 @@ impl Outbox {
         self.0.get(&key).is_some_and(|p| p.waiting || p.current.recording || now - p.sent_at < QUIET_MS)
     }
 
+    /// Whether this device records a voice message in a place.
+    fn records(&self, key: DraftKey) -> bool {
+        self.0.get(&key).is_some_and(|p| p.current.recording)
+    }
+
     /// Takes in a place's draft as another device of the person's wrote it: the server knows it already.
     fn told_elsewhere(&mut self, key: DraftKey, update: DraftUpdate) {
         let place = self.0.entry(key).or_insert_with(|| Place { current: empty_update(key), ..Place::default() });
@@ -220,10 +225,20 @@ pub fn changed(key: DraftKey, text: &str, files: &[Attachment]) {
     act(key, next);
 }
 
-/// Whether a voice message is being recorded in a place.
-pub fn recording(key: DraftKey, on: bool) {
+/// The voice message being recorded in a place, if one is: whether, and as the person's other devices show it (its
+/// time, paused or going on, and where what is heard of it is read).
+pub fn recording(key: DraftKey, shown: Option<polybius_protocol::RecordingShown>) {
     let now = js_sys::Date::now();
-    let next = OUTBOX.with(|o| o.borrow_mut().change(key, |u| u.recording = on, now));
+    let next = OUTBOX.with(|o| {
+        o.borrow_mut().change(
+            key,
+            |u| {
+                u.recording = shown.is_some();
+                u.recording_shown = shown;
+            },
+            now,
+        )
+    });
     act(key, next);
 }
 
@@ -284,7 +299,7 @@ fn update_of(key: DraftKey, body: String, attachments: &[Attachment]) -> DraftUp
         thread_root: key.1,
         body,
         attachments: attachments.iter().map(|a| a.id).collect(),
-        recording: false,
+        ..DraftUpdate::default()
     }
 }
 
@@ -340,6 +355,10 @@ pub fn adopt(store: Store, mine: Vec<SharedDraft>) {
 /// device holds goes, and the other follows).
 pub fn take_own(store: Store, draft: &SharedDraft) {
     let key = (draft.channel_id, draft.thread_root);
+    // A voice message recorded there on that device shows here as it goes (never one recorded here).
+    let here = OUTBOX.with(|o| o.borrow().records(key));
+    let shown = draft.recording_shown.clone().filter(|_| draft.recording && !here);
+    recorded_elsewhere(store, key, shown);
     let update = update_of(key, draft.body.clone(), &draft.attachments);
     let taken = Draft { text: draft.body.clone(), files: draft.attachments.iter().cloned().map(DraftFile::Uploaded).collect() };
     take_elsewhere(store, key, update, taken);
@@ -348,7 +367,23 @@ pub fn take_own(store: Store, draft: &SharedDraft) {
 /// The person's own draft in a place ended on another device of theirs (sent from there, or emptied): this device's box
 /// empties too, unless the person is writing there now.
 pub fn take_own_ended(store: Store, key: DraftKey) {
+    recorded_elsewhere(store, key, None);
     take_elsewhere(store, key, empty_update(key), Draft::default());
+}
+
+/// The voice message recorded in a place on another device of the person's, as it is now (none: it stopped).
+fn recorded_elsewhere(store: Store, key: DraftKey, shown: Option<polybius_protocol::RecordingShown>) {
+    if store.recordings_elsewhere.with_untracked(|all| all.get(&key) == shown.as_ref()) {
+        return;
+    }
+    store.recordings_elsewhere.update(|all| match shown {
+        Some(shown) => {
+            all.insert(key, shown);
+        }
+        None => {
+            all.remove(&key);
+        }
+    });
 }
 
 fn take_elsewhere(store: Store, key: DraftKey, update: DraftUpdate, taken: Draft) {
