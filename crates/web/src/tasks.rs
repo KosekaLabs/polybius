@@ -197,31 +197,30 @@ pub fn channel_pane(store: Store, id: Id) -> View {
 }
 
 /// A list: the box to add a task (for those who may), its open tasks in order (dragged by their numbers, for those who
-/// may set the order), then, when asked for, its latest closed ones.
+/// may set the order), then, when asked for, its latest closed ones. Each row is kept by its task's id and reads its
+/// task from the store, so a change elsewhere (another list, another task) leaves an open task and its edit as they are.
 fn task_list(store: Store, channel: Option<Id>) -> View {
     let list_key = key(channel);
-    let tasks = create_memo(move || store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).cloned().collect::<Vec<_>>()));
+    let ids = create_selector(move || {
+        store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).map(|t| t.id).collect::<Vec<_>>())
+    });
     let ranks = create_selector(move || may_rank(store, channel));
     let open_id = create_signal(None::<Id>);
-    let rows = move || {
-        let shown = tasks.get_clone();
-        if shown.is_empty() {
-            return view! { p(class="tasks-empty") { (tr("Nothing to do here.")) } };
-        }
-        untrack(|| {
-            View::from(
-                shown.into_iter().map(|task| row(store, task, open_id)).collect::<Vec<_>>(),
-            )
-        })
-    };
     view! {
         div(class="tasks-list-wrap") {
             (if may_add(store, channel) { add_box(store, channel) } else { view! {} })
+            (move || if ids.with(Vec::is_empty) {
+                view! { p(class="tasks-empty") { (tr("Nothing to do here.")) } }
+            } else {
+                view! {}
+            })
             ol(
                 class="tasks-list",
                 data-reorder=format!("tasks:{list_key}"),
                 data-reorder-drag=move || ranks.get().then_some(""),
-            ) { (rows) }
+            ) {
+                Keyed(list=ids, view=move |id| row(store, id, open_id), key=|id| *id)
+            }
             (closed_section(store, channel))
         }
     }
@@ -305,25 +304,32 @@ fn state_words(store: Store, task: &Task) -> Option<String> {
     }
 }
 
-/// A task of the list: its number (by which it is dragged), its title and where it stands; opened, what it is in full
-/// and what one may do with it.
-fn row(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
-    let id = task.id;
-    let opened = create_selector(move || open_id.get() == Some(id));
-    let state = state_words(store, &task);
-    let state_class = match task.state {
+/// The class of a task's state, as its row shows it.
+fn state_class(state: TaskState) -> &'static str {
+    match state {
         TaskState::Open => "tasks-state",
         TaskState::UnderWay => "tasks-state under-way",
         TaskState::Waiting => "tasks-state waiting",
-    };
-    let asked = trf(
-        "Asked by {name}, {when}",
-        &[("name", &name(store, task.asked_by)), ("when", &format!("{} {}", crate::time::day(task.created_at), crate::time::clock(task.created_at)))],
-    );
-    let title = task.title.clone();
-    let rank = task.rank.to_string();
-    let rank_said = trf("Rank {rank}", &[("rank", &rank)]);
-    let whole = task.clone();
+    }
+}
+
+/// Who asked for a task, and when.
+fn asked_words(store: Store, task: &Task) -> String {
+    let when = format!("{} {}", crate::time::day(task.created_at), crate::time::clock(task.created_at));
+    trf("Asked by {name}, {when}", &[("name", &name(store, task.asked_by)), ("when", &when)])
+}
+
+/// A task of the list, `id`, as the store has it now: its number (by which it is dragged), its title and where it
+/// stands; opened, what it is in full and what one may do with it.
+fn row(store: Store, id: Id, open_id: Signal<Option<Id>>) -> View {
+    let task = create_selector(move || store.tasks.with(|all| all.iter().find(|t| t.id == id).cloned()));
+    let opened = create_selector(move || open_id.get() == Some(id));
+    let rank = move || task.with(|t| t.as_ref().map(|t| t.rank.to_string()).unwrap_or_default());
+    let rank_said = move || trf("Rank {rank}", &[("rank", &rank())]);
+    let title = move || task.with(|t| t.as_ref().map(|t| t.title.clone()).unwrap_or_default());
+    let asked = move || task.with(|t| t.as_ref().map(|t| asked_words(store, t)).unwrap_or_default());
+    let state = move || task.with(|t| t.as_ref().and_then(|t| state_words(store, t).map(|words| (state_class(t.state), words))));
+    let patched = move || task.with(|t| t.as_ref().is_some_and(|t| t.patch.is_some()));
     view! {
         li(class=move || if opened.get() { "tasks-row open" } else { "tasks-row" }, data-reorder-id=id.to_string()) {
             div(class="tasks-row-line") {
@@ -336,27 +342,33 @@ fn row(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
                 ) {
                     span(class="tasks-title-text") { (title) }
                     span(class="search-meta") {
-                        (match state {
-                            Some(words) => view! { span(class=state_class) { (words) } },
+                        (move || match state() {
+                            Some((class, words)) => view! { span(class=class) { (words) } },
                             None => view! {},
+                        })
+                        (move || if patched() {
+                            view! { span(class="tasks-state patched") { (tr("Patched for now")) } }
+                        } else {
+                            view! {}
                         })
                         span { (asked) }
                     }
                 }
             }
-            (move || if opened.get() { untrack(|| details(store, whole.clone(), open_id)) } else { view! {} })
+            (move || if opened.get() { untrack(|| details(store, task)) } else { view! {} })
         }
     }
 }
 
-/// An open task in full: its text, and what the person may do with it.
-fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
+/// An open task in full, as the store has it now (`task`): its text, and what the person may do with it. Its own
+/// signals may be gone by the time the server answers (the task left the list, or the row was closed): each is set only
+/// while it lives.
+fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
     let editing = create_signal(false);
-    let title = create_signal(task.title.clone());
-    let text = create_signal(task.text.clone());
+    let title = create_signal(String::new());
+    let text = create_signal(String::new());
     let busy = create_signal(false);
-    let id = task.id;
-    let change = move |form: TaskChange| {
+    let change = move |id: Id, form: TaskChange| {
         if busy.get_untracked() {
             return;
         }
@@ -371,40 +383,47 @@ fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
                             *t = changed;
                         }
                     });
-                    editing.set(false);
+                    if editing.is_alive() {
+                        editing.set(false);
+                    }
                 }
                 Err(e) => store.fail(e),
             }
-            busy.set(false);
+            if busy.is_alive() {
+                busy.set(false);
+            }
         });
     };
     let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
-    let html = crate::markdown::render(&task.text, &usernames, None);
-    let has_text = !task.text.trim().is_empty();
-    let changes = may_change(store, &task);
-    let ranks = may_rank(store, task.channel_id) && task.rank > 1;
-    let closes = may_add(store, task.channel_id);
-    let message = task.message_id;
-    let added_by = (task.added_by != task.asked_by).then(|| trf("Put in by {name}", &[("name", &name(store, task.added_by))]));
     view! {
         div(class="tasks-details") {
-            (move || if editing.get() {
-                view! {
-                    form(class="tasks-edit", on:submit=move |e: web_sys::SubmitEvent| {
-                        e.prevent_default();
-                        change(TaskChange { title: Some(title.get_clone_untracked()), text: Some(text.get_clone_untracked()), ..TaskChange::default() });
-                    }) {
-                        input(class="field", maxlength="200", aria-label=tr("The task's title"), bind:value=title)
-                        textarea(class="field tasks-add-text", rows="6", maxlength="16000", aria-label=tr("What is asked, in full"), bind:value=text)
-                        div(class="tasks-actions") {
-                            button(r#type="submit", class="btn btn-small btn-primary", disabled=move || busy.get()) { (tr("Save")) }
-                            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(false)) { (tr("Cancel")) }
+            (move || {
+                let Some(now) = task.get_clone() else { return view! {} };
+                let id = now.id;
+                if editing.get() {
+                    return view! {
+                        form(class="tasks-edit", on:submit=move |e: web_sys::SubmitEvent| {
+                            e.prevent_default();
+                            change(id, TaskChange { title: Some(title.get_clone_untracked()), text: Some(text.get_clone_untracked()), ..TaskChange::default() });
+                        }) {
+                            input(class="field", maxlength="200", aria-label=tr("The task's title"), bind:value=title)
+                            textarea(class="field tasks-add-text", rows="6", maxlength="16000", aria-label=tr("What is asked, in full"), bind:value=text)
+                            div(class="tasks-actions") {
+                                button(r#type="submit", class="btn btn-small btn-primary", disabled=move || busy.get()) { (tr("Save")) }
+                                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(false)) { (tr("Cancel")) }
+                            }
                         }
-                    }
+                    };
                 }
-            } else {
-                let html = html.clone();
-                let added_by = added_by.clone();
+                let html = crate::markdown::render(&now.text, &usernames, None);
+                let has_text = !now.text.trim().is_empty();
+                let changes = may_change(store, &now);
+                let ranks = may_rank(store, now.channel_id) && now.rank > 1;
+                let closes = may_add(store, now.channel_id);
+                let message = now.message_id;
+                let added_by = (now.added_by != now.asked_by).then(|| trf("Put in by {name}", &[("name", &name(store, now.added_by))]));
+                let (old_title, old_text) = (now.title.clone(), now.text.clone());
+                let patch = now.patch.as_ref().map(|p| (p.landed.clone(), p.final_solution.clone()));
                 view! {
                     (if has_text {
                         view! { div(class="message-body tasks-text", dangerously_set_inner_html=html) }
@@ -415,6 +434,15 @@ fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
                         Some(words) => view! { p(class="search-meta") { (words) } },
                         None => view! {},
                     })
+                    (match patch {
+                        Some((landed, final_solution)) => view! {
+                            div(class="tasks-patch") {
+                                p { (trf("For now: {what}", &[("what", &landed)])) }
+                                p { (trf("The final solution, still to come: {what}", &[("what", &final_solution)])) }
+                            }
+                        },
+                        None => view! {},
+                    })
                     div(class="tasks-actions") {
                         (if closes {
                             view! {
@@ -422,10 +450,7 @@ fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
                                     r#type="button",
                                     class="btn btn-small btn-primary",
                                     disabled=move || busy.get(),
-                                    on:click=move |_| {
-                                        change(TaskChange { close: Some(TaskOutcome::Done), ..TaskChange::default() });
-                                        open_id.set(None);
-                                    },
+                                    on:click=move |_| change(id, TaskChange { close: Some(TaskOutcome::Done), ..TaskChange::default() }),
                                 ) {
                                     (icon("check-circle", "h-4 w-4"))
                                     span { (tr("Done")) }
@@ -442,7 +467,7 @@ fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
                                     disabled=move || busy.get(),
                                     on:click=move |_| {
                                         crate::ui::before_reorder();
-                                        change(TaskChange { rank: Some(1), ..TaskChange::default() });
+                                        change(id, TaskChange { rank: Some(1), ..TaskChange::default() });
                                     },
                                 ) {
                                     (icon("double-alt-arrow-up", "h-4 w-4"))
@@ -453,8 +478,13 @@ fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
                             view! {}
                         })
                         (if changes {
+                            let (old_title, old_text) = (old_title.clone(), old_text.clone());
                             view! {
-                                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) {
+                                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| {
+                                    title.set(old_title.clone());
+                                    text.set(old_text.clone());
+                                    editing.set(true);
+                                }) {
                                     (icon("pen", "h-4 w-4"))
                                     span { (tr("Edit")) }
                                 }
@@ -462,10 +492,7 @@ fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
                                     r#type="button",
                                     class="btn btn-small btn-danger",
                                     disabled=move || busy.get(),
-                                    on:click=move |_| {
-                                        change(TaskChange { close: Some(TaskOutcome::Dropped), ..TaskChange::default() });
-                                        open_id.set(None);
-                                    },
+                                    on:click=move |_| change(id, TaskChange { close: Some(TaskOutcome::Dropped), ..TaskChange::default() }),
                                 ) {
                                     (icon("close-circle", "h-4 w-4"))
                                     span { (tr("Drop")) }
@@ -528,13 +555,19 @@ fn closed_section(store: Store, channel: Option<Id>) -> View {
                             Some(TaskOutcome::Dropped) => trf("Dropped by {name}, {when}", &said),
                             _ => trf("Done by {name}, {when}", &said),
                         };
-                        let note = task.note.clone();
+                        let note = if task.note.is_empty() {
+                            view! {}
+                        } else {
+                            let said = task.note.clone();
+                            view! { span(class="tasks-note") { (said) } }
+                        };
+                        let title = task.title.clone();
                         view! {
                             li(class="tasks-row closed") {
                                 div(class="tasks-title") {
-                                    span(class="tasks-title-text") { (task.title.clone()) }
+                                    span(class="tasks-title-text") { (title) }
                                     span(class="search-meta") { span { (meta) } }
-                                    (if note.is_empty() { view! {} } else { view! { span(class="tasks-note") { (note.clone()) } } })
+                                    (note)
                                 }
                             }
                         }

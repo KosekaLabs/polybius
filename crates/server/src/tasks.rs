@@ -30,7 +30,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskState, User,
+    Channel, ChannelKind, Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskPatch, TaskState, User,
     access::{self, Act, Standing},
     words::words,
 };
@@ -55,6 +55,28 @@ pub const CLOSED_SHOWN: usize = 50;
 
 /// Held while a list's ranks change, so two changes at once never leave a gap or a rank twice.
 static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs `statements` (each with its parameters) as one: all of them, or none if one fails, so a list's ranks never
+/// keep a gap or a rank twice. Answers how many rows each changed.
+async fn at_once(db: &Db, statements: Vec<(String, Vec<turso::Value>)>) -> ApiResult<Vec<u64>> {
+    let conn = db.conn().await;
+    conn.execute("BEGIN", ()).await?;
+    let mut changed = Vec::with_capacity(statements.len());
+    for (sql, params) in statements {
+        match conn.execute(sql.as_str(), params).await {
+            Ok(n) => changed.push(n),
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e.into());
+            }
+        }
+    }
+    if let Err(e) = conn.execute("COMMIT", ()).await {
+        let _ = conn.execute("ROLLBACK", ()).await;
+        return Err(e.into());
+    }
+    Ok(changed)
+}
 
 /// A list of tasks: the workspace's, or a channel's.
 #[derive(Clone, Debug)]
@@ -140,7 +162,8 @@ pub fn may_change(user: &User, task: &Task, list: &List) -> bool {
 }
 
 const COLUMNS: &str = "id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id, state, agent_id, \
-                       waiting_on, updated_at, outcome, closed_by, closed_at, note, started_at";
+                       waiting_on, updated_at, outcome, closed_by, closed_at, note, started_at, patched_at, \
+                       patched_by, patch, patch_final, patch_agreed";
 
 fn state_of(kept: &str) -> TaskState {
     match kept {
@@ -174,6 +197,17 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
         let rank: i64 = row.get(2)?;
         let state: String = row.get(9)?;
         let outcome: Option<String> = row.get(13)?;
+        let patched_at: Option<i64> = row.get(18)?;
+        let patch = match patched_at {
+            Some(at) => Some(TaskPatch {
+                at,
+                by: row.get::<Option<Id>>(19)?.unwrap_or_default(),
+                landed: row.get(20)?,
+                final_solution: row.get(21)?,
+                agreed_in: row.get(22)?,
+            }),
+            None => None,
+        };
         found.push(Task {
             id: row.get(0)?,
             channel_id: (channel != 0).then_some(channel),
@@ -193,6 +227,7 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
             closed_at: row.get(15)?,
             note: row.get(16)?,
             started_at: row.get(17)?,
+            patch,
         });
     }
     Ok(found)
@@ -229,9 +264,14 @@ pub async fn lists_for(db: &Db, user: &User) -> ApiResult<Vec<List>> {
 /// first, the tasks it has taken up (under way or waiting) in the lists `asker` sees, and how many are open in each.
 pub async fn told(state: &AppState, me: &User, asker: &User) -> String {
     const SHOWN: usize = 10;
-    let mut told = "Tasks (your manual, Tasks, binding): put this request into its list with `task` (`add`) before you \
-                    start on it, unless it is there already; work the list in its order, and `tasks` shows it."
-        .to_owned();
+    // (Only people add tasks: another agent's request is in a list already, put there for the person it works for.)
+    let mut told = if asker.is_agent {
+        "Tasks (your manual, Tasks, binding): work each list in its order; `tasks` shows them.".to_owned()
+    } else {
+        "Tasks (your manual, Tasks, binding): put this request into its list with `task` (`add`) before you start on it, \
+         unless it is there already; work the list in its order, and `tasks` shows it."
+            .to_owned()
+    };
     let Ok(lists) = lists_for(&state.db, asker).await else { return told };
     let mut mine = Vec::new();
     let mut counts = Vec::new();
@@ -246,8 +286,9 @@ pub async fn told(state: &AppState, me: &User, asker: &User) -> String {
             } else {
                 String::new()
             };
+            let patched = if task.patch.is_some() { ", patched for now" } else { "" };
             mine.push(format!(
-                "task {} in {} (rank {}, {}{waiting}): {}",
+                "task {} in {} (rank {}, {}{waiting}{patched}): {}",
                 task.id,
                 list.name(),
                 task.rank,
@@ -278,9 +319,18 @@ pub fn who(person: &User, agent: Option<&User>) -> String {
     }
 }
 
-/// Tells everyone `list` changed, and writes what happened in its log.
+/// Tells those who see `list` that it changed (everyone, for the workspace's; a channel's members and the heads, for
+/// a channel's), and writes what happened in its log.
 async fn changed(state: &AppState, list: &List, who: &str, text: String) {
-    state.live.send_all(Event::TasksChanged { channel_id: list.channel_id() });
+    let event = Event::TasksChanged { channel_id: list.channel_id() };
+    match list {
+        List::Workspace => state.live.send_all(event),
+        List::Channel(_) => {
+            let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+            let audience = users.iter().filter(|u| may_see(u, list)).map(|u| u.id).collect();
+            state.live.send(Some(audience), event);
+        }
+    }
     logbook::write(state, &list.book(), Entry::new(logbook::kind::TASK, who, text)).await;
 }
 
@@ -353,28 +403,42 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
             None => length + 1,
         };
         let at = now();
-        let conn = state.db.conn().await;
-        conn.execute(
-            "UPDATE tasks SET rank = rank + 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank >= ?2",
-            (list.key(), i64::from(rank)),
+        use turso::Value as V;
+        at_once(
+            &state.db,
+            vec![
+                (
+                    "UPDATE tasks SET rank = rank + 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank >= ?2".into(),
+                    vec![V::Integer(list.key()), V::Integer(i64::from(rank))],
+                ),
+                (
+                    "INSERT INTO tasks (channel_id, rank, title, text, asked_by, added_by, created_at, message_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)"
+                        .into(),
+                    vec![
+                        V::Integer(list.key()),
+                        V::Integer(i64::from(rank)),
+                        V::Text(title.clone()),
+                        V::Text(text.clone()),
+                        V::Integer(person.id),
+                        V::Integer(agent.map_or(person.id, |a| a.id)),
+                        V::Integer(at),
+                        adding.message.map_or(V::Null, V::Integer),
+                    ],
+                ),
+            ],
         )
         .await?;
-        conn.execute(
-            "INSERT INTO tasks (channel_id, rank, title, text, asked_by, added_by, created_at, message_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
-            (
-                list.key(),
-                i64::from(rank),
-                title.as_str(),
-                text.as_str(),
-                person.id,
-                agent.map_or(person.id, |a| a.id),
-                at,
-                adding.message,
-            ),
+        // (The task just added: the newest of its list, by its asker, at that moment.)
+        select(
+            &state.db,
+            "channel_id = ?1 AND asked_by = ?2 AND created_at = ?3 ORDER BY id DESC LIMIT 1",
+            (list.key(), person.id, at),
         )
-        .await?;
-        conn.last_insert_rowid()
+        .await?
+        .pop()
+        .ok_or(ApiError::Internal)?
+        .id
     };
     let task = task(&state.db, id).await?.ok_or(ApiError::Internal)?;
     let said = format!("Task {} added, at rank {}, asked by {}: {}", task.id, task.rank, person.display_name, task.title);
@@ -420,12 +484,20 @@ pub async fn move_to(
 
 /// Gives the tasks `order` their ranks, 1 to its length, in its order.
 async fn rank_all(db: &Db, order: &[Id]) -> ApiResult<()> {
-    let conn = db.conn().await;
+    use turso::Value as V;
     let at = now();
-    for (index, id) in order.iter().enumerate() {
-        let rank = i64::try_from(index + 1).unwrap_or(i64::MAX);
-        conn.execute("UPDATE tasks SET rank = ?1, updated_at = ?2 WHERE id = ?3 AND rank <> ?1", (rank, at, *id)).await?;
-    }
+    let statements = order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let rank = i64::try_from(index + 1).unwrap_or(i64::MAX);
+            (
+                "UPDATE tasks SET rank = ?1, updated_at = ?2 WHERE id = ?3 AND rank <> ?1".to_owned(),
+                vec![V::Integer(rank), V::Integer(at), V::Integer(*id)],
+            )
+        })
+        .collect();
+    at_once(db, statements).await?;
     Ok(())
 }
 
@@ -479,18 +551,27 @@ pub async fn edit(
         Some(t) => text_of(t)?,
         None => task.text.clone(),
     };
+    if task.outcome.is_some() {
+        return Err(ApiError::Conflict("This task has left its list already: it is kept as it was.".into()));
+    }
     if title == task.title && text == task.text {
         return Ok(task.clone());
     }
-    state
-        .db
-        .conn()
-        .await
-        .execute(
-            "UPDATE tasks SET title = ?1, text = ?2, updated_at = ?3 WHERE id = ?4",
-            (title.as_str(), text.as_str(), now(), task.id),
-        )
-        .await?;
+    let changed_rows = {
+        let _changing = CHANGING.lock().await;
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "UPDATE tasks SET title = ?1, text = ?2, updated_at = ?3 WHERE id = ?4 AND outcome IS NULL",
+                (title.as_str(), text.as_str(), now(), task.id),
+            )
+            .await?
+    };
+    if changed_rows == 0 {
+        return Err(ApiError::Conflict("This task has left its list already: it is kept as it was.".into()));
+    }
     let edited = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
     let said = if title == task.title {
         format!("Task {} edited: {}", task.id, title)
@@ -535,15 +616,22 @@ pub async fn set_state(
         TaskState::UnderWay if task.state != TaskState::UnderWay => Some(now()),
         _ => task.started_at,
     };
-    state
-        .db
-        .conn()
-        .await
-        .execute(
-            "UPDATE tasks SET state = ?1, waiting_on = ?2, agent_id = ?3, started_at = ?4, updated_at = ?5 WHERE id = ?6",
-            (kept_state(to), waiting_on.as_str(), working, started, now(), task.id),
-        )
-        .await?;
+    let changed_rows = {
+        let _changing = CHANGING.lock().await;
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "UPDATE tasks SET state = ?1, waiting_on = ?2, agent_id = ?3, started_at = ?4, updated_at = ?5
+                 WHERE id = ?6 AND outcome IS NULL",
+                (kept_state(to), waiting_on.as_str(), working, started, now(), task.id),
+            )
+            .await?
+    };
+    if changed_rows == 0 {
+        return Err(ApiError::Conflict("This task has left its list already.".into()));
+    }
     let now_is = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
     let said = match to {
         TaskState::UnderWay => format!("Task {} under way: {}", task.id, task.title),
@@ -554,6 +642,84 @@ pub async fn set_state(
         changed(state, list, &who(person, agent), said).await;
     }
     Ok(now_is)
+}
+
+/// A temporary solution of a task, landed while its final one is still to come (see `patch`).
+pub struct Patching<'a> {
+    /// What landed for now: the commits, what it does, what it leaves out.
+    pub landed: &'a str,
+    /// The final, clean solution still to come.
+    pub final_solution: &'a str,
+    /// The message in which whoever asked for the task agreed to a temporary solution (needed of an agent).
+    pub agreed_in: Option<Id>,
+}
+
+/// Records on `task` (open) a temporary solution that landed, for `person`, who may add to its list: the task stays in
+/// its list, marked patched, until its final solution is done. Agents go for the final solution first, and patch only
+/// once whoever asked for the task agreed, in a message of theirs (`agreed_in`). A later patch replaces the earlier.
+pub async fn patch(
+    state: &AppState,
+    person: &User,
+    agent: Option<&User>,
+    list: &List,
+    task: &Task,
+    patching: Patching<'_>,
+) -> ApiResult<Task> {
+    if !may_add(person, list) {
+        return Err(ApiError::Forbidden("Only those who may have this channel changed can work on its tasks.".into()));
+    }
+    if task.outcome.is_some() {
+        return Err(ApiError::Conflict("This task has left its list already.".into()));
+    }
+    let landed = note_of(patching.landed)?;
+    let final_solution = note_of(patching.final_solution)?;
+    if landed.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Say what landed for now (`note`): the commits, what it does, what it leaves out.".into(),
+        ));
+    }
+    if final_solution.is_empty() {
+        return Err(ApiError::BadRequest("Say what the final solution is, still to come (`final`).".into()));
+    }
+    if agent.is_some() {
+        let Some(at) = patching.agreed_in else {
+            return Err(ApiError::BadRequest(
+                "A temporary solution needs the agreement of whoever asked for the task: give the message in which they \
+                 agreed (`agreed`). Without it, build the final solution."
+                    .into(),
+            ));
+        };
+        let message = crate::chat::message_by_id(&state.db, at).await?;
+        if !message.is_some_and(|m| m.author_id == task.asked_by) {
+            return Err(ApiError::BadRequest(
+                "The agreement is a message of whoever asked for the task (`agreed`): ask them first, in the conversation."
+                    .into(),
+            ));
+        }
+    }
+    let changed_rows = {
+        let _changing = CHANGING.lock().await;
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "UPDATE tasks SET patched_at = ?1, patched_by = ?2, patch = ?3, patch_final = ?4, patch_agreed = ?5,
+                 updated_at = ?1 WHERE id = ?6 AND outcome IS NULL",
+                (now(), person.id, landed.as_str(), final_solution.as_str(), patching.agreed_in, task.id),
+            )
+            .await?
+    };
+    if changed_rows == 0 {
+        return Err(ApiError::Conflict("This task has left its list already.".into()));
+    }
+    let patched = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let said = format!(
+        "Task {} patched, for now: {}\n\n{landed}\n\nThe final solution, still to come: {final_solution}",
+        task.id, task.title
+    );
+    changed(state, list, &who(person, agent), said).await;
+    Ok(patched)
 }
 
 /// How a task leaves its list: done or dropped, with what is said on it (`note`: what landed, why it was dropped; for
@@ -616,17 +782,29 @@ pub async fn close(
         if current.outcome.is_some() {
             return Err(ApiError::Conflict("This task has left its list already.".into()));
         }
-        let conn = state.db.conn().await;
+        use turso::Value as V;
         let at = now();
         let rank = i64::from(current.rank);
-        conn.execute(
-            "UPDATE tasks SET outcome = ?1, closed_by = ?2, closed_at = ?3, note = ?4, rank = 0, updated_at = ?3 WHERE id = ?5",
-            (kept_outcome(outcome), person.id, at, note.as_str(), task.id),
-        )
-        .await?;
-        conn.execute(
-            "UPDATE tasks SET rank = rank - 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank > ?2",
-            (list.key(), rank),
+        at_once(
+            &state.db,
+            vec![
+                (
+                    "UPDATE tasks SET outcome = ?1, closed_by = ?2, closed_at = ?3, note = ?4, rank = 0, updated_at = ?3
+                     WHERE id = ?5 AND outcome IS NULL"
+                        .into(),
+                    vec![
+                        V::Text(kept_outcome(outcome).to_owned()),
+                        V::Integer(person.id),
+                        V::Integer(at),
+                        V::Text(note.clone()),
+                        V::Integer(task.id),
+                    ],
+                ),
+                (
+                    "UPDATE tasks SET rank = rank - 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank > ?2".into(),
+                    vec![V::Integer(list.key()), V::Integer(rank)],
+                ),
+            ],
         )
         .await?;
     }
@@ -790,7 +968,11 @@ mod tests {
             titles(&open(&state.db, &team).await.unwrap()),
             [(1, "The header, redone"), (2, "The footer"), (3, "The search")]
         );
-        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::TasksChanged { channel_id: Some(3) }));
+        // (Told to those who see #team's list: its members and the heads, never the workspace at large.)
+        let told: Vec<_> =
+            heard.drain().into_iter().filter(|(_, e)| *e == Event::TasksChanged { channel_id: Some(3) }).collect();
+        assert!(!told.is_empty());
+        assert!(told.iter().all(|(to, _)| to.as_ref().is_some_and(|to| to.contains(&cy.id) && to.contains(&ada.id))));
         // Cy may not place one, nor move one; asking for the last place is no ranking.
         let refused = add(&state, cy, None, adding(&team, "First!", Some(1))).await.unwrap_err();
         assert!(refused.to_string().contains("Only the channel's leads and the workspace's heads"));
@@ -868,6 +1050,9 @@ mod tests {
                 .is_err()
         );
         assert_eq!(closed(&state.db, &design, 10).await.unwrap()[0].note, "Not needed after all.");
+        // (A task that left its list stays as it was.)
+        let refused = edit(&state, cy, None, &design, &dropped, Some("Colours again"), None).await.unwrap_err();
+        assert!(refused.to_string().contains("left its list"));
         let _ = other;
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -898,10 +1083,22 @@ mod tests {
         assert_eq!(shown, ["Before all", "The search"]);
         task(json!({ "action": "start", "task": id })).await.unwrap();
         // Each request then tells Claude to put it in a list, names the task it took up, and counts what is open.
-        let told = told(&state, &users[3], &users[1]).await;
-        assert!(told.contains("put this request into its list with `task`"));
-        assert!(told.contains(&format!("Yours taken up: task {id} in #team (rank 2, under way): The search.")));
-        assert!(told.contains("Open, in the lists Bo sees: #team 2."));
+        let said = told(&state, &users[3], &users[1]).await;
+        assert!(said.contains("put this request into its list with `task`"));
+        assert!(said.contains(&format!("Yours taken up: task {id} in #team (rank 2, under way): The search.")));
+        assert!(said.contains("Open, in the lists Bo sees: #team 2."));
+        // A temporary solution: only with Bo's agreement, in a message of Bo's; the task stays in its list.
+        let patch = json!({ "action": "patch", "task": id, "note": "The box, without suggestions.", "final": "Suggestions as one types." });
+        assert!(task(patch.clone()).await.unwrap_err().contains("agreement"));
+        let mut by_cy = patch.clone();
+        by_cy["agreed"] = json!(2);
+        assert!(task(by_cy).await.unwrap_err().contains("ask them first"));
+        let mut agreed = patch;
+        agreed["agreed"] = json!(1);
+        let patched = task(agreed).await.unwrap();
+        assert_eq!(patched["task"]["patch"]["final"], "Suggestions as one types.");
+        assert_eq!((patched["task"]["state"].as_str(), patched["open_in_list"].as_i64()), (Some("under way"), Some(2)));
+        assert!(told(&state, &users[3], &users[1]).await.contains("under way, patched for now): The search"));
         // Done needs a note, then a subagent's review since it began, then what the review found.
         let done = json!({ "action": "done", "task": id, "note": "In 1a2b3c4.", "review": "All tests pass." });
         assert!(task(json!({ "action": "done", "task": id })).await.unwrap_err().contains("Say what landed"));

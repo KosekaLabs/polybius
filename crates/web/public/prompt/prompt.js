@@ -181,9 +181,17 @@ function onEnterAnywhere(event) {
 		if (at.closest("button, a[href], [role=button], [role=tab], [role=radio], summary") && at.matches(":focus-visible")) return
 	}
 	if (document.querySelector("[role=dialog]:not([hidden])")) return
-	const shown = (box) => box.editor.isConnected && box.editor.getClientRects().length > 0
+	// (A box behind a view that is away, hidden but laid out, or made inert, is not shown: Enter there never sends it.)
+	const shown = (box) => {
+		const editor = box.editor
+		if (!editor.isConnected || editor.getClientRects().length === 0 || editor.closest("[inert], .view-layer.away")) return false
+		return typeof editor.checkVisibility !== "function" || editor.checkVisibility({visibilityProperty: true})
+	}
 	const box = lastBox && boxes.has(lastBox) && shown(lastBox) ? lastBox : [...boxes].find(shown)
 	if (!box) return
+	// (The focus in another view than the box's, the Tasks or Settings over the conversation: Enter is that view's.)
+	const layer = at && at !== document.body ? at.closest(".view-layer") : null
+	if (layer && !layer.contains(box.editor)) return
 	event.preventDefault()
 	box.sendFromAway()
 }

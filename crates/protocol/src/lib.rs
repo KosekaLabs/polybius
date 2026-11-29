@@ -3381,6 +3381,23 @@ pub struct Task {
     pub closed_by: Option<Id>,
     pub closed_at: Option<Timestamp>,
     pub note: String,
+    /// A temporary solution landed while the final one is still to come, if one did: the task stays in its list until
+    /// the final one is done.
+    #[serde(default)]
+    pub patch: Option<TaskPatch>,
+}
+
+/// A temporary solution of a task (a fix for a bug, a partial version of a feature), landed while its final, clean
+/// solution is still to come: what landed, what the final solution is, when and by whom (an agent, for the person it
+/// worked for), and the message in which whoever asked for the task agreed to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPatch {
+    pub at: Timestamp,
+    pub by: Id,
+    pub landed: String,
+    pub final_solution: String,
+    #[serde(default)]
+    pub agreed_in: Option<Id>,
 }
 
 /// What `POST /api/tasks` takes: a new task, in a channel's list (or the workspace's, with none), asked by the person

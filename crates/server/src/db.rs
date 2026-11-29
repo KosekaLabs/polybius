@@ -811,7 +811,12 @@ Expired: nobody answered in time.'
         outcome TEXT,
         closed_by INTEGER,
         closed_at INTEGER,
-        note TEXT NOT NULL DEFAULT ''
+        note TEXT NOT NULL DEFAULT '',
+        patched_at INTEGER,
+        patched_by INTEGER,
+        patch TEXT NOT NULL DEFAULT '',
+        patch_final TEXT NOT NULL DEFAULT '',
+        patch_agreed INTEGER
     );
     CREATE INDEX tasks_by_list ON tasks(channel_id, outcome, rank);
     ",
