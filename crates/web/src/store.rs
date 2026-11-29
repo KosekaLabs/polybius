@@ -370,6 +370,9 @@ pub struct Store {
     /// How many times each place's draft was changed on another device of the person's (`drafts::take_own`): its
     /// message box shows it as it is there.
     pub drafts_elsewhere: Signal<HashMap<DraftKey, u64>>,
+    /// The voice messages being recorded on another device of the person's, by place: its message box shows each as
+    /// that device's does (its time, what is heard so far), the microphone red only there.
+    pub recordings_elsewhere: Signal<HashMap<DraftKey, polybius_protocol::RecordingShown>>,
     /// How the agents' pieces of work under way go, where the person may see them: what each is doing now, since when,
     /// and who asked.
     pub jobs: Signal<Vec<AgentJob>>,
@@ -573,6 +576,7 @@ impl Store {
             resolve_drafts: create_signal(HashMap::new()),
             drafts: create_signal(HashMap::new()),
             drafts_elsewhere: create_signal(HashMap::new()),
+            recordings_elsewhere: create_signal(HashMap::new()),
             live_generation: create_signal(0),
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),

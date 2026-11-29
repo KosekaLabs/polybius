@@ -208,7 +208,7 @@ fn change(
         // (Its files sit at its end.)
         let body: String = text.chars().chain(std::iter::repeat_n(OBJECT, files.len())).collect();
         let attachments = files.iter().map(|a| a.id).collect();
-        let update = DraftUpdate { channel_id: channel.id, thread_root, body, attachments, recording: false };
+        let update = DraftUpdate { channel_id: channel.id, thread_root, body, attachments, ..DraftUpdate::default() };
         // (An agent's draft shows to everyone in the place.)
         drafts.know_agent(agent);
         let outcome = drafts.update(agent, CONNECTION, update, files, &channel.members, now);
@@ -825,6 +825,7 @@ mod tests {
             body,
             attachments: Vec::new(),
             recording: false,
+            recording_shown: None,
             started_at: 0,
             updated_at: 0,
         };

@@ -22,6 +22,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
 };
 
 use gloo_timers::future::TimeoutFuture;
@@ -1329,10 +1330,29 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // (The conversation's members hear while a voice message is recorded here, wherever the person is: `App`.)
 
     // The recording's pill shows its state: a recording here, under way or back to (it went on meanwhile).
+    // One recorded on another device of the person's shows here too, its time running as there (`elsewhere`: the
+    // microphone is red only there, and the recording is stopped only there).
+    let elsewhere_recording = create_selector(move || store.recordings_elsewhere.with(|all| all.get(&key).cloned()));
+    let tick = create_signal(0u32);
+    let ticker = Rc::new(RefCell::new(None::<gloo_timers::callback::Interval>));
+    {
+        let ticker = ticker.clone();
+        create_effect(move || {
+            let running = elsewhere_recording.with(|r| r.as_ref().is_some_and(|r| r.held_ms.is_none()));
+            *ticker.borrow_mut() = running.then(|| gloo_timers::callback::Interval::new(250, move || tick.update(|t| *t = t.wrapping_add(1))));
+        });
+    }
+    on_cleanup(move || drop(ticker.borrow_mut().take()));
     create_effect(move || {
         let here = recorder.busy_in(key);
-        let state = if here { "recording" } else { "idle" };
-        let label = if here { recorder.elapsed_text() } else { String::new() };
+        let (state, label) = if here {
+            ("recording", recorder.elapsed_text())
+        } else if let Some(there) = elsewhere_recording.get_clone() {
+            tick.track();
+            ("elsewhere", elsewhere_time(&there, js_sys::Date::now()))
+        } else {
+            ("idle", String::new())
+        };
         if let Some(prompt) = handle.get_clone() {
             call(&prompt, "setRecording", &[to_js(&serde_json::json!({ "state": state, "label": label }))]);
         }
@@ -1340,8 +1360,15 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // While a voice message records here, what is heard of it so far shows in its transcript's menu, growing as its
     // parts are transcribed on the server (`/api/voice/live/{key}`, asked every two seconds).
+    // (So does one recorded on another device of the person's: what is heard of it is theirs to read.)
+    let live_key = create_selector(move || {
+        recorder
+            .live_key_in(key)
+            .or_else(|| elsewhere_recording.with(|r| r.as_ref().map(|r| r.live.clone()).filter(|l| !l.is_empty())))
+    });
+    let live_key_untracked = move || live_key.get_clone_untracked();
     create_effect(move || {
-        let Some(live) = recorder.live_key_in(key) else { return };
+        let Some(live) = live_key.get_clone() else { return };
         spawn_local(async move {
             #[derive(Deserialize)]
             struct Heard {
@@ -1350,7 +1377,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             let mut said = String::new();
             loop {
                 TimeoutFuture::new(2_000).await;
-                if !handle.is_alive() || recorder.live_key_in_untracked(key).as_deref() != Some(live.as_str()) {
+                if !handle.is_alive() || live_key_untracked().as_deref() != Some(live.as_str()) {
                     return;
                 }
                 let Ok(heard) = api::get::<Heard>(&format!("/api/voice/live/{live}")).await else { continue };
@@ -1395,6 +1422,18 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             }
         }
     }
+}
+
+/// A recording's time as another device of the person's shows it, at `now` (milliseconds, this device's clock): from
+/// when it would have begun had it never paused, else its length while paused; 0:00 until it has begun.
+fn elsewhere_time(shown: &polybius_protocol::RecordingShown, now: f64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let ms = match shown.held_ms {
+        _ if shown.live.is_empty() => 0.0,
+        Some(held) => held as f64,
+        None => (now - shown.from as f64).max(0.0),
+    };
+    crate::attachments::clock_text(ms / 1000.0)
 }
 
 /// What went wrong in the place `key` (an agent's work that failed there, said by Polybius: `faults` on the server), as

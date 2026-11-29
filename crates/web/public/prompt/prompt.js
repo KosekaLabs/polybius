@@ -1789,9 +1789,12 @@ function mount(host, options) {
 		scheduleCaret(false)
 	}
 
-	// Something to send: words or files, or a voice message being recorded (sent with them).
+	// Something to send: words or files, or a voice message being recorded here (sent with them); never one recorded on
+	// another device, which is sent from there.
 	function canSend() {
-		return !disabled && (current().text.trim() !== "" || recordingState !== "idle")
+		if (disabled) return false
+		if (recordingState === "elsewhere") return getContent().text.trim() !== ""
+		return current().text.trim() !== "" || recordingState !== "idle"
 	}
 
 	function updateReady() {
@@ -1814,7 +1817,7 @@ function mount(host, options) {
 
 	function emit() {
 		// A voice message recording whose chip left the text (deleted, cut, however) is thrown away: it stops, for good.
-		if (recordingFile && !recordingFile.finishing && recordingState !== "idle" && !model.files.includes(recordingFile)) {
+		if (recordingFile && !recordingFile.finishing && !recordingFile.elsewhere && recordingState !== "idle" && !model.files.includes(recordingFile)) {
 			const file = recordingFile
 			recordingFile = null
 			clearTimeout(finishTimer)
@@ -4104,7 +4107,7 @@ function mount(host, options) {
 			if (char === OBJECT) {
 				const file = files[index++]
 				if (isRecording(file)) {
-					if (!file.finishing && voiceAt === null) voiceAt = count
+					if (!file.finishing && !file.elsewhere && voiceAt === null) voiceAt = count
 					continue
 				}
 				keptFiles.push(copyFile(file))
@@ -4446,10 +4449,53 @@ function mount(host, options) {
 		scheduleCaret(true)
 	}
 
+	// A voice message recorded on another device of the person's (`setRecording` with "elsewhere"): its chip at the
+	// text's end, its time running as there, its transcript's menu showing what is heard of it; the microphone is not
+	// red here, and nothing here stops it or throws it away. Its chip comes and goes without a change of the content:
+	// this device is not writing.
+	function showElsewhere(label) {
+		if (recordingFile && !recordingFile.elsewhere) return
+		if (!recordingFile) recordingFile = {key: `elsewhere-${Date.now()}`, name: "", recording: true, elsewhere: true, voice_label: label || "0:00"}
+		if (model.files.includes(recordingFile)) return
+		const kept = focused() ? readSelection() : null
+		model = {text: model.text + OBJECT, files: [...model.files, recordingFile]}
+		render(true, kept)
+	}
+
+	function hideElsewhere() {
+		const file = recordingFile
+		if (!file || !file.elsewhere) return
+		recordingFile = null
+		const index = model.files.indexOf(file)
+		if (index < 0) return
+		const kept = focused() ? readSelection() : null
+		let seen = -1
+		let text = ""
+		for (const char of model.text) {
+			if (char === OBJECT && ++seen === index) continue
+			text += char
+		}
+		model = {text, files: model.files.filter((f) => f !== file)}
+		render(true, kept && {start: Math.min(kept.start, text.length), end: Math.min(kept.end, text.length), backward: kept.backward})
+	}
+
 	function setRecording(update) {
 		if (destroyed) return
-		const state = update && (update.state === "recording" || update.state === "paused") ? update.state : "idle"
+		const given = update && update.state
+		const state = given === "recording" || given === "paused" || given === "elsewhere" ? given : "idle"
 		const label = update && update.label != null ? String(update.label) : ""
+		if (state === "elsewhere") {
+			if (recordingState !== "elsewhere" && recordingState !== "idle") return
+			recordingState = "elsewhere"
+			showElsewhere(label)
+			showRecordingTime(label)
+			updateReady()
+			return
+		}
+		if (recordingState === "elsewhere") {
+			hideElsewhere()
+			recordingState = "idle"
+		}
 		if (recordingTime.textContent !== label) recordingTime.textContent = label
 		if (state !== recordingState) {
 			const was = recordingState

@@ -529,6 +529,9 @@ pub struct Draft {
     /// Whether its writer is recording a voice message there.
     #[serde(default)]
     pub recording: bool,
+    /// The recording under way, as the writer's other devices show it (its time, what is heard of it so far).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_shown: Option<RecordingShown>,
     /// When it began: several drafts in a place show in that order.
     pub started_at: Timestamp,
     pub updated_at: Timestamp,
@@ -548,6 +551,22 @@ pub struct DraftUpdate {
     pub attachments: Vec<Id>,
     #[serde(default)]
     pub recording: bool,
+    /// The recording under way, for the writer's other devices to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_shown: Option<RecordingShown>,
+}
+
+/// A voice message being recorded on one of its writer's devices, as their other devices show it in the same message
+/// box: its time (from `from`, the moment it would have begun had it never paused, on the recording device's clock;
+/// `held_ms` its length while it is paused) and what is heard of it so far (`/api/voice/live/{live}`, which only its
+/// writer reads).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingShown {
+    pub from: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_ms: Option<i64>,
+    #[serde(default)]
+    pub live: String,
 }
 
 /// What wraps a `DraftUpdate` on the live connection.

@@ -1568,12 +1568,16 @@ impl Recorder {
         self.session.with(|s| s.as_ref().map(|r| r.id.to_string()))
     }
 
-    /// `live_key_in`, not tracked: safe outside any reactive root (in a task of its own), where `untrack` panics.
-    pub fn live_key_in_untracked(&self, place: DraftKey) -> Option<String> {
-        if self.place.get_untracked() != Some(place) {
-            return None;
-        }
-        self.session.with_untracked(|s| s.as_ref().map(|r| r.id.to_string()))
+    /// The recording under way, as the person's other devices show it (`RecordingShown`), once it has started: tracks
+    /// whether it is paused and which it is, not its time (read as it is now: the other devices count on from it).
+    pub fn shown(&self) -> Option<polybius_protocol::RecordingShown> {
+        let paused = self.paused.get();
+        let live = self.session.with(|s| s.as_ref().map(|r| r.id.to_string()))?;
+        #[allow(clippy::cast_possible_truncation)]
+        let elapsed_ms = (self.elapsed.get_untracked() * 1000.0).round() as i64;
+        #[allow(clippy::cast_possible_truncation)]
+        let now = js_sys::Date::now() as i64;
+        Some(polybius_protocol::RecordingShown { from: now - elapsed_ms, held_ms: paused.then_some(elapsed_ms), live })
     }
 }
 

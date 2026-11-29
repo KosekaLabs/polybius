@@ -725,6 +725,34 @@ await test("a recording shows in the text where the caret was, the box staying t
 	b.box.destroy()
 })
 
+await test("a recording on another device shows here, its time running, with nothing changed nor the microphone red", () => {
+	const b = mountVoice(linux, "", [])
+	const changes = b.named("onChange").length
+	b.box.setRecording({state: "elsewhere", label: "0:07"})
+	const chip = b.editor.querySelector(".pbx-rec-chip")
+	assert.ok(chip, "its chip is in the text")
+	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:07")
+	assert.equal(b.host.querySelector(".pbx").hasAttribute("data-rec"), false, "the microphone is not red here")
+	assert.equal(b.host.querySelector(".pbx").hasAttribute("data-ready"), false, "nothing to send for it here")
+	assert.deepEqual(plain(b.box.getContent()), {text: "", files: []})
+	b.box.setRecording({state: "elsewhere", label: "0:08"})
+	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:08")
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	// What is heard of it shows in its menu.
+	b.box.setRecordingTranscript("Bonjour")
+	// Stopped there: it goes, and still nothing was changed here (nor thrown away).
+	b.box.setRecording({state: "idle", label: ""})
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 0)
+	assert.equal(b.named("onChange").length, changes)
+	assert.equal(b.named("onDiscard").length, 0)
+	// Recording here meanwhile takes its place.
+	b.box.setRecording({state: "elsewhere", label: "0:01"})
+	b.box.setRecording({state: "recording", label: "0:00"})
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	assert.ok(b.host.querySelector(".pbx").hasAttribute("data-rec"))
+	b.box.destroy()
+})
+
 await test("said stopped and recording again in the same moment, the recording stays, its time running", async () => {
 	// (The recorder said "not busy" for an instant as the microphone came: the chip waited for a voice message that
 	// never came, its time frozen, and went 8 s later, while it still recorded.)
