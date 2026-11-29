@@ -1053,6 +1053,10 @@ pub fn sweep_microphone() {
     }
 }
 
+/// How long a recording started by the record key waits before it records, in milliseconds: the key's click and the
+/// microphone's opening pass meanwhile (`Recorder::begin`).
+const KEY_SETTLE_MS: u32 = 150;
+
 /// How long the microphone opened ahead waits for its recording, in milliseconds, before it is closed again.
 const WARM_MS: u32 = 1_500;
 
@@ -1318,14 +1322,21 @@ impl Recorder {
                 && let Ok(stream) = JsFuture::from(warm).await.and_then(|s| s.dyn_into::<web_sys::MediaStream>())
             {
                 if stream.active() {
-                    return Ok(stream);
+                    return Ok((stream, true));
                 }
                 close_stream(&stream);
             }
-            JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?.dyn_into::<web_sys::MediaStream>()
+            let stream = JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?;
+            stream.dyn_into::<web_sys::MediaStream>().map(|stream| (stream, false))
         };
         let stream: web_sys::MediaStream = match asked.await {
-            Ok(stream) => {
+            Ok((stream, by_key)) => {
+                // (Started by the record key, the microphone open since its first tap: the second tap's click, a
+                // moment ago, and the microphone's gain still high from just opening, made a knock at the recording's
+                // start. It starts once they have passed, before anyone speaks.)
+                if by_key {
+                    gloo_timers::future::TimeoutFuture::new(KEY_SETTLE_MS).await;
+                }
                 GRANTED.set(true);
                 opened(&stream);
                 stream
