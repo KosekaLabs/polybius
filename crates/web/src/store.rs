@@ -422,7 +422,7 @@ const PAGE: usize = 50;
 #[derive(Clone, Copy)]
 pub struct Shown {
     /// Whether it is the thread's pane.
-    in_thread: bool,
+    pub in_thread: bool,
     /// The thread shown, by its first message: none in the conversation's pane, and in the thread's while it is closed.
     /// (The first of `messages`, in the thread's pane: it is open while it shows something, so what it shows and
     /// whether it is open change as one.)
@@ -963,6 +963,8 @@ impl Store {
             self.show_around(id, at);
             return;
         }
+        // (Shown from further back, what showed is replaced, never merged: nothing between it and the latest is loaded.)
+        let further_back = self.conversation.more_after.get_untracked();
         self.conversation.more_after.set(false);
         spawn_local(async move {
             match page((id, None), None).await {
@@ -970,8 +972,12 @@ impl Store {
                 Ok(_) if self.conversation.more_after.get_untracked() || self.conversation.target.get_untracked().is_some() => {}
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     self.conversation.more_before.set(messages.len() == PAGE);
-                    // A message that arrived live while the page was loading is kept.
-                    self.conversation.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
+                    if further_back {
+                        self.conversation.messages.set(messages);
+                    } else {
+                        // A message that arrived live while the page was loading is kept.
+                        self.conversation.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => self.fail(e),
