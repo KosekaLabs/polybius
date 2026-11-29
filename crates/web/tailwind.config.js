@@ -20,7 +20,7 @@ const space = {
 
 export default {
 	// blur.js adds the blur layers' classes itself, so it is scanned too.
-	content: ["./src/**/*.rs", "./index.html", "./public/ui/**/*.js", "./public/notes/**/*.js", "./public/tour/**/*.js"],
+	content: ["./src/**/*.rs", "./index.html", "./public/ui/**/*.js", "./public/notes/**/*.js"],
 	theme: {
 		padding: space,
 		margin: {...space, auto: "auto"},
