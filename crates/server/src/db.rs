@@ -782,6 +782,12 @@ Expired: nobody answered in time.'
     // A channel with no icon of its own shows a hash: those given the speech bubble a new channel used to start with
     // go back to it.
     "UPDATE channels SET icon = NULL WHERE icon = 'linear/chat-round-dots';",
+    // A message's sending key (`SEND_KEY_HEADER`): sent again with the same key by the same author, it is not posted
+    // twice.
+    "
+    ALTER TABLE messages ADD COLUMN send_key TEXT;
+    CREATE UNIQUE INDEX messages_send_key ON messages(author_id, send_key) WHERE send_key IS NOT NULL;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
