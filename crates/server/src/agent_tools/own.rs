@@ -51,6 +51,7 @@ pub(super) async fn edit(state: &AppState, caller: &Caller, arguments: &Value) -
     let id = id_in(arguments, "message")?.ok_or("Give the message's id, as `message`.")?;
     let text = arguments["text"].as_str().unwrap_or_default().trim();
     super::clock::refused(text, "edited")?;
+    super::numbers::refused(text, "edited")?;
     let (message, said) = own(state, caller, id).await?;
     if text.is_empty() && message.attachments.is_empty() {
         return Err("A message cannot be left empty: delete it instead.".into());
