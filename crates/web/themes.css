@@ -66,6 +66,11 @@
 	--bar-ramp: var(--space-3);
 
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
+	/* What stands between a file in a text (a pill, a picture, a voice message) and the words beside it: about a space,
+	   on each side, part of the file itself (never a space character of the text, to delete or leave behind). A file
+	   that leads its line keeps none on its left. */
+	--chip-gap: 0.28em;
+
 	--blur-radius: 4px;
 	--blur-saturate: 1.25;
 	--blur: blur(var(--blur-radius)) saturate(var(--blur-saturate));
