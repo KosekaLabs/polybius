@@ -1415,7 +1415,8 @@ fn conversation_header(store: Store) -> View {
         })
     });
     view! {
-        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
+        // (Its height is the stage's upper blur's too, whatever view shows: `--stage-head`, styles.css.)
+        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height --stage-head", data-size-var-on=".main-area") {
             // (Its picture and name stand where the messages' do, below: the same inset from the column's edge, the same
             // gap; its last button as far in from the other edge.)
             div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 px-[var(--msg-inset)]") {

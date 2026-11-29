@@ -1481,9 +1481,16 @@ async function steps(page) {
 	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
 
 	await test(page, "the settings change the mode and the language", async () => {
+		// The stage's two blurs keep the conversation's heights in the settings, and the settings draw none of their own.
+		const stageBlurs = `[...document.querySelectorAll(".main-area > .stage-blur")].map((b) => getComputedStyle(b).visibility === "hidden" ? 0 : Math.round(b.getBoundingClientRect().height))`
+		const inChat = await page.eval(stageBlurs)
+		assert.ok(inChat.length === 2 && inChat.every((h) => h > 0), `the stage's blurs in the conversation: ${inChat}`)
 		await mark("button", "Settings", "settings")
 		await page.click('[data-e2e="settings"]')
 		await page.until(heading("Settings"), "the settings")
+		await sleep(500)
+		assert.deepEqual(await page.eval(stageBlurs), inChat, "the stage's blurs as high in the settings as in the conversation")
+		assert.equal(await page.eval(`[...document.querySelectorAll(".main-area > .view-layer:not(.away) [data-blur]")].filter((f) => f.getClientRects().length).length`), 0, "a blur of the settings' own")
 		for (const [mode, shown] of [["Dark", "dark"], ["Light", "light"]]) {
 			await mark("button, [role=radio], [role=tab]", mode, `mode-${shown}`)
 			await page.click(`[data-e2e="mode-${shown}"]`)

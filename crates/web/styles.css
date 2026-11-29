@@ -895,17 +895,21 @@
 		}
 	}
 
-	/* The stage's own two blurs (app.rs): one under the header, one over the foot, whatever view shows in the stage;
-	   the views carry none of their own. Over a message box (a conversation, the search) the lower one is the box's;
-	   where nothing is below (the settings, the cards waiting), it is the window's edge, short, over the home indicator
-	   on a phone; over a channel's files (panes with bars of their own) and the server's resources (the key numbers'
-	   bar, the terminals' pane) neither shows. */
-	.main-area[data-foot="edge"] > .stage-blur.lower {
-		--blur-ramp: var(--header-ramp);
-		bottom: 0;
-		z-index: 20;
-		height: calc(var(--safe-bottom) + var(--header-ramp));
-		transform: none;
+	/* The stage's own two blurs (app.rs): one under the header, one over the foot, the same height and look whatever
+	   view shows in the stage (a conversation, the settings, the search, the cards waiting): the conversation's header's
+	   height and its message box's (`--stage-head`, `--stage-foot`, kept by the conversation alone: chat.rs,
+	   composer.rs), never remade per view. The views carry none of their own. Over a channel's files (panes with bars
+	   of their own) and the server's resources (the key numbers' bar, the terminals' pane) neither shows. */
+	.main-area > .stage-blur.upper {
+		height: calc(var(--stage-head, var(--header-height, 64px)) + var(--header-ramp));
+	}
+
+	.main-area > .stage-blur.lower {
+		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));
+	}
+
+	:root.own-keyboard .main-area > .stage-blur.lower {
+		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp) + var(--own-keyboard, 0px));
 	}
 
 	.main-area[data-head="none"] > .stage-blur.upper,

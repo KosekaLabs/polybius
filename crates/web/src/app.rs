@@ -489,17 +489,17 @@ pub fn App() -> View {
     // be made afresh.
     let settings_made = kept_while_away(store, Screen::Settings);
     let space_settings_made = kept_while_away(store, Screen::WorkspaceSettings);
-    // The stage's two blurs, one under the headers and one over its foot, whatever shows in it: what passes under them
-    // at the top (a header, or nothing: a channel's files, whose panes have their own bars) and at the bottom (a message
-    // box, the window's edge, or nothing). The views in the stage carry none of their own (styles.css, `.stage-blur`).
+    // The stage's two blurs, one under the headers and one over its foot, the same height and look whatever shows in it
+    // (a conversation, the settings, the search, the cards waiting): the conversation's header's and message box's
+    // (styles.css, `.stage-blur`). None over a channel's files, whose panes have their own bars. The views in the stage
+    // carry none of their own.
     let stage_head = move || match (screen.get(), store.pane.get()) {
         (Screen::Chat, Pane::Folder) => "none",
         _ => "header",
     };
     let stage_foot = move || match (screen.get(), store.pane.get()) {
         (Screen::Chat, Pane::Folder) => "none",
-        (Screen::Chat, _) | (Screen::Search, _) => "composer",
-        _ => "edge",
+        _ => "composer",
     };
     let stage_screen = move || match screen.get() {
         Screen::Chat => "chat",
