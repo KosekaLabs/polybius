@@ -800,6 +800,18 @@
 			right 0.42s var(--ease-out);
 	}
 
+	/* Only their tint reaches past the main area: their blur layers stop at its edges, where what passes under them
+	   ends (a blur over the window's wash alone changes nothing). Under the sidebar, a blur layer of theirs made the
+	   sidebar's own blurs work it out afresh at every keystroke and every frame of a scroll: the message box and the
+	   conversation lagged. The layers follow the main area as the field does, in step with it. */
+	.menu-blur > .fog-layer:not(.fog-tint) {
+		left: var(--reach-left, 0px);
+		right: var(--reach-right, 0px);
+		transition:
+			left 0.42s var(--ease-out),
+			right 0.42s var(--ease-out);
+	}
+
 	/* Something unread in another conversation, on a phone (chat.rs): a soft glow of the theme's accent from the
 	   screen's top down past the header, over the header's blur and under its row. It fades in as the first such thing
 	   comes; there from the first frame when a conversation opens with something unread elsewhere. None on a computer,
