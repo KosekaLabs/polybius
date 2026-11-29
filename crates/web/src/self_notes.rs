@@ -455,8 +455,8 @@ fn grid(
             }
         }
         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
-        // (The strip of folders stands over a blur of its own, so the notes passing behind it fall back.)
-        div(class="shelf-band", aria-hidden="true") { span {} span {} span {} }
+        // (The strip of folders stands over a blur of its own, so the notes passing behind it fall back: blur.js's.)
+        div(class="shelf-band", data-blur="to bottom", aria-hidden="true")
         div(class="notes-foot notes-shelf", data-size-var="--composer-height", data-size-var-on=".main-area") {
             button(
                 r#type="button",

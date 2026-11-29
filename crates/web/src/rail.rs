@@ -303,7 +303,10 @@ pub fn Rail() -> View {
     };
 
     view! {
-        div(class=move || if on.get() { "rail-veil on" } else { "rail-veil" }, data-blur="to right", aria-hidden="true")
+        // (The veil slides; the field inside it is blur.js's, its class never rewritten, so its setup stays.)
+        div(class=move || if on.get() { "rail-veil on" } else { "rail-veil" }, aria-hidden="true") {
+            div(class="rail-veil-field", data-blur="to right")
+        }
         nav(
             r#ref=rail,
             class="rail",
