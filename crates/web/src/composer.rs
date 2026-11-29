@@ -272,7 +272,7 @@ fn content_of(draft: &Draft) -> Content {
 }
 
 /// A party the island offers when an `@` starts a word: the handle a mention writes, the name, the role, and the face
-/// (the profile picture's address; else an agent's star; else the initials on one of the theme's gradients).
+/// (the profile picture's address; else an agent's star; else a person on one of the theme's gradients).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct Party {
     username: String,
@@ -280,7 +280,6 @@ struct Party {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<String>,
-    initials: String,
     tone: i64,
     agent: bool,
 }
@@ -293,7 +292,6 @@ impl Party {
             name: user.display_name.clone(),
             role,
             picture: user.avatar.map(|version| crate::api::ws_path(&format!("/api/users/{}/avatar?v={version}", user.id))),
-            initials: crate::ui::initials(&user.display_name),
             tone: user.id.rem_euclid(3),
             agent: user.is_agent,
         }

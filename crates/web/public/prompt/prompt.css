@@ -1611,7 +1611,7 @@ html[data-caret-rests] .pbx-caret[data-shown] {
 		var(--pbx-lift);
 }
 
-/* A face as the app draws people: their picture, else their initials on one of the theme's gradients; an agent's star
+/* A face as the app draws people: their picture, else a person on one of the theme's gradients; an agent's star
    on the accent. */
 .pbx-face {
 	display: grid;

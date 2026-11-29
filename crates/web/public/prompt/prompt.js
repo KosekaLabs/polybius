@@ -51,8 +51,8 @@
 // (`offerSuggestion(text, rest)`), which show grey after the caret until taken (Tab, →, a click or a tap on them),
 // typed over or put away (Escape).
 //
-// Parties are [{username, name, role, picture, initials, tone, agent}]: the handle a mention writes, the name shown,
-// the role in small text, and the face (the picture's address; else an agent's star; else the initials on gradient
+// Parties are [{username, name, role, picture, tone, agent}]: the handle a mention writes, the name shown,
+// the role in small text, and the face (the picture's address; else an agent's star; else a person on gradient
 // `tone`, 0 to 2). Choosing one, by click, tap, Enter or Tab, writes `@username` and a space in place of the word.
 //
 // How it works: the browser types and deletes plain text in the editor itself, which keeps input methods, spelling and
@@ -2296,7 +2296,7 @@ function mount(host, options) {
 			face.append(icon("stars-minimalistic"))
 		} else {
 			face.dataset.tone = String(clamp(Math.trunc(Number(party.tone) || 0), 0, 2))
-			face.textContent = typeof party.initials === "string" && party.initials ? party.initials : "?"
+			face.append(icon("user-rounded"))
 		}
 		const who = element("span", "pbx-party-who")
 		const name = element("span", "pbx-party-name")

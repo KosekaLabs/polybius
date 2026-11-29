@@ -1,5 +1,5 @@
 //! The interface's small parts, shared by every screen: icons (Solar, drawn in the text's colour), people's pictures
-//! (their profile picture, or their initials on a gradient of the theme), channel badges, and the floating dialog.
+//! (their profile picture, or a person on a gradient of the theme), channel badges, and the floating dialog.
 
 use polybius_protocol::Id;
 use sycamore::{prelude::*, web::StringAttribute};
@@ -20,18 +20,11 @@ pub fn icon(name: impl AsRef<str>, class: &str) -> View {
     view! { span(class=class, style=style, aria-hidden="true") }
 }
 
-/// Up to two initials of a name.
-pub fn initials(name: &str) -> String {
-    let mut letters = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
-    let first = letters.next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
-    match letters.next() {
-        Some(second) => format!("{first}{}", second.to_uppercase()),
-        None => first,
-    }
-}
+/// The person drawn for someone without a picture.
+pub const PERSON: &str = "user-rounded";
 
-/// Someone's picture: their profile picture, or their initials on one of the theme's gradients (an agent's: a star on
-/// the accent). It follows their profile as it changes. `size` gives its classes (`h-9 w-9 text-xs`).
+/// Someone's picture: their profile picture, or a person (never initials, whatever their name holds) on one of the
+/// theme's gradients (an agent's: a star on the accent). The person is not the profile's own icon (`user-circle`). It follows their profile as it changes. `size` gives its classes (`h-9 w-9 text-xs`).
 pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
     let who = create_selector(move || store.user(user_id).map(|u| (u.display_name, u.avatar, u.is_agent)));
     view! {
@@ -45,10 +38,9 @@ pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
             },
             Some((name, None, false)) => {
                 let class = format!("avatar g{} {size}", user_id.rem_euclid(3));
-                let letters = initials(&name);
-                view! { span(class=class, title=name) { (letters) } }
+                view! { span(class=class, title=name) { (icon(PERSON, "h-[55%] w-[55%]")) } }
             }
-            None => view! { span(class=format!("avatar g0 {size}")) { "?" } },
+            None => view! { span(class=format!("avatar g0 {size}")) { (icon(PERSON, "h-[55%] w-[55%]")) } },
         })
     }
 }
