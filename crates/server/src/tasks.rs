@@ -854,6 +854,11 @@ mod tests {
             listed["lists"][0]["tasks"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
         assert_eq!(shown, ["Before all", "The search"]);
         task(json!({ "action": "start", "task": id })).await.unwrap();
+        // Each request then tells Claude to put it in a list, names the task it took up, and counts what is open.
+        let told = told(&state, &users[3], &users[1]).await;
+        assert!(told.contains("put this request into its list with `task`"));
+        assert!(told.contains(&format!("Yours taken up: task {id} in #team (rank 2, under way): The search.")));
+        assert!(told.contains("Open, in the lists Bo sees: #team 2."));
         // Done needs a note, then a subagent's review since it began, then what the review found.
         let done = json!({ "action": "done", "task": id, "note": "In 1a2b3c4.", "review": "All tests pass." });
         assert!(task(json!({ "action": "done", "task": id })).await.unwrap_err().contains("Say what landed"));

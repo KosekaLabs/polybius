@@ -534,7 +534,7 @@ fn closed_section(store: Store, channel: Option<Id>) -> View {
                                 div(class="tasks-title") {
                                     span(class="tasks-title-text") { (task.title.clone()) }
                                     span(class="search-meta") { span { (meta) } }
-                                    (if note.is_empty() { view! {} } else { view! { span(class="tasks-note") { (note) } } })
+                                    (if note.is_empty() { view! {} } else { view! { span(class="tasks-note") { (note.clone()) } } })
                                 }
                             }
                         }
