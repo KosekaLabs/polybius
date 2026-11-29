@@ -897,10 +897,13 @@ const POST_WAIT_MS: u32 = 30_000;
 /// How long a message whose answer was lost waits before it is sent again, once, with its sending key (milliseconds).
 const RESEND_AFTER_MS: u32 = 2_000;
 
+/// What a message on its way is: its place, its text and its files.
+type Sending = (DraftKey, String, Vec<Id>);
+
 thread_local! {
     /// The sending key of each message not known to have arrived, by what it is (its place, text and files): sent again
     /// (by itself, or by its writer once it came back to the box), it keeps its key, and the server posts it once.
-    static SEND_KEYS: std::cell::RefCell<std::collections::HashMap<(DraftKey, String, Vec<Id>), String>> =
+    static SEND_KEYS: std::cell::RefCell<std::collections::HashMap<Sending, String>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 

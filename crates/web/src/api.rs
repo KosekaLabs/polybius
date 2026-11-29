@@ -193,16 +193,8 @@ pub async fn post<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> Api
     send(Request::post(&ws_path(path)), Some(body)).await
 }
 
-/// POST that gives up after `ms` milliseconds without a whole answer (as the connection being lost).
-pub async fn post_within<T: DeserializeOwned>(path: &str, body: &impl Serialize, ms: u32) -> ApiResult<T> {
-    let controller = web_sys::AbortController::new().map_err(|_| ApiError::offline())?;
-    let request = Request::post(&ws_path(path)).abort_signal(Some(&controller.signal()));
-    let _deadline = gloo_timers::callback::Timeout::new(ms, move || controller.abort());
-    send(request, Some(body)).await
-}
-
-/// As `post_within`, with a sending key (`SEND_KEY_HEADER`): sent again with the same key, the server posts nothing
-/// new and answers what it posted.
+/// POST that gives up after `ms` milliseconds without a whole answer (as the connection being lost), with a sending
+/// key (`SEND_KEY_HEADER`): sent again with the same key, the server posts nothing new and answers what it posted.
 pub async fn post_keyed_within<T: DeserializeOwned>(path: &str, body: &impl Serialize, ms: u32, key: &str) -> ApiResult<T> {
     let controller = web_sys::AbortController::new().map_err(|_| ApiError::offline())?;
     let request = Request::post(&ws_path(path))
