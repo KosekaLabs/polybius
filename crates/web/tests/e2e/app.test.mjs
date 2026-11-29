@@ -325,7 +325,7 @@ const BLUR_PROBLEMS = `((within) => {
 		const vertical = /top|bottom/.test(field.dataset.blur)
 		const size = vertical ? field.clientHeight : field.clientWidth
 		if (!size) continue
-		// (Its ramp as blur.js lays it: --blur-ramp, stretched to where ½ d², --blur-gain times the curve, is full.)
+		// (Its ramp as blur.js lays it: --blur-ramp, stretched to where ¼ d², --blur-gain times the curve, is full.)
 		const gain = px(style.getPropertyValue("--blur-gain")) || 1
 		const power = px(style.getPropertyValue("--blur-curve")) || 1
 		const stretch = gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(power, 1)) : 1
