@@ -1,13 +1,17 @@
 #!/bin/bash
 # Polybius's whole check before an update, on the server it runs on: every check, in order, and a record of how it went
 # for the commit it ran on. tools/ci.sh [record-file]: run from anywhere; exit 0 only if every step passed.
-# Gentle on a shared server: `nice -n 19`, two build jobs at most.
+# Gentle on a shared server: the lowest priority, two build jobs at most. Each step's output is kept in
+# $CI_LOGS/<commit> (~/tmp/ci/<commit> if not given).
 set -u
 cd "$(dirname "$0")/.." || exit 2
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 COMMIT=$(git rev-parse HEAD)
 DIRTY=$(git status --porcelain --untracked-files=no | head -1)
-LOGS=$(mktemp -d)
+LOGS="${CI_LOGS:-$HOME/tmp/ci}/$(git rev-parse --short HEAD)"
+rm -rf "$LOGS" && mkdir -p "$LOGS"
+# (Every step at the lowest priority.)
+renice -n 19 -p $$ >/dev/null
 FAILED=()
 STARTED=$(date -u +%FT%TZ)
 
@@ -15,7 +19,7 @@ step() { # step NAME COMMAND...: runs it, keeps its output, says how it went
 	local name=$1; shift
 	local log="$LOGS/${name// /-}.log"
 	local t0=$SECONDS
-	if (nice -n 19 "$@") >"$log" 2>&1; then
+	if ("$@") >"$log" 2>&1; then
 		echo "ok    $name ($((SECONDS - t0)) s)"
 	else
 		echo "FAIL  $name ($((SECONDS - t0)) s): $log"
