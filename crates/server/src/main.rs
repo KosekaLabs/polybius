@@ -62,6 +62,7 @@ mod manual;
 mod memory;
 mod mentions;
 mod message_edits;
+mod migration_rehearsal;
 mod mirror;
 mod monitor;
 mod notes_order;

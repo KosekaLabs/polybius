@@ -8,7 +8,7 @@ use mabe::{Context, Result};
 use tokio::sync::{Mutex, MutexGuard};
 
 /// The schema, one step per entry, applied in order.
-const MIGRATIONS: &[&str] = &[
+pub const MIGRATIONS: &[&str] = &[
     // 1: accounts, sessions, invites, channels and their members, messages.
     "
     CREATE TABLE users (
@@ -800,6 +800,17 @@ pub struct Db {
     migrations: &'static [&'static str],
 }
 
+/// What a migration's rehearsal found in a copy of a database (see `Db::rehearse`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rehearsed {
+    /// Its version before (how many migrations it had had), and after.
+    pub before: usize,
+    pub after: usize,
+    /// How many tables it has, and rows in all of them, every one read.
+    pub tables: usize,
+    pub rows: i64,
+}
+
 impl Db {
     /// Opens (or creates) the database file at `path` and runs the migrations it lacks.
     pub async fn open(path: &str) -> Result<Self> {
@@ -834,20 +845,58 @@ impl Db {
         Self::open_at(path, migrations, version - 1).await
     }
 
-    /// The connection, for one request's statements.
-    pub async fn conn(&self) -> MutexGuard<'_, turso::Connection> {
-        self.conn.lock().await
+    /// Opens a *copy* of a database at `path`, runs the migrations of `migrations` it lacks, then reads every table
+    /// through, as a new version would at its start: the migration's rehearsal (see `migration_rehearsal`). Never
+    /// given the live file: a migration that ran cannot be taken back.
+    pub async fn rehearse(path: &str, migrations: &'static [&'static str]) -> Result<Rehearsed> {
+        let db = Self::open_at(path, migrations, 0).await?;
+        let before = db.version().await?;
+        db.migrate(migrations.len()).await?;
+        let after = db.version().await?;
+        if after != migrations.len() {
+            mabe::bail!("It is at version {after} after its migrations, not {}.", migrations.len());
+        }
+        let conn = db.conn().await;
+        let mut names = Vec::new();
+        let mut rows = conn
+            .query("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", ())
+            .await
+            .context("Could not list its tables.")?;
+        while let Some(row) = rows.next().await.context("Could not list its tables.")? {
+            names.push(row.get::<String>(0).context("A table's name could not be read.")?);
+        }
+        drop(rows);
+        let mut counted = 0_i64;
+        for name in &names {
+            let quoted = name.replace('"', "\"\"");
+            let mut rows =
+                conn.query(format!("SELECT COUNT(*) FROM \"{quoted}\""), ()).await.context(format!("Could not read the table {name}."))?;
+            if let Some(row) = rows.next().await.context(format!("Could not read the table {name}."))? {
+                counted += row.get::<i64>(0).context(format!("The table {name} could not be counted."))?;
+            }
+        }
+        Ok(Rehearsed { before, after, tables: names.len(), rows: counted })
     }
 
-    async fn migrate(&self, steps: usize) -> Result<()> {
+    /// How many migrations the database has had (its `user_version`).
+    async fn version(&self) -> Result<usize> {
         let conn = self.conn().await;
         let mut rows = conn.query("PRAGMA user_version", ()).await.context("Could not read the schema version.")?;
         let done: i64 = match rows.next().await.context("Could not read the schema version.")? {
             Some(row) => row.get(0).context("The schema version is not a number.")?,
             None => 0,
         };
-        drop(rows);
-        let done = usize::try_from(done).unwrap_or(0);
+        Ok(usize::try_from(done).unwrap_or(0))
+    }
+
+    /// The connection, for one request's statements.
+    pub async fn conn(&self) -> MutexGuard<'_, turso::Connection> {
+        self.conn.lock().await
+    }
+
+    async fn migrate(&self, steps: usize) -> Result<()> {
+        let done = self.version().await?;
+        let conn = self.conn().await;
         for (step, sql) in self.migrations.iter().enumerate().take(steps).skip(done) {
             let version = step + 1;
             conn.execute_batch(format!("BEGIN; {sql} PRAGMA user_version = {version}; COMMIT;"))
