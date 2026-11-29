@@ -30,7 +30,11 @@ pub fn message_numbers(text: &str) -> Vec<&str> {
             // An unclosed backtick does not hide the paragraphs after it.
             inline = false;
         }
-        let starts = !fenced && !inline && (at == 0 || !bytes[at - 1].is_ascii_alphanumeric());
+        // (Only where a character starts, after none that is part of a word: a letter of any language.)
+        let starts = !fenced
+            && !inline
+            && text.is_char_boundary(at)
+            && !text[..at].chars().next_back().is_some_and(char::is_alphanumeric);
         match starts.then(|| numbered(&text[at..])).flatten() {
             Some(end) => {
                 found.push(&text[at..at + end]);
@@ -44,7 +48,11 @@ pub fn message_numbers(text: &str) -> Vec<&str> {
 
 /// Where a message named by its number ends, when `text` starts with one.
 fn numbered(text: &str) -> Option<usize> {
-    let lower = text.get(..text.len().min(9))?.to_ascii_lowercase();
+    let mut end = text.len().min(9);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower = text[..end].to_ascii_lowercase();
     let word = WORDS.iter().find(|w| lower.starts_with(**w))?;
     let rest = &text[word.len()..];
     let spaces = rest.bytes().take_while(|b| *b == b' ').count();
@@ -61,8 +69,8 @@ fn numbered(text: &str) -> Option<usize> {
         }
     }
     let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-    let next = after.as_bytes().get(digits);
-    (digits >= 3 && !next.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b':')).then_some(used + digits)
+    let next = after[digits..].chars().next();
+    (digits >= 3 && !next.is_some_and(|c| c.is_alphanumeric() || c == ':')).then_some(used + digits)
 }
 
 /// The refusal for a message that names messages by their numbers, or nothing when it names none.
@@ -104,5 +112,28 @@ mod tests {
         ] {
             assert!(message_numbers(text).is_empty(), "{text}: {:?}", message_numbers(text));
         }
+    }
+
+    #[test]
+    fn any_language_and_any_character_is_read_safely() {
+        // (Every character at every place: accents, dashes, curly quotes, emoji, around a number named or not.)
+        for text in [
+            "Voilà, c'est fait.",
+            "ok 👍 done",
+            "Déjà — « fini » … “quoted” ’s",
+            "msg 4942é",
+            "é",
+            "日本語のメッセージ 4942",
+            "Ton msg 4942 👍",
+        ] {
+            for end in (0..=text.len()).filter(|i| text.is_char_boundary(*i)) {
+                let _ = message_numbers(&text[..end]);
+                let _ = refused(&text[..end], "posted");
+            }
+        }
+        assert_eq!(message_numbers("Ton msg 4942 👍, déjà vu"), ["msg 4942"]);
+        assert_eq!(message_numbers("Voilà — message #4942."), ["message #4942"]);
+        assert!(message_numbers("émessage 4942").is_empty(), "inside a word, whatever its letters");
+        assert!(message_numbers("msg 4942é").is_empty(), "a number run on into a word");
     }
 }
