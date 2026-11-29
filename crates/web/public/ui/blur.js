@@ -7,7 +7,7 @@
 //   data-scroll-edges="fade"                         the fade alone (inside a pane of glass, a band would show as a strip)
 //   data-scroll-edges="soft"                         a deeper fade (a line and more), only at an edge with more beyond it:
 //                                                    a menu's text, which never stops at a hard edge as it scrolls
-//   data-size-var="--name"                           the element's height, in px, kept in --name on its parent
+//   data-size-var="--name [--other]"                 the element's height, in px, kept in --name (and each other) on its parent
 //
 // The method, the same everywhere: a
 // field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows from nothing, along its curve
@@ -259,14 +259,18 @@ function scrollEdges(scroller) {
 // names, if it is in one, for what is shared above the parent: the stage's blurs, under its header and over its message
 // box), as soon as it changes. Shared above the parent, only the view that shows writes it: one kept in the page under
 // another (in a `view-layer` away) writes nothing, and writes again as soon as it shows.
-function sizeVar(element, name) {
-	if (!name || !name.startsWith("--")) return () => {}
+function sizeVar(element, names) {
+	// (Several names, apart by spaces: the same height in each, as the conversation's header gives the stage's blur its
+	// own.)
+	const all = names.split(/\s+/).filter((n) => n.startsWith("--"))
+	if (!all.length) return () => {}
 	const on = element.getAttribute("data-size-var-on")
 	const host = (on && element.parentElement?.closest(on)) || element.parentElement
 	const shared = host && host !== element.parentElement
 	const write = () => {
 		if (!host || (shared && element.closest(".view-layer.away"))) return
-		host.style.setProperty(name, `${element.offsetHeight}px`)
+		const height = `${element.offsetHeight}px`
+		for (const name of all) host.style.setProperty(name, height)
 	}
 	const unwatch = watchSize(element, write)
 	let layers = null

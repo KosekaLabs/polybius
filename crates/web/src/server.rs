@@ -431,7 +431,7 @@ pub fn ServerView() -> View {
             view! {
                 div(
                     class="server-settings glass-page absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                    style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
+                    style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));",
                 ) {
                     div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
                 }

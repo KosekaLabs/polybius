@@ -1589,7 +1589,7 @@ pub fn WorkspaceSettings() -> View {
             }
             div(
                 class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
             }
@@ -1664,7 +1664,7 @@ pub fn Settings() -> View {
             // (A page of glass panes that scroll: theirs is glass without a blur of its own, `.glass-page`.)
             div(
                 class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
                     (profile_card)
