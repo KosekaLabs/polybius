@@ -1000,9 +1000,6 @@ pub async fn post_message(
     .await
 }
 
-/// Held while a message with a sending key is checked, posted and its key kept.
-static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Whether a sending key is one (`SEND_KEY_HEADER`).
 fn valid_send_key(key: &str) -> bool {
     (1..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -1041,37 +1038,31 @@ async fn post_keyed(
     sent_from: Option<SentFrom>,
     send_key: Option<String>,
 ) -> ApiResult<Sent> {
-    // (One message with a sending key at a time, from its check to its key kept: the same one sent twice at once is
-    // posted once.)
-    let _keyed = match &send_key {
-        Some(_) => Some(SENDING.lock().await),
-        None => None,
+    let again = async |key: &str| -> ApiResult<Option<Sent>> {
+        let Some(message) = sent_with(&state.db, me.id, key).await? else { return Ok(None) };
+        let channel = accessible_channel(&state.db, message.channel_id, me).await?;
+        Ok(Some(Sent { message, channel, again: true }))
     };
     if let Some(key) = &send_key
-        && let Some(message) = sent_with(&state.db, me.id, key).await?
+        && let Some(sent) = again(key).await?
     {
-        let channel = accessible_channel(&state.db, message.channel_id, me).await?;
-        return Ok(Sent { message, channel, again: true });
+        return Ok(sent);
     }
-    let (message, channel) = post_as_from(state, id, me, form, sent_from).await?;
-    if let Some(key) = send_key {
-        let kept = state
-            .db
-            .conn()
-            .await
-            .execute("UPDATE messages SET send_key = ?1 WHERE id = ?2", (key.as_str(), message.id))
-            .await;
-        if let Err(e) = kept {
-            tracing::error!("Could not keep message {}'s sending key: {e}", message.id);
-        }
+    // The key is written with the message, in one statement, which the database holds unique per author: the same
+    // message sent twice at once is posted once, and the other finds it (a restart can come between nothing).
+    match post_as_from(state, id, me, form, sent_from, send_key.as_deref()).await {
+        Ok((message, channel)) => Ok(Sent { message, channel, again: false }),
+        Err(e) => match &send_key {
+            Some(key) => again(key).await?.ok_or(e),
+            None => Err(e),
+        },
     }
-    Ok(Sent { message, channel, again: false })
 }
 
 /// Posts a message as `me` (a person, or an agent) in the conversation `id`, and tells everyone concerned.
 #[cfg(test)]
 pub async fn post_as(state: &AppState, id: Id, me: &User, form: NewMessage) -> ApiResult<(Message, Channel)> {
-    post_as_from(state, id, me, form, None).await
+    post_as_from(state, id, me, form, None, None).await
 }
 
 /// As `post_as`, sent from the device `sent_from`.
@@ -1081,6 +1072,7 @@ async fn post_as_from(
     me: &User,
     form: NewMessage,
     sent_from: Option<SentFrom>,
+    send_key: Option<&str>,
 ) -> ApiResult<(Message, Channel)> {
     let anchor = match &form.anchor {
         Some(new) => {
@@ -1091,7 +1083,7 @@ async fn post_as_from(
         }
         None => None,
     };
-    post_anchored_from(state, id, me, form, anchor, sent_from, None).await
+    post_anchored_from(state, id, me, form, anchor, sent_from, None, send_key).await
 }
 
 /// A message's attachments (each once, at most 20) and its text (none, if it is only its attachments).
@@ -1139,7 +1131,7 @@ pub async fn post_anchored(
     form: NewMessage,
     anchor: Option<LineAnchor>,
 ) -> ApiResult<(Message, Channel)> {
-    post_anchored_from(state, id, me, form, anchor, None, None).await
+    post_anchored_from(state, id, me, form, anchor, None, None, None).await
 }
 
 /// Posts a message in the conversation `id` in the name of `person`, written by the agent `via.agent_id` at their
@@ -1153,11 +1145,12 @@ pub async fn post_via(state: &AppState, id: Id, person: &User, form: NewMessage,
     if !form.attachments.is_empty() || form.anchor.is_some() {
         return Err(ApiError::BadRequest("A message in someone's name holds only words.".into()));
     }
-    post_anchored_from(state, id, person, form, None, None, Some(via)).await
+    post_anchored_from(state, id, person, form, None, None, Some(via), None).await
 }
 
 /// As `post_anchored`, sent from the device `sent_from` (kept with the message), or written in `me`'s name by an
 /// agent (`via`).
+#[allow(clippy::too_many_arguments)]
 async fn post_anchored_from(
     state: &AppState,
     id: Id,
@@ -1166,6 +1159,7 @@ async fn post_anchored_from(
     anchor: Option<LineAnchor>,
     sent_from: Option<SentFrom>,
     via: Option<Via>,
+    send_key: Option<&str>,
 ) -> ApiResult<(Message, Channel)> {
     let (attachments, body) = clean_form(&form)?;
     let elsewhere = || ApiError::BadRequest("A line is commented on in its pull request's thread.".into());
@@ -1207,9 +1201,9 @@ async fn post_anchored_from(
             via.map_or((None, None, None), |v| (Some(v.agent_id), v.asked_in, v.asked_thread));
         conn.execute(
             "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, sent_from, via_agent,
-                                   via_asked_in, via_asked_thread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            (id, me.id, thread_root, body.as_str(), now(), sent_from, via_agent, asked_in, asked_thread),
+                                   via_asked_in, via_asked_thread, send_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            (id, me.id, thread_root, body.as_str(), now(), sent_from, via_agent, asked_in, asked_thread, send_key),
         )
         .await?;
         conn.last_insert_rowid()
@@ -2081,6 +2075,16 @@ mod tests {
         assert!(!other.again && other.message.id != first.message.id);
         let bos = post_keyed(&state, channel.id, bo, form("Yes."), None, Some("k-1".into())).await.unwrap();
         assert!(!bos.again && bos.message.id != first.message.id);
+        // Sent twice at once (a retry crossing the first), it is posted once, and both get it.
+        let (one, two) = tokio::join!(
+            post_keyed(&state, channel.id, ada, form("Now?"), None, Some("k-3".into())),
+            post_keyed(&state, channel.id, ada, form("Now?"), None, Some("k-3".into())),
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(one.message.id, two.message.id);
+        assert!(one.again != two.again, "one posted it, the other found it");
+        let kept = message_by_id(&state.db, one.message.id).await.unwrap().unwrap();
+        assert_eq!(kept.body, "Now?");
         // Without a key, every send is a message.
         let plain = post_keyed(&state, channel.id, ada, form("Lunch?"), None, None).await.unwrap();
         assert!(!plain.again);
@@ -2096,7 +2100,7 @@ mod tests {
         let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
         let form = |body: &str| NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
         let phone = SentFrom { kind: polybius_protocol::Device::Phone, name: "iPhone".into() };
-        let (sent, _) = post_as_from(&state, channel.id, ada, form("From my phone."), Some(phone.clone())).await.unwrap();
+        let (sent, _) = post_as_from(&state, channel.id, ada, form("From my phone."), Some(phone.clone()), None).await.unwrap();
         assert_eq!(sent.sent_from.as_ref(), Some(&phone));
         assert_eq!(message_by_id(&state.db, sent.id).await.unwrap().unwrap().sent_from, Some(phone));
         // None known (an agent's, a page that names none).
