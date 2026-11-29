@@ -828,6 +828,7 @@ mod tests {
             recording_shown: None,
             started_at: 0,
             updated_at: 0,
+            revision: 0,
         };
         assert_eq!(told_of(&draft("One\n\nTwo".into()), true), "8 characters, reading:\n> One\n>\n> Two");
         assert_eq!(told_of(&draft("One".into()), false), "3 characters.");

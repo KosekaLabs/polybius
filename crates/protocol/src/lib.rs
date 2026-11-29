@@ -535,6 +535,9 @@ pub struct Draft {
     /// When it began: several drafts in a place show in that order.
     pub started_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Its revision on the server: each change it takes makes a new, higher one (see `DraftUpdate::base`).
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// A draft as its writer's client sends it over the live connection, as it changes (a few times a second at most):
@@ -554,6 +557,14 @@ pub struct DraftUpdate {
     /// The recording under way, for the writer's other devices to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_shown: Option<RecordingShown>,
+    /// The revision of the server's copy this change was made on, as the page last heard it (`Draft::revision`): a page
+    /// that was away while another of its writer's pages wrote, and sends what it held then, is refused and told the
+    /// draft as it is (`Event::DraftStale`). None: a draft begun on this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<u64>,
+    /// The page that writes (a name it draws as it loads): its own changes in a row are never stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 /// A voice message being recorded on one of its writer's devices, as their other devices show it in the same message
@@ -567,6 +578,9 @@ pub struct RecordingShown {
     pub held_ms: Option<i64>,
     #[serde(default)]
     pub live: String,
+    /// The page that records (`DraftUpdate::page`): never shown as recording elsewhere on that page itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 /// What wraps a `DraftUpdate` on the live connection.
@@ -1983,6 +1997,14 @@ pub enum Event {
         thread_root: Option<Id>,
         #[serde(default)]
         posted: Option<Id>,
+    },
+    /// A page's change to its writer's own draft was refused, made on an older copy than the server's (the page was away
+    /// while another device wrote there, or sent it): the draft as it is now (none: it ended), for that page's box to
+    /// show (sent to that page alone).
+    DraftStale {
+        channel_id: Id,
+        thread_root: Option<Id>,
+        draft: Option<Draft>,
     },
     /// A party read a place further (sent to the conversation's members).
     Read(ReadMark),
