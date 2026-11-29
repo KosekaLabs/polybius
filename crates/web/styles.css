@@ -3117,7 +3117,7 @@
 		position: relative;
 		display: inline-block;
 		height: 1.36em;
-		margin: 0 0.14em;
+		margin: 0 var(--chip-gap);
 		padding: 0 0.6em 0 0.18em;
 		overflow: hidden;
 		border-radius: 9999px;
@@ -3155,7 +3155,7 @@
 		gap: 0;
 		max-width: 100%;
 		height: 2.75em;
-		margin: 0.2em 0.1em;
+		margin: 0.2em var(--chip-gap);
 		padding: 0 0.3em;
 		border-radius: 9999px;
 		background-color: var(--hover);
@@ -3412,7 +3412,7 @@
 	a.file-chip[data-image] {
 		max-width: 50%;
 		height: var(--shot, 13em);
-		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
+		margin: calc(var(--msg-em, 1em) * 0.15) var(--chip-gap) calc(var(--msg-em, 1em) * 0.3);
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
@@ -3425,6 +3425,10 @@
 	a.file-chip.lead[data-image],
 	a.file-chip.lead[data-page] {
 		float: left;
+	}
+
+	a.file-chip.lead {
+		margin-left: 0;
 	}
 
 	/* (A message holds its miniatures whole: the next message starts under them.) */
@@ -3459,7 +3463,7 @@
 	   beginning, rendered small on the page's paper, fading out at its foot, its type in a corner. */
 	a.file-chip[data-page] {
 		height: var(--shot, 13em);
-		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
+		margin: calc(var(--msg-em, 1em) * 0.15) var(--chip-gap) calc(var(--msg-em, 1em) * 0.3);
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
@@ -3620,7 +3624,7 @@
 	a.file-chip[data-tile] {
 		width: var(--tile, 6em);
 		height: var(--tile, 6em);
-		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
+		margin: calc(var(--msg-em, 1em) * 0.15) var(--chip-gap) calc(var(--msg-em, 1em) * 0.3);
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
@@ -3679,7 +3683,7 @@
 		max-width: 100%;
 		width: 22em;
 		height: 2.4em;
-		margin: calc((1.625em * 2 / 0.875 - 2.4em) / 2) 0.1em;
+		margin: calc((1.625em * 2 / 0.875 - 2.4em) / 2) var(--chip-gap);
 		padding: 0 0.7em 0 0.3em;
 		border-radius: 9999px;
 		box-shadow: inset 0 0 0 1px rgb(var(--border));

@@ -41,10 +41,10 @@
 // A voice message being recorded (`setRecording`, from idle to recording) shows in the text where the caret was, as a
 // chip of its own, the same element as the voice message it will be: its time running, its bars moving, its transcript's
 // menu showing what is heard so far (`setRecordingTranscript`); deleted as any file (picked, then Delete), it is thrown
-// away (`onDiscard`); the record button stops it (`onRecord`), and the box stays, to write beside it, a space after
-// it. It is no file of the content: while it records, `voiceAt` says where it is (in characters
+// away (`onDiscard`); the record button stops it (`onRecord`), and the box stays, to write beside it (its margin keeps
+// the words apart from it, never a space character). It is no file of the content: while it records, `voiceAt` says where it is (in characters
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
-// which takes its place as it comes (`insertFile`), a space after it unless one follows already (`spaceAfter`).
+// which takes its place as it comes (`insertFile`), the caret after it (`caretAfter`).
 //
 // Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end, or in an empty box, the box
 // asks the host how the message goes on (`onSuggest(text)`); the host answers with the words to add
@@ -4053,14 +4053,13 @@ function mount(host, options) {
 		render(true, focused() ? atEnd() : null)
 	}
 
-	// Where a chip goes in the text: at the caret (after a space, against a word), else at the end.
+	// Where a chip goes in the text: at the caret, else at the end. Never with a space character of its own: the room
+	// between a file and the words beside it is its own margin (prompt.css, `--chip-gap`), nothing to delete or leave
+	// behind once the file is gone.
 	function chipPlace() {
 		const text = model.text
 		if (!remembered) return {offset: text.length, insert: OBJECT}
-		const offset = clamp(remembered.end, 0, text.length)
-		const previous = text[offset - 1]
-		const spaced = offset > 0 && previous !== OBJECT && !/\s/.test(previous)
-		return {offset, insert: spaced ? ` ${OBJECT}` : OBJECT}
+		return {offset: clamp(remembered.end, 0, text.length), insert: OBJECT}
 	}
 
 	function insertFile(description) {
@@ -4086,7 +4085,7 @@ function mount(host, options) {
 			if (previewed && previewed[FILE] === file) showPreview(previewed)
 			refresh()
 			emit()
-			spaceAfter(file)
+			caretAfter(file)
 			if (picked) pickFile(file)
 			return
 		}
@@ -4117,11 +4116,10 @@ function mount(host, options) {
 		refresh()
 	}
 
-	// A space after a voice message just recorded, unless one follows it already (put there as it started recording,
-	// say), so that what is typed next stands apart from it: the caret, if it was against the chip, goes after the
-	// space. A box without focus takes it, on a computer, its caret after the space, to write on at once (the record
-	// key stopped it, from anywhere).
-	function spaceAfter(file) {
+	// The caret after a voice message just recorded, to write on beside it (its margin keeps the words apart from it,
+	// with no space character): a box without focus takes it, on a computer, its caret after the voice message, to
+	// write on at once (the record key stopped it, from anywhere).
+	function caretAfter(file) {
 		const index = model.files.indexOf(file)
 		if (index < 0) return
 		let at = -1
@@ -4131,20 +4129,7 @@ function mount(host, options) {
 			break
 		}
 		if (at < 0) return
-		const wake = !focused() && !disabled && !isTouch() && !lifting
-		const next = model.text[at + 1]
-		if (next === " " || next === "\t" || next === "\u00a0") {
-			if (wake) takeFocusAt(collapsed(at + 2))
-			return
-		}
-		const now = (focused() && !lifting && readSelection()) || remembered
-		const moved = (offset) => (offset > at ? offset + 1 : offset)
-		const range =
-			wake || !now || (now.start === at + 1 && now.end === at + 1)
-				? collapsed(at + 2)
-				: {start: moved(now.start), end: moved(now.end), backward: !!now.backward}
-		edit(at + 1, at + 1, " ", [], "file", range)
-		if (wake) takeFocusAt(range)
+		if (!focused() && !disabled && !isTouch() && !lifting) takeFocusAt(collapsed(at + 1))
 	}
 
 	// The box takes focus, its caret at `range`.
@@ -4177,14 +4162,10 @@ function mount(host, options) {
 		if (composing) adoptScreen()
 		recordingFile = {key: `recording-${Date.now()}`, name: "", recording: true, voice_label: label || "0:00"}
 		const {offset, insert} = chipPlace()
-		// With a space after it (unless one follows already), the caret after that: what is written beside it while it
-		// records stands apart from it, and once it is done, no second space comes (`spaceAfter`).
-		const next = model.text[offset]
-		const spaced = next === " " || next === "\t" || next === "\u00a0"
 		// (It starts picked, the box focused, as a file clicked: Delete throws it away at once. What is typed goes after
 		// it, never over it: `recordingPicked`.)
 		const at = offset + insert.indexOf(OBJECT)
-		edit(offset, offset, spaced ? insert : `${insert} `, [recordingFile], "file", {start: at, end: at + 1, backward: false})
+		edit(offset, offset, insert, [recordingFile], "file", {start: at, end: at + 1, backward: false})
 		// (On a computer, however it started, the record key from anywhere included: picked in a box with focus.)
 		if (!focused() && (lastPointer === "mouse" || !isTouch()) && !disabled) editor.focus({preventScroll: true})
 		// (Picked where its chip is now: what the host did as it changed may have moved it.)

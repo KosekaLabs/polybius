@@ -711,7 +711,8 @@ await test("a recording shows in the text where the caret was, the box staying t
 	assert.equal(b.host.querySelector(".pbx-rec").hidden, true, "no pill of its own among the buttons")
 	assert.ok(b.host.querySelector(".pbx").hasAttribute("data-ready"), "something to send")
 	// What is written is unchanged; where it records is said.
-	assert.deepEqual(plain(b.box.getContent()), {text: "hello  world", files: [], voiceAt: 6})
+	// (No space of its own around it: its margin keeps it apart.)
+	assert.deepEqual(plain(b.box.getContent()), {text: "hello world", files: [], voiceAt: 5})
 	// Its time runs.
 	b.box.setRecording({state: "recording", label: "0:05"})
 	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:05")
@@ -741,7 +742,7 @@ await test("said stopped and recording again in the same moment, the recording s
 	// Long after the 8 s a stopped recording waits, it is still there, recording.
 	await new Promise((done) => setTimeout(done, 8200))
 	assert.ok(b.editor.querySelector(".pbx-rec-chip"), "it went while recording")
-	assert.equal(b.box.getContent().voiceAt, 6)
+	assert.equal(b.box.getContent().voiceAt, 5)
 	b.box.setRecording({state: "recording", label: "0:12"})
 	assert.equal(b.editor.querySelector(".pbx-rec-time").textContent, "0:12")
 	b.box.destroy()
@@ -781,21 +782,21 @@ await test("stopped for real, then recording again later: the new recording is a
 	b.box.destroy()
 })
 
-await test("a voice message just recorded is followed by a space, to write on apart from it", () => {
+await test("a voice message just recorded adds no space character around it (its margin keeps it apart)", () => {
 	const b = mountVoice(linux, "hello", [])
 	b.place(5)
 	b.box.setRecording({state: "recording", label: "0:03"})
 	b.box.setRecording({state: "idle", label: ""})
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
-	assert.equal(b.shown(), "hello @F ")
+	assert.equal(b.shown(), "hello@F")
 	b.box.destroy()
-	// Where a space follows already, none more.
+	// Between two words: the text around it as it was.
 	const c = mountVoice(linux, "hello world", [])
 	c.place(5)
 	c.box.setRecording({state: "recording", label: "0:03"})
 	c.box.setRecording({state: "idle", label: ""})
 	c.box.insertFile({key: "u2", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
-	assert.equal(c.shown(), "hello @F world")
+	assert.equal(c.shown(), "hello@F world")
 	c.box.destroy()
 })
 
@@ -813,7 +814,7 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
 	assert.equal(b.editor.querySelectorAll(".pbx-voice").length, 1)
-	assert.equal(b.shown(), "hello @F world")
+	assert.equal(b.shown(), "hello@F world")
 	assert.equal(b.box.getContent().files[0].key, "u1")
 	assert.equal(b.box.getContent().voiceAt, undefined)
 	// Uploaded: the same chip, now playable.
@@ -826,7 +827,7 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	undo()
 	assert.equal(b.shown(), "hello world")
 	redo()
-	assert.equal(b.shown(), "hello @F world")
+	assert.equal(b.shown(), "hello@F world")
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
 	assert.equal(b.box.getContent().files[0].id, 12)
 	// Another voice message after it goes where the caret is, as files do.
@@ -859,16 +860,16 @@ await test("what is heard of a recording shows in its transcript's menu as it gr
 	b.box.destroy()
 })
 
-await test("a recording stopped in a box without focus gives it focus, the caret after one space", () => {
+await test("a recording stopped in a box without focus gives it focus, the caret after it", () => {
 	const b = mountVoice(linux, "hello", [])
 	b.place(5)
 	b.box.setRecording({state: "recording", label: "0:02"})
-	// (One space before it, as before any file, and one after it.)
-	assert.equal(b.shown(), "hello  ", "a space after it as it records")
+	// (No space character around it, as around any file.)
+	assert.equal(b.shown(), "hello", "no space as it records")
 	b.editor.blur()
 	b.box.setRecording({state: "idle", label: ""})
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 2000, pending: true})
-	assert.equal(b.shown(), "hello @F ", "one space after it, never two")
+	assert.equal(b.shown(), "hello@F", "no space after it")
 	assert.equal(document.activeElement, b.editor, "the box has focus")
 	b.box.destroy()
 })
@@ -877,8 +878,8 @@ await test("a recording thrown away goes with its chip, for good", () => {
 	const b = mountVoice(linux, "hello world", [])
 	b.place(11)
 	b.box.setRecording({state: "recording", label: "0:02"})
-	// (A space before it, and one after it, the caret after that, to write on beside it.)
-	assert.equal(b.shown(), "hello world  ")
+	// (No space character around it: deleting it leaves the text as it was.)
+	assert.equal(b.shown(), "hello world")
 	b.click(b.editor.querySelector(".pbx-rec-chip"))
 	b.editor.dispatch("beforeinput", {inputType: "deleteContentBackward", isComposing: false, getTargetRanges: () => []})
 	b.flush()
@@ -897,10 +898,10 @@ await test("sent while it records: the content says where it was, counted in the
 	const b = mountVoice(linux, "  hi there", [])
 	b.place(4)
 	b.box.setRecording({state: "recording", label: "0:01"})
-	assert.equal(b.shown(), "  hi  there")
+	assert.equal(b.shown(), "  hi there")
 	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
 	const sent = b.named("onSubmit").map(([, content]) => content)
-	assert.deepEqual(plain(sent), [{text: "hi  there", files: [], voiceAt: 3}])
+	assert.deepEqual(plain(sent), [{text: "hi there", files: [], voiceAt: 2}])
 	// Sent, the box empties, its recording with it; nothing comes back once it stops.
 	b.box.clear()
 	b.box.setRecording({state: "idle", label: ""})
@@ -1273,7 +1274,7 @@ await test("a recording stays where it records", () => {
 		document.dispatch("pointermove", {pointerId: 1, clientX: 5, clientY: 0})
 		document.dispatch("pointerup", {pointerId: 1, clientX: 5, clientY: 0})
 		assert.ok(!chip.hasAttribute("data-moving"))
-		assert.equal(plain(b.box.getContent()).voiceAt, 6)
+		assert.equal(plain(b.box.getContent()).voiceAt, 5)
 	} finally {
 		forget()
 		b.box.destroy()

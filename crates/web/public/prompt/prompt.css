@@ -350,7 +350,7 @@
 	position: relative;
 	display: inline-block;
 	height: 1.36em;
-	margin: 0 0.14em;
+	margin: 0 var(--chip-gap, 0.28em);
 	padding: 0 0.6em 0 0.18em;
 	overflow: hidden;
 	border-radius: 9999px;
@@ -472,7 +472,7 @@
 .pbx-chip.pbx-shot {
 	max-width: 50%;
 	height: var(--pbx-shot);
-	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
+	margin: calc(var(--pbx-em) * 0.15) var(--chip-gap, 0.28em) calc(var(--pbx-em) * 0.3);
 	padding: 0;
 	border-radius: 0.7em;
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
@@ -486,6 +486,11 @@
    and the caret after it stands on its first line, to its right. */
 .pbx-chip.pbx-shot.pbx-lead {
 	float: left;
+}
+
+/* (At its line's start, no room on its left: the text's edge is its edge.) */
+.pbx-chip.pbx-lead {
+	margin-left: 0;
 }
 
 .pbx-shot .pbx-chip-face {
@@ -620,7 +625,7 @@
 .pbx-chip.pbx-tile {
 	width: var(--pbx-tile);
 	height: var(--pbx-tile);
-	margin: calc(var(--pbx-em) * 0.15) 0.6em calc(var(--pbx-em) * 0.3) 0;
+	margin: calc(var(--pbx-em) * 0.15) var(--chip-gap, 0.28em) calc(var(--pbx-em) * 0.3);
 	padding: 0;
 	border-radius: 0.7em;
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
@@ -683,7 +688,7 @@
 	width: 22em;
 	max-width: 100%;
 	height: 2.4em;
-	margin: calc((3em / 0.875 - 2.4em) / 2) 0.1em;
+	margin: calc((3em / 0.875 - 2.4em) / 2) var(--chip-gap, 0.28em);
 	padding: 0 0.7em 0 0.3em;
 	background-color: transparent;
 	background-image: none;
