@@ -45,9 +45,14 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
             if busy.is_alive() {
                 busy.set(false);
             }
-            // (The card itself changes when everyone is told.)
-            if let Err(e) = decided {
-                store.fail(e);
+            // (Everyone else's cards change when they are told; this page's at once.)
+            match decided {
+                Ok(request) => crate::waiting::decided(store, &request),
+                Err(e) => {
+                    // (Decided already, or outdated: the cards waiting say what is true now.)
+                    crate::waiting::load(store);
+                    store.fail(e);
+                }
             }
         });
     };
