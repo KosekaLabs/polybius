@@ -29,6 +29,9 @@ window.polybiusPush = {
 	async status() {
 		if (!supported()) return "unsupported"
 		if (Notification.permission === "denied") return "blocked"
+		// (No subscription without the permission: the push service is asked only once it is granted. A WebKit with no
+		// push service behind it, as in the browser test, never answers that question, and holds the whole page meanwhile.)
+		if (Notification.permission !== "granted") return "off"
 		try {
 			const registration = await worker()
 			return (await registration.pushManager.getSubscription()) ? "on" : "off"
