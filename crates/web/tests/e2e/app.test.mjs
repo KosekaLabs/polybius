@@ -25,6 +25,7 @@ import net from "node:net"
 import http from "node:http"
 
 const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
+const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E_ONLY) : null
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
@@ -268,6 +269,9 @@ class Page {
 let stopped = false
 
 async function test(page, name, body) {
+	// (`POLYBIUS_E2E_ONLY`, a regular expression: only the steps whose name it matches, as the speed comparison with
+	// the live version runs them; the others are left out without a word.)
+	if (ONLY && !ONLY.test(name)) return
 	if (stopped) {
 		console.log(`skipped ${name}`)
 		return
@@ -1371,6 +1375,8 @@ async function steps(page) {
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured: ${said}`)
+			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
+			console.log(`  speed: typing=${typing} caret=${caret} scroll=${scroll.ms}`)
 			if (typing <= BUDGET.typing && caret <= BUDGET.caret && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
 			if (attempt === 3) assert.fail(`the app is slow: ${said}`)
 		}
