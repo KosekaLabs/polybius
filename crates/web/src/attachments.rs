@@ -291,7 +291,8 @@ pub fn look_of(attachment: &Attachment) -> Look {
 /// picture's miniature, a video's first frame, a document's page (a PDF's first page, a Markdown document's or a text's
 /// beginning), or a square with the icon of its kind and its type; sound has its own player (`audio_chip_html`). It
 /// opens the file (a picture or a video in a tab of its own, another file downloads, through the address that says
-/// so); its name and size show in its preview, on a hover or a tap (`listen_for_chips`).
+/// so); its name and size show in its preview, on a hover or a tap (`listen_for_chips`). A round glass button in its
+/// top corner downloads it, whatever it is (`download_from`).
 pub fn chip_html(attachment: &Attachment) -> String {
     use crate::markdown::escape;
     let look = look_of(attachment);
@@ -336,8 +337,10 @@ pub fn chip_html(attachment: &Attachment) -> String {
         Look::Tile | Look::Audio => r#" data-tile="""#,
     };
     format!(
-        r#"<a class="file-chip" href="{url}"{target}{download} data-file="{id}" data-name="{name}" data-size="{size}" data-type="{label}" data-icon="{icon}"{shape} aria-label="{name}"><span class="file-chip-face" aria-hidden="true">{face}</span><span class="file-chip-type" data-type="{label}" aria-hidden="true"></span></a>"#,
+        r#"<a class="file-chip" href="{url}"{target}{download} data-file="{id}" data-name="{name}" data-size="{size}" data-type="{label}" data-icon="{icon}"{shape} aria-label="{name}"><span class="file-chip-face" aria-hidden="true">{face}</span><span class="file-chip-type" data-type="{label}" aria-hidden="true"></span><span class="file-chip-download btn-glass" role="button" data-download="{save}" aria-label="{save_label}" title="{save_label}"></span></a>"#,
         id = attachment.id,
+        save = escape(&download_url(attachment)),
+        save_label = escape(&trf("Download {name}", &[("name", &attachment.name)])),
         size = escape(&size_text(attachment.size)),
         label = escape(&label),
         icon = icon_name(attachment),
@@ -721,6 +724,23 @@ fn open_chip(chip: &web_sys::Element) {
 /// The previews of the files' chips in messages and live drafts, for the whole page: a mouse resting on a chip shows
 /// its preview, and a click opens the file; on a touch screen a tap shows the preview (a tap on it opens the file,
 /// elsewhere hides it). One set of listeners for the page's life.
+/// The address a file's download button (`chip_html`) under `target` downloads from, if it is on one.
+fn download_button(target: Option<web_sys::EventTarget>) -> Option<String> {
+    let element = target?.dyn_into::<web_sys::Element>().ok()?;
+    element.closest("[data-download]").ok().flatten()?.get_attribute("data-download")
+}
+
+/// Downloads what `address` serves, as a link with `download` does.
+fn download_from(address: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Some(link) = document.create_element("a").ok().and_then(|a| a.dyn_into::<web_sys::HtmlElement>().ok()) else {
+        return;
+    };
+    let _ = link.set_attribute("href", address);
+    let _ = link.set_attribute("download", "");
+    link.click();
+}
+
 pub fn listen_for_chips() {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
@@ -768,6 +788,13 @@ pub fn listen_for_chips() {
     // (After the conversation's own: a press that held a message, or a tap that closed its actions, comes no further.)
     let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
         if e.default_prevented() {
+            return;
+        }
+        // A file's download button downloads it, and nothing else: no preview, no opening.
+        if let Some(address) = download_button(e.target()) {
+            e.prevent_default();
+            hide_preview();
+            download_from(&address);
             return;
         }
         if in_preview(e.target()) {
