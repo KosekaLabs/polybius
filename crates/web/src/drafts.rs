@@ -580,7 +580,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
     });
     let recording = create_selector(move || current.with(|d| d.as_ref().is_some_and(|d| d.recording)));
     let name = create_selector(move || store.user(user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
-    let picture = avatar(store, user_id, "h-9 w-9 text-xs");
+    let picture = avatar(store, user_id, "h-9 w-9");
     let tag = role_tag_in(store, user_id, store.current.get_untracked());
     view! {
         div(class="draft-live spawn mt-1", aria-live="off") {
@@ -623,7 +623,7 @@ pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: Id) -> Vi
         })
     });
     let name = create_selector(move || store.user(user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
-    let picture = avatar(store, user_id, "h-5 w-5 text-[8px]");
+    let picture = avatar(store, user_id, "h-5 w-5");
     let label = move || crate::i18n::trf("Open the thread {name} is writing in", &[("name", &name.get_clone())]);
     view! {
         button(

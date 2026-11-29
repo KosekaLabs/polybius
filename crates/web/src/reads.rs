@@ -353,7 +353,7 @@ pub fn receipts_view(store: Store, readers: ReadSignal<Vec<ReadMark>>) -> View {
                 .take(FACES)
                 .map(|m| {
                     let user = m.user_id;
-                    let face = avatar(store, user, "h-[var(--read-face)] w-[var(--read-face)] text-[7px]");
+                    let face = avatar(store, user, "h-[var(--read-face)] w-[var(--read-face)]");
                     view! { span(class="receipt-face") { (face) } }
                 })
                 .collect::<Vec<_>>();

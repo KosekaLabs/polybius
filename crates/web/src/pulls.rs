@@ -609,7 +609,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
                 (Verdict::ChangesRequested, true) => trf("{name} asked for changes (an earlier version)", &[("name", &name)]),
             };
             let class = if review.verdict == Verdict::Approved { "review approved" } else { "review changes" };
-            let picture = avatar(store, review.user_id, "h-6 w-6 text-[9px]");
+            let picture = avatar(store, review.user_id, "h-6 w-6");
             view! { span(class=class) { (picture) (text) } }
         })
         .collect::<Vec<_>>();

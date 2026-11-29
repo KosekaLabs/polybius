@@ -948,7 +948,7 @@ function drawAudio(chip, face, type, file) {
 	else delete chip.dataset.audio
 	const ms = typeof file.audio_ms === "number" ? file.audio_ms : Number(chip.dataset.ms) || 0
 	chip.dataset.ms = String(ms)
-	const drawn = `${address}|${ms}|${typeOf(file)}`
+	const drawn = `${address}|${ms}`
 	if (face.dataset.drawn === drawn) return
 	face.dataset.drawn = drawn
 	const play = element("span", "pbx-audio-play")

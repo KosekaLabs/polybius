@@ -458,7 +458,7 @@ fn tile(store: Store, tile: Tile) -> View {
         div(class="call-tile") {
             video(r#ref=node, class=move || if shown.get().1 { mirrored().to_owned() } else { format!("{} off", mirrored()) })
             (move || if shown.get().1 { view! {} } else {
-                view! { div(class="call-face") { (avatar(store, tile.user_id, "h-16 w-16 text-lg")) } }
+                view! { div(class="call-face") { (avatar(store, tile.user_id, "h-16 w-16")) } }
             })
             span(class="call-name") {
                 (move || if shown.get().0 { view! {} } else { icon("microphone-off", "h-3.5 w-3.5") })
@@ -624,7 +624,7 @@ fn rings(store: Store) -> View {
         view! {
             div(class="call-ring glass", role="alertdialog", aria-label=label) {
                 div(class="call-ring-head") {
-                    (avatar(store, caller, "h-11 w-11 text-sm"))
+                    (avatar(store, caller, "h-11 w-11"))
                     div(class="min-w-0 flex-1") {
                         p(class="truncate text-sm font-semibold") { (name) }
                         p(class="truncate text-xs text-muted") { (line) }

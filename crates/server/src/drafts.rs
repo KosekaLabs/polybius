@@ -164,11 +164,6 @@ impl Drafts {
         }
     }
 
-    /// The revision of the draft `key`, if there is one.
-    pub fn revision(&self, key: Key) -> Option<u64> {
-        self.kept.get(&key).map(|kept| kept.revision)
-    }
-
     fn shares(&self, user: Id) -> bool {
         !self.private.contains(&user)
     }

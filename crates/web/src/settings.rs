@@ -203,7 +203,7 @@ fn profile(store: Store) -> View {
         });
     };
     let picture = crate::ui::picture_editor(
-        avatar(store, id, "h-24 w-24 text-3xl"),
+        avatar(store, id, "h-24 w-24"),
         move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Add a picture").to_string() },
         move || has_picture.get(),
         move || uploading.get(),
