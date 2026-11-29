@@ -367,6 +367,9 @@ pub struct Store {
     pub icon_target: Signal<Option<String>>,
     /// The drafts, by conversation and thread, so switching away and back loses nothing.
     pub drafts: Signal<HashMap<DraftKey, Draft>>,
+    /// How many times each place's draft was changed on another device of the person's (`drafts::take_own`): its
+    /// message box shows it as it is there.
+    pub drafts_elsewhere: Signal<HashMap<DraftKey, u64>>,
     /// How the agents' pieces of work under way go, where the person may see them: what each is doing now, since when,
     /// and who asked.
     pub jobs: Signal<Vec<AgentJob>>,
@@ -569,6 +572,7 @@ impl Store {
             review_drafts: create_signal(HashMap::new()),
             resolve_drafts: create_signal(HashMap::new()),
             drafts: create_signal(HashMap::new()),
+            drafts_elsewhere: create_signal(HashMap::new()),
             live_generation: create_signal(0),
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),
@@ -1353,7 +1357,10 @@ impl Store {
                 }
             }),
             Event::Draft(draft) => {
-                if draft.user_id != self.me_id() {
+                // (The person's own, written on another device of theirs: their box here shows it.)
+                if draft.user_id == self.me_id() {
+                    crate::drafts::take_own(*self, &draft);
+                } else {
                     self.shared_drafts.update(|all| {
                         let same = |d: &SharedDraft| {
                             (d.user_id, d.channel_id, d.thread_root) == (draft.user_id, draft.channel_id, draft.thread_root)
@@ -1365,9 +1372,14 @@ impl Store {
                     });
                 }
             }
-            Event::DraftEnded { user_id, channel_id, thread_root, .. } => self.shared_drafts.update(|all| {
-                all.retain(|d| (d.user_id, d.channel_id, d.thread_root) != (user_id, channel_id, thread_root));
-            }),
+            Event::DraftEnded { user_id, channel_id, thread_root, .. } => {
+                if user_id == self.me_id() {
+                    crate::drafts::take_own_ended(*self, (channel_id, thread_root));
+                }
+                self.shared_drafts.update(|all| {
+                    all.retain(|d| (d.user_id, d.channel_id, d.thread_root) != (user_id, channel_id, thread_root));
+                });
+            }
             Event::Read(mark) => {
                 if self.current.get_untracked() == Some(mark.channel_id) {
                     self.reads.update(|known| crate::reads::take(known, mark));

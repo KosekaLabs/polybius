@@ -1297,6 +1297,18 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
+    // What the person wrote in this place on another device shows here as it is there (`drafts::take_own`, which
+    // leaves alone a box the person is writing in).
+    let elsewhere = create_selector(move || store.drafts_elsewhere.with(|all| all.get(&key).copied()));
+    create_effect(move || {
+        if elsewhere.get().is_none() {
+            return;
+        }
+        let Some(prompt) = handle.get_clone() else { return };
+        let draft = store.draft(key);
+        call(&prompt, "setContent", &[to_js(&content_of(&draft))]);
+    });
+
     // Suggestions as one writes, while a head has them on and the person has not turned them off.
     create_effect(move || {
         let on = store.space.with(|s| s.suggestions) && !store.suggestions_off.get();
