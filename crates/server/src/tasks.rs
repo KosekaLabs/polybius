@@ -59,6 +59,12 @@ static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Runs `statements` (each with its parameters) as one: all of them, or none if one fails, so a list's ranks never
 /// keep a gap or a rank twice. Answers how many rows each changed.
 async fn at_once(db: &Db, statements: Vec<(String, Vec<turso::Value>)>) -> ApiResult<Vec<u64>> {
+    // (Run apart, to its end: a request given up halfway never leaves the one connection inside an open transaction.)
+    let db = db.clone();
+    tokio::spawn(async move { at_once_here(&db, statements).await }).await.map_err(|_| ApiError::Internal)?
+}
+
+async fn at_once_here(db: &Db, statements: Vec<(String, Vec<turso::Value>)>) -> ApiResult<Vec<u64>> {
     let conn = db.conn().await;
     conn.execute("BEGIN", ()).await?;
     let mut changed = Vec::with_capacity(statements.len());
@@ -394,6 +400,19 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
     }
     let title = title_of(adding.title)?;
     let text = text_of(adding.text)?;
+    // (The message it was asked in: one its asker sees, or none.)
+    if let Some(message) = adding.message {
+        let found = crate::chat::message_by_id(&state.db, message).await?;
+        let seen = match found {
+            Some(m) => sees_conversation(state, person, m.channel_id).await?,
+            None => false,
+        };
+        if !seen {
+            return Err(ApiError::BadRequest(
+                "The message it was asked in is one its asker sees (`message`), in their conversation.".into(),
+            ));
+        }
+    }
     let id = {
         let _changing = CHANGING.lock().await;
         let length = u32::try_from(open(&state.db, list).await?.len()).unwrap_or(u32::MAX);
@@ -644,6 +663,33 @@ pub async fn set_state(
     Ok(now_is)
 }
 
+/// Whether the message `id` is an agreement to patch `task`: written by a person who may decide on it (whoever asked
+/// for it, a head, or the channel's lead: those who may drop it), themselves (never an agent writing in their name, a
+/// notification or Polybius's own words), after the task was asked and not as its request, in a conversation `person`
+/// sees.
+async fn agreed(state: &AppState, person: &User, list: &List, task: &Task, id: Id) -> ApiResult<bool> {
+    let Some(message) = crate::chat::message_by_id(&state.db, id).await? else { return Ok(false) };
+    if message.via.is_some() || message.push.is_some() || message.by_polybius {
+        return Ok(false);
+    }
+    if Some(message.id) == task.message_id || message.created_at <= task.created_at {
+        return Ok(false);
+    }
+    let Some(author) = crate::auth::user_by_id(&state.db, message.author_id).await? else { return Ok(false) };
+    if author.is_agent || !may_change(&author, task, list) {
+        return Ok(false);
+    }
+    sees_conversation(state, person, message.channel_id).await
+}
+
+/// Whether `person` sees the conversation `channel` (a channel or a direct conversation they are in, or any channel
+/// for a head).
+async fn sees_conversation(state: &AppState, person: &User, channel: Id) -> ApiResult<bool> {
+    let Some(found) = crate::chat::channel_by_id(&state.db, channel).await? else { return Ok(false) };
+    Ok(found.members.contains(&person.id)
+        || (found.kind == ChannelKind::Channel && crate::access::reaches_every_channel(person)))
+}
+
 /// A temporary solution of a task, landed while its final one is still to come (see `patch`).
 pub struct Patching<'a> {
     /// What landed for now: the commits, what it does, what it leaves out.
@@ -681,6 +727,9 @@ pub async fn patch(
     if final_solution.is_empty() {
         return Err(ApiError::BadRequest("Say what the final solution is, still to come (`final`).".into()));
     }
+    if agent.is_some() && task.state == TaskState::Open {
+        return Err(ApiError::Conflict("Start the task first (`start`): a patch is work on it.".into()));
+    }
     if agent.is_some() {
         let Some(at) = patching.agreed_in else {
             return Err(ApiError::BadRequest(
@@ -689,8 +738,7 @@ pub async fn patch(
                     .into(),
             ));
         };
-        let message = crate::chat::message_by_id(&state.db, at).await?;
-        if !message.is_some_and(|m| m.author_id == task.asked_by) {
+        if !agreed(state, person, list, task, at).await? {
             return Err(ApiError::BadRequest(
                 "The agreement is a message of whoever asked for the task (`agreed`): ask them first, in the conversation."
                     .into(),
@@ -706,7 +754,14 @@ pub async fn patch(
             .execute(
                 "UPDATE tasks SET patched_at = ?1, patched_by = ?2, patch = ?3, patch_final = ?4, patch_agreed = ?5,
                  updated_at = ?1 WHERE id = ?6 AND outcome IS NULL",
-                (now(), person.id, landed.as_str(), final_solution.as_str(), patching.agreed_in, task.id),
+                (
+                    now(),
+                    agent.map_or(person.id, |a| a.id),
+                    landed.as_str(),
+                    final_solution.as_str(),
+                    patching.agreed_in,
+                    task.id,
+                ),
             )
             .await?
     };
@@ -1093,8 +1148,21 @@ mod tests {
         let mut by_cy = patch.clone();
         by_cy["agreed"] = json!(2);
         assert!(task(by_cy).await.unwrap_err().contains("ask them first"));
+        // (Nor the request itself, nor an old message of Bo's: a word of Bo's since the task was asked.)
+        let mut the_request = patch.clone();
+        the_request["agreed"] = json!(1);
+        assert!(task(the_request).await.unwrap_err().contains("ask them first"));
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (3, 2, NULL, 'OK for now.', ?1)",
+            [crate::db::now() + 1],
+        )
+        .await
+        .unwrap();
+        let okay = conn.last_insert_rowid();
+        drop(conn);
         let mut agreed = patch;
-        agreed["agreed"] = json!(1);
+        agreed["agreed"] = json!(okay);
         let patched = task(agreed).await.unwrap();
         assert_eq!(patched["task"]["patch"]["final"], "Suggestions as one types.");
         assert_eq!((patched["task"]["state"].as_str(), patched["open_in_list"].as_i64()), (Some("under way"), Some(2)));

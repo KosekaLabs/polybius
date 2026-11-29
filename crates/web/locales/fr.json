@@ -2438,5 +2438,7 @@
 	"Say what landed for now (`note`): the commits, what it does, what it leaves out.": "Dites ce qui est arrivé pour l’instant (`note`) : les commits, ce que cela fait, ce que cela laisse de côté.",
 	"Say what the final solution is, still to come (`final`).": "Dites quelle est la solution finale, encore à venir (`final`).",
 	"The agreement is a message of whoever asked for the task (`agreed`): ask them first, in the conversation.": "L’accord est un message de qui a demandé la tâche (`agreed`) : demandez-le d’abord, dans la conversation.",
-	"This task has left its list already: it is kept as it was.": "Cette tâche a déjà quitté sa liste : elle est gardée telle qu’elle était."
+	"This task has left its list already: it is kept as it was.": "Cette tâche a déjà quitté sa liste : elle est gardée telle qu’elle était.",
+	"Start the task first (`start`): a patch is work on it.": "Commencez d’abord la tâche (`start`) : une solution provisoire est du travail sur elle.",
+	"The message it was asked in is one its asker sees (`message`), in their conversation.": "Le message où elle a été demandée est un message que voit qui l’a demandée (`message`), dans sa conversation."
 }
