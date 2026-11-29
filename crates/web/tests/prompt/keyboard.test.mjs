@@ -1097,6 +1097,13 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 		fakeDocument.body.append(dialog)
 		fakeDocument.elementFromPoint = () => dialog
 		assert.deepEqual(fingerDown(dialog, 200, 700), [false, true, false], "a dialog")
+		// Another message box (the thread's, beside the conversation's) keeps its press: it takes the keyboard over.
+		const otherBox = new FakeElement("div")
+		otherBox.className = "pbx-editor"
+		otherBox.setAttribute?.("contenteditable", "true")
+		fakeDocument.body.append(otherBox)
+		fakeDocument.elementFromPoint = () => otherBox
+		assert.deepEqual(fingerDown(otherBox, 200, 300), [false, false, false], "another message box")
 		// While the keyboard is dragged down, or slides away, the same holds; and once it is gone, nothing is refused.
 		fakeDocument.elementFromPoint = () => settings
 		const bar = panel.childNodes.find((node) => node.className === "pkb-grip")

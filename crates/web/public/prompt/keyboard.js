@@ -1759,7 +1759,9 @@ function onBandDown(event) {
 function onOutsideMouseDown(event) {
 	if (!shown || !event.cancelable || panel?.contains(event.target) || shown.root.contains(event.target)) return
 	const target = event.target
-	if (target?.closest?.(FIELDS) || target?.closest?.(".xterm, label, select")) return
+	// (Another field, another message box (it takes the keyboard over), a terminal, a label, a choice or something
+	// dragged keeps its press: only what would take the focus away for nothing loses it.)
+	if (target?.closest?.(FIELDS) || target?.closest?.('.pbx-editor, .xterm, label, select, [draggable="true"]')) return
 	event.preventDefault()
 }
 
