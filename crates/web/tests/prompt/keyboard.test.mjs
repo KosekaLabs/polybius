@@ -1075,8 +1075,9 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 		fakeDocument.elementFromPoint = () => key
 		assert.deepEqual(fingerDown(conversation, 4, 600), [true, true, true], "beside")
 		assert.deepEqual(fingerDown(conversation, 200, 796), [true, true, true], "under")
-		// Above its top, the page is the page's.
-		assert.deepEqual(fingerDown(conversation, 200, 470), [false, false, false], "above")
+		// Above its top, the page is the page's (its press takes no focus from the box: its `mousedown` is refused, so
+		// the keyboard stays; its click is the page's).
+		assert.deepEqual(fingerDown(conversation, 200, 470), [false, true, false], "above")
 		// The sidebar over the keyboard: its settings' button takes the tap wherever it lies, on the band or the keys
 		// (its press takes no focus from the box: the browser's `mousedown` is refused, its click is not).
 		fakeDocument.elementFromPoint = () => settings
