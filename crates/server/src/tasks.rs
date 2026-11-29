@@ -1,0 +1,838 @@
+//! The tasks: what people ask to be done, kept as ranked lists, one per channel and one for the workspace (what is tied
+//! to no channel). Every request a person makes becomes a task, or several, as soon as it is asked; the agents do them
+//! in their order, the first (rank 1) first. A list's open tasks are ranked from 1 to its length with no gap: a new one
+//! goes last ("stacked", in the order they are asked), unless someone who may set the order places it; only the
+//! workspace's heads may set the order, and a channel's leads in that channel's list (`Act::RankTasks`).
+//!
+//! A task is open, under way (an agent started it) or waiting (on a person, a card, another agent: what it waits for is
+//! said). It leaves its list done (its work landed) or dropped (no longer wanted), and is kept with how it ended. An
+//! agent closes a task as done only once a subagent of its own reviewed the work since the task began (its code read,
+//! every test an agent can run run: the browser tests, the rehearsal): Polybius checks that one ran to its end since
+//! then (`subagents::finished_since`), and the review's findings go into the log with the task's end.
+//!
+//! Who may do what, by Polybius's rules (each workspace's instructions may say more):
+//! - see a list: a channel's, those who may see the channel (its members, the heads); the workspace's, everyone;
+//! - add to a list: a channel's, those who may have it changed (`access::may_change_channel`); the workspace's,
+//!   every person; an agent adds for the person it works for, who is then the one who asked;
+//! - set the order (place a new task, move one, order the list): `Act::RankTasks`;
+//! - edit or drop a task: whoever asked for it, or someone who may set the order;
+//! - start it, say it waits, close it as done: anyone who may add to its list (the agent doing it, for them).
+//!
+//! Every change is told to everyone (`Event::TasksChanged`, naming the list alone), and written in the list's log
+//! (the channel's, or the workspace's), kind `task`: the history of what was asked and done.
+//!
+//! People see the lists in the app (a channel's Tasks, and the workspace's view of every list they may see), where they
+//! add, edit, order (by dragging) and close tasks as these rules let them; the agents use their `task` and `tasks`
+//! tools.
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+};
+use polybius_protocol::{
+    Channel, ChannelKind, Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskState, User,
+    access::{self, Act, Standing},
+    words::words,
+};
+use serde::Deserialize;
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    db::{Db, now},
+    error::{ApiError, ApiResult},
+    logbook::{self, Book, Entry},
+};
+
+/// A title's length at most, in characters.
+pub const TITLE_MAX: usize = 200;
+/// A task's text at most, in characters.
+pub const TEXT_MAX: usize = 16_000;
+/// A word said on a task as it ends (what landed, why it was dropped, what the review found), at most.
+pub const NOTE_MAX: usize = 8_000;
+/// How many closed tasks a list shows at most (the latest).
+pub const CLOSED_SHOWN: usize = 50;
+
+/// Held while a list's ranks change, so two changes at once never leave a gap or a rank twice.
+static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A list of tasks: the workspace's, or a channel's.
+#[derive(Clone, Debug)]
+pub enum List {
+    Workspace,
+    Channel(Channel),
+}
+
+impl List {
+    /// The list's key in the table: the channel's id, 0 for the workspace's.
+    pub fn key(&self) -> Id {
+        match self {
+            List::Workspace => 0,
+            List::Channel(channel) => channel.id,
+        }
+    }
+
+    pub fn channel(&self) -> Option<&Channel> {
+        match self {
+            List::Workspace => None,
+            List::Channel(channel) => Some(channel),
+        }
+    }
+
+    pub fn channel_id(&self) -> Option<Id> {
+        self.channel().map(|c| c.id)
+    }
+
+    /// How the agents' tools name it: `#name`, or `workspace`.
+    pub fn name(&self) -> String {
+        match self {
+            List::Workspace => "workspace".to_owned(),
+            List::Channel(channel) => format!("#{}", channel.name),
+        }
+    }
+
+    fn book(&self) -> Book {
+        match self {
+            List::Workspace => Book::Workspace,
+            List::Channel(channel) => Book::Channel(channel.clone()),
+        }
+    }
+}
+
+/// The list kept under `key` (0: the workspace's), as it is now; a channel that is gone, or no channel's (a direct
+/// conversation has none), is not found.
+pub async fn list_of(db: &Db, key: Id) -> ApiResult<List> {
+    if key == 0 {
+        return Ok(List::Workspace);
+    }
+    let channel = crate::chat::channel_by_id(db, key)
+        .await?
+        .filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none())
+        .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into()))?;
+    Ok(List::Channel(channel))
+}
+
+/// Whether `user` sees `list`.
+pub fn may_see(user: &User, list: &List) -> bool {
+    match list {
+        List::Workspace => true,
+        List::Channel(channel) => channel.members.contains(&user.id) || crate::access::reaches_every_channel(user),
+    }
+}
+
+/// Whether the person `user` may add to `list` (and start, hold and finish its tasks).
+pub fn may_add(user: &User, list: &List) -> bool {
+    !user.is_agent
+        && match list {
+            List::Workspace => true,
+            List::Channel(channel) => crate::access::may_change_channel(user, channel),
+        }
+}
+
+/// Whether the person `user` may set `list`'s order.
+pub fn may_rank(user: &User, list: &List) -> bool {
+    access::may(&Standing::of(user), Act::RankTasks, list.channel())
+}
+
+/// Whether the person `user` may edit or drop `task` of `list`: they asked for it, or they may set the order.
+pub fn may_change(user: &User, task: &Task, list: &List) -> bool {
+    !user.is_agent && (task.asked_by == user.id || may_rank(user, list))
+}
+
+const COLUMNS: &str = "id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id, state, agent_id, \
+                       waiting_on, updated_at, outcome, closed_by, closed_at, note, started_at";
+
+fn state_of(kept: &str) -> TaskState {
+    match kept {
+        "under_way" => TaskState::UnderWay,
+        "waiting" => TaskState::Waiting,
+        _ => TaskState::Open,
+    }
+}
+
+fn kept_state(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Open => "open",
+        TaskState::UnderWay => "under_way",
+        TaskState::Waiting => "waiting",
+    }
+}
+
+fn kept_outcome(outcome: TaskOutcome) -> &'static str {
+    match outcome {
+        TaskOutcome::Done => "done",
+        TaskOutcome::Dropped => "dropped",
+    }
+}
+
+async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> ApiResult<Vec<Task>> {
+    let conn = db.conn().await;
+    let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM tasks WHERE {condition}"), params).await?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let channel: Id = row.get(1)?;
+        let rank: i64 = row.get(2)?;
+        let state: String = row.get(9)?;
+        let outcome: Option<String> = row.get(13)?;
+        found.push(Task {
+            id: row.get(0)?,
+            channel_id: (channel != 0).then_some(channel),
+            rank: u32::try_from(rank).unwrap_or(0),
+            title: row.get(3)?,
+            text: row.get(4)?,
+            asked_by: row.get(5)?,
+            added_by: row.get(6)?,
+            created_at: row.get(7)?,
+            message_id: row.get(8)?,
+            state: state_of(&state),
+            agent_id: row.get(10)?,
+            waiting_on: row.get(11)?,
+            updated_at: row.get(12)?,
+            outcome: outcome.map(|o| if o == "dropped" { TaskOutcome::Dropped } else { TaskOutcome::Done }),
+            closed_by: row.get(14)?,
+            closed_at: row.get(15)?,
+            note: row.get(16)?,
+            started_at: row.get(17)?,
+        });
+    }
+    Ok(found)
+}
+
+/// The task `id`, if there is one.
+pub async fn task(db: &Db, id: Id) -> ApiResult<Option<Task>> {
+    Ok(select(db, "id = ?1", [id]).await?.pop())
+}
+
+/// `list`'s open tasks, in their order.
+pub async fn open(db: &Db, list: &List) -> ApiResult<Vec<Task>> {
+    select(db, "channel_id = ?1 AND outcome IS NULL ORDER BY rank, id", [list.key()]).await
+}
+
+/// `list`'s latest closed tasks (at most `limit`), the latest first.
+pub async fn closed(db: &Db, list: &List, limit: usize) -> ApiResult<Vec<Task>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    select(db, "channel_id = ?1 AND outcome IS NOT NULL ORDER BY closed_at DESC, id DESC LIMIT ?2", (list.key(), limit)).await
+}
+
+/// Every list `user` sees: the workspace's, then each channel's they may see, in the channels' order.
+pub async fn lists_for(db: &Db, user: &User) -> ApiResult<Vec<List>> {
+    let mut lists = vec![List::Workspace];
+    let channels = crate::chat::all_channels(db).await?;
+    let order = crate::order::order(db).await?;
+    let mut seen: Vec<List> = channels.into_iter().map(List::Channel).filter(|l| may_see(user, l)).collect();
+    seen.sort_by_key(|l| order.iter().position(|id| Some(*id) == l.channel_id()).unwrap_or(usize::MAX));
+    lists.extend(seen);
+    Ok(lists)
+}
+
+/// Who did something, as the log says it: a person, or an agent for one.
+pub fn who(person: &User, agent: Option<&User>) -> String {
+    match agent {
+        Some(agent) => format!("{} for {}", agent.display_name, person.display_name),
+        None => person.display_name.clone(),
+    }
+}
+
+/// Tells everyone `list` changed, and writes what happened in its log.
+async fn changed(state: &AppState, list: &List, who: &str, text: String) {
+    state.live.send_all(Event::TasksChanged { channel_id: list.channel_id() });
+    logbook::write(state, &list.book(), Entry::new(logbook::kind::TASK, who, text)).await;
+}
+
+/// One line, trimmed, and short enough.
+fn title_of(given: &str) -> ApiResult<String> {
+    let title = given.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err(ApiError::BadRequest("Say what the task is, in a few words.".into()));
+    }
+    if title.chars().count() > TITLE_MAX {
+        return Err(ApiError::BadRequest(words("A task's title is {max} characters at most: say the rest in its text.").with("max", TITLE_MAX)));
+    }
+    Ok(title)
+}
+
+fn text_of(given: &str) -> ApiResult<String> {
+    let text = given.trim();
+    if text.chars().count() > TEXT_MAX {
+        return Err(ApiError::BadRequest(words("A task's text is {max} characters at most.").with("max", TEXT_MAX)));
+    }
+    Ok(text.to_owned())
+}
+
+fn note_of(given: &str) -> ApiResult<String> {
+    let note = given.trim();
+    if note.chars().count() > NOTE_MAX {
+        return Err(ApiError::BadRequest(words("What is said on a task's end is {max} characters at most.").with("max", NOTE_MAX)));
+    }
+    Ok(note.to_owned())
+}
+
+fn refused_rank() -> ApiError {
+    ApiError::Forbidden("Only the channel's leads and the workspace's heads can change the tasks' order.".into())
+}
+
+/// What a new task is.
+pub struct Adding<'a> {
+    pub list: &'a List,
+    pub title: &'a str,
+    pub text: &'a str,
+    /// Where it goes (1: first); last if none.
+    pub rank: Option<u32>,
+    /// The message it was asked in.
+    pub message: Option<Id>,
+}
+
+/// Adds a task to its list for the person `person` (who asks for it), by `agent` if an agent puts it there for them.
+pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: Adding<'_>) -> ApiResult<Task> {
+    let list = adding.list;
+    if !may_add(person, list) {
+        return Err(match list {
+            List::Channel(_) => {
+                ApiError::Forbidden("Only those who may have this channel changed can add to its tasks.".into())
+            }
+            List::Workspace => ApiError::Forbidden("Only people add tasks.".into()),
+        });
+    }
+    let title = title_of(adding.title)?;
+    let text = text_of(adding.text)?;
+    let id = {
+        let _changing = CHANGING.lock().await;
+        let length = u32::try_from(open(&state.db, list).await?.len()).unwrap_or(u32::MAX);
+        let rank = match adding.rank {
+            Some(rank) if rank != length + 1 && !may_rank(person, list) => return Err(refused_rank()),
+            Some(rank) => rank.clamp(1, length + 1),
+            None => length + 1,
+        };
+        let at = now();
+        let conn = state.db.conn().await;
+        conn.execute(
+            "UPDATE tasks SET rank = rank + 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank >= ?2",
+            (list.key(), i64::from(rank)),
+        )
+        .await?;
+        conn.execute(
+            "INSERT INTO tasks (channel_id, rank, title, text, asked_by, added_by, created_at, message_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
+            (
+                list.key(),
+                i64::from(rank),
+                title.as_str(),
+                text.as_str(),
+                person.id,
+                agent.map_or(person.id, |a| a.id),
+                at,
+                adding.message,
+            ),
+        )
+        .await?;
+        conn.last_insert_rowid()
+    };
+    let task = task(&state.db, id).await?.ok_or(ApiError::Internal)?;
+    let said = format!("Task {} added, at rank {}, asked by {}: {}", task.id, task.rank, person.display_name, task.title);
+    changed(state, list, &who(person, agent), said).await;
+    Ok(task)
+}
+
+/// Moves `task` (open) of `list` to `rank` (1: first; past the end, last), for `person`, who may set the order.
+pub async fn move_to(
+    state: &AppState,
+    person: &User,
+    agent: Option<&User>,
+    list: &List,
+    task: &Task,
+    rank: u32,
+) -> ApiResult<Task> {
+    if !may_rank(person, list) {
+        return Err(refused_rank());
+    }
+    if task.outcome.is_some() {
+        return Err(ApiError::Conflict("This task has left its list already.".into()));
+    }
+    let (from, to) = {
+        let _changing = CHANGING.lock().await;
+        let ids: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
+        let Some(from) = ids.iter().position(|id| *id == task.id) else {
+            return Err(ApiError::Conflict("This task has left its list already.".into()));
+        };
+        let mut order = ids.clone();
+        order.remove(from);
+        let to = usize::try_from(rank.max(1) - 1).unwrap_or(usize::MAX).min(order.len());
+        order.insert(to, task.id);
+        rank_all(&state.db, &order).await?;
+        (from + 1, to + 1)
+    };
+    let moved = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    if from != to {
+        changed(state, list, &who(person, agent), format!("Task {} moved from rank {from} to {to}: {}", moved.id, moved.title))
+            .await;
+    }
+    Ok(moved)
+}
+
+/// Gives the tasks `order` their ranks, 1 to its length, in its order.
+async fn rank_all(db: &Db, order: &[Id]) -> ApiResult<()> {
+    let conn = db.conn().await;
+    let at = now();
+    for (index, id) in order.iter().enumerate() {
+        let rank = i64::try_from(index + 1).unwrap_or(i64::MAX);
+        conn.execute("UPDATE tasks SET rank = ?1, updated_at = ?2 WHERE id = ?3 AND rank <> ?1", (rank, at, *id)).await?;
+    }
+    Ok(())
+}
+
+/// Orders `list`'s open tasks as `ids` says (every one of them, each once), for `person`, who may set the order.
+pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[Id]) -> ApiResult<Vec<Task>> {
+    if !may_rank(person, list) {
+        return Err(refused_rank());
+    }
+    let moved = {
+        let _changing = CHANGING.lock().await;
+        let before: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
+        let mut given = ids.to_vec();
+        given.sort_unstable();
+        given.dedup();
+        let mut there = before.clone();
+        there.sort_unstable();
+        if given != there || ids.len() != before.len() {
+            return Err(ApiError::Conflict("The list changed meanwhile: look at it again, then order it.".into()));
+        }
+        rank_all(&state.db, ids).await?;
+        before != ids
+    };
+    let tasks = open(&state.db, list).await?;
+    if moved {
+        let order = tasks.iter().map(|t| format!("{}. {} (task {})", t.rank, t.title, t.id)).collect::<Vec<_>>().join("\n");
+        changed(state, list, &person.display_name, format!("The tasks ordered anew:\n{order}")).await;
+    }
+    Ok(tasks)
+}
+
+/// Gives `task` a new title or text, for `person`, who asked for it or may set the order.
+pub async fn edit(
+    state: &AppState,
+    person: &User,
+    agent: Option<&User>,
+    list: &List,
+    task: &Task,
+    title: Option<&str>,
+    text: Option<&str>,
+) -> ApiResult<Task> {
+    if !may_change(person, task, list) {
+        return Err(ApiError::Forbidden(
+            "Only whoever asked for this task, the channel's leads and the workspace's heads can change it.".into(),
+        ));
+    }
+    let title = match title {
+        Some(t) => title_of(t)?,
+        None => task.title.clone(),
+    };
+    let text = match text {
+        Some(t) => text_of(t)?,
+        None => task.text.clone(),
+    };
+    if title == task.title && text == task.text {
+        return Ok(task.clone());
+    }
+    state
+        .db
+        .conn()
+        .await
+        .execute("UPDATE tasks SET title = ?1, text = ?2, updated_at = ?3 WHERE id = ?4", (title.as_str(), text.as_str(), now(), task.id))
+        .await?;
+    let edited = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let said = if title == task.title {
+        format!("Task {} edited: {}", task.id, title)
+    } else {
+        format!("Task {} edited: {} (was: {})", task.id, title, task.title)
+    };
+    changed(state, list, &who(person, agent), said).await;
+    Ok(edited)
+}
+
+/// Says where `task` stands: under way (by `agent`), waiting (on `waiting_on`), or open again, for `person`, who may
+/// add to its list.
+pub async fn set_state(
+    state: &AppState,
+    person: &User,
+    agent: Option<&User>,
+    list: &List,
+    task: &Task,
+    to: TaskState,
+    waiting_on: &str,
+) -> ApiResult<Task> {
+    if !may_add(person, list) {
+        return Err(ApiError::Forbidden("Only those who may have this channel changed can work on its tasks.".into()));
+    }
+    if task.outcome.is_some() {
+        return Err(ApiError::Conflict("This task has left its list already.".into()));
+    }
+    let waiting_on = waiting_on.split_whitespace().collect::<Vec<_>>().join(" ");
+    if to == TaskState::Waiting && waiting_on.is_empty() {
+        return Err(ApiError::BadRequest("Say what the task waits for.".into()));
+    }
+    if waiting_on.chars().count() > TITLE_MAX {
+        return Err(ApiError::BadRequest(words("What a task waits for is {max} characters at most.").with("max", TITLE_MAX)));
+    }
+    let waiting_on = if to == TaskState::Waiting { waiting_on } else { String::new() };
+    let working = match to {
+        TaskState::Open => None,
+        _ => agent.map(|a| a.id).or(task.agent_id),
+    };
+    // (Taken up anew: a review before it is closed begins from now.)
+    let started = match to {
+        TaskState::UnderWay if task.state != TaskState::UnderWay => Some(now()),
+        _ => task.started_at,
+    };
+    state
+        .db
+        .conn()
+        .await
+        .execute(
+            "UPDATE tasks SET state = ?1, waiting_on = ?2, agent_id = ?3, started_at = ?4, updated_at = ?5 WHERE id = ?6",
+            (kept_state(to), waiting_on.as_str(), working, started, now(), task.id),
+        )
+        .await?;
+    let now_is = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let said = match to {
+        TaskState::UnderWay => format!("Task {} under way: {}", task.id, task.title),
+        TaskState::Waiting => format!("Task {} waits on {}: {}", task.id, waiting_on, task.title),
+        TaskState::Open => format!("Task {} open again: {}", task.id, task.title),
+    };
+    if task.state != to || task.waiting_on != now_is.waiting_on {
+        changed(state, list, &who(person, agent), said).await;
+    }
+    Ok(now_is)
+}
+
+/// Takes `task` out of its list, done or dropped, with what is said on it (`note`: what landed, why it was dropped;
+/// for an agent closing it as done, `review` too: what its subagent's review found and ran), for `person`. Done: they
+/// may add to its list, and an agent closing it ran a subagent to its end since the task began; dropped: they asked
+/// for it, or may set the order.
+pub async fn close(
+    state: &AppState,
+    person: &User,
+    agent: Option<&User>,
+    list: &List,
+    task: &Task,
+    outcome: TaskOutcome,
+    note: &str,
+    review: Option<&str>,
+) -> ApiResult<Task> {
+    match outcome {
+        TaskOutcome::Done if !may_add(person, list) => {
+            return Err(ApiError::Forbidden("Only those who may have this channel changed can close its tasks.".into()));
+        }
+        TaskOutcome::Dropped if !may_change(person, task, list) => {
+            return Err(ApiError::Forbidden(
+                "Only whoever asked for this task, the channel's leads and the workspace's heads can drop it.".into(),
+            ));
+        }
+        _ => {}
+    }
+    if task.outcome.is_some() {
+        return Err(ApiError::Conflict("This task has left its list already.".into()));
+    }
+    let note = note_of(note)?;
+    let review = review.map(note_of).transpose()?;
+    // An agent's task done: its review ran first.
+    let reviewed = match (outcome, agent) {
+        (TaskOutcome::Done, Some(agent)) => {
+            let Some(finished) = crate::subagents::finished_since(agent.id, task.started_at.unwrap_or(task.created_at)) else {
+                return Err(ApiError::Conflict(
+                    "No subagent of yours has reviewed this task's work since it began: before closing it, run one \
+                     that reviews the work and runs every test an agent can run (the browser tests, the rehearsal), \
+                     fix what it finds, then close it with what it found."
+                        .into(),
+                ));
+            };
+            let Some(review) = review.filter(|r| !r.is_empty()) else {
+                return Err(ApiError::BadRequest("Say what the review found and what it ran (`review`).".into()));
+            };
+            Some((finished, review))
+        }
+        _ => None,
+    };
+    {
+        let _changing = CHANGING.lock().await;
+        // (Its rank as it is now: the list may have moved since it was read.)
+        let current = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+        if current.outcome.is_some() {
+            return Err(ApiError::Conflict("This task has left its list already.".into()));
+        }
+        let conn = state.db.conn().await;
+        let at = now();
+        let rank = i64::from(current.rank);
+        conn.execute(
+            "UPDATE tasks SET outcome = ?1, closed_by = ?2, closed_at = ?3, note = ?4, rank = 0, updated_at = ?3 WHERE id = ?5",
+            (kept_outcome(outcome), person.id, at, note.as_str(), task.id),
+        )
+        .await?;
+        conn.execute(
+            "UPDATE tasks SET rank = rank - 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank > ?2",
+            (list.key(), rank),
+        )
+        .await?;
+    }
+    let closed = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let mut said = match outcome {
+        TaskOutcome::Done => format!("Task {} done: {}", task.id, task.title),
+        TaskOutcome::Dropped => format!("Task {} dropped: {}", task.id, task.title),
+    };
+    if !note.is_empty() {
+        said.push_str(&format!("\n\n{note}"));
+    }
+    if let Some((finished, review)) = reviewed {
+        let ran = if finished.description.is_empty() { String::new() } else { format!(" ({})", finished.description) };
+        said.push_str(&format!("\n\nReviewed by a subagent{ran}: {review}"));
+    }
+    changed(state, list, &who(person, agent), said).await;
+    Ok(closed)
+}
+
+// What the app asks.
+
+#[derive(Debug, Deserialize)]
+pub struct Listing {
+    /// The list: a channel's id, 0 for the workspace's; none for every list one sees.
+    #[serde(default)]
+    pub channel: Option<Id>,
+    /// true: the latest closed ones, rather than the open.
+    #[serde(default)]
+    pub closed: bool,
+}
+
+fn person(me: &User) -> ApiResult<()> {
+    if me.is_agent {
+        return Err(ApiError::Forbidden("Agents use their own tools for tasks.".into()));
+    }
+    Ok(())
+}
+
+/// A list `me` sees, by its key, or not found.
+async fn seen_list(db: &Db, me: &User, key: Id) -> ApiResult<List> {
+    let list = list_of(db, key).await?;
+    if !may_see(me, &list) {
+        return Err(ApiError::NotFound("This channel does not exist.".into()));
+    }
+    Ok(list)
+}
+
+/// `GET /api/tasks`: a list's open tasks in order (or its latest closed ones), or those of every list one sees.
+pub async fn view(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Query(listing): Query<Listing>,
+) -> ApiResult<Json<Vec<Task>>> {
+    person(&me)?;
+    let lists = match listing.channel {
+        Some(key) => vec![seen_list(&state.db, &me, key).await?],
+        None => lists_for(&state.db, &me).await?,
+    };
+    let mut all = Vec::new();
+    for list in &lists {
+        if listing.closed {
+            all.extend(closed(&state.db, list, CLOSED_SHOWN).await?);
+        } else {
+            all.extend(open(&state.db, list).await?);
+        }
+    }
+    Ok(Json(all))
+}
+
+/// `POST /api/tasks`: a person adds a task, which they ask for.
+pub async fn create(State(state): State<AppState>, CurrentUser(me): CurrentUser, Json(form): Json<NewTask>) -> ApiResult<Json<Task>> {
+    person(&me)?;
+    let list = seen_list(&state.db, &me, form.channel_id.unwrap_or(0)).await?;
+    let adding = Adding { list: &list, title: &form.title, text: &form.text, rank: form.rank, message: None };
+    Ok(Json(add(&state, &me, None, adding).await?))
+}
+
+/// `PATCH /api/tasks/{id}`: a person edits a task, moves it, or closes it.
+pub async fn change(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<TaskChange>,
+) -> ApiResult<Json<Task>> {
+    person(&me)?;
+    let found = task(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This task does not exist.".into()))?;
+    let list = seen_list(&state.db, &me, found.channel_id.unwrap_or(0)).await?;
+    let mut now_is = found;
+    if form.title.is_some() || form.text.is_some() {
+        now_is = edit(&state, &me, None, &list, &now_is, form.title.as_deref(), form.text.as_deref()).await?;
+    }
+    if let Some(rank) = form.rank {
+        now_is = move_to(&state, &me, None, &list, &now_is, rank).await?;
+    }
+    if let Some(outcome) = form.close {
+        now_is = close(&state, &me, None, &list, &now_is, outcome, form.note.as_deref().unwrap_or_default(), None).await?;
+    }
+    Ok(Json(now_is))
+}
+
+/// `PUT /api/tasks/order`: a head (or a channel's lead) orders a list's open tasks.
+pub async fn order(State(state): State<AppState>, CurrentUser(me): CurrentUser, Json(form): Json<TaskOrder>) -> ApiResult<Json<Vec<Task>>> {
+    person(&me)?;
+    let list = seen_list(&state.db, &me, form.channel_id.unwrap_or(0)).await?;
+    Ok(Json(reorder(&state, &me, &list, &form.ids).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::{Event, TaskOutcome, TaskState};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::agent_tools::{
+        Calls, call,
+        tests::{caller, workspace},
+    };
+
+    /// Ada heads the workspace; Bo leads #team (Bo, Cy and Claude in it); Cy is a member of #team and #design.
+    async fn team(name: &str) -> (AppState, std::path::PathBuf, Vec<User>, List) {
+        let (state, data, users) = workspace(name).await;
+        state.db.conn().await.execute("UPDATE members SET role = 'lead' WHERE channel_id = 3 AND user_id = 2", ()).await.unwrap();
+        let team = list_of(&state.db, 3).await.unwrap();
+        (state, data, users, team)
+    }
+
+    fn titles(tasks: &[Task]) -> Vec<(u32, &str)> {
+        tasks.iter().map(|t| (t.rank, t.title.as_str())).collect()
+    }
+
+    fn adding<'a>(list: &'a List, title: &'a str, rank: Option<u32>) -> Adding<'a> {
+        Adding { list, title, text: "", rank, message: None }
+    }
+
+    #[tokio::test]
+    async fn tasks_stack_in_order_and_only_heads_and_leads_rank_them() {
+        let (state, data, users, team) = team("tasks-rank").await;
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let mut heard = state.live.listen();
+        // Cy asks twice, Bo once: stacked in the order given.
+        let first = add(&state, cy, None, adding(&team, "  The header,\n  redone ", None)).await.unwrap();
+        assert_eq!((first.rank, first.title.as_str(), first.asked_by), (1, "The header, redone", cy.id));
+        add(&state, cy, None, adding(&team, "The footer", None)).await.unwrap();
+        let third = add(&state, bo, None, adding(&team, "The search", None)).await.unwrap();
+        assert_eq!(titles(&open(&state.db, &team).await.unwrap()), [(1, "The header, redone"), (2, "The footer"), (3, "The search")]);
+        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::TasksChanged { channel_id: Some(3) }));
+        // Cy may not place one, nor move one; asking for the last place is no ranking.
+        let refused = add(&state, cy, None, adding(&team, "First!", Some(1))).await.unwrap_err();
+        assert!(refused.to_string().contains("Only the channel's leads and the workspace's heads"));
+        add(&state, cy, None, adding(&team, "Last", Some(4))).await.unwrap();
+        assert!(move_to(&state, cy, None, &team, &third, 1).await.is_err());
+        // Bo leads #team: moves the search first; Ada, a head, places one second.
+        move_to(&state, bo, None, &team, &third, 1).await.unwrap();
+        add(&state, ada, None, adding(&team, "Urgent", Some(2))).await.unwrap();
+        let now = open(&state.db, &team).await.unwrap();
+        assert_eq!(
+            titles(&now),
+            [(1, "The search"), (2, "Urgent"), (3, "The header, redone"), (4, "The footer"), (5, "Last")]
+        );
+        // Ordered whole, by a lead: every open task, each once.
+        let mut ids: Vec<Id> = now.iter().map(|t| t.id).rev().collect();
+        let ordered = reorder(&state, bo, &team, &ids).await.unwrap();
+        assert_eq!(titles(&ordered)[0], (1, "Last"));
+        assert!(reorder(&state, cy, &team, &ids).await.is_err());
+        ids.pop();
+        assert!(reorder(&state, bo, &team, &ids).await.unwrap_err().to_string().contains("changed meanwhile"));
+        // Bo is no lead of the workspace's list: only a head orders it.
+        let workspace = List::Workspace;
+        let w = add(&state, bo, None, adding(&workspace, "A team lunch", None)).await.unwrap();
+        add(&state, cy, None, adding(&workspace, "New laptops", None)).await.unwrap();
+        assert!(move_to(&state, bo, None, &workspace, &w, 2).await.is_err());
+        move_to(&state, ada, None, &workspace, &w, 2).await.unwrap();
+        assert_eq!(titles(&open(&state.db, &workspace).await.unwrap()), [(1, "New laptops"), (2, "A team lunch")]);
+        // The log says what happened.
+        let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &["task".to_owned()], last: 100 };
+        let logged = crate::logbook::read(&state, &team.book(), &span, |_| true).await;
+        assert!(logged.iter().any(|e| e.text.contains("moved from rank 3 to 1: The search")));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn only_who_may_add_and_only_their_asker_or_a_lead_edits_or_drops() {
+        let (state, data, users, _) = team("tasks-rights").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        let design = list_of(&state.db, 2).await.unwrap();
+        // Bo is not in #design: neither sees nor adds to its list. Ada, a head, does; an agent never adds as itself.
+        assert!(!may_see(bo, &design) && may_see(ada, &design));
+        assert!(add(&state, bo, None, adding(&design, "Colours", None)).await.is_err());
+        assert!(add(&state, claude, None, adding(&design, "Colours", None)).await.is_err());
+        let task = add(&state, cy, None, adding(&design, "Colours", None)).await.unwrap();
+        assert!(add(&state, cy, None, adding(&design, "   ", None)).await.unwrap_err().to_string().contains("Say what the task is"));
+        let long = "x".repeat(TITLE_MAX + 1);
+        assert!(add(&state, cy, None, adding(&design, &long, None)).await.is_err());
+        // Cy asked for it: edits it; so does Ada; a member who did not ask cannot (Bo, not even in it).
+        let edited = edit(&state, cy, None, &design, &task, Some("Colours, darker"), Some("As in the mock-up.")).await.unwrap();
+        assert_eq!((edited.title.as_str(), edited.text.as_str()), ("Colours, darker", "As in the mock-up."));
+        assert!(edit(&state, bo, None, &design, &edited, Some("Mine"), None).await.is_err());
+        // Under way, waiting (on something said), open again.
+        let started = set_state(&state, cy, Some(claude), &design, &edited, TaskState::UnderWay, "").await.unwrap();
+        assert_eq!((started.state, started.agent_id), (TaskState::UnderWay, Some(claude.id)));
+        assert!(set_state(&state, cy, Some(claude), &design, &started, TaskState::Waiting, " ").await.is_err());
+        let held = set_state(&state, cy, Some(claude), &design, &started, TaskState::Waiting, "Cy's mock-up").await.unwrap();
+        assert_eq!((held.state, held.waiting_on.as_str()), (TaskState::Waiting, "Cy's mock-up"));
+        // Dropped by its asker, with why; then it has left the list, and the list closes up.
+        let other = add(&state, cy, None, adding(&design, "Fonts", None)).await.unwrap();
+        let dropped = close(&state, cy, None, &design, &held, TaskOutcome::Dropped, "Not needed after all.", None).await.unwrap();
+        assert_eq!((dropped.outcome, dropped.rank, dropped.closed_by), (Some(TaskOutcome::Dropped), 0, Some(cy.id)));
+        assert_eq!(titles(&open(&state.db, &design).await.unwrap()), [(1, "Fonts")]);
+        assert!(close(&state, cy, None, &design, &dropped, TaskOutcome::Done, "", None).await.is_err());
+        assert_eq!(closed(&state.db, &design, 10).await.unwrap()[0].note, "Not needed after all.");
+        let _ = other;
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_agent_closes_a_task_as_done_only_after_a_subagent_reviewed_it() {
+        let (state, data, users, team) = team("tasks-review").await;
+        let calls = Calls::default();
+        // Claude works for Bo.
+        let task = async |arguments: Value| call(&state, &caller(&users, 1), &calls, "task", &arguments).await;
+        let tasks = async |arguments: Value| call(&state, &caller(&users, 1), &calls, "tasks", &arguments).await;
+        let added = task(json!({ "action": "add", "list": "#team", "title": "The search", "text": "In the header.", "message": 2 }))
+            .await
+            .unwrap();
+        assert_eq!(added["task"]["asked_by"], "@bo");
+        assert_eq!(added["task"]["added_by"], "@claude");
+        assert_eq!(added["first"]["title"], "The search");
+        let id = added["task"]["task"].as_i64().unwrap();
+        // Bo leads #team, so a rank may be given for Bo; to a list of a direct conversation, none.
+        task(json!({ "action": "add", "list": "#team", "title": "Before all", "rank": 1 })).await.unwrap();
+        assert!(task(json!({ "action": "add", "list": "@cy", "title": "X" })).await.unwrap_err().contains("A list of tasks"));
+        let listed = tasks(json!({ "list": "#team" })).await.unwrap();
+        assert_eq!(listed["lists"][0]["may_rank"], true);
+        let shown: Vec<&str> =
+            listed["lists"][0]["tasks"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
+        assert_eq!(shown, ["Before all", "The search"]);
+        task(json!({ "action": "start", "task": id })).await.unwrap();
+        // Done needs a note, then a subagent's review since it began, then what the review found.
+        let done = json!({ "action": "done", "task": id, "note": "In 1a2b3c4.", "review": "All tests pass." });
+        assert!(task(json!({ "action": "done", "task": id })).await.unwrap_err().contains("Say what landed"));
+        assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
+        // (A review from before the task began does not count.)
+        crate::subagents::finished_now(users[3].id, 0, "an old review");
+        assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
+        crate::subagents::finished_now(users[3].id, crate::db::now(), "review the search");
+        assert!(task(json!({ "action": "done", "task": id, "note": "In 1a2b3c4." })).await.unwrap_err().contains("`review`"));
+        let closed = task(done).await.unwrap();
+        assert_eq!(closed["task"]["outcome"], "done");
+        assert_eq!(closed["open_in_list"], 1);
+        let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &["task".to_owned()], last: 100 };
+        let logged = crate::logbook::read(&state, &team.book(), &span, |_| true).await;
+        assert!(logged.iter().any(|e| e.text.contains("Reviewed by a subagent (review the search): All tests pass.")));
+        assert!(logged.iter().any(|e| e.who == "Claude for Bo"));
+        let latest = tasks(json!({ "list": "#team", "closed": true })).await.unwrap();
+        assert_eq!(latest["lists"][0]["tasks"][0]["note"], "In 1a2b3c4.");
+        // One task, whole; one Bo cannot see is refused.
+        assert_eq!(tasks(json!({ "task": id })).await.unwrap()["task"]["text"], "In the header.");
+        let design = add(&state, &users[2], None, adding(&list_of(&state.db, 2).await.unwrap(), "Colours", None)).await.unwrap();
+        assert!(tasks(json!({ "task": design.id })).await.unwrap_err().contains("cannot see"));
+        assert!(task(json!({ "action": "fly", "task": id })).await.unwrap_err().contains("There is no action fly"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

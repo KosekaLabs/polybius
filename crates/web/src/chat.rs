@@ -94,8 +94,8 @@ pub(crate) fn held_press() -> bool {
 /// The event the lists one drags to reorder send once an entry is dropped in a new place (`public/ui/reorder.js`).
 const REORDER_EVENT: &str = "polybius-reorder";
 
-/// Takes in the new order of a list an entry was dragged in (the channels, by a head: the only one): one listener for the
-/// page. The order shows at once and goes to the server, which tells everyone.
+/// Takes in the new order of a list an entry was dragged in (the channels, by a head; a list of tasks, by a head or the
+/// channel's lead: see `tasks`): one listener for the page. The order shows at once and goes to the server, which tells everyone.
 pub fn listen_for_reorder(store: Store) {
     let Some(window) = web_sys::window() else { return };
     // (The event comes from outside the app's reactive context: what it calls runs in the app's, `may_untracked` needs one.)
@@ -110,8 +110,10 @@ pub fn listen_for_reorder(store: Store) {
         };
         let ids: Vec<Id> = ids.iter().filter_map(|id| id.as_f64()).map(|id| id as Id).collect();
         scope.run_in(|| {
-            if list.as_deref() == Some("channels") && store.may_untracked(Act::OrderChannels) {
-                store.reorder_channels(ids);
+            match list.as_deref() {
+                Some("channels") if store.may_untracked(Act::OrderChannels) => store.reorder_channels(ids),
+                Some(list) if list.starts_with("tasks:") => crate::tasks::reordered(store, list, ids),
+                _ => {}
             }
         });
     });
@@ -318,6 +320,7 @@ pub fn Sidebar() -> View {
             // The server, in a pill of its own under the workspace's, for whoever has its view (an admin).
             (crate::server::side_pill(store))
             (crate::waiting::side_pill(store))
+            (crate::tasks::side_pill(store))
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {
@@ -1471,6 +1474,7 @@ fn conversation_header(store: Store) -> View {
                                 if has_code {
                                     panes.push((Pane::Folder, "folder-with-files", tr("Repo").to_owned()));
                                 }
+                                panes.push((Pane::Tasks, "checklist-minimalistic", tr("Tasks").to_owned()));
                                 panes.push((Pane::Details, ABOUT_ICON, tr("About").to_owned()));
                                 stage_toggle(store, panes, tr("What shows"))
                             }
@@ -1662,6 +1666,25 @@ pub fn Conversation() -> View {
                     }
                 })
             };
+            // A channel's tasks, made each time they show, in the stage as its details are.
+            let tasks = move || {
+                if pane.get() != Pane::Tasks {
+                    return view! {};
+                }
+                let Some(id) = current.filter(|id| store.channel(*id).is_some_and(|c| c.kind == ChannelKind::Channel)) else {
+                    return view! {};
+                };
+                untrack(|| {
+                    view! {
+                        div(
+                            class="profile-stage tasks-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
+                        ) {
+                            (crate::tasks::channel_pane(store, id))
+                        }
+                    }
+                })
+            };
             let chat = move || {
                 if !chat_made.get() {
                     return view! {};
@@ -1680,6 +1703,7 @@ pub fn Conversation() -> View {
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Chat), "inert"=move || crate::ui::inert(pane.get() != Pane::Chat)) { (chat) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Folder), "inert"=move || crate::ui::inert(pane.get() != Pane::Folder)) { (folder) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Profile), "inert"=move || crate::ui::inert(pane.get() != Pane::Profile)) { (profile) }
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Tasks), "inert"=move || crate::ui::inert(pane.get() != Pane::Tasks)) { (tasks) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Details), "inert"=move || crate::ui::inert(pane.get() != Pane::Details)) { (details) }
             }
         })

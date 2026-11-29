@@ -788,6 +788,33 @@ Expired: nobody answered in time.'
     ALTER TABLE messages ADD COLUMN send_key TEXT;
     CREATE UNIQUE INDEX messages_send_key ON messages(author_id, send_key) WHERE send_key IS NOT NULL;
     ",
+    // The tasks (see `tasks`): what people asked to be done, in ranked lists, a channel's (`channel_id`) or the
+    // workspace's (0). An open task has its rank in its list (1 first, no gap); one done or dropped has rank 0, and says
+    // how it ended (`outcome`), by whom, when, and the word said on it (`note`). `started_at`: when an agent last took
+    // it up (a review before it is closed is one begun since).
+    "
+    CREATE TABLE tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id INTEGER NOT NULL,
+        rank INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        text TEXT NOT NULL DEFAULT '',
+        asked_by INTEGER NOT NULL,
+        added_by INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        message_id INTEGER,
+        state TEXT NOT NULL DEFAULT 'open',
+        agent_id INTEGER,
+        started_at INTEGER,
+        waiting_on TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        outcome TEXT,
+        closed_by INTEGER,
+        closed_at INTEGER,
+        note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX tasks_by_list ON tasks(channel_id, outcome, rank);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

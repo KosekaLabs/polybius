@@ -1538,10 +1538,11 @@ pub(crate) async fn ask_for(
     let unsent = crate::agent_tools::unsent(state, me, asker, place, since).await;
     let unmerged = unmerged::told(state, me, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
+    let tasks = crate::tasks::told(state, me, asker).await;
     let running = crate::bash_gate::still_running(crate::jobs::Seat::new(place, me.id));
     let who = crate::notices::writer(state, asker, message).await;
     let ask = asking(&who, me, notified.then_some(message.id), again, None);
-    [Some(ask), unmerged, unsent, Some(subagents), running].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    [Some(ask), Some(tasks), unmerged, unsent, Some(subagents), running].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 /// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then

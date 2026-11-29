@@ -37,7 +37,7 @@ Only the heads see them and change them, at the end of the agent's profile:
 - **Usage**: its requests over the last 7 days (requests, tokens read, read from the cache, tokens written, by subagents; tokens read each day, uncached and from the cache; where it took the most), and the limits of its Claude account (5 hours, week) as Claude Code reports them.
 - **Rights**:
   - **May update** (shown to those who may grant it): it updates and rolls back Polybius, only when someone with a terminal on the server asks it.
-  - **Subagents at once**: from 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.
+  - **Subagents at once**: from 1, with no upper limit, for all its work together (never below one: each task is reviewed by a subagent before it is closed, see `tasks`). It is told at each turn, and Polybius refuses more; a lower number stops none already running.
   - **Archive files and folders**: gives it a tool that moves a file or a folder of a channel's repository into the server's archive, for the people who may change that channel.
   - **Foreground commands**: the longest one of its shell commands may keep it waiting (10 or 30 seconds; 1, 2, 5 or 10 minutes). Builds, tests, installs, downloads, servers and every wait go to the background by themselves, so it always answers.
   - **Session limit**: how long each of its sessions may run (1, 2, 3, 6, 12 or 24 hours, or Unlimited). Near it, a session at work is told to round things up; at it, to finish, and it is closed 10 minutes later.

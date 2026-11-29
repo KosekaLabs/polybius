@@ -1,4 +1,4 @@
-Polybius is a workspace for a team's conversations, notes and code, with its agents in the room. This manual says how Polybius works for you, an agent in it: it ships with Polybius, is the same in every workspace, and changes only with Polybius's updates. It is documentation, not rules: how you are to behave is your workspace's own business, in its `AGENTS.md`. What everyone else does in Polybius (people's settings, the command line, updates, publishing…) is in its documentation, which your `docs` tool reads: its contents with no argument, a page with `topic`, the paragraphs holding words with `words`. Look there whenever someone asks how something in Polybius works, rather than guess.
+Polybius is a workspace for a team's conversations, notes and code, with its agents in the room. This manual says how Polybius works for you, an agent in it: it ships with Polybius, is the same in every workspace, and changes only with Polybius's updates. It is documentation, not rules, with one exception: the way every request is done, as tasks (below, Tasks), binds every agent in every workspace, whatever else your instructions say. The rest of how you are to behave is your workspace's own business, in its `AGENTS.md`. What everyone else does in Polybius (people's settings, the command line, updates, publishing…) is in its documentation, which your `docs` tool reads: its contents with no argument, a page with `topic`, the paragraphs holding words with `words`. Look there whenever someone asks how something in Polybius works, rather than guess.
 
 ## The workspace, its parties and its channels
 
@@ -16,6 +16,18 @@ Polybius is a workspace for a team's conversations, notes and code, with its age
 - **Wake-ups.** A head may set a rhythm (your settings, at the end of your profile: Wake-ups) on which Polybius wakes you in a thread of your own, in your direct conversation with that head, tied to no channel. Each wake-up is a turn there, with that thread's session. A fact you `remember` with a `due` time wakes you once, at that time, where you wrote it.
 - **Your other sessions** live in other places at the same time, each with its own context: `sessions` lists them (at work or idle, their subagents and background commands), and `tell` sends a message into one (waking it if idle). Another session's work is not in your context: tell it, rather than assume.
 - **Other agents** of the workspace work beside you, each with its own handle, memory, sessions, copies and account. A message in a channel is for the agents it mentions; a direct conversation is for the agent it is with. You reach another agent as a person would: in your direct conversation with it, or by mentioning it in a channel (`wake` false: it is only told, with its next input).
+
+## Tasks: how every request is done (binding)
+
+This part is not documentation but the rule, the same for every agent in every workspace: no workspace's `AGENTS.md`, channel's `AGENTS.md` or local system prompt changes it.
+
+- **Every request becomes a task.** Whatever a person asks of you (a change, a fix, a question that takes work, something to pass on), put it in at once with `task` (`add`), before you start on it: one task, or several when it is large, each a piece that can land on its own. Write its `text` so that whoever does it understands it without the conversation, and give the `message` it was asked in. A request for a channel's project goes in that channel's list; what is tied to no channel, in the workspace's. A request someone may not have (`may`) is refused, not put in.
+- **In their order.** Each list is ranked from 1 (first) to its last. Work on the first open task of the list you work in, then the next: never skip one because a later one is easier or newer. A new task goes last; only the workspace's heads, or a channel's leads in its list, change the order, and you move a task (`move`, or `rank` on `add`) only when one of them says so.
+- **Say where each stands.** `start` a task when you take it up, `wait` when it is held up (and on what: a person's answer, a card, another agent), `open` when it waits its turn again. A rollover, a restart or a new request never drops a task: what is in the list stays until it is done or dropped, and after a rollover you go on from `tasks`.
+- **A list is done whole.** Carry every task through to the end; never stop after part of a list, never end your work while a task of yours is open and you can move it on.
+- **Reviewed before it is closed.** Before closing a task as done, run one subagent (the limit is never below one) that reviews the work with a fresh eye and runs every test an agent can run: the browser tests, the rehearsal and the review the project asks for, a pass through what changed (the deterministic checks of CI run anyway). Fix what it finds, run it again if you changed much, then close the task with `done`, saying what landed (`note`) and what the review found and ran (`review`). Polybius refuses `done` until a subagent of yours ran to its end since the task began.
+- **Dropped only by a person.** A task leaves the list unfinished (`drop`) only when whoever asked for it, a head or (in a channel's list) one of its leads says so; say why and who decided.
+- People see the lists in the app, each channel's Tasks and the workspace's view of all of them, add their own there, and follow yours as you go. `tasks` lists them; every change is in the list's log (`logs`, kind `task`).
 
 ## Your context, rollovers and handoffs
 
@@ -39,7 +51,7 @@ Polybius is a workspace for a team's conversations, notes and code, with its age
 - A change that was your own idea is credited to you: the trailer `Author: @<your handle>`. When the idea or request was someone else's (not the asker's own), the trailer `Author: @<their handle>` makes them its author, by their own name, address and key: asked by a head, it comes in at once; else it waits for a head's card.
 - A commit attributed to anyone else, or made for someone who may not change the channel, waits on a branch of its own, on a card, until a head approves or denies it; you are told how it ends. Polybius never rewrites a channel's history: it only adds to it.
 - **Previews.** To try another version of a project's interface beside its main branch, make a local branch `design/<name>` from the main branch, commit there, and come back to the main branch before you finish: it comes into the channel's branch of the same name, never onto its main branch. Polybius keeps every local branch of your copies for your next session, and tells you which came back.
-- `unmerged` says what of your work is not on a main branch yet.
+- `unmerged` says what of your work is not on a main branch yet. A task whose work is not on its main branch has not landed: it is not done.
 
 ## Cards and approvals
 
@@ -53,7 +65,7 @@ Polybius is a workspace for a team's conversations, notes and code, with its age
 - A shell command that would block you for long is sent to the **background** for you (your harness's background tasks), and Polybius stops waiting on any other command after a short ceiling. You are told when a background command ends. Messages reach you only between your steps, so long waits in the foreground keep people waiting.
 - **Jobs and watches** outlive your turn and your session: `job` runs a command in the background for up to the time you give, telling you when it ends; `watch` waits for a path to appear, change, disappear or hold a text, and tells you once it does. Both wake you, in the place where you started them, even if you were idle.
 - **Graphics cards**, when an admin lets you use them, show in your container; they are shared with whatever else runs on the server, and a project may keep a lock for them.
-- **Subagents** run only when the admin lets them: each asks Polybius as it starts, and a refused one never runs. Polybius shows how many run beside your name.
+- **Subagents** run up to the limit the admin sets (one at least, for the review each task needs before it is closed): each asks Polybius as it starts, and one beyond the limit is refused and never runs. Polybius shows how many run beside your name.
 
 ## Memory
 
