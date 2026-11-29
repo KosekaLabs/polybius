@@ -855,6 +855,8 @@ impl Store {
             Err(e) if e.status == 401 => self.fail(e),
             Err(_) => {}
         }
+        // A card posted or decided while the connection was down is missed no more.
+        crate::waiting::load(self);
         // The work still under way shows again (a long piece of work outlasts many reconnections, on a phone above all).
         if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
             self.jobs.set(jobs);
@@ -1182,6 +1184,17 @@ impl Store {
         }
     }
 
+    /// A request decided: each of its cards shown (the conversation, the thread open) shows it decided.
+    pub fn card_decided(&self, request: &polybius_protocol::PermissionRequest) {
+        for pane in self.panes() {
+            pane.messages.update(|list| {
+                for m in list.iter_mut().filter(|m| m.permission.as_ref().is_some_and(|p| p.id == request.id)) {
+                    m.permission = Some(request.clone());
+                }
+            });
+        }
+    }
+
     /// Updates a message wherever it is shown (the conversation, the thread open), if it is.
     fn refresh(&self, message: &Message) {
         for pane in self.panes() {
@@ -1420,6 +1433,8 @@ impl Store {
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
+            // (Heard above, by `waiting::heard`.)
+            Event::WaitingChanged => {}
             Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),

@@ -1001,6 +1001,7 @@ async fn record(
         None => None,
     };
     state.live.send(crate::chat::audience(channel), Event::MessagePosted { message: message.clone(), root });
+    state.live.send_all(Event::WaitingChanged);
     if card.by_polybius {
         let polybius = User { display_name: "Polybius".to_owned(), ..agent.clone() };
         crate::push::notify(state, channel, &message, &polybius);
@@ -1060,7 +1061,7 @@ async fn recorded(db: &Db, id: Id) -> ApiResult<Option<(String, Option<String>)>
     })
 }
 
-/// Tells everyone who sees one of a request's cards that it changed.
+/// Tells everyone who sees one of a request's cards that it changed, and every person that the cards waiting changed.
 async fn retell(state: &AppState, id: Id) {
     let cards: Vec<Id> = {
         let conn = state.db.conn().await;
@@ -1080,6 +1081,8 @@ async fn retell(state: &AppState, id: Id) {
             tracing::warn!("Could not tell about the agent's request {id}: {e}");
         }
     }
+    // Every "Waiting for you" follows, a head's too, whose cards may be in conversations they are not in.
+    state.live.send_all(Event::WaitingChanged);
 }
 
 /// Gives the messages that are requests' cards their request.
@@ -1834,7 +1837,9 @@ mod tests {
         };
         assert!(waiting_ids(&ada).await.is_empty());
 
-        // Held commits, which only a head decides, in a channel the head is not in: waiting for the head alone.
+        // Held commits, which only a head decides, in a channel the head is not in: waiting for the head alone, and
+        // every person told the cards waiting changed (a head is not told of a channel they are not in otherwise).
+        let mut heard = state.live.listen();
         let held = hold_commits(&state, &place, "claude/authorship-1", "2 commits attributed to Ada", "commits").await.unwrap();
         let shown = waiting_ids(&ada).await;
         assert_eq!(shown.len(), 1, "{shown:?}");
@@ -1843,10 +1848,13 @@ mod tests {
         assert_ne!(card.channel_id, 1, "the copy in the head's own conversation, which the head is in");
         assert!(waiting_ids(&bo).await.is_empty());
         assert!(waiting_ids(&claude).await.is_empty());
+        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::WaitingChanged));
 
-        // Decided, it waits no more.
+        // Decided, it waits no more, and every person is told so.
         assert!(settle(&state.db, held, "denied", Some(&ada)).await.unwrap());
+        retell(&state, held).await;
         assert!(waiting_ids(&ada).await.is_empty());
+        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::WaitingChanged));
         let _ = std::fs::remove_dir_all(&data);
     }
 

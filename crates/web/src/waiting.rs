@@ -3,7 +3,7 @@
 //! wherever and however long ago each was posted, so none is lost far back in a conversation. Each card can be decided
 //! right there, or opened where it was posted. The sidebar shows its pill, with how many wait, only while one does.
 
-use polybius_protocol::{Event, Message};
+use polybius_protocol::{Event, Message, PermissionRequest};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -14,24 +14,39 @@ use crate::{
     ui::icon,
 };
 
-/// Reads again the cards waiting for the person.
+/// Reads again the cards waiting for the person. Several asked close together (cards posted or decided one after the
+/// other): only the latest answer is taken, so an older one arriving last never brings a decided card back.
 pub fn load(store: Store) {
+    thread_local! {
+        static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let asked = ASKED.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
     spawn_local(async move {
-        if let Ok(cards) = api::get::<Vec<Message>>("/api/agent/waiting").await {
+        if let Ok(cards) = api::get::<Vec<Message>>("/api/agent/waiting").await
+            && ASKED.with(std::cell::Cell::get) == asked
+        {
             store.waiting.set(cards);
         }
     });
 }
 
-/// A card posted, or one that changed (decided, by anyone, anywhere): the cards waiting are read again.
+/// A card was posted or decided, wherever it is (`Event::WaitingChanged`, sent to every person): the cards waiting are
+/// read again.
 pub fn heard(store: Store, event: &Event) {
-    let card = match event {
-        Event::MessagePosted { message, .. } | Event::MessageEdited(message) => message.permission.is_some(),
-        _ => false,
-    };
-    if card {
+    if matches!(event, Event::WaitingChanged) {
         load(store);
     }
+}
+
+/// A card decided from this page (in a conversation, or here): it shows decided at once, wherever this page shows
+/// one of its cards, and leaves the cards waiting, whether or not the event telling everyone reaches this page.
+pub fn decided(store: Store, request: &PermissionRequest) {
+    store.waiting.update(|cards| cards.retain(|m| m.permission.as_ref().is_none_or(|p| p.id != request.id)));
+    store.card_decided(request);
+    load(store);
 }
 
 /// Opens the view (cross-faded, unless the sidebar slides away over it on a phone).

@@ -2049,6 +2049,10 @@ pub enum Event {
     },
     /// A terminal on the server opened, or closed or ended (sent to the admins, whose devices read the list again).
     TerminalsChanged,
+    /// A card was posted, or decided (approved, denied, outdated), wherever it is (sent to every person: a head's
+    /// "Waiting for you" holds cards of conversations they are not in, whose own events never reach them): each reads
+    /// the cards waiting for them again.
+    WaitingChanged,
     /// An agent's browser tabs changed: one opened, closed, renamed, shared, or went to another page (sent to those who
     /// may watch them, who read the agent's list again if they show it).
     BrowserTabsChanged {
