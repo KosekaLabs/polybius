@@ -146,6 +146,9 @@ Commands:
   layout                       Says where the workspace's data and the program are kept.
   self-test                    Runs the agents' self-test: an agent's life through the code that runs it, with a
                                stand-in for its harness (no model). Every update runs it on the new version first.
+  rehearse-migration           Starts this version on a copy of the installation's databases, never on the data
+                               itself: it migrates and reads each through, then the copies go. Every update runs
+                               it on the new version first.
   help                         Shows this.
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
@@ -212,6 +215,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     match words.first().map(String::as_str) {
         None | Some("serve") => crate::serve(layout).await,
         Some("restore") => restore(&layout, &words[1..]).await,
+        Some("rehearse-migration") => crate::migration_rehearsal::run(layout.data(), &words[1..]).await,
         Some("link") => link(&words[1..]),
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {

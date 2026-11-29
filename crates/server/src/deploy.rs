@@ -674,6 +674,11 @@ async fn run(
     step(commit, words("Testing the agents"), started_at);
     let tested = self_test(&binary).await?;
     note(&log, &tested);
+    // The new version on a copy of the real data, never the data itself: a version that cannot migrate it, or read it
+    // after, is never installed.
+    step(commit, words("Rehearsing the migration on a copy of the data"), started_at);
+    let rehearsed = rehearse_migration(state, &binary).await?;
+    note(&log, &rehearsed);
     // The interface, used as a person would in a real browser: a version that crashes there is never installed.
     step(commit, words("Trying the interface in a browser"), started_at);
     let tried = try_in_browser(&state.layout, &ready.build, &binary, &site).await?;
@@ -980,6 +985,54 @@ async fn self_test(binary: &Path) -> Result<String, String> {
         return Err(format!("the new version breaks the agents ({problem})"));
     }
     Ok(said)
+}
+
+/// Rehearses the migration on the new binary (`polybius rehearse-migration`, see `migration_rehearsal`), with copies
+/// of the installation's databases made here, each one moment of it (held, its log written into it, while it is
+/// copied), in a private folder beside the database's copies, removed after: what it said, or why it failed.
+async fn rehearse_migration(state: &AppState, binary: &Path) -> Result<String, String> {
+    use crate::migration_rehearsal::{ACCOUNTS, WORKSPACES, copy_database, private_folder};
+    let copies = state.layout.database_copies();
+    let folder = copies.join(format!(".rehearsal-{}", now()));
+    let made = async {
+        private_folder(&copies).and_then(|()| private_folder(&folder)).map_err(|e| e.to_string())?;
+        {
+            let conn = state.accounts.conn().await;
+            let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+            copy_database(&state.layout.accounts(), &folder.join(ACCOUNTS)).map_err(|e| e.to_string())?;
+        }
+        for workspace in state.install.all() {
+            let conn = workspace.db.conn().await;
+            let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+            let to = folder.join(WORKSPACES).join(format!("{}.db", workspace.layout.workspace()));
+            copy_database(&workspace.layout.database(), &to).map_err(|e| e.to_string())?;
+        }
+        Ok::<(), String>(())
+    };
+    let outcome = match made.await {
+        Err(e) => Err(format!("the data could not be copied for the migration's rehearsal ({e})")),
+        Ok(()) => {
+            let mut command = Command::new(binary);
+            command.arg("rehearse-migration").arg("--copies").arg(&folder);
+            command.env_clear().stdin(Stdio::null()).kill_on_drop(true);
+            if let Some(home) = home() {
+                command.env("HOME", home);
+            }
+            match tokio::time::timeout(Duration::from_secs(600), command.output()).await {
+                Err(_) => Err("the migration's rehearsal did not end in 10 minutes".to_owned()),
+                Ok(Err(e)) => Err(format!("the migration's rehearsal did not start ({e})")),
+                Ok(Ok(output)) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
+                Ok(Ok(output)) => {
+                    let problem = String::from_utf8_lossy(&output.stderr);
+                    let problem = problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no word of why").trim();
+                    let problem: String = problem.trim_start_matches("Error: ").chars().take(600).collect();
+                    Err(format!("the new version does not migrate a copy of the data ({problem})"))
+                }
+            }
+        }
+    };
+    let _ = std::fs::remove_dir_all(&folder);
+    outcome
 }
 
 /// Backs the workspace up before the new version migrates its database: a whole backup where backups go, if they go
