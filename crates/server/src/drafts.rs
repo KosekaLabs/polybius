@@ -9,7 +9,8 @@
 //! another person's page, in a live event or through the API. Everyone still sees that someone is writing: typing
 //! comes from here in any case (a change to a draft's words is typing, which stops four seconds after the last one),
 //! and recording and attaching from the client's own signals (see `presence`), never from the draft's text. Sending a
-//! message ends its draft for everyone.
+//! message ends its draft for everyone. Its writer's other pages (another device, another tab) are told it live as
+//! it changes, so their message box shows what this one does.
 //!
 //! A draft belongs to one party in one place. A person's comes from their client; an agent's from its workspace tools
 //! (`agent_tools`), which write it, add files to it and send it.
@@ -107,6 +108,11 @@ fn shown(key: Key, kept: &Kept) -> Draft {
         started_at: kept.started_at,
         updated_at: kept.updated_at,
     }
+}
+
+/// What of a draft its writer's other pages show: its text, its files and whether it records.
+fn same_as(draft: &Draft) -> (String, Vec<Id>, bool) {
+    (draft.body.clone(), ids(&draft.attachments), draft.recording)
 }
 
 fn ended(key: Key, posted: Option<Id>) -> Event {
@@ -358,6 +364,8 @@ impl Drafts {
                 *held = attachment.clone();
             }
             let (audience, draft) = (kept.audience.clone(), shown(key, kept));
+            // (Its writer's pages too: their message box shows the transcript.)
+            told.push((Arc::from([key.0]), Event::Draft(draft.clone())));
             told.extend(self.telling(key.0, &audience, Event::Draft(draft)));
         }
         told
@@ -416,8 +424,18 @@ pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate
     let now = crate::db::now();
     let before = state.live.drafts(|d| d.body(key)).unwrap_or_default();
     let after = update.body.clone();
+    let was = state.live.drafts(|d| d.draft(key)).map(|d| same_as(&d));
     let outcome = state.live.drafts(|d| d.update(me, connection, update, attachments, &audience.members, now));
     tell(state, outcome.told);
+    // The writer's other pages follow it: their message box there shows what this one does.
+    let is = state.live.drafts(|d| d.draft(key));
+    if is.as_ref().map(same_as) != was {
+        let event = match is {
+            Some(draft) => Event::Draft(draft),
+            None => ended(key, None),
+        };
+        state.live.send_except(vec![me], connection, event);
+    }
     // (An agent is told that someone writes to it: in their direct conversation, or a channel's draft that comes to
     // mention it, see `writing`.)
     if outcome.began {
@@ -442,6 +460,8 @@ pub async fn posted(state: &AppState, user: Id, channel_id: Id, thread_roots: &[
     for thread_root in thread_roots.iter().copied().collect::<HashSet<_>>() {
         let told = state.live.drafts(|d| d.end((user, channel_id, thread_root), Some(message)));
         tell(state, told);
+        // (Its writer's other pages empty their box there: it is a message now.)
+        state.live.send(Some(vec![user]), ended((user, channel_id, thread_root), Some(message)));
         typing(state, user, channel_id, thread_root, false, Audience::default()).await;
     }
 }
@@ -654,7 +674,7 @@ mod tests {
         // Its transcript came: the draft holds it, and the agents there are told.
         voice.transcript = Some("Hello there".into());
         let told = drafts.renewed(&voice);
-        assert_eq!(audience(&told), vec![vec![AI]]);
+        assert_eq!(audience(&told), vec![vec![ADA], vec![AI]], "its writer's pages, and the agents");
         let draft = drafts.draft((ADA, HERE, None)).unwrap();
         assert_eq!(draft.attachments[0].transcript.as_deref(), Some("Hello there"));
         // A file no draft holds changes nothing.
@@ -1049,14 +1069,19 @@ mod tests {
         let general = members_of(&state, 1).await;
         let secret = "Between you and the agent";
         take(&state, 1, 1, DraftUpdate { channel_id: 1, body: secret.into(), ..DraftUpdate::default() }, general).await;
-        // Not in any live event a person gets: only the agent's, and only that someone is writing.
+        // Not in any live event another person gets: only the agent's and its writer's own other pages, and only that
+        // someone is writing.
         let events = heard.drain();
         for (who, event) in &events {
             let said = format!("{event:?}");
             if said.contains(secret) {
-                assert_eq!(who.as_deref(), Some(&[4][..]), "{event:?}");
+                assert!(matches!(who.as_deref(), Some([4] | [1])), "{who:?} {event:?}");
             }
         }
+        assert!(
+            events.iter().any(|(who, e)| who.as_deref() == Some(&[1][..]) && matches!(e, Event::Draft(d) if d.body == secret)),
+            "its writer's other pages follow it"
+        );
         assert!(events.iter().any(|(_, e)| matches!(e, Event::Activity { active: true, .. })));
         // Nor through the API: Bo's workspace holds no draft of Ada's.
         let axum::Json(shown) =

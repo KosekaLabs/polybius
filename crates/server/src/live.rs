@@ -56,6 +56,8 @@ enum Payload {
 struct Envelope {
     audience: Option<Arc<[Id]>>,
     connection: Option<u64>,
+    /// A connection it is not for (the page it came from).
+    except: Option<u64>,
     payload: Payload,
 }
 
@@ -85,6 +87,9 @@ impl Reader {
             return None;
         }
         if envelope.connection.is_some() && envelope.connection != self.connection {
+            return None;
+        }
+        if envelope.except.is_some() && envelope.except == self.connection {
             return None;
         }
         match &envelope.payload {
@@ -173,7 +178,7 @@ impl Live {
     pub fn tell(&self, changes: &Changes) {
         for status in &changes.statuses {
             let _ =
-                self.tx.send(Envelope { audience: None, connection: None, payload: Payload::Status(Arc::new(status.clone())) });
+                self.tx.send(Envelope { audience: None, connection: None, except: None, payload: Payload::Status(Arc::new(status.clone())) });
         }
         for (activity, active, audience) in &changes.activities {
             self.send(Some(audience.to_vec()), Event::Activity { activity: *activity, active: *active });
@@ -186,6 +191,7 @@ impl Live {
         let _ = self.tx.send(Envelope {
             audience: audience.map(Into::into),
             connection: None,
+            except: None,
             payload: Payload::Event(Arc::new(event)),
         });
     }
@@ -193,7 +199,18 @@ impl Live {
     /// Sends `event` to one page alone: the one whose live connection is `connection`.
     pub fn send_to(&self, connection: u64, event: Event) {
         let _ =
-            self.tx.send(Envelope { audience: None, connection: Some(connection), payload: Payload::Event(Arc::new(event)) });
+            self.tx.send(Envelope { audience: None, connection: Some(connection), except: None, payload: Payload::Event(Arc::new(event)) });
+    }
+
+    /// Sends `event` to the people in `audience`, on every page of theirs but the one whose live connection is `except`
+    /// (the page it came from).
+    pub fn send_except(&self, audience: Vec<Id>, except: u64, event: Event) {
+        let _ = self.tx.send(Envelope {
+            audience: Some(audience.into()),
+            connection: None,
+            except: Some(except),
+            payload: Payload::Event(Arc::new(event)),
+        });
     }
 
     /// Sends `event` to everyone signed in.

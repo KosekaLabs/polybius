@@ -4,7 +4,8 @@
 //! the person lets them (Settings → Profile); other people never see it, only that the person is writing. What is
 //! written while the connection is down goes once it is back, and the server's copy, read again then, never replaces
 //! it. A change still waiting its turn goes at once when the page is hidden or about to go, and this device keeps a
-//! copy of each draft too (`keep.rs`), in case the server never got the last of it.
+//! copy of each draft too (`keep.rs`), in case the server never got the last of it. What the person writes on another
+//! device comes live, and the box here shows it, unless the person is writing here (`take_own`).
 //!
 //! The agents' drafts show at the bottom of the conversation or thread, as faded bubbles in the order they began, each
 //! with its writer's picture and name, "Writing…", its text as it will read once sent and its files: that is how people
@@ -29,6 +30,8 @@ use crate::{
 
 /// The shortest time between two updates of one draft.
 const PACE_MS: f64 = 250.0;
+/// How long after this device last changed a draft another device's change to it waits rather than replace it.
+const QUIET_MS: f64 = 3_000.0;
 
 /// What is told of a place's draft, and when.
 #[derive(Default)]
@@ -137,6 +140,19 @@ impl Outbox {
     /// Whether this page holds a place's draft (what it holds stays: the server hears it when it connects).
     fn holds(&self, key: DraftKey) -> bool {
         self.0.contains_key(&key)
+    }
+
+    /// Whether this device is writing in a place now: a change waiting its turn, one told in the last `QUIET_MS`, or a
+    /// recording under way. Then what another device writes there does not replace it.
+    fn busy(&self, key: DraftKey, now: f64) -> bool {
+        self.0.get(&key).is_some_and(|p| p.waiting || p.current.recording || now - p.sent_at < QUIET_MS)
+    }
+
+    /// Takes in a place's draft as another device of the person's wrote it: the server knows it already.
+    fn told_elsewhere(&mut self, key: DraftKey, update: DraftUpdate) {
+        let place = self.0.entry(key).or_insert_with(|| Place { current: empty_update(key), ..Place::default() });
+        place.current = update.clone();
+        place.sent = Some(update);
     }
 
     /// Takes in a draft the server kept that this page does not know (written before a reload, or on another device):
@@ -317,6 +333,43 @@ pub fn adopt(store: Store, mine: Vec<SharedDraft>) {
     if start {
         crate::composer::resume(store, uploads);
     }
+}
+
+/// Takes in the person's own draft as another device of theirs wrote it (the server tells it live): this device's box
+/// shows it, unless the person is writing there now, or a file of theirs is still uploading there (then what this
+/// device holds goes, and the other follows).
+pub fn take_own(store: Store, draft: &SharedDraft) {
+    let key = (draft.channel_id, draft.thread_root);
+    let update = update_of(key, draft.body.clone(), &draft.attachments);
+    let taken = Draft { text: draft.body.clone(), files: draft.attachments.iter().cloned().map(DraftFile::Uploaded).collect() };
+    take_elsewhere(store, key, update, taken);
+}
+
+/// The person's own draft in a place ended on another device of theirs (sent from there, or emptied): this device's box
+/// empties too, unless the person is writing there now.
+pub fn take_own_ended(store: Store, key: DraftKey) {
+    take_elsewhere(store, key, empty_update(key), Draft::default());
+}
+
+fn take_elsewhere(store: Store, key: DraftKey, update: DraftUpdate, taken: Draft) {
+    let now = js_sys::Date::now();
+    if OUTBOX.with(|o| o.borrow().busy(key, now)) || store.draft(key).uploads().next().is_some() {
+        return;
+    }
+    // (Already so here: nothing to show.)
+    if store.draft(key) == taken {
+        return;
+    }
+    OUTBOX.with(|o| o.borrow_mut().told_elsewhere(key, update));
+    keep::save_told(key, &taken);
+    store.drafts.update(|all| {
+        if taken.is_empty() {
+            all.remove(&key);
+        } else {
+            all.insert(key, taken);
+        }
+    });
+    store.drafts_elsewhere.update(|all| *all.entry(key).or_default() += 1);
 }
 
 /// Puts back a draft this device kept, for the server to hear when the connection opens.
