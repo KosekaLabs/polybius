@@ -967,72 +967,73 @@ async fn try_in_browser(layout: &Layout, build: &Path, binary: &Path, site: &Pat
 
 /// Runs the new binary's agents' self-test (`polybius self-test`, see `selftest`): what it said, or why it failed.
 async fn self_test(binary: &Path) -> Result<String, String> {
+    run_new(binary, &["self-test".as_ref()], Duration::from_secs(180), "the new version's agents' self-test", "the new version breaks the agents").await
+}
+
+/// Runs the new binary with `args`, with nothing of the server's environment but its home, for `limit` at most: what
+/// it printed, or why it failed (`what` did not run or end; `failed`, with the last line it wrote of why).
+async fn run_new(binary: &Path, args: &[&std::ffi::OsStr], limit: Duration, what: &str, failed: &str) -> Result<String, String> {
     let mut command = Command::new(binary);
-    command.arg("self-test").env_clear().stdin(Stdio::null()).kill_on_drop(true);
+    command.args(args).env_clear().stdin(Stdio::null()).kill_on_drop(true);
     if let Some(home) = home() {
         command.env("HOME", home);
     }
-    let output = match tokio::time::timeout(Duration::from_secs(180), command.output()).await {
+    let output = match tokio::time::timeout(limit, command.output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("the new version's agents' self-test did not run ({e})")),
-        Err(_) => return Err("the new version's agents' self-test did not end in time".into()),
+        Ok(Err(e)) => return Err(format!("{what} did not run ({e})")),
+        Err(_) => return Err(format!("{what} did not end in time")),
     };
     let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !output.status.success() {
         let problem = String::from_utf8_lossy(&output.stderr);
         let problem = problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no word of why").trim();
         let problem: String = problem.trim_start_matches("Error: ").chars().take(600).collect();
-        return Err(format!("the new version breaks the agents ({problem})"));
+        return Err(format!("{failed} ({problem})"));
     }
     Ok(said)
 }
 
 /// Rehearses the migration on the new binary (`polybius rehearse-migration`, see `migration_rehearsal`), with copies
 /// of the installation's databases made here, each one moment of it (held, its log written into it, while it is
-/// copied), in a private folder beside the database's copies, removed after: what it said, or why it failed.
+/// copied), in a private folder beside the database's copies, removed after (and those a stopped server left, before):
+/// what it said, or why it failed.
 async fn rehearse_migration(state: &AppState, binary: &Path) -> Result<String, String> {
-    use crate::migration_rehearsal::{ACCOUNTS, WORKSPACES, copy_database, private_folder};
+    use crate::migration_rehearsal::{ACCOUNTS, PREFIX, WORKSPACES, copy_database, new_folder, remove_old};
     let copies = state.layout.database_copies();
-    let folder = copies.join(format!(".rehearsal-{}", now()));
+    let folder = copies.join(format!("{PREFIX}{}", now()));
     let made = async {
-        private_folder(&copies).and_then(|()| private_folder(&folder)).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&copies).map_err(|e| e.to_string())?;
+        remove_old(&copies);
+        new_folder(&folder).map_err(|e| e.to_string())?;
         {
             let conn = state.accounts.conn().await;
-            let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
-            copy_database(&state.layout.accounts(), &folder.join(ACCOUNTS)).map_err(|e| e.to_string())?;
+            checkpoint(&conn, "the accounts").await;
+            copy_database(&state.layout.accounts(), &folder.join(ACCOUNTS)).await.map_err(|e| e.to_string())?;
         }
         for workspace in state.install.all() {
             let conn = workspace.db.conn().await;
-            let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+            checkpoint(&conn, workspace.layout.workspace()).await;
             let to = folder.join(WORKSPACES).join(format!("{}.db", workspace.layout.workspace()));
-            copy_database(&workspace.layout.database(), &to).map_err(|e| e.to_string())?;
+            copy_database(&workspace.layout.database(), &to).await.map_err(|e| e.to_string())?;
         }
         Ok::<(), String>(())
     };
     let outcome = match made.await {
         Err(e) => Err(format!("the data could not be copied for the migration's rehearsal ({e})")),
         Ok(()) => {
-            let mut command = Command::new(binary);
-            command.arg("rehearse-migration").arg("--copies").arg(&folder);
-            command.env_clear().stdin(Stdio::null()).kill_on_drop(true);
-            if let Some(home) = home() {
-                command.env("HOME", home);
-            }
-            match tokio::time::timeout(Duration::from_secs(600), command.output()).await {
-                Err(_) => Err("the migration's rehearsal did not end in 10 minutes".to_owned()),
-                Ok(Err(e)) => Err(format!("the migration's rehearsal did not start ({e})")),
-                Ok(Ok(output)) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
-                Ok(Ok(output)) => {
-                    let problem = String::from_utf8_lossy(&output.stderr);
-                    let problem = problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no word of why").trim();
-                    let problem: String = problem.trim_start_matches("Error: ").chars().take(600).collect();
-                    Err(format!("the new version does not migrate a copy of the data ({problem})"))
-                }
-            }
+            let args = ["rehearse-migration".as_ref(), "--copies".as_ref(), folder.as_os_str()];
+            run_new(binary, &args, Duration::from_secs(600), "the migration's rehearsal", "the new version does not migrate a copy of the data").await
         }
     };
     let _ = std::fs::remove_dir_all(&folder);
     outcome
+}
+
+/// Writes a database's log into it before it is copied (its log is copied too, if that fails).
+async fn checkpoint(conn: &turso::Connection, which: &str) {
+    if let Err(e) = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+        tracing::warn!("The log of {which}'s database could not be written into it before its copy ({e}): it is copied with it.");
+    }
 }
 
 /// Backs the workspace up before the new version migrates its database: a whole backup where backups go, if they go
@@ -1056,19 +1057,10 @@ async fn back_up(state: &AppState) -> Result<String, String> {
     {
         // Held while it is copied, so the copy is one moment of it.
         let conn = state.db.conn().await;
-        let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
-        let files = [
-            (state.layout.database(), "polybius.db"),
-            (state.layout.database_log(), "polybius.db-wal"),
-            (state.layout.database_index(), "polybius.db-shm"),
-        ];
-        for (from, name) in files {
-            if from.is_file() {
-                tokio::fs::copy(&from, target.join(name))
-                    .await
-                    .map_err(|e| format!("the database could not be copied ({e})"))?;
-            }
-        }
+        checkpoint(&conn, state.layout.workspace()).await;
+        crate::migration_rehearsal::copy_database(&state.layout.database(), &target.join("polybius.db"))
+            .await
+            .map_err(|e| format!("the database could not be copied ({e})"))?;
     }
     let mut kept: Vec<String> = std::fs::read_dir(&copies)
         .into_iter()

@@ -23,7 +23,7 @@ The admins, and the members and agents an admin lets (May update, in the setting
 ## What an update does
 
 1. It fetches the commit followed into its build folder and builds it there (the server and its interface), at the lowest priority.
-2. It tries the new binary, and runs the agents' self-test on it (`polybius self-test`); a version that fails is not installed.
+2. It tries the new binary: the agents' self-test (`polybius self-test`), the migration's rehearsal (`polybius rehearse-migration`: the new version opens copies of the installation's databases, never the databases themselves, migrates them and reads them through) and the whole interface in a real browser. A version that fails any of them is not installed.
 3. It backs the workspace up (where backups go, else a copy of the database in the workspace's folder).
 4. It waits for the agents: no new piece of work starts meanwhile (what is asked waits, and runs once the server is back); the work under way finishes and comes in as usual, for 10 minutes at most. Past those, sessions still at work are told Polybius restarts in 2 minutes, to commit what is done; past those too, they are stopped (their commits come onto the main branch, what they left uncommitted onto a branch of its own), and what they were asked runs again after the restart.
 5. It puts the new binary and interface in place of the running ones (keeping those as `.old`) and restarts into it. Everyone is disconnected for a few seconds; the bar at the app's top asks each page to reload once its client is new.

@@ -2114,7 +2114,7 @@
 	"it is longer than {max} characters": "elle dépasse {max} caractères",
 	"{agent} proposed a new conduct for the agents, but {why}, so it was not put to the heads.": "{agent} a proposé une nouvelle conduite pour les agents, mais {why}, donc elle n’a pas été soumise aux responsables.",
 	"Testing the agents": "Test des agents",
-	"Rehearsing the migration on a copy of the data": "Répétition de la migration sur une copie des données",
+	"Rehearsing the migration on a copy of the data": "Essai de la migration sur une copie des données",
 	"Trying the interface in a browser": "Essai de l'interface dans un navigateur",
 	"Polybius's keyboard, for every field on a phone or a tablet, unless a keyboard is connected. On this device.": "Le clavier de Polybius, pour chaque champ sur un téléphone ou une tablette, sauf si un clavier est connecté. Sur cet appareil.",
 	"Opened {address}": "A ouvert {address}",

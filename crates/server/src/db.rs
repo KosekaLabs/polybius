@@ -845,12 +845,15 @@ impl Db {
         Self::open_at(path, migrations, version - 1).await
     }
 
-    /// Opens a *copy* of a database at `path`, runs the migrations of `migrations` it lacks, then reads every table
-    /// through, as a new version would at its start: the migration's rehearsal (see `migration_rehearsal`). Never
-    /// given the live file: a migration that ran cannot be taken back.
+    /// Opens a *copy* of a database at `path`, runs the migrations of `migrations` it lacks, then reads every row of
+    /// every table: the migration's rehearsal (see `migration_rehearsal`). Never given the live file: a migration that
+    /// ran cannot be taken back. Data newer than these migrations (an update to an older version) fails too.
     pub async fn rehearse(path: &str, migrations: &'static [&'static str]) -> Result<Rehearsed> {
         let db = Self::open_at(path, migrations, 0).await?;
         let before = db.version().await?;
+        if before > migrations.len() {
+            mabe::bail!("The data is newer than this version: it is at version {before}, this version knows {}.", migrations.len());
+        }
         db.migrate(migrations.len()).await?;
         let after = db.version().await?;
         if after != migrations.len() {
@@ -869,10 +872,11 @@ impl Db {
         let mut counted = 0_i64;
         for name in &names {
             let quoted = name.replace('"', "\"\"");
+            // (Every row read, not only counted: a count reads the table's tree, never its rows.)
             let mut rows =
-                conn.query(format!("SELECT COUNT(*) FROM \"{quoted}\""), ()).await.context(format!("Could not read the table {name}."))?;
-            if let Some(row) = rows.next().await.context(format!("Could not read the table {name}."))? {
-                counted += row.get::<i64>(0).context(format!("The table {name} could not be counted."))?;
+                conn.query(format!("SELECT * FROM \"{quoted}\""), ()).await.context(format!("Could not read the table {name}."))?;
+            while rows.next().await.context(format!("Could not read the table {name}."))?.is_some() {
+                counted += 1;
             }
         }
         Ok(Rehearsed { before, after, tables: names.len(), rows: counted })
