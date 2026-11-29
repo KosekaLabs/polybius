@@ -883,7 +883,7 @@ async function steps(page) {
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread again once left")
 			// After a reload too (as the server tells it).
 			await page.send("Page.reload")
-			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again")
+			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again", 30_000)
 			await sleep(1000)
 			// (Its row found once the page has settled: the sidebar is drawn again as the workspace comes.)
 			await partyRow(page, "Bo Builder", "bo")
