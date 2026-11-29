@@ -80,6 +80,9 @@
 	   come in evenly, with no line where it starts. 1 would grow it evenly (`--blur-step` apart). On a curve, the steps
 	   double from `--blur-first`: 0.5, 1, 2 and 4 px, four layers. */
 	--blur-curve: 2;
+	/* And at half that square (Amon, 2026-11-29): at a distance d along the ramp, ½ d² of the full blur, which is full
+	   at √2 ramps (blur.js). */
+	--blur-gain: 0.5;
 	--blur-first: 0.5px;
 	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
 	--echo-ramp: 64px;

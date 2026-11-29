@@ -11,7 +11,7 @@
 //
 // The method, the same everywhere: a
 // field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows from nothing, along its curve
-// (`--blur-curve`, themes.css: as the square of the distance), to the
+// (`--blur-curve` and `--blur-gain`, themes.css: as half the square of the distance), to the
 // full blur (`--blur-radius`) and the tint comes in with it, then, past the ramp, full blur and full tint to the field's
 // far edge: what a bar floats over is always fully blurred, whatever its size, and the ramp says only how far before
 // the bar the blur begins. A field without a ramp of its own is all ramp. Only the ramp's length differs from place to
@@ -87,10 +87,13 @@ function layersFor(reach, ramp, curve, step, cap) {
 }
 
 // A field's ramp: `--blur-ramp` where it has one (a registered length, so read in px), within the field; else the
-// whole field.
-function rampOf(style, reach) {
+// whole field. The blur grows along it as `--blur-gain` times the distance's power `curve` (½ the square: the blur at
+// a distance d, in ramps, is ½ d² of the full one), so it is full a little past `--blur-ramp`: where that reaches 1.
+function rampOf(style, reach, curve) {
 	const ramp = token(style, "--blur-ramp", 0)
-	return ramp > 0 ? Math.min(ramp, reach) : reach
+	const gain = token(style, "--blur-gain", 1)
+	const stretched = (ramp > 0 ? ramp : reach) * (gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(curve, 1)) : 1)
+	return Math.min(stretched, reach)
 }
 
 function setMask(element, gradient) {
@@ -124,8 +127,8 @@ class Ramp {
 		this.reach = reach
 		const style = getComputedStyle(this.field)
 		const cap = token(style, "--blur-radius", 8)
-		const ramp = rampOf(style, reach)
 		const curve = token(style, "--blur-curve", 1)
+		const ramp = rampOf(style, reach, curve)
 		const step = curve > 1 ? token(style, "--blur-first", 0.25) : token(style, "--blur-step", 1.6)
 		const plan = layersFor(reach, ramp, curve, step, cap)
 
