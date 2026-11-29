@@ -289,10 +289,10 @@ pub fn look_of(attachment: &Attachment) -> Look {
 
 /// A file as a chip, the way the message box shows it, standing in the text as a picture in a document does: a
 /// picture's miniature, a video's first frame, a document's page (a PDF's first page, a Markdown document's or a text's
-/// beginning), or a square with the icon of its kind and its type; sound has its own player (`audio_chip_html`). It
-/// opens the file (a picture or a video in a tab of its own, another file downloads, through the address that says
-/// so); its name and size show in its preview, on a hover or a tap (`listen_for_chips`). A round glass button in its
-/// top corner downloads it, whatever it is (`download_from`).
+/// beginning), or a square with the icon of its kind and its type; sound has its own player (`audio_chip_html`). A
+/// click opens a picture or a video in a tab of its own, and shows any other file's preview; its name and size show in
+/// its preview, on a hover or a tap (`listen_for_chips`). Only the round glass button in its top corner downloads it,
+/// whatever it is (`download_from`).
 pub fn chip_html(attachment: &Attachment) -> String {
     use crate::markdown::escape;
     let look = look_of(attachment);
@@ -594,7 +594,9 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     } else if let Some(page) = page {
         // A document's beginning, to read: a Markdown document's rendered, a text's as written.
         let class = if code { "file-page-code" } else { "message-body" };
-        format!(r#"<div class="file-preview-page {class}">{page}</div>"#)
+        let id = read("data-file");
+        let page = read_whole(&id, code).unwrap_or(page);
+        format!(r#"<div class="file-preview-page {class}" data-whole-of="{id}">{page}</div>"#)
     } else {
         format!(
             r#"<div class="file-preview-card"><span class="icon" style="--i:url({})"></span><span class="file-preview-type">{}</span></div>"#,
@@ -603,7 +605,7 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
         )
     };
     element.set_inner_html(&format!(r#"<div class="file-preview-name"><span>{}</span>{size}</div>{shown}"#, read("data-name")));
-    if tapped {
+    if tapped && opens(chip) {
         let _ = element.set_attribute("data-tapped", "");
         let _ = element.set_attribute("aria-label", tr("Open the file"));
     } else {
@@ -699,31 +701,70 @@ fn hide_preview_soon() {
     .forget();
 }
 
-/// Opens a chip's file as a click on it would: a picture in a tab of its own, another file downloaded. On the home
-/// screen, any file opens over the app (on an iPhone, in a sheet with its Done button): a file opened in the app's own
-/// window took its place, with no way back.
+/// Whether a click opens a chip's file: a picture or a video, in a tab of its own. Any other file shows its preview,
+/// and only its download button downloads it (Amon, 2026-11-29).
+fn opens(chip: &web_sys::Element) -> bool {
+    chip.has_attribute("data-image") || chip.has_attribute("data-video")
+}
+
+/// Opens a chip's picture or video in a tab of its own (over the app, on the home screen: on an iPhone, in a sheet
+/// with its Done button).
 fn open_chip(chip: &web_sys::Element) {
     let Some(window) = web_sys::window() else { return };
     let href = chip.get_attribute("href").unwrap_or_default();
-    if href.is_empty() {
+    if href.is_empty() || !opens(chip) {
         return;
     }
-    if chip.has_attribute("data-image") || crate::live::on_home_screen(&window) {
-        let _ = window.open_with_url_and_target_and_features(&href, "_blank", "noopener");
-        return;
+    let _ = window.open_with_url_and_target_and_features(&href, "_blank", "noopener");
+}
+
+/// The most of a document its preview reads through, in bytes: beyond it, the preview shows that much and the
+/// download button has the rest.
+const WHOLE_BYTES: usize = 512 * 1024;
+
+thread_local! {
+    /// The documents read whole for their previews, rendered, by file (none while it is fetched).
+    static WHOLE: RefCell<std::collections::HashMap<String, Option<String>>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// A document's whole text for its preview (`id`, its file; `code`, a text shown as written, else Markdown), if it was
+/// fetched; else it is fetched (once), and put in the preview if it still shows that document. The preview scrolls
+/// through it under the mouse.
+fn read_whole(id: &str, code: bool) -> Option<String> {
+    if let Some(known) = WHOLE.with_borrow(|whole| whole.get(id).cloned()) {
+        return known;
     }
-    let Some(document) = window.document() else { return };
-    let Some(link) = document.create_element("a").ok().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else {
-        return;
-    };
-    let _ = link.set_attribute("href", &href);
-    let _ = link.set_attribute("download", &chip.get_attribute("data-name").unwrap_or_default());
-    link.click();
+    if !cfg!(target_arch = "wasm32") || id.is_empty() {
+        return None;
+    }
+    WHOLE.with_borrow_mut(|whole| whole.insert(id.to_owned(), None));
+    let id = id.to_owned();
+    spawn_local(async move {
+        let Ok(bytes) = api::get_bytes(&format!("/api/files/{id}")).await else {
+            WHOLE.with_borrow_mut(|whole| whole.remove(&id));
+            return;
+        };
+        let mut end = bytes.len().min(WHOLE_BYTES);
+        while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        let text = String::from_utf8_lossy(&bytes[..end]);
+        let html = if code { crate::markdown::escape(&text) } else { crate::markdown::render(&text, &[], None) };
+        WHOLE.with_borrow_mut(|whole| whole.insert(id.clone(), Some(html.clone())));
+        let page = PREVIEW.with_borrow(|(element, _)| element.clone())
+            .and_then(|e| e.query_selector(&format!("[data-whole-of=\"{id}\"]")).ok().flatten());
+        if let Some(page) = page {
+            page.set_inner_html(&html);
+            place_preview();
+        }
+    });
+    None
 }
 
 /// The previews of the files' chips in messages and live drafts, for the whole page: a mouse resting on a chip shows
-/// its preview, and a click opens the file; on a touch screen a tap shows the preview (a tap on it opens the file,
-/// elsewhere hides it). One set of listeners for the page's life.
+/// its preview, which the mouse may go into (a document scrolls there); a click opens a picture or a video, and shows
+/// any other file's preview; on a touch screen a tap shows the preview (a tap on a picture's or a video's opens it,
+/// elsewhere hides it). Only a chip's download button downloads. One set of listeners for the page's life.
 /// The address a file's download button (`chip_html`) under `target` downloads from, if it is on one.
 fn download_button(target: Option<web_sys::EventTarget>) -> Option<String> {
     let element = target?.dyn_into::<web_sys::Element>().ok()?;
@@ -802,7 +843,8 @@ pub fn listen_for_chips() {
             if shown_chip().is_some_and(|chip| chip.has_attribute("data-voice")) {
                 return;
             }
-            if let Some(chip) = shown_chip() {
+            // A picture's or a video's opens it; a document's is read (and scrolled) there, and opens nothing.
+            if let Some(chip) = shown_chip().filter(opens) {
                 e.prevent_default();
                 hide_preview();
                 open_chip(&chip);
@@ -829,12 +871,20 @@ pub fn listen_for_chips() {
             }
             return;
         }
-        // A click with a mouse, or from the keyboard, opens the file as a link does (over the app, on the home screen).
+        // A click with a mouse, or from the keyboard: a picture or a video opens as a link does (over the app, on the
+        // home screen); any other file shows its preview and stays there, never downloaded (its button does that).
         if mouse || e.detail() == 0 {
-            hide_preview();
-            if web_sys::window().is_some_and(|w| crate::live::on_home_screen(&w)) {
+            if opens(&chip) {
+                hide_preview();
+                if web_sys::window().is_some_and(|w| crate::live::on_home_screen(&w)) {
+                    e.prevent_default();
+                    open_chip(&chip);
+                }
+            } else {
                 e.prevent_default();
-                open_chip(&chip);
+                if !is_shown(&chip) {
+                    show_preview(&chip, false);
+                }
             }
             return;
         }
@@ -899,8 +949,9 @@ pub fn listen_for_chips() {
             return;
         }
         PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
+        // (A moment, so that the mouse crosses the gap to the preview, to read and scroll it.)
         if is_shown(&chip) && !into_preview {
-            hide_preview();
+            hide_preview_soon();
         }
     });
     let _ = document.add_event_listener_with_callback("pointerout", on_out.as_ref().unchecked_ref());
