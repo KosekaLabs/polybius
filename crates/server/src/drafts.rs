@@ -346,6 +346,23 @@ impl Drafts {
         self.kept.get(&key).map(|k| ids(&k.attachments))
     }
 
+    /// A file of drafts changed (a voice message's transcript came, or its writer corrected it): every draft holding it
+    /// holds it as it is now, and those who see those drafts are told.
+    pub fn renewed(&mut self, attachment: &Attachment) -> Told {
+        let mut told = Vec::new();
+        let keys: Vec<Key> =
+            self.kept.iter().filter(|(_, k)| k.attachments.iter().any(|a| a.id == attachment.id)).map(|(key, _)| *key).collect();
+        for key in keys {
+            let Some(kept) = self.kept.get_mut(&key) else { continue };
+            for held in kept.attachments.iter_mut().filter(|a| a.id == attachment.id) {
+                *held = attachment.clone();
+            }
+            let (audience, draft) = (kept.audience.clone(), shown(key, kept));
+            told.extend(self.telling(key.0, &audience, Event::Draft(draft)));
+        }
+        told
+    }
+
     /// The files a draft holds now.
     pub fn attachments(&self, key: Key) -> Vec<Attachment> {
         self.kept.get(&key).map(|k| k.attachments.clone()).unwrap_or_default()
@@ -624,6 +641,24 @@ mod tests {
 
     fn audience(told: &Told) -> Vec<Vec<Id>> {
         told.iter().map(|(who, _)| who.to_vec()).collect()
+    }
+
+    #[test]
+    fn a_file_renewed_is_renewed_in_every_draft_holding_it() {
+        let mut drafts = drafts();
+        let mut voice = file(5);
+        voice.kind = AttachmentKind::Voice;
+        let mut body = update("Hi \u{FFFC}");
+        body.attachments = vec![5];
+        drafts.update(ADA, 1, body, vec![voice.clone()], &members(), 1_000);
+        // Its transcript came: the draft holds it, and the agents there are told.
+        voice.transcript = Some("Hello there".into());
+        let told = drafts.renewed(&voice);
+        assert_eq!(audience(&told), vec![vec![AI]]);
+        let draft = drafts.draft((ADA, HERE, None)).unwrap();
+        assert_eq!(draft.attachments[0].transcript.as_deref(), Some("Hello there"));
+        // A file no draft holds changes nothing.
+        assert!(drafts.renewed(&file(9)).is_empty());
     }
 
     #[test]

@@ -861,6 +861,9 @@ pub async fn edit_transcript(
     let transcript: String = form.transcript.trim().chars().take(20_000).collect();
     state.db.conn().await.execute("UPDATE attachments SET transcript = ?1 WHERE id = ?2", (transcript.as_str(), id)).await?;
     let (attachment, _, _) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
+    // (The drafts holding it hold it corrected: on another device of its writer's, the box shows it so.)
+    let told = state.live.drafts(|d| d.renewed(&attachment));
+    crate::drafts::tell(&state, told);
     Ok(Json(attachment))
 }
 
@@ -894,6 +897,13 @@ pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiRe
         .await
         .execute("UPDATE attachments SET transcript = ?1 WHERE id = ?2 AND transcript IS NULL", (transcript, id))
         .await?;
+    // (Not sent yet: the drafts holding it hold its transcript now, so the box shows it on every device.)
+    if message.is_none()
+        && let Some((attachment, _, _)) = attachment_by_id(&state.db, id).await?
+    {
+        let told = state.live.drafts(|d| d.renewed(&attachment));
+        crate::drafts::tell(state, told);
+    }
     if let Some(message_id) = message
         && let Some(message) = crate::chat::message_by_id(&state.db, message_id).await?
         && let Some(channel) = crate::chat::channel_by_id(&state.db, message.channel_id).await?
