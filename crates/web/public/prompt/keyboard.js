@@ -1754,12 +1754,12 @@ function onBandDown(event) {
 // what the keyboard types into, which a browser gives it as its press begins (its `mousedown`); what is typed into
 // takes the focus, and the keyboard types there. (Put away under a control as it was pressed, the page moved as the
 // keyboard went, and the control's own doing was undone: a transcript's menu shown, then closed by that move.)
-const FOCUSING = 'button, a[href], summary, [tabindex]:not([tabindex="-1"]), [role="button"], [role="slider"], [role="menuitem"], [role="tab"]'
-
+// A press anywhere else (a control, a message, the page's background) takes no focus from it either: only another
+// field of text takes the focus, and the keyboard types there.
 function onOutsideMouseDown(event) {
 	if (!shown || !event.cancelable || panel?.contains(event.target) || shown.root.contains(event.target)) return
 	const target = event.target
-	if (!target?.closest?.(FOCUSING) || target.closest(FIELDS) || target.closest(".xterm, label, select")) return
+	if (target?.closest?.(FIELDS) || target?.closest?.(".xterm, label, select")) return
 	event.preventDefault()
 }
 
