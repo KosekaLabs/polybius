@@ -9,7 +9,7 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, Id, Message, ReadMark, access::Act};
+use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, Id, Message, ReadMark, Via, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -20,7 +20,7 @@ use crate::{
     i18n::{plural, tr, trf},
     store::{Dialog, Pane, Screen, Store},
     time,
-    ui::{Segment, avatar, channel_face, icon, ring_frame, segmented},
+    ui::{avatar, channel_face, icon, ring_frame},
 };
 
 /// Messages from the same person within this many milliseconds share one header.
@@ -122,7 +122,16 @@ pub fn listen_for_reorder(store: Store) {
 /// Opens a dialog (a channel's settings, a party's profile) when a finger rests on a sidebar entry (on a touch screen,
 /// where no button shows on hover): the press starts the wait, moving or lifting the finger first ends it, and the
 /// click its release sends is dropped.
-pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::PointerEvent) + Copy {
+/// What a finger resting on a sidebar entry opens in the stage.
+#[derive(Clone, Copy)]
+pub(crate) enum Held {
+    /// A channel's details and settings (`channels::open_details`).
+    Details(Id),
+    /// A party's profile, in one's conversation with them (`parties::open_profile`).
+    Profile(Id),
+}
+
+pub(crate) fn hold_to_open(store: Store, held: Held) -> impl Fn(web_sys::PointerEvent) + Copy {
     thread_local! {
         static WAIT: RefCell<Option<(Timeout, i32, i32)>> = const { RefCell::new(None) };
     }
@@ -131,7 +140,10 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
             // (The timer stays where it is until the finger lifts: it is never dropped while it runs.)
             let timeout = Timeout::new(HOLD_MS, move || {
                 HELD_PRESS.set(true);
-                store.dialog.set(Some(dialog));
+                match held {
+                    Held::Profile(user) => crate::parties::open_profile(store, user),
+                    Held::Details(id) => crate::channels::open_details(store, id),
+                }
             });
             WAIT.with_borrow_mut(|w| *w = Some((timeout, e.client_x(), e.client_y())));
         }
@@ -150,14 +162,14 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
 
 /// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
 /// else its topic; a ring around the picture when something new was posted, and a stop over it while a voice message
-/// from the channel plays. For whoever manages it, a gear on hover at the pill's end opens its settings (a long press
-/// does on a touch screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
+/// from the channel plays. On hover, a button at the pill's end opens what is about it (its people, its instructions,
+/// and its settings for whoever manages it), as a party's entry opens its profile (a long press does on a touch
+/// screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
 /// which also opens its settings when a finger holds it and lifts without moving).
 #[allow(dead_code)] // (The "barre-icones" preview lists the channels in its rail instead.)
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
-    let manages = create_selector(move || store.may_in(Act::EditChannel, id));
-    let held = hold_to_open(store, Dialog::Channel(id));
+    let held = hold_to_open(store, Held::Details(id));
     let line = create_selector(move || {
         let me = store.me_id();
         let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
@@ -182,7 +194,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
     // (The long press of whoever sets the order is the dragging's: see `reorder.js`.)
     let admin = move || store.may_untracked(Act::OrderChannels);
     view! {
-        div(class=move || if manages.get() { "side-entry manageable" } else { "side-entry" }, data-reorder-id=id.to_string()) {
+        div(class="side-entry with-action", data-reorder-id=id.to_string()) {
         (stop_voice)
         button(
             r#type="button",
@@ -190,11 +202,11 @@ fn sidebar_row(store: Store, id: Id) -> View {
             aria-current=move || if store.current.get() == Some(id) && store.screen.get() == Screen::Chat { "page" } else { "false" },
             data-reorder-handle="",
             on:click=move |_| store.open(id),
-            on:pointerdown=move |e: web_sys::PointerEvent| if manages.get_untracked() && !admin() { held(e) },
+            on:pointerdown=move |e: web_sys::PointerEvent| if !admin() { held(e) },
             on:pointermove=held,
             on:pointerup=held,
             on:pointercancel=held,
-            on:contextmenu=move |e: web_sys::MouseEvent| if manages.get_untracked() && HELD_PRESS.get() { e.prevent_default() },
+            on:contextmenu=move |e: web_sys::MouseEvent| if HELD_PRESS.get() { e.prevent_default() },
         ) {
             (match shown.get_clone() {
                 Some((title, picture, channel_icon)) => {
@@ -216,20 +228,15 @@ fn sidebar_row(store: Store, id: Id) -> View {
                 None => view! {},
             })
         }
-        (if manages.get() {
-            view! {
-                button(
-                    r#type="button",
-                    class="btn btn-icon side-action side-gear",
-                    aria-label=tr("The channel's settings"),
-                    title=tr("The channel's settings"),
-                    data-reorder-hold="",
-                    on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
-                ) { (icon("settings-minimalistic", "h-5 w-5")) }
-            }
-        } else {
-            view! {}
-        })
+        // What is about the channel, for everyone in it, as a party's entry has its profile.
+        button(
+            r#type="button",
+            class="btn btn-icon side-action side-gear",
+            aria-label=tr("About the channel"),
+            title=tr("About"),
+            data-reorder-hold="",
+            on:click=move |_| crate::channels::open_details(store, id),
+        ) { (icon(ABOUT_ICON, "h-5 w-5")) }
         }
     }
 }
@@ -275,10 +282,13 @@ pub fn Sidebar() -> View {
     let me = store.me_id();
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
     // (Cross-faded, unless the sidebar slides away over it on a phone.)
+    // (Pressed again while they show, it closes them, back to the conversation.)
     let open_settings = move |_| {
         if store.sidebar_open.get_untracked() {
             store.screen.set(Screen::Settings);
             store.sidebar_open.set(false);
+        } else if store.screen.get_untracked() == Screen::Settings {
+            crate::ui::cross_fade(move || store.screen.set(Screen::Chat));
         } else {
             crate::ui::cross_fade(move || store.screen.set(Screen::Settings));
         }
@@ -286,25 +296,29 @@ pub fn Sidebar() -> View {
     let notes = create_selector(move || crate::parties::direct_with(store, me));
     let notes_open =
         move || notes.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
-    let own_held = hold_to_open(store, Dialog::Profile(me));
+    let own_held = hold_to_open(store, Held::Profile(me));
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
         // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size;
         // it sits in the top corner as one's own picture sits in the bottom one (`.pane-head`, `.side-foot`).
         // The header is the same element as one's own at the bottom, mirrored: a pill with the workspace's picture and
-        // name, and search inside it where the gear is in one's own.
+        // name, search inside it, and for a head the workspace's gear where one's own gear is in one's own.
         div(class="pane-bar top pane-head px-1 pb-1", data-size-var="--bar-top") {
             div(class="side-entry") {
                 // The workspace's picture and name, cut short when long: the switcher of one's workspaces when there are
-                // others (see `workspaces`). Under its name, where the page's connection to the server stands
-                // (`server::status_line`).
+                // others (see `workspaces`).
                 (crate::workspaces::switcher(store))
                 // Search, at the pill's end: the whole workspace, in a view of the main area (`search.rs`). (Nothing
                 // puts the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the
-                // conversation beside it, does.)
+                // conversation beside it, does.) For a head, the workspace's settings after it, as one's own gear
+                // ends one's own pill at the bottom.
                 (crate::search::header_button(store))
+                (crate::settings::workspace_button(store))
             }
+            // The server, in a pill of its own under the workspace's, for whoever has its view (an admin).
+            (crate::server::side_pill(store))
+            (crate::waiting::side_pill(store))
         }
         // ("barre-icones" preview: one's notes to self here; the channels and the parties in the rail, `rail.rs`.)
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
@@ -319,12 +333,7 @@ pub fn Sidebar() -> View {
                 (crate::player::stop_over_picture(store, move || notes.get()))
                 button(
                     r#type="button",
-                    class=move || match (notes_open(), crate::server::has_view(store)) {
-                        (true, true) => "row-pill side-row has-action has-two active",
-                        (true, false) => "row-pill side-row has-action active",
-                        (false, true) => "row-pill side-row has-action has-two",
-                        (false, false) => "row-pill side-row has-action",
-                    },
+                    class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
                     title=tr("Your notes to self"),
                     aria-current=move || if notes_open() { "page" } else { "false" },
                     on:click=move |_| crate::parties::open_direct(store, me),
@@ -336,7 +345,7 @@ pub fn Sidebar() -> View {
                     on:contextmenu=move |e: web_sys::MouseEvent| if crate::chat::held_press() { e.prevent_default() },
                 ) {
                     span(class="relative inline-flex flex-none") {
-                        (avatar(store, me, "h-9 w-9 text-xs"))
+                        (avatar(store, me, "h-9 w-9"))
                         (crate::player::stop_veil(move || notes.get()))
                     }
                     span(class="min-w-0 flex-1 leading-tight") {
@@ -352,9 +361,6 @@ pub fn Sidebar() -> View {
                         })
                     }
                 }
-                // The server's view, left of the gear, for whoever has it (with a quiet mark while an update of Polybius
-                // is out, for those who may update: the updates are among its settings).
-                (crate::server::foot_button(store))
                 button(
                     r#type="button",
                     class="btn btn-icon side-action settings-button",
@@ -420,6 +426,9 @@ fn message_view(
     });
     let name = create_selector(move || store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
+    // Written by an agent in its author's name, at their request: theirs, and shown, on the message itself, as written
+    // through that agent (its frame, the agent's picture on theirs, the agent named beside them).
+    let via = initial.via;
     // A push is said by a card, and is not edited.
     let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push, author));
     // A notice of Polybius's own (about the agent, its author: its work stopped, failed or was cut short, where its
@@ -433,6 +442,7 @@ fn message_view(
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
     let copied = create_signal(false);
+    let linked = create_signal(false);
     // Held on a touch screen, a message shows its actions until a tap on it, the next press elsewhere or a button used.
     let key = (id, in_thread);
     let held = create_selector(move || store.held.get() == Some(key));
@@ -502,6 +512,30 @@ fn message_view(
     };
     // Copies the message's text in one click (each file placed in it by its name), and says so by a check in place of
     // its icon for a moment.
+    // Its link, to paste anywhere: followed, it shows this message, however far back (`doc_links::follow_message`).
+    let copy_link = move |_| {
+        let link = match web_sys::window().and_then(|w| w.location().origin().ok()) {
+            Some(origin) => format!("{origin}{}", crate::doc_links::message_address(id)),
+            None => crate::doc_links::message_address(id),
+        };
+        crate::code::copy_then(link, move |done| {
+            if !done {
+                store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
+                return;
+            }
+            if !linked.is_alive() {
+                return;
+            }
+            linked.set(true);
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(1_500).await;
+                if linked.is_alive() {
+                    linked.set(false);
+                }
+                release();
+            });
+        });
+    };
     let copy = move |_| {
         let body = current.with_untracked(|m| {
             m.as_ref().map_or_else(String::new, |m| {
@@ -722,8 +756,15 @@ fn message_view(
                 img(src="/icons/mark.svg", alt="", class="polybius-mark h-4 w-4")
             }
         }
+    } else if with_header && let Some(via) = via {
+        view! {
+            span(class="via-face relative inline-flex flex-none") {
+                (avatar(store, author, "h-9 w-9"))
+                span(class="via-badge", aria-hidden="true") { (avatar(store, via.agent_id, "h-[18px] w-[18px]")) }
+            }
+        }
     } else if with_header {
-        avatar(store, author, "h-9 w-9 text-xs")
+        avatar(store, author, "h-9 w-9")
     } else {
         view! { span(class="block w-9 pt-1/3 text-center text-[10px] tabular-nums text-faint") { (time::clock(at)) } }
     };
@@ -742,6 +783,10 @@ fn message_view(
                     span(class="text-sm font-semibold text-text") { (name.get_clone()) }
                     (crate::parties::role_tag_in(store, author, Some(channel_id)))
                 }
+                (match via {
+                    Some(via) => via_chip(store, via, author, mine),
+                    None => view! {},
+                })
                 span(class="text-xs text-faint") { (time::clock(at)) }
             }
         }
@@ -751,11 +796,18 @@ fn message_view(
 
     // (Its inset and the space between its blocks are the message's own: `.msg`, `.msg-blocks`; a message following
     // another in its group sits close to it, `.msg-follow`.)
-    let base = if with_header { "msg group mt-1" } else { "msg msg-follow group" };
-    let class = move || match (held.get(), pressing.get()) {
-        (true, _) => format!("{base} msg-held"),
-        (false, true) => format!("{base} msg-pressing"),
-        (false, false) => base.to_owned(),
+    let base = match (with_header, via.is_some()) {
+        (true, false) => "msg group mt-1",
+        (true, true) => "msg msg-via group mt-1",
+        (false, false) => "msg msg-follow group",
+        (false, true) => "msg msg-via msg-follow group",
+    };
+    // (While it is edited in place, its tools are put away: they would float over the box and its save button.)
+    let class = move || match (editing.get() == Some(id), held.get(), pressing.get()) {
+        (true, _, _) => format!("{base} msg-editing"),
+        (false, true, _) => format!("{base} msg-held"),
+        (false, false, true) => format!("{base} msg-pressing"),
+        (false, false, false) => base.to_owned(),
     };
 
     view! {
@@ -823,6 +875,14 @@ fn message_view(
                 } else {
                     view! {}
                 })
+                ({
+                    let said = move || if linked.get() { tr("Link copied") } else { tr("Copy the link") };
+                    view! {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label=said, title=said, data-copy-link="", on:click=copy_link) {
+                            (if linked.get() { icon("check-circle", "h-4 w-4") } else { icon("link-minimalistic-2", "h-4 w-4") })
+                        }
+                    }
+                })
                 (if editable {
                     view! {
                         button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Edit"), title=tr("Edit"), on:click=start_edit) {
@@ -843,6 +903,39 @@ fn message_view(
                 })
             }
         }
+    }
+}
+
+/// Who wrote a message in its author's name, beside their name: the agent's name, "via" it, telling on hover who wrote
+/// it for whom; for its author, it opens the conversation where they asked for it.
+fn via_chip(store: Store, via: Via, author: Id, mine: bool) -> View {
+    let agent = store.user(via.agent_id).map_or_else(|| tr("an agent").to_owned(), |u| u.display_name);
+    let person = store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
+    let said = trf("via {agent}", &[("agent", &agent)]);
+    let tip = trf("Written by {agent} in {person}'s name, as {person} asked", &[("agent", &agent), ("person", &person)]);
+    match via.asked_in.filter(|_| mine) {
+        Some(place) => {
+            let open = move |_| {
+                store.open(place);
+                if let Some(root) = via.asked_thread {
+                    store.open_thread(root);
+                }
+            };
+            let tip = trf("Written by {agent} in your name, as you asked. Open where you asked for it", &[("agent", &agent)]);
+            let label = tip.clone();
+            view! {
+                button(r#type="button", class="via-chip", title=tip, aria-label=label, on:click=open) {
+                    (icon("stars-minimalistic", "h-3 w-3"))
+                    (said)
+                }
+            }
+        }
+        None => view! {
+            span(class="via-chip", title=tip) {
+                (icon("stars-minimalistic", "h-3 w-3"))
+                (said)
+            }
+        },
     }
 }
 
@@ -868,6 +961,7 @@ fn rows(messages: &[Message]) -> Vec<Row> {
                     || p.push.is_some() != message.push.is_some()
                     || p.by_polybius != message.by_polybius
                     || p.is_update() != message.is_update()
+                    || p.via.map(|v| v.agent_id) != message.via.map(|v| v.agent_id)
             });
         rows.push(Row { message: message.clone(), with_header, day: new_day.then(|| time::day(message.created_at)) });
         previous = Some(message);
@@ -1226,23 +1320,32 @@ fn hold_bottom(list: NodeRef) {
     });
 }
 
-/// The panes a conversation offers, when it has more than its messages: a pill of segments, their names shown from
-/// tablets up (only their icons on a phone).
-fn pane_switch(store: Store, has_code: bool) -> View {
-    if !has_code {
+/// What the stage shows, chosen at the header's end in one toggle of icons (the settings' segmented control, of glass
+/// over the conversation): a channel's chat, its repository (if it has one) and what is about it (its people, its
+/// instructions, its settings for those who change them); a direct conversation's chat and its other party's profile
+/// (one's own, in one's notes to self). Each icon is named for screen readers and in its tooltip.
+fn stage_toggle(store: Store, panes: Vec<(Pane, &'static str, String)>, label: &'static str) -> View {
+    if panes.len() < 2 {
         return view! {};
     }
-    let panes = [(Pane::Chat, "chat-round-line", tr("Chat")), (Pane::Folder, "folder-with-files", tr("Repo"))];
     let segments = panes
         .into_iter()
-        .map(|(pane, glyph, label)| {
-            let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
-            Segment::new(pane, content).named(label).with_tip(label)
+        .map(|(pane, glyph, name)| {
+            crate::ui::Segment::new(pane, icon(glyph, "h-5 w-5")).named(name.clone()).with_tip(name)
         })
-        .collect::<Vec<_>>();
-    let show = move |pane| crate::ui::cross_fade(move || store.pane.set(pane));
-    segmented(segments, move || Some(store.pane.get()), show, "glass-chip shrink-0", tr("Views"))
+        .collect();
+    crate::ui::segmented(
+        segments,
+        move || Some(store.pane.get()),
+        move |to: Pane| crate::ui::cross_fade(move || store.pane.set(to)),
+        "segmented-glass segmented-icons shrink-0",
+        label,
+    )
 }
+
+/// The icon of what is about a channel (its people, its instructions, its settings): in its header's toggle, and on its
+/// entry in the sidebar, where a party's has its profile's.
+pub const ABOUT_ICON: &str = "info-circle";
 
 /// How many of a channel's people its header shows pictures of; their number says how many it has.
 const HEADER_FACES: usize = 3;
@@ -1276,7 +1379,7 @@ fn conversation_header(store: Store) -> View {
         })
     });
     view! {
-        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
             // (Its picture and name stand where the messages' do, below: the same inset from the column's edge, the same
             // gap; its last button as far in from the other edge.)
             div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 px-[var(--msg-inset)]") {
@@ -1311,26 +1414,30 @@ fn conversation_header(store: Store) -> View {
                                 }
                             }
                         };
-                        // Their profile (one's own, in one's notes to self), from a button at the header's end too, as
-                        // from their entry's.
-                        let profile_button = match profile_target {
-                            Some(user) => {
-                                let label = if Some(user) == profile_of {
+                        // The stage's toggle: a direct conversation's chat and its other party's profile (one's own,
+                        // in one's notes to self); a channel's chat, its repository and what is about it.
+                        let toggle = match (kind, profile_target) {
+                            (ChannelKind::Direct, Some(user)) => {
+                                let profile = if Some(user) == profile_of {
                                     trf("{name}'s profile", &[("name", &title)])
                                 } else {
                                     tr("Your profile").to_owned()
                                 };
-                                view! {
-                                    button(
-                                        r#type="button",
-                                        class="btn btn-icon btn-glass h-10 w-10",
-                                        aria-label=label,
-                                        title=tr("Profile"),
-                                        on:click=move |_| store.dialog.set(Some(Dialog::Profile(user))),
-                                    ) { (icon("user-circle", "h-5 w-5")) }
-                                }
+                                stage_toggle(
+                                    store,
+                                    vec![(Pane::Chat, "chat-round-line", tr("Chat").to_owned()), (Pane::Profile, "user-circle", profile)],
+                                    tr("What shows"),
+                                )
                             }
-                            None => view! {},
+                            (ChannelKind::Channel, _) => {
+                                let mut panes = vec![(Pane::Chat, "chat-round-line", tr("Chat").to_owned())];
+                                if has_code {
+                                    panes.push((Pane::Folder, "folder-with-files", tr("Repo").to_owned()));
+                                }
+                                panes.push((Pane::Details, ABOUT_ICON, tr("About").to_owned()));
+                                stage_toggle(store, panes, tr("What shows"))
+                            }
+                            _ => view! {},
                         };
                         let people = header_faces(&members, &leads);
                         // (Its number counts all of its people, those pictured included.)
@@ -1348,33 +1455,45 @@ fn conversation_header(store: Store) -> View {
                                     _ => "",
                                 },
                                 on:click=move |_| match profile_target {
-                                    Some(user) => store.dialog.set(Some(Dialog::Profile(user))),
-                                    None => store.dialog.set(Some(Dialog::Channel(id))),
+                                    Some(_) => crate::ui::cross_fade(move || store.pane.set(Pane::Profile)),
+                                    None => crate::channels::toggle_details(store, id),
                                 },
                             ) { (lines) }
-                            (pane_switch(store, has_code))
-                            (profile_button)
+                            // From the header's end inwards: the stage's toggle, the call, then a channel's people,
+                            // their pictures and their number, which open what is about it.
                             (if kind == ChannelKind::Channel {
+                                let faces: Vec<View> = people
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, user)| {
+                                        let user = *user;
+                                        let style = if index == 0 { "" } else { "margin-right: -0.875rem" };
+                                        view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7")) } }
+                                    })
+                                    .collect();
                                 view! {
                                     button(
                                         r#type="button",
-                                        class="btn btn-glass h-10 gap-1/3 rounded-full pr-1 pl-1/2",
-                                        aria-label=tr("The channel's people and details"),
-                                        on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                                        class="btn btn-glass h-10 shrink-0 gap-1/3 rounded-full pl-1 pr-1/2",
+                                        aria-label=tr("The channel's people"),
+                                        on:click=move |_| crate::channels::open_details(store, id),
                                     ) {
-                                        // Each next one over half of the one before.
-                                        span(class="flex -space-x-[0.875rem]") {
-                                            (people.iter().map(|user| {
-                                                let user = *user;
-                                                view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]") { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
-                                            }).collect::<Vec<_>>())
-                                        }
-                                        span(class="pl-1/2 text-xs tabular-nums") { (count.to_string()) }
+                                        // Read from the right: its first face at the pill's end, each next one to its left,
+                                        // over half of the one before.
+                                        span(class="pr-1/2 text-xs tabular-nums") { (count.to_string()) }
+                                        span(class="flex flex-row-reverse") { (faces) }
                                     }
                                 }
                             } else {
                                 view! {}
                             })
+                            // A call to its people: the other person, or the channel's (never in one's notes to self).
+                            (if kind == ChannelKind::Channel || profile_of.is_some_and(|u| store.user(u).is_some_and(|u| !u.is_agent)) {
+                                crate::calls::header_button(store, id, kind)
+                            } else {
+                                view! {}
+                            })
+                            (toggle)
                         }
                     }
                     None => view! { div(class="flex-1") },
@@ -1410,7 +1529,17 @@ pub fn Conversation() -> View {
         let opened = count_before == 0;
         last_seen.set((count, last));
         let mine = store.conversation.messages.with(|m| m.last().is_some_and(|m| m.author_id == store.me_id()));
-        if opened {
+        // (Shown from further back, around a message a link led to, it stays there; read on to newer ones as the
+        // person scrolls down, it stays where they read.)
+        let further_back = store.conversation.target.get_untracked().is_some() || store.conversation.more_after.get_untracked();
+        let held = further_back || store.conversation.loading_newer.get_untracked();
+        if store.conversation.to_end.get_untracked() && !store.conversation.more_after.get_untracked() {
+            // (Back to the latest, asked for: they came in place of what showed further back.)
+            store.conversation.to_end.set(false);
+            scroll_to_end(list);
+        } else if held {
+            // Nothing moves.
+        } else if opened {
             scroll_to_end(list);
         } else if grew_at_end && mine {
             glide_to_end(list);
@@ -1429,6 +1558,20 @@ pub fn Conversation() -> View {
     // once, each as it was left (scrolled, half written, a note open).
     let current = create_selector(move || store.current.get());
     let pane = create_selector(move || store.pane.get());
+    // A conversation shown again (opened, or come back to from the settings, the server, the search, its files or a
+    // profile, a recording going on meanwhile or not): its message box takes the focus, the caret after all it holds,
+    // so Enter sends it. On a computer: on a touch screen it would bring the keyboard up each time.
+    let shown = create_selector(move || {
+        if store.screen.get() == Screen::Chat && pane.get() == Pane::Chat { current.get() } else { None }
+    });
+    create_effect(move || {
+        if let Some(id) = shown.get()
+            && !crate::ui::touch_only()
+        {
+            // (Once the views have swapped: the box was inert until then.)
+            Timeout::new(0, move || crate::composer::focus_shown(store, id)).forget();
+        }
+    });
     let body = move || {
         let current = current.get();
         untrack(move || {
@@ -1439,6 +1582,49 @@ pub fn Conversation() -> View {
                 Pane::Folder if !folder_made.get_untracked() => folder_made.set(true),
                 _ => {}
             });
+            // The other party's profile (one's own in one's notes to self), made each time it shows: as the settings
+            // show in the stage, scrolling under the header and its blur.
+            let profile = move || {
+                if pane.get() != Pane::Profile {
+                    return view! {};
+                }
+                let Some(user) = current.and_then(|id| store.channel(id)).filter(|c| c.kind == ChannelKind::Direct).map(
+                    |c| store.other_member(&c).unwrap_or_else(|| store.me_id()),
+                ) else {
+                    return view! {};
+                };
+                untrack(|| {
+                    view! {
+                        div(
+                            class="profile-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
+                        ) {
+                            div(class="mx-auto w-full max-w-2xl") { (crate::profile::party_profile(store, user)) }
+                        }
+                    }
+                })
+            };
+            // A channel's details and settings, made each time they show, in the stage as the profile is.
+            let details = move || {
+                if pane.get() != Pane::Details {
+                    return view! {};
+                }
+                let Some(id) = current.filter(|id| store.channel(*id).is_some_and(|c| c.kind == ChannelKind::Channel)) else {
+                    return view! {};
+                };
+                untrack(|| {
+                    view! {
+                        div(
+                            class="profile-stage details-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
+                        ) {
+                            div(class="mx-auto w-full max-w-2xl") {
+                                section(class="glass pane p-2") { (crate::channels::channel_settings(store, id)) }
+                            }
+                        }
+                    }
+                })
+            };
             let chat = move || {
                 if !chat_made.get() {
                     return view! {};
@@ -1456,14 +1642,17 @@ pub fn Conversation() -> View {
             view! {
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Chat), "inert"=move || crate::ui::inert(pane.get() != Pane::Chat)) { (chat) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Folder), "inert"=move || crate::ui::inert(pane.get() != Pane::Folder)) { (folder) }
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Profile), "inert"=move || crate::ui::inert(pane.get() != Pane::Profile)) { (profile) }
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Details), "inert"=move || crate::ui::inert(pane.get() != Pane::Details)) { (details) }
             }
         })
     };
 
     view! {
-        section(class="relative h-full min-w-0") {
-            // Messages scroll under the header, through its blur; the folder's panes sit below it and need none.
-            div(class=move || if pane.get() == Pane::Chat { "menu-blur upper" } else { "menu-blur upper invisible" }, data-blur="to top", aria-hidden="true")
+        section(class="conversation-stage relative h-full min-w-0") {
+            // (Messages, a profile and a channel's details scroll under the header and over the message box through
+            // the stage's blurs, app.rs: the message box's height stays, from the chat, `data-size-var-on`. The
+            // folder's panes have bars of their own, and the stage shows no blur over them.)
             // On a phone, where no button brings the sidebar in, a soft glow of the theme's accent at the screen's top,
             // above the header, says something is unread in another conversation: it fades in as the first such thing
             // comes, and is there already when one opens a conversation with something unread elsewhere (styles.css).
@@ -1525,24 +1714,53 @@ fn conversation_body(
     follow_sending(store, (channel_id, None), list);
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
-    // Back from the files or the code, the conversation opens at its latest message, as it does at first.
+    let newer_ahead = load_newer_ahead(store, list);
+    light_up(store.conversation.target, list);
+    let away = create_signal(false);
+    // (Set only when it changes: a scroll otherwise changes nothing of the page.)
+    let note_away = move || {
+        let now = far_from_end(list) || store.conversation.more_after.get_untracked();
+        if away.get_untracked() != now {
+            away.set(now);
+        }
+    };
+    create_effect(move || {
+        store.conversation.more_after.track();
+        note_away();
+    });
+    // Back from the files or the code, the conversation opens at its latest message, as it does at first (unless a
+    // link to a message led here: it shows that message).
     let mounted = create_signal(());
+    let at_latest = move || store.conversation.target.get_untracked().is_none() && !store.conversation.more_after.get_untracked();
     on_mount(move || {
-        scroll_to_end(list);
+        if at_latest() {
+            scroll_to_end(list);
+        }
         // Again once cards, pictures and the composer's height have settled (if the view is still there).
         gloo_timers::callback::Timeout::new(160, move || {
-            if mounted.is_alive() {
+            if mounted.is_alive() && at_latest() {
                 scroll_to_end(list);
             }
         })
         .forget();
     });
+    let to_latest = move |_| {
+        if store.conversation.more_after.get_untracked() {
+            store.back_to_latest();
+        } else {
+            glide_to_end(list);
+        }
+    };
     view! {
         div(
             r#ref=list,
             class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
-            on:scroll=move |_| older_ahead(),
+            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
+            on:scroll=move |_| {
+                older_ahead();
+                newer_ahead();
+                note_away();
+            },
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (if laid_out.with(Vec::is_empty) {
@@ -1567,9 +1785,101 @@ fn conversation_body(
                 (drafts_view)
             }
         }
-        div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
+        (back_to_latest(away, to_latest))
         (composer_view)
     }
+}
+
+/// How many screens from the end of a list it must be scrolled up for the way back to its latest to show.
+const AWAY_SCREENS: i32 = 1;
+
+/// Whether a list is scrolled up from its end by more than a screen.
+fn far_from_end(node: NodeRef) -> bool {
+    node.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()).is_some_and(|e| {
+        e.scroll_height() - e.scroll_top() - e.client_height() > e.client_height() * AWAY_SCREENS
+    })
+}
+
+/// The way back to a conversation's latest messages: a button of glass at the stage's left, in the column of the
+/// messages' pictures, just above the message box, while the person reads more than a screen up (or a link led to a
+/// message further back); a press brings the latest back, gliding there.
+fn back_to_latest(away: Signal<bool>, to_latest: impl Fn(web_sys::MouseEvent) + 'static) -> View {
+    view! {
+        div(class=move || if away.get() { "to-latest shown" } else { "to-latest" }, aria-hidden=move || (!away.get()).to_string()) {
+            div(class="mx-auto w-full max-w-[60rem]") {
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-glass h-9 w-9",
+                    title=tr("Back to the latest"),
+                    aria-label=tr("Back to the latest"),
+                    tabindex=move || if away.get() { "0" } else { "-1" },
+                    on:click=to_latest,
+                ) {
+                    (icon("double-alt-arrow-down", "h-5 w-5"))
+                }
+            }
+        }
+    }
+}
+
+/// How many screens from its end a list shown from further back loads its next messages.
+const NEWER_AHEAD_SCREENS: i32 = 2;
+
+/// Loads the next messages, when a conversation is shown from further back (a link to a message followed), as the
+/// person scrolls down towards them. What is in view stays in place: they come in below it.
+fn load_newer_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
+    move || {
+        if !store.conversation.more_after.get_untracked() || store.conversation.loading_newer.get_untracked() {
+            return;
+        }
+        let Some(e) = list.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
+        if e.scroll_height() - e.scroll_top() - e.client_height() < e.client_height() * NEWER_AHEAD_SCREENS {
+            store.load_newer();
+        }
+    }
+}
+
+/// Brings the message a link led to into view in a list, and lights it up a moment, once it shows there (looked for
+/// every 50 ms, for 3 s at most, as its page loads).
+fn light_up(target: Signal<Option<Id>>, list: NodeRef) {
+    create_effect(move || {
+        let Some(id) = target.get() else { return };
+        look_for_target(target, list, id, 0);
+    });
+}
+
+fn look_for_target(target: Signal<Option<Id>>, list: NodeRef, id: Id, tries: u32) {
+    Timeout::new(if tries == 0 { 0 } else { 50 }, move || {
+        if !target.is_alive() || target.get_untracked() != Some(id) {
+            return;
+        }
+        let found = list
+            .try_get()
+            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            .and_then(|l| l.query_selector(&format!("[data-message=\"{id}\"]")).ok().flatten());
+        let Some(row) = found else {
+            if tries < 60 {
+                look_for_target(target, list, id, tries + 1);
+            } else {
+                target.set(None);
+            }
+            return;
+        };
+        let options = web_sys::ScrollIntoViewOptions::new();
+        options.set_block(web_sys::ScrollLogicalPosition::Center);
+        row.scroll_into_view_with_scroll_into_view_options(&options);
+        let classes = row.class_list();
+        let _ = classes.remove_1("msg-lit");
+        // (Read again, so the light starts over for a link followed twice.)
+        let _ = row.client_width();
+        let _ = classes.add_1("msg-lit");
+        Timeout::new(2_400, move || {
+            let _ = row.class_list().remove_1("msg-lit");
+        })
+        .forget();
+        target.set(None);
+    })
+    .forget();
 }
 
 #[component]
@@ -1577,6 +1887,7 @@ pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
+    light_up(store.thread.target, list);
     // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());
@@ -1662,7 +1973,7 @@ pub fn ThreadPanel() -> View {
                             r#ref=list,
                             class="under-bars from-top absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1/2",
                             data-scroll-edges="fade",
-                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
+                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
                         ) {
                             (root_view)
                             div(class="day-pill glass-chip") {

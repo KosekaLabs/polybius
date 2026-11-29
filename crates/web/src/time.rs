@@ -18,10 +18,13 @@ fn options(pairs: &[(&str, &str)]) -> JsValue {
     object.into()
 }
 
-/// The time of day: `14:05` (or `2:05 PM`, as the language shown writes it, `crate::i18n::locale`).
+/// The time of day on the person's clock (`crate::clock`): `14:05`, or `2:05 PM`.
 pub fn clock(at: Timestamp) -> String {
     let locale = crate::i18n::locale();
-    date(at).to_locale_time_string_with_options(&locale, &options(&[("hour", "numeric"), ("minute", "2-digit")])).into()
+    let (hour, cycle) = if crate::clock::twelve_hour() { ("numeric", "h12") } else { ("2-digit", "h23") };
+    date(at)
+        .to_locale_time_string_with_options(&locale, &options(&[("hour", hour), ("minute", "2-digit"), ("hourCycle", cycle)]))
+        .into()
 }
 
 /// Which day a moment fell on, for the person: today, yesterday, or another day in words (`Monday 9 November`, the

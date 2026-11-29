@@ -69,7 +69,7 @@ async fn act(state: &AppState, caller: &Caller, tool: &str, arguments: &Value) -
         }
         "browser_screenshot" => {
             let id = tab(arguments)?;
-            let picture = browser::screenshot(layout, agent, id, arguments["whole"] == true).await?;
+            let picture = browser::screenshot(layout, agent, id, arguments["whole"] != false).await?;
             Ok(picture_of(id, picture))
         }
         "browser_image" => {
@@ -119,11 +119,15 @@ fn optional_number(arguments: &Value, key: &str) -> Result<Option<u32>, String> 
 
 /// A picture as the tool answers it: the MCP server gives it as an image (see `relay`), with the rest as text.
 fn picture_of(tab: u32, picture: browser::Picture) -> Value {
-    json!({
+    let mut shown = json!({
         "tab": tab,
         "size": format!("{}×{} pixels", picture.width, picture.height),
         "image": { "data": picture.data, "mimeType": "image/jpeg" },
-    })
+    });
+    if let Some(cut) = picture.cut {
+        shown["cut"] = json!(cut);
+    }
+    shown
 }
 
 /// The agent's tabs, and those shared with it, each with whose it is and whom it is shared with.
@@ -258,7 +262,7 @@ pub fn listing() -> Vec<Value> {
                 "properties": {
                     "tab": tab,
                     "element": element,
-                    "text": { "type": "string" },
+                    "text": { "type": "string", "description": "What to type, as a person would type it." },
                     "keep": { "type": "boolean", "description": "Add to what the field holds rather than replace it." },
                     "submit": { "type": "boolean", "description": "Press Enter after." },
                 },
@@ -273,7 +277,7 @@ pub fn listing() -> Vec<Value> {
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab, "key": { "type": "string" } },
+                "properties": { "tab": tab, "key": { "type": "string", "description": "The key, by one of the names above (`Enter`, `Escape`…)." } },
                 "required": ["tab", "key"],
             },
         }),
@@ -296,17 +300,18 @@ pub fn listing() -> Vec<Value> {
             "description": "Goes back or forward in a tab's pages, or loads its page again; gives the page as text after.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab, "way": { "type": "string", "enum": ["back", "forward", "reload"] } },
+                "properties": { "tab": tab, "way": { "type": "string", "enum": ["back", "forward", "reload"], "description": "Back, forward, or the same page loaded again." } },
                 "required": ["tab", "way"],
             },
         }),
         json!({
             "name": "browser_screenshot",
-            "description": "A picture of the tab's window (1280×800), or of the whole page (`whole`, up to 4,000 \
-                pixels high): to see what the text does not say (a layout, a chart, a captcha).",
+            "description": "A picture of the whole page (1,280 pixels wide, up to 4,000 high), or of the tab's window \
+                only (`whole` false, 1280×800): to see what the text does not say (a layout, a chart, a captcha). \
+                What it leaves out of the page is said (`cut`), never dropped silently.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab, "whole": { "type": "boolean" } },
+                "properties": { "tab": tab, "whole": { "type": "boolean", "description": "false: the window only. true if not given." } },
                 "required": ["tab"],
             },
         }),
@@ -325,7 +330,7 @@ pub fn listing() -> Vec<Value> {
             "description": "Names a tab (without `name`, it goes by its page's title again).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab, "name": { "type": "string" } },
+                "properties": { "tab": tab, "name": { "type": "string", "description": "The tab's new name (not given: its page's title)." } },
                 "required": ["tab"],
             },
         }),

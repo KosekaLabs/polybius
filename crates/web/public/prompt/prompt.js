@@ -1,7 +1,8 @@
 // The message box: a self-contained editor for writing a message, which the composer (composer.rs) mounts into an empty
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
 // is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…),
-// taken out only as a character is (Backspace after one, Delete before it); a mouse resting on one, or a tap on it,
+// taken out only once picked (a click or a tap selects it, then Backspace or Delete), never by a key from beside it, which
+// leaves the caret on its side; a mouse resting on one, or a tap on it,
 // shows its preview with its name. Round buttons attach a file and record a voice message (while one records, files
 // can still be attached and words written, and sending sends them with it). An @ starting a word
 // lists the parties who may be mentioned, narrowed as the word grows.
@@ -10,18 +11,18 @@
 //                                                  onChange, onAttach, onFiles, onRecord, onDiscard, onPlay, onSpeed,
 //                                                  onSeek, onEscape})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
-//   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
-//   box.destroy()
+//   box.clear()  box.focus()  box.focus({end: true})  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
+//   box.setSuggesting(flag)  box.offerSuggestion(text, rest)  box.destroy()
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start, the send button at its
 // end) or "bubble", for a box that is a bubble of a conversation: no glass of its own, the attach button always at its
-// start and the record button always at its end, and no send button. There, Enter sends on a computer (Shift+Enter
-// breaks the line); on a touch screen, the bar above Polybius's keyboard sends while it is up, else a thin bar under
+// start and the record button always at its end, and no send button. There, Enter sends on a computer, and on a touch
+// screen while a keyboard plugged in types (Shift+Enter breaks the line); else, on a touch screen, the bar above Polybius's keyboard sends while it is up, else a thin bar under
 // the text, while there is something to send (swiped up, or tapped twice). `tools: false` leaves out the attach and record
 // buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
 //
-// On a phone where its person turned it on, the box types with Polybius's own keyboard (keyboard.js) instead of the
+// On a touch screen (a phone, a tablet) with no keyboard plugged in typing, the box types with Polybius's own keyboard (keyboard.js) instead of the
 // system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes, breaks lines and writes
 // tabs through the box's own editing, so undo, files and mentions work as ever. The box then draws its own caret and
 // marks no spelling (nothing is suggested, anywhere). The keyboard has no send key: while it is up, the bar above it
@@ -40,13 +41,18 @@
 // A voice message being recorded (`setRecording`, from idle to recording) shows in the text where the caret was, as a
 // chip of its own, the same element as the voice message it will be: its time running, its bars moving, its transcript's
 // menu showing what is heard so far (`setRecordingTranscript`); deleted as any file (picked, then Delete), it is thrown
-// away (`onDiscard`); the record button stops it (`onRecord`), and the box stays, to write beside it, a space after
-// it. It is no file of the content: while it records, `voiceAt` says where it is (in characters
+// away (`onDiscard`); the record button stops it (`onRecord`), and the box stays, to write beside it (its margin keeps
+// the words apart from it, never a space character). It is no file of the content: while it records, `voiceAt` says where it is (in characters
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
-// which takes its place as it comes (`insertFile`), a space after it unless one follows already (`spaceAfter`).
+// which takes its place as it comes (`insertFile`), the caret after it (`caretAfter`).
 //
-// Parties are [{username, name, role, picture, initials, tone, agent}]: the handle a mention writes, the name shown,
-// the role in small text, and the face (the picture's address; else an agent's star; else the initials on gradient
+// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end, or in an empty box, the box
+// asks the host how the message goes on (`onSuggest(text)`); the host answers with the words to add
+// (`offerSuggestion(text, rest)`), which show grey after the caret until taken (Tab, →, a click or a tap on them),
+// typed over or put away (Escape).
+//
+// Parties are [{username, name, role, picture, tone, agent}]: the handle a mention writes, the name shown,
+// the role in small text, and the face (the picture's address; else an agent's star; else a person on gradient
 // `tone`, 0 to 2). Choosing one, by click, tap, Enter or Tab, writes `@username` and a space in place of the word.
 //
 // How it works: the browser types and deletes plain text in the editor itself, which keeps input methods, spelling and
@@ -92,6 +98,8 @@ const PREVIEW_GAP = 5
 const HOVER_DELAY = 300
 // How far a finger may move on a chip for its lift to still be a tap (pixels).
 const TAP_SLOP = 10
+// How soon a second tap follows the first to make a double tap (milliseconds).
+const DOUBLE_TAP = 350
 
 // Plain-text editing, where the browser has it: no formatting can get in, whatever is pasted or dropped.
 const PLAIN_ONLY = (() => {
@@ -106,6 +114,9 @@ const PLAIN_ONLY = (() => {
 
 const coarsePointer = matchMedia("(pointer: coarse)")
 const isTouch = () => coarsePointer.matches
+// Typing as on a touch screen: a finger for a pointer, and no keyboard plugged in typing (`hard-keys`, keyboard.js: an
+// iPad with its keyboard sends with Enter and shows no send bar, as a computer).
+const touchTyping = () => isTouch() && !document.documentElement.classList.contains("hard-keys")
 
 // ====================================================================================================================
 // What every box on the page shares: the stylesheet, the internal clipboard and whether Ctrl or Cmd is held.
@@ -153,14 +164,41 @@ function setLinksLive(live) {
 }
 
 const onModifierKey = (event) => setLinksLive(event.ctrlKey || event.metaKey)
+
+// Enter sends, wherever the focus is in a conversation: the box focused or not, what it holds is sent (nothing, if it
+// holds only spaces). Only a field, a menu or a dialog that takes Enter itself keeps it, and a button or link reached
+// with the keyboard (the focus showing on it); a button the mouse pressed lets Enter send. The box is the one used
+// last, else the one shown.
+let lastBox = null
+const OWN_ENTER =
+	'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role=dialog], [role=menu], [role=listbox], [role=option], [role=menuitem], [role=combobox]'
+function onEnterAnywhere(event) {
+	if (event.key !== "Enter" || event.defaultPrevented || event.isComposing) return
+	if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return
+	const at = document.activeElement
+	if (at && at !== document.body) {
+		if (at.closest(OWN_ENTER)) return
+		if (at.closest("button, a[href], [role=button], [role=tab], [role=radio], summary") && at.matches(":focus-visible")) return
+	}
+	if (document.querySelector("[role=dialog]:not([hidden])")) return
+	const shown = (box) => box.editor.isConnected && box.editor.getClientRects().length > 0
+	const box = lastBox && boxes.has(lastBox) && shown(lastBox) ? lastBox : [...boxes].find(shown)
+	if (!box) return
+	event.preventDefault()
+	box.sendFromAway()
+}
 const onWindowBlur = () => setLinksLive(false)
 
 function watchModifiers(on) {
 	const method = on ? "addEventListener" : "removeEventListener"
 	window[method]("keydown", onModifierKey, true)
+	window[method]("keydown", onEnterAnywhere)
 	window[method]("keyup", onModifierKey, true)
 	window[method]("blur", onWindowBlur)
-	if (!on) linksLive = false
+	if (!on) {
+		linksLive = false
+		lastBox = null
+	}
 }
 
 // ====================================================================================================================
@@ -236,6 +274,60 @@ function isImage(file) {
 			.startsWith("image/")
 	)
 }
+
+// Whether a file shows as a page (a Markdown document or a PDF, once uploaded: its page's address, `file.page`).
+const isPage = (file) => typeof file.page === "string" && file.page !== "" && !isImage(file)
+
+// Whether a file is a PDF (its page a picture, drawn by the server; a Markdown document's, its beginning as text).
+const isPdf = (file) => String(file.mime || "").toLowerCase().startsWith("application/pdf") || extensionOf(file) === "pdf"
+
+// The Markdown documents' beginnings, by their page's address (a promise while fetched).
+const pageTexts = new Map()
+
+// Fills a Markdown document's page with its beginning, fetched once.
+function fillPageText(node, url) {
+	let text = pageTexts.get(url)
+	if (text === undefined) {
+		text = fetch(url, { credentials: "same-origin" })
+			.then((response) => (response.ok ? response.text() : ""))
+			.catch(() => "")
+		pageTexts.set(url, text)
+	}
+	if (typeof text === "string") {
+		node.textContent = text
+		return
+	}
+	text.then((done) => {
+		pageTexts.set(url, done)
+		if (node.dataset.page === url) node.textContent = done
+	})
+}
+
+// A file's type as known: what the browser said of it while it uploads, what the server told once it is in (plain bytes,
+// `application/octet-stream`, for anything it does not show).
+const mimeOf = (file) =>
+	String(file.mime || "")
+		.toLowerCase()
+		.split(";")[0]
+		.trim()
+
+// Whether a file is a video (shown as a picture is, by its first frame) or sound (played by its own element, not a
+// voice message's): by its type, else, with none known yet, by its name.
+function isVideo(file) {
+	const mime = mimeOf(file)
+	if (mime) return mime.startsWith("video/")
+	return ["mp4", "mov", "m4v", "webm", "ogv"].includes(extensionOf(file))
+}
+
+function isAudioFile(file) {
+	if (isVoice(file) || isRecording(file)) return false
+	const mime = mimeOf(file)
+	if (mime) return mime.startsWith("audio/")
+	return ["mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "aiff"].includes(extensionOf(file))
+}
+
+// Whether a file's page is a Markdown document's (else a text's or code's, as written).
+const isMarkdown = (file) => ["md", "markdown"].includes(extensionOf(file)) || mimeOf(file) === "text/markdown"
 
 // The extension of a file's name, in lower case ("" if it has none).
 function extensionOf(file) {
@@ -564,7 +656,11 @@ function withChips(nodes, queue) {
 					if (file) {
 						const previous = queue.text[queue.at - 1]
 						if (previous === undefined || previous === "\n" || previous === OBJECT) out.push({anchor: true})
-						out.push({chip: file})
+						// (It leads its line when nothing but other leading files stands before it there: a picture that
+						// leads stands at the line's start, the text after it on the lines beside it.)
+						const lead = previous === undefined || previous === "\n" || (previous === OBJECT && queue.lead)
+						queue.lead = lead
+						out.push({chip: file, lead})
 						if (queue.at === queue.text.length - 1) out.push({anchor: true})
 					}
 					queue.at++
@@ -583,7 +679,7 @@ function treePrint(nodes) {
 	let out = ""
 	for (const node of nodes) {
 		if (typeof node === "string") out += node
-		else if (node.chip) out += "\u0001c"
+		else if (node.chip) out += node.lead ? "\u0001C" : "\u0001c"
 		else if (node.anchor) out += "\u0001a"
 		else if (node.tail) out += "\u0001t"
 		else out += `\u0002${node.tag.toUpperCase()}.${node.cls}|${node.href ?? ""}\u0003${treePrint(node.kids)}\u0004`
@@ -596,7 +692,8 @@ function domPrint(parent) {
 	for (let node = parent.firstChild; node; node = node.nextSibling) {
 		if (node.nodeType === Node.TEXT_NODE) out += node.data
 		else if (node.nodeType !== Node.ELEMENT_NODE) continue
-		else if (node.classList.contains("pbx-chip")) out += node[FILE] ? "\u0001c" : "\u0001?"
+		else if (node.classList.contains("pbx-chip"))
+			out += node[FILE] ? (node.classList.contains("pbx-lead") ? "\u0001C" : "\u0001c") : "\u0001?"
 		// (An anchor something was typed into is drawn again, without it.)
 		else if (node.classList.contains("pbx-anchor")) out += node.textContent === ANCHOR ? "\u0001a" : "\u0001?"
 		else if (node.tagName === "BR") out += node.hasAttribute("data-pbx-tail") ? "\u0001t" : "\u0001b"
@@ -776,8 +873,19 @@ function drawChip(chip, file) {
 		return
 	}
 	chip.classList.remove("pbx-voice", "pbx-rec-chip")
-	// (A picture stands as a miniature, taller than a line; another file as a pill with its icon and type.)
-	chip.classList.toggle("pbx-shot", isImage(file))
+	if (isAudioFile(file)) {
+		drawAudio(chip, face, type, file)
+		return
+	}
+	chip.classList.remove("pbx-audio")
+	delete chip.dataset.audio
+	const video = isVideo(file) && !isImage(file)
+	// (A picture, a video and a document stand as miniatures, taller than a line; any other file as a square with the
+	// icon of its kind and its type.)
+	chip.classList.toggle("pbx-shot", isImage(file) || isPage(file) || video)
+	chip.classList.toggle("pbx-page", isPage(file))
+	chip.classList.toggle("pbx-video", video)
+	chip.classList.toggle("pbx-tile", !isImage(file) && !isPage(file) && !video)
 	chip.removeAttribute("data-finishing")
 	chip.setAttribute("role", "img")
 	delete chip.dataset.voice
@@ -799,9 +907,113 @@ function drawChip(chip, file) {
 			picture.src = file.url
 			face.replaceChildren(picture)
 		}
+	} else if (video && typeof file.url === "string" && file.url) {
+		// A video as a picture: its first frame (the address's `#t` makes every browser draw one), a play glyph over it.
+		const source = `${file.url}#t=0.1`
+		if (shown && shown.tagName === "VIDEO" && shown.dataset.source === source) return
+		const frame = element("video")
+		frame.dataset.source = source
+		frame.muted = true
+		frame.playsInline = true
+		frame.preload = "metadata"
+		frame.disablePictureInPicture = true
+		frame.tabIndex = -1
+		frame.src = source
+		face.replaceChildren(frame, element("span", "pbx-glyph"))
+	} else if (isPage(file)) {
+		// A document as a small page (as its message shows it, `attachments::chip_html`): a PDF's first page, drawn,
+		// its icon under it in case it cannot be; a Markdown document's beginning, or a text's, as written.
+		if (shown && shown.dataset.page === file.page) return
+		const text = isMarkdown(file) ? "pbx-page-face pbx-page-text" : "pbx-page-face pbx-page-text pbx-page-code"
+		const page = element("span", isPdf(file) ? "pbx-page-face pbx-page-pdf" : text)
+		page.dataset.page = file.page
+		if (isPdf(file)) {
+			const drawn = element("img")
+			drawn.alt = ""
+			drawn.draggable = false
+			drawn.addEventListener("error", () => drawn.setAttribute("data-failed", ""))
+			drawn.src = file.page
+			page.append(icon(iconFor(file)), drawn)
+		} else {
+			fillPageText(page, file.page)
+		}
+		face.replaceChildren(page)
 	} else {
+		// A square: the icon of its kind, its type under it.
 		const name = iconFor(file)
-		if (!shown || shown.dataset.icon !== name) face.replaceChildren(icon(name))
+		const label = typeOf(file)
+		if (shown && shown.dataset.icon === name && shown.dataset.type === label) return
+		const tile = element("span", "pbx-tile-face")
+		tile.dataset.icon = name
+		tile.dataset.type = label
+		const said = element("span", "pbx-tile-type")
+		said.textContent = label
+		tile.append(icon(name), said)
+		face.replaceChildren(tile)
+	}
+}
+
+// A length as a sound file shows it: `3:24`, `1:02:09` past an hour.
+function longClockText(seconds) {
+	const whole = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0
+	const hours = Math.floor(whole / 3600)
+	const minutes = Math.floor((whole % 3600) / 60)
+	const rest = String(whole % 60).padStart(2, "0")
+	return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`
+}
+
+// Draws a sound file (an MP3, say: not a voice message) as its message shows it (`attachments::audio_chip_html`):
+// play, where it is and its length, a line to seek along, its speed and its type. It plays in the page's player for
+// sound files (`public/audio/files.js`), from this device's copy while it uploads; its parts act there, never here
+// (`data-audio`, `data-part`). A length not known yet is read from the file.
+function drawAudio(chip, face, type, file) {
+	chip.classList.add("pbx-audio")
+	chip.classList.remove("pbx-shot", "pbx-page", "pbx-video", "pbx-tile")
+	chip.setAttribute("role", "group")
+	const address = typeof file.url === "string" ? file.url : ""
+	if (address) chip.dataset.audio = address
+	else delete chip.dataset.audio
+	const ms = typeof file.audio_ms === "number" ? file.audio_ms : Number(chip.dataset.ms) || 0
+	chip.dataset.ms = String(ms)
+	const drawn = `${address}|${ms}`
+	if (face.dataset.drawn === drawn) return
+	face.dataset.drawn = drawn
+	const play = element("span", "pbx-audio-play")
+	play.dataset.part = "play"
+	play.setAttribute("role", "button")
+	play.setAttribute("aria-label", tr("Play"))
+	play.title = tr("Play")
+	const time = element("span", "pbx-audio-time")
+	const at = element("span")
+	at.dataset.part = "at"
+	at.textContent = "0:00"
+	const total = element("span")
+	total.dataset.part = "total"
+	total.textContent = ms > 0 ? longClockText(ms / 1000) : "–:––"
+	time.append(at, " / ", total)
+	face.replaceChildren(play, time)
+	const track = element("span", "pbx-audio-track")
+	track.dataset.part = "track"
+	track.setAttribute("role", "slider")
+	track.setAttribute("aria-label", tr("Position in {name}").replace("{name}", file.name || ""))
+	track.append(element("span", "pbx-audio-line"))
+	const speed = element("span", "pbx-audio-speed")
+	speed.dataset.part = "speed"
+	speed.setAttribute("role", "button")
+	speed.setAttribute("aria-label", tr("Playback speed"))
+	speed.title = tr("Playback speed")
+	speed.textContent = "1×"
+	type.removeAttribute("data-type")
+	type.replaceChildren(track, speed)
+	window.polybiusAudioFiles?.show(chip)
+	// (Its length, read from the file when the server has not said it yet.)
+	if (!(ms > 0) && address && window.polybiusAudioFiles) {
+		window.polybiusAudioFiles.measure(address).then((read) => {
+			if (!(read > 0) || chip[FILE] !== file || chip.dataset.audio !== address) return
+			chip.dataset.ms = String(read)
+			total.textContent = longClockText(read / 1000)
+			window.polybiusAudioFiles.show(chip)
+		})
 	}
 }
 
@@ -903,8 +1115,8 @@ function drawRecording(chip, face, type, file) {
 
 // Draws the preview of a file: its name and size above, then the picture, or a card with its icon and type. `placed`
 // is called once a picture is in, since its size moves the preview. A voice message's shows its transcript under its
-// header ("Voice message" and its length): it scrolls edge to edge of the menu, under the header and the menu's bottom
-// edge, each over a blur gradient (`data-blur`, blur.js; styled in Polybius's styles.css, `.voice-said`, as a sent
+// header ("Voice message" and its length, a pill of glass the menu's whole width that blurs what passes under it): it
+// scrolls edge to edge of the menu (styled in Polybius's styles.css, `.voice-said`, as a sent
 // message's, `attachments::voice_said_html`); and, with `correct` (still in the box, its transcript made), the
 // transcript is corrected right there: typed into (Enter starts a new line, for paragraphs), kept when it loses focus
 // or on ⌘/Ctrl+Enter, put back on Escape.
@@ -931,19 +1143,13 @@ function drawPreview(preview, file, placed, correct) {
 			said.setAttribute("aria-label", tr("Transcript"))
 		}
 		scroll.append(said)
-		const blur = (where, direction) => {
-			const field = element("div", `voice-said-blur ${where}`)
-			field.setAttribute("data-blur", direction)
-			field.setAttribute("aria-hidden", "true")
-			return field
-		}
 		const head = element("div", "voice-said-head")
 		const label = element("span")
 		label.textContent = isRecording(file) ? tr("Recording") : tr("Voice message")
 		const length = element("span", "voice-said-length")
 		length.textContent = isRecording(file) ? file.voice_label || "0:00" : clockText(file.voice_ms / 1000)
 		head.append(label, length)
-		box.append(scroll, blur("upper", "to top"), blur("lower", "to bottom"), head)
+		box.append(scroll, head)
 		preview.replaceChildren(box)
 		return
 	}
@@ -998,6 +1204,7 @@ function buildTree(nodes, parent, cache, previous) {
 			let chip = previous.get(node.chip)
 			if (!chip || cache.has(node.chip)) chip = makeChip(node.chip)
 			else drawChip(chip, node.chip)
+			chip.classList.toggle("pbx-lead", !!node.lead)
 			cache.set(node.chip, chip)
 			parent.append(chip)
 		} else if (node.anchor) {
@@ -1177,6 +1384,31 @@ function pointIn(editor, state, offset) {
 const APPLE = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform || "")
 const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, {granularity: "grapheme"}) : null
 
+const words = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, {granularity: "word"}) : null
+
+// The word of `text` at `offset` (the one it is in, else the one it touches), as [start, end): empty where there is
+// none (spaces, punctuation).
+function wordAround(text, offset) {
+	const at = Math.max(0, Math.min(offset, text.length))
+	if (words) {
+		let touching = null
+		for (const {segment, index, isWordLike} of words.segment(text)) {
+			if (!isWordLike) continue
+			const end = index + segment.length
+			if (index <= at && at < end) return [index, end]
+			if (end === at) touching = [index, end]
+			if (index > at) break
+		}
+		return touching ?? [at, at]
+	}
+	const letter = /[\p{L}\p{N}\p{M}_'’-]/u
+	let start = at
+	let end = at
+	while (start > 0 && letter.test(text[start - 1])) start--
+	while (end < text.length && letter.test(text[end])) end++
+	return [start, end]
+}
+
 // The offset one character after `offset` (a letter with its accents, an emoji, a chip).
 function nextStop(text, offset) {
 	if (offset >= text.length) return text.length
@@ -1243,7 +1475,7 @@ function lineEndOf(text, offset) {
 }
 
 // ====================================================================================================================
-// A blur that grows toward an edge, from stacked masked layers (the bands over the text's edges).
+// The text's blurred echo past the box's edges (the bands).
 // ====================================================================================================================
 
 function cssNumber(style, name, fallback) {
@@ -1256,43 +1488,59 @@ function setPrefixed(node, property, value) {
 	node.style.setProperty(property, value)
 }
 
-// A band past one of the box's edges, `reach` px deep up to where the text ends there, and as much again beyond: the
-// blur grows from nothing at the box's edge to its full strength where the text ends (`direction`: away from the
-// box), then wanes to nothing again over the rest, so that the text's own end is blurred away and no line shows where
-// the blur stops. The band only ever blurs the box's text (it is in the text's layer, `.pbx-layer`). Stacked layers as blur.js's: each
-// masked to come in over its own stretch, and to go out again over the same stretch mirrored.
-function paintRamp(band, state, direction, reach, style) {
+// The steps of blur of a band, as shares of the glass's full blur: the first sharp, as the text is at the edge, and
+// finer ones near it, where the eye sees a step most. Fewer in Firefox and the browsers made from it, which draw a
+// blurred copy slowly: each step is a copy of the whole text, laid out and blurred again at every key typed.
+const GECKO = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("-moz-appearance", "none")
+const ECHO_STEPS = GECKO ? [0, 0.07, 0.3, 1] : [0, 0.02, 0.07, 0.16, 0.3, 0.5, 0.75, 1]
+// The blur grows slowly from the edge, then faster (its share of the full blur is the distance's share to this power),
+// over its ramp (`--echo-ramp`), so it starts all but unseen.
+const ECHO_EASE = 2.4
+
+// How far from the edge the blur reaches its full strength, in px.
+function echoRamp(style) {
+	return Math.max(cssNumber(style, "--echo-ramp", 80), 1)
+}
+
+// Where each step of a band shows, in px from the box's edge (`direction`: away from the box), the text going on
+// `reach` px past it: the blur grows along the eased ramp up to `cap`, each step shown whole where the blur is its own,
+// and crossing into the next on the way to the next's. The last stays on to the band's end, past the text's.
+function echoPlan(reach, cap, ramp) {
+	const at = ECHO_STEPS.map((share) => Math.min(ramp * share ** (1 / ECHO_EASE), reach))
+	const px = (value) => `${value.toFixed(2)}px`
+	return ECHO_STEPS.map((share, index) => {
+		const before = at[index - 1]
+		const after = at[index + 1]
+		let stops
+		if (index === 0) stops = `#000 0px, transparent ${px(after)}`
+		else if (after === undefined) stops = `transparent ${px(before)}, #000 ${px(at[index])}`
+		else stops = `transparent ${px(before)}, #000 ${px(at[index])}, transparent ${px(after)}`
+		return {radius: share * cap, stops}
+	})
+}
+
+// A band's steps, each a copy of the text in its window, blurred and masked to its stretch (prompt.css, `.pbx-echo`).
+function buildEcho(band) {
+	return ECHO_STEPS.map(() => {
+		const step = element("div", "pbx-echo-step")
+		const pane = element("div", "pbx-echo-window")
+		const copy = element("div", "pbx-echo")
+		pane.append(copy)
+		step.append(pane)
+		band.append(step)
+		return {step, pane, copy}
+	})
+}
+
+// Paints a band for text going on `reach` px past the edge: each step's blur and its stretch.
+function paintEcho(state, reach, style) {
 	if (reach === state.reach) return
 	state.reach = reach
 	const cap = cssNumber(style, "--blur-radius", 8)
-	const slope = cssNumber(style, "--blur-slope-tight", 0.2)
-	const step = cssNumber(style, "--blur-step-fine", 0.6)
-	const plan = []
-	let reached = 0
-	while (reach > 0 && slope > 0 && step > 0 && reached < cap) {
-		const from = reached / slope
-		if (from >= reach - 0.01) break
-		const target = Math.min(reached + step, cap)
-		plan.push({radius: Math.sqrt(target * target - reached * reached), from, to: Math.min(target / slope, reach)})
-		reached = target
-	}
-	while (state.layers.length < plan.length) {
-		const layer = element("div", "pbx-ramp")
-		band.append(layer)
-		state.layers.push(layer)
-	}
-	const far = 2 * reach
-	state.layers.forEach((layer, index) => {
-		const part = plan[index]
-		layer.style.display = part ? "" : "none"
-		if (!part) return
-		setPrefixed(layer, "backdrop-filter", `blur(${part.radius.toFixed(3)}px)`)
-		const at = (px) => `${px.toFixed(2)}px`
-		setPrefixed(
-			layer,
-			"mask-image",
-			`linear-gradient(${direction}, transparent ${at(part.from)}, #000 ${at(part.to)}, #000 ${at(far - part.to)}, transparent ${at(far - part.from)})`
-		)
+	echoPlan(reach, cap, echoRamp(style)).forEach((part, index) => {
+		const {step, pane} = state.steps[index]
+		pane.style.filter = part.radius > 0 ? `blur(${part.radius.toFixed(2)}px)` : ""
+		setPrefixed(step, "mask-image", `linear-gradient(${state.direction}, ${part.stops})`)
 	})
 }
 
@@ -1337,8 +1585,8 @@ function mount(host, options) {
 	const bandBottom = element("div", "pbx-band pbx-band-bottom")
 	const caret = element("div", "pbx-caret")
 	// (The rest of the word Polybius's keyboard suggests, after the caret, in the "suggestions" preview: keyboard.js.)
-	const ghost = element("div", "pbx-ghost")
-	ghost.setAttribute("aria-hidden", "true")
+	const wordGhost = element("div", "pbx-word-ghost")
+	wordGhost.setAttribute("aria-hidden", "true")
 	// Attach and record, side by side (in the bubble look, record at the end, in the send button's place while there is
 	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes the record button's place,
 	// beside attach, and the send button shows (the recording is something to send).
@@ -1364,6 +1612,7 @@ function mount(host, options) {
 
 	placeholder.textContent = placeholderText
 	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
+	for (const band of [bandTop, bandBottom]) band.inert = true
 	recording.type = "button"
 	recording.hidden = true
 	recording.append(recordingGlyph, recordingTime)
@@ -1383,23 +1632,29 @@ function mount(host, options) {
 	editor.setAttribute("aria-label", placeholderText || tr("Message"))
 	editor.setAttribute("aria-placeholder", placeholderText)
 	editor.setAttribute("autocapitalize", "sentences")
-	editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
+	editor.setAttribute("enterkeyhint", touchTyping() ? "enter" : "send")
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
-	// The text and what is drawn over it, apart from the glass (prompt.css's `.pbx-layer`): the bands' blur takes in the
-	// box's own text only, never the conversation passing behind.
+	// The text and what is drawn over it, apart from the glass and cut at the box's edges (prompt.css's `.pbx-layer`);
+	// past them, the bands show the text's blurred echo, never the conversation passing behind.
 	const layer = element("div", "pbx-layer")
-	layer.append(editor, placeholder, bandTop, bandBottom, caret, ghost)
+	// A suggestion: grey words after the caret, at the text's end (`offerSuggestion`).
+	const ghost = element("div", "pbx-ghost")
+	ghost.setAttribute("aria-hidden", "true")
+	ghost.hidden = true
+	layer.append(editor, placeholder, bandTop, bandBottom, caret, ghost, wordGhost)
 	root.append(
 		glass,
 		layer,
+		bandTop,
+		bandBottom,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,
 		...(bubble && takesFiles ? [sendBar] : [])
 	)
-	root.toggleAttribute("data-touch", isTouch())
+	root.toggleAttribute("data-touch", touchTyping())
 	root.append(mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
@@ -1433,6 +1688,7 @@ function mount(host, options) {
 	let touch = null // a finger on a chip: {chip, x, y, shown, part} (shown: its preview showed as the finger came down)
 	let scrub = null // a voice message's bars being dragged: {chip, bars, pointer}
 	let recordingFile = null // the voice message being recorded, in the text: while it records, and until it is in
+	let justRecorded = null // the voice message last recorded here, once in: picked as it came, typing goes after it
 	let finishTimer = 0 // a recording stopped: how long its chip waits for its voice message
 	let pointerHeld = false // a mouse button or a finger is down on the text: the browser is placing the caret
 
@@ -1453,10 +1709,14 @@ function mount(host, options) {
 	// How far the text reaches past the box's edges now: past it, it is under the bands' blur.
 	const reach = () => (root.hasAttribute("data-overflows") ? depthPx : 0)
 
+	// The bands' echo of the text: where each band's window starts, from the editor's top (`offset`, measured at each
+	// layout), whether the copies want the text again (`echoStale`), and the frame that brings it.
 	const bandStates = [
-		{band: bandTop, direction: "to top", layers: [], reach: -1},
-		{band: bandBottom, direction: "to bottom", layers: [], reach: -1},
+		{band: bandTop, direction: "to top", steps: buildEcho(bandTop), reach: -1, offset: 0},
+		{band: bandBottom, direction: "to bottom", steps: buildEcho(bandBottom), reach: -1, offset: 0},
 	]
+	let echoStale = true
+	let echoFrame = 0
 
 	const cleanups = []
 	const listen = (target, type, handler, capture = false) => {
@@ -1561,9 +1821,12 @@ function mount(host, options) {
 		scheduleCaret(false)
 	}
 
-	// Something to send: words or files, or a voice message being recorded (sent with them).
+	// Something to send: words or files, or a voice message being recorded here (sent with them); never one recorded on
+	// another device, which is sent from there.
 	function canSend() {
-		return !disabled && (current().text.trim() !== "" || recordingState !== "idle")
+		if (disabled) return false
+		if (recordingState === "elsewhere") return getContent().text.trim() !== ""
+		return current().text.trim() !== "" || recordingState !== "idle"
 	}
 
 	function updateReady() {
@@ -1586,7 +1849,7 @@ function mount(host, options) {
 
 	function emit() {
 		// A voice message recording whose chip left the text (deleted, cut, however) is thrown away: it stops, for good.
-		if (recordingFile && !recordingFile.finishing && recordingState !== "idle" && !model.files.includes(recordingFile)) {
+		if (recordingFile && !recordingFile.finishing && !recordingFile.elsewhere && recordingState !== "idle" && !model.files.includes(recordingFile)) {
 			const file = recordingFile
 			recordingFile = null
 			clearTimeout(finishTimer)
@@ -1594,6 +1857,7 @@ function mount(host, options) {
 			notify("onDiscard")
 		}
 		notify("onChange", getContent())
+		suggestionFollows()
 	}
 
 	// ---- History ---------------------------------------------------------------------------------------------------
@@ -1808,8 +2072,9 @@ function mount(host, options) {
 	// A deletion the browser would get wrong is done here, on the text: one that touches a chip, and one from a place that
 	// is no text of the editor's own (an anchor, a place between elements), where the browser would delete only the
 	// anchor's invisible character, or nothing. A file goes only once picked (clicked or tapped, which selects it, its
-	// outline showing: `pickChip`), or within a selection: from a caret beside it, a deletion steps
-	// over it, deleting nothing, and one reaching further (a word, a line) deletes the text around it and keeps it.
+	// outline showing: `pickChip`), or within a selection: from a caret beside it, a deletion of a character does nothing
+	// (the caret stays on its side), and one reaching further (a word, a line) deletes the text on the caret's side of it
+	// and keeps it.
 	// Whether it did it.
 	function deleteWithChips(event, type) {
 		const state = scan()
@@ -1823,21 +2088,33 @@ function mount(host, options) {
 			const besideChip = text[start - 1] === OBJECT || text[start] === OBJECT
 			const placeOnly = besideChip && (!inOwnText(node) || !!node.parentElement?.closest(".pbx-anchor"))
 			const backward = type.endsWith("Backward")
+			// A file stands as a block of characters that a key cannot delete: from beside it, Backspace (or Delete)
+			// does nothing, and the caret stays where it is, never jumping to its other side.
 			if (type === "deleteContentBackward" && text[start - 1] === OBJECT) {
 				event.preventDefault()
-				stepTo(collapsed(start - 1))
 				return true
 			}
 			if (type === "deleteContentForward" && text[end] === OBJECT) {
 				event.preventDefault()
-				stepTo(collapsed(end + 1))
 				return true
 			}
+			// Nothing before the text's start, or after its end, to delete: the browser would otherwise put an empty
+			// line there.
+			if ((backward && start === 0) || (!backward && end === text.length)) {
+				event.preventDefault()
+				return true
+			}
+			// A deletion reaching further (a word, a line) stops at the first file on its way: it deletes the text on
+			// the caret's side of it, never what lies beyond.
+			const caret = start
+			const stopAtChip = ([a, b]) =>
+				backward ? [Math.max(a, text.lastIndexOf(OBJECT, caret - 1) + 1), b] : [a, Math.min(b, chipFrom(text, caret))]
 			if (placeOnly) {
 				const span = deletionSpan(state, type, start)
 				if (!span) return false
 				event.preventDefault()
-				if (span[0] !== span[1]) keepChipsIn(state, span[0], span[1], backward)
+				const [a, b] = stopAtChip(span)
+				if (a < b) edit(a, b, "", [], "delete", collapsed(a))
 				return true
 			}
 			const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
@@ -1849,7 +2126,8 @@ function mount(host, options) {
 			}
 			if (start === end || !text.slice(start, end).includes(OBJECT)) return false
 			event.preventDefault()
-			keepChipsIn(state, start, end, backward)
+			const [a, b] = stopAtChip([start, end])
+			if (a < b) edit(a, b, "", [], "delete", collapsed(a))
 			return true
 		}
 		if (!text.slice(start, end).includes(OBJECT)) return false
@@ -1858,18 +2136,10 @@ function mount(host, options) {
 		return true
 	}
 
-	// Deletes the text from `start` to `end` but the files in it, which stay, side by side; the caret after them going
-	// backward, before them going forward.
-	function keepChipsIn(state, start, end, backward) {
-		const text = state.text
-		const first = countObjects(text, 0, start)
-		const count = countObjects(text, start, end)
-		const kept = OBJECT.repeat(count)
-		if (kept.length === end - start) {
-			stepTo(collapsed(backward ? start : end))
-			return
-		}
-		edit(start, end, kept, state.files.slice(first, first + count), "delete", collapsed(backward ? start + count : start))
+	// Where the first file at or after `offset` stands in `text` (its end, if none).
+	function chipFrom(text, offset) {
+		const at = text.indexOf(OBJECT, offset)
+		return at < 0 ? text.length : at
 	}
 
 	// The caret moved there, nothing deleted.
@@ -2086,7 +2356,7 @@ function mount(host, options) {
 			face.append(icon("stars-minimalistic"))
 		} else {
 			face.dataset.tone = String(clamp(Math.trunc(Number(party.tone) || 0), 0, 2))
-			face.textContent = typeof party.initials === "string" && party.initials ? party.initials : "?"
+			face.append(icon("user-rounded"))
 		}
 		const who = element("span", "pbx-party-who")
 		const name = element("span", "pbx-party-name")
@@ -2179,6 +2449,30 @@ function mount(host, options) {
 		notify("onCorrect", corrected)
 	}
 
+	// Selects the word of `said` (a transcript being corrected) under the point (x, y) of the screen, and only it, its
+	// field focused: whether there was a word there.
+	function selectWordAt(said, x, y) {
+		let node = null
+		let at = 0
+		if (document.caretPositionFromPoint) {
+			const position = document.caretPositionFromPoint(x, y)
+			if (position) [node, at] = [position.offsetNode, position.offset]
+		} else if (document.caretRangeFromPoint) {
+			const range = document.caretRangeFromPoint(x, y)
+			if (range) [node, at] = [range.startContainer, range.startOffset]
+		}
+		if (!node || node.nodeType !== 3 || !said.contains(node)) return false
+		const [from, to] = wordAround(node.data, at)
+		if (from === to) return false
+		if (document.activeElement !== said) said.focus({preventScroll: true})
+		try {
+			getSelection()?.setBaseAndExtent(node, from, node, to)
+		} catch {
+			return false
+		}
+		return true
+	}
+
 	// The text of a transcript being corrected, its new lines kept, however the browser made them.
 	function linesOf(said) {
 		const text = typeof said.innerText === "string" ? said.innerText : said.textContent
@@ -2245,7 +2539,7 @@ function mount(host, options) {
 	}
 
 	function hideCaret() {
-		ghost.removeAttribute("data-shown")
+		wordGhost.removeAttribute("data-shown")
 		if (!caretShown) return
 		caretShown = false
 		caret.removeAttribute("data-shown")
@@ -2373,10 +2667,12 @@ function mount(host, options) {
 			if (item) {
 				const box = item.node.getBoundingClientRect()
 				const style = getComputedStyle(item.node)
-				// After a picture (standing at the left of its line, the text beside it): where what is typed next goes,
-				// right of it, on its first line, not halfway down its side.
-				if (previous === OBJECT && style.float === "left") {
-					const x = box.right + (parseFloat(style.marginRight) || 0)
+				// Beside a file taller than a line (a picture, a page, a square: in the text's flow, its top on its line's
+				// top, the words beside it on that first line): the caret stands on that first line, not halfway down its
+				// side.
+				if (box.height > lineHeight() * 1.5) {
+					const margin = previous === OBJECT ? parseFloat(style.marginRight) || 0 : 0
+					const x = previous === OBJECT ? box.right + margin / 2 : box.left
 					const lineTop = box.top - (parseFloat(style.marginTop) || 0)
 					return {x, top: lineTop + lineHeight() / 2 - tall / 2, height: tall}
 				}
@@ -2441,7 +2737,10 @@ function mount(host, options) {
 	// the bands' blur (prompt.css).
 	function markOverflow() {
 		const overflows = editor.scrollHeight > editor.clientHeight + 1
-		if (overflows !== root.hasAttribute("data-overflows")) scrollEdge = null
+		if (overflows !== root.hasAttribute("data-overflows")) {
+			scrollEdge = null
+			scheduleEcho()
+		}
 		root.toggleAttribute("data-overflows", overflows)
 	}
 
@@ -2499,21 +2798,21 @@ function mount(host, options) {
 	// The ghost of the suggested word, right after the caret, as far as the text's right side (faded where it is cut).
 	function placeGhost(x, y, height, right) {
 		const room = right - (x + 3)
-		if (!ghostText || !drawsCaret || room < 24) return ghost.removeAttribute("data-shown")
+		if (!ghostText || !drawsCaret || room < 24) return wordGhost.removeAttribute("data-shown")
 		if (!ghostFont) {
 			const style = getComputedStyle(editor)
 			ghostFont = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-			ghost.style.font = ghostFont
-			ghost.style.letterSpacing = style.letterSpacing
+			wordGhost.style.font = ghostFont
+			wordGhost.style.letterSpacing = style.letterSpacing
 		}
-		ghost.style.transform = `translate(${x + 3}px, ${y}px)`
-		ghost.style.height = `${height}px`
-		ghost.style.lineHeight = `${height}px`
-		ghost.style.maxWidth = `${room}px`
-		ghost.setAttribute("data-shown", "")
+		wordGhost.style.transform = `translate(${x + 3}px, ${y}px)`
+		wordGhost.style.height = `${height}px`
+		wordGhost.style.lineHeight = `${height}px`
+		wordGhost.style.maxWidth = `${room}px`
+		wordGhost.setAttribute("data-shown", "")
 	}
 
-	// ---- Polybius's own keyboard (keyboard.js), on a phone where its person turned it on ----------------------------
+	// ---- Polybius's own keyboard (keyboard.js), on a touch screen with no keyboard plugged in ---------------------
 
 	const ownKeyboard = () => window.polybiusKeyboard
 	const keyboardWanted = () => !disabled && !!ownKeyboard()?.wanted?.()
@@ -2531,6 +2830,9 @@ function mount(host, options) {
 		drawsCaret = own
 		editor.spellcheck = !own
 		root.toggleAttribute("data-own-keyboard", own)
+		// (A keyboard plugged in, or no longer: Enter and the send bar follow.)
+		root.toggleAttribute("data-touch", touchTyping())
+		editor.setAttribute("enterkeyhint", touchTyping() ? "enter" : "send")
 		if (own && focused()) ownKeyboard().show(keyboardHooks)
 		scheduleCaret(false)
 	}
@@ -2628,8 +2930,8 @@ function mount(host, options) {
 		ghost(text) {
 			if (text === ghostText) return
 			ghostText = text
-			ghost.textContent = text
-			if (!text) ghost.removeAttribute("data-shown")
+			wordGhost.textContent = text
+			if (!text) wordGhost.removeAttribute("data-shown")
 			scheduleCaret(false)
 		},
 		// Whether there is something to send (the keyboard's bar sends it, swiped up), and sending it. A box without
@@ -2642,6 +2944,67 @@ function mount(host, options) {
 
 	listen(window, "polybius-keyboard", applyInputMode)
 
+	// ---- The bands' echo: the text again in each step, set as the editor sets it, following its scroll ------------
+
+	// Where each band's window stands from the editor's top, and the editor's padding and width on every copy: read at
+	// each layout, and whenever the text changed (its height may have).
+	function measureEcho() {
+		const box = root.getBoundingClientRect()
+		const text = editor.getBoundingClientRect()
+		const top = text.top - box.top - root.clientTop
+		// The top band's window ends at the box's top edge, as deep as the band; the bottom one's starts at its bottom
+		// edge.
+		bandStates[0].offset = top + (bandStates[0].steps[0]?.pane.offsetHeight || 2 * depthPx)
+		bandStates[1].offset = top - root.clientHeight
+		const style = getComputedStyle(editor)
+		const padding = `${style.paddingTop} ${style.paddingRight} ${style.paddingBottom} ${style.paddingLeft}`
+		const width = `${editor.offsetWidth}px`
+		for (const state of bandStates) {
+			for (const {copy} of state.steps) {
+				if (copy.style.padding !== padding) copy.style.padding = padding
+				if (copy.style.width !== width) copy.style.width = width
+			}
+		}
+	}
+
+	// Each copy where the text is now, as it scrolls (in the scroll's own event, so that it keeps up with it).
+	function placeEcho() {
+		const scrolled = editor.scrollTop
+		for (const state of bandStates) {
+			const shift = `translateY(${(state.offset - scrolled).toFixed(2)}px)`
+			for (const {copy} of state.steps) copy.style.transform = shift
+		}
+	}
+
+	// The echo brought up to date: only while the text scrolls past the edges (the bands show nothing otherwise).
+	function refreshEcho() {
+		if (destroyed || !root.hasAttribute("data-overflows")) return
+		if (echoStale) {
+			echoStale = false
+			const html = editor.innerHTML
+			for (const state of bandStates) for (const {copy} of state.steps) copy.innerHTML = html
+		}
+		measureEcho()
+		placeEcho()
+	}
+
+	function scheduleEcho() {
+		if (echoFrame || destroyed) return
+		echoFrame = requestAnimationFrame(() => {
+			echoFrame = 0
+			refreshEcho()
+		})
+	}
+
+	if (typeof MutationObserver === "function") {
+		const changes = new MutationObserver(() => {
+			echoStale = true
+			scheduleEcho()
+		})
+		changes.observe(editor, {childList: true, subtree: true, characterData: true, attributes: true})
+		cleanups.push(() => changes.disconnect())
+	}
+
 	// ---- Layout: the text's insets, the bands and the caret follow every change of size, in the same frame ---------
 
 	function layout() {
@@ -2653,11 +3016,11 @@ function mount(host, options) {
 		// (Its size changed: whether its text scrolls may have too, its stylesheet just in, say.)
 		markOverflow()
 		const style = getComputedStyle(root)
-		// How far the text goes on past the box's edges, under the bands' blur: a line and a half, and never less than
-		// the blur needs to grow to its full strength, so that the text is gone where it ends.
-		const full = cssNumber(style, "--blur-radius", 8) / Math.max(cssNumber(style, "--blur-slope-tight", 0.2), 0.01)
+		// How far the text goes on past the box's edges: two lines, and never less than the blur needs to grow to its
+		// full strength. Its echo in the bands goes on twice as far, melting into the conversation (prompt.css).
+		const full = echoRamp(style)
 		const line = parseFloat(getComputedStyle(editor).lineHeight) || 24
-		depthPx = Math.max(Math.round(line * 1.5), Math.ceil(full) + 4)
+		depthPx = Math.max(Math.round(line * 2), Math.ceil(full) + 4)
 		const depth = `${depthPx}px`
 		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
 			root.style.setProperty("--pbx-fade-depth", depth)
@@ -2665,8 +3028,9 @@ function mount(host, options) {
 		}
 		for (const state of bandStates) {
 			state.band.hidden = flat
-			if (!flat) paintRamp(state.band, state, state.direction, depthPx, style)
+			if (!flat) paintEcho(state, depthPx, style)
 		}
+		refreshEcho()
 		placeCaret(false)
 		placeMentions()
 		placePreview()
@@ -2674,6 +3038,208 @@ function mount(host, options) {
 
 	const sizes = new ResizeObserver(layout)
 	for (const watched of [root, editor, tools]) sizes.observe(watched)
+
+	// ---- Suggestions -----------------------------------------------------------------------------------------------
+
+	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, rest)`),
+	// grey words show after the caret while it is at the text's end: Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their
+	// first word, Escape puts them away, a click or a tap on them takes them. In an empty box they show in the
+	// placeholder's place, focused or not. Typing what they say keeps the rest; anything else asks again, after a pause.
+	let suggesting = false // the host suggests (`setSuggesting`)
+	let suggestion = null // {text: the text it follows, rest: the words it adds}
+	let suggestTimer = 0
+	let askedFor = null // the text last asked about
+	let ghostMinHeight = "" // the editor's height while the words need more lines than the text
+	// How long a pause in typing is before asking.
+	const SUGGEST_PAUSE = 450
+
+	// The caret, collapsed at the text's end (or, the box without focus, an empty box). A box holding only spaces (the
+	// one left after a voice message, say) is empty: the words show after them, wherever the caret stands.
+	function caretAtEnd() {
+		if (model.text.trim() === "" && !model.files.length) return true
+		if (!focused()) return false
+		const range = readSelection()
+		return !!range && range.start === range.end && range.end === model.text.length
+	}
+
+	function suggestionWanted() {
+		return (
+			suggesting &&
+			!destroyed &&
+			!disabled &&
+			!lifting &&
+			!composing &&
+			mentions.hidden &&
+			!move &&
+			recordingState === "idle" &&
+			model.text.length <= 4000 &&
+			caretAtEnd()
+		)
+	}
+
+	function ghostShown() {
+		return !ghost.hidden
+	}
+
+	// After a change of the text or the caret: the words follow what was typed of them, else go, and are asked again.
+	function suggestionFollows() {
+		if (!suggesting) return
+		if (suggestion && suggestion.text !== model.text) {
+			const typed = model.text.startsWith(suggestion.text) ? model.text.slice(suggestion.text.length) : null
+			if (typed !== null && typed && suggestion.rest.startsWith(typed) && typed.length < suggestion.rest.length) {
+				suggestion = {text: model.text, rest: suggestion.rest.slice(typed.length)}
+			} else suggestion = null
+		}
+		drawGhost()
+		if (!suggestion) askSoon(SUGGEST_PAUSE)
+	}
+
+	function askSoon(delay) {
+		clearTimeout(suggestTimer)
+		if (!suggestionWanted()) return
+		suggestTimer = setTimeout(() => {
+			if (!suggestionWanted() || suggestion || askedFor === model.text) return
+			askedFor = model.text
+			notify("onSuggest", model.text)
+		}, delay)
+	}
+
+	// The host's words for `text`: shown if the text is still that, or went on as they say.
+	function offerSuggestion(text, rest) {
+		if (destroyed || !suggesting || typeof text !== "string" || typeof rest !== "string") return
+		if (askedFor === text) askedFor = null
+		rest = rest.split(OBJECT).join("").replace(/\r\n?/g, "\n")
+		if (!rest.trim()) return
+		let at = text
+		if (model.text !== text) {
+			const typed = model.text.startsWith(text) ? model.text.slice(text.length) : null
+			if (typed === null || !rest.startsWith(typed) || typed.length >= rest.length) return
+			rest = rest.slice(typed.length)
+			at = model.text
+		}
+		suggestion = {text: at, rest}
+		drawGhost()
+	}
+
+	function hideGhost() {
+		if (!ghost.hidden) {
+			ghost.hidden = true
+			ghost.replaceChildren()
+		}
+		if (ghostMinHeight) {
+			ghostMinHeight = ""
+			editor.style.removeProperty("min-height")
+		}
+		placeholder.style.removeProperty("visibility")
+	}
+
+	// The words drawn after the text: a copy of the text, unseen, set as the editor sets it, then the words.
+	function drawGhost() {
+		if (!suggestion || suggestion.text !== model.text || !suggestionWanted()) {
+			hideGhost()
+			return
+		}
+		const style = getComputedStyle(editor)
+		const copy = [
+			"fontFamily",
+			"fontSize",
+			"fontWeight",
+			"fontStyle",
+			"fontStretch",
+			"fontFeatureSettings",
+			"fontVariationSettings",
+			"letterSpacing",
+			"wordSpacing",
+			"lineHeight",
+			"whiteSpace",
+			"overflowWrap",
+			"wordBreak",
+			"tabSize",
+			"paddingTop",
+			"paddingRight",
+			"paddingBottom",
+			"paddingLeft",
+			"textAlign",
+			"direction",
+		]
+		for (const name of copy) ghost.style[name] = style[name]
+		ghost.style.top = `${editor.offsetTop}px`
+		ghost.style.left = `${editor.offsetLeft}px`
+		ghost.style.width = `${editor.offsetWidth}px`
+		const text = document.createElement("span")
+		text.className = "pbx-ghost-text"
+		text.textContent = suggestion.rest
+		const unseen = document.createElement("span")
+		unseen.className = "pbx-ghost-unseen"
+		for (const node of editor.childNodes) {
+			const clone = node.cloneNode(true)
+			if (clone.nodeType === Node.ELEMENT_NODE) {
+				clone.removeAttribute("id")
+				for (const inner of clone.querySelectorAll("[id]")) inner.removeAttribute("id")
+			}
+			unseen.append(clone)
+		}
+		ghost.replaceChildren(unseen, text)
+		ghost.hidden = false
+		placeholder.style.visibility = "hidden"
+		// (Words running onto more lines than the text: the box grows for them, up to its height.)
+		const needed = ghost.offsetHeight
+		if (needed > editor.offsetHeight + 1) {
+			ghostMinHeight = `${needed}px`
+			editor.style.minHeight = ghostMinHeight
+		} else if (ghostMinHeight && needed < parseFloat(ghostMinHeight) - 1) {
+			ghostMinHeight = ""
+			editor.style.removeProperty("min-height")
+		}
+		ghost.style.transform = `translateY(${-editor.scrollTop}px)`
+	}
+
+	// Takes the words (or, `word`, their first word and the spaces before it), as if typed.
+	function takeSuggestion(word) {
+		if (!suggestion || suggestion.text !== model.text) return false
+		let taken = suggestion.rest
+		if (word) {
+			const match = /^\s*[^\s]+/.exec(taken)
+			taken = match ? match[0] : taken
+		}
+		const rest = suggestion.rest.slice(taken.length)
+		if (!focused()) takeFocusAt(atEnd())
+		const end = atEnd()
+		edit(end.start, end.end, taken, [], "type", collapsed(end.start + taken.length))
+		suggestion = rest.trim() ? {text: model.text, rest} : null
+		askedFor = null
+		drawGhost()
+		scheduleCaret(true)
+		if (!suggestion) askSoon(SUGGEST_PAUSE)
+		return true
+	}
+
+	function dropSuggestion() {
+		suggestion = null
+		askedFor = model.text
+		clearTimeout(suggestTimer)
+		hideGhost()
+	}
+
+	function setSuggesting(flag) {
+		if (destroyed) return
+		suggesting = !!flag
+		if (!suggesting) {
+			suggestion = null
+			askedFor = null
+			clearTimeout(suggestTimer)
+			hideGhost()
+			return
+		}
+		askSoon(SUGGEST_PAUSE)
+	}
+
+	// A click or a tap on the words takes them (the box's focus kept, on a phone its keyboard raised as a tap does).
+	listen(ghost, "pointerdown", (event) => {
+		if (!event.target.closest?.(".pbx-ghost-text")) return
+		event.preventDefault()
+		takeSuggestion(false)
+	})
 
 	// ---- Events: the editor ----------------------------------------------------------------------------------------
 
@@ -2745,10 +3311,26 @@ function mount(host, options) {
 				return
 			}
 		}
+		// The suggestion's words: Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their first word, Escape puts them away.
+		if (ghostShown()) {
+			const bare = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
+			const byWord = key === "ArrowRight" && !event.shiftKey && !event.metaKey && (APPLE ? event.altKey && !event.ctrlKey : event.ctrlKey && !event.altKey)
+			if (((key === "Tab" || key === "ArrowRight") && bare) || byWord) {
+				event.preventDefault()
+				takeSuggestion(byWord)
+				return
+			}
+			if (key === "Escape" && bare) {
+				event.preventDefault()
+				dropSuggestion()
+				return
+			}
+		}
 		if (key === "Enter") {
 			if (disabled) return
 			event.preventDefault()
-			if (event.shiftKey || isTouch() || caretInCode()) insertNewline()
+			// (Enter sends whatever the box holds, wherever the caret is, in a code block too: Shift+Enter breaks the line.)
+			if (event.shiftKey || touchTyping()) insertNewline()
 			else submit()
 			return
 		}
@@ -3303,6 +3885,12 @@ function mount(host, options) {
 			if (chip && chip === previewed && (event.pointerType !== "mouse" || partAt(event.target, chip) === "text")) return
 			// (A press in the preview itself: its transcript scrolled, or pressed into to correct it.)
 			if (preview.contains(event.target)) return
+			// (The record button, or the recording's pill, stopping the recording whose transcript shows: its menu stays,
+			// and goes on to show the voice message's transcript once it is made.)
+			if (previewed && isRecording(previewed[FILE]) && (recordButton.contains(event.target) || recording.contains(event.target)))
+				return
+			// (A key of Polybius's keyboard, typing into the transcript.)
+			if (event.target.closest?.(".pkb") && preview.contains(document.activeElement)) return
 			hidePreview()
 		},
 		true
@@ -3328,8 +3916,8 @@ function mount(host, options) {
 		if (event.pointerType !== "mouse" || event.buttons) return
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || !editor.contains(chip) || chip === previewed) return
-		// (A voice message's transcript shows from its button, as a menu.)
-		if (isVoice(chip[FILE]) || isRecording(chip[FILE])) return
+		// (A voice message's transcript shows from its button, as a menu; a sound file shows all it has.)
+		if (isVoice(chip[FILE]) || isRecording(chip[FILE]) || isAudioFile(chip[FILE])) return
 		clearTimeout(previewTimer)
 		previewTimer = setTimeout(() => showPreview(chip), HOVER_DELAY)
 	})
@@ -3339,12 +3927,15 @@ function mount(host, options) {
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || (event.relatedTarget && chip.contains(event.relatedTarget))) return
 		clearTimeout(previewTimer)
-		// (A voice message's transcript, a menu, stays until a press elsewhere.)
-		if (previewed === chip && !isVoice(chip[FILE])) hidePreview()
+		// (A voice message's transcript, a menu, stays until a press elsewhere; so does a recording's, the mouse going
+		// to the record button to stop it.)
+		if (previewed === chip && !isVoice(chip[FILE]) && !isRecording(chip[FILE])) hidePreview()
 	})
 
 	listen(editor, "focus", () => {
+		lastBox = instance
 		root.setAttribute("data-focus", "")
+		if (suggesting) suggestionFollows()
 		scheduleCaret(false)
 		if (keyboardWanted()) ownKeyboard().show(keyboardHooks)
 	})
@@ -3356,11 +3947,21 @@ function mount(host, options) {
 		dismissed = -1
 		hideMentions()
 		ownKeyboard()?.hide?.(keyboardHooks)
+		if (suggesting) drawGhost()
 	})
 
 	listen(editor, "scroll", () => {
-		hidePreview()
+		// (A preview follows its chip while the chip stays in sight in the box, as its text moves under a change of
+		// size, a chip drawn again; scrolled out of sight, it goes.)
+		if (previewed) {
+			const box = root.getBoundingClientRect()
+			const chip = previewed.getBoundingClientRect()
+			if (chip.bottom > box.top && chip.top < box.bottom) placePreview()
+			else hidePreview()
+		}
 		scheduleCaret(false)
+		if (root.hasAttribute("data-overflows")) placeEcho()
+		if (!ghost.hidden) ghost.style.transform = `translateY(${-editor.scrollTop}px)`
 	})
 	listen(window, "resize", () => {
 		scrollEdge = null
@@ -3382,12 +3983,13 @@ function mount(host, options) {
 		// the drawn one is: under them it went out of sight.
 		if (isTouch() && !drawsCaret && focused() && !composing && !lifting && selectionInEditor()?.isCollapsed) revealCaret()
 		updateMentions(false)
+		if (suggesting) {
+			drawGhost()
+			if (!suggestion) askSoon(SUGGEST_PAUSE)
+		}
 	})
 
-	listen(coarsePointer, "change", () => {
-		editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
-		applyInputMode()
-	})
+	listen(coarsePointer, "change", applyInputMode)
 
 	// ---- Events: files dropped anywhere on the box -----------------------------------------------------------------
 
@@ -3470,9 +4072,10 @@ function mount(host, options) {
 		const row = event.target.closest?.(".pbx-party")
 		return row && mentions.contains(row) ? Number(row.dataset.index) : -1
 	}
-	// A voice message's transcript, corrected in its menu: Enter starts a new line (a transcript has paragraphs), and
-	// never reaches the box; what is typed is kept once it loses focus (⌘/Ctrl+Enter, a press elsewhere), and handed to
-	// the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
+	// A voice message's transcript, corrected in its menu, takes Enter as the box does: Enter keeps what is typed and
+	// closes the menu, back to the box; Shift+Enter starts a new line (a transcript has paragraphs), as Enter does when
+	// typing on a touch screen. Enter never reaches the box. What is typed is kept too once it loses focus (a press
+	// elsewhere), and handed to the host, which saves it; Escape puts back what it said. Emptied, it is put back too.
 	const transcriptIn = (event) => {
 		const said = event.target.closest?.(".voice-said-text[data-editable]")
 		return said && preview.contains(said) ? said : null
@@ -3485,10 +4088,11 @@ function mount(host, options) {
 			event.stopPropagation()
 			said.textContent = typeof previewedFile?.transcript === "string" ? previewedFile.transcript.trim() : ""
 			said.blur()
-		} else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+		} else if (event.key === "Enter" && !event.shiftKey && !touchTyping()) {
 			event.preventDefault()
 			event.stopPropagation()
-			said.blur()
+			hidePreview()
+			editor.focus({preventScroll: true})
 		} else if (event.key === "Enter") {
 			// (The new line is the field's own; nothing around it takes Enter for sending.)
 			event.stopPropagation()
@@ -3498,6 +4102,33 @@ function mount(host, options) {
 		const said = transcriptIn(event)
 		if (said) keepTranscript(said)
 	})
+	// Two quick taps on a word of a transcript being corrected select that word, and only it: an iPhone's own double
+	// tap there selected everything from the word to the transcript's end. The second tap's lift is the box's, never
+	// the browser's (no zoom, no selection of its own).
+	let saidTap = null
+	listen(
+		preview,
+		"touchend",
+		(event) => {
+			const said = transcriptIn(event)
+			const point = event.changedTouches?.[0]
+			if (!said || !point || event.touches.length) {
+				saidTap = null
+				return
+			}
+			const now = Date.now()
+			const again =
+				saidTap && saidTap.said === said && now - saidTap.at <= DOUBLE_TAP && Math.hypot(point.clientX - saidTap.x, point.clientY - saidTap.y) <= TAP_SLOP * 3
+			if (!again) {
+				saidTap = {said, at: now, x: point.clientX, y: point.clientY}
+				return
+			}
+			saidTap = null
+			if (!selectWordAt(said, point.clientX, point.clientY)) return
+			if (event.cancelable !== false) event.preventDefault()
+		},
+		{passive: false}
+	)
 
 	listen(mentions, "click", (event) => {
 		const index = partyIndex(event)
@@ -3537,7 +4168,7 @@ function mount(host, options) {
 			if (char === OBJECT) {
 				const file = files[index++]
 				if (isRecording(file)) {
-					if (!file.finishing && voiceAt === null) voiceAt = count
+					if (!file.finishing && !file.elsewhere && voiceAt === null) voiceAt = count
 					continue
 				}
 				keptFiles.push(copyFile(file))
@@ -3562,14 +4193,13 @@ function mount(host, options) {
 		render(true, focused() ? atEnd() : null)
 	}
 
-	// Where a chip goes in the text: at the caret (after a space, against a word), else at the end.
+	// Where a chip goes in the text: at the caret, else at the end. Never with a space character of its own: the room
+	// between a file and the words beside it is its own margin (prompt.css, `--chip-gap`), nothing to delete or leave
+	// behind once the file is gone.
 	function chipPlace() {
 		const text = model.text
 		if (!remembered) return {offset: text.length, insert: OBJECT}
-		const offset = clamp(remembered.end, 0, text.length)
-		const previous = text[offset - 1]
-		const spaced = offset > 0 && previous !== OBJECT && !/\s/.test(previous)
-		return {offset, insert: spaced ? ` ${OBJECT}` : OBJECT}
+		return {offset: clamp(remembered.end, 0, text.length), insert: OBJECT}
 	}
 
 	function insertFile(description) {
@@ -3578,6 +4208,10 @@ function mount(host, options) {
 		// The voice message just recorded takes its recording's place.
 		if (isVoice(description) && recordingFile && recordingFile.finishing && model.files.includes(recordingFile)) {
 			const file = recordingFile
+			// (Picked as it stopped, it stays picked once in: Delete throws it away at once.)
+			const range = (focused() && readSelection()) || remembered
+			const picked = !!range && range.end - range.start === 1 && model.text[range.start] === OBJECT &&
+				model.files[countObjects(model.text, 0, range.start)] === file
 			recordingFile = null
 			clearTimeout(finishTimer)
 			const heard = file.heard
@@ -3587,9 +4221,12 @@ function mount(host, options) {
 			// (What was heard as it recorded shows in its menu until its transcript is made.)
 			if (typeof heard === "string" && heard && !file.transcript) file.heard = heard
 			for (const chip of editor.querySelectorAll(".pbx-chip")) if (chip[FILE] === file) drawChip(chip, file)
+			// (Its menu, if it shows, is the voice message's now.)
+			if (previewed && previewed[FILE] === file) showPreview(previewed)
 			refresh()
 			emit()
-			spaceAfter(file)
+			caretAfter(file)
+			if (picked) pickFile(file)
 			return
 		}
 		const file = copyFile(description)
@@ -3599,11 +4236,9 @@ function mount(host, options) {
 		edit(offset, offset, insert, [file], "file", collapsed(offset + insert.length))
 	}
 
-	// A space after a voice message just recorded, unless one follows it already (put there as it started recording,
-	// say), so that what is typed next stands apart from it: the caret, if it was against the chip, goes after the
-	// space. A box without focus takes it, on a computer, its caret after the space, to write on at once (the record
-	// key stopped it, from anywhere).
-	function spaceAfter(file) {
+	// The file `file` picked alone, the box taking focus on a computer; and, a voice message just recorded, what is
+	// typed while it is picked goes after it (`recordingPicked`).
+	function pickFile(file) {
 		const index = model.files.indexOf(file)
 		if (index < 0) return
 		let at = -1
@@ -3613,20 +4248,28 @@ function mount(host, options) {
 			break
 		}
 		if (at < 0) return
-		const wake = !focused() && !disabled && !isTouch() && !lifting
-		const next = model.text[at + 1]
-		if (next === " " || next === "\t" || next === "\u00a0") {
-			if (wake) takeFocusAt(collapsed(at + 2))
-			return
+		justRecorded = file
+		const range = {start: at, end: at + 1, backward: false}
+		remembered = range
+		if (!focused() && !isTouch() && !disabled && !lifting) editor.focus({preventScroll: true})
+		if (focused()) writeSelection(range)
+		refresh()
+	}
+
+	// The caret after a voice message just recorded, to write on beside it (its margin keeps the words apart from it,
+	// with no space character): a box without focus takes it, on a computer, its caret after the voice message, to
+	// write on at once (the record key stopped it, from anywhere).
+	function caretAfter(file) {
+		const index = model.files.indexOf(file)
+		if (index < 0) return
+		let at = -1
+		for (let i = 0, seen = -1; i < model.text.length; i++) {
+			if (model.text[i] !== OBJECT || ++seen !== index) continue
+			at = i
+			break
 		}
-		const now = (focused() && !lifting && readSelection()) || remembered
-		const moved = (offset) => (offset > at ? offset + 1 : offset)
-		const range =
-			wake || !now || (now.start === at + 1 && now.end === at + 1)
-				? collapsed(at + 2)
-				: {start: moved(now.start), end: moved(now.end), backward: !!now.backward}
-		edit(at + 1, at + 1, " ", [], "file", range)
-		if (wake) takeFocusAt(range)
+		if (at < 0) return
+		if (!focused() && !disabled && !isTouch() && !lifting) takeFocusAt(collapsed(at + 1))
 	}
 
 	// The box takes focus, its caret at `range`.
@@ -3659,23 +4302,34 @@ function mount(host, options) {
 		if (composing) adoptScreen()
 		recordingFile = {key: `recording-${Date.now()}`, name: "", recording: true, voice_label: label || "0:00"}
 		const {offset, insert} = chipPlace()
-		// With a space after it (unless one follows already), the caret after that: what is written beside it while it
-		// records stands apart from it, and once it is done, no second space comes (`spaceAfter`).
-		const next = model.text[offset]
-		const spaced = next === " " || next === "\t" || next === "\u00a0"
 		// (It starts picked, the box focused, as a file clicked: Delete throws it away at once. What is typed goes after
 		// it, never over it: `recordingPicked`.)
 		const at = offset + insert.indexOf(OBJECT)
-		edit(offset, offset, spaced ? insert : `${insert} `, [recordingFile], "file", {start: at, end: at + 1, backward: false})
-		if (!focused() && lastPointer === "mouse") editor.focus({preventScroll: true})
-		if (focused()) writeSelection(remembered)
+		edit(offset, offset, insert, [recordingFile], "file", {start: at, end: at + 1, backward: false})
+		// (On a computer, however it started, the record key from anywhere included: picked in a box with focus.)
+		if (!focused() && (lastPointer === "mouse" || !isTouch()) && !disabled) editor.focus({preventScroll: true})
+		// (Picked where its chip is now: what the host did as it changed may have moved it.)
+		const index = model.files.indexOf(recordingFile)
+		if (index >= 0) {
+			let chipAt = -1
+			for (let i = 0, seen = -1; i < model.text.length; i++) {
+				if (model.text[i] === OBJECT && ++seen === index) {
+					chipAt = i
+					break
+				}
+			}
+			if (chipAt >= 0) remembered = {start: chipAt, end: chipAt + 1, backward: false}
+		}
+		if (focused() && remembered) writeSelection(remembered)
 		refresh()
 	}
 
 	// The voice message being recorded, when it is picked alone (as it starts): the selection, else nothing.
+	// (So is one finishing, and the voice message just recorded while it is still picked, as it comes picked: what is
+	// typed never takes its place, only Delete does.)
 	function recordingPicked() {
-		const file = recordingFile
-		if (!file || file.finishing || !model.files.includes(file)) return null
+		const file = recordingFile || justRecorded
+		if (!file || !model.files.includes(file)) return null
 		const range = (focused() && readSelection()) || remembered
 		if (!range || range.end - range.start !== 1 || model.text[range.start] !== OBJECT) return null
 		return model.files[countObjects(model.text, 0, range.start)] === file ? range : null
@@ -3815,6 +4469,8 @@ function mount(host, options) {
 		const showing = !lifting && editor.firstChild !== null
 		model = {text: "", files: []}
 		remembered = null
+		// (What is suggested in an empty box may differ now: the message just sent is among the latest.)
+		askedFor = null
 		resetHistory()
 		if (showing) {
 			lifting = true
@@ -3840,22 +4496,67 @@ function mount(host, options) {
 		updateReady()
 	}
 
-	function focus() {
+	// The box takes focus, its caret where it last was (or, with `{end: true}`, after its last character or file: a
+	// conversation shown again, ready for Enter to send what it holds).
+	function focus(options) {
 		if (destroyed) return
 		editor.focus({preventScroll: true})
 		if (!focused()) return
 		const length = model.text.length
-		const range = remembered
+		const range = remembered && !(options && options.end)
 			? {start: clamp(remembered.start, 0, length), end: clamp(remembered.end, 0, length), backward: remembered.backward}
 			: atEnd()
 		writeSelection(range)
 		scheduleCaret(true)
 	}
 
+	// A voice message recorded on another device of the person's (`setRecording` with "elsewhere"): its chip at the
+	// text's end, its time running as there, its transcript's menu showing what is heard of it; the microphone is not
+	// red here, and nothing here stops it or throws it away. Its chip comes and goes without a change of the content:
+	// this device is not writing.
+	function showElsewhere(label) {
+		if (recordingFile && !recordingFile.elsewhere) return
+		if (!recordingFile) recordingFile = {key: `elsewhere-${Date.now()}`, name: "", recording: true, elsewhere: true, voice_label: label || "0:00"}
+		if (model.files.includes(recordingFile)) return
+		const kept = focused() ? readSelection() : null
+		model = {text: model.text + OBJECT, files: [...model.files, recordingFile]}
+		render(true, kept)
+	}
+
+	function hideElsewhere() {
+		const file = recordingFile
+		if (!file || !file.elsewhere) return
+		recordingFile = null
+		const index = model.files.indexOf(file)
+		if (index < 0) return
+		const kept = focused() ? readSelection() : null
+		let seen = -1
+		let text = ""
+		for (const char of model.text) {
+			if (char === OBJECT && ++seen === index) continue
+			text += char
+		}
+		model = {text, files: model.files.filter((f) => f !== file)}
+		render(true, kept && {start: Math.min(kept.start, text.length), end: Math.min(kept.end, text.length), backward: kept.backward})
+	}
+
 	function setRecording(update) {
 		if (destroyed) return
-		const state = update && (update.state === "recording" || update.state === "paused") ? update.state : "idle"
+		const given = update && update.state
+		const state = given === "recording" || given === "paused" || given === "elsewhere" ? given : "idle"
 		const label = update && update.label != null ? String(update.label) : ""
+		if (state === "elsewhere") {
+			if (recordingState !== "elsewhere" && recordingState !== "idle") return
+			recordingState = "elsewhere"
+			showElsewhere(label)
+			showRecordingTime(label)
+			updateReady()
+			return
+		}
+		if (recordingState === "elsewhere") {
+			hideElsewhere()
+			recordingState = "idle"
+		}
 		if (recordingTime.textContent !== label) recordingTime.textContent = label
 		if (state !== recordingState) {
 			const was = recordingState
@@ -3931,9 +4632,11 @@ function mount(host, options) {
 		hidePreview()
 		endLift()
 		cancelAnimationFrame(caretFrame)
+		cancelAnimationFrame(echoFrame)
 		clearTimeout(typingTimer)
 		clearTimeout(swallowTimer)
 		clearTimeout(finishTimer)
+		clearTimeout(suggestTimer)
 		stopWaiting()
 		sizes.disconnect()
 		for (const cleanup of cleanups.splice(0)) cleanup()
@@ -3944,7 +4647,14 @@ function mount(host, options) {
 
 	// ---- Starting ----------------------------------------------------------------------------------------------------
 
-	const instance = {showLinks: (live) => root.toggleAttribute("data-linky", live)}
+	const instance = {
+		showLinks: (live) => root.toggleAttribute("data-linky", live),
+		editor,
+		// (Enter pressed with the focus elsewhere in the conversation: see `onEnterAnywhere`.)
+		sendFromAway: () => {
+			if (!disabled && !lifting) submit()
+		},
+	}
 	if (!boxes.size) watchModifiers(true)
 	boxes.add(instance)
 	instance.showLinks(linksLive)
@@ -3972,6 +4682,8 @@ function mount(host, options) {
 		setRecordingTranscript,
 		setDisabled,
 		setParties,
+		setSuggesting,
+		offerSuggestion,
 		destroy,
 	}
 }

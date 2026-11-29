@@ -28,6 +28,7 @@
 //! | `updates.rs` `may_update`, view, apply, check, rollback; the agent's `update` tool | `Update` | admins, and those granted it (an agent: it and its asker) |
 //! | `updates.rs` `set_grant`, `cli.rs` `update allow/deny` | `GrantUpdate` | admins (the command line: the server's holder) |
 //! | `backups.rs` | `SetBackups` | admins |
+//! | `archiving.rs` the archive's folder | `SetArchive` | admins |
 //! | `builds.rs` | `CleanBuilds` | admins |
 //! | `address.rs` | `SetAddress` | admins |
 //! | `access.rs` admins list; `cli.rs` `admin` | `GrantAdmin` | admins (making or unmaking one: root on the server alone, `sudo polybius admin grant`) |
@@ -36,7 +37,6 @@
 //! | `agents.rs` `claude_bin`, sign-in, sign-out | `SignInAgent` | admins |
 //! | `channel_data.rs` `view` (the folder's path on the server) | `SeeServerPaths` | admins |
 //! | `monitor.rs` view, live, still watching | `WatchServer` | admins |
-//! | `conduct.rs` view, edit, reset (the agents' conduct, installation-wide); `cli.rs` `conduct` | `SetAgentConduct` | admins (the command line: the server's holder) |
 //! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication, publishing by hand; `cli.rs` `mirror` | `AllowMirror` | the workspace's heads, and admins (the command line: the server's holder) |
 //! | `workspaces.rs` make a workspace; `cli.rs` `workspace create` | `CreateWorkspace` | admins (the command line: the server's holder) |
 //! | `providers.rs` adding, changing or removing a provider every workspace shares | `ShareProviders` | admins |
@@ -44,14 +44,16 @@
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
+//! | `parties.rs` someone else's handle (a person's; an agent's: `agents.rs` `rename`, `ManageAgent`) | `RenameParty` | heads |
 //! | `access.rs` make or unmake a head; `cli.rs` `workspace head/unhead` | `MakeHead` | heads (the command line: the server's holder) |
 //! | `chat.rs` `create_channel` | `CreateChannel` | heads |
 //! | `order.rs` `reorder` | `OrderChannels` | heads |
 //! | `mirror.rs` view, the settings, a dry run; the workspace's base, its host key and its key | `SetMirror` | heads |
 //! | `providers.rs` the list, adding, changing or removing the workspace's own providers, listing a provider's models | `ManageProviders` | heads |
+//! | `suggest.rs` the workspace's suggestions: on or off, their provider and model | `SetSuggestions` | heads |
 //! | `archive.rs` list, unarchive | `SeeArchived`, `UnarchiveChannel` | heads |
 //! | `archive.rs` delete | `DeleteChannel` | heads |
-//! | `parties.rs` an agent's name and picture; `agents.rs` view, edit; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
+//! | `parties.rs` an agent's name and picture; `agents.rs` view, edit, archiving; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `usage.rs`; `limits.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
 //! | `jobs.rs` stop, work, stop an agent; `running.rs` view, stop | `StopAgentWork` | heads |
 //! | `approvals.rs` decide (instructions, held commits, requests for heads), `post`, `hold_commits`; `work.rs` the prompt | `DecideForHeads` | heads |
 //! | `profiles.rs`; `agent_tools.rs` channels and `read`; `work.rs` copies and the asker's channels; `archive.rs` archived reading; `drafting.rs`; `work/unmerged.rs`; `agent_access.rs` mounts; `approvals.rs` decide outside one's channels; `updates.rs` the announcing channel | `ReachEveryChannel` | heads |
@@ -169,6 +171,7 @@ pub enum Act {
     Update,
     GrantUpdate,
     SetBackups,
+    SetArchive,
     CleanBuilds,
     SetAddress,
     GrantAdmin,
@@ -176,7 +179,6 @@ pub enum Act {
     SignInAgent,
     SeeServerPaths,
     WatchServer,
-    SetAgentConduct,
     AllowMirror,
     CreateWorkspace,
     ShareProviders,
@@ -185,6 +187,7 @@ pub enum Act {
     EditWorkspace,
     Invite,
     SeeParties,
+    RenameParty,
     MakeHead,
     CreateChannel,
     OrderChannels,
@@ -197,6 +200,7 @@ pub enum Act {
     ReachEveryChannel,
     SetMirror,
     ManageProviders,
+    SetSuggestions,
     // A channel's.
     EditChannel,
     ManageChannelMembers,
@@ -215,6 +219,7 @@ impl Act {
             | Update
             | GrantUpdate
             | SetBackups
+            | SetArchive
             | CleanBuilds
             | SetAddress
             | GrantAdmin
@@ -222,14 +227,13 @@ impl Act {
             | SignInAgent
             | SeeServerPaths
             | WatchServer
-            | SetAgentConduct
             | AllowMirror
             | CreateWorkspace
             | ShareProviders
             | SetTranscription => Scope::Installation,
-            EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
-            | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel | SetMirror
-            | ManageProviders => Scope::Workspace,
+            EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
+            | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
+            | SetMirror | ManageProviders | SetSuggestions => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
         }
     }
@@ -243,6 +247,7 @@ impl Act {
             Update => words("update Polybius"),
             GrantUpdate => words("let someone update Polybius"),
             SetBackups => words("see and set the backups"),
+            SetArchive => words("see and set where the archive is"),
             CleanBuilds => words("see and clean the build folders"),
             SetAddress => words("change Polybius's address"),
             GrantAdmin => words("see who is an admin"),
@@ -250,7 +255,6 @@ impl Act {
             SignInAgent => words("sign an agent in or out"),
             SeeServerPaths => words("see where things are on the server"),
             WatchServer => words("watch the server"),
-            SetAgentConduct => words("set the agents' conduct"),
             AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it by hand"),
             CreateWorkspace => words("make a workspace"),
             ShareProviders => words("add or change the model providers every workspace shares"),
@@ -258,6 +262,7 @@ impl Act {
             EditWorkspace => words("change the workspace"),
             Invite => words("invite people"),
             SeeParties => words("see everyone's channels"),
+            RenameParty => words("change someone else's handle"),
             MakeHead => words("make someone a head, or no longer"),
             CreateChannel => words("make a channel"),
             OrderChannels => words("set the channels' order"),
@@ -270,6 +275,7 @@ impl Act {
             ReachEveryChannel => words("reach every channel"),
             SetMirror => words("set how a channel's code is published"),
             ManageProviders => words("add or change the workspace's model providers"),
+            SetSuggestions => words("set the suggestions in the message box"),
             EditChannel => words("change this channel"),
             ManageChannelMembers => words("invite people into this channel, or remove them"),
             GrantLead => words("decide who leads this channel"),
@@ -375,6 +381,7 @@ mod tests {
             leads: leads.to_vec(),
             picture: None,
             archived_at: None,
+            versioning: Default::default(),
         }
     }
 
@@ -384,6 +391,7 @@ mod tests {
         Act::Update,
         Act::GrantUpdate,
         Act::SetBackups,
+        Act::SetArchive,
         Act::CleanBuilds,
         Act::SetAddress,
         Act::GrantAdmin,
@@ -391,16 +399,16 @@ mod tests {
         Act::SignInAgent,
         Act::SeeServerPaths,
         Act::WatchServer,
-        Act::SetAgentConduct,
         Act::AllowMirror,
         Act::CreateWorkspace,
         Act::ShareProviders,
         Act::SetTranscription,
     ];
-    const WORKSPACE: [Act; 15] = [
+    const WORKSPACE: [Act; 17] = [
         Act::EditWorkspace,
         Act::Invite,
         Act::SeeParties,
+        Act::RenameParty,
         Act::MakeHead,
         Act::CreateChannel,
         Act::OrderChannels,
@@ -413,6 +421,7 @@ mod tests {
         Act::ReachEveryChannel,
         Act::SetMirror,
         Act::ManageProviders,
+        Act::SetSuggestions,
     ];
     const CHANNEL: [Act; 5] = [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate];
 

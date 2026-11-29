@@ -1,8 +1,9 @@
-// Polybius's own keyboard, for the message box (prompt.js) on a phone: the only one there, its
+// Polybius's own keyboard, for the message box (prompt.js) on a touch screen (a phone, a tablet): the only one there, its
 // layout and haptics as this device's person chose (Settings, Keyboard; kept on this device as `polybius-keyboard`,
 // keyboard.rs). The box asks the browser for no keyboard of
 // its own (`inputmode="none"`), and this one shows instead while the box has the focus: a pane of glass at the
-// screen's bottom, in the theme, the same on every phone, with no bar of the system's above it.
+// screen's bottom, in the theme, the same on every phone and tablet (no wider than a phone's turned on its side, on a
+// tablet: keyboard.css), with no bar of the system's above it.
 //
 // It lies over the app, which goes on behind it and shows through its glass, blurred: nothing is cut at its edge. As it
 // comes, it tells the page once how much of the window's bottom it covers (`--own-keyboard` and the classes
@@ -34,7 +35,7 @@
 // tapped pill puts its word in place of what was typed of it, with a space after. What is sent from the box teaches
 // it this person's words (kept on this device). A field that asks for them (`data-suggest`: a note's title and text) has
 // the same pills, floating right over the keyboard, with no ghost.
-// A finger on its keys never moves it, however it slides: only the bar takes it down. A tap outside it and the box puts
+// A finger on its keys never moves it, however it slides: only the bar takes it down (a control tapped takes no focus from the box). A tap outside it and the box puts
 // it away too. It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
 // Swiped down from the bar, the keyboard follows the finger and goes past a distance, else springs back; swiped up, a
 // tint and a blur rise over everything behind the keyboard, stronger as the finger goes, and let go past a distance the
@@ -96,13 +97,62 @@ function prefs() {
 	return readPrefs(text)
 }
 
-// A phone: a finger for a pointer, that cannot hover, on a screen whose shorter side is a phone's (a tablet keeps the
-// system's keyboard).
+// A touch screen: a finger for a pointer, that cannot hover (a phone, a tablet).
 const fingers = matchMedia("(pointer: coarse) and (hover: none)")
-const onPhone = () => fingers.matches && Math.min(screen.width || 0, screen.height || 0) < 600
+const onTouchScreen = () => fingers.matches
 
-// Whether the message box asks for this keyboard rather than the system's: always, on a phone.
-const wanted = () => onPhone()
+// A keyboard plugged in (an iPad's, a Bluetooth one on a phone): while its keys type, a touch screen works as a
+// computer does. A page is never told a keyboard is plugged in, so the keys tell it: one pressed while no keyboard shows
+// on screen (this one types without keys, and the system's takes a good part of the screen: `system-keyboard`,
+// index.html) comes from a keyboard plugged in. From then on the page's root has `hard-keys`: the message boxes send
+// with Enter and show no send bar (prompt.js), and the fields have the system's keyboard rather than this one (the
+// system's stays down while a keyboard is plugged in). Unplugged, the system's keyboard comes up at the next tap in a
+// field: the touch screen's ways come back with it, and this keyboard takes its place. The device remembers it
+// (`polybius-hard-keys`), so that an iPad whose keyboard stays plugged in starts as a computer, this keyboard never
+// showing for a moment at its first tap.
+const HARD_KEYS = "polybius-hard-keys"
+const page = document.documentElement
+const hardKeys = () => Boolean(page?.classList?.contains("hard-keys"))
+const coarse = matchMedia("(pointer: coarse)")
+
+function setHardKeys(on) {
+	if (hardKeys() === on) return
+	page.classList.toggle("hard-keys", on)
+	try {
+		if (on) localStorage.setItem(HARD_KEYS, "1")
+		else localStorage.removeItem(HARD_KEYS)
+	} catch {}
+	window.dispatchEvent(new CustomEvent(CHANGED))
+}
+
+try {
+	if (coarse.matches && localStorage.getItem(HARD_KEYS) === "1") page?.classList?.add("hard-keys")
+} catch {}
+
+// A key from a keyboard plugged in: a real key (not one a word being composed sends), with no keyboard on screen.
+function keyPressed(event) {
+	if (!event.isTrusted || hardKeys() || !coarse.matches || event.isComposing || event.keyCode === 229) return
+	if (!event.key || ["Unidentified", "Process", "Dead"].includes(event.key)) return
+	// (This keyboard sends no keys: one pressed while it shows comes from a keyboard plugged in too.)
+	if (page.classList.contains("system-keyboard")) return
+	setHardKeys(true)
+}
+
+if (typeof document.addEventListener === "function" && typeof MutationObserver === "function" && page) {
+	document.addEventListener("keydown", keyPressed, true)
+	// The system's keyboard came up (the one plugged in is gone, a field was tapped): the touch screen's ways again.
+	new MutationObserver(() => {
+		if (hardKeys() && page.classList.contains("system-keyboard")) setHardKeys(false)
+	}).observe(page, {attributes: true, attributeFilter: ["class"]})
+	// (Nor is a page told a keyboard is plugged in for good: a mouse for a pointer, it is a computer anyway.)
+	coarse.addEventListener?.("change", () => {
+		if (!coarse.matches) setHardKeys(false)
+	})
+}
+
+// Whether the message box asks for this keyboard rather than the system's: on a touch screen, unless a keyboard plugged
+// in types.
+const wanted = () => onTouchScreen() && !hardKeys()
 
 // ====================================================================================================================
 // The layouts. Each row is ten units wide; a key is a unit unless it says otherwise (`w`), and may leave part of its
@@ -429,7 +479,6 @@ let gripLifted = 0 // when a finger last left the bar (its click sends nothing m
 let gripTapped = 0 // when a finger last tapped the bar (a second tap soon after sends)
 let gripTouched = 0 // when a finger last came down on the bar, whatever it then did (a tap on it never sends)
 let slide = {up: false, timer: 0, room: 0}
-let tap = null // a finger down outside the keyboard and the box: {x, y, time, target}
 let refreshFrame = 0
 let strip = null // the strip shown: {layer, columns, el, room, track, pool: [{el, k, keys}], pos (columns), glide}
 const stripAt = {symbols: 0, emoji: 0} // where each section's strip stood
@@ -1725,31 +1774,20 @@ function onBandDown(event) {
 	if (inBand(point.clientX, point.clientY)) event.preventDefault()
 }
 
-// A tap outside the keyboard and the box, on what takes no focus of its own (a message's text, the background), puts
-// the keyboard away, as the system's goes; a finger that scrolls, or holds, leaves it. Never in the keyboard's band
-// (`inBand`): a finger beside or under the keyboard missed a key.
-function onOutsideDown(event) {
-	// (The sidebar's veil only closes the sidebar: the keyboard stays.)
-	if (
-		!shown ||
-		panel.contains(event.target) ||
-		shown.root.contains(event.target) ||
-		event.target.closest?.(".sidebar-veil") ||
-		inBand(event.clientX, event.clientY)
-	) {
-		tap = null
-		return
-	}
-	tap = {x: event.clientX, y: event.clientY, time: Date.now(), target: event.target}
-}
-
-function onOutsideUp(event) {
-	const was = tap
-	tap = null
-	if (!was || !shown || event.target !== was.target) return
-	if (Math.hypot(event.clientX - was.x, event.clientY - was.y) > 10 || Date.now() - was.time > 350) return
-	if (was.target.closest?.('input, textarea, select, button, a, label, [contenteditable], [tabindex], [role="button"]')) return
-	shown.blur()
+// The keyboard goes only when its person puts it away (its bar), never for a tap elsewhere: a control tapped outside it
+// and the box (a voice message's transcript button, a link, a menu's entry) does what it does, and takes no focus from
+// what the keyboard types into, which a browser gives it as its press begins (its `mousedown`); what is typed into
+// takes the focus, and the keyboard types there. (Put away under a control as it was pressed, the page moved as the
+// keyboard went, and the control's own doing was undone: a transcript's menu shown, then closed by that move.)
+// A press anywhere else (a control, a message, the page's background) takes no focus from it either: only another
+// field of text takes the focus, and the keyboard types there.
+function onOutsideMouseDown(event) {
+	if (!shown || !event.cancelable || panel?.contains(event.target) || shown.root.contains(event.target)) return
+	const target = event.target
+	// (Another field, another message box (it takes the keyboard over), a terminal, a label, a choice or something
+	// dragged keeps its press: only what would take the focus away for nothing loses it.)
+	if (target?.closest?.(FIELDS) || target?.closest?.('.pbx-editor, .xterm, label, select, [draggable="true"]')) return
+	event.preventDefault()
 }
 
 let watching = false
@@ -1757,8 +1795,7 @@ function watchOutside(on) {
 	if (on === watching) return
 	watching = on
 	const method = on ? "addEventListener" : "removeEventListener"
-	document[method]("pointerdown", onOutsideDown, true)
-	document[method]("pointerup", onOutsideUp, true)
+	document[method]("mousedown", onOutsideMouseDown, true)
 	for (const type of ["pointerdown", "mousedown", "touchstart"]) document[method](type, onBandDown, {capture: true, passive: false})
 	document[method]("pointerup", onPageUp, true)
 	document[method]("pointercancel", onPageUp, true)
@@ -1782,11 +1819,12 @@ function onResize() {
 // ---- Fields: every field of text in the app ------------------------------------------------------------------------
 //
 // Besides the message box, every field of text of the page (an input of text, a search, an address, a number, a
-// password, or a text area) types with this keyboard on a phone, never with the system's: it asks the browser for none
+// password, a text area, a text one edits in place such as a voice message's transcript, or a terminal) types with this
+// keyboard on a touch screen, never with the system's (unless a keyboard plugged in types): it asks the browser for none
 // (`inputmode="none"`, set as it comes into the page, so that the system's never shows even for a moment), and the
-// keyboard comes as it takes the focus and goes as it loses it (or leaves the page). Only a terminal's field
-// (`.xterm`, which reads keys of its own) and one marked `data-system-keyboard` keep the system's. It types into the
-// field as a person would (the browser's `input` event follows each change, so the page sees it); new line presses
+// keyboard comes as it takes the focus and goes as it loses it (or leaves the page). Only a field marked
+// `data-system-keyboard` keeps the system's. A terminal gets what each key sends (`polybiusType`, set by terminal.rs). It
+// types into the field as a person would (the browser's `input` event follows each change, so the page sees it); new line presses
 // Enter (the field's form is sent, unless the page took the key), tab goes to the next field, and the bar above the
 // keyboard sends the field's form. A field whose words start no sentence (`autocapitalize="off"`, an input unless it
 // says otherwise, an address, a password) gets no capital by itself and no ". " from two spaces.
@@ -1807,8 +1845,10 @@ const FIELDS = [
 	"textarea",
 	// (A note's editor, public/notes/editor.js, which hands the keyboard its own editing: `polybiusHooks`.)
 	"[data-rich-field]",
+	// (The message box's own text goes through the box: `show(hooks)`.)
+	'[contenteditable]:not([contenteditable="false"]):not(.pbx-editor)',
 ].join(", ")
-const KEPT = '.xterm, [data-system-keyboard]'
+const KEPT = "[data-system-keyboard]"
 const SET_MODE = "data-pkb-inputmode" // (the field's own `inputmode`, while the keyboard's stands in its place)
 const fieldHooks = new WeakMap()
 let fieldWatch = null
@@ -1885,6 +1925,11 @@ function hooksOf(field) {
 	let hooks = fieldHooks.get(field)
 	if (hooks) return hooks
 	if (field.polybiusHooks) return richHooksOf(field)
+	if (field.closest?.(".xterm") || field.isContentEditable) {
+		hooks = field.closest?.(".xterm") ? terminalHooks(field) : editableHooks(field)
+		fieldHooks.set(field, hooks)
+		return hooks
+	}
 	const span = () => {
 		const end = field.value.length
 		try {
@@ -2003,6 +2048,123 @@ function richHooksOf(field) {
 	return hooks
 }
 
+// What the keyboard needs of a terminal: each key is what a terminal's keyboard sends (`polybiusType`, terminal.rs),
+// and the shell keeps the text. Its words start no sentence.
+function terminalHooks(field) {
+	const type = (data) => field.polybiusType?.(data)
+	return {
+		root: field,
+		editor: field,
+		field: true,
+		text: () => ({before: "", after: "", code: true}),
+		insert: (text) => type(text.replace(/\r?\n/g, "\r")),
+		backspace: (byWord) => type(byWord ? "\x17" : "\x7f"),
+		enter: () => type("\r"),
+		tab: () => type("\t"),
+		replace: (before, _after, text) => type("\x7f".repeat(before) + text),
+		move(steps) {
+			if (!steps) return false
+			type((steps > 0 ? "\x1b[C" : "\x1b[D").repeat(Math.abs(steps)))
+			return true
+		},
+		blur: () => field.blur(),
+		ready: () => false,
+		send() {},
+	}
+}
+
+// What the keyboard needs of a text edited in place (a voice message's transcript): its plain text, as one piece.
+function editableHooks(field) {
+	const words = () => field.textContent
+	const offset = (node, at) => {
+		const before = document.createRange()
+		before.selectNodeContents(field)
+		before.setEnd(node, at)
+		return before.toString().length
+	}
+	const span = () => {
+		const end = words().length
+		const selection = getSelection()
+		if (!selection?.rangeCount || !field.contains(selection.anchorNode)) return [end, end]
+		const range = selection.getRangeAt(0)
+		return [offset(range.startContainer, range.startOffset), offset(range.endContainer, range.endOffset)]
+	}
+	// The caret at `at`, kept in sight in what scrolls the text (clear of a header over its top).
+	const place = (at) => {
+		const node = field.firstChild
+		const selection = getSelection()
+		if (node?.nodeType === 3) selection?.collapse(node, Math.min(at, node.length))
+		else selection?.collapse(field, 0)
+		const scroller = field.parentElement
+		if (!scroller) return
+		if (at >= words().length) {
+			scroller.scrollTop = scroller.scrollHeight
+			return
+		}
+		const caret = selection?.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : null
+		if (!caret?.height) return
+		const box = scroller.getBoundingClientRect()
+		const margin = 40
+		if (caret.bottom > box.bottom - margin) scroller.scrollTop += caret.bottom - box.bottom + margin
+		else if (caret.top < box.top + margin) scroller.scrollTop -= box.top + margin - caret.top
+	}
+	const put = (start, end, text) => {
+		if (!text && start === end) return
+		const now = words()
+		const next = now.slice(0, start) + text + now.slice(end)
+		field.textContent = next
+		// (A last new line shows as a line only with something after it.)
+		if (next.endsWith("\n")) field.append(document.createElement("br"))
+		place(start + text.length)
+		const init = {bubbles: true, inputType: text ? "insertText" : "deleteContentBackward", data: text || null}
+		field.dispatchEvent(new InputEvent("input", init))
+	}
+	const hooks = {
+		root: field,
+		editor: field,
+		field: true,
+		text() {
+			const [start, end] = span()
+			const now = words()
+			return {before: now.slice(0, start), after: now.slice(end), code: false}
+		},
+		insert(text) {
+			const [start, end] = span()
+			put(start, end, text)
+		},
+		backspace(byWord) {
+			const [start, end] = span()
+			if (start !== end) put(start, end, "")
+			else if (start > 0) put(deleteFrom(words(), start, byWord), start, "")
+		},
+		enter() {
+			const init = {key: "Enter", code: "Enter", bubbles: true, cancelable: true}
+			if (field.dispatchEvent(new KeyboardEvent("keydown", init))) hooks.insert("\n")
+		},
+		tab() {
+			hooks.insert("\t")
+		},
+		replace(before, after, text) {
+			const [start, end] = span()
+			put(Math.max(0, start - before), Math.min(words().length, end + after), text)
+		},
+		move(steps) {
+			field.normalize()
+			const [start] = span()
+			const to = clampTo(start + steps, 0, words().length)
+			if (to === start) return false
+			place(to)
+			return true
+		},
+		blur() {
+			field.blur()
+		},
+		ready: () => false,
+		send() {},
+	}
+	return hooks
+}
+
 // A field took the focus: the keyboard types into it, and the field stays in view above it once it is up.
 function onFieldFocus(event) {
 	const field = event.target
@@ -2013,6 +2175,17 @@ function onFieldFocus(event) {
 		field.setAttribute("inputmode", "none")
 	}
 	show(hooksOf(field))
+	// (A terminal is fitted above the keyboard instead: keyboard.css.)
+	if (field.closest?.(".xterm")) {
+		makeRoom(null)
+		return
+	}
+	// (A field over the message box, a voice message's transcript in its menu, rises onto the keyboard with the box:
+	// no room under it, which left a keyboard's height of nothing under the transcript, and nothing to scroll.)
+	if (field.closest?.(".pbx")) {
+		makeRoom(null)
+		return
+	}
 	makeRoom(field)
 	setTimeout(() => {
 		if (shown?.editor === field) caretInView(field, true)

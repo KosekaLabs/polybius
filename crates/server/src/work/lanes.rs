@@ -10,6 +10,12 @@
 //! with (`.git/polybius-lanes`); keeping its lanes then drops only those it began with and deleted, and carries over
 //! every other kept before (from the earlier bundle and archive). A copy with no such note drops none.
 //!
+//! A copy that stays (the shared one a piece of work uses, or a session's own one taken up again) gets them too, as it
+//! is made ready, and keeps its own once the work in it ends: what another session kept reaches it, and what it made
+//! reaches the next. No commit is ever dropped for a name: where a lane points elsewhere in the copy than in what was
+//! kept, the copy's stays, and the other is kept beside it (`<lane>@<commit>`), unless one already holds the other (the
+//! copy's branch is then moved on to it, as `fetch` moves a branch: never one a worktree has out).
+//!
 //! The worktrees themselves live where the agent made them (its home, say), which outlives its sessions; their records
 //! name them, and the copy, by the paths its container shows, which every session's container shows alike, so they hold
 //! again once put back. Everything here runs in the chores' container, as the copies' other git commands do: Polybius
@@ -18,7 +24,7 @@
 use std::{
     collections::HashMap,
     path::{Path as FsPath, PathBuf},
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
 
 use super::{Copy, copy_git, in_folder, real_folders, system_program};
@@ -26,6 +32,20 @@ use crate::AppState;
 
 /// What each copy made anew got back, by its path, until its session is told (see `told`).
 static CAME_BACK: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
+/// Each folder of kept lanes, held while they are kept or given back: two of the agent's sessions ending at once (a
+/// session closing, a piece of work ending) never write over each other's.
+static HELD: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+/// Holds a folder of kept lanes (see `HELD`).
+async fn hold(folder: &FsPath) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut all = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, lock| Arc::strong_count(lock) > 1);
+        all.entry(folder.to_owned()).or_default().clone()
+    };
+    lock.lock_owned().await
+}
 
 /// Where the agent's lanes in `copy`'s channel are kept.
 fn folder(state: &AppState, copy: &Copy) -> PathBuf {
@@ -57,18 +77,104 @@ async fn worktree_names(state: &AppState, copy: &Copy) -> Vec<String> {
     listed.unwrap_or_default().lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect()
 }
 
+/// The heads of a bundle of kept lanes: each local branch's full name, with its commit (never the main branch).
+async fn bundle_heads(state: &AppState, copy: &Copy, bundle: &str) -> Result<Vec<(String, String)>, String> {
+    let main = format!("refs/heads/{}", copy.main);
+    let heads = copy_git(state, &copy.path, None, &["bundle", "list-heads", bundle], &[]).await?;
+    Ok(heads
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(commit, head)| (head.trim().to_owned(), commit.trim().to_owned()))
+        .filter(|(head, _)| *head != main && head.starts_with("refs/heads/"))
+        .collect())
+}
+
+/// The commit a copy's branch (full name) is at, if it has it.
+async fn commit_of(state: &AppState, copy: &Copy, head: &str) -> Option<String> {
+    let at = format!("{head}^{{commit}}");
+    let said = copy_git(state, &copy.path, None, &["rev-parse", "--verify", "--quiet", &at], &[]).await.ok()?;
+    Some(said.trim().to_owned()).filter(|c| !c.is_empty())
+}
+
+/// Whether, in a copy, the commit `older` is `newer` or one before it.
+async fn holds(state: &AppState, copy: &Copy, newer: &str, older: &str) -> bool {
+    copy_git(state, &copy.path, None, &["merge-base", "--is-ancestor", older, newer], &[]).await.is_ok()
+}
+
+/// The name a lane's other commit is kept under, beside it: `<lane>@<commit>` (its first eight characters).
+fn beside(head: &str, commit: &str) -> String {
+    format!("{head}@{}", commit.get(..8).unwrap_or(commit))
+}
+
+/// A lane's commit from a bundle into a copy, under the name `to` (`git fetch`: it moves an existing branch only on to
+/// a commit after it, and never one a worktree has out).
+async fn take(state: &AppState, copy: &Copy, bundle: &str, head: &str, to: &str) -> Result<String, String> {
+    let spec = format!("{head}:{to}");
+    copy_git(state, &copy.path, None, &["fetch", "--quiet", "--no-tags", bundle, &spec], &[]).await
+}
+
+/// A lane's commits from a bundle into a copy, under no name (to compare them with its own).
+async fn objects(state: &AppState, copy: &Copy, bundle: &str, head: &str) -> Result<String, String> {
+    copy_git(state, &copy.path, None, &["fetch", "--quiet", "--no-tags", bundle, head], &[]).await
+}
+
+/// The worktrees' records an archive of them holds that a copy has not: their names.
+async fn records_missing(state: &AppState, copy: &Copy, records: &FsPath, began: &[String]) -> Result<Vec<String>, String> {
+    let tar = system_program("tar");
+    let listed = in_folder(state, &copy.path, None, &[&tar, "-tf", &text(records)], &[]).await?;
+    let here = worktree_names(state, copy).await;
+    let mut missing: Vec<String> = Vec::new();
+    for name in listed.lines().filter_map(|l| l.strip_prefix("worktrees/")).filter_map(|l| l.split('/').next()) {
+        let deleted = began.iter().any(|b| b.strip_prefix("worktree ") == Some(name));
+        if name.is_empty() || deleted || here.iter().any(|n| n == name) || missing.iter().any(|n| n == name) {
+            continue;
+        }
+        missing.push(name.to_owned());
+    }
+    Ok(missing)
+}
+
+/// Puts the records `names` from an archive of them into a copy.
+async fn put_records(state: &AppState, copy: &Copy, records: &FsPath, names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let (tar, records) = (system_program("tar"), text(records));
+    let mut args = vec![tar.as_str(), "-C", ".git", "-xf", records.as_str()];
+    let entries: Vec<String> = names.iter().map(|n| format!("worktrees/{n}")).collect();
+    args.extend(entries.iter().map(String::as_str));
+    in_folder(state, &copy.path, None, &args, &[]).await.map(|_| ())
+}
+
+/// Where a copy's worktrees named `names` are, as their records say.
+async fn worktree_paths(state: &AppState, copy: &Copy, names: &[String]) -> Vec<String> {
+    let mut args =
+        vec![system_program("sh"), "-c".into(), "for n; do cat \".git/worktrees/$n/gitdir\" 2>/dev/null; done".into()];
+    args.push("sh".into());
+    args.extend(names.iter().cloned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let said = in_folder(state, &copy.path, None, &args, &[]).await.unwrap_or_default();
+    said.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| l.trim_end_matches("/.git").to_owned()).collect()
+}
+
 /// Where a copy notes the lanes it began with (see `began`).
 const BEGAN: &str = ".git/polybius-lanes";
 
 /// Notes the lanes `copy` begins with, as it is made ready (those that came back included): those it no longer has once
-/// it goes were deleted in it, and are kept no more (see `keep`). Lines `branch <ref>` and `worktree <name>`.
+/// it goes were deleted in it, and are kept no more (see `keep`). Lines `branch <ref> <commit>` and `worktree <name>`.
 pub(super) async fn began(state: &AppState, copy: &Copy) {
     if !copy.writable {
         return;
     }
     let main = format!("refs/heads/{}", copy.main);
-    let lines: Vec<String> = match branches(state, copy).await {
-        Ok(branches) => branches.into_iter().filter(|b| *b != main).map(|b| format!("branch {b}")).collect(),
+    let listed = copy_git(state, &copy.path, None, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"], &[]);
+    let lines: Vec<String> = match listed.await {
+        Ok(listed) => listed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && l.split(' ').next() != Some(main.as_str()))
+            .map(|l| format!("branch {l}"))
+            .collect(),
         Err(problem) => {
             tracing::warn!("The agent's lanes in channel {} could not be noted: {problem}", copy.channel.id);
             return;
@@ -106,43 +212,42 @@ pub(super) async fn keep(state: &AppState, copy: &Copy) {
 async fn try_keep(state: &AppState, copy: &Copy) -> Result<(), String> {
     let main = format!("refs/heads/{}", copy.main);
     let folder = folder(state, copy);
+    let _held = hold(&folder).await;
     let (bundle, records) = (folder.join("lanes.bundle"), folder.join("worktrees.tar"));
     // What was kept before, from the agent's other sessions too, is carried over: all but what this copy began with and
-    // no longer has (deleted in it), and what it has (its own wins).
+    // no longer has (deleted in it), and what it has (its own wins; another commit of the same lane is kept beside it,
+    // unless its own holds it).
     let began = began_with(state, copy).await.unwrap_or_default();
     let mut lanes: Vec<String> = branches(state, copy).await?.into_iter().filter(|b| *b != main).collect();
     if bundle.is_file() {
         let bundle_text = text(&bundle);
-        let heads = copy_git(state, &copy.path, None, &["bundle", "list-heads", &bundle_text], &[]).await?;
-        for head in heads.lines().filter_map(|l| l.split_whitespace().nth(1)) {
-            let deleted = began.iter().any(|b| b.strip_prefix("branch ") == Some(head));
-            if head == main || !head.starts_with("refs/heads/") || deleted || lanes.iter().any(|b| b == head) {
+        for (head, commit) in bundle_heads(state, copy, &bundle_text).await? {
+            // (Deleted only as it began with it: a later commit of it another session kept stays.)
+            let deleted = began.iter().any(|b| *b == format!("branch {head} {commit}"));
+            if deleted {
                 continue;
             }
-            let spec = format!("{head}:{head}");
-            copy_git(state, &copy.path, None, &["fetch", "--quiet", "--no-tags", &bundle_text, &spec], &[]).await?;
-            lanes.push(head.to_owned());
+            let Some(here) = commit_of(state, copy, &head).await else {
+                take(state, copy, &bundle_text, &head, &head).await?;
+                lanes.push(head);
+                continue;
+            };
+            if here == commit {
+                continue;
+            }
+            objects(state, copy, &bundle_text, &head).await?;
+            let other = beside(&head, &commit);
+            if holds(state, copy, &here, &commit).await || commit_of(state, copy, &other).await.is_some() {
+                continue;
+            }
+            take(state, copy, &bundle_text, &head, &other).await?;
+            tracing::info!("The agent's lane {head} in channel {} went elsewhere in two sessions: both kept", copy.channel.id);
+            lanes.push(other);
         }
     }
     if records.is_file() {
-        let tar = system_program("tar");
-        let listed = in_folder(state, &copy.path, None, &[&tar, "-tf", &text(&records)], &[]).await?;
-        let here = worktree_names(state, copy).await;
-        let mut carried: Vec<String> = Vec::new();
-        for name in listed.lines().filter_map(|l| l.strip_prefix("worktrees/")).filter_map(|l| l.split('/').next()) {
-            let deleted = began.iter().any(|b| b.strip_prefix("worktree ") == Some(name));
-            if name.is_empty() || deleted || here.iter().any(|n| n == name) || carried.iter().any(|n| n == name) {
-                continue;
-            }
-            carried.push(name.to_owned());
-        }
-        if !carried.is_empty() {
-            let records_text = text(&records);
-            let mut args = vec![tar.as_str(), "-C", ".git", "-xf", records_text.as_str()];
-            let entries: Vec<String> = carried.iter().map(|n| format!("worktrees/{n}")).collect();
-            args.extend(entries.iter().map(String::as_str));
-            in_folder(state, &copy.path, None, &args, &[]).await?;
-        }
+        let carried = records_missing(state, copy, &records, &began).await?;
+        put_records(state, copy, &records, &carried).await?;
     }
     let worktrees = has_worktrees(state, copy).await;
     if lanes.is_empty() && !worktrees {
@@ -168,8 +273,9 @@ async fn try_keep(state: &AppState, copy: &Copy) -> Result<(), String> {
     Ok(())
 }
 
-/// Gives a copy made anew the lanes kept for its channel: each branch it has not (never the main one), and the
-/// worktrees' records if it has none. What came back is kept for its session to be told (see `told`).
+/// Gives a copy the lanes kept for its channel, as it is made ready (made anew, or one that stays): each branch it has
+/// not (never the main one), each worktree's records it has not, and another commit of a lane it has, moved on to or
+/// kept beside it. What came back is kept for its session to be told (see `told`).
 pub(super) async fn restore(state: &AppState, copy: &Copy) {
     if !copy.writable {
         return;
@@ -185,33 +291,47 @@ pub(super) async fn restore(state: &AppState, copy: &Copy) {
 
 async fn try_restore(state: &AppState, copy: &Copy) -> Result<Option<String>, String> {
     let folder = folder(state, copy);
+    let _held = hold(&folder).await;
     let (bundle, records) = (folder.join("lanes.bundle"), folder.join("worktrees.tar"));
     let (has_bundle, has_records) = (bundle.is_file(), records.is_file());
     if !has_bundle && !has_records {
         return Ok(None);
     }
-    let main = format!("refs/heads/{}", copy.main);
     let mut came = Vec::new();
     if has_bundle {
         let bundle_text = text(&bundle);
-        let here = branches(state, copy).await?;
-        let heads = copy_git(state, &copy.path, None, &["bundle", "list-heads", &bundle_text], &[]).await?;
-        for head in heads.lines().filter_map(|l| l.split_whitespace().nth(1)) {
-            if head == main || !head.starts_with("refs/heads/") || here.iter().any(|b| b == head) {
+        for (head, commit) in bundle_heads(state, copy, &bundle_text).await? {
+            let name = head.trim_start_matches("refs/heads/").to_owned();
+            let Some(here) = commit_of(state, copy, &head).await else {
+                take(state, copy, &bundle_text, &head, &head).await?;
+                came.push(name);
+                continue;
+            };
+            if here == commit {
                 continue;
             }
-            let spec = format!("{head}:{head}");
-            copy_git(state, &copy.path, None, &["fetch", "--quiet", "--no-tags", &bundle_text, &spec], &[]).await?;
-            came.push(head.trim_start_matches("refs/heads/").to_owned());
+            objects(state, copy, &bundle_text, &head).await?;
+            if holds(state, copy, &here, &commit).await {
+                continue;
+            }
+            // Moved on to what was kept, if that came after it here (and no worktree has it out); else kept beside it.
+            if holds(state, copy, &commit, &here).await && take(state, copy, &bundle_text, &head, &head).await.is_ok() {
+                came.push(format!("{name} (moved on to {})", commit.get(..8).unwrap_or(&commit)));
+                continue;
+            }
+            let other = beside(&head, &commit);
+            if commit_of(state, copy, &other).await.is_none() {
+                take(state, copy, &bundle_text, &head, &other).await?;
+                let other = other.trim_start_matches("refs/heads/");
+                came.push(format!("{other} (where {name} is in another of your sessions)"));
+            }
         }
     }
     let mut worktrees = Vec::new();
-    if has_records && !has_worktrees(state, copy).await {
-        let tar = system_program("tar");
-        in_folder(state, &copy.path, None, &[&tar, "-C", ".git", "-xf", &text(&records)], &[]).await?;
-        let listed = copy_git(state, &copy.path, None, &["worktree", "list", "--porcelain"], &[]).await.unwrap_or_default();
-        // (The first is the copy itself.)
-        worktrees = listed.lines().filter_map(|l| l.strip_prefix("worktree ")).skip(1).map(str::to_owned).collect();
+    if has_records {
+        let missing = records_missing(state, copy, &records, &[]).await?;
+        put_records(state, copy, &records, &missing).await?;
+        worktrees = worktree_paths(state, copy, &missing).await;
     }
     if came.is_empty() && worktrees.is_empty() {
         return Ok(None);

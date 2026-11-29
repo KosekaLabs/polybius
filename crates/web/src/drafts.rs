@@ -4,7 +4,8 @@
 //! the person lets them (Settings → Profile); other people never see it, only that the person is writing. What is
 //! written while the connection is down goes once it is back, and the server's copy, read again then, never replaces
 //! it. A change still waiting its turn goes at once when the page is hidden or about to go, and this device keeps a
-//! copy of each draft too (`keep.rs`), in case the server never got the last of it.
+//! copy of each draft too (`keep.rs`), in case the server never got the last of it. What the person writes on another
+//! device comes live, and the box here shows it, unless the person is writing here (`take_own`).
 //!
 //! The agents' drafts show at the bottom of the conversation or thread, as faded bubbles in the order they began, each
 //! with its writer's picture and name, "Writing…", its text as it will read once sent and its files: that is how people
@@ -30,6 +31,8 @@ use crate::{
 
 /// The shortest time between two updates of one draft.
 const PACE_MS: f64 = 250.0;
+/// How long after this device last changed a draft another device's change to it waits rather than replace it.
+const QUIET_MS: f64 = 3_000.0;
 
 /// What is told of a place's draft, and when.
 #[derive(Default)]
@@ -41,6 +44,8 @@ struct Place {
     sent_at: f64,
     /// Whether a later update waits for its turn.
     waiting: bool,
+    /// The revision of the server's copy this page last heard of (`DraftUpdate::base`): none for a draft begun here.
+    base: Option<u64>,
 }
 
 /// What to do after a change: send an update now, or wait this long and send what the draft is then.
@@ -140,6 +145,46 @@ impl Outbox {
         self.0.contains_key(&key)
     }
 
+    /// Whether this device is writing in a place now: a change waiting its turn, one told in the last `QUIET_MS`, or a
+    /// recording under way. Then what another device writes there does not replace it.
+    fn busy(&self, key: DraftKey, now: f64) -> bool {
+        self.0.get(&key).is_some_and(|p| p.waiting || p.current.recording || now - p.sent_at < QUIET_MS)
+    }
+
+    /// A place's draft as this page holds it, to send again at once (its last update was refused).
+    fn resend(&mut self, key: DraftKey, now: f64) -> Option<DraftUpdate> {
+        let place = self.0.get_mut(&key)?;
+        place.waiting = false;
+        place.sent = Some(place.current.clone());
+        place.sent_at = now;
+        Some(place.current.clone())
+    }
+
+    /// The revision of a place's draft as the server last told it here.
+    fn base(&self, key: DraftKey) -> Option<u64> {
+        self.0.get(&key).and_then(|p| p.base)
+    }
+
+    /// The server told a place's draft at `revision` (none: it ended, and a draft begun here is a new one), for a place
+    /// this page holds (one it does not hold is begun here when it is written in: no base).
+    fn heard(&mut self, key: DraftKey, revision: Option<u64>) {
+        if let Some(place) = self.0.get_mut(&key) {
+            place.base = revision;
+        }
+    }
+
+    /// Whether this device records a voice message in a place.
+    fn records(&self, key: DraftKey) -> bool {
+        self.0.get(&key).is_some_and(|p| p.current.recording)
+    }
+
+    /// Takes in a place's draft as another device of the person's wrote it: the server knows it already.
+    fn told_elsewhere(&mut self, key: DraftKey, update: DraftUpdate) {
+        let place = self.0.entry(key).or_insert_with(|| Place { current: empty_update(key), ..Place::default() });
+        place.current = update.clone();
+        place.sent = Some(update);
+    }
+
     /// Takes in a draft the server kept that this page does not know (written before a reload, or on another device):
     /// the server knows it already.
     fn known(&mut self, key: DraftKey, update: DraftUpdate) -> bool {
@@ -164,10 +209,30 @@ thread_local! {
 /// Sends a draft over the connection open now, if one is; this device's copy is then told it (unless `told` is false:
 /// the page is going, and may be gone before it leaves).
 fn send(update: DraftUpdate, told: bool) {
-    let Ok(text) = serde_json::to_string(&DraftSignal { draft: update.clone() }) else { return };
+    // (With the revision it was written on, and this page's name: what a page that was away sends is refused, and it
+    // is told the draft as it is.)
+    let key = (update.channel_id, update.thread_root);
+    let page = Some(page_name());
+    let recording_shown = update.recording_shown.clone().map(|shown| polybius_protocol::RecordingShown { page: page.clone(), ..shown });
+    let signal = DraftUpdate { base: OUTBOX.with(|o| o.borrow().base(key)), page, recording_shown, ..update.clone() };
+    // (Emptied here, or sent: what is written next is a draft begun here.)
+    if update == empty_update(key) {
+        OUTBOX.with(|o| o.borrow_mut().heard(key, None));
+    }
+    let Ok(text) = serde_json::to_string(&DraftSignal { draft: signal }) else { return };
     if crate::live::say(text) && told {
         keep::told((update.channel_id, update.thread_root), &update.body, &update.attachments);
     }
+}
+
+/// This page's name, drawn as it loads: its own changes in a row are never stale (see `DraftUpdate::page`).
+fn page_name() -> String {
+    thread_local!(static NAME: String = {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let random = (js_sys::Math::random() * 9_007_199_254_740_991.0) as u64;
+        format!("{random:x}")
+    });
+    NAME.with(Clone::clone)
 }
 
 fn act(key: DraftKey, next: Next) {
@@ -205,10 +270,20 @@ pub fn changed(key: DraftKey, text: &str, files: &[Attachment]) {
     act(key, next);
 }
 
-/// Whether a voice message is being recorded in a place.
-pub fn recording(key: DraftKey, on: bool) {
+/// The voice message being recorded in a place, if one is: whether, and as the person's other devices show it (its
+/// time, paused or going on, and where what is heard of it is read).
+pub fn recording(key: DraftKey, shown: Option<polybius_protocol::RecordingShown>) {
     let now = js_sys::Date::now();
-    let next = OUTBOX.with(|o| o.borrow_mut().change(key, |u| u.recording = on, now));
+    let next = OUTBOX.with(|o| {
+        o.borrow_mut().change(
+            key,
+            |u| {
+                u.recording = shown.is_some();
+                u.recording_shown = shown;
+            },
+            now,
+        )
+    });
     act(key, next);
 }
 
@@ -269,7 +344,7 @@ fn update_of(key: DraftKey, body: String, attachments: &[Attachment]) -> DraftUp
         thread_root: key.1,
         body,
         attachments: attachments.iter().map(|a| a.id).collect(),
-        recording: false,
+        ..DraftUpdate::default()
     }
 }
 
@@ -278,12 +353,20 @@ fn update_of(key: DraftKey, body: String, attachments: &[Attachment]) -> DraftUp
 /// start, this device's copies count too: one the server has the same of, or never got, comes back instead (with its
 /// files still uploading, which start again, and the recordings left behind, which become voice messages).
 pub fn adopt(store: Store, mine: Vec<SharedDraft>) {
+    // (A recording shown as going on elsewhere, whose draft is gone meanwhile, was sent or stopped while this page was
+    // away.)
+    let places: std::collections::HashSet<DraftKey> = mine.iter().map(|d| (d.channel_id, d.thread_root)).collect();
+    if store.recordings_elsewhere.with_untracked(|all| all.keys().any(|k| !places.contains(k))) {
+        store.recordings_elsewhere.update(|all| all.retain(|k, _| places.contains(k)));
+    }
     thread_local!(static STARTED: Cell<bool> = const { Cell::new(false) });
     let start = !STARTED.with(|s| s.replace(true));
     let mut kept: HashMap<DraftKey, keep::Backup> = if start { keep::backups().into_iter().collect() } else { HashMap::new() };
     let mut uploads = Vec::new();
     for draft in mine {
         let key = (draft.channel_id, draft.thread_root);
+        // (A voice message another device of the person's records there shows as it goes, from the page's start.)
+        recorded_elsewhere(store, key, shown_elsewhere(key, &draft));
         let local = kept.remove(&key);
         if OUTBOX.with(|o| o.borrow().holds(key)) {
             continue;
@@ -291,9 +374,14 @@ pub fn adopt(store: Store, mine: Vec<SharedDraft>) {
         let update = update_of(key, draft.body.clone(), &draft.attachments);
         let ids = update.attachments.clone();
         match local.filter(|l| keep::winner(l, Some((&draft.body, &ids, draft.updated_at))) == Winner::Local) {
-            Some(local) => restore(store, key, local.draft, Some(update), &mut uploads),
+            Some(local) => {
+                restore(store, key, local.draft, Some(update), &mut uploads);
+                // (What this device kept wins over the server's copy it saw: written on it, it is no stale one.)
+                OUTBOX.with(|o| o.borrow_mut().heard(key, Some(draft.revision)));
+            }
             None => {
                 OUTBOX.with(|o| o.borrow_mut().known(key, update));
+                OUTBOX.with(|o| o.borrow_mut().heard(key, Some(draft.revision)));
                 let taken = Draft { text: draft.body, files: draft.attachments.into_iter().map(DraftFile::Uploaded).collect() };
                 keep::save_told(key, &taken);
                 // (Straight into the drafts, not through `update_draft`: the server knows it already.)
@@ -318,6 +406,122 @@ pub fn adopt(store: Store, mine: Vec<SharedDraft>) {
     if start {
         crate::composer::resume(store, uploads);
     }
+}
+
+/// Takes in the person's own draft as another device of theirs wrote it (the server tells it live): this device's box
+/// shows it, unless the person is writing there now, or a file of theirs is still uploading there (then what this
+/// device holds goes, and the other follows).
+pub fn take_own(store: Store, draft: &SharedDraft) {
+    let key = (draft.channel_id, draft.thread_root);
+    // A voice message recorded there on that device shows here as it goes (never one recorded here, even told back
+    // after it stopped here).
+    recorded_elsewhere(store, key, shown_elsewhere(key, draft));
+    let update = update_of(key, draft.body.clone(), &draft.attachments);
+    let taken = Draft { text: draft.body.clone(), files: draft.attachments.iter().cloned().map(DraftFile::Uploaded).collect() };
+    take_elsewhere(store, key, update, taken);
+    // (Heard even when the box here kept what it holds: what it sends next is a change of its own on top of it.)
+    OUTBOX.with(|o| o.borrow_mut().heard(key, Some(draft.revision)));
+}
+
+/// What this page sent of a place's draft was taken, making the revision `revision`: its next change is made on it.
+/// (Only a newer one: word of another page's change may have come between the two.)
+pub fn taken(key: DraftKey, revision: u64) {
+    OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        if outbox.base(key).is_none_or(|base| revision > base) {
+            outbox.heard(key, Some(revision));
+        }
+    });
+}
+
+/// What this page sent of a place's draft was refused: it was away while another device of the person's wrote there
+/// (or sent it), and what it held then is older. Its box shows the draft as it is now (`draft`; none: it ended).
+pub fn take_stale(store: Store, key: DraftKey, draft: Option<&SharedDraft>) {
+    // (While a file of it uploads or a voice message is recorded here, what this page holds stays: it goes again, on
+    // top of the draft as it is now.)
+    if OUTBOX.with(|o| o.borrow().records(key)) || store.draft(key).uploads().next().is_some() {
+        let again = OUTBOX.with(|o| {
+            let mut outbox = o.borrow_mut();
+            outbox.heard(key, draft.map(|d| d.revision));
+            outbox.resend(key, js_sys::Date::now())
+        });
+        if let Some(update) = again {
+            send(update, true);
+        }
+        return;
+    }
+    let (update, taken) = match draft {
+        Some(draft) => (
+            update_of(key, draft.body.clone(), &draft.attachments),
+            Draft { text: draft.body.clone(), files: draft.attachments.iter().cloned().map(DraftFile::Uploaded).collect() },
+        ),
+        None => (empty_update(key), Draft::default()),
+    };
+    OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        outbox.told_elsewhere(key, update);
+        outbox.heard(key, draft.map(|d| d.revision));
+    });
+    keep::save_told(key, &taken);
+    store.drafts.update(|all| {
+        if taken.is_empty() {
+            all.remove(&key);
+        } else {
+            all.insert(key, taken);
+        }
+    });
+    store.drafts_elsewhere.update(|all| *all.entry(key).or_default() += 1);
+}
+
+/// The recording under way in a draft of the person's, when another page of theirs records it.
+fn shown_elsewhere(key: DraftKey, draft: &SharedDraft) -> Option<polybius_protocol::RecordingShown> {
+    let here = OUTBOX.with(|o| o.borrow().records(key));
+    let mine = page_name();
+    draft.recording_shown.clone().filter(|shown| draft.recording && !here && shown.page.as_deref() != Some(mine.as_str()))
+}
+
+/// The person's own draft in a place ended on another device of theirs (sent from there, or emptied): this device's box
+/// empties too, unless the person is writing there now.
+pub fn take_own_ended(store: Store, key: DraftKey) {
+    recorded_elsewhere(store, key, None);
+    take_elsewhere(store, key, empty_update(key), Draft::default());
+    OUTBOX.with(|o| o.borrow_mut().heard(key, None));
+}
+
+/// The voice message recorded in a place on another device of the person's, as it is now (none: it stopped).
+fn recorded_elsewhere(store: Store, key: DraftKey, shown: Option<polybius_protocol::RecordingShown>) {
+    if store.recordings_elsewhere.with_untracked(|all| all.get(&key) == shown.as_ref()) {
+        return;
+    }
+    store.recordings_elsewhere.update(|all| match shown {
+        Some(shown) => {
+            all.insert(key, shown);
+        }
+        None => {
+            all.remove(&key);
+        }
+    });
+}
+
+fn take_elsewhere(store: Store, key: DraftKey, update: DraftUpdate, taken: Draft) {
+    let now = js_sys::Date::now();
+    if OUTBOX.with(|o| o.borrow().busy(key, now)) || store.draft(key).uploads().next().is_some() {
+        return;
+    }
+    // (Already so here: nothing to show.)
+    if store.draft(key) == taken {
+        return;
+    }
+    OUTBOX.with(|o| o.borrow_mut().told_elsewhere(key, update));
+    keep::save_told(key, &taken);
+    store.drafts.update(|all| {
+        if taken.is_empty() {
+            all.remove(&key);
+        } else {
+            all.insert(key, taken);
+        }
+    });
+    store.drafts_elsewhere.update(|all| *all.entry(key).or_default() += 1);
 }
 
 /// Puts back a draft this device kept, for the server to hear when the connection opens.
@@ -424,7 +628,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
     });
     let recording = create_selector(move || current.with(|d| d.as_ref().is_some_and(|d| d.recording)));
     let name = create_selector(move || store.user(user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
-    let picture = avatar(store, user_id, "h-9 w-9 text-xs");
+    let picture = avatar(store, user_id, "h-9 w-9");
     let tag = role_tag_in(store, user_id, store.current.get_untracked());
     view! {
         div(class="draft-live spawn mt-1", aria-live="off") {
@@ -467,7 +671,7 @@ pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: Id) -> Vi
         })
     });
     let name = create_selector(move || store.user(user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
-    let picture = avatar(store, user_id, "h-5 w-5 text-[8px]");
+    let picture = avatar(store, user_id, "h-5 w-5");
     let label = move || crate::i18n::trf("Open the thread {name} is writing in", &[("name", &name.get_clone())]);
     view! {
         button(
@@ -606,8 +810,10 @@ mod tests {
             body: "x".into(),
             attachments: Vec::new(),
             recording: false,
+            recording_shown: None,
             started_at,
             updated_at: started_at,
+            revision: 0,
         };
         let all = vec![draft(3, None, 30), draft(1, None, 10), draft(2, None, 20), draft(5, Some(8), 5)];
         // One's own is left out (one writes in one's own bubble), the thread's are its own.

@@ -78,6 +78,24 @@ pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
     user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)
 }
 
+/// Gives the person `person` the username `username` (as `clean_username` gives it), under the writes' gate: it is
+/// the server's, so no one else, and no workspace's agent, has it or had it a while ago. Their old one stays theirs a
+/// while (see `mentions::RETIRED_FOR`), and every message mentioning them reads with the new one. The workspaces' copies
+/// are written by the caller (`updated`).
+pub async fn rename(state: &AppState, person: &User, username: &str) -> ApiResult<()> {
+    if username == person.username {
+        return Ok(());
+    }
+    if crate::accounts::username_taken(&state.accounts, username, Some(person.id)).await? {
+        return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
+    }
+    let change = crate::accounts::Change { username: Some(username), ..Default::default() };
+    crate::accounts::change(&state.accounts, person.id, change).await?;
+    crate::mentions::retire(&state.accounts, person.id, None, &person.username, username).await?;
+    tracing::info!("@{} is now @{username}", person.username);
+    Ok(())
+}
+
 /// A bio as it is kept (trimmed), or why it is refused.
 pub fn clean_bio(raw: &str) -> ApiResult<String> {
     polybius_protocol::clean_bio(raw).map_err(|problem| ApiError::BadRequest(problem.into()))
@@ -88,6 +106,12 @@ pub fn clean_bio(raw: &str) -> ApiResult<String> {
 /// a person from device to device (or from workspace to workspace).
 pub fn language_key(user: Id) -> String {
     format!("language:{user}")
+}
+
+/// The setting keeping the clock a person reads times on (`EditProfile::clock`: `24` or `12`), absent for their
+/// language's own: kept as the language is.
+pub fn clock_key(user: Id) -> String {
+    format!("clock:{user}")
 }
 
 /// `PATCH /api/me`: changes the name shown, the username, one's bio, whether one's drafts show live, and the language
@@ -106,19 +130,17 @@ pub async fn edit(
             .as_deref()
             .map(|raw| polybius_protocol::clean_language(raw).map_err(|problem| ApiError::BadRequest(problem.into())))
             .transpose()?;
+        let clock = form
+            .clock
+            .as_deref()
+            .map(|raw| polybius_protocol::clean_clock(raw).map_err(|problem| ApiError::BadRequest(problem.into())))
+            .transpose()?;
         let _gate = state.writes.lock().await;
-        // (A username is the server's: no one else here, and no workspace's agent, has it.)
-        if let Some(username) = username.as_deref().filter(|u| *u != me.username)
-            && crate::accounts::username_taken(&state.accounts, username, Some(me.id)).await?
-        {
-            return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
+        if let Some(username) = username.as_deref() {
+            rename(&state, &me, username).await?;
         }
-        let change = crate::accounts::Change {
-            username: username.as_deref(),
-            display_name: display_name.as_deref(),
-            bio: bio.as_deref(),
-            ..Default::default()
-        };
+        let change =
+            crate::accounts::Change { display_name: display_name.as_deref(), bio: bio.as_deref(), ..Default::default() };
         crate::accounts::change(&state.accounts, me.id, change).await?;
         if let Some(shared) = form.live_drafts {
             crate::drafts::share(&state, me.id, shared).await?;
@@ -126,6 +148,10 @@ pub async fn edit(
         if let Some(language) = &language {
             let kept = (!language.is_empty()).then_some(language.as_str());
             crate::db::set_setting(&state.accounts, &language_key(me.id), kept).await?;
+        }
+        if let Some(clock) = &clock {
+            let kept = (!clock.is_empty()).then_some(clock.as_str());
+            crate::db::set_setting(&state.accounts, &clock_key(me.id), kept).await?;
         }
         Ok(Json(updated(&state, me.id).await?))
     })
@@ -335,6 +361,36 @@ mod tests {
         let renamed = Json(EditProfile { display_name: Some("Bo B".into()), ..EditProfile::default() });
         assert_eq!(edit(State(state.clone()), me().await, renamed).await.unwrap().0.bio, "é".repeat(300));
         assert_eq!(edit(State(state.clone()), me().await, with_bio(" ")).await.unwrap().0.bio, "");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn ones_clock_follows_one_and_only_one() {
+        let (state, data, users) = crate::deploy::tests::people("clock").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let current = |id: Id| {
+            let state = state.clone();
+            async move { CurrentUser(user_by_id(&state.db, id).await.unwrap().unwrap()) }
+        };
+        let with_clock = |code: &str| Json(EditProfile { clock: Some(code.into()), ..EditProfile::default() });
+        let clock_of = |id: Id| {
+            let state = state.clone();
+            async move { crate::chat::workspace(State(state), current(id).await).await.unwrap().0.clock }
+        };
+        assert_eq!(clock_of(bo.id).await, None);
+        let _ = edit(State(state.clone()), current(bo.id).await, with_clock(" 24 ")).await.unwrap();
+        assert_eq!(clock_of(bo.id).await.as_deref(), Some("24"));
+        assert_eq!(clock_of(ada.id).await, None);
+        for refused in ["13", "24h", "am"] {
+            let result = edit(State(state.clone()), current(bo.id).await, with_clock(refused)).await;
+            assert!(matches!(result, Err(ApiError::BadRequest(_))), "{refused:?}");
+        }
+        assert_eq!(clock_of(bo.id).await.as_deref(), Some("24"));
+        let _ = edit(State(state.clone()), current(bo.id).await, with_clock("12")).await.unwrap();
+        assert_eq!(clock_of(bo.id).await.as_deref(), Some("12"));
+        let _ = edit(State(state.clone()), current(bo.id).await, with_clock("")).await.unwrap();
+        assert_eq!(clock_of(bo.id).await, None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

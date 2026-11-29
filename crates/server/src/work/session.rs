@@ -325,6 +325,23 @@ pub(super) fn place_lock(at: Seat) -> Arc<tokio::sync::Mutex<()>> {
     all.entry(at).or_default().clone()
 }
 
+/// Each seat's own copies, held by the session that works in them from before they are made ready until its task has
+/// finished with them (its lanes kept, the copies removed): a session that follows it in that seat (a rollover carrying
+/// the work on at once, a message that came as it closed) waits for it, rather than make its copies ready in folders
+/// the session before is still keeping and removing (its new branches were lost so: the lanes kept from a copy half
+/// removed).
+static OWN_COPIES: LazyLock<Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+/// Holds `at`'s own copies for a session there, once the session before has finished with them (see `OWN_COPIES`).
+pub(super) async fn hold_own_copies(at: Seat) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut all = OWN_COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, lock| Arc::strong_count(lock) > 1);
+        all.entry(at).or_default().clone()
+    };
+    lock.lock_owned().await
+}
+
 /// The agent's live session in a place (its seat), whoever it works for. (Each agent has its own there, beside other
 /// agents': two agents asked in one thread, or talking in their own direct conversation, never end each other's.)
 fn ours(at: Seat) -> Option<Arc<Handle>> {
@@ -803,6 +820,7 @@ async fn start_with(
     let at = job.seat();
     job.step("Getting the repositories ready");
     ready_folders(&state.layout)?;
+    let own_copies = hold_own_copies(at).await;
     let copies = session_copies(state, me, asker, at.place).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
@@ -924,6 +942,11 @@ async fn start_with(
         None => resident::spawn(at, asker.id, command, harness.protocol(true), events, limits),
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
+    // (Its harness runs under the supervisor that drains it, when this program is in its container: see `drain`.)
+    if tools.is_some() || desk.is_some() {
+        let shown = view.home().join("tmp").join(crate::drain::FOLDER);
+        resident::supervised(at, shown, state.layout.agent_tmp().join(crate::drain::FOLDER));
+    }
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
     let task = Task {
@@ -942,6 +965,7 @@ async fn start_with(
         subagents: None,
         adopted: false,
         sockets,
+        own_copies: Some(own_copies),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
@@ -1302,10 +1326,14 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
 /// workspace took its sessions back after a restart (their folders of sockets may be shared), before any other starts.
 /// Answers how many it ended.
 pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
-    let keep = resident::keepers();
+    let mut keep = resident::keepers();
     let mut folders = Vec::new();
     for agent in crate::agents::all(state).await {
-        let sockets = crate::agents::state_for(state, agent.id).await.layout.request_sockets();
+        let own = crate::agents::state_for(state, agent.id).await;
+        // (And those holding sessions drained as they rolled over, whose commands still run: see `drain`.)
+        let drains = own.layout.agent_tmp().join(crate::drain::FOLDER);
+        keep.extend(crate::drain::under_way(&drains, crate::db::now()).iter().filter_map(|d| d.keeper));
+        let sockets = own.layout.request_sockets();
         if !folders.contains(&sockets) {
             folders.push(sockets);
         }
@@ -1438,6 +1466,9 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
         .await
         .map_err(|e| format!("its keeper could not be reached: {e}"))?;
     crate::subagents::restore(at, &record.subagents);
+    if let Some((shown, host)) = record.supervised.clone() {
+        resident::supervised(at, shown, host);
+    }
     // Its context is measured anew from its next request (see `rollover`).
     if let Some(session) = crate::jobs::session(&state.db, at.place, me.id).await {
         crate::rollover::begin(state, at, &session.id, agent.backend.chosen().0).await;
@@ -1465,6 +1496,8 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
         subagents: record.under_way.then(|| crate::under_way::running_in(at)),
         adopted: true,
         sockets,
+        // (Taken back before any other session there starts: none holds them.)
+        own_copies: Some(hold_own_copies(at).await),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // A session another version kept renews itself once it has nothing to do: what it reaches of the update (its
@@ -1508,6 +1541,8 @@ struct Task {
     adopted: bool,
     /// Its folder of sockets (see `Layout::session_sockets`): where its keeper listens, if one holds it.
     sockets: PathBuf,
+    /// Its own copies, held until it has finished with them (see `OWN_COPIES`): let go as it ends.
+    own_copies: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// What wakes a session's task.
@@ -1640,6 +1675,10 @@ impl Task {
                     break;
                 }
                 Wake::Happened(Some(Happening::Closed { why })) => {
+                    // Drained as it rolled over: what it left running goes on, and its next session is told of it.
+                    if let Some(drained) = resident::take_drained(self.at) {
+                        self.drained(drained).await;
+                    }
                     if began {
                         self.closed(why, stopped.take()).await;
                     }
@@ -1726,7 +1765,11 @@ impl Task {
         }
         // (Not while a job it started still runs: its container shows them, and removing them would pull its folder
         // from under it. The next session here takes them up as they are, and the last to close removes them.)
-        let job_runs = crate::agent_jobs::runs_from(self.at.agent, self.at.place);
+        let drains = self.state.layout.agent_tmp().join(crate::drain::FOLDER);
+        let drained = crate::drain::under_way(&drains, crate::db::now())
+            .iter()
+            .any(|d| (d.channel, d.thread) == (self.at.place.0, self.at.place.1));
+        let job_runs = crate::agent_jobs::runs_from(self.at.agent, self.at.place) || drained;
         if job_runs && !self.kept {
             tracing::info!("The agent's own copies in channel {} stay: a job of its still runs there", self.at.place.0);
         }
@@ -1742,6 +1785,8 @@ impl Task {
                 tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", self.at.place.0);
             }
         }
+        // Done with its copies: a session following it there may make its own ready now.
+        drop(self.own_copies.take());
         {
             let mut handles = handles();
             if handles.get(&self.at).is_some_and(|h| Arc::ptr_eq(h, &self.handle)) {
@@ -1845,7 +1890,64 @@ impl Task {
                 crate::rollover::Rolling::Asked { go_on } => go_on,
                 crate::rollover::Rolling::Forced | crate::rollover::Rolling::Idle => false,
             }),
+            supervised: resident::drains_to(self.at),
         })
+    }
+
+    /// The session was drained as it rolled over (see `drain`): its commands left running go on, noted in their folder
+    /// (so the server back from a restart keeps their keeper), each watched for its end, which tells the place's session
+    /// then; and its next session is told of them first.
+    async fn drained(&self, drained: resident::Drained) {
+        let asker = self.handle.asker();
+        let hours = resident::DRAIN_HOURS;
+        let ends_at = crate::db::now() + (hours * 3_600_000.0) as i64;
+        let noted = crate::drain::Noted {
+            channel: self.at.place.0,
+            thread: self.at.place.1,
+            keeper: drained.keeper,
+            ends_at,
+            commands: drained.commands.iter().map(|c| (c.id.clone(), c.description.clone())).collect(),
+            since: crate::db::now(),
+        };
+        crate::drain::note(&drained.host, &noted);
+        let root = self.state.layout.agent_home();
+        let mut listed = Vec::new();
+        for command in &drained.commands {
+            let output = drained.shown.join(format!("{}.output", command.id));
+            let mark = format!("{}.ended", command.id);
+            let what = if command.description.trim().is_empty() { command.id.clone() } else { command.description.clone() };
+            let note = format!(
+                "the background command “{what}” your session before its rollover left running went on through it, and has \
+                 now ended. How it ended (its exit code) is in {}, its whole output in {}.",
+                drained.shown.join(&mark).display(),
+                output.display()
+            );
+            let set = crate::agent_jobs::watch_for(
+                &self.state,
+                self.me.id,
+                self.at.place,
+                asker.id,
+                drained.shown.join(&mark),
+                drained.host.join(&mark),
+                root.clone(),
+                note,
+                hours,
+            );
+            if let Err(problem) = set.await {
+                tracing::warn!("The end of a drained command in channel {} will not be told: {problem}", self.at.place.0);
+            }
+            listed.push(format!("- “{what}”: its output will be in {}", output.display()));
+        }
+        tracing::info!("{}'s session in channel {} drained {} command(s)", self.me.username, self.at.place.0, listed.len());
+        crate::rollover::carried(
+            self.at,
+            format!(
+                "Your session before this one rolled over while background commands it started still ran. They were not \
+                 stopped: they go on, and you are told as each ends (a watch for each, which `watches` lists). Don't start \
+                 them again (a head can stop one in your settings, at the end of your profile: What runs).\n{}",
+                listed.join("\n")
+            ),
+        );
     }
 
     /// Keeps what a server back from a restart needs to take it again, if its keeper holds it (see `kept`).
@@ -2254,7 +2356,6 @@ impl Task {
     /// A new version of the workspace's instructions it proposed goes to the admin.
     async fn offer(&self) {
         crate::instructions::offer(&self.state, &self.channel, self.at.place.1, &self.handle.asker(), &self.me).await;
-        crate::conduct::offer(&self.state, &self.channel, self.at.place.1, &self.handle.asker(), &self.me).await;
     }
 
     /// Posts how a turn or the session ended in the place: the agent's answer as the agent, then Polybius's notice.
@@ -2426,9 +2527,9 @@ mod tests {
         // A session at work takes it into its turn under way, at once.
         send_noted(place, "slow", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Turn) {}
-        assert_eq!(tell_among(ours, crate::conduct::CHANGED).await, 1);
+        assert_eq!(tell_among(ours, "The rules changed.").await, 1);
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
-        assert_eq!(said()[5..], ["slow".to_owned(), crate::conduct::CHANGED.to_owned()]);
+        assert_eq!(said()[5..], ["slow".to_owned(), "The rules changed.".to_owned()]);
         assert!(take_waiting(place).is_empty());
         // A session that closed hears nothing, and a new one begins with nothing waiting.
         resident::close(place).await;
@@ -2482,7 +2583,25 @@ mod tests {
             subagents: None,
             adopted: false,
             sockets: PathBuf::new(),
+            own_copies: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_following_another_in_its_seat_waits_until_it_has_finished_with_its_copies() {
+        // (As at a rollover that carries the work on at once: the fresh session started while the one before still kept
+        // its lanes and removed its copies, and the lanes kept from a copy half removed lost the newest branches.)
+        let at = Seat::new((9481, None), 7);
+        let before = hold_own_copies(at).await;
+        let next = tokio::spawn(hold_own_copies(at));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!next.is_finished(), "the next session waits while the one before holds its copies");
+        // Another seat (another agent there, or the same agent elsewhere) never waits for it.
+        let other = Seat::new((9481, None), 8);
+        tokio::time::timeout(Duration::from_secs(1), hold_own_copies(other)).await.expect("another seat never waits");
+        drop(before);
+        let held = tokio::time::timeout(Duration::from_secs(1), next).await.expect("once it has finished, the next goes on");
+        drop(held.unwrap());
     }
 
     #[tokio::test]

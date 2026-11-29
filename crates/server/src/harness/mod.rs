@@ -326,6 +326,7 @@ impl ToolKind {
 fn workspace_tool(tool: &str) -> ToolUse {
     match tool {
         "draft" | "attach" | "send" | "post" | "tell" | "edit" | "delete" => ToolUse::Writing,
+        "remember" | "forget" => ToolUse::Memorizing,
         tool if crate::memory::tools::TOOLS.contains(&tool) => ToolUse::Remembering,
         "update" | "server_run" | "job" => ToolUse::Executing,
         "search" => ToolUse::Searching,
@@ -473,8 +474,11 @@ mod tests {
         for tool in ["draft", "attach", "send", "post", "tell", "edit", "delete"] {
             assert_eq!(workspace(tool), ToolUse::Writing, "{tool}");
         }
-        for tool in ["remember", "recall", "forget", "memory_core"] {
+        for tool in ["recall", "memory_core"] {
             assert_eq!(workspace(tool), ToolUse::Remembering, "{tool}");
+        }
+        for tool in ["remember", "forget"] {
+            assert_eq!(workspace(tool), ToolUse::Memorizing, "{tool}");
         }
         for tool in ["read", "notices", "edits", "seen", "profile", "parties", "channels", "presence", "session"] {
             assert_eq!(workspace(tool), ToolUse::Reading, "{tool}");

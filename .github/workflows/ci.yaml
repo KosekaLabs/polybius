@@ -92,8 +92,23 @@ jobs:
         working-directory: crates/web
         run: trunk build --release
 
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # (Known vulnerabilities in the dependencies; the advisories accepted on purpose are in `.cargo/audit.toml`.)
+      - name: Audit the dependencies
+        run: cargo audit
+
   cd:
-    needs: [ci, web]
+    needs: [ci, web, audit]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:

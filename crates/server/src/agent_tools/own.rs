@@ -24,7 +24,7 @@ async fn own(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Stri
 
 /// The files of a message (`files`) named in `text` as `read` and `edits` name them (`[attached: name]`, or with
 /// `, at path`) put back as their marks, so they stay where the text has them (a file not named shows after the text).
-fn marks_back(text: &str, files: &[Attachment]) -> String {
+pub(super) fn marks_back(text: &str, files: &[Attachment]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("[attached: ") {
@@ -51,6 +51,7 @@ pub(super) async fn edit(state: &AppState, caller: &Caller, arguments: &Value) -
     let id = id_in(arguments, "message")?.ok_or("Give the message's id, as `message`.")?;
     let text = arguments["text"].as_str().unwrap_or_default().trim();
     super::clock::refused(text, "edited")?;
+    super::numbers::refused(text, "edited")?;
     let (message, said) = own(state, caller, id).await?;
     if text.is_empty() && message.attachments.is_empty() {
         return Err("A message cannot be left empty: delete it instead.".into());

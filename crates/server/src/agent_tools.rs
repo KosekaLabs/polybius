@@ -56,18 +56,20 @@ use crate::{AppState, db::now, jobs::Place};
 
 mod browsing;
 mod clock;
+mod numbers;
 mod drafting;
 mod history;
 mod lookups;
 mod own;
 mod sessions;
 mod terminal_read;
+mod unpack;
 mod voice;
 
 #[cfg(test)]
 pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
-pub(crate) use sessions::wake;
+pub(crate) use sessions::{wake, wake_kept};
 pub use sessions::{Told, told_back};
 pub use terminal_read::LONGEST_WAIT;
 
@@ -360,6 +362,11 @@ impl Tools {
         self
     }
 
+    /// The tools as the tool server lists them to this agent.
+    pub fn listed(&self) -> Value {
+        listing(self.reads_server, self.offered)
+    }
+
     /// Whether the tools that read the server are offered.
     pub fn reads_server(&self) -> bool {
         self.reads_server
@@ -477,7 +484,7 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          and their subagents (`tell` sends a message into one, waking it if idle), `unmerged` your work not on a main \
          branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
          message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
-         looks cut short), `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
+         looks cut short), `unpack` an archive's files (a ZIP or a TAR, a message's or yours) into your home, `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
          place), and `requests` your requests and what became of them (approved, denied or still \
          waiting).{terminal}\n\n\
          The workspace and each channel keep a log, which Polybius writes as things happen: one Markdown file a day \
@@ -579,6 +586,8 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "version" => version(state, caller).await,
         "logs" => logs(state, caller, arguments).await,
         "log" => log(state, caller, arguments).await,
+        "archive" => archive(state, caller, arguments).await,
+        "release" => release(state, caller, arguments).await,
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
@@ -596,12 +605,14 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
         "transcribe" => voice::transcribe(state, caller, arguments).await,
+        "unpack" => unpack::unpack(state, caller, arguments).await,
         "edit" => own::edit(state, caller, arguments).await,
         "delete" => own::delete(state, caller, arguments).await,
         "job" => crate::agent_jobs::job(state, caller, calls, arguments).await,
         "jobs" => crate::agent_jobs::jobs(state, caller, arguments).await,
         "watch" => crate::agent_jobs::watch(state, caller, calls, arguments).await,
         "watches" => crate::agent_jobs::watches(state, caller, arguments).await,
+        "docs" => crate::manual::docs(arguments),
         tool if browsing::TOOLS.contains(&tool) => browsing::call(state, caller, tool, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
@@ -786,6 +797,31 @@ fn may_write(caller: &Caller, place: &Target) -> Result<(), String> {
     }
 }
 
+/// Whether the agent may write in its asker's name to `place`: they let the agents write for them (their settings),
+/// and may write there themselves (a channel they are in; anyone but the agent itself, in their direct conversation).
+async fn may_write_for(state: &AppState, caller: &Caller, place: &Target) -> Result<(), String> {
+    let asker = as_now(state, &caller.asker).await?;
+    if asker.is_agent {
+        return Err("You write in a person's name only, and you work for an agent now.".into());
+    }
+    if !crate::signing::agents_write(state, &asker).await {
+        return Err(format!(
+            "{} does not let the agents write in their name (their settings, In your name): write as yourself, or ask them to turn it on.",
+            asker.display_name
+        ));
+    }
+    match place {
+        Target::Party(party) if party.id == caller.agent.id => {
+            Err(format!("That is you: in {}'s name, write to someone else.", asker.display_name))
+        }
+        Target::Channel(channel) if !channel.members.contains(&asker.id) => Err(format!(
+            "{} is not in #{}: in their name, you write only where they may write themselves.",
+            asker.display_name, channel.name
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Where the agent writes to `place`: the conversation (its direct one with a party, opened the first time; a channel,
 /// which it joins if it is not in it), how it is named, and the thread `thread` names in it.
 async fn enter(
@@ -843,12 +879,41 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
         return Err("A message cannot be empty.".into());
     }
     clock::refused(text, "posted")?;
+    numbers::refused(text, "posted")?;
     let to = arguments["to"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
     let place = target(state, to).await?;
     may_write(caller, &place)?;
+    let in_their_name = arguments["in_their_name"].as_bool().unwrap_or(false);
+    if in_their_name {
+        may_write_for(state, caller, &place).await?;
+    }
     let counted = calls.count()?;
     let made = async {
+        if in_their_name {
+            let (channel, said) = match place {
+                Target::Party(party) => {
+                    let _gate = state.writes.lock().await;
+                    let direct = crate::chat::direct_between(state, asker.id, party.id).await.map_err(failed)?.0;
+                    (direct, format!("@{}", party.username))
+                }
+                Target::Channel(channel) => {
+                    let said = format!("#{}", channel.name);
+                    (channel, said)
+                }
+            };
+            let thread_root = thread_in(state, &channel, thread).await?;
+            let form = NewMessage { body: text.to_owned(), thread_root, attachments: Vec::new(), anchor: None };
+            let via = polybius_protocol::Via {
+                agent_id: agent.id,
+                asked_in: caller.place.map(|(channel, _)| channel),
+                asked_thread: caller.place.and_then(|(_, thread)| thread),
+            };
+            let (posted, _) = crate::chat::post_via(state, channel.id, asker, form, via)
+                .await
+                .map_err(|e| format!("It could not be posted: {e}"))?;
+            return Ok::<_, String>((posted, format!("{said}, in {}'s name", asker.display_name)));
+        }
         let (channel, said, thread_root) = enter(state, agent, place, thread).await?;
         let form = NewMessage { body: text.to_owned(), thread_root, attachments: Vec::new(), anchor: None };
         let (posted, _) = crate::chat::post_anchored(state, channel.id, agent, form, None)
@@ -886,6 +951,12 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
             asker.display_name
         ));
     }
+    // (A restart ends every call: no update while one is under way, in any workspace of the server.)
+    if crate::deploy::calls_under_way(state) {
+        return Err("Not now: a call is under way, and the restart would end it. `presence` shows the calls; update \
+                    once they have ended."
+            .into());
+    }
     if caller.seat().is_some_and(crate::resident::in_background) {
         return Err(format!(
             "Not now: your subagents or background commands are still running here, and the restart would wait for them. \
@@ -897,6 +968,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         let Some(seat) = caller.seat() else {
             return Err("`after_turn` works only for work in a place: call `update` without it.".into());
         };
+        crate::wakeups::updated_from(state, agent.id, seat.place, asker.id).await;
         crate::updates::after_turn(seat, agent, asker);
         return Ok(json!({
             "updating": "once this turn ends",
@@ -909,6 +981,9 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         .await
         .map_err(|e| format!("The update could not start: {e}"))?;
     tracing::info!("The agent updates Polybius to {commit}, for {}", asker.username);
+    if let Some(seat) = caller.seat() {
+        crate::wakeups::updated_from(state, agent.id, seat.place, asker.id).await;
+    }
     Ok(json!({
         "updating_to": commit.chars().take(7).collect::<String>(),
         "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
@@ -952,10 +1027,8 @@ async fn logs(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, 
                 .ok_or_else(|| format!("`{key}` is a time in UTC, such as 2026-11-22 09:30 (or a day, 2026-11-22).")),
         }
     };
-    let to = time("to")?.map_or_else(crate::db::now, |t| if args["to"].as_str().is_some_and(|s| s.trim().len() == 10) {
-        t + 86_400_000 - 1
-    } else {
-        t
+    let to = time("to")?.map_or_else(crate::db::now, |t| {
+        if args["to"].as_str().is_some_and(|s| s.trim().len() == 10) { t + 86_400_000 - 1 } else { t }
     });
     let from = time("from")?.unwrap_or(to - 86_400_000);
     let kinds: Vec<String> = match &args["kind"] {
@@ -1020,6 +1093,75 @@ async fn log(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, S
     let at = format!("{} UTC", crate::db::utc(entry.at));
     crate::logbook::write(state, &crate::logbook::Book::Channel(channel.clone()), entry).await;
     Ok(json!({ "written": true, "log": format!("#{}", channel.name), "at": at }))
+}
+
+/// `archive`: takes a file or a folder out of a channel's repository into the archive (see `folders::archive_path`),
+/// when the heads let the agent archive, for someone who may change that channel.
+async fn archive(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
+    let agent = as_now(state, &caller.agent).await?;
+    let asker = as_now(state, &caller.asker).await?;
+    if !crate::archiving::agent_may(state, agent.id).await {
+        return Err("The heads have not let you archive (your settings, at the end of your profile: Rights): ask one of them.".into());
+    }
+    let Some(place) = args["channel"].as_str().map(str::trim).filter(|c| !c.is_empty()) else {
+        return Err("Say whose repository (`channel`, `#name`).".into());
+    };
+    let channel = match target(state, place).await? {
+        Target::Channel(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => channel,
+        _ => return Err("Only a channel's repository has files to archive (`#name`).".into()),
+    };
+    if !crate::access::may_change_channel(&asker, &channel) {
+        let (name, channel) = (&asker.display_name, &channel.name);
+        return Err(format!("{name} may not change #{channel}, so you cannot archive in it for them."));
+    }
+    let Some(path) = args["path"].as_str().filter(|p| !p.trim().is_empty()) else {
+        return Err("Say what to archive (`path`, in the repository: `old/notes.md`, `drafts`).".into());
+    };
+    state.git.available().map_err(failed)?;
+    let repo = state.git.path_of(channel.id);
+    if !repo.exists() {
+        return Err(format!("#{} has no repository yet.", channel.name));
+    }
+    let kept = crate::folders::archive_path(state, &channel, &repo, path, &agent, Some(&asker)).await.map_err(failed)?;
+    Ok(
+        json!({ "archived": path.trim().trim_matches('/'), "channel": format!("#{}", channel.name), "kept": kept.to_string_lossy() }),
+    )
+}
+
+/// `release`: cuts a release of a channel's repository by its versioning scheme (see `versioning`), for someone who may
+/// change that channel.
+async fn release(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
+    let agent = as_now(state, &caller.agent).await?;
+    let asker = as_now(state, &caller.asker).await?;
+    let Some(place) = args["channel"].as_str().map(str::trim).filter(|c| !c.is_empty()) else {
+        return Err("Say whose repository (`channel`, `#name`).".into());
+    };
+    let channel = match target(state, place).await? {
+        Target::Channel(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => channel,
+        _ => return Err("Only a channel's repository has versions (`#name`).".into()),
+    };
+    if !crate::access::may_change_channel(&asker, &channel) {
+        let (name, channel) = (&asker.display_name, &channel.name);
+        return Err(format!("{name} may not change #{channel}, so you cannot release it for them."));
+    }
+    let step = crate::versioning::Step::parse(
+        args["action"].as_str().unwrap_or_default(),
+        args["name"].as_str(),
+        args["number"].as_u64(),
+        args["branch"].as_str(),
+    )?;
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+    state.git.available().map_err(failed)?;
+    let repo = state.git.path_of(channel.id);
+    if !repo.exists() {
+        return Err(format!("#{} has no repository yet.", channel.name));
+    }
+    let released =
+        crate::versioning::release(state, &channel, &repo, step, dry_run, &agent, Some(&asker)).await.map_err(failed)?;
+    let mut answer = serde_json::to_value(&released).map_err(|e| e.to_string())?;
+    answer["channel"] = json!(format!("#{}", channel.name));
+    answer["versioning"] = json!(crate::versioning::scheme_name(channel.versioning));
+    Ok(answer)
 }
 
 /// Which version of Polybius runs: with what is not in it yet and how updates go, for an agent that may update or
@@ -1223,7 +1365,7 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
             .collect(),
     };
     let ids: Vec<Id> = places.iter().map(|(c, _)| c.id).collect();
-    let mut found = crate::chat::search_ids(&state.db, &ids, &words, before, limit + 1).await.map_err(failed)?;
+    let mut found = crate::chat::search_ids(state, &ids, &words, before, limit + 1).await.map_err(failed)?;
     let older = found.len() as i64 > limit;
     found.truncate(limit as usize);
     let mut messages = crate::chat::messages_by_ids(&state.db, &found).await.map_err(failed)?;
@@ -1331,9 +1473,10 @@ fn placed(attachment: &polybius_protocol::Attachment, inbox: Option<&crate::inbo
     }
     let seconds = attachment.duration_ms.unwrap_or(0).max(0).div_euclid(1000);
     let length = format!("{}:{:02}", seconds / 60, seconds % 60);
+    let sound = crate::inbox::sound(inbox, attachment).map(|at| format!(", its sound at {at}")).unwrap_or_default();
     match attachment.transcript.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(said) => format!("[voice {length}: \"{said}\"]"),
-        None => format!("[voice {length}, no transcript yet]"),
+        Some(said) => format!("[voice {length}: \"{said}\"{sound}]"),
+        None => format!("[voice {length}, no transcript yet{sound}]"),
     }
 }
 
@@ -1347,8 +1490,14 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
         .attachments
         .iter()
         .map(|a| match (&a.kind, &a.transcript) {
-            (AttachmentKind::Voice, Some(t)) if !t.is_empty() => format!("voice message: {t}"),
-            (AttachmentKind::Voice, _) => "voice message, no transcript".to_owned(),
+            (AttachmentKind::Voice, Some(t)) if !t.is_empty() => match crate::inbox::sound(inbox, a) {
+                Some(at) => format!("voice message: {t} (its sound at {at})"),
+                None => format!("voice message: {t}"),
+            },
+            (AttachmentKind::Voice, _) => match crate::inbox::sound(inbox, a) {
+                Some(at) => format!("voice message, no transcript (its sound at {at})"),
+                None => "voice message, no transcript".to_owned(),
+            },
             _ => crate::inbox::given(inbox, a),
         })
         .collect();
@@ -1362,6 +1511,16 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     });
     if let Some(device) = &m.sent_from {
         shown["sent_from"] = json!(device_words(device));
+    }
+    // A message an agent wrote in its author's name: theirs, written by that agent at their request.
+    if let Some(via) = &m.via {
+        let agent = users.iter().find(|u| u.id == via.agent_id);
+        shown["written_by"] = json!(format!(
+            "{} (@{}), in {}'s name, as they asked",
+            agent.map_or("an agent", |a| a.display_name.as_str()),
+            agent.map_or("", |a| a.username.as_str()),
+            author.map_or("their author", |u| u.display_name.as_str()),
+        ));
     }
     if !attachments.is_empty() {
         shown["attachments"] = json!(attachments);
@@ -1412,6 +1571,7 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
+        tools.push(crate::manual::listing());
         tools.extend(browsing::listing());
         if reads_server {
             tools.extend(crate::server_read::listing());
@@ -1425,6 +1585,12 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
         }
     }
     listed
+}
+
+/// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
+/// included: the self-test's longest launch, and the tests).
+pub fn every_tool() -> Value {
+    listing(true, Offered::WithMemory)
 }
 
 /// `rollover`, for an agent whose memory is its own file.
@@ -1441,7 +1607,7 @@ const HANDOFF_OWN_FILE: &str = "Your handoff for the fresh session, plainly: whe
 
 /// The workspace tools, as the MCP server lists them.
 fn workspace_listing() -> Value {
-    let place = "`@username` for your direct conversation with that party, or `#channel` (its fixed name, or its \
+    let place = "`@username` for your direct conversation with that party, or `#channel` (its short name, or its \
                  display name when no other channel has it, or `#ID`)";
     let thread = json!({ "type": "integer", "description": "A thread's first message id, for that thread." });
     let wake = json!({ "type": "boolean", "description": "false: another agent it addresses is only told of it, \
@@ -1451,8 +1617,7 @@ fn workspace_listing() -> Value {
         {
             "name": "parties",
             "description": "Everyone in the workspace, people and agents: each is a party, with a role in the workspace \
-                (head: they run it; member; agent), the channels they are in (of those you may know of for the person \
-                you work for), and for each whether you may change its repository when they ask (they are in it; a head \
+                (head: they run it; member; agent), every channel they are in, and for each whether you may change its repository when they ask (they are in it; a head \
                 may have any channel changed), whether they may update Polybius, and for a person when they joined the \
                 workspace (`joined`) and who invited them (`invited_by`; none for the invite the server printed at its \
                 start).",
@@ -1460,8 +1625,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "channels",
-            "description": "The workspace's channels (every one, or only those of the person you work for, as the heads \
-                set it): its id, its fixed name (`#name`, which never changes), the name people see, its topic, whether \
+            "description": "Every channel of the workspace: its id, its short name (`#name`, which follows the name people see when it is renamed), the name people see, its topic, whether \
                 it has a repository, and its members with their roles there (lead: they run it); then the archived \
                 channels the heads let you read, if any (`archived`, no members; read only).",
             "inputSchema": { "type": "object", "properties": {} },
@@ -1516,7 +1680,8 @@ fn workspace_listing() -> Value {
             "name": "post",
             "description": "Posts a short message as you at once, to a party (in your direct conversation with them, \
                 opened if needed) or in a channel the person you work for is in, in a thread if given: for one-off \
-                messages; answer through `draft` and `send`. When you pass a message on, say whom it is from. At most 10 \
+                messages; answer through `draft` and `send`. When you pass a message on, say whom it is from; with \
+                `in_their_name`, it goes as the person you work for, when they ask you to write for them. At most 10 \
                 messages a minute, sent ones included. A clock time is written with its zone (`00:04 UTC`): one \
                 without is refused. Answers the message's id.",
             "inputSchema": {
@@ -1526,6 +1691,10 @@ fn workspace_listing() -> Value {
                     "text": { "type": "string", "description": "The message, in Markdown." },
                     "thread": { "type": "integer", "description": "A thread's first message id, to answer in that thread." },
                     "wake": wake,
+                    "in_their_name": {
+                        "type": "boolean",
+                        "description": "true: posts it in the name of the person you work for, as they asked you to (only when they did, and only where they may write: a channel they are in, or their direct conversation with someone). It is their message (their name, the notifications as from them), shown as written by you for them. Only if they let the agents write for them (their settings).",
+                    },
                 },
                 "required": ["to", "text"],
             },
@@ -1553,7 +1722,9 @@ fn workspace_listing() -> Value {
             "name": "attach",
             "description": "Adds a file to your draft in a place (made if there is none): a file in your own folders \
                 (your copies of the repositories, your inbox, your home), never through a link, 100 MB at most, 20 files \
-                a message at most. Images show in the conversation; other files are offered to download.",
+                a message at most. Each shows as a miniature (a picture, a video's frame, a document's page, or its \
+                kind's icon), sound as a player. Name it in your draft's words as `[attached: name]` where it goes, \
+                as `read` shows files: it stands there once sent; a file not named shows after the words.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1608,8 +1779,8 @@ fn workspace_listing() -> Value {
             "name": "update",
             "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
                 tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
-                and the person you work for has a terminal on the server (people update only from there), and not while your own subagents or \
-                background commands run. It starts in the background and answers at once; Polybius restarts only once \
+                and the person you work for has a terminal on the server (people update only from there), and not while a call is under way (a restart ends it) or your own \
+                subagents or background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
                 or check on it): once it is back, Polybius wakes you to carry on. Its notice says how it goes. With \
                 `after_turn`, it starts only once this turn ends and your commits of it are in, so that it takes them: \
@@ -1679,6 +1850,49 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "archive",
+            "description": "Takes a file or a folder out of a channel's repository and keeps it in the server's \
+                archive, outside the workspace, when the heads let you archive and the person you work for may change \
+                that channel: it is copied as the channel's main branch holds it (commit what you changed first), then \
+                removed in a commit, and the channel's log says where it is kept. For what is done with but worth \
+                keeping (old notes, a folder replaced); delete what is not. Your copy follows once your work comes in.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "The channel, `#name`." },
+                    "path": { "type": "string", "description": "The file or folder, as a path in the repository \
+                        (`.polybius/Old plan.md`, `drafts`)." },
+                },
+                "required": ["channel", "path"],
+            },
+        },
+        {
+            "name": "release",
+            "description": "Cuts a release of a channel's repository by the versioning its channel follows, for \
+                someone who may change that channel; never write a version or a version tag by hand. Phased \
+                Versioning (the default): `generation` cuts the next version branch (v1, v2…) from the main branch; \
+                `phase` with a `name` tags a version branch's last commit vN-name.0 (the name's first letter follows \
+                the last phase's: a first, after z a again); `revision` tags it vN-phase.i+1. Semantic Versioning: \
+                `major`, `minor`, `patch` tag the main branch's last commit vX.Y.Z. Before tagging, it sets the \
+                version in the root Cargo.toml (and Cargo.lock) and in the files .oyo.toml lists (`version-files`), \
+                in a commit on that branch. Merge what the release holds onto the branch first; `dry_run` says what \
+                it would make, making nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "The channel, `#name`." },
+                    "action": { "type": "string", "enum": ["generation", "phase", "revision", "major", "minor", "patch"],
+                        "description": "What to cut: `generation`, `phase` or `revision` (Phased Versioning); `major`, \
+                        `minor` or `patch` (Semantic Versioning)." },
+                    "name": { "type": "string", "description": "The new phase's name (`phase`): lowercase letters." },
+                    "number": { "type": "integer", "description": "The generation's number (`generation`), if not the next." },
+                    "branch": { "type": "string", "description": "The version branch (`phase`, `revision`): its latest if not given." },
+                    "dry_run": { "type": "boolean", "description": "true: only say what it would make." },
+                },
+                "required": ["channel", "action"],
+            },
+        },
+        {
             "name": "seen",
             "description": "Who has read a message, in a conversation you may read (as with `read`): each of its parties \
                 whose read mark there is at or past it, with when their mark last moved, and those who have not read it \
@@ -1708,10 +1922,11 @@ fn workspace_listing() -> Value {
             "name": "presence",
             "description": "Whether a party is here, as everyone sees it in the sidebar (never where they are): \
                 online (active in the last five minutes), idle (connected, not active since: since when), available \
-                (an agent set up and ready, not at work) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
+                (an agent set up and ready, not at work), in another workspace (connected in another workspace of the server, and \
+                nothing more of it) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
                 recording; an agent thinking, or the kind of tool it uses: reading, editing, executing, searching, \
-                browsing, delegating, planning, remembering, writing, working) and an agent's subagents. Without \
-                `party`, everyone.",
+                browsing, delegating, planning, remembering, memorizing, writing, working), an agent's subagents, and the calls \
+                under way (where and who, for those you may see; how many others). Without `party`, everyone.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "party": { "type": "string", "description": "A party, as @username." } },
@@ -1870,20 +2085,50 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "transcribe",
-            "description": "A message's voice recordings transcribed again by the server's model, in the language you \
-                name (`fr`), else in the one the model hears, saying which, and which model (the admins' choice): a recording taken for another language is \
-                translated or cut short (a transcript far too short for its length), and this gives what was said. \
-                Each with the transcript the message keeps; the message is not changed (its sender corrects their own). \
-                Only a message the person you work for can see too; a few seconds of the server's processor per \
-                recording.",
+            "description": "Speech written down by the server's model (the admins' choice, on its graphics card: \
+                nothing leaves the server), in the language you name (`fr`), else in the one it hears, saying which. \
+                Either a message's voice recordings heard again (`message` alone): one taken for another language is \
+                translated or cut short (a transcript far too short for its length), and this gives what was said; the \
+                message keeps its own transcript (its sender corrects theirs). Or any audio or video file (MP3, M4A, \
+                MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
+                shows it), or one in your own folders (`path`, as your container shows it). A file is heard an hour at \
+                most at a time, in parts each with where it starts (`from` and `to` for another stretch; the answer says \
+                where to go on from). Polybius keeps nothing of it: write the text wherever the work needs it, when the \
+                person you work for wants it kept. Only a message the person you work for can see too; a few seconds of \
+                the card per minute of sound.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "message": { "type": "integer", "description": "The message's id." },
+                    "file": { "type": "string", "description": "One of the message's files, by its name: an audio or \
+                        video file to transcribe (without it, the message's voice recordings)." },
+                    "path": { "type": "string", "description": "An audio or video file in your own folders (your \
+                        copies, your inbox, your home), as your container shows it." },
+                    "from": { "type": ["number", "string"], "description": "Where to start in a file: seconds (`90`) or \
+                        `m:ss` / `h:mm:ss` (`1:30`). Its start if not given." },
+                    "to": { "type": ["number", "string"], "description": "Where to stop in a file, as `from`. Its end \
+                        (an hour after `from` at most) if not given." },
                     "language": { "type": "string", "description": "Its language, as Whisper names it (`en`, `fr`, \
                         `nl`…), if you know it; else the model's guess." },
                 },
-                "required": ["message"],
+            },
+        },
+        {
+            "name": "unpack",
+            "description": "Takes an archive's files out into your home, to work with them: a ZIP, or a TAR (.tar, \
+                .tar.gz, .tgz). A message's file (`message`, and `file` by its name as `read` shows it), or one in \
+                your own folders (`path`, as your container shows it). They go into a new folder, \
+                `~/tmp/unpacked/<its name>`, which the answer gives with the files it holds; names leading outside it \
+                and links are left out. 7z and RAR are not opened. Only a message the person you work for can see too.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "integer", "description": "The message's id." },
+                    "file": { "type": "string", "description": "The archive among the message's files, by its name \
+                        (not needed when it holds one file)." },
+                    "path": { "type": "string", "description": "An archive in your own folders (your copies, your \
+                        inbox, your home), as your container shows it." },
+                },
             },
         },
         {
@@ -1991,7 +2236,7 @@ fn workspace_listing() -> Value {
                 folders, your home) to appear, change, disappear, or contain a text, and tells the session here once \
                 it does, waking it if idle or starting one: instead of polling it with a background command. Polybius \
                 looks every few seconds; a watch fires once, and ends unfired after 24 hours unless you say (`hours`, \
-                7 days at most), told quietly. What already holds is said at once, and nothing is set.",
+                7 days at most), and you are told then too. What already holds is said at once, and nothing is set.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2220,7 +2465,8 @@ pub(crate) mod tests {
         // (A tool's required arguments, found by its name.)
         let required = |listed: &Value, name: &str| -> Value {
             let tools = listed["tools"].as_array().unwrap();
-            tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]["required"].clone()
+            tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]["required"]
+                .clone()
         };
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
@@ -2239,6 +2485,8 @@ pub(crate) mod tests {
                 "version",
                 "logs",
                 "log",
+                "archive",
+                "release",
                 "seen",
                 "downloads",
                 "presence",
@@ -2253,6 +2501,7 @@ pub(crate) mod tests {
                 "notices",
                 "edits",
                 "transcribe",
+                "unpack",
                 "edit",
                 "delete",
                 "requests",
@@ -2262,6 +2511,7 @@ pub(crate) mod tests {
                 "jobs",
                 "watch",
                 "watches",
+                "docs",
                 "browser_tabs",
                 "browser_open",
                 "browser_read",
@@ -2283,12 +2533,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[49..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[53..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[52..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[56..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -2546,6 +2796,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_agent_writes_in_its_askers_name_only_where_they_may_and_as_they_let_it() {
+        let (state, data, users) = workspace("in-their-name").await;
+        let calls = Calls::default();
+        let bo = caller(&users, 1);
+        let as_bo = |to: &str, text: &str| json!({ "to": to, "text": text, "in_their_name": true });
+        // To Cy, in Bo's own conversation with Cy: Bo's message, written through the agent, never Bo's own doing.
+        let sent = call(&state, &bo, &calls, "post", &as_bo("@cy", "Lunch at noon?")).await.unwrap();
+        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let direct = crate::chat::direct_of(&state.db, users[1].id, users[2].id).await.unwrap().unwrap();
+        assert_eq!((message.channel_id, message.author_id), (direct.id, users[1].id));
+        assert_eq!(message.via.map(|v| v.agent_id), Some(users[3].id));
+        assert!(!message.is_own(users[1].id) && !message.is_own(users[2].id));
+        assert!(!direct.members.contains(&users[3].id), "the agent joins nothing");
+        // As `read` shows it.
+        let shown = super::message(&message, &users, None);
+        assert_eq!(shown["author"], users[1].display_name.as_str());
+        assert!(shown["written_by"].as_str().unwrap().contains(&users[3].display_name));
+        // In a channel Bo is in; never one Bo is not in, nor to the agent itself.
+        call(&state, &bo, &calls, "post", &json!({ "to": "#team", "text": "Me too.", "thread": 2, "in_their_name": true }))
+            .await
+            .unwrap();
+        let thread = crate::chat::messages_in(&state.db, 3, Some(1), None).await.unwrap();
+        assert_eq!((thread.last().unwrap().author_id, thread.last().unwrap().via.is_some()), (users[1].id, true));
+        let design = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
+        if !design.members.contains(&users[1].id) {
+            assert!(call(&state, &bo, &calls, "post", &as_bo("#design", "Hi")).await.is_err());
+        }
+        assert!(call(&state, &bo, &calls, "post", &as_bo("@claude", "Hi")).await.is_err());
+        // Turned off in Bo's settings: refused.
+        let off = polybius_protocol::EditCommits { agents_write: Some(false), ..Default::default() };
+        crate::signing::tests::keep_for_tests(&state, &users[1], &off).await;
+        let refused = call(&state, &bo, &calls, "post", &as_bo("@cy", "Again?")).await.unwrap_err();
+        assert!(refused.contains("does not let"), "{refused}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn posts_are_limited_to_ten_a_minute() {
         let (state, data, users) = workspace("limit").await;
         let calls = Calls::default();
@@ -2709,7 +2997,12 @@ pub(crate) mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["text"], "Hello.");
         assert_eq!(messages[1]["text"], format!("Look at [attached: plan.png, at {}] please.", shown.display()));
-        assert_eq!(messages[1]["attachments"], json!([format!("plan.png, at {}", shown.display()), "voice message: Call me."]));
+        // (A voice message comes with its sound, beside its transcript.)
+        let sound = shown.with_file_name("voice.webm");
+        assert_eq!(
+            messages[1]["attachments"],
+            json!([format!("plan.png, at {}", shown.display()), format!("voice message: Call me. (its sound at {})", sound.display())])
+        );
         assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "png");
         // Its mark moved there (its read receipt): nothing is new any more.
         let read_up_to = |state: AppState| async move {
@@ -2828,8 +3121,7 @@ pub(crate) mod tests {
         // A channel's log: only one its asker may read; never a direct conversation's.
         assert!(read(1, json!({ "place": "#design" })).await.unwrap_err().contains("cannot read #design"));
         // Writing: a channel's only, for someone who may change it, and something to say.
-        let log =
-            async |asker: usize, arguments: Value| call(&state, &caller(&users, asker), &calls, "log", &arguments).await;
+        let log = async |asker: usize, arguments: Value| call(&state, &caller(&users, asker), &calls, "log", &arguments).await;
         assert!(log(1, json!({ "text": "Done." })).await.unwrap_err().contains("Give the channel"));
         assert!(log(1, json!({ "place": "#design", "text": "Done." })).await.unwrap_err().contains("may not change #design"));
         assert!(log(1, json!({ "place": "#team", "text": "  " })).await.unwrap_err().contains("Say what happened"));

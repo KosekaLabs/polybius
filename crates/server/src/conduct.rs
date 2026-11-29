@@ -1,266 +1,109 @@
-//! The agents' conduct: a text of general rules for every agent of this installation (every workspace alike), which
-//! comes first in each agent's instructions, after its harness's own system prompt and before the workspace's
-//! `AGENTS.md` and each project's. Polybius ships a default, the rules learned from working with a team, neutral to any
-//! one (`conduct/default.md`); the admins use it, write their own in its place (Settings, "Agents' conduct", or `polybius
-//! conduct edit FILE`), or give none. A change applies from each agent's next session: a session under way keeps the
-//! instructions it began with, and is told the conduct changed (see `CHANGED`).
+//! Rules of behaviour for agents are each workspace's own, in its `AGENTS.md` (the workspace's instructions, which its
+//! heads approve: see `instructions`). Polybius tells its agents only how Polybius works (see `manual`), never how to
+//! behave.
 //!
-//! Kept in the settings table: `agent_conduct`, which text is given (`edited`, `off`; none: the default), and
-//! `agent_conduct_text`, the admins' own text (kept when they go back to the default, until they reset it).
-//!
-//! An agent never changes the conduct given by itself, whatever its permission mode: it writes the whole new version
-//! to `proposals/conduct.md` in its home (`FILE`), and when its work ends Polybius takes it and puts it to the admins
-//! on a card, as its diff against the text given now (`offer`, `approvals::propose_conduct`). Approved, it becomes the
-//! admins' own text, given from each agent's next session (sessions under way are told); if the text given changed
-//! meanwhile, the proposal is merged into it, or, if they clash, no longer applies. Denied, nothing changes. (The
-//! default shipped in Polybius's code, `conduct/default.md`, is code like any other.)
+//! Polybius once gave every agent an "agents' conduct" first, a text the heads set apart from `AGENTS.md` (Polybius's
+//! default, their own, or none), kept in each workspace's settings (`agent_conduct`: `edited`, `off`, or none for the
+//! default; `agent_conduct_text`: the heads' own), and once in the installation's. It is gone: as the server starts,
+//! `into_instructions` puts the text each workspace gave at the head of its `AGENTS.md`, once, unless that file holds it
+//! already, then forgets the settings. A new workspace's `AGENTS.md` begins as Polybius's default rules
+//! (`conduct/default.md`), which its heads change as they like (`seed`).
 
-use axum::{Json, extract::State};
-use polybius_protocol::words::words;
-use polybius_protocol::{AgentConduct, ConductMode, EditConduct, MAX_CONDUCT, access::Act};
+use crate::{db::Db, error::ApiResult, layout::Layout};
 
-use crate::{
-    AppState,
-    access::Access,
-    db::Db,
-    error::{ApiError, ApiResult},
-};
-
-/// Polybius's default conduct text.
+/// Polybius's default rules for agents: a new workspace's `AGENTS.md`, and what a workspace that gave the default
+/// conduct finds at the head of its own.
 pub const DEFAULT: &str = include_str!("conduct/default.md");
 
-/// The file, among the agent's proposals, where it proposes a new version of the conduct.
-pub const FILE: &str = "conduct.md";
-
-/// Which text is given.
+/// Which text was given (`edited`, `off`; none: the default).
 const MODE: &str = "agent_conduct";
-/// The admins' own text.
+/// The heads' own text.
 const TEXT: &str = "agent_conduct_text";
 
-/// What each agent's session under way is told when the text given changes.
-pub const CHANGED: &str = "The agents' conduct changed; it applies from your next session.";
+/// The text a workspace's (or the installation's) settings gave its agents, if any: `None` when nothing was ever set
+/// there; `Some(None)` when it gave none (off, or empty).
+async fn given(db: &Db) -> ApiResult<Option<Option<String>>> {
+    let mode = crate::db::setting(db, MODE).await?;
+    let text = crate::db::setting(db, TEXT).await?;
+    Ok(match (mode.as_deref(), text) {
+        (None, None) => None,
+        (Some("off"), _) => Some(None),
+        (Some("edited"), Some(text)) => Some(Some(text).filter(|t| !t.trim().is_empty())),
+        _ => Some(Some(DEFAULT.to_owned())),
+    })
+}
 
-/// Tells each session under way that the conduct changed (see `CHANGED`), if the text given is not `before` any more.
-pub(crate) async fn tell_if_changed(db: &Db, before: Option<String>) {
-    if text(db).await != before {
-        let reached = crate::work::tell_every_session(CHANGED).await;
-        tracing::info!("{reached} session(s) of the agents told that their conduct changed");
+/// `conduct` at the head of the instructions `now` (none: there is no file), unless they hold it already.
+fn with_conduct(now: Option<&str>, conduct: &str) -> Option<String> {
+    let conduct = conduct.trim();
+    match now {
+        Some(now) if now.contains(conduct) => None,
+        Some(now) if now.trim().is_empty() => Some(format!("{conduct}\n")),
+        Some(now) => Some(format!("{conduct}\n\n{}", now.trim_start())),
+        None => Some(format!("{conduct}\n")),
     }
 }
 
-/// A mode as it is kept (none for the default).
-fn kept(mode: ConductMode) -> Option<&'static str> {
-    match mode {
-        ConductMode::Default => None,
-        ConductMode::Edited => Some("edited"),
-        ConductMode::Off => Some("off"),
+/// Puts the conduct `db`'s settings gave (the installation's `fallback` when the workspace's own never set one) at the
+/// head of the workspace's `AGENTS.md`, unless it holds it already, then forgets the settings. A workspace whose
+/// settings never said anything gave the default.
+async fn move_one(db: &Db, layout: &Layout, fallback: Option<Option<String>>) -> ApiResult<()> {
+    let own = given(db).await?;
+    // (Done already: nothing left to move.)
+    if own.is_none() && crate::db::setting(db, MOVED).await?.is_some() {
+        return Ok(());
     }
-}
-
-/// The agents' conduct as it is set now.
-pub async fn current(db: &Db) -> ApiResult<AgentConduct> {
-    let mode = match crate::db::setting(db, MODE).await?.as_deref() {
-        Some("edited") => ConductMode::Edited,
-        Some("off") => ConductMode::Off,
-        _ => ConductMode::Default,
-    };
-    let text = crate::db::setting(db, TEXT).await?.unwrap_or_else(|| DEFAULT.to_owned());
-    Ok(AgentConduct { mode, text, default: DEFAULT.to_owned() })
-}
-
-/// The text the agents are given now, if any: the default, the admins' own, or none (off, or an empty text).
-pub async fn text(db: &Db) -> Option<String> {
-    let conduct = match current(db).await {
-        Ok(conduct) => conduct,
-        Err(e) => {
-            // (The default rather than nothing: a database that cannot be read should not leave agents without it.)
-            tracing::warn!("The agents' conduct could not be read, so they get the default: {e}");
-            return Some(DEFAULT.to_owned());
+    let conduct = own.or(fallback).unwrap_or_else(|| Some(DEFAULT.to_owned()));
+    if let Some(conduct) = conduct {
+        let now = crate::instructions::current(layout).map_err(|e| {
+            tracing::error!("The workspace's instructions could not be read to take in the agents' conduct: {e}");
+            crate::error::ApiError::Internal
+        })?;
+        if let Some(new) = with_conduct(now.as_deref(), &conduct) {
+            crate::instructions::write(layout, now.as_deref(), &new, crate::db::now()).map_err(|e| {
+                tracing::error!("The agents' conduct could not be put into the workspace's instructions: {e:?}");
+                crate::error::ApiError::Internal
+            })?;
+            tracing::info!("The agents' conduct is now at the head of the workspace's {}", crate::work::INSTRUCTIONS);
         }
-    };
-    let text = match conduct.mode {
-        ConductMode::Default => conduct.default,
-        ConductMode::Edited => conduct.text,
-        ConductMode::Off => return None,
-    };
-    (!text.trim().is_empty()).then_some(text)
-}
-
-/// The agent's instructions (`rest`) with the conduct (`conduct`, if any) first, under a heading of its own, and what
-/// Polybius tells it of this workspace and this piece of work after.
-pub fn first(conduct: Option<&str>, rest: &str) -> String {
-    match conduct {
-        Some(conduct) => format!(
-            "# Agents' conduct\n\nThe rules of conduct the people who run this Polybius give every agent, before the \
-             workspace's own instructions:\n\n{}\n\n# This workspace and this piece of work\n\n{rest}",
-            conduct.trim()
-        ),
-        None => rest.to_owned(),
     }
-}
-
-/// Sets which text is given and the admins' own text, each if given. Writing a text uses it.
-pub async fn set(db: &Db, form: &EditConduct) -> ApiResult<AgentConduct> {
-    let mut mode = form.mode;
-    if let Some(text) = &form.text {
-        if text.chars().count() > MAX_CONDUCT {
-            return Err(ApiError::BadRequest(words("The conduct is {max} characters at most.").with("max", MAX_CONDUCT)));
-        }
-        crate::db::set_setting(db, TEXT, Some(text)).await?;
-        mode = mode.or(Some(ConductMode::Edited));
-    }
-    if let Some(mode) = mode {
-        crate::db::set_setting(db, MODE, kept(mode)).await?;
-    }
-    current(db).await
-}
-
-/// Back to the default: the admins' own text is forgotten.
-pub async fn reset(db: &Db) -> ApiResult<AgentConduct> {
     crate::db::set_setting(db, MODE, None).await?;
     crate::db::set_setting(db, TEXT, None).await?;
-    current(db).await
+    crate::db::set_setting(db, MOVED, Some("1")).await?;
+    Ok(())
 }
 
-/// `GET /api/conduct`: the agents' conduct (admins only).
-pub async fn view(State(state): State<AppState>, access: Access) -> ApiResult<Json<AgentConduct>> {
-    access.require(Act::SetAgentConduct)?;
-    Ok(Json(current(&state.accounts).await?))
-}
+/// That a workspace's conduct was moved into its instructions (so a later start does not move the default in again).
+const MOVED: &str = "agent_conduct_moved";
 
-/// `PUT /api/conduct`: which text the agents are given, and the admins' own text (admins only).
-pub async fn edit(
-    State(state): State<AppState>,
-    access: Access,
-    Json(form): Json<EditConduct>,
-) -> ApiResult<Json<AgentConduct>> {
-    access.require(Act::SetAgentConduct)?;
-    let before = text(&state.accounts).await;
-    let conduct = set(&state.accounts, &form).await?;
-    tracing::info!("{} set the agents' conduct ({:?})", access.me.username, conduct.mode);
-    let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &access.me.display_name, "Set the agents' conduct.");
-    crate::logbook::write_workspace(&state, entry).await;
-    tell_if_changed(&state.accounts, before).await;
-    Ok(Json(conduct))
-}
-
-/// `DELETE /api/conduct`: the agents' conduct back to the default (admins only).
-pub async fn reset_to_default(State(state): State<AppState>, access: Access) -> ApiResult<Json<AgentConduct>> {
-    access.require(Act::SetAgentConduct)?;
-    let before = text(&state.accounts).await;
-    let conduct = reset(&state.accounts).await?;
-    tracing::info!("{} reset the agents' conduct to the default", access.me.username);
-    let entry =
-        crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &access.me.display_name, "Set the agents' conduct back to the default.");
-    crate::logbook::write_workspace(&state, entry).await;
-    tell_if_changed(&state.accounts, before).await;
-    Ok(Json(conduct))
-}
-
-/// The command line's `polybius conduct show|reset|edit FILE` (the server's holder stands for its admins): what it
-/// answers.
-pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String> {
-    let said = |e: ApiError| e.to_string();
-    match words {
-        [] | ["show"] => {
-            let conduct = current(&state.accounts).await.map_err(said)?;
-            Ok(match conduct.mode {
-                ConductMode::Default => format!("The agents get Polybius's default conduct:\n\n{}", conduct.default.trim_end()),
-                ConductMode::Edited => format!("The agents get the admins' own conduct:\n\n{}", conduct.text.trim_end()),
-                ConductMode::Off => "The agents get no conduct text.".to_owned(),
-            })
-        }
-        ["reset"] => {
-            let before = text(&state.accounts).await;
-            reset(&state.accounts).await.map_err(said)?;
-            tell_if_changed(&state.accounts, before).await;
-            Ok("The agents get Polybius's default conduct again, from each agent's next session.".to_owned())
-        }
-        ["edit", file] => {
-            let text = std::fs::read_to_string(file).map_err(|e| format!("Could not read {file}: {e}"))?;
-            if text.trim().is_empty() {
-                return Err(format!("{file} is empty: `polybius conduct reset` goes back to the default."));
-            }
-            let before = self::text(&state.accounts).await;
-            set(&state.accounts, &EditConduct { mode: Some(ConductMode::Edited), text: Some(text) }).await.map_err(said)?;
-            tell_if_changed(&state.accounts, before).await;
-            Ok(format!("The agents get the conduct in {file}, from each agent's next session."))
-        }
-        _ => Err("Use `polybius conduct show`, `polybius conduct reset` or `polybius conduct edit FILE`.".to_owned()),
+/// As the server starts: each workspace's agents' conduct, once kept apart, goes at the head of its `AGENTS.md`, once
+/// (see the module's words). Nothing to do once done.
+pub async fn into_instructions(install: &crate::workspaces::Installation) -> ApiResult<()> {
+    let fallback = given(&install.accounts).await?;
+    for state in install.all() {
+        move_one(&state.db, &state.layout, fallback.clone()).await?;
     }
+    crate::db::set_setting(&install.accounts, MODE, None).await?;
+    crate::db::set_setting(&install.accounts, TEXT, None).await?;
+    Ok(())
 }
 
-/// When a piece of work ends: the agent's proposal for the conduct, if it left one that differs from the text given
-/// now, goes to the admins as a card where the work was asked (`channel`, in the thread `thread_root`, by `asker`).
-pub async fn offer(
-    state: &AppState,
-    channel: &polybius_protocol::Channel,
-    thread_root: Option<polybius_protocol::Id>,
-    asker: &polybius_protocol::User,
-    agent: &polybius_protocol::User,
-) {
-    let max = MAX_CONDUCT * 4;
-    let taken = match crate::work::take_proposal_of(state, FILE, max).await {
-        Ok(Some(taken)) => taken,
-        Ok(None) => return,
-        Err(problem) => {
-            tracing::warn!("The agent's proposal for the conduct could not be taken: {problem}");
-            return;
-        }
-    };
-    let content = match String::from_utf8(taken) {
-        Ok(text) if text.chars().count() > MAX_CONDUCT => {
-            Err(words("it is longer than {max} characters").with("max", MAX_CONDUCT))
-        }
-        Ok(text) if text.trim().is_empty() => Err(words("it is empty")),
-        Ok(text) => Ok(text),
-        Err(_) => Err(words("it is not text (UTF-8)")),
-    };
-    let content = match content {
-        Ok(content) => content,
-        Err(why) => {
-            let body = words("{agent} proposed a new conduct for the agents, but {why}, so it was not put to the admins.")
-                .with("agent", &agent.display_name)
-                .with("why", why);
-            crate::ended::notice(state, channel, agent, thread_root, &body.into()).await;
-            return;
-        }
-    };
-    let base = text(&state.accounts).await;
-    if base.as_deref() == Some(content.as_str()) {
-        return;
+/// A new workspace's `AGENTS.md`: Polybius's default rules for agents, unless it has one already. (Its conduct is in it
+/// then: nothing to move later.)
+pub async fn seed(db: &Db, layout: &Layout) -> ApiResult<()> {
+    let now = crate::instructions::current(layout).map_err(|_| crate::error::ApiError::Internal)?;
+    if now.is_none() {
+        crate::instructions::write(layout, None, DEFAULT, crate::db::now()).map_err(|e| {
+            tracing::error!("A new workspace's instructions could not be written: {e:?}");
+            crate::error::ApiError::Internal
+        })?;
     }
-    let diff = crate::instructions::diff(base.as_deref().unwrap_or_default(), &content);
-    let place = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: agent.clone() };
-    match crate::approvals::propose_conduct(state, &place, &diff, base.as_deref(), &content).await {
-        Ok(id) => tracing::info!("The agent proposed a new conduct (request {id})"),
-        Err(e) => tracing::error!("The agent's proposal for the conduct could not be posted: {e}"),
-    }
-}
-
-/// What came of an approved proposal (`base`: the text given when it was proposed, `content`: the proposal): given now
-/// as it was proposed (`Some(false)`), merged with what changed since (`Some(true)`), or clashing with it (`None`:
-/// nothing changes).
-pub async fn apply(db: &Db, base: Option<&str>, content: &str) -> ApiResult<Option<bool>> {
-    let now = text(db).await;
-    let (merged, text) = if now.as_deref() == base {
-        (false, content.to_owned())
-    } else {
-        match crate::instructions::merge(base.unwrap_or_default(), now.as_deref().unwrap_or_default(), content) {
-            Some(text) => (true, text),
-            None => return Ok(None),
-        }
-    };
-    let before = now;
-    set(db, &EditConduct { mode: Some(ConductMode::Edited), text: Some(text) }).await?;
-    tell_if_changed(db, before).await;
-    Ok(Some(merged))
+    crate::db::set_setting(db, MOVED, Some("1")).await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::extract::State;
-
     use super::*;
 
     #[test]
@@ -282,70 +125,37 @@ mod tests {
     }
 
     #[test]
-    fn it_comes_first_under_its_heading() {
-        let rest = "You are Claude.\n\nYour workspace tools…";
-        let both = first(Some("Be kind.\n"), rest);
-        assert!(both.starts_with("# Agents' conduct\n\n"), "{both}");
-        let (conduct, after) = both.split_once("# This workspace and this piece of work\n\n").unwrap();
-        assert!(conduct.contains("Be kind."));
-        assert_eq!(after, rest, "what Polybius tells it comes after, whole");
-        assert_eq!(first(None, rest), rest);
+    fn the_conduct_goes_at_the_head_of_the_instructions_once() {
+        assert_eq!(with_conduct(None, "Be kind.\n").as_deref(), Some("Be kind.\n"));
+        assert_eq!(with_conduct(Some(""), "Be kind.").as_deref(), Some("Be kind.\n"));
+        assert_eq!(with_conduct(Some("# Ours\n"), "Be kind.").as_deref(), Some("Be kind.\n\n# Ours\n"));
+        assert_eq!(with_conduct(Some("# Ours\n\nBe kind.\n"), "Be kind."), None, "held already");
     }
 
     #[tokio::test]
-    async fn admins_use_edit_reset_or_turn_it_off() {
-        let (state, data, users) = crate::agent_tools::tests::workspace("conduct").await;
-        let (ada, bo) = (&users[0], &users[1]);
-        let as_ = async |u: &polybius_protocol::User| crate::access::tests::as_access(&state, u).await;
-        // A member who is no admin cannot see or change it.
-        let refused = view(State(state.clone()), as_(bo).await).await;
-        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
-        let refused = edit(State(state.clone()), as_(bo).await, Json(EditConduct::default())).await;
-        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
-        // The default to begin with: agents get it.
-        let Json(shown) = view(State(state.clone()), as_(ada).await).await.unwrap();
-        assert_eq!((shown.mode, shown.text.as_str(), shown.default.as_str()), (ConductMode::Default, DEFAULT, DEFAULT));
-        assert_eq!(text(&state.accounts).await.as_deref(), Some(DEFAULT));
-        // Written, it is used.
-        let form = EditConduct { mode: None, text: Some("Be brief.".into()) };
-        let Json(edited) = edit(State(state.clone()), as_(ada).await, Json(form)).await.unwrap();
-        assert_eq!((edited.mode, edited.text.as_str()), (ConductMode::Edited, "Be brief."));
-        assert_eq!(text(&state.accounts).await.as_deref(), Some("Be brief."));
-        // Back to the default, the text is kept for later; off, there is none.
-        let back = EditConduct { mode: Some(ConductMode::Default), text: None };
-        let Json(back) = edit(State(state.clone()), as_(ada).await, Json(back)).await.unwrap();
-        assert_eq!((back.mode, back.text.as_str()), (ConductMode::Default, "Be brief."));
-        assert_eq!(text(&state.accounts).await.as_deref(), Some(DEFAULT));
-        let off = EditConduct { mode: Some(ConductMode::Off), text: None };
-        let Json(_) = edit(State(state.clone()), as_(ada).await, Json(off)).await.unwrap();
-        assert_eq!(text(&state.accounts).await, None);
-        // Too long, refused.
-        let long = EditConduct { mode: None, text: Some("a".repeat(MAX_CONDUCT + 1)) };
-        assert!(matches!(edit(State(state.clone()), as_(ada).await, Json(long)).await, Err(ApiError::BadRequest(_))));
-        // Reset: the default again, the admins' text forgotten.
-        let Json(reset) = reset_to_default(State(state.clone()), as_(ada).await).await.unwrap();
-        assert_eq!((reset.mode, reset.text.as_str()), (ConductMode::Default, DEFAULT));
-        assert_eq!(crate::db::setting(&state.accounts, TEXT).await.unwrap(), None);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn the_command_line_shows_edits_and_resets() {
-        let (state, data, _) = crate::agent_tools::tests::workspace("conduct-cli").await;
-        assert!(command(&state, &["show"]).await.unwrap().starts_with("The agents get Polybius's default conduct:"));
-        let file = data.join("conduct.md");
-        std::fs::write(&file, "Answer in French.\n").unwrap();
-        let path = file.to_string_lossy().into_owned();
-        command(&state, &["edit", &path]).await.unwrap();
-        assert_eq!(text(&state.accounts).await.as_deref(), Some("Answer in French.\n"));
-        assert!(command(&state, &["show"]).await.unwrap().ends_with("Answer in French."));
-        std::fs::write(&file, "  \n").unwrap();
-        assert!(command(&state, &["edit", &path]).await.is_err(), "an empty file changes nothing");
-        assert!(command(&state, &["edit", "/nowhere/conduct.md"]).await.is_err());
-        command(&state, &["reset"]).await.unwrap();
-        assert_eq!(text(&state.accounts).await.as_deref(), Some(DEFAULT));
-        assert!(command(&state, &["unknown"]).await.is_err());
+    async fn each_workspace_takes_its_conduct_into_its_instructions_once() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("conduct-moved").await;
+        let read = || crate::instructions::current(&state.layout).unwrap();
+        // The heads' own text, given: at the head of the instructions there are.
+        std::fs::write(state.layout.instructions(), "# Our rules\n").unwrap();
+        crate::db::set_setting(&state.db, MODE, Some("edited")).await.unwrap();
+        crate::db::set_setting(&state.db, TEXT, Some("Sing your answers.")).await.unwrap();
+        into_instructions(&state.install).await.unwrap();
+        assert_eq!(read().as_deref(), Some("Sing your answers.\n\n# Our rules\n"));
+        assert_eq!(crate::db::setting(&state.db, TEXT).await.unwrap(), None);
+        // Once: a later start changes nothing (not even the default, though the settings say nothing now).
+        into_instructions(&state.install).await.unwrap();
+        assert_eq!(read().as_deref(), Some("Sing your answers.\n\n# Our rules\n"));
+        // Off: nothing moved.
+        crate::db::set_setting(&state.db, crate::conduct::MOVED, None).await.unwrap();
+        crate::db::set_setting(&state.db, MODE, Some("off")).await.unwrap();
+        into_instructions(&state.install).await.unwrap();
+        assert_eq!(read().as_deref(), Some("Sing your answers.\n\n# Our rules\n"));
+        // The default, never set: the default rules, at the head.
+        crate::db::set_setting(&state.db, crate::conduct::MOVED, None).await.unwrap();
+        into_instructions(&state.install).await.unwrap();
+        assert!(read().unwrap().starts_with("# How you work here"), "{:?}", read());
+        assert!(read().unwrap().ends_with("Sing your answers.\n\n# Our rules\n"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

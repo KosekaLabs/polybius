@@ -170,8 +170,8 @@ fn doc_chips(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
     autolinks(rest, usernames, true, out);
 }
 
-/// Splits text on bare web addresses (`https://…`), making them links (one of a channel's documents on this server, as
-/// its chip, when `chips`); the rest goes on to the mentions.
+/// Splits text on bare web addresses (`https://…`), making them links (as their chips when `chips`, in a message: one
+/// of a channel's documents on this server as its own); the rest goes on to the mentions.
 fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<'static>>) {
     let mut rest = text;
     loop {
@@ -187,6 +187,12 @@ fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<
         let url = rest[start..start + len].to_owned();
         if let Some(link) = crate::doc_links::from_href(&url).filter(|_| chips) {
             out.push(Event::InlineHtml(CowStr::from(crate::doc_links::chip_html(&link, None))));
+            rest = &rest[start + len..];
+            continue;
+        }
+        // In a message, a web address shows as a pill too, never a miniature of the page.
+        if chips && safe_url(&url) {
+            out.push(Event::InlineHtml(CowStr::from(crate::doc_links::web_chip_html(&url))));
             rest = &rest[start + len..];
             continue;
         }
@@ -440,6 +446,50 @@ pub fn runnable(lang: &str) -> bool {
     matches!(lang, "sh" | "bash" | "shell" | "zsh" | "console" | "terminal" | "shell-session")
 }
 
+/// The programs a line of commands commonly starts with, for a block whose language is not written (see `as_commands`).
+const COMMANDS: &str = "apt apt-get brew bun cargo cat cd chmod chown cp curl docker dnf echo export find git go grep \
+                        journalctl kill ln ls make mkdir mv nano nice node npm npx pacman pip pip3 pnpm podman polybius \
+                        python python3 rm rmdir rsync rustup scp sed snap ssh sudo systemctl tail tailscale tar touch trunk \
+                        uv vim wget which yarn";
+
+/// The language a block written without one may be run in, if it reads as commands: every line a comment, a
+/// command a console's `$ ` prompt comes before (`console`), or one that starts with a program commonly run from a
+/// shell, a path to one (`./x`, `~/x`, `/x`) or a variable set for it (`NAME=value x`); and at least one command, a
+/// few dozen lines at most. Otherwise none: code in some language, a program's output, a listing.
+fn as_commands(code: &str) -> Option<&'static str> {
+    let lines: Vec<&str> = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() > 40 {
+        return None;
+    }
+    let (mut commands, mut prompted) = (0, false);
+    for line in lines {
+        let line = match line.strip_prefix("$ ") {
+            Some(rest) => {
+                prompted = true;
+                rest.trim_start()
+            }
+            None if line.starts_with('#') => continue,
+            None => line,
+        };
+        // (Variables set before the program are passed over.)
+        let program = line
+            .split_whitespace()
+            .find(|word| {
+                !word
+                    .split_once('=')
+                    .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            })
+            .unwrap_or_default();
+        let path = ["./", "~/", "/"].iter().any(|p| program.starts_with(p)) && program.len() > 2;
+        // (A line of code in some language ends as code does.)
+        if !(COMMANDS.split_whitespace().any(|c| c == program) || path) || line.ends_with(';') || line.ends_with('{') {
+            return None;
+        }
+        commands += 1;
+    }
+    (commands > 0).then_some(if prompted { "console" } else { "sh" })
+}
+
 /// A button of a code block's actions: what it does (`data-code`), its label (in the language shown) and its Solar icon.
 fn code_action(action: &str, label: &str, glyph: &str, extra: &str) -> String {
     let label = escape(label);
@@ -463,6 +513,8 @@ fn code_block(info: Option<&str>, code: &str) -> String {
         .and_then(|i| i.split(|c: char| c.is_whitespace() || c == ',' || c == '{').next())
         .map(str::to_ascii_lowercase)
         .filter(|t| !t.is_empty());
+    // (A block written without a language may still be commands, to be run as a shell's.)
+    let tag = tag.or_else(|| info.is_none_or(|i| i.trim().is_empty()).then(|| as_commands(code)).flatten().map(str::to_owned));
     let mut actions = code_action("copy", crate::i18n::tr("Copy"), "copy", "");
     if tag.as_deref().is_some_and(runnable) {
         actions.push_str(&code_action("run", crate::i18n::tr("Run in a terminal"), "play", " code-run"));
@@ -538,6 +590,37 @@ fn only_voice(source: &str, files: &[Attachment]) -> bool {
     voices == 1
 }
 
+/// How many empty lines come before each block at the top of `source` (its paragraphs, lists, quotes, code blocks,
+/// rules…, in order), as written: between the last line of the block before it that holds something and its own first.
+fn blank_lines_before_blocks(source: &str, options: Options) -> Vec<usize> {
+    let line_of = |at: usize| source.as_bytes()[..at.min(source.len())].iter().filter(|b| **b == b'\n').count();
+    let mut gaps = Vec::new();
+    let mut depth = 0usize;
+    let mut last_line: Option<usize> = None;
+    let mut open: Option<usize> = None;
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        let top = depth == 0;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if top && matches!(event, Event::Start(_) | Event::Rule) {
+            let first = line_of(range.start);
+            gaps.push(last_line.map_or(0, |last| first.saturating_sub(last + 1)));
+            open = Some(range.start);
+        }
+        // (A block's end: its last line that holds something, its trailing empty lines left out.)
+        if depth == 0 && matches!(event, Event::End(_) | Event::Rule) {
+            let start = open.take().unwrap_or(range.start);
+            let text = &source[start.min(source.len())..range.end.min(source.len())];
+            let filled = start + text.trim_end().len();
+            last_line = Some(line_of(filled.saturating_sub(1).max(start)));
+        }
+    }
+    gaps
+}
+
 /// Renders a repository's Markdown document (its README, say) to HTML that is safe to put in the page.
 pub fn render_repo(source: &str, repo: &RepoContext) -> String {
     let mut files = Files { list: None, placed: Vec::new(), from: None, voice_apart: false };
@@ -575,8 +658,31 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
     let mut html_block: Option<String> = None;
     // A code block: what follows its fence (none when indented) and its code, gathered to be rendered whole.
     let mut code: Option<(Option<String>, String)> = None;
+    // How deep in quotes: the outermost one is wrapped with its Copy button.
+    let mut quotes = 0usize;
+    // A message shows as it was written (`as_typed`): a line break is one, and empty lines beyond the first are kept.
+    let as_typed = files.list.is_some();
+    let gaps = if as_typed { blank_lines_before_blocks(source, options) } else { Vec::new() };
+    let (mut depth, mut block) = (0usize, 0usize);
     for event in TextMergeStream::new(Parser::new_ext(source, options)) {
+        if depth == 0 && matches!(event, Event::Start(_) | Event::Rule) {
+            if let Some(&blank) = gaps.get(block)
+                && blank > 1
+            {
+                events.push(Event::Html(CowStr::from(format!(
+                    "<div class=\"blank-lines\" style=\"--lines:{}\" aria-hidden=\"true\"></div>\n",
+                    blank - 1
+                ))));
+            }
+            block += 1;
+        }
         match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match event {
+            Event::SoftBreak if as_typed && in_code == 0 => events.push(Event::HardBreak),
             Event::Start(Tag::HtmlBlock) if repo.is_some() => html_block = Some(String::new()),
             Event::End(TagEnd::HtmlBlock) if repo.is_some() => {
                 let (Some(block), Some(repo)) = (html_block.take(), repo) else { continue };
@@ -707,12 +813,53 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
                     id: CowStr::from(id.into_string()),
                 }));
             }
+            Event::Start(Tag::BlockQuote(kind)) => {
+                if quotes == 0 {
+                    events.push(Event::Html(CowStr::from("<div class=\"quote-block\">")));
+                }
+                quotes += 1;
+                events.push(Event::Start(Tag::BlockQuote(kind)));
+            }
+            Event::End(TagEnd::BlockQuote(kind)) => {
+                events.push(Event::End(TagEnd::BlockQuote(kind)));
+                quotes = quotes.saturating_sub(1);
+                if quotes == 0 {
+                    let copy = code_action("copy", crate::i18n::tr("Copy"), "copy", "");
+                    events.push(Event::Html(CowStr::from(format!("<div class=\"code-actions\">{copy}</div></div>\n"))));
+                }
+            }
             other => events.push(other.into_static()),
         }
     }
+    lead_miniatures(&mut events);
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
     out
+}
+
+/// Marks each miniature (a picture's, a video's, a page's) that leads its line, nothing before it there but other such
+/// miniatures: it stands at the line's start as a block of lines, the text after it beside it, line under line, then
+/// under it once past its foot (styles.css, `a.file-chip.lead`), as in the message box (prompt.css, `pbx-lead`).
+fn lead_miniatures(events: &mut [Event<'static>]) {
+    const CHIP: &str = r#"<a class="file-chip" "#;
+    let mut leads = false;
+    for event in events.iter_mut() {
+        match event {
+            Event::Start(Tag::Paragraph | Tag::Item | Tag::TableCell | Tag::Heading { .. })
+            | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::TableCell | TagEnd::Heading(_))
+            | Event::HardBreak
+            | Event::SoftBreak => leads = true,
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {}
+            Event::Text(text) if text.trim().is_empty() => {}
+            Event::InlineHtml(html)
+                if leads && html.starts_with(CHIP) && (html.contains(" data-image=") || html.contains(" data-page=")) =>
+            {
+                *html = CowStr::from(html.replacen(CHIP, r#"<a class="file-chip lead" "#, 1));
+            }
+            _ => leads = false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -798,7 +945,7 @@ mod tests {
         assert!(html.contains(r#"href="/?c=hq&amp;file=Log.md#Today""#) && html.contains(">the log</span>"), "{html}");
         // In code, and what names no channel's document, stay as written.
         assert!(html.contains("<code>[[#hq/Log.md]]</code>") && html.contains("[[Plain]] and [[#hq/../x.md]]."), "{html}");
-        // A document's address written out shows as its chip; any other address stays a link.
+        // A document's address written out shows as its chip; any other address as its web chip.
         let (html, _) = render_message(
             "Open https://chat.example.com/?w=team&c=hq&file=Plans%2FNext.md, or https://example.com/?c=hq&file=x.md.",
             &[],
@@ -806,13 +953,36 @@ mod tests {
             None,
         );
         assert!(html.contains(r#"<a class="doc-chip" href="/?w=team&amp;c=hq&amp;file=Plans/Next.md""#), "{html}");
-        assert!(html.contains(r#"<a href="https://example.com/?c=hq&amp;file=x.md">"#), "{html}");
+        assert!(html.contains(r#"<a class="doc-chip" href="https://example.com/?c=hq&amp;file=x.md" "#), "{html}");
+        assert!(html.contains(">example.com/?c=hq&amp;file=x.md</span>"), "{html}");
         // Outside a message, no chips; in a note, `[[#channel/path]]` is a link to it.
         assert!(!render("[[#garden/Base.md]]", &[], None).contains("doc-chip"));
         let note = NoteContext { channel_id: 1, path: "docs/Plan.md" };
         let html = render("Read [[#hq/Log.md#Today]] and [[Other]].", &[], Some(&note));
         assert!(html.contains(r##"<a href="/?c=hq&amp;file=Log.md#Today">"##), "{html}");
         assert!(html.contains(r##"href="#note:docs/Other.md""##), "{html}");
+    }
+
+    #[test]
+    fn a_message_shows_its_lines_as_written() {
+        let message = |text: &str| render_message(text, &[], &[], None).0;
+        assert_eq!(message("one\ntwo"), "<p>one<br />\ntwo</p>\n");
+        assert_eq!(message("one\n\ntwo"), "<p>one</p>\n<p>two</p>\n");
+        let html = message("  one\n\n\n\ntwo\n\n\n- a\n- b\n\n\n```\nx\n\n\ny\n```\n\n");
+        assert!(html.starts_with("<p>one</p>\n<div class=\"blank-lines\" style=\"--lines:2\""), "{html}");
+        assert_eq!(html.matches("blank-lines").count(), 3, "{html}");
+        assert!(html.contains("<code>x\n\n\ny\n</code>"), "{html}");
+        // A document is Markdown as it is: one paragraph, empty lines collapsed.
+        assert_eq!(render("one\ntwo\n\n\n\nthree", &[], None), "<p>one\ntwo</p>\n<p>three</p>\n");
+    }
+
+    #[test]
+    fn a_quote_has_its_copy_button_once() {
+        let html = render("> one\n> > two\n\nafter", &[], None);
+        assert!(html.starts_with("<div class=\"quote-block\">\n<blockquote>\n<p>one</p>"), "{html}");
+        assert_eq!(html.matches("quote-block").count(), 1, "{html}");
+        assert_eq!(html.matches("data-code=\"copy\"").count(), 1, "{html}");
+        assert!(html.contains("</blockquote>\n<div class=\"code-actions\">") && html.ends_with("<p>after</p>\n"), "{html}");
     }
 
     #[test]
@@ -848,7 +1018,7 @@ mod tests {
             format!("<div class=\"code-block one-line\"><pre><code>let x;\n</code></pre>{COPY}</div></div>\n")
         );
         // A block of several lines keeps its buttons in its corner.
-        assert!(render("```\nls\ncd ..\n```", &[], None).starts_with("<div class=\"code-block\"><pre>"));
+        assert!(render("```\nx\ny\n```", &[], None).starts_with("<div class=\"code-block\"><pre>"));
     }
 
     #[test]
@@ -859,8 +1029,27 @@ mod tests {
             assert!(html.contains(r#"data-code="run""#) && !html.contains("data-code=\"choose\""), "{lang}");
             assert!(html.contains(&format!(r#"data-lang="{}""#, lang.to_ascii_lowercase())));
         }
-        for source in ["```rust\nfn x() {}\n```", "```\nls\n```", "    ls\n", "```powershell\nls\n```"] {
+        for source in [
+            "```rust\nfn x() {}\n```",
+            "```powershell\nls\n```",
+            "```\nlet x = 1;\n```",
+            "```\nfile.txt\nnotes/\n```",
+            "```\ncd {\n```",
+            "```\n# only a comment\n```",
+            "```\nsudo apt update\nHit:1 http://archive.example.com\n```",
+        ] {
             assert!(!render(source, &[], None).contains("data-code=\"run\""), "{source}");
+        }
+        // A block written without a language runs if it reads as commands: as a shell's, or a console's with prompts.
+        for (source, lang) in [
+            ("```\nls\n```", "sh"),
+            ("    ls\n", "sh"),
+            ("```\n# update\nsudo ~/.polybius/bin/polybius link\nrm ~/.local/bin/polybius\n```", "sh"),
+            ("```\nRUST_LOG=debug ./target/release/x --port 3\n```", "sh"),
+            ("```\n$ cd /srv\n$ ls\n```", "console"),
+        ] {
+            let html = render(source, &[], None);
+            assert!(html.contains(r#"data-code="run""#) && html.contains(&format!(r#"data-lang="{lang}""#)), "{source}");
         }
         // A console's commands are the lines after its prompts; any other block's, all of it.
         assert_eq!(commands("console", "$ cd /srv\nfile.txt\n# systemctl restart x\n$\n"), "cd /srv\nsystemctl restart x");

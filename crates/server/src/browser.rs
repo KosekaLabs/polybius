@@ -992,29 +992,66 @@ pub struct Picture {
     pub data: String,
     pub width: u32,
     pub height: u32,
+    /// What of the page the picture leaves out, said plainly (never silently cut): none when it shows all of it.
+    pub cut: Option<String>,
 }
 
-/// The tab's window as a picture (the whole page, if `whole`, up to 4,000 pixels high).
+/// The highest picture of a whole page, in pixels.
+const TALLEST: u32 = 4000;
+
+/// What a picture `shown` (width, height) of a page `page` (its full width and height) leaves out, if anything.
+fn left_out(shown: (u32, u32), page: (u32, u32), whole: bool) -> Option<String> {
+    let (wider, taller) = (page.0 > shown.0, page.1 > shown.1);
+    if !wider && !taller {
+        return None;
+    }
+    let how = if whole {
+        format!("the page is {}×{} px, more than a picture holds ({} wide, {TALLEST} high)", page.0, page.1, WIDTH)
+    } else {
+        format!("this is the window only, and the page is {}×{} px (`whole` takes all of it)", page.0, page.1)
+    };
+    // (The window shows wherever the page is scrolled to: what it leaves out is all around it.)
+    let side = match (whole, wider, taller) {
+        (false, ..) => "the rest",
+        (true, true, true) => "its right and its bottom",
+        (true, true, false) => "its right",
+        _ => "its bottom",
+    };
+    Some(format!(
+        "Cut: {how}; the picture shows {}×{} px of it, without {side}. Scroll (`browser_scroll`) and take another for the \
+         rest, or a part with `browser_image`.",
+        shown.0, shown.1
+    ))
+}
+
+/// A picture of the tab: the whole page if `whole` (as wide as the window, up to 4,000 pixels high), else its window.
+/// Whatever it leaves out of the page is said (`cut`), never silently dropped.
 pub async fn screenshot(layout: &Layout, agent: Id, id: u32, whole: bool) -> Result<Picture, String> {
     let (engine, session, _) = live_tab(layout, agent, id).await?;
     let mut params = json!({ "format": "jpeg", "quality": 70 });
+    let size = evaluate(
+        &engine,
+        &session,
+        "({ w: Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0), \
+            h: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0) })",
+    )
+    .await?;
+    let page = (
+        (size["w"].as_u64().unwrap_or(WIDTH as u64) as u32).max(1),
+        (size["h"].as_u64().unwrap_or(HEIGHT as u64) as u32).max(1),
+    );
     let (mut width, mut height) = (WIDTH, HEIGHT);
     if whole {
-        let size = evaluate(
-            &engine,
-            &session,
-            "({ w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight })",
-        )
-        .await?;
-        width = (size["w"].as_u64().unwrap_or(WIDTH as u64) as u32).clamp(1, WIDTH);
-        height = (size["h"].as_u64().unwrap_or(HEIGHT as u64) as u32).clamp(1, 4000);
+        width = page.0.min(WIDTH);
+        height = page.1.min(TALLEST);
         params["clip"] = json!({ "x": 0, "y": 0, "width": width, "height": height, "scale": 1 });
         params["captureBeyondViewport"] = json!(true);
     }
     let shot = engine.send(Some(&session), "Page.captureScreenshot", params).await?;
     record(layout, id, BrowserActionKind::Looked, None, if whole { "the whole page" } else { "the page" }).await;
     let data = shot["data"].as_str().ok_or("the browser gave no picture")?.to_owned();
-    Ok(Picture { data, width, height })
+    let cut = left_out((width, height), page, whole);
+    Ok(Picture { data, width, height, cut })
 }
 
 /// One element of the page (an image, by its id) as a picture, as it shows on the page.
@@ -1044,7 +1081,7 @@ pub async fn image(layout: &Layout, agent: Id, id: u32, element: u32) -> Result<
         )
         .await?;
     let data = shot["data"].as_str().ok_or("the browser gave no picture")?.to_owned();
-    Ok(Picture { data, width: w as u32, height: h as u32 })
+    Ok(Picture { data, width: w as u32, height: h as u32, cut: None })
 }
 
 /// Renames a tab the agent reaches (no name: its page's title again).
@@ -1247,6 +1284,18 @@ fn reset_for_tests(browser: &mut Browser) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_never_leaves_part_of_the_page_out_silently() {
+        assert_eq!(left_out((1280, 900), (1280, 900), true), None);
+        assert_eq!(left_out((1280, 800), (900, 600), false), None);
+        let tall = left_out((1280, TALLEST), (1280, 6000), true).unwrap();
+        assert!(tall.contains("1280×6000") && tall.contains("its bottom"), "{tall}");
+        let wide = left_out((1280, 700), (2000, 700), true).unwrap();
+        assert!(wide.contains("its right") && !wide.contains("bottom"), "{wide}");
+        let window = left_out((1280, 800), (1280, 2400), false).unwrap();
+        assert!(window.contains("window only") && window.contains("`whole`"), "{window}");
+    }
 
     #[test]
     fn addresses_are_web_pages() {

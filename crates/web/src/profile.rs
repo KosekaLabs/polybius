@@ -1,11 +1,12 @@
-//! A party's profile, in a glass dialog over the app (from the button on their sidebar entry, a long press on it, or
-//! their direct conversation's header): their picture, name, role, handle, bio and GitHub account; for an agent, what it
-//! knows of the one looking (`memory.rs`); a person's devices (each with its theme, `devices.rs`); then, for all the projects one shares with them or for one of them, the
+//! A party's profile, in the stage, in one's direct conversation with them (`Pane::Profile`, from the button on their
+//! sidebar entry, a long press on it, or their direct conversation's header: `parties::open_profile`): their picture, name, role, handle, bio and GitHub account;
+//! a person's devices (each with its theme, `devices.rs`); then, for all the projects one shares with them or for one of them, the
 //! commits that count as theirs over the last 53 weeks (a calendar, as GitHub draws one); and the time they spent in
 //! Polybius (as a phone's screen time), over a period of its own filter (all time, a year, a quarter, a month or a
 //! week, each with arrows to the one before and after): its total and daily average, its bars (by day, week or month),
 //! the hours of the day they are usually here, and for a person, how much of it was on a phone, a laptop and a desktop.
-//! The server says only what one shares with them; times are in one's own time zone.
+//! Their settings follow, and for an agent its browser tabs, and last what it knows of the one looking (`memory.rs`),
+//! which may run long. The server says only what one shares with them; times are in one's own time zone.
 //!
 //! The charts draw with the theme's tokens only: the calendar's steps go from the surface to the strong accent (one
 //! hue, light to dark, or dark to light in a dark mode), the bars are the accent, and the devices' shares are the accent
@@ -535,7 +536,7 @@ fn tip_of(element: &web_sys::Element, frame: &web_sys::Element) -> Option<Tip> {
     Some(Tip { value: value.to_owned(), label: label.to_owned(), x, y: mark_box.top() - frame_box.top() })
 }
 
-/// A party's profile, for the dialog.
+/// A party's profile, for the stage.
 pub fn party_profile(store: Store, id: Id) -> View {
     let project = create_signal(None::<Id>);
     let profile = create_signal(None::<PartyProfile>);
@@ -598,7 +599,7 @@ pub fn party_profile(store: Store, id: Id) -> View {
         Some(data) => footer(store, &data, since.get(), agent),
         None => view! {},
     };
-    // What an agent knows of the one looking.
+    // What an agent knows of the one looking (shown last).
     let known = if agent {
         crate::memory::about_you(store, id)
     } else {
@@ -618,9 +619,7 @@ pub fn party_profile(store: Store, id: Id) -> View {
         div(class="space-y-2") {
             (header(store, id))
             (other_workspaces)
-            (known)
             (crate::devices::devices_section(store, id))
-            (if agent { crate::browser_tabs::tabs_section(store, id) } else { view! {} })
             (filter(project, profile))
             div(
                 r#ref=frame,
@@ -650,6 +649,11 @@ pub fn party_profile(store: Store, id: Id) -> View {
                     None => view! {},
                 })
             }
+            (crate::manage::party_settings(store, id))
+            // An agent's tabs, then what it knows of the one looking, last: its memories may run long, and its figures
+            // and its settings come first.
+            (if agent { crate::browser_tabs::tabs_section(store, id) } else { view! {} })
+            (known)
         }
     }
 }
@@ -1296,6 +1300,7 @@ mod tests {
             leads: leads.to_vec(),
             picture: None,
             archived_at: None,
+            versioning: Default::default(),
         };
         // (Only the channels the one looking is in are given.)
         let mine =

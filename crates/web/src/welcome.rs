@@ -34,11 +34,12 @@ fn capitals(autocomplete: &str) -> &'static str {
     if autocomplete == "name" { "words" } else { "off" }
 }
 
+/// A field the person must fill in.
 fn field(label: &'static str, kind: &'static str, value: Signal<String>, autocomplete: &'static str) -> View {
     view! {
         label(class="block") {
             span(class="label") { (label) }
-            input(class="field", r#type=kind, autocomplete=autocomplete, autocapitalize=capitals(autocomplete), bind:value=value)
+            input(class="field", r#type=kind, required=true, autocomplete=autocomplete, autocapitalize=capitals(autocomplete), bind:value=value)
         }
     }
 }
@@ -79,11 +80,6 @@ fn switch_row(label: &'static str, hint: &'static str, on: Signal<bool>) -> View
     }
 }
 
-/// The host people open Polybius at, which the address Polybius gives a person's commits ends with.
-fn host() -> String {
-    web_sys::window().and_then(|w| w.location().hostname().ok()).filter(|h| !h.is_empty()).unwrap_or_else(|| "polybius".into())
-}
-
 /// What a new account chose besides itself, done once it is made (signed in): its picture and its GitHub account. What
 /// fails is said, and the account stays: the settings can do it again.
 async fn after_sign_up(store: Store, picture: Option<web_sys::File>, github: String) {
@@ -118,6 +114,56 @@ enum Step {
     Recover,
 }
 
+/// The sign-up's parts, one shown at a time in its card, in order: who the person is, their commits, their settings
+/// (the last makes the passkey).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    You,
+    Commits,
+    Settings,
+}
+
+impl Part {
+    const ALL: [Part; 3] = [Part::You, Part::Commits, Part::Settings];
+
+    fn index(self) -> usize {
+        Part::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Part::You => tr("You"),
+            Part::Commits => tr("Commits"),
+            Part::Settings => tr("Settings"),
+        }
+    }
+
+    fn next(self) -> Option<Part> {
+        Part::ALL.get(self.index() + 1).copied()
+    }
+
+    fn previous(self) -> Option<Part> {
+        self.index().checked_sub(1).map(|i| Part::ALL[i])
+    }
+}
+
+/// Whether every field in `part` (its element) is filled as it must be; if not, the first that is not says why, and
+/// takes the focus (`report`).
+fn part_valid(part: Option<web_sys::Element>, report: bool) -> bool {
+    let Some(fields) = part.and_then(|p| p.query_selector_all("input").ok()) else { return true };
+    for i in 0..fields.length() {
+        if let Some(input) = fields.item(i).and_then(|n| n.dyn_into::<web_sys::HtmlInputElement>().ok())
+            && !input.check_validity()
+        {
+            if report {
+                input.report_validity();
+            }
+            return false;
+        }
+    }
+    true
+}
+
 #[component]
 pub fn Welcome() -> View {
     let store = use_context::<Store>();
@@ -144,6 +190,29 @@ pub fn Welcome() -> View {
     let github = create_signal(String::new());
     let busy = create_signal(false);
     let problem = create_signal(None::<String>);
+    // The sign-up's part shown, and each part's element (its fields checked before going on).
+    let part = create_signal(Part::You);
+    let part_refs = [create_node_ref(), create_node_ref(), create_node_ref()];
+    let part_element = move |p: Part| part_refs[p.index()].try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok());
+    // To another part: going on only once the parts before it are filled as they must be (the first that is not shown,
+    // and why).
+    // (A part not filled as it must be shown, and why, once it is in sight.)
+    let show_unfilled = move |upto: usize| {
+        let Some(p) = Part::ALL.into_iter().take(upto).find(|p| !part_valid(part_element(*p), false)) else { return false };
+        part.set(p);
+        gloo_timers::callback::Timeout::new(0, move || {
+            part_valid(part_element(p), true);
+        })
+        .forget();
+        true
+    };
+    let go_to = move |to: Part| {
+        if show_unfilled(to.index()) {
+            return;
+        }
+        problem.set(None);
+        part.set(to);
+    };
     // Whose account a recovery link is for.
     let recovering = create_signal(None::<RecoveryInfo>);
     if let Some(token) = recovery.clone() {
@@ -162,6 +231,18 @@ pub fn Welcome() -> View {
         e.prevent_default();
         if busy.get() {
             return;
+        }
+        // Signing up, Enter (or the card's button) goes on to the next part; the last makes the passkey, once every
+        // part is filled as it must be.
+        if step.get() == Step::SignUp {
+            let now = part.get();
+            if let Some(next) = now.next() {
+                go_to(next);
+                return;
+            }
+            if show_unfilled(Part::ALL.len()) {
+                return;
+            }
         }
         busy.set(true);
         problem.set(None);
@@ -262,12 +343,56 @@ pub fn Welcome() -> View {
         step.set(to);
     };
 
+    let signing_up = move || step.get() == Step::SignUp;
+    // The way to the other screen an invite opens: right under the card's words, the first thing seen, so that someone
+    // who has an account never fills in the form first.
+    let other_way = move || {
+        if !has_invite {
+            return view! {};
+        }
+        view! {
+            button(
+                r#type="button",
+                class="btn btn-glass w-full",
+                data-other-way="",
+                on:click=move |_| go(if step.get() == Step::SignUp { Step::SignIn } else { Step::SignUp }),
+            ) {
+                (if step.get() == Step::SignUp {
+                    view! { (crate::ui::icon("login-2", "h-[18px] w-[18px]")) (tr("I already have an account")) }
+                } else {
+                    view! { (crate::ui::icon("user-plus-rounded", "h-[18px] w-[18px]")) (tr("Use my invite instead")) }
+                })
+            }
+        }
+    };
+    // The sign-up's parts, as a segmented control: where the person is, and a way back (or on, once filled).
+    let parts_control = move || {
+        let segments = Part::ALL.into_iter().map(|p| crate::ui::Segment::new(p, p.name())).collect();
+        crate::ui::segmented(segments, move || Some(part.get()), go_to, "glass-chip w-full", tr("Steps"))
+    };
+    let shown = move |p: Part| move || part.get() != p;
+    let back = move |_| {
+        if let Some(previous) = part.get().previous() {
+            problem.set(None);
+            part.set(previous);
+        }
+    };
+
     view! {
         // (Room under the form for Polybius's own keyboard on a phone, keyboard.css.)
         div(class="app-root flex overflow-y-auto p-[var(--space)]", data-keyboard-room="") {
             // Centred by its own margins, so a form taller than the screen (a small phone, the keyboard up) scrolls
-            // from its top rather than losing it above the screen.
-            form(class="glass pane spawn m-auto w-full max-w-sm space-y-2 p-2 sm:p-3", on:submit=submit) {
+            // from its top rather than losing it above the screen. Signing up, a card as wide as a computer allows, in
+            // parts, one at a time; signing in, a narrower one.
+            form(
+                class=move || if signing_up() {
+                    "glass pane spawn welcome-card m-auto w-full max-w-sm space-y-2 p-2 sm:max-w-xl sm:p-3"
+                } else {
+                    "glass pane spawn welcome-card m-auto w-full max-w-sm space-y-2 p-2 sm:max-w-md sm:p-3"
+                },
+                novalidate=true,
+                on:submit=submit,
+            ) {
                 div(class="space-y-1") {
                     span(class="glass-chip grid h-12 w-12 place-items-center rounded-full") { img(src="/icons/mark.svg", alt="", class="polybius-mark h-6 w-6") }
                     h1(class="text-2xl font-semibold tracking-tight") {
@@ -294,77 +419,103 @@ pub fn Welcome() -> View {
                         },
                     })
                 }
-                (match step.get() {
-                    Step::SignUp => view! {
-                        div(class="space-y-2") {
+                (other_way())
+                (if signing_up() {
+                    view! {
+                        (parts_control())
+                        div(r#ref=part_refs[0], class="space-y-2", hidden=shown(Part::You)) {
                             (field(tr("Your name"), "text", display_name, "name"))
                             (field(tr("Username"), "text", username, "username"))
                         }
-                    },
-                    Step::SignIn | Step::Recover => view! {},
-                })
-                (if step.get() == Step::SignUp {
-                    commits_part(display_name, username, commit_name, commit_email, sign_commits, agents_commit)
-                } else {
-                    view! {}
-                })
-                (if step.get() == Step::SignUp { more_part(language, theme, picture, github) } else { view! {} })
-                (match problem.get_clone() {
-                    Some(text) => view! { p(class="rounded bg-[var(--record-soft)] px-2 py-1 text-sm text-record") { (text) } },
-                    None => view! {},
-                })
-                button(
-                    r#type="submit",
-                    class="btn btn-primary h-11 w-full",
-                    disabled=move || busy.get() || (step.get() == Step::Recover && !recovering.with(|r| r.as_ref().is_some_and(|i| i.valid))),
-                ) {
-                    (crate::ui::icon("key", "h-[18px] w-[18px]"))
-                    (if busy.get() {
-                        tr("One moment…")
-                    } else {
-                        match step.get() {
-                            Step::SignUp => tr("Make my passkey and join"),
-                            Step::Recover => tr("Make my new passkey"),
-                            Step::SignIn => tr("Sign in with a passkey"),
+                        div(r#ref=part_refs[1], class="space-y-2", hidden=shown(Part::Commits)) {
+                            (commits_part(display_name, commit_name, commit_email, sign_commits, agents_commit))
                         }
-                    })
-                }
-                (if has_invite {
-                    view! {
-                        button(
-                            r#type="button",
-                            class="btn w-full",
-                            on:click=move |_| go(if step.get() == Step::SignUp { Step::SignIn } else { Step::SignUp }),
-                        ) {
-                            (if step.get() == Step::SignUp { tr("I already have an account") } else { tr("Use my invite instead") })
+                        div(r#ref=part_refs[2], class="space-y-2", hidden=shown(Part::Settings)) {
+                            (more_part(language, theme, picture, github))
                         }
                     }
                 } else {
                     view! {}
                 })
+                (match problem.get_clone() {
+                    Some(text) => view! { p(class="rounded bg-[var(--record-soft)] px-2 py-1 text-sm text-record") { (text) } },
+                    None => view! {},
+                })
+                div(class="flex gap-1") {
+                    (if signing_up() {
+                        view! {
+                            button(
+                                r#type="button",
+                                class="btn btn-glass h-11 shrink-0",
+                                data-back="",
+                                hidden=move || part.get() == Part::You,
+                                aria-label=tr("Back"),
+                                on:click=back,
+                            ) {
+                                (crate::ui::icon("arrow-left", "h-[18px] w-[18px]"))
+                            }
+                        }
+                    } else {
+                        view! {}
+                    })
+                    button(
+                        r#type="submit",
+                        class="btn btn-primary h-11 min-w-0 flex-1",
+                        disabled=move || busy.get() || (step.get() == Step::Recover && !recovering.with(|r| r.as_ref().is_some_and(|i| i.valid))),
+                    ) {
+                        (if busy.get() {
+                            view! { (crate::ui::icon("key", "h-[18px] w-[18px]")) (tr("One moment…")) }
+                        } else {
+                            match step.get() {
+                                Step::SignUp if part.get().next().is_some() => view! {
+                                    (tr("Next")) (crate::ui::icon("arrow-right", "h-[18px] w-[18px]"))
+                                },
+                                Step::SignUp => view! { (crate::ui::icon("key", "h-[18px] w-[18px]")) (tr("Make my passkey and join")) },
+                                Step::Recover => view! { (crate::ui::icon("key", "h-[18px] w-[18px]")) (tr("Make my new passkey")) },
+                                Step::SignIn => view! { (crate::ui::icon("key", "h-[18px] w-[18px]")) (tr("Sign in with a passkey")) },
+                            }
+                        })
+                    }
+                }
             }
         }
     }
 }
 
-/// The sign-up's part on the agents' commits for the person: by whom, signed, in whose name.
+/// The sign-up's part on the agents' commits for the person: the name and the address they carry (both required; the
+/// name follows the one shown until it is changed), signed, in whose name.
 fn commits_part(
     display_name: Signal<String>,
-    username: Signal<String>,
     commit_name: Signal<String>,
     commit_email: Signal<String>,
     sign_commits: Signal<bool>,
     agents_commit: Signal<bool>,
 ) -> View {
-    // What each field is when left empty: the name shown, and the username at this host.
-    let name_then = move || {
+    // (The name on commits is the one shown until the person writes another.)
+    let followed = create_signal(display_name.get_clone_untracked());
+    create_effect(move || {
         let shown = display_name.get_clone();
-        if shown.trim().is_empty() { username.get_clone() } else { shown.trim().to_owned() }
-    };
-    let email_then = move || {
-        let user = username.get_clone();
-        let user = if user.trim().is_empty() { tr("username").to_owned() } else { user.trim().to_lowercase() };
-        format!("{user}@{}", host())
+        if commit_name.with_untracked(|name| *name == followed.get_clone_untracked()) {
+            commit_name.set(shown.clone());
+        }
+        followed.set(shown);
+    });
+    let required = |label: &'static str, kind: &'static str, value: Signal<String>, name: &'static str, example: &'static str| {
+        view! {
+            label(class="block") {
+                span(class="label") { (label) }
+                input(
+                    class="field",
+                    r#type=kind,
+                    name=name,
+                    required=true,
+                    autocomplete=if kind == "email" { "email" } else { "off" },
+                    autocapitalize=if kind == "email" { "off" } else { "words" },
+                    placeholder=example,
+                    bind:value=value,
+                )
+            }
+        }
     };
     view! {
         div(class="space-y-2") {
@@ -372,10 +523,10 @@ fn commits_part(
                 h2(class="text-base font-semibold tracking-tight") { (tr("Your commits")) }
                 p(class="text-sm text-muted") { (tr("The commits the agents make for you carry these.")) }
             }
-            (field_or(tr("Name on commits"), "text", commit_name, "name", name_then))
-            (field_or(tr("Address on commits"), "email", commit_email, "email", email_then))
+            (required(tr("Name on commits"), "text", commit_name, "commit-name", "Ada Lovelace"))
+            (required(tr("Address on commits"), "email", commit_email, "commit-email", "ada@example.com"))
             p(class="hint") {
-                (tr("Empty, it is the one shown, or GitHub's own address for you once you link your GitHub account. GitHub verifies a signed commit only if its address is your GitHub account's."))
+                (tr("Both are required. The address need not receive mail, but GitHub verifies a signed commit only if its address is your GitHub account's."))
             }
             (switch_row(
                 tr("Sign my commits"),

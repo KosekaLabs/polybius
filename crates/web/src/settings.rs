@@ -8,7 +8,7 @@
 //! address, only the address on one's commits, which it suggests.
 
 use polybius_protocol::{
-    Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, EditAddress, EditAgent, EditBackups,
+    Address, AgentCode, AgentSetup, AgentSignIn, ArchiveFolder, Backup, Backups, EditAddress, EditAgent, EditBackups,
     EditProfile, EditSpace, Invite, LinkGithub, Mode, Space, Theme, User, access::Act,
 };
 use sycamore::prelude::*;
@@ -19,7 +19,7 @@ use crate::{
     api,
     appearance::{self, ScreenTop},
     i18n::{plural, tr, trf},
-    store::Store,
+    store::{Screen, Store},
     ui::{avatar, icon},
 };
 
@@ -29,8 +29,8 @@ pub(crate) fn theme_name(theme: Theme) -> &'static str {
         Theme::Mono => tr("Mono"),
         Theme::Clay => tr("Clay"),
         Theme::Honey => tr("Honey"),
-        Theme::Sage => tr("Sage"),
-        Theme::Tide => tr("Tide"),
+        Theme::Sage => tr("Moss"),
+        Theme::Tide => tr("Lagoon"),
         Theme::Heather => tr("Heather"),
         Theme::Rose => tr("Rose"),
     }
@@ -153,7 +153,6 @@ fn profile(store: Store) -> View {
         })
     };
     let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err().map(bio_problem_words)));
-    let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |user: User| {
         store.apply(polybius_protocol::Event::UserUpdated(user));
@@ -172,7 +171,7 @@ fn profile(store: Store) -> View {
             }
         });
     };
-    let remove_picture = move |_| {
+    let remove_picture = move || {
         spawn_local(async move {
             match api::delete::<User>("/api/me/avatar").await {
                 Ok(user) => take(user),
@@ -203,59 +202,50 @@ fn profile(store: Store) -> View {
             }
         });
     };
+    let picture = crate::ui::picture_editor(
+        avatar(store, id, "h-24 w-24"),
+        move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Add a picture").to_string() },
+        move || has_picture.get(),
+        move || uploading.get(),
+        on_picture,
+        remove_picture,
+    );
     let content = view! {
-        div(class="flex items-center gap-2") {
-            (avatar(store, id, "h-20 w-20 text-2xl"))
-            div(class="flex flex-wrap gap-1") {
-                input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-                button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                    if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                }) {
-                    (icon("camera-add", "h-[18px] w-[18px]"))
-                    (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Add a picture") })
-                }
-                (if has_picture.get() {
-                    view! { button(r#type="button", class="btn btn-danger", on:click=remove_picture) { (tr("Remove")) } }
-                } else {
-                    view! {}
-                })
-            }
-        }
-        form(class="space-y-2", on:submit=save) {
-            label(class="block") {
-                span(class="label") { (tr("Name")) }
-                input(class="field", autocomplete="name", maxlength="64", bind:value=display_name)
-                p(class="hint") { (tr("Shown beside your messages.")) }
-            }
-            label(class="block") {
-                span(class="label") { (tr("Username")) }
-                // The @ and the name read as one handle: the same type, side by side, in one field.
-                div(class="field handle-field") {
-                    span(aria-hidden="true") { "@" }
-                    input(autocomplete="username", maxlength="32", autocapitalize="off", bind:value=username)
-                }
-                p(class="hint") { (tr("How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores.")) }
-            }
-            label(class="block") {
-                span(class="label") { (tr("Bio")) }
-                textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about you…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
-                (match bio_problem.get() {
-                    Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
-                    None => view! { p(class="hint") { (tr("Shown on your profile, to everyone here. 300 characters and 5 lines at most.")) } },
-                })
-            }
-            (if changed() {
-                view! {
-                    div(class="flex justify-end") {
-                        button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { (tr("Save the profile")) }
+        form(class="space-y-1", on:submit=save) {
+            div(class="identity") {
+                (picture)
+                div(class="identity-fields") {
+                    div(class="identity-names") {
+                        label(class="block min-w-0", title=tr("Shown beside your messages.")) {
+                            span(class="label") { (tr("Name")) }
+                            input(class="field", autocomplete="name", maxlength="64", bind:value=display_name)
+                        }
+                        label(class="block min-w-0", title=tr("How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores.")) {
+                            span(class="label") { (tr("Username")) }
+                            // The @ and the name read as one handle: the same type, side by side, in one field.
+                            div(class="field handle-field") {
+                                span(aria-hidden="true") { "@" }
+                                input(autocomplete="username", maxlength="32", autocapitalize="off", bind:value=username)
+                            }
+                        }
+                    }
+                    label(class="block") {
+                        span(class="label") { (tr("Bio")) }
+                        textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about you…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                        (match bio_problem.get() {
+                            Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
+                            None => view! { p(class="hint") { (tr("Shown on your profile, to everyone here. 300 characters and 5 lines at most.")) } },
+                        })
                     }
                 }
-            } else {
-                view! {}
-            })
+            }
+            div(class="form-foot") {
+                button(r#type="submit", class="btn btn-primary", disabled=move || !changed() || bio_problem.get().is_some()) { (tr("Save the profile")) }
+            }
         }
         (github(store))
         (language_choice(store))
+        (clock_choice(store))
     };
     card(tr("Profile"), "", content)
 }
@@ -312,9 +302,10 @@ fn github(store: Store) -> View {
         login.set(String::new());
     };
     view! {
-        div(class="space-y-1/2") {
-            div(class="flex flex-wrap items-center justify-between gap-1") {
-                span(class="label mb-0") { "GitHub" }
+        div {
+            span(class="label") { "GitHub" }
+            p(class="hint") { (tr("Your commits, and those made at your request, will show as yours on GitHub.")) }
+            div(class="flex flex-wrap items-center gap-1") {
                 (match linked.get_clone() {
                     Some(name) => {
                         let href = format!("https://github.com/{name}");
@@ -332,7 +323,6 @@ fn github(store: Store) -> View {
                 })
             }
             (if asking.get() && linked.with(Option::is_none) { github_field(login, busy, link, cancel) } else { view! {} })
-            p(class="hint") { (tr("Your commits, and those made at your request, will show as yours on GitHub.")) }
         }
     }
 }
@@ -369,12 +359,27 @@ fn github_field(
     }
 }
 
+/// A language in the settings' menu: one the interface speaks, or one it will (shown, tagged, not chosen).
+#[derive(Clone, Copy, PartialEq)]
+enum LanguagePick {
+    Have(crate::i18n::Choice),
+    Soon,
+}
+
+/// Languages the interface does not speak yet, each named in itself: shown in the menu, tagged "Not available yet".
+const LANGUAGES_TO_COME: [&str; 7] = ["Deutsch", "Español", "Italiano", "Nederlands", "Português", "中文", "日本語"];
+
 /// The language of the interface, on every device one uses: the browser's (Automatic), or one chosen, each named in
-/// itself. A choice is kept on one's account, then the page reloads in it (and opens the settings again).
+/// itself, in a menu: Automatic, a line, English, a line, then the others in alphabetical order (those to come tagged,
+/// not chosen). A choice is kept on one's account, then the page reloads in it (and opens the settings again).
 fn language_choice(store: Store) -> View {
-    use crate::i18n::{self, Choice, Language};
+    use crate::{
+        i18n::{self, Choice, Language},
+        menu::{Choice as Row, Look, menu},
+    };
     let picked = create_signal(i18n::chosen());
-    let choose = move |choice: Choice| {
+    let choose = move |pick: LanguagePick| {
+        let LanguagePick::Have(choice) = pick else { return };
         let before = picked.get_untracked();
         if choice == before {
             return;
@@ -396,21 +401,118 @@ fn language_choice(store: Store) -> View {
             }
         });
     };
-    let mut options = vec![(Choice::Automatic, tr("Automatic").to_owned())];
-    options.extend(Language::ALL.map(|language| (Choice::Chosen(language), language.name().to_owned())));
+    let mut others: Vec<Row<LanguagePick>> = Language::ALL
+        .into_iter()
+        .filter(|l| *l != Language::English)
+        .map(|l| Row::new(LanguagePick::Have(Choice::Chosen(l)), l.name()))
+        .chain(LANGUAGES_TO_COME.into_iter().map(|name| Row::new(LanguagePick::Soon, name).with_detail(tr("Not available yet"))))
+        .collect();
+    others.sort_by_key(|row| row.label.to_lowercase());
+    let mut rows = vec![
+        Row::new(LanguagePick::Have(Choice::Automatic), tr("Automatic")),
+        Row::new(LanguagePick::Have(Choice::Chosen(Language::English)), Language::English.name()).under(""),
+    ];
+    rows.extend(others.into_iter().map(|row| row.under(" ")));
     let browser = i18n::browser_language().name();
-    let control = crate::ui::choice(options, move || Some(picked.get()), choose, "", tr("Language"), tr("Language"));
+    let control = menu(
+        rows,
+        move || Some(LanguagePick::Have(picked.get())),
+        choose,
+        Look { name: tr("Language"), icon: Some("global"), placeholder: tr("Language"), class: "" },
+    );
     view! {
-        div(class="space-y-1/2") {
-            div(class="flex flex-wrap items-center justify-between gap-1") {
-                span(class="label mb-0") { (tr("Language")) }
-                (control)
-            }
+        div {
+            span(class="label") { (tr("Language")) }
             p(class="hint") {
                 (trf("On every device you use. Automatic follows the browser's language ({language} here).", &[("language", &browser)]))
             }
+            div { (control) }
         }
     }
+}
+
+/// The clock one reads times on, on every device one uses: the language's own (Automatic), 24 hours or 12, in a menu.
+/// A choice is kept on one's account, then the page reloads with it (and opens the settings again): every time shown,
+/// the messages' and those written in them, follows it.
+fn clock_choice(store: Store) -> View {
+    use crate::{
+        clock::{self, Choice},
+        menu::{Choice as Row, Look, menu},
+    };
+    let picked = create_signal(clock::chosen());
+    let choose = move |choice: Choice| {
+        let before = picked.get_untracked();
+        if choice == before {
+            return;
+        }
+        picked.set(choice);
+        let form = EditProfile { clock: Some(choice.code().to_owned()), ..EditProfile::default() };
+        spawn_local(async move {
+            match api::patch::<User>("/api/me", &form).await {
+                Ok(_) => {
+                    clock::keep(choice);
+                    crate::i18n::reload_for_language();
+                }
+                Err(e) => {
+                    if picked.is_alive() {
+                        picked.set(before);
+                    }
+                    store.fail(e);
+                }
+            }
+        });
+    };
+    let rows = vec![
+        Row::new(Choice::Automatic, tr("Automatic")),
+        Row::new(Choice::TwentyFour, tr("24 hours")).with_detail("14:05").under(""),
+        Row::new(Choice::Twelve, tr("12 hours")).with_detail("2:05 PM").under(""),
+    ];
+    let own = if clock::language_twelve_hour() { tr("12 hours") } else { tr("24 hours") };
+    let control = menu(
+        rows,
+        move || Some(picked.get()),
+        choose,
+        Look { name: tr("Clock"), icon: Some("clock-circle"), placeholder: tr("Clock"), class: "" },
+    );
+    view! {
+        div {
+            span(class="label") { (tr("Clock")) }
+            p(class="hint") {
+                (trf("Every time shown, on every device you use. Automatic follows the language ({clock} here).", &[("clock", &own)]))
+            }
+            div { (control) }
+        }
+    }
+}
+
+/// How the test notification went, for each of the person's devices.
+fn tested_words(tested: &polybius_protocol::PushTested) -> String {
+    let mut said = Vec::new();
+    match tested.accepted {
+        0 => {}
+        n => said.push(plural(
+            n,
+            "Handed to {n} device: if it did not show, the device held it back (its notification settings for Polybius, or Focus).",
+            "Handed to {n} devices: where it did not show, the device held it back (its notification settings for Polybius, or Focus).",
+        )),
+    }
+    if tested.gone > 0 {
+        said.push(plural(
+            tested.gone,
+            "{n} device was no longer subscribed: turn notifications off and on again there.",
+            "{n} devices were no longer subscribed: turn notifications off and on again there.",
+        ));
+    }
+    if !tested.refused.is_empty() {
+        said.push(trf("Refused by the push service: {why}.", &[("why", &tested.refused.join("; "))]));
+    }
+    if tested.unreachable > 0 {
+        said.push(plural(tested.unreachable, "{n} push service could not be reached.", "{n} push services could not be reached."));
+    }
+    if said.is_empty() {
+        return tr("No device of yours is subscribed on the server: turn notifications off and on again on this device.").to_owned();
+    }
+    said.join(" ")
 }
 
 fn notifications_card(store: Store) -> View {
@@ -453,10 +555,17 @@ fn notifications_card(store: Store) -> View {
             }
         });
     };
+    let testing = create_signal(false);
     let test = move |_| {
+        testing.set(true);
+        store.notice.set(Some(tr("A test notification leaves in 5 seconds: leave Polybius to see it (no banner shows for the app in front).").into()));
         spawn_local(async move {
-            match api::post::<()>("/api/push/test", &()).await {
-                Ok(()) => store.notice.set(Some(tr("A test notification is on its way to your devices.").into())),
+            let answer = api::post::<polybius_protocol::PushTested>("/api/push/test", &()).await;
+            if testing.is_alive() {
+                testing.set(false);
+            }
+            match answer {
+                Ok(tested) => store.notice.set(Some(tested_words(&tested))),
                 Err(e) => store.fail(e),
             }
         });
@@ -485,7 +594,7 @@ fn notifications_card(store: Store) -> View {
                 div(class="flex flex-wrap items-center justify-between gap-1") {
                     p(class="flex items-center gap-1 text-sm text-text") { span(class="dot live") (tr("On for this device")) }
                     div(class="flex flex-wrap gap-1") {
-                        button(r#type="button", class="btn btn-glass", on:click=test) { (tr("Send a test")) }
+                        button(r#type="button", class="btn btn-glass", disabled=move || testing.get(), on:click=test) { (tr("Send a test")) }
                         button(r#type="button", class="btn", disabled=move || busy.get(), on:click=turn_off) { (tr("Turn off")) }
                     }
                 }
@@ -579,11 +688,10 @@ fn appearance_card() -> View {
     card(tr("Appearance"), "", content)
 }
 
-/// The workspace's icon, in its card (the heads): added, changed or removed. A picture is made square, as a profile
-/// picture is.
+/// The workspace's icon, in its card (the heads): added, changed or removed (`ui::picture_editor`). A picture is made
+/// square, as a profile picture is.
 fn space_icon(store: Store) -> View {
     let has_icon = create_selector(move || store.space.with(|s| s.icon.is_some()));
-    let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |space: Space| store.apply(polybius_protocol::Event::SpaceUpdated(space));
     let on_picture = move |e: web_sys::Event| {
@@ -600,7 +708,7 @@ fn space_icon(store: Store) -> View {
             }
         });
     };
-    let remove = move |_| {
+    let remove = move || {
         spawn_local(async move {
             match api::delete::<Space>("/api/space/icon").await {
                 Ok(space) => take(space),
@@ -608,29 +716,14 @@ fn space_icon(store: Store) -> View {
             }
         });
     };
-    view! {
-        div {
-            span(class="label") { (tr("Icon")) }
-            div(class="flex items-center gap-2") {
-                (crate::ui::workspace_icon(store, "h-20 w-20", "h-10 w-10"))
-                div(class="flex flex-wrap gap-1") {
-                    input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-                    button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                    }) {
-                        (icon("camera-add", "h-[18px] w-[18px]"))
-                        (if uploading.get() { tr("Uploading…") } else if has_icon.get() { tr("Change the icon") } else { tr("Add an icon") })
-                    }
-                    (if has_icon.get() {
-                        view! { button(r#type="button", class="btn btn-danger", on:click=remove) { (tr("Remove")) } }
-                    } else {
-                        view! {}
-                    })
-                }
-            }
-            p(class="hint") { (tr("Shown at the top of everyone's sidebar. A picture is cropped to a square; without one, Polybius's own icon shows.")) }
-        }
-    }
+    crate::ui::picture_editor(
+        crate::ui::workspace_icon(store, "h-24 w-24", "h-12 w-12"),
+        move || if has_icon.get() { tr("Change the icon").to_string() } else { tr("Add an icon").to_string() },
+        move || has_icon.get(),
+        move || uploading.get(),
+        on_picture,
+        remove,
+    )
 }
 
 fn space_card(store: Store) -> View {
@@ -695,31 +788,26 @@ fn space_card(store: Store) -> View {
         });
     };
     let content = view! {
-        (space_icon(store))
-        form(class="flex items-end gap-1", on:submit=rename) {
-            label(class="block min-w-0 flex-1") {
-                span(class="label") { (tr("Name")) }
-                input(class="field", maxlength="64", bind:value=name)
+        form(class="identity", on:submit=rename) {
+            (space_icon(store))
+            div(class="identity-fields") {
+                label(class="block") {
+                    span(class="label") { (tr("Name")) }
+                    div(class="flex items-center gap-1") {
+                        input(class="field min-w-0 flex-1", maxlength="64", bind:value=name)
+                        button(r#type="submit", class="btn btn-primary h-11", disabled=move || name.with(|n| saved.with(|s| n == s || n.trim().is_empty()))) { (tr("Rename")) }
+                    }
+                }
+                p(class="hint") { (tr("Shown at the top of everyone's sidebar. A picture is cropped to a square; without one, a workspace icon shows.")) }
             }
-            (if name.with(|n| saved.with(|s| n != s)) {
-                view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Rename")) } }
-            } else {
-                view! {}
-            })
         }
         div {
-            form(class="flex items-end gap-1", on:submit=set_branch) {
-                label(class="block min-w-0 flex-1") {
-                    span(class="label") { (tr("Default branch")) }
-                    input(class="field", maxlength="100", autocapitalize="off", autocomplete="off", "spellcheck"="false", bind:value=branch)
-                }
-                (if branch.with(|b| saved_branch.with(|s| b.trim() != s && !b.trim().is_empty())) {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                } else {
-                    view! {}
-                })
-            }
+            span(class="label") { (tr("Default branch")) }
             p(class="hint") { (tr("The branch a new channel's repository starts on. Each repository keeps its own main branch: an imported project keeps the one it had.")) }
+            form(class="flex items-center gap-1", on:submit=set_branch) {
+                input(class="field min-w-0 flex-1", aria-label=tr("Default branch"), maxlength="100", autocapitalize="off", autocomplete="off", "spellcheck"="false", bind:value=branch)
+                button(r#type="submit", class="btn btn-primary h-11", disabled=move || !branch.with(|b| saved_branch.with(|s| b.trim() != s && !b.trim().is_empty()))) { (tr("Save")) }
+            }
         }
         div(class="space-y-1/2") {
             div(class="setting-row") {
@@ -857,6 +945,7 @@ fn backups_card(store: Store) -> View {
     };
     let content = view! {
         form(class="space-y-1", on:submit=save) {
+            p(class="hint") { (tr("A copy of the whole workspace, once a day: its conversations, files and repositories. Unchanged files are shared between copies, so each takes little room. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your backups' folder, say); leave it empty for no backups.")) }
             label(class="block") {
                 span(class="label") { (tr("Folder")) }
                 input(class="field", placeholder="/var/backups/polybius", bind:value=folder)
@@ -866,13 +955,8 @@ fn backups_card(store: Store) -> View {
                     span(class="label") { (tr("Keep")) }
                     input(class="field", r#type="number", min="1", max="365", bind:value=keep)
                 }
-                (if changed() {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                } else {
-                    view! {}
-                })
+                button(r#type="submit", class="btn btn-primary h-11", disabled=move || !changed()) { (tr("Save")) }
             }
-            p(class="hint") { (tr("A copy of the whole workspace, once a day: its conversations, files and repositories. Unchanged files are shared between copies, so each takes little room. A full path on the server; leave it empty for no backups.")) }
         }
         div(class="space-y-1") {
             (listing)
@@ -888,6 +972,51 @@ fn backups_card(store: Store) -> View {
         }
     };
     card(tr("Backups"), "", content)
+}
+
+/// Where the archive is (admins): the folder of Polybius's own that files and folders taken out of the channels'
+/// repositories are kept in.
+fn archive_card(store: Store) -> View {
+    let info = create_signal(None::<ArchiveFolder>);
+    let folder = create_signal(String::new());
+    let show = move |got: ArchiveFolder| {
+        folder.set(got.folder.clone().unwrap_or_default());
+        info.set(Some(got));
+    };
+    spawn_local(async move {
+        match api::get::<ArchiveFolder>("/api/archive-folder").await {
+            Ok(got) if info.is_alive() => show(got),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    let save = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = ArchiveFolder { folder: Some(folder.get_clone()) };
+        spawn_local(async move {
+            match api::put::<ArchiveFolder>("/api/archive-folder", &form).await {
+                Ok(got) if info.is_alive() => show(got),
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let changed = move || {
+        info.with(|i| i.as_ref().is_some_and(|i| folder.with(|f| f.trim() != i.folder.as_deref().unwrap_or_default())))
+    };
+    let content = view! {
+        form(class="space-y-1", on:submit=save) {
+            p(class="hint") { (tr("Where files and folders archived from a channel's repository are kept, outside the workspace: by workspace, channel and moment, each with who archived it. A full path on the server, to a folder of Polybius's own, empty at first (polybius in your archives' folder, say); leave it empty for no archive.")) }
+            div(class="flex items-end gap-1") {
+                label(class="block min-w-0 flex-1") {
+                    span(class="label") { (tr("Folder")) }
+                    input(class="field", placeholder="/archive/polybius", bind:value=folder)
+                }
+                button(r#type="submit", class="btn btn-primary h-11", disabled=move || !changed()) { (tr("Save")) }
+            }
+        }
+    };
+    card(tr("Archive"), "", content)
 }
 
 /// An agent's setup, in its row of the Agents card (heads; signing it in to its own Claude account, admins): the
@@ -1327,15 +1456,9 @@ fn address_card(store: Store) -> View {
                 span(class="label") { (tr("Port")) }
                 input(class="field", r#type="number", min="1", max="65535", bind:value=port)
             }
-            (if changed() {
-                view! {
-                    button(r#type="submit", class="btn btn-primary h-11", disabled=moving.get()) {
-                        (if moving.get() { tr("Moving…") } else { tr("Move") })
-                    }
-                }
-            } else {
-                view! {}
-            })
+            button(r#type="submit", class="btn btn-primary h-11", disabled=move || moving.get() || !changed()) {
+                (if moving.get() { tr("Moving…") } else { tr("Move") })
+            }
         }
         p(class="hint") { (how) " " (tr("Moving it moves everyone: open links and installed apps then need the new address.")) }
     };
@@ -1350,8 +1473,8 @@ pub(crate) const SERVER_ACTS: [Act; 12] = [
     Act::ShareProviders,
     Act::GrantAdmin,
     Act::SetBackups,
+    Act::SetArchive,
     Act::CleanBuilds,
-    Act::SetAgentConduct,
     Act::SetTranscription,
     Act::SetAddress,
     Act::GiveAgentServerAccess,
@@ -1376,8 +1499,8 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::ManageProviders) || may(Act::ShareProviders), &|| crate::providers::providers_card(store)),
         shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)),
         shown(may(Act::SetBackups), &|| backups_card(store)),
+        shown(may(Act::SetArchive), &|| archive_card(store)),
         shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)),
-        shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)),
         shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),
         shown(may(Act::SetAddress), &|| address_card(store)),
         shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
@@ -1389,6 +1512,89 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
 /// Whether the person may do something in the server's settings (shown in the Server view, `server.rs`).
 pub(crate) fn has_server_settings(store: Store) -> bool {
     SERVER_ACTS.iter().any(|act| store.may(*act))
+}
+
+/// What the workspace's settings are for: whoever may do one of them (a head) sees them, and their gear.
+const WORKSPACE_ACTS: [Act; 6] =
+    [Act::EditWorkspace, Act::SetMirror, Act::ManageAgent, Act::SetSuggestions, Act::SeeParties, Act::SeeArchived];
+
+/// Whether the person sees the workspace's settings (a head).
+pub(crate) fn has_workspace_settings(store: Store) -> bool {
+    WORKSPACE_ACTS.iter().any(|act| store.may(*act))
+}
+
+/// The workspace's gear, at the end of its pill at the top of the sidebar, after search: for whoever sees its settings
+/// (a head), as one's own gear ends one's own pill at the bottom. It opens them (cross-faded, unless the sidebar slides
+/// away over them on a phone), and closes them when pressed again.
+pub fn workspace_button(store: Store) -> View {
+    let has = create_selector(move || has_workspace_settings(store));
+    let current = create_selector(move || store.screen.get() == Screen::WorkspaceSettings);
+    // (Pressed again while they show, it closes them, back to the conversation.)
+    let open = move |_| {
+        if store.sidebar_open.get_untracked() {
+            store.screen.set(Screen::WorkspaceSettings);
+            store.sidebar_open.set(false);
+        } else if store.screen.get_untracked() == Screen::WorkspaceSettings {
+            crate::ui::cross_fade(move || store.screen.set(Screen::Chat));
+        } else {
+            crate::ui::cross_fade(move || store.screen.set(Screen::WorkspaceSettings));
+        }
+    };
+    view! {
+        (if has.get() {
+            view! {
+                button(
+                    r#type="button",
+                    class="btn btn-icon side-action settings-button workspace-gear",
+                    aria-label=tr("Workspace settings"),
+                    title=tr("Workspace settings"),
+                    aria-pressed=move || current.get().to_string(),
+                    on:click=open,
+                ) {
+                    (icon("settings-minimalistic", "h-5 w-5"))
+                }
+            }
+        } else {
+            view! {}
+        })
+    }
+}
+
+/// The workspace's settings, its heads': the workspace itself, how its code is published, its agents,
+/// the suggestions, its people and its archived channels, each for whoever may change it.
+#[component]
+pub fn WorkspaceSettings() -> View {
+    let store = use_context::<Store>();
+    // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
+    // changed (the space), losing what is being typed in it.
+    let may = move |act| store.may_untracked(act);
+    let shown = |on: bool, card: &dyn Fn() -> View| if on { card() } else { view! {} };
+    let cards = vec![
+        shown(may(Act::EditWorkspace), &|| space_card(store)),
+        shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)),
+        shown(may(Act::EditWorkspace), &|| crate::instructions::workspace_card(store)),
+        shown(may(Act::SetSuggestions), &|| crate::suggestions::suggestions_card(store)),
+        shown(may(Act::SeeParties) || may(Act::ManageAgent), &|| crate::manage::parties_card(store)),
+        shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)),
+    ];
+    view! {
+        section(class="settings-page relative h-full") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
+                div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
+                    h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Workspace settings")) }
+                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
+                        (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
+                    }
+                }
+            }
+            div(
+                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
+            ) {
+                div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
+            }
+        }
+    }
 }
 
 #[component]
@@ -1428,38 +1634,18 @@ pub fn Settings() -> View {
         });
     };
     // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
-    // changed (the profile, the space), losing what is being typed in it.
-    let may = move |act| store.may_untracked(act);
+    // changed (the profile), losing what is being typed in it.
     let profile_card = profile(store);
     let commits = crate::commits::commits_card(store);
     let appearance = appearance_card();
     let previews = crate::previews::previews_card(store);
     let keyboard = crate::keyboard::keyboard_card();
+    let suggestions = crate::suggestions::own_card(store);
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
     let passkeys_card = crate::passkeys::passkeys_card(store);
-    let shown = |on: bool, card: &dyn Fn() -> View| {
-        if on {
-            card()
-        } else {
-            view! {}
-        }
-    };
-    // One's own settings, then the workspace's by one's role (its heads'). The server's are in the Server view; a
-    // channel's own settings are in its dialog.
-    let workspace_title = if [Act::EditWorkspace, Act::ManageAgent, Act::SeeParties, Act::SeeArchived].iter().any(|act| may(*act)) {
-        view! { h2(class="settings-group") { (tr("Workspace")) } }
-    } else {
-        view! {}
-    };
-    let space = view! {
-        (workspace_title)
-        (shown(may(Act::EditWorkspace), &|| space_card(store)))
-        (shown(may(Act::SetMirror), &|| crate::mirror::workspace_card(store)))
-        (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
-        (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
-        (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
-    };
+    // One's own settings only: the workspace's are on a page of their own (`WorkspaceSettings`), the server's in the
+    // Server view, a channel's in its dialog.
     // One's handle, as it reads in a message: kept current when the username changes.
     let handle = move || store.me.with(|m| m.as_ref().map(|u| format!("@{}", u.username)).unwrap_or_default());
     let (signed_before, signed_after) = around(tr("Signed in as {handle}"), "handle");
@@ -1467,11 +1653,10 @@ pub fn Settings() -> View {
     // (Nothing in it is selected by a long press or a drag but what is typed in its fields: `.settings-page`.)
     view! {
         section(class="settings-page relative h-full") {
-            div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
                 div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Settings")) }
-                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(crate::store::Screen::Chat))) {
+                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
                         (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
                     }
                 }
@@ -1479,19 +1664,18 @@ pub fn Settings() -> View {
             // (A page of glass panes that scroll: theirs is glass without a blur of its own, `.glass-page`.)
             div(
                 class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
-                    h2(class="settings-group") { (tr("Your settings")) }
                     (profile_card)
                     (commits)
                     (appearance)
                     (previews)
                     (keyboard)
+                    (suggestions)
                     (devices)
                     (notifications)
                     (passkeys_card)
-                    (space)
                     section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
                         div {
                             h2(class="text-lg font-semibold tracking-tight") { (tr("Account")) }
@@ -1508,8 +1692,6 @@ pub fn Settings() -> View {
                     }
                 }
             }
-            // (On a phone, the cards pass under a blur at the window's bottom, to the home indicator.)
-            div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
         }
     }
 }

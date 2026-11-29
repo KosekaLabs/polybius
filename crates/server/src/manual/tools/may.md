@@ -1,0 +1,7 @@
+Use it before you tell someone something or change something for them, whenever it is not obvious that they may have it: you work with your own rights and see more than many people do, so whether the person asking may have what they ask is yours to check.
+
+`party` is the person (`@username`). It always answers `party`, `role`, `reaches_every_channel` (a head: their requests reach every channel), `channels` (the live channels they are in), `may_update` (whether they may update Polybius) and `may_have_server_reads` (whether what you read of the server may be passed on to them). As asked: `see` (a conversation, `@username` or `#channel`) answers `sees`: whether they see it (a channel's members, or anyone a head; your direct conversation with someone, that person and the heads); `change` (a channel, `#name`) answers `may_change`: whether they may have its repository changed through you (in it, or a head; never an agent); `memory` (one of your memories, by id) answers `may_know_memory`: whether its audience includes them.
+
+These are Polybius's own rules. The workspace's instructions (its `AGENTS.md`) may restrict them further: follow both, and refuse plainly what someone may not have, saying who could ask for it instead.
+
+Example: Bo asks you to change #site: `may` with `party` "@bo" and `change` "#site" → `{"may_change": {"#site": false}}`: say Bo may not, and that a member of #site may ask.

@@ -16,7 +16,7 @@ use crate::{
 fn standing(t: &Transcription) -> String {
     let size = |bytes: u64| crate::attachments::size_text(i64::try_from(bytes).unwrap_or(i64::MAX));
     match &t.stands {
-        Standing::Off => tr("Off: voice messages arrive without a transcript; their senders can write one.").to_owned(),
+        Standing::Off => tr("Off: voice messages arrive without a transcript (their senders can write one), and agents cannot transcribe files.").to_owned(),
         Standing::Command => {
             tr("A command of the server's transcribes voice messages (POLYBIUS_TRANSCRIBE).").to_owned()
         }
@@ -100,12 +100,15 @@ pub fn transcription_card(store: Store) -> View {
         div(class="space-y-1") {
             div(class="setting-row") {
                 span {
-                    span(class="block") { (tr("Transcribe voice messages")) }
+                    span(class="block") { (tr("Transcribe speech")) }
+                    span(class="block text-xs text-faint") {
+                        (tr("Voice messages get their transcript as they arrive. Agents transcribe audio and video files when asked, and Polybius keeps nothing of those: the text is theirs to write where it is needed."))
+                    }
                     span(class="block text-xs text-faint") {
                         (tr("Whisper large v3 turbo, on the server's graphics card: no recording leaves the server."))
                     }
                 }
-                (crate::ui::switch(move || info.with(|i| i.as_ref().is_some_and(|i| i.on)), set, tr("Transcribe voice messages")))
+                (crate::ui::switch(move || info.with(|i| i.as_ref().is_some_and(|i| i.on)), set, tr("Transcribe speech")))
             }
             (move || match info.get_clone() {
                 None => view! { p(class="hint") { (tr("Looking…")) } },
@@ -113,7 +116,11 @@ pub fn transcription_card(store: Store) -> View {
             })
         }
     };
-    crate::settings::card(tr("Transcription"), tr("How voice messages get their transcripts."), content)
+    crate::settings::card(
+        tr("Transcription"),
+        tr("How voice messages get their transcripts, and agents transcribe audio and video files."),
+        content,
+    )
 }
 
 #[cfg(test)]

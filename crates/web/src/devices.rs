@@ -213,7 +213,7 @@ pub fn browsers_words(browsers: &[DeviceBrowser]) -> Option<String> {
 /// "This device", beside the name of the device the page runs on.
 fn this_device(device: &KnownDevice) -> View {
     if is_this_device(device) {
-        view! { span(class="role-tag") { (tr("This device")) } }
+        view! { span(class="role-tag cap-tag") { (tr("This device")) } }
     } else {
         view! {}
     }
@@ -339,7 +339,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
         } else {
             let shown = name.get_clone();
             let mark = if mine {
-                view! { span(class="role-tag") { (tr("This device")) } }
+                view! { span(class="role-tag cap-tag") { (tr("This device")) } }
             } else {
                 view! {}
             };
@@ -364,36 +364,6 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
         move |chosen| edit(store, devices, id, EditDevice { name: None, kind: Some(chosen) }),
         Look { name: tr("Kind of device"), icon: None, placeholder: tr("Kind"), class: "" },
     );
-    let forget = move |_| {
-        let question = trf("Forget {name}? It comes back if it connects again.", &[("name", &name.get_clone_untracked())]);
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
-            return;
-        }
-        spawn_local(async move {
-            match api::delete::<()>(&format!("/api/me/devices/{id}")).await {
-                Ok(()) if devices.is_alive() => devices.update(|list| {
-                    if let Some(list) = list {
-                        list.retain(|d| d.id != id);
-                    }
-                }),
-                Ok(()) => {}
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    let forget = if mine {
-        view! {}
-    } else {
-        view! {
-            button(
-                r#type="button",
-                class="btn btn-small btn-icon shrink-0",
-                aria-label=tr("Forget this device"),
-                title=tr("Forget"),
-                on:click=forget,
-            ) { (icon("trash-bin-minimalistic", "h-4 w-4")) }
-        }
-    };
     // (Made from a copy: a view made inside a signal's `with` makes its own reactive parts while the signal is held,
     // which panics, and with it the whole page stopped.)
     let line = move || current.get_clone().map(|d| device_line(&d, now)).unwrap_or_default();
@@ -401,7 +371,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
         Some(words) => view! { span(class="block truncate text-xs text-faint") { (words) } },
         None => view! {},
     };
-    let more = device_menu(store, devices, id);
+    let more = device_menu(store, devices, id, mine);
     view! {
         li(class="flex flex-wrap items-center gap-x-1 gap-y-1/2 py-1") {
             span(class="device-kind", title=move || kind_name(kind.get())) { (move || icon(device_icon(kind.get()), "h-5 w-5")) }
@@ -413,7 +383,6 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
             div(class="flex shrink-0 items-center gap-1/2") {
                 (kinds)
                 (more)
-                (forget)
             }
         }
     }
@@ -424,17 +393,19 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
 enum DeviceAction {
     MergeInto(Id),
     SplitOff(String),
+    Forget,
 }
 
 /// A device's menu, in the settings (shown only while it has something to offer): "Merge into…" each other device of
-/// one's own, where the server did not see they are one; and, for a device known by several browsers, "Split off" each
-/// of them, where it took one for this device wrongly. Each asks first, then shows the answer at once.
-fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id) -> View {
+/// one's own, where the server did not see they are one; for a device known by several browsers, "Split off" each of
+/// them, where it took one for this device wrongly; and, for another device than this one, "Forget" it (in the menu, so
+/// that every row's buttons stand in line). Each asks first, then shows the answer at once.
+fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id, mine: bool) -> View {
     let open = create_signal(None::<web_sys::Element>);
     let offers = create_selector(move || {
         devices.with(|list| {
             let list = list.as_deref().unwrap_or_default();
-            list.len() > 1 || list.iter().any(|d| d.id == id && d.browsers.len() > 1)
+            !mine || list.len() > 1 || list.iter().any(|d| d.id == id && d.browsers.len() > 1)
         })
     });
     let act = move |action: DeviceAction| {
@@ -463,6 +434,23 @@ fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id) 
                             }
                         }),
                         Ok(_) => {}
+                        Err(e) => store.fail(e),
+                    }
+                });
+            }
+            DeviceAction::Forget => {
+                let question = trf("Forget {name}? It comes back if it connects again.", &[("name", &device.name)]);
+                if !confirmed(question) {
+                    return;
+                }
+                spawn_local(async move {
+                    match api::delete::<()>(&format!("/api/me/devices/{id}")).await {
+                        Ok(()) if devices.is_alive() => devices.update(|list| {
+                            if let Some(list) = list {
+                                list.retain(|d| d.id != id);
+                            }
+                        }),
+                        Ok(()) => {}
                         Err(e) => store.fail(e),
                     }
                 });
@@ -522,6 +510,9 @@ fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id) 
                             .under(tr("Split off"))
                     }));
                 }
+                if !mine {
+                    choices.push(Choice::new(DeviceAction::Forget, tr("Forget this device")).with_icon("trash-bin-minimalistic"));
+                }
                 crate::menu::anchored(button, tr("Device actions"), choices, 0, act, move || open.set(None))
             },
         )
@@ -538,8 +529,8 @@ fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id) 
                     class="btn btn-small btn-icon shrink-0",
                     aria-haspopup="menu",
                     aria-expanded=move || open.with(Option::is_some).to_string(),
-                    aria-label=tr("Merge or split this device"),
-                    title=tr("Merge or split"),
+                    aria-label=tr("Device actions"),
+                    title=tr("Device actions"),
                     on:click=show,
                 ) { (icon("menu-dots", "h-4 w-4")) }
             }
@@ -597,7 +588,7 @@ mod tests {
         let shown = |theme, mode, dark| appearance_words(Appearance { theme, mode, dark });
         assert_eq!(shown(Theme::Clay, Mode::Dark, true), "Clay · Dark");
         assert_eq!(shown(Theme::Mono, Mode::Light, false), "Mono · Light");
-        assert_eq!(shown(Theme::Sage, Mode::System, true), "Sage · System, dark");
+        assert_eq!(shown(Theme::Sage, Mode::System, true), "Moss · System, dark");
         assert_eq!(shown(Theme::Rose, Mode::System, false), "Rose · System, light");
     }
 

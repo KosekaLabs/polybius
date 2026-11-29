@@ -18,7 +18,9 @@
 //! commands). Between its turns, a job of its running in the background (`agent_jobs`) keeps it online, and shows what
 //! it does: building, or running. Everyone sees each party's status, never where they are. Of
 //! someone writing, each one looking learns only to whom, in their own terms: to them, in their direct conversation;
-//! to an agent, in a direct conversation with it; or to others (`writing_to`).
+//! to an agent, in a direct conversation with it; or to others (`writing_to`). Each workspace follows its own: a party
+//! is here by what they do in it alone (an agent's work elsewhere included). Offline here but connected in another
+//! workspace of the server, they show in another workspace (`elsewhere`), and nothing more of what they do there.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -232,6 +234,8 @@ pub struct Tracker {
     started: Option<Timestamp>,
     /// The agents set up and ready to work (see `ready_agents`): offline, they show available.
     ready: HashSet<Id>,
+    /// The parties connected in another workspace of the server (see `connected`): offline here, they show elsewhere.
+    elsewhere: HashSet<Id>,
 }
 
 impl Tracker {
@@ -464,6 +468,16 @@ impl Tracker {
         self.changes(now, Vec::new(), Vec::new())
     }
 
+    /// The parties connected now in the server's other workspaces (`elsewhere`): those whose status changed for it are
+    /// told.
+    pub fn elsewhere(&mut self, elsewhere: HashSet<Id>, now: Timestamp) -> Changes {
+        if self.elsewhere == elsewhere {
+            return Changes::default();
+        }
+        self.elsewhere = elsewhere;
+        self.changes(now, Vec::new(), Vec::new())
+    }
+
     /// What time alone changes: what was not renewed ends, and who was not active for a while is idle.
     pub fn sweep(&mut self, now: Timestamp) -> Changes {
         let lapsed: Vec<PlaceActivity> = self.doing.iter().filter(|(_, d)| d.until <= now).map(|(a, _)| *a).collect();
@@ -535,6 +549,7 @@ impl Tracker {
             subagents: work.tasks,
             on,
             ready: presence == Presence::Offline && self.ready.contains(&user),
+            elsewhere: presence == Presence::Offline && self.elsewhere.contains(&user),
         };
         Status { shown, with }
     }
@@ -545,6 +560,15 @@ impl Tracker {
             self.doing.iter().filter(|(_, d)| d.audience.contains(&user)).map(|(a, _)| *a).collect();
         list.sort_by_key(|a| (a.channel_id, a.thread_root, a.user_id, a.activity));
         list
+    }
+
+    /// The parties connected here now, as their status says it (not offline): a page of theirs open, an agent's turn,
+    /// subagents or jobs at work, something under way in a conversation.
+    pub fn connected(&self) -> HashSet<Id> {
+        let pages = self.connections.values().map(|c| c.user);
+        let agents = self.agents.iter().filter(|(_, w)| w.thinking || w.tasks > 0 || w.jobs.is_some()).map(|(id, _)| *id);
+        let doing = self.doing.keys().map(|a| a.user_id);
+        pages.chain(agents).chain(doing).collect()
     }
 
     /// The people with Polybius open and in front of them on some device.
@@ -575,6 +599,7 @@ impl Tracker {
         users.extend(self.doing.keys().map(|a| a.user_id));
         users.extend(self.agents.keys().copied());
         users.extend(self.ready.iter().copied());
+        users.extend(self.elsewhere.iter().copied());
         let mut users: Vec<Id> = users.into_iter().collect();
         users.sort_unstable();
         let mut statuses = Vec::new();
@@ -617,13 +642,18 @@ async fn ready_agents(state: &AppState) -> HashSet<Id> {
 /// so an agent with a message waiting for it shows at work, never available; a tool
 /// use of its own is under way in such a turn (the kind of the latest begun; at work in several places, that of the
 /// first place, so it does not change from one look to the next), and its subagents at work are counted (as
-/// `subagents` counts them for its limit, in live sessions and other work alike: never background commands).
-fn agents_at_work() -> HashMap<Id, AtWork> {
+/// `subagents` counts them for its limit, in live sessions and other work alike: never background commands). Only its
+/// work in this workspace (`here`): what it does in another is told there alone.
+fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
+    let ours = |seat: &crate::jobs::Seat| here.holds(seat.place.0);
     let jobs = crate::jobs::snapshot()
         .into_iter()
-        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting));
-    let mut agents = at_work_among(crate::resident::activity(), jobs, crate::jobs::using_tools());
-    for (agent, doing) in crate::agent_jobs::background() {
+        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting))
+        .filter(|(seat, _)| ours(seat));
+    let activity = crate::resident::activity().into_iter().filter(|(seat, ..)| ours(seat)).collect();
+    let using_tools = crate::jobs::using_tools().into_iter().filter(|(seat, _)| ours(seat)).collect();
+    let mut agents = at_work_among(activity, jobs, using_tools);
+    for (agent, doing) in crate::agent_jobs::background(here.id) {
         agents.entry(agent).or_default().jobs = Some(doing);
     }
     agents
@@ -669,6 +699,32 @@ pub(crate) fn at_work_among(
         }
     }
     agents
+}
+
+/// The workspace's parties connected in the server's other workspaces, taken in (`Tracker::elsewhere`): only its own,
+/// so that no one learns here of anyone who is not.
+async fn elsewhere(state: &AppState) -> Changes {
+    let others: HashSet<Id> = state
+        .install
+        .all()
+        .iter()
+        .filter(|other| other.workspace.id != state.workspace.id)
+        .flat_map(|other| other.live.track(|tracker| tracker.connected()))
+        .collect();
+    let mut ours = HashSet::new();
+    if !others.is_empty() {
+        let conn = state.db.conn().await;
+        if let Ok(mut rows) = conn.query("SELECT id FROM users", ()).await {
+            while let Ok(Some(row)) = rows.next().await {
+                if let Ok(id) = row.get::<Id>(0)
+                    && others.contains(&id)
+                {
+                    ours.insert(id);
+                }
+            }
+        }
+    }
+    state.live.track(|tracker| tracker.elsewhere(ours, crate::db::now()))
 }
 
 /// When parties were last online, as stored (in `users.last_seen`).
@@ -733,13 +789,19 @@ pub async fn start(state: &AppState) {
             tick.tick().await;
             ticks += 1;
             let now = crate::db::now();
-            let at_work = agents_at_work();
+            let at_work = agents_at_work(&state.workspace);
             let changes = state.live.track(|tracker| {
                 let mut changes = tracker.sweep(now);
                 changes.extend(tracker.agents(at_work, now));
                 changes
             });
             tell(&state, changes).await;
+            // Which of its parties are connected in the server's other workspaces (never what they do there), every few
+            // seconds.
+            if ticks % 5 == 1 {
+                let changes = elsewhere(&state).await;
+                tell(&state, changes).await;
+            }
             // Which agents are set up and ready to work, at the start and every minute (an admin's sign-in, a sign-out).
             if ticks % 60 == 1 {
                 let ready = ready_agents(&state).await;
@@ -792,6 +854,34 @@ mod tests {
 
     fn members() -> Audience {
         Audience::from(Arc::from(vec![CY, ADA]))
+    }
+
+    #[test]
+    fn someone_connected_in_another_workspace_shows_elsewhere_and_nothing_more() {
+        // In the other workspace: Cy's page open, writing, and an agent at work.
+        let mut there = Tracker::default();
+        there.connect(1, CY, Device::Laptop, 1_000);
+        writes(&mut there, CY, 10, Some(person(ADA)), true);
+        there.agents(HashMap::from([(40, AtWork { thinking: true, ..AtWork::default() })]), 1_000);
+        let connected = there.connected();
+        assert_eq!(connected, HashSet::from([CY, 40]));
+        // Here: both show elsewhere, told once, with nothing of what they do there.
+        let mut here = Tracker::default();
+        let changes = here.elsewhere(connected.clone(), 2_000);
+        assert_eq!(changes.statuses.len(), 2);
+        for status in &changes.statuses {
+            let shown = &status.shown;
+            assert!(shown.elsewhere && shown.presence == Presence::Offline, "{shown:?}");
+            assert!(shown.activity.is_none() && !shown.thinking && shown.tool.is_none() && shown.on.is_empty());
+        }
+        assert!(here.elsewhere(connected, 3_000).statuses.is_empty());
+        // Cy opens a page here too: online here, no longer elsewhere.
+        here.connect(2, CY, Device::Phone, 4_000);
+        assert!(!here.status(CY, ADA, 4_000).elsewhere);
+        assert_eq!(here.status(CY, ADA, 4_000).presence, Presence::Online);
+        // Gone from the other workspace: offline.
+        here.elsewhere(HashSet::new(), 5_000);
+        assert!(!here.status(40, ADA, 5_000).elsewhere);
     }
 
     #[test]
@@ -1430,12 +1520,9 @@ mod tests {
         let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
         {
             let conn = db.conn().await;
-            conn.execute(
-                "INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'cy', 'Cy', 0)",
-                (),
-            )
-            .await
-            .unwrap();
+            conn.execute("INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'cy', 'Cy', 0)", ())
+                .await
+                .unwrap();
         }
         assert!(stored(&db).await.is_empty());
         store(&db, &[(1, 5_000)]).await;

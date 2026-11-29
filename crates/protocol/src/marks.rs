@@ -118,7 +118,8 @@ pub fn marks_from_places(text: &str, files: &[Option<Id>]) -> String {
     let mut files = files.iter();
     let mut seen = Vec::new();
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         if c != OBJECT {
             out.push(c);
         } else if let Some(Some(id)) = files.next()
@@ -126,6 +127,12 @@ pub fn marks_from_places(text: &str, files: &[Option<Id>]) -> String {
         {
             seen.push(*id);
             out.push_str(&mark(*id));
+        } else if !out.is_empty()
+            && !out.ends_with(char::is_whitespace)
+            && chars.peek().is_some_and(|next| !next.is_whitespace() && *next != OBJECT)
+        {
+            // (A file left out keeps the words on either side of it apart: no space stood for it in the text.)
+            out.push(' ');
         }
     }
     out
@@ -134,6 +141,13 @@ pub fn marks_from_places(text: &str, files: &[Option<Id>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_left_out_keeps_the_words_apart() {
+        let text = format!("hello{OBJECT}world, then {OBJECT} and{OBJECT}");
+        assert_eq!(marks_from_places(&text, &[None, None, None]), "hello world, then  and");
+        assert_eq!(marks_from_places(&text, &[Some(7), None, None]), format!("hello{}world, then  and", mark(7)));
+    }
 
     #[test]
     fn marks_round_trip() {

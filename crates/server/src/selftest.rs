@@ -3,7 +3,8 @@
 //! tokens), in a folder of its own. A message is answered in a turn of its own, the agent shown at work only while it
 //! runs; a message sent during a turn goes into it; a background task leaves the agent available, and its end begins a
 //! turn by itself; a session waiting on its background task is kept warm, unseen; its context is measured; a session
-//! its keeper holds lives on through a restart and is taken back where it was; an idle one closes. Any step that fails
+//! its keeper holds lives on through a restart and is taken back where it was; an idle one closes; and Claude Code
+//! starts however long what the agent is told (never on its command line). Any step that fails
 //! stops the update: a version that breaks the agents is never installed.
 
 use std::{
@@ -219,7 +220,7 @@ impl Test {
     }
 
     async fn steps(&self, print: &impl Fn(&str)) -> Result<(), String> {
-        let steps: [(&str, StepFn<'_>); 7] = [
+        let steps: [(&str, StepFn<'_>); 8] = [
             ("A message is answered in a turn of its own, the agent available after it", Box::pin(self.a_turn())),
             ("A message sent during a turn goes into it, the agent at work meanwhile", Box::pin(self.during_a_turn())),
             ("A background task leaves the agent available, and its end begins a turn", Box::pin(self.background())),
@@ -227,12 +228,22 @@ impl Test {
             ("Its context is measured, and the window it works in said", Box::pin(self.measured())),
             ("A session its keeper holds lives on through a restart", Box::pin(self.restart())),
             ("A session with nothing to do closes", Box::pin(self.idle())),
+            ("Claude Code starts, however long what the agent is told", Box::pin(self.told_at_length())),
         ];
         for (what, step) in steps {
             step.await.map_err(|problem| format!("{what}: {problem}"))?;
             print(&format!("ok: {what}"));
         }
         Ok(())
+    }
+
+    /// Claude Code's command line, with the whole manual and more told, starts (a stand-in that only ends in its place):
+    /// what the agent is told never makes it too long to start.
+    async fn told_at_length(&self) -> Result<(), String> {
+        let folder = self.folder.join("told");
+        tokio::task::spawn_blocking(move || crate::work::longest_launch(&folder, Path::new("/bin/true")))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     async fn a_turn(&self) -> Result<(), String> {
@@ -378,6 +389,6 @@ mod tests {
     async fn an_agents_life_passes_its_self_test() {
         let said = std::sync::Mutex::new(Vec::new());
         super::run(|line| said.lock().unwrap().push(line.to_owned())).await.unwrap();
-        assert_eq!(said.lock().unwrap().len(), 7);
+        assert_eq!(said.lock().unwrap().len(), 8);
     }
 }

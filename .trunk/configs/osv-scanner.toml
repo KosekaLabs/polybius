@@ -1,5 +1,0 @@
-# Advisories accepted on purpose, each with its reason. Review them when the dependency that brings them changes.
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2024-0436"
-reason = "paste is unmaintained, not vulnerable; it comes in through Sycamore (sycamore-core, sycamore-reactive) and goes away when Sycamore drops it."

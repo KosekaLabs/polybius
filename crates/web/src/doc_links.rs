@@ -24,6 +24,9 @@ use crate::{
 /// The event a followed link sends to open a document (its address, as the link has it).
 const OPEN_DOC_EVENT: &str = "polybius-open-doc";
 
+/// The event a followed link sends to go to a message (its id).
+const OPEN_MESSAGE_EVENT: &str = "polybius-open-message";
+
 /// A document of a channel, as a link names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocLink {
@@ -164,6 +167,74 @@ pub fn from_href(href: &str) -> Option<DocLink> {
     parse_address(href, origin().as_deref())
 }
 
+/// A message's address, as a link or the page's own address has it (`/?m=<id>`, `w` if it names the workspace), on
+/// this server (`origin`, when written out in full) or relative: the workspace it names, and the message.
+pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, polybius_protocol::Id)> {
+    let url = url.trim();
+    let rest = match origin.filter(|o| !o.is_empty()).and_then(|o| url.strip_prefix(o)) {
+        Some(rest) => rest,
+        None if url.starts_with('/') || url.starts_with('?') => url,
+        None => return None,
+    };
+    let query = rest.strip_prefix('/').unwrap_or(rest).strip_prefix('?')?;
+    let query = query.split_once('#').map_or(query, |(query, _)| query);
+    let (mut workspace, mut message) = (None, None);
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "w" => workspace = Some(decode(value)).filter(|v| !v.is_empty()),
+            "m" => message = value.parse::<polybius_protocol::Id>().ok().filter(|id| *id > 0),
+            _ => {}
+        }
+    }
+    Some((workspace, message?))
+}
+
+/// A message's address, relative to the server: `/?w=<workspace>&m=<id>` (the workspace the page shows).
+pub fn message_address(id: polybius_protocol::Id) -> String {
+    match crate::api::workspace() {
+        Some(workspace) => format!("/?w={}&m={id}", encode(&workspace)),
+        None => format!("/?m={id}"),
+    }
+}
+
+/// Follows a link to a message clicked anywhere (`notes::follow_link`): its conversation shows it here (in another
+/// workspace, the page goes there); with Ctrl or ⌘, in a new tab.
+pub fn follow_message(href: &str, e: &web_sys::MouseEvent) -> bool {
+    let Some((workspace, id)) = parse_message_address(href, origin().as_deref()) else { return false };
+    let Some(window) = web_sys::window() else { return true };
+    if e.ctrl_key() || e.meta_key() {
+        let _ = window.open_with_url_and_target_and_features(href, "_blank", "noopener");
+        return true;
+    }
+    if workspace.is_some() && workspace != crate::api::workspace() {
+        let _ = window.location().replace(href);
+        return true;
+    }
+    let init = web_sys::CustomEventInit::new();
+    init.set_detail(&JsValue::from_f64(id as f64));
+    if let Ok(event) = web_sys::CustomEvent::new_with_event_init_dict(OPEN_MESSAGE_EVENT, &init) {
+        let _ = window.dispatch_event(&event);
+    }
+    true
+}
+
+/// The message named in the page's address (`?m=…`), if any, taken out of it (the workspace stays named): shown once
+/// the workspace is in.
+pub fn message_in_address() -> Option<polybius_protocol::Id> {
+    let window = web_sys::window()?;
+    let (_, id) = parse_message_address(&window.location().search().ok()?, None)?;
+    if let Ok(href) = window.location().href()
+        && let Ok(url) = web_sys::Url::new(&href)
+    {
+        url.search_params().delete("m");
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&url.href()));
+        }
+    }
+    Some(id)
+}
+
 /// What a document is, by its name: its icon.
 fn icon_of(path: &str) -> &'static str {
     match path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
@@ -185,8 +256,8 @@ fn name_of(path: &str) -> &str {
         .map_or(name, |ending| &name[..name.len() - ending.len()])
 }
 
-/// A document's chip in a message's text: the pill of a file's chip, with the document's icon and its name (or the
-/// words given), and its heading; pointed at, it says where it is.
+/// A document's chip in a message's text: a pill, as a file's, with its icon and its name (or the words given) and its
+/// heading, never a miniature of it; pointed at, it says where it is.
 pub fn chip_html(link: &DocLink, words: Option<&str>) -> String {
     let shown = match (words, &link.heading) {
         (Some(words), _) => words.to_owned(),
@@ -197,12 +268,25 @@ pub fn chip_html(link: &DocLink, words: Option<&str>) -> String {
         Some(heading) => format!("#{}/{}#{heading}", link.channel, link.path),
         None => format!("#{}/{}", link.channel, link.path),
     };
+    pill_html(&address(link), &place, icon_of(&link.path), &shown, "")
+}
+
+/// A web address's chip in a message's text: the same pill, with the web's icon and the address, short (its site and
+/// path, without its scheme), opening in a new tab; pointed at, it says the whole address.
+pub fn web_chip_html(url: &str) -> String {
+    let short = url.split_once("://").map_or(url, |(_, rest)| rest).trim_end_matches('/');
+    let short = short.strip_prefix("www.").unwrap_or(short);
+    pill_html(url, url, "global", short, r#" target="_blank" rel="noopener noreferrer""#)
+}
+
+/// The pill of a link in a message's text (`a.doc-chip`): its icon, then its name.
+fn pill_html(href: &str, title: &str, icon: &str, shown: &str, more: &str) -> String {
     format!(
-        r#"<a class="doc-chip" href="{href}" title="{place}"><span class="file-chip-face" aria-hidden="true"><span class="icon" style="--i:url({icon})"></span></span><span class="doc-chip-name">{shown}</span></a>"#,
-        href = escape(&address(link)),
-        place = escape(&place),
-        icon = crate::ui::icon_url(icon_of(&link.path)),
-        shown = escape(&shown),
+        r#"<a class="doc-chip" href="{href}" title="{title}"{more}><span class="file-chip-face" aria-hidden="true"><span class="icon" style="--i:url({icon})"></span></span><span class="doc-chip-name">{shown}</span></a>"#,
+        href = escape(href),
+        title = escape(title),
+        icon = crate::ui::icon_url(icon),
+        shown = escape(shown),
     )
 }
 
@@ -236,6 +320,13 @@ pub fn listen(store: Store) {
     });
     let _ = window.add_event_listener_with_callback(OPEN_DOC_EVENT, on_open.as_ref().unchecked_ref());
     on_open.forget(); // lives as long as the page
+    let on_message = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
+        #[allow(clippy::cast_possible_truncation)]
+        let Some(id) = e.detail().as_f64().map(|id| id as polybius_protocol::Id) else { return };
+        store.go_to_message(id);
+    });
+    let _ = window.add_event_listener_with_callback(OPEN_MESSAGE_EVENT, on_message.as_ref().unchecked_ref());
+    on_message.forget(); // lives as long as the page
 }
 
 /// A document's link followed: in another workspace, the page goes there (and opens it); here, it opens.
@@ -368,6 +459,18 @@ mod tests {
     }
 
     #[test]
+    fn a_message_s_address_names_it_on_this_server_only() {
+        let origin = Some("https://polybius.example");
+        assert_eq!(parse_message_address("/?m=4942", None), Some((None, 4942)));
+        assert_eq!(parse_message_address("?w=team&m=12", None), Some((Some("team".into()), 12)));
+        assert_eq!(parse_message_address("https://polybius.example/?m=7", origin), Some((None, 7)));
+        assert_eq!(parse_message_address("https://elsewhere.example/?m=7", origin), None);
+        assert_eq!(parse_message_address("/?m=nope", None), None);
+        assert_eq!(parse_message_address("/?c=hq&file=Base.md", None), None);
+        assert_eq!(parse_message_address("/?m=0", None), None);
+    }
+
+    #[test]
     fn a_wiki_link_names_a_channel_s_document() {
         assert_eq!(parse_wiki("#garden/Base.md"), Some((link("garden", "Base.md", None), None)));
         assert_eq!(
@@ -417,6 +520,8 @@ mod tests {
     fn a_document_s_chip_shows_its_name_and_says_where_it_is() {
         let html = chip_html(&link("garden", "Development/Ada & Bo.md", Some("Plan")), None);
         assert!(html.starts_with(r#"<a class="doc-chip" href="/?c=garden&amp;file=Development/Ada%20%26%20Bo.md#Plan""#));
+        // A pill, never a miniature of the document.
+        assert!(!html.contains("data-page") && !html.contains("file-page"), "{html}");
         assert!(html.contains(r##"title="#garden/Development/Ada &amp; Bo.md#Plan""##), "{html}");
         assert!(
             html.contains("document-text.svg") && html.contains(r#"<span class="doc-chip-name">Ada &amp; Bo › Plan</span>"#)
@@ -424,5 +529,12 @@ mod tests {
         let canvas = chip_html(&link("hq", "Scratchpad.excalidraw", None), Some("<the board>"));
         assert!(canvas.contains("pen-new-square.svg") && canvas.contains("&lt;the board&gt;"), "{canvas}");
         assert_eq!(slugged("My Plan, again!"), "my-plan-again");
+    }
+
+    #[test]
+    fn a_web_address_s_chip_shows_it_short_and_opens_apart() {
+        let html = web_chip_html("https://www.example.com/docs/a&b/");
+        assert!(html.starts_with(r#"<a class="doc-chip" href="https://www.example.com/docs/a&amp;b/" title="https://www.example.com/docs/a&amp;b/" target="_blank" rel="noopener noreferrer">"#), "{html}");
+        assert!(html.contains("global.svg") && html.contains(r#"<span class="doc-chip-name">example.com/docs/a&amp;b</span>"#), "{html}");
     }
 }

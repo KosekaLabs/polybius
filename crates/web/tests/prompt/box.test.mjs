@@ -169,19 +169,20 @@ await test("arrows on a line without a chip are the browser's", () => {
 	assert.equal(b.key("Home"), false)
 })
 
-await test("Backspace and Delete step over a chip beside the caret, deleting nothing; picked, it goes, and undo brings it back", () => {
+await test("Backspace and Delete beside a chip do nothing, the caret staying on its side; picked, it goes, and undo brings it back", () => {
 	const b = mount(linux, "ab@Fcd")
 	b.place(3)
 	b.remove("deleteContentBackward")
 	assert.equal(b.content(), "ab@Fcd")
-	assert.equal(b.at(), 2, "the caret stepped over it")
+	assert.equal(b.at(), 3, "the caret never jumps over it")
 	b.remove("deleteContentBackward")
-	assert.equal(b.content(), "a@Fcd", "then the text before it goes")
+	assert.equal(b.content(), "ab@Fcd", "nor does the text before it go")
+	assert.equal(b.at(), 3)
 	const c = mount(linux, "ab@Fcd")
 	c.place(2)
 	c.remove("deleteContentForward")
 	assert.equal(c.content(), "ab@Fcd")
-	assert.equal(c.at(), 3)
+	assert.equal(c.at(), 2)
 	// Clicked, it is picked (its outline shows); Backspace then takes it.
 	const chip = c.editor.querySelector(".pbx-chip")
 	c.editor.dispatch("click", {target: chip, ctrlKey: false, metaKey: false})
@@ -193,7 +194,7 @@ await test("Backspace and Delete step over a chip beside the caret, deleting not
 	assert.equal(c.content(), "ab@Fcd")
 })
 
-await test("Backspace before a chip starting a line joins the lines; Delete there steps over the chip", () => {
+await test("Backspace before a chip starting a line joins the lines; Delete there does nothing", () => {
 	const b = mount(linux, "x\n@Fy")
 	b.place(2)
 	b.remove("deleteContentBackward")
@@ -203,7 +204,7 @@ await test("Backspace before a chip starting a line joins the lines; Delete ther
 	c.place(2)
 	c.remove("deleteContentForward")
 	assert.equal(c.content(), "x\n@Fy")
-	assert.equal(c.at(), 3)
+	assert.equal(c.at(), 2)
 })
 
 await test("deleting at the very start or end next to a chip", () => {
@@ -216,7 +217,7 @@ await test("deleting at the very start or end next to a chip", () => {
 	assert.equal(b.content(), "@F")
 	b.remove("deleteContentBackward")
 	assert.equal(b.content(), "@F")
-	assert.equal(b.at(), 0)
+	assert.equal(b.at(), 1, "the caret stays after it")
 })
 
 await test("Shift and the arrows select across a chip; typing replaces the selection", () => {
@@ -626,12 +627,10 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	b.click(b.part(b.editor.querySelector(".pbx-chip"), "text"))
 	const plainPreview = b.host.querySelector(".pbx-preview")
 	assert.equal(plainPreview.querySelector("[data-editable]"), null)
-	// The menu is pressed into (its transcript scrolls), under its header and its bottom edge, each over a blur
-	// gradient; only the header's words over it.
+	// The menu is pressed into (its transcript scrolls), under its header, a pill of glass: no blur gradient inside.
 	assert.ok(plainPreview.hasAttribute("data-menu"))
 	const said = plainPreview.querySelector(".voice-said")
-	assert.equal(said.querySelector(".voice-said-blur.upper").getAttribute("data-blur"), "to top")
-	assert.equal(said.querySelector(".voice-said-blur.lower").getAttribute("data-blur"), "to bottom")
+	assert.equal(said.querySelector("[data-blur]"), null)
 	assert.equal(said.querySelector(".voice-said-head").textContent, "Voice message1:16")
 	assert.equal(said.querySelector(".voice-said-text").textContent, "hello there")
 	b.box.destroy()
@@ -647,19 +646,21 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	// A press in the menu keeps it (to scroll it, or to type in it).
 	document.dispatch("pointerdown", {target: text, pointerType: "mouse", button: 0})
 	assert.equal(preview.hidden, false)
-	// Enter starts a new line (a transcript has paragraphs): nothing kept yet.
+	// Shift+Enter starts a new line (a transcript has paragraphs), as in the box: nothing kept yet.
 	text.focus()
-	const enter = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
-	assert.ok(!enter.defaultPrevented, "Enter adds a line")
+	const newLine = preview.dispatch("keydown", {target: text, key: "Enter", shiftKey: true, stopPropagation() {}})
+	assert.ok(!newLine.defaultPrevented, "Shift+Enter adds a line")
 	assert.equal(corrections.length, 0)
-	// Typed, then ⌘/Ctrl+Enter: kept, and handed to the host; the menu stays.
-	text.textContent = "hello, there"
-	const keep = preview.dispatch("keydown", {target: text, key: "Enter", ctrlKey: true, stopPropagation() {}})
-	assert.ok(keep.defaultPrevented, "Ctrl+Enter adds no line")
-	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
 	assert.equal(preview.hidden, false)
-	// Saved by the host: the menu shows the new one.
+	// Typed, then Enter: kept, handed to the host, and the menu closes, back to the box.
+	text.textContent = "hello, there"
+	const keep = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
+	assert.ok(keep.defaultPrevented, "Enter adds no line")
+	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
+	assert.equal(preview.hidden, true, "Enter closes the menu")
+	// Saved by the host: the menu, shown again, shows the new one.
 	box2.box.updateFile("v6", {transcript: "hello, there"})
+	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
 	text = preview.querySelector(".voice-said-text")
 	assert.equal(text.textContent, "hello, there")
 	// Unchanged, or emptied: nothing handed over (emptied, it says what it said).
@@ -710,7 +711,8 @@ await test("a recording shows in the text where the caret was, the box staying t
 	assert.equal(b.host.querySelector(".pbx-rec").hidden, true, "no pill of its own among the buttons")
 	assert.ok(b.host.querySelector(".pbx").hasAttribute("data-ready"), "something to send")
 	// What is written is unchanged; where it records is said.
-	assert.deepEqual(plain(b.box.getContent()), {text: "hello  world", files: [], voiceAt: 6})
+	// (No space of its own around it: its margin keeps it apart.)
+	assert.deepEqual(plain(b.box.getContent()), {text: "hello world", files: [], voiceAt: 5})
 	// Its time runs.
 	b.box.setRecording({state: "recording", label: "0:05"})
 	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:05")
@@ -720,6 +722,34 @@ await test("a recording shows in the text where the caret was, the box staying t
 	// A second start while it records adds no other.
 	b.box.setRecording({state: "recording", label: "0:06"})
 	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	b.box.destroy()
+})
+
+await test("a recording on another device shows here, its time running, with nothing changed nor the microphone red", () => {
+	const b = mountVoice(linux, "", [])
+	const changes = b.named("onChange").length
+	b.box.setRecording({state: "elsewhere", label: "0:07"})
+	const chip = b.editor.querySelector(".pbx-rec-chip")
+	assert.ok(chip, "its chip is in the text")
+	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:07")
+	assert.equal(b.host.querySelector(".pbx").hasAttribute("data-rec"), false, "the microphone is not red here")
+	assert.equal(b.host.querySelector(".pbx").hasAttribute("data-ready"), false, "nothing to send for it here")
+	assert.deepEqual(plain(b.box.getContent()), {text: "", files: []})
+	b.box.setRecording({state: "elsewhere", label: "0:08"})
+	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:08")
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	// What is heard of it shows in its menu.
+	b.box.setRecordingTranscript("Bonjour")
+	// Stopped there: it goes, and still nothing was changed here (nor thrown away).
+	b.box.setRecording({state: "idle", label: ""})
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 0)
+	assert.equal(b.named("onChange").length, changes)
+	assert.equal(b.named("onDiscard").length, 0)
+	// Recording here meanwhile takes its place.
+	b.box.setRecording({state: "elsewhere", label: "0:01"})
+	b.box.setRecording({state: "recording", label: "0:00"})
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	assert.ok(b.host.querySelector(".pbx").hasAttribute("data-rec"))
 	b.box.destroy()
 })
 
@@ -740,7 +770,7 @@ await test("said stopped and recording again in the same moment, the recording s
 	// Long after the 8 s a stopped recording waits, it is still there, recording.
 	await new Promise((done) => setTimeout(done, 8200))
 	assert.ok(b.editor.querySelector(".pbx-rec-chip"), "it went while recording")
-	assert.equal(b.box.getContent().voiceAt, 6)
+	assert.equal(b.box.getContent().voiceAt, 5)
 	b.box.setRecording({state: "recording", label: "0:12"})
 	assert.equal(b.editor.querySelector(".pbx-rec-time").textContent, "0:12")
 	b.box.destroy()
@@ -780,21 +810,21 @@ await test("stopped for real, then recording again later: the new recording is a
 	b.box.destroy()
 })
 
-await test("a voice message just recorded is followed by a space, to write on apart from it", () => {
+await test("a voice message just recorded adds no space character around it (its margin keeps it apart)", () => {
 	const b = mountVoice(linux, "hello", [])
 	b.place(5)
 	b.box.setRecording({state: "recording", label: "0:03"})
 	b.box.setRecording({state: "idle", label: ""})
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
-	assert.equal(b.shown(), "hello @F ")
+	assert.equal(b.shown(), "hello@F")
 	b.box.destroy()
-	// Where a space follows already, none more.
+	// Between two words: the text around it as it was.
 	const c = mountVoice(linux, "hello world", [])
 	c.place(5)
 	c.box.setRecording({state: "recording", label: "0:03"})
 	c.box.setRecording({state: "idle", label: ""})
 	c.box.insertFile({key: "u2", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
-	assert.equal(c.shown(), "hello @F world")
+	assert.equal(c.shown(), "hello@F world")
 	c.box.destroy()
 })
 
@@ -812,7 +842,7 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
 	assert.equal(b.editor.querySelectorAll(".pbx-voice").length, 1)
-	assert.equal(b.shown(), "hello @F world")
+	assert.equal(b.shown(), "hello@F world")
 	assert.equal(b.box.getContent().files[0].key, "u1")
 	assert.equal(b.box.getContent().voiceAt, undefined)
 	// Uploaded: the same chip, now playable.
@@ -825,7 +855,7 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	undo()
 	assert.equal(b.shown(), "hello world")
 	redo()
-	assert.equal(b.shown(), "hello @F world")
+	assert.equal(b.shown(), "hello@F world")
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
 	assert.equal(b.box.getContent().files[0].id, 12)
 	// Another voice message after it goes where the caret is, as files do.
@@ -858,16 +888,16 @@ await test("what is heard of a recording shows in its transcript's menu as it gr
 	b.box.destroy()
 })
 
-await test("a recording stopped in a box without focus gives it focus, the caret after one space", () => {
+await test("a recording stopped in a box without focus gives it focus, the caret after it", () => {
 	const b = mountVoice(linux, "hello", [])
 	b.place(5)
 	b.box.setRecording({state: "recording", label: "0:02"})
-	// (One space before it, as before any file, and one after it.)
-	assert.equal(b.shown(), "hello  ", "a space after it as it records")
+	// (No space character around it, as around any file.)
+	assert.equal(b.shown(), "hello", "no space as it records")
 	b.editor.blur()
 	b.box.setRecording({state: "idle", label: ""})
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 2000, pending: true})
-	assert.equal(b.shown(), "hello @F ", "one space after it, never two")
+	assert.equal(b.shown(), "hello@F", "no space after it")
 	assert.equal(document.activeElement, b.editor, "the box has focus")
 	b.box.destroy()
 })
@@ -876,8 +906,8 @@ await test("a recording thrown away goes with its chip, for good", () => {
 	const b = mountVoice(linux, "hello world", [])
 	b.place(11)
 	b.box.setRecording({state: "recording", label: "0:02"})
-	// (A space before it, and one after it, the caret after that, to write on beside it.)
-	assert.equal(b.shown(), "hello world  ")
+	// (No space character around it: deleting it leaves the text as it was.)
+	assert.equal(b.shown(), "hello world")
 	b.click(b.editor.querySelector(".pbx-rec-chip"))
 	b.editor.dispatch("beforeinput", {inputType: "deleteContentBackward", isComposing: false, getTargetRanges: () => []})
 	b.flush()
@@ -896,10 +926,10 @@ await test("sent while it records: the content says where it was, counted in the
 	const b = mountVoice(linux, "  hi there", [])
 	b.place(4)
 	b.box.setRecording({state: "recording", label: "0:01"})
-	assert.equal(b.shown(), "  hi  there")
+	assert.equal(b.shown(), "  hi there")
 	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
 	const sent = b.named("onSubmit").map(([, content]) => content)
-	assert.deepEqual(plain(sent), [{text: "hi  there", files: [], voiceAt: 3}])
+	assert.deepEqual(plain(sent), [{text: "hi there", files: [], voiceAt: 2}])
 	// Sent, the box empties, its recording with it; nothing comes back once it stops.
 	b.box.clear()
 	b.box.setRecording({state: "idle", label: ""})
@@ -946,6 +976,32 @@ await test("in a conversation, no send button: Enter sends on a computer, Shift+
 	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
 	assert.deepEqual(plain(b.named("onSubmit").map(([, content]) => content)), [{text: "hello", files: []}])
 	b.box.destroy()
+})
+
+await test("Enter sends wherever the caret is, a code block too, and with the focus outside the box", () => {
+	const b = mountVoice(linux, "```\ncode", [])
+	b.place(6)
+	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	assert.equal(b.named("onSubmit").length, 1, "Enter in a code block sends")
+	assert.equal(b.shown(), "```\ncode", "and breaks no line")
+	b.box.destroy()
+
+	// (Other tests' boxes are still there: this one is the one used last.)
+	const away = mountVoice(linux, "hello", [])
+	away.editor.dispatch("focus")
+	away.editor.blur()
+	const pressed = linux.window.dispatch("keydown", {key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false})
+	assert.ok(pressed.defaultPrevented, "Enter with the focus elsewhere is the box's")
+	assert.deepEqual(plain(away.named("onSubmit").map(([, content]) => content)), [{text: "hello", files: []}])
+	// With Shift, or in a field of its own, it is left alone.
+	linux.window.dispatch("keydown", {key: "Enter", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, isComposing: false})
+	const field = new FakeElement("input")
+	field.focus()
+	const typed = linux.window.dispatch("keydown", {key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false})
+	assert.ok(!typed.defaultPrevented, "a field keeps its Enter")
+	field.blur()
+	assert.equal(away.named("onSubmit").length, 1)
+	away.box.destroy()
 })
 
 await test("the send bar: a swipe up far enough, or two quick taps, send; anything less does not", async () => {
@@ -1039,13 +1095,55 @@ const imageOf = (n) => ({key: `i${n}`, name: `p${n}.png`, mime: "image/png", siz
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const keyOf = (key, mods = {}) => ({key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0, ...mods})
 
-await test("a picture in the text stands as a miniature, another file as a pill", () => {
-	const b = mountVoice(linux, "a @F b @F", [imageOf(1), {key: "d", name: "notes.pdf", mime: "application/pdf", size: 9, kind: "file"}])
-	const [picture, other] = b.editor.querySelectorAll(".pbx-chip")
+await test("a picture or a video stands as a miniature, sound as its player, any other file as a square of its kind", () => {
+	const files = [
+		imageOf(1),
+		{key: "d", name: "site.zip", mime: "application/octet-stream", size: 9, kind: "file"},
+		{key: "v", id: 5, name: "clip.mp4", mime: "video/mp4", size: 9, kind: "file", url: "/api/files/5"},
+		{key: "s", id: 6, name: "song.mp3", mime: "audio/mpeg", size: 9, kind: "file", url: "/api/files/6", audio_ms: 3_725_000},
+	]
+	const b = mountVoice(linux, "a @F b @F c @F d @F", files)
+	const [picture, archive, video, sound] = b.editor.querySelectorAll(".pbx-chip")
 	assert.ok(picture.classList.contains("pbx-shot"))
 	assert.equal(picture.querySelector("img").src, "blob:p1")
-	assert.ok(!other.classList.contains("pbx-shot"))
+	assert.ok(archive.classList.contains("pbx-tile") && !archive.classList.contains("pbx-shot"))
+	assert.equal(archive.querySelector(".pbx-tile-type").textContent, "ZIP")
+	assert.ok(video.classList.contains("pbx-shot") && video.classList.contains("pbx-video"))
+	assert.equal(video.querySelector("video").src, "/api/files/5#t=0.1")
+	assert.ok(sound.classList.contains("pbx-audio") && !sound.classList.contains("pbx-voice"))
+	assert.equal(sound.dataset.audio, "/api/files/6")
+	assert.equal(sound.querySelector('[data-part="total"]').textContent, "1:02:05", "no limit to its length")
+	assert.ok(sound.querySelector('[data-part="track"]') && sound.querySelector('[data-part="speed"]'))
+	assert.ok(!sound.querySelector('[data-part="text"]'), "no transcript")
 	b.box.destroy()
+})
+
+await test("a Markdown document or a PDF, once uploaded, stands as a small page", async () => {
+	const fetched = []
+	const kept = globalThis.fetch
+	globalThis.fetch = async (url) => {
+		fetched.push(url)
+		return {ok: true, text: async () => "# Plan\nFirst steps"}
+	}
+	try {
+		const pdf = {key: "a1", id: 1, name: "deck.pdf", mime: "application/pdf", size: 9, kind: "file", page: "/api/files/1/page"}
+		const md = {key: "a2", id: 2, name: "Plan.md", mime: "text/markdown", size: 9, kind: "file", page: "/api/files/2/page"}
+		const uploading = {key: "u3", name: "Draft.md", mime: "text/markdown", size: 9, kind: "file", pending: true}
+		const b = mountVoice(linux, "a @F b @F c @F", [pdf, md, uploading])
+		const [first, second, third] = b.editor.querySelectorAll(".pbx-chip")
+		assert.ok(first.classList.contains("pbx-shot") && first.classList.contains("pbx-page"))
+		assert.ok(first.querySelector(".pbx-page-pdf"))
+		assert.equal(first.querySelector("img").src, "/api/files/1/page")
+		assert.ok(first.querySelector(".pbx-icon"), "its icon under it, in case it cannot be drawn")
+		assert.ok(second.classList.contains("pbx-page"))
+		await sleep(0)
+		assert.equal(second.querySelector(".pbx-page-text").textContent, "# Plan\nFirst steps")
+		assert.deepEqual(fetched, ["/api/files/2/page"])
+		assert.ok(third.classList.contains("pbx-tile") && !third.classList.contains("pbx-page"), "a square while it uploads")
+		b.box.destroy()
+	} finally {
+		globalThis.fetch = kept
+	}
 })
 
 await test("a mouse moves a file in the text: pressed, dragged, the text flowing around it live, let go there", () => {
@@ -1230,10 +1328,89 @@ await test("a recording stays where it records", () => {
 		document.dispatch("pointermove", {pointerId: 1, clientX: 5, clientY: 0})
 		document.dispatch("pointerup", {pointerId: 1, clientX: 5, clientY: 0})
 		assert.ok(!chip.hasAttribute("data-moving"))
-		assert.equal(plain(b.box.getContent()).voiceAt, 6)
+		assert.equal(plain(b.box.getContent()).voiceAt, 5)
 	} finally {
 		forget()
 		b.box.destroy()
+	}
+})
+
+await test("a suggestion is asked in a pause, shown at the end, followed as typed and taken with Tab", async () => {
+	const host = new FakeElement("div")
+	const asked = []
+	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: "", files: []}, onSuggest: (text) => asked.push(text)})
+	const editor = host.querySelector(".pbx-editor")
+	const ghost = host.querySelector(".pbx-ghost")
+	const shown = () => (ghost.hidden ? null : ghost.querySelector(".pbx-ghost-text")?.textContent)
+	try {
+		// An empty box, not even focused: asked after the pause.
+		box.setSuggesting(true)
+		await new Promise((done) => setTimeout(done, 520))
+		assert.deepEqual(asked, [""])
+		box.offerSuggestion("", "Shall we meet?")
+		assert.equal(shown(), "Shall we meet?")
+		// Typed as it says: the rest stays; Tab takes it.
+		box.focus()
+		const typedIn = (data) => {
+			const event = editor.dispatch("beforeinput", {inputType: "insertText", data, isComposing: false, getTargetRanges: () => []})
+			if (!event.defaultPrevented) {
+				let node = selection.focusNode
+				let offset = selection.focusOffset
+				if (node.nodeType !== 3) {
+					const fresh = new FakeText("")
+					node.insertBefore(fresh, node.childNodes[offset] ?? null)
+					node = fresh
+					offset = 0
+				}
+				node.data = node.data.slice(0, offset) + data + node.data.slice(offset)
+				selection.collapse(node, offset + data.length)
+				editor.dispatch("input", {isComposing: false})
+			}
+			document.dispatch("selectionchange")
+		}
+		typedIn("Sh")
+		assert.equal(shown(), "all we meet?")
+		const tab = editor.dispatch("keydown", {key: "Tab", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 9})
+		assert.ok(tab.defaultPrevented)
+		assert.equal(box.getContent().text, "Shall we meet?")
+		assert.equal(shown(), null)
+		// Something else typed: the words go, and are asked again after the pause.
+		box.offerSuggestion("Shall we meet?", " At noon.")
+		assert.equal(shown(), " At noon.")
+		typedIn("!")
+		assert.equal(shown(), null)
+		await new Promise((done) => setTimeout(done, 520))
+		assert.equal(asked.at(-1), "Shall we meet?!")
+		// A late answer for an older text that no longer fits is dropped; Escape puts the words away.
+		box.offerSuggestion("Shall we", " go?")
+		assert.equal(shown(), null)
+		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
+		assert.equal(shown(), " Tomorrow?")
+		const escape = editor.dispatch("keydown", {key: "Escape", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 27})
+		assert.ok(escape.defaultPrevented)
+		assert.equal(shown(), null)
+		// Off: nothing shows.
+		box.setSuggesting(false)
+		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
+		assert.equal(shown(), null)
+	} finally {
+		box.destroy()
+	}
+})
+
+await test("a box holding only spaces is asked for a suggestion as an empty one", async () => {
+	const host = new FakeElement("div")
+	const asked = []
+	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: " ", files: []}, onSuggest: (text) => asked.push(text)})
+	const ghost = host.querySelector(".pbx-ghost")
+	try {
+		box.setSuggesting(true)
+		await new Promise((done) => setTimeout(done, 520))
+		assert.deepEqual(asked, [" "])
+		box.offerSuggestion(" ", "Good morning!")
+		assert.equal(ghost.hidden ? null : ghost.querySelector(".pbx-ghost-text")?.textContent, "Good morning!")
+	} finally {
+		box.destroy()
 	}
 })
 

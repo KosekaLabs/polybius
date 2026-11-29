@@ -81,6 +81,32 @@ fn last_key(agent: Id) -> String {
     format!("agent_wake_last_{agent}")
 }
 
+/// The setting that keeps where the agent started an update of Polybius (`channel thread asker`): once Polybius is back,
+/// it is woken there to carry on (see `updated_from`, `after_restart`).
+fn updated_from_key(agent: Id) -> String {
+    format!("agent_updated_from_{agent}")
+}
+
+/// The agent started an update of Polybius in `place`, for `asker`: once Polybius is back from it, the agent is woken
+/// there, whether or not the restart cut its work short, to see that it is live and carry on with what it left for
+/// after it (an agent that ends its turn to let the update restart Polybius never waits for someone to write).
+pub async fn updated_from(state: &AppState, agent: Id, place: crate::jobs::Place, asker: Id) {
+    let kept = format!("{} {} {asker}", place.0, place.1.unwrap_or(0));
+    if let Err(problem) = crate::db::set_setting(&state.db, &updated_from_key(agent), Some(&kept)).await {
+        tracing::error!("Could not note where agent {agent} started its update: {problem:?}");
+    }
+}
+
+/// Where the agent started the update Polybius is back from, taken (so it is woken there once): its place and asker.
+async fn take_updated_from(state: &AppState, agent: Id) -> Option<(crate::jobs::Place, Id)> {
+    let key = updated_from_key(agent);
+    let kept = crate::db::setting(&state.db, &key).await.ok().flatten()?;
+    let _ = crate::db::set_setting(&state.db, &key, None).await;
+    let mut parts = kept.split(' ').map(str::parse::<Id>);
+    let (channel, thread, asker) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    Some(((channel, (thread != 0).then_some(thread)), asker))
+}
+
 /// The setting that keeps where the agent's wake-ups happen: its direct conversation and the thread there
 /// (`CHANNEL ROOT`).
 pub(crate) fn place_key(agent: Id) -> String {
@@ -209,6 +235,7 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     let at = at.get(11..16).unwrap_or(&at).to_owned();
     let pending = crate::pending::all(&state.db).await;
     let mut carried = false;
+    let mut updated_from = take_updated_from(state, agent.id).await;
     // (Where a session of its was taken back after the restart, its work goes on.)
     let kept_on = |place| {
         let seat = crate::jobs::Seat::new(place, agent.id);
@@ -216,6 +243,10 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     };
     for cut in crate::under_way::take(&state.db, agent.id, kept_on).await {
         carried = true;
+        // (Where it started the update, the work cut short is carried on: told once.)
+        if updated_from.is_some_and(|(place, _)| place == cut.place) {
+            updated_from = None;
+        }
         // (A request kept there runs again by itself, and carries the work on.)
         if pending.iter().any(|p| p.place == cut.place && p.agent == agent.id) {
             continue;
@@ -224,6 +255,14 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
         let (state, agent) = (state.clone(), agent.clone());
         let what = "to carry on after the restart";
         tokio::spawn(async move { carry_on(&state, &agent, cut.asker, cut.place, &words, what).await });
+    }
+    // Where it started the update and ended its turn for it: woken there, to see it live and carry on.
+    if let Some((place, asker)) = updated_from {
+        let words = updated_words(&at, &said);
+        let (state, agent) = (state.clone(), agent.clone());
+        let what = "to carry on after its update";
+        tokio::spawn(async move { carry_on(&state, &agent, asker, place, &words, what).await });
+        carried = true;
     }
     if carried {
         return false;
@@ -248,6 +287,16 @@ fn restart_words(at: &str, said: &str) -> String {
          so to whoever should know, and go on with your work. Say something only with your workspace tools; if \
          nothing needs anyone, send nothing and answer only the word quiet.",
         instructions = crate::work::INSTRUCTIONS
+    )
+}
+
+/// What the agent is told where it started the update Polybius is back from (`at`: when; `said`: what the restart was).
+fn updated_words(at: &str, said: &str) -> String {
+    format!(
+        "Polybius is back at {at} UTC from the update you started here ({said}). See that it is live (`version`), say so \
+         here, and carry on at once with whatever of your work here is left, where your memory, your handoff and this \
+         conversation say it stood: everything asked here, and everything you said you would do after the update. \
+         Answer only the word quiet only if nothing at all is left."
     )
 }
 
@@ -632,6 +681,23 @@ mod tests {
         crate::agents::remove(&state, ada, &aria, false).await.unwrap();
         let gone = view(State(state.clone()), me(), Path(aria.id)).await;
         assert!(matches!(gone, Err(ApiError::NotFound(_))), "{gone:?}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_started_an_update_is_woken_where_it_did_once_polybius_is_back() {
+        let (state, data, users) = crate::deploy::tests::people("wakeups-updated").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        assert_eq!(take_updated_from(&state, claude.id).await, None);
+        updated_from(&state, claude.id, (5, Some(9)), ada.id).await;
+        assert_eq!(take_updated_from(&state, claude.id).await, Some(((5, Some(9)), ada.id)));
+        assert_eq!(take_updated_from(&state, claude.id).await, None, "woken there once");
+        updated_from(&state, claude.id, (5, None), ada.id).await;
+        assert_eq!(take_updated_from(&state, claude.id).await, Some(((5, None), ada.id)));
+        let words = updated_words("10:11", "updated to dev · abc1234 by Ada");
+        assert!(words.starts_with("Polybius is back at 10:11 UTC from the update you started here"), "{words}");
+        assert!(words.contains("carry on at once"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

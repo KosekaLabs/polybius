@@ -909,6 +909,7 @@ mod tests {
         let invite = crate::auth::create_invite(state, None).await.unwrap();
         let mut form: SignUp = serde_json::from_value(json!({
             "invite": invite.token, "username": username, "display_name": username,
+            "commit_name": username, "commit_email": format!("{username}@example.com"),
         }))
         .unwrap();
         device::passkey_for(state, &mut form, device).await;

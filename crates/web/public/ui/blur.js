@@ -1,5 +1,6 @@
-// Blur gradients: a backdrop blur that grows from nothing to the glass's full blur, wherever content passes under
-// something, and the small blurred bands at the edges of a scroller. Elements ask for them with data attributes:
+// Blur gradients: one method for every blur that grows from nothing to the glass's full blur, wherever content passes
+// under something (a header, a message box, a pane's bar, a menu's header, a card's foot), and for the small blurred
+// bands at the edges of a scroller. Elements ask for them with data attributes:
 //
 //   data-blur="to top|to bottom|to left|to right"   the element becomes a field whose blur grows in that direction
 //   data-scroll-edges                                the scroller's content fades at its top and bottom, under two bands
@@ -8,13 +9,22 @@
 //                                                    a menu's text, which never stops at a hard edge as it scrolls
 //   data-size-var="--name"                           the element's height, in px, kept in --name on its parent
 //
+// The method, the same everywhere: a
+// field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows from nothing, along its curve
+// (`--blur-curve` and `--blur-gain`, themes.css: as half the square of the distance), to the
+// full blur (`--blur-radius`) and the tint comes in with it, then, past the ramp, full blur and full tint to the field's
+// far edge: what a bar floats over is always fully blurred, whatever its size, and the ramp says only how far before
+// the bar the blur begins. A field without a ramp of its own is all ramp. Only the ramp's length differs from place to
+// place: the cap, the tint, the slope's shape and the steps are the same.
+//
 // A backdrop filter blurs its whole element evenly, so a blur that varies is a stack of layers, each masked to fade in
 // over its own stretch: blurs laid over one another add up as the square root of the sum of their squares, so each
 // layer's radius brings the total to what the slope asks for where that layer turns opaque, and never past the cap. The
 // layers are siblings in the field, which itself carries no mask, filter or opacity: a backdrop filter only sees what
 // lies behind its nearest ancestor that has one. Every colour is a theme token, so a change of theme needs no repaint.
 //
-// The classes put on the layers (fog-field, fog-layer, fog-tint, fog-band, fog-fade) are styled in styles.css.
+// The classes put on the layers (fog-field, fog-layer, fog-tint, fog-band, fog-fade) are styled in styles.css. The
+// browser test (tests/e2e/app.test.mjs, "every blur gradient…") measures the fields in the app against this method.
 
 const DIRECTIONS = new Set(["to top", "to bottom", "to left", "to right"])
 
@@ -53,21 +63,37 @@ function token(style, name, fallback) {
 	return Number.isFinite(value) ? value : fallback
 }
 
-// The layers that follow a slope (px of blur per px of distance) in increments of `step`, up to `cap`, over `reach` px:
-// each layer's radius and the stretch over which it turns from transparent to opaque.
-function layersFor(reach, slope, step, cap) {
+// The layers of a ramp `ramp` px long, in a field `reach` px long, whose blur grows from nothing to `cap` as the
+// distance's power `curve` (1: evenly; 2: as its square, slowly at first, so that the eye sees it come in evenly, as it
+// notices the first pixel of blur far more than the last): each layer's radius and the stretch over which it turns from
+// transparent to opaque. Evenly, the blur goes up in steps of `step`; on a curve, in steps that double from `step`, so
+// that its first steps are too small to see. Past the ramp, the blur stays full.
+function layersFor(reach, ramp, curve, step, cap) {
 	const layers = []
-	if (!(reach > 0) || !(slope > 0) || !(step > 0) || !(cap > 0)) return layers
+	if (!(reach > 0) || !(ramp > 0) || !(step > 0) || !(cap > 0) || !(curve >= 1)) return layers
+	const at = (blur) => ramp * Math.pow(blur / cap, 1 / curve)
 	let reached = 0
+	let next = step
 	while (reached < cap) {
-		const from = reached / slope
+		const from = at(reached)
 		// (A hair's tolerance: the steps' sums are not exact in floating point.)
-		if (from >= reach - 0.01) break
-		const target = Math.min(reached + step, cap)
-		layers.push({radius: Math.sqrt(target * target - reached * reached), from, to: target / slope})
+		if (from >= reach - 0.01 || cap - reached < 0.001) break
+		const target = Math.min(next, cap)
+		layers.push({radius: Math.sqrt(target * target - reached * reached), from, to: at(target)})
 		reached = target
+		next = curve > 1 ? target * 2 : target + step
 	}
 	return layers
+}
+
+// A field's ramp: `--blur-ramp` where it has one (a registered length, so read in px), within the field; else the
+// whole field. The blur grows along it as `--blur-gain` times the distance's power `curve` (½ the square: the blur at
+// a distance d, in ramps, is ½ d² of the full one), so it is full a little past `--blur-ramp`: where that reaches 1.
+function rampOf(style, reach, curve) {
+	const ramp = token(style, "--blur-ramp", 0)
+	const gain = token(style, "--blur-gain", 1)
+	const stretched = (ramp > 0 ? ramp : reach) * (gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(curve, 1)) : 1)
+	return Math.min(stretched, reach)
 }
 
 function setMask(element, gradient) {
@@ -80,13 +106,13 @@ function setBackdrop(element, filter) {
 	element.style.setProperty("backdrop-filter", filter)
 }
 
-// A field of stacked blur layers and a tint, growing in `direction`. `tight` picks the steep slope of the scroll bands
-// over the gentle one of the edge blurs.
+// A field of stacked blur layers and a tint, growing in `direction` over its ramp (`--blur-ramp`, else the whole field).
 class Ramp {
-	constructor(field, direction, tight) {
+	constructor(field, direction) {
 		this.field = field
 		this.direction = direction
-		this.tight = tight
+		// The field's edge the blur grows from: where its layers start.
+		this.nearSide = {"to top": "bottom", "to bottom": "top", "to left": "right", "to right": "left"}[direction] || "bottom"
 		this.layers = []
 		this.tint = document.createElement("div")
 		this.tint.className = "fog-layer fog-tint"
@@ -101,9 +127,10 @@ class Ramp {
 		this.reach = reach
 		const style = getComputedStyle(this.field)
 		const cap = token(style, "--blur-radius", 8)
-		const slope = this.tight ? token(style, "--blur-slope-tight", 0.2) : token(style, "--blur-slope", 0.06)
-		const step = this.tight ? token(style, "--blur-step-fine", 0.6) : token(style, "--blur-step", 1.6)
-		const plan = layersFor(reach, slope, step, cap)
+		const curve = token(style, "--blur-curve", 1)
+		const ramp = rampOf(style, reach, curve)
+		const step = curve > 1 ? token(style, "--blur-first", 0.25) : token(style, "--blur-step", 1.6)
+		const plan = layersFor(reach, ramp, curve, step, cap)
 
 		while (this.layers.length < plan.length) {
 			const layer = document.createElement("div")
@@ -119,13 +146,17 @@ class Ramp {
 				return
 			}
 			layer.style.display = ""
+			// A layer starts where it begins to show, `from` past the near edge, rather than at the edge under a mask
+			// still clear there: a backdrop filter is drawn over its whole box, at every frame of a scroll, so a box
+			// cut to where it shows spares the browser most of the work (the last, widest blur covers least).
+			layer.style.setProperty(this.nearSide, `${part.from.toFixed(2)}px`)
 			setBackdrop(layer, `blur(${part.radius.toFixed(3)}px)`)
-			setMask(layer, `linear-gradient(${this.direction}, transparent ${part.from.toFixed(2)}px, #000 ${part.to.toFixed(2)}px)`)
+			setMask(layer, `linear-gradient(${this.direction}, transparent 0px, #000 ${(part.to - part.from).toFixed(2)}px)`)
 		})
 
-		// The tint comes in along the same slope: full where the blur would reach its cap.
+		// The tint comes in along the same slope: full where the blur reaches its cap, at the ramp's end.
 		this.tint.style.display = reach > 0 ? "" : "none"
-		setMask(this.tint, `linear-gradient(${this.direction}, transparent 0px, #000 ${(cap / slope).toFixed(2)}px)`)
+		setMask(this.tint, `linear-gradient(${this.direction}, transparent 0px, #000 ${ramp.toFixed(2)}px)`)
 	}
 }
 
@@ -134,7 +165,7 @@ function edgeBlur(element, direction) {
 	if (!DIRECTIONS.has(direction)) direction = "to top"
 	if (getComputedStyle(element).position === "static") element.style.position = "absolute"
 	element.classList.add("fog-field")
-	const ramp = new Ramp(element, direction, false)
+	const ramp = new Ramp(element, direction)
 	const vertical = direction === "to top" || direction === "to bottom"
 	const repaint = () => ramp.paint(vertical ? element.clientHeight : element.clientWidth)
 	const unwatch = watchSize(element, repaint)
@@ -186,7 +217,7 @@ function scrollEdges(scroller) {
 		element.className = "fog-field fog-band"
 		element.setAttribute("aria-hidden", "true")
 		parent.append(element)
-		return {element, ramp: new Ramp(element, direction, true)}
+		return {element, ramp: new Ramp(element, direction)}
 	}
 	const top = band("to top")
 	const bottom = band("to bottom")
@@ -224,16 +255,31 @@ function scrollEdges(scroller) {
 	}
 }
 
-// data-size-var: the height as laid out, in whole px, on the parent, as soon as it changes.
+// data-size-var: the height as laid out, in whole px, on the parent (or on the closest ancestor `data-size-var-on`
+// names, if it is in one, for what is shared above the parent: the stage's blurs, under its header and over its message
+// box), as soon as it changes. Shared above the parent, only the view that shows writes it: one kept in the page under
+// another (in a `view-layer` away) writes nothing, and writes again as soon as it shows.
 function sizeVar(element, name) {
 	if (!name || !name.startsWith("--")) return () => {}
+	const on = element.getAttribute("data-size-var-on")
+	const host = (on && element.parentElement?.closest(on)) || element.parentElement
+	const shared = host && host !== element.parentElement
 	const write = () => {
-		const parent = element.parentElement
-		if (parent) parent.style.setProperty(name, `${element.offsetHeight}px`)
+		if (!host || (shared && element.closest(".view-layer.away"))) return
+		host.style.setProperty(name, `${element.offsetHeight}px`)
 	}
 	const unwatch = watchSize(element, write)
+	let layers = null
+	if (shared) {
+		layers = new MutationObserver(write)
+		for (let layer = element.closest(".view-layer"); layer && host.contains(layer); layer = layer.parentElement?.closest(".view-layer"))
+			layers.observe(layer, {attributes: true, attributeFilter: ["class"]})
+	}
 	write()
-	return unwatch
+	return () => {
+		unwatch()
+		layers?.disconnect()
+	}
 }
 
 // Sets an element up for the first of its marks that applies, once.

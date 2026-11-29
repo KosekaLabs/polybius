@@ -63,6 +63,24 @@ pub async fn edit(
     Json(form): Json<EditParty>,
 ) -> ApiResult<Json<User>> {
     to_completion(async move {
+        // (A head changes a person's handle here; an agent's, with `agents::rename`.)
+        if let Some(raw) = form.username.as_deref() {
+            crate::access::require_role(&me, Act::RenameParty)?;
+            let person =
+                user_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
+            if person.is_agent || person.removed {
+                return Err(ApiError::BadRequest(
+                    "Only a person's handle is changed here: an agent's, in its settings.".into(),
+                ));
+            }
+            let username = crate::auth::clean_username(raw)?;
+            {
+                let _gate = state.writes.lock().await;
+                profile::rename(&state, &person, &username).await?;
+            }
+            tracing::info!("{} renamed @{} @{username}", me.username, person.username);
+            return Ok(Json(profile::updated(&state, id).await?));
+        }
         let agent = agent_to_change(&state, &me, id).await?;
         let name = form.display_name.as_deref().map(profile::clean_display_name).transpose()?;
         let bio = form.bio.as_deref().map(profile::clean_bio).transpose()?;
@@ -75,7 +93,7 @@ pub async fn edit(
             let change = crate::accounts::Change { display_name: Some(&name), ..Default::default() };
             crate::accounts::change(&state.accounts, id, change).await?;
             // The agent configured keeps it across restarts, and is told it in its instructions.
-            if crate::agents::configured().is_some_and(|a| a.username == agent.username) {
+            if crate::agents::configured().is_some() && crate::agents::first_id(&state.db).await == Some(agent.id) {
                 crate::db::set_setting(&state.db, crate::agents::NAME_SETTING, Some(&name)).await?;
             }
         }
@@ -214,6 +232,29 @@ mod tests {
         assert_eq!(names(ada.id), ["design"]);
         assert!(names(cy.id).is_empty());
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_head_changes_a_person_s_handle_and_the_old_one_stays_theirs_a_while() {
+        let (state, data, users) = crate::deploy::tests::people("person-handle").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let s = || State(state.clone());
+        let handle = |h: &str| Json(EditParty { username: Some(h.into()), ..EditParty::default() });
+        // A member may not; an agent's handle changes in its own settings; a handle someone has is taken.
+        let by_bo = edit(s(), as_now(&state, bo).await, Path(ada.id), handle("queen")).await;
+        assert!(matches!(by_bo, Err(ApiError::Forbidden(_))));
+        let agent = edit(s(), as_now(&state, ada).await, Path(claude.id), handle("iris")).await;
+        assert!(matches!(agent, Err(ApiError::BadRequest(_))));
+        let taken = edit(s(), as_now(&state, ada).await, Path(bo.id), handle("cy")).await;
+        assert!(matches!(taken, Err(ApiError::Conflict(_))));
+        let Json(bob) = edit(s(), as_now(&state, ada).await, Path(bo.id), handle(" Bob ")).await.unwrap();
+        assert_eq!((bob.id, bob.username.as_str()), (bo.id, "bob"));
+        // @bo stays his a while: no one else takes it, and a mention with it still reaches him.
+        assert!(crate::accounts::username_taken(&state.accounts, "bo", Some(ada.id)).await.unwrap());
+        assert!(!crate::accounts::username_taken(&state.accounts, "bo", Some(bo.id)).await.unwrap());
+        assert_eq!(crate::mentions::keep(&state, "@bo?").await, format!("<@{}>?", bo.id));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

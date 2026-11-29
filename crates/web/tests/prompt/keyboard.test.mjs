@@ -316,6 +316,7 @@ function phone() {
 	const timers = []
 	const buzzes = []
 	const listeners = new Map()
+	const observers = []
 	const window = {
 		innerHeight: 800,
 		addEventListener: (type, handler) => listeners.set(type, [...(listeners.get(type) || []), handler]),
@@ -346,6 +347,13 @@ function phone() {
 				this.type = type
 			}
 		},
+		// (The page's root watched for its classes: `observed()` tells the watchers they changed.)
+		MutationObserver: class {
+			constructor(callback) {
+				observers.push(callback)
+			}
+			observe() {}
+		},
 		URL,
 		Promise,
 		Event: class {
@@ -368,7 +376,8 @@ function phone() {
 	const ContextDate = vm.runInContext("Date", context)
 	const realNow = ContextDate.now
 	const clock = {at: (ms) => (ContextDate.now = ms === null ? realNow : () => ms)}
-	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, context}
+	const observed = () => observers.forEach((callback) => callback([]))
+	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, observed, context}
 }
 
 // A message box as the keyboard sees it: its text and caret.
@@ -408,7 +417,7 @@ function box() {
 	return {hooks, state, editor}
 }
 
-const {keyboard, window: page, flush, timers, buzzes, clock, context: island} = phone()
+const {keyboard, window: page, flush, timers, buzzes, clock, observed, context: island} = phone()
 const {hooks, state, editor} = box()
 fakeDocument.activeElement = editor
 keyboard.show(hooks)
@@ -1067,27 +1076,41 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 		fakeDocument.elementFromPoint = () => key
 		assert.deepEqual(fingerDown(conversation, 4, 600), [true, true, true], "beside")
 		assert.deepEqual(fingerDown(conversation, 200, 796), [true, true, true], "under")
-		// Above its top, the page is the page's.
-		assert.deepEqual(fingerDown(conversation, 200, 470), [false, false, false], "above")
-		// The sidebar over the keyboard: its settings' button takes the tap wherever it lies, on the band or the keys.
+		// Above its top, the page is the page's (its press takes no focus from the box: its `mousedown` is refused, so
+		// the keyboard stays; its click is the page's).
+		assert.deepEqual(fingerDown(conversation, 200, 470), [false, true, false], "above")
+		// The sidebar over the keyboard: its settings' button takes the tap wherever it lies, on the band or the keys
+		// (its press takes no focus from the box: the browser's `mousedown` is refused, its click is not).
 		fakeDocument.elementFromPoint = () => settings
 		for (const [x, y] of [[40, 760], [4, 600], [200, 796], [200, 500]]) {
-			assert.deepEqual(fingerDown(settings, x, y), [false, false, false], `the settings at ${x},${y}`)
+			assert.deepEqual(fingerDown(settings, x, y), [false, true, false], `the settings at ${x},${y}`)
 			fakeDocument.dispatch("pointerdown", {target: settings, clientX: x, clientY: y})
 			fakeDocument.dispatch("pointerup", {target: settings, clientX: x, clientY: y})
 		}
 		assert.equal(blurred.length, 0, "a button tapped is the button's: the keyboard is not put away for it")
+		// Nor is it for a tap on what is no control (a message's text): only its bar puts it away.
+		fakeDocument.elementFromPoint = () => conversation
+		fakeDocument.dispatch("pointerdown", {target: conversation, clientX: 200, clientY: 300})
+		fakeDocument.dispatch("pointerup", {target: conversation, clientX: 200, clientY: 300})
+		assert.equal(blurred.length, 0, "a tap on a message's text leaves the keyboard up")
 		// A dialog or a menu over the keyboard: the same.
 		const dialog = new FakeElement("div")
 		fakeDocument.body.append(dialog)
 		fakeDocument.elementFromPoint = () => dialog
-		assert.deepEqual(fingerDown(dialog, 200, 700), [false, false, false], "a dialog")
+		assert.deepEqual(fingerDown(dialog, 200, 700), [false, true, false], "a dialog")
+		// Another message box (the thread's, beside the conversation's) keeps its press: it takes the keyboard over.
+		const otherBox = new FakeElement("div")
+		otherBox.className = "pbx-editor"
+		otherBox.setAttribute?.("contenteditable", "true")
+		fakeDocument.body.append(otherBox)
+		fakeDocument.elementFromPoint = () => otherBox
+		assert.deepEqual(fingerDown(otherBox, 200, 300), [false, false, false], "another message box")
 		// While the keyboard is dragged down, or slides away, the same holds; and once it is gone, nothing is refused.
 		fakeDocument.elementFromPoint = () => settings
 		const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
 		panel.dispatch("pointerdown", {target: bar, pointerId: 90, clientX: 100, clientY: 500})
 		panel.dispatch("pointermove", {target: panel, pointerId: 90, clientX: 100, clientY: 540})
-		assert.deepEqual(fingerDown(settings, 40, 760), [false, false, false], "while dragged")
+		assert.deepEqual(fingerDown(settings, 40, 760), [false, true, false], "while dragged")
 		panel.dispatch("pointerup", {target: panel, pointerId: 90, clientX: 100, clientY: 540})
 		flush()
 	} finally {
@@ -1174,15 +1197,22 @@ test("a page's field of text types with it: no capital by itself where it starts
 	tap("Delete")
 })
 
-test("a terminal's field keeps the system's keyboard; a dialog's field raises the keyboard over the dialogs", () => {
+test("a terminal's field types with Polybius's keyboard, sending what each key sends; a dialog's field raises the keyboard over the dialogs", () => {
 	const terminal = new FakeElement("div")
 	terminal.className = "xterm"
 	const {input: helper} = field()
 	terminal.append(helper)
+	const sent = []
+	helper.polybiusType = (data) => sent.push(data)
 	helper.focus()
 	flush()
-	assert.equal(helper.getAttribute("inputmode"), null, "the terminal reads its own keys")
+	assert.equal(helper.getAttribute("inputmode"), "none", "never the system's keyboard")
 	assert.ok(!panel.hasAttribute("data-raised"))
+	tap("l")
+	tap("Delete")
+	assert.deepEqual(sent, ["l", "\x7f"], "the terminal gets the keys, the shell keeps the text")
+	assert.equal(helper.value, "")
+	fakeDocument.dispatch("focusout", {target: helper})
 	const frame = new FakeElement("div")
 	frame.className = "dialog-frame"
 	const {input} = field()
@@ -1270,6 +1300,34 @@ test("a note's field suggests words over the keyboard, outside the field; a fiel
 	keyboard.show(hooks)
 	flush()
 	vm.runInContext("suggester = null", island)
+})
+
+test("a keyboard plugged in types as on a computer, until the system's keyboard comes up again", () => {
+	const html = fakeDocument.documentElement
+	assert.equal(keyboard.wanted(), true)
+	// A word being composed, or a key the page cannot name, tells nothing; nor does a key the system's keyboard sends.
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "Process", keyCode: 229})
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "a", isComposing: true})
+	html.classList.add("system-keyboard")
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "a"})
+	html.classList.remove("system-keyboard")
+	assert.equal(html.classList.contains("hard-keys"), false)
+	// A key with no keyboard on screen (this one sends none): one is plugged in, and this keyboard goes.
+	fakeDocument.dispatch("keydown", {isTrusted: true, key: "a"})
+	flush()
+	for (const timer of timers.splice(0)) timer()
+	assert.equal(html.classList.contains("hard-keys"), true)
+	assert.equal(keyboard.wanted(), false)
+	assert.equal(panel.hidden, true)
+	// Unplugged, a tap brings the system's keyboard up: this one is wanted again, and shows at the box's focus.
+	html.classList.add("system-keyboard")
+	observed()
+	assert.equal(html.classList.contains("hard-keys"), false)
+	assert.equal(keyboard.wanted(), true)
+	html.classList.remove("system-keyboard")
+	keyboard.show(hooks)
+	flush()
+	assert.equal(panel.hidden, false)
 })
 
 test("it goes when the box loses the focus, and gives the app its room back", () => {

@@ -3,11 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 pub mod access;
+pub mod handles;
 pub mod marks;
 pub mod memory;
 pub mod mirror;
 pub mod monitor;
 pub mod place;
+pub mod titles;
 pub mod words;
 
 pub use access::{Powers, Role};
@@ -51,14 +53,14 @@ impl Theme {
         }
     }
 
-    /// Its name, as people read it.
+    /// Its name, as people read it (Sage reads Moss, and Tide Lagoon: renamed, their ids kept).
     pub fn name(self) -> &'static str {
         match self {
             Theme::Mono => "Mono",
             Theme::Clay => "Clay",
             Theme::Honey => "Honey",
-            Theme::Sage => "Sage",
-            Theme::Tide => "Tide",
+            Theme::Sage => "Moss",
+            Theme::Tide => "Lagoon",
             Theme::Heather => "Heather",
             Theme::Rose => "Rose",
         }
@@ -171,11 +173,10 @@ pub struct WorkspaceEntry {
     pub unread: bool,
 }
 
-/// What `POST /api/workspaces` takes (an admin): a new workspace's slug (fixed: lowercase letters, digits and hyphens)
-/// and its name. Whoever makes it is its first head.
+/// What `POST /api/workspaces` takes (an admin): a new workspace's name (its slug, in its address, follows it). Whoever
+/// makes it is its first head.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewWorkspace {
-    pub slug: String,
     pub name: String,
 }
 
@@ -194,17 +195,6 @@ pub struct InviteInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcceptInvite {
     pub invite: String,
-}
-
-/// A workspace's slug as it is kept, or why it cannot be one: 2 to 32 lowercase letters, digits and hyphens, a letter or
-/// a digit at each end.
-pub fn clean_workspace_slug(raw: &str) -> Result<String, &'static str> {
-    let slug = raw.trim().to_lowercase();
-    let fits = (2..=32).contains(&slug.len())
-        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !slug.starts_with('-')
-        && !slug.ends_with('-');
-    if fits { Ok(slug) } else { Err("A workspace's short name is 2 to 32 lowercase letters, digits and hyphens.") }
 }
 
 /// Whether a party is here, by one rule for people and agents alike. A party is connected while a Polybius page of theirs
@@ -275,6 +265,11 @@ pub struct SentFrom {
 
 /// The header a page names its device in (its browser's id for it, see the server's `devices`), on every request.
 pub const DEVICE_HEADER: &str = "x-polybius-device";
+
+/// A message's sending key, made by the page that sends it (`POST /api/channels/{id}/messages`): sent again with the
+/// same key (its answer lost, say), the message is not posted twice; the server answers the one it posted. Up to 64
+/// letters, digits, `-` and `_`.
+pub const SEND_KEY_HEADER: &str = "x-polybius-send-key";
 
 /// A device a person is on, as their status tells it: its kind and its name (empty for a page that named none).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -421,6 +416,7 @@ pub enum ToolUse {
     Delegating,
     Planning,
     Remembering,
+    Memorizing,
     Writing,
     Rolling,
     Building,
@@ -442,6 +438,7 @@ impl ToolUse {
             ToolUse::Delegating => "delegating",
             ToolUse::Planning => "planning",
             ToolUse::Remembering => "remembering",
+            ToolUse::Memorizing => "memorizing",
             ToolUse::Writing => "writing",
             ToolUse::Rolling => "rolling",
             ToolUse::Building => "building",
@@ -489,6 +486,9 @@ pub struct PartyStatus {
     /// run): shown available, its own quiet mark, rather than as gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready: bool,
+    /// Offline here, but connected in another workspace of the server: shown elsewhere, never what they do there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.
@@ -529,9 +529,15 @@ pub struct Draft {
     /// Whether its writer is recording a voice message there.
     #[serde(default)]
     pub recording: bool,
+    /// The recording under way, as the writer's other devices show it (its time, what is heard of it so far).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_shown: Option<RecordingShown>,
     /// When it began: several drafts in a place show in that order.
     pub started_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Its revision on the server: each change it takes makes a new, higher one (see `DraftUpdate::base`).
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// A draft as its writer's client sends it over the live connection, as it changes (a few times a second at most):
@@ -548,6 +554,33 @@ pub struct DraftUpdate {
     pub attachments: Vec<Id>,
     #[serde(default)]
     pub recording: bool,
+    /// The recording under way, for the writer's other devices to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_shown: Option<RecordingShown>,
+    /// The revision of the server's copy this change was made on, as the page last heard it (`Draft::revision`): a page
+    /// that was away while another of its writer's pages wrote, and sends what it held then, is refused and told the
+    /// draft as it is (`Event::DraftStale`). None: a draft begun on this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<u64>,
+    /// The page that writes (a name it draws as it loads): its own changes in a row are never stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+}
+
+/// A voice message being recorded on one of its writer's devices, as their other devices show it in the same message
+/// box: its time (from `from`, the moment it would have begun had it never paused, on the recording device's clock;
+/// `held_ms` its length while it is paused) and what is heard of it so far (`/api/voice/live/{live}`, which only its
+/// writer reads).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingShown {
+    pub from: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_ms: Option<i64>,
+    #[serde(default)]
+    pub live: String,
+    /// The page that records (`DraftUpdate::page`): never shown as recording elsewhere on that page itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 /// What wraps a `DraftUpdate` on the live connection.
@@ -571,6 +604,19 @@ pub struct EditProfile {
     /// each device (`clean_language`).
     #[serde(default)]
     pub language: Option<String>,
+    /// The clock one reads times on, on every device one uses: `24`, `12`, or empty for the language's own
+    /// (`clean_clock`).
+    #[serde(default)]
+    pub clock: Option<String>,
+}
+
+/// A clock as it is kept: `24` or `12`, or empty for the language's own; anything else is refused.
+pub fn clean_clock(raw: &str) -> Result<String, &'static str> {
+    match raw.trim() {
+        "" => Ok(String::new()),
+        code @ ("24" | "12") => Ok(code.to_owned()),
+        _ => Err("A clock is 24 or 12 hours."),
+    }
 }
 
 /// A language's code as it is kept (`fr`, `pt-BR`), or what is wrong with it: a language tag of letters, digits and
@@ -603,6 +649,9 @@ pub struct EditParty {
     pub display_name: Option<String>,
     #[serde(default)]
     pub bio: Option<String>,
+    /// A person's handle (a head only; an agent's changes with `RenameAgent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 /// An agent's scheduled wake-ups (`GET` and `PUT /api/agents/{id}/wake-ups`, the heads only): whether it wakes up on
@@ -910,6 +959,57 @@ pub struct TimeConnected {
     pub desktop: u64,
 }
 
+/// A call in a conversation (a direct one, or a channel), as its members see it: who started it, who is in it (each
+/// of their devices apart, a leg: one page's live connection) and who is rung and has not answered yet. Its sound and
+/// pictures go straight between the pages in it (WebRTC, every page to every other); the server only carries what they
+/// say to find each other (`CallAction::Relay`). A call ends when no one is left in it, or in a direct conversation,
+/// when one of its two people leaves, or the one called declines or does not answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    pub channel_id: Id,
+    pub started_by: Id,
+    pub started_at: Timestamp,
+    pub legs: Vec<CallLeg>,
+    /// Who is rung: the conversation's people (never an agent) not in it, until they answer, decline, or a while
+    /// passes.
+    pub ringing: Vec<Id>,
+}
+
+/// One device in a call: its leg (its page's live connection, unique while the server runs), whose it is, and
+/// whether its sound and its camera are on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallLeg {
+    pub leg: u64,
+    pub user_id: Id,
+    pub audio: bool,
+    pub video: bool,
+}
+
+/// What a page does about a call, over its live connection (`{"call": {"do": "start", "channel_id": 4, "video":
+/// false}}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallSignal {
+    pub call: CallAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum CallAction {
+    /// Calls the conversation's people (or joins its call, if one is under way), with sound, and the camera on or not.
+    Start { channel_id: Id, video: bool },
+    /// Joins the conversation's call under way (answering it).
+    Join { channel_id: Id, video: bool },
+    /// Leaves the call (hangs up).
+    Leave { channel_id: Id },
+    /// Declines a call one is rung for, on all of one's devices.
+    Decline { channel_id: Id },
+    /// Turns one's sound or camera on or off.
+    Media { channel_id: Id, audio: bool, video: bool },
+    /// Passes what a page says to another leg of the call (a WebRTC offer, answer or candidate), as it is.
+    Relay { channel_id: Id, to: u64, data: String },
+}
+
 /// What a client says over its live connection when the conversation its page shows changes (`{"viewing": 12}`, or
 /// `{"viewing": null}` for none), so time connected is kept per conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -947,18 +1047,25 @@ pub struct Space {
     /// for Polybius's own.
     #[serde(default)]
     pub icon: Option<i64>,
-    /// The branch a new repository starts on (a head sets it; `main` until then). Each repository's main branch is
+    /// The branch a new repository starts on (a head sets it; `dev` until then). Each repository's main branch is
     /// where its own `HEAD` points: an imported project keeps its own.
-    #[serde(default = "main_branch")]
+    #[serde(default = "dev_branch")]
     pub default_branch: String,
     /// Whether the agent reads only the channels of the person asking (the heads' requests read all): only their
     /// repositories are given to it, listed and read. Off, it reads every channel, whoever asks.
     #[serde(default)]
     pub agent_reads_own_channels: bool,
+    /// Whether the server has an archive (an admin chose its folder): the Repo pane then offers to archive files and
+    /// folders.
+    #[serde(default)]
+    pub archive: bool,
+    /// Whether a head turned on the suggestions in the message box (each person may still turn them off for themselves).
+    #[serde(default)]
+    pub suggestions: bool,
 }
 
-fn main_branch() -> String {
-    "main".to_owned()
+fn dev_branch() -> String {
+    "dev".to_owned()
 }
 
 /// What `PATCH /api/space` takes: a head renames the space, sets the branch new repositories start on, or what the
@@ -970,6 +1077,16 @@ pub struct EditSpace {
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_reads_own_channels: Option<bool>,
+}
+
+/// The workspace's instructions for agents (`AGENTS.md`), as its heads edit them in its settings (`GET` and `PUT
+/// /api/space/instructions`): the text (empty: no file), and, when saved, the text the editing began from (`base`), so
+/// a change made meanwhile (an agent's proposal approved) is merged with it rather than lost.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instructions {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// A passkey ceremony begun (`POST /api/passkeys/.../start`): its id, to give back with the answer, and the options for
@@ -1025,17 +1142,17 @@ pub struct RecoveryInfo {
 }
 
 /// What `POST /api/users` takes to create an account with an invite: the account, and how the commits made for the
-/// person are made (see `CommitSettings`), with the language of their interface if they chose one. What is not said
-/// takes its default.
+/// person are made (see `CommitSettings`: the name and the address they carry are required), with the language of
+/// their interface if they chose one. What else is not said takes its default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignUp {
     pub invite: String,
     pub username: String,
     pub display_name: String,
-    /// The name on the commits made for the person (empty: the name shown, as `CommitSettings::suggested_name`).
+    /// The name on the commits made for the person (required: an empty one is refused).
     #[serde(default)]
     pub commit_name: String,
-    /// The address on them (empty: the one Polybius gives them, as `CommitSettings::suggested_email`).
+    /// The address on them (required, though it need not receive mail: an empty one is refused).
     #[serde(default)]
     pub commit_email: String,
     /// Whether Polybius signs them (on unless said).
@@ -1077,6 +1194,10 @@ pub struct CommitSettings {
     /// Whether the agents commit in their name for them; off, the agents commit in their own names for them, signed
     /// with the agent's key, and say who asked (`Asked-by`).
     pub agents_commit: bool,
+    /// Whether the agents may write messages in their name when they ask (in channels and direct conversations, shown
+    /// as written through the agent, `Via`); off, an agent writes only as itself.
+    #[serde(default = "yes")]
+    pub agents_write: bool,
     /// Their public signing key (`ssh-ed25519 …`), to add to GitHub as a signing key; none until signing is on.
     pub public_key: Option<String>,
     /// The keys they signed with before, newest first.
@@ -1106,6 +1227,8 @@ pub struct EditCommits {
     pub sign: Option<bool>,
     #[serde(default)]
     pub agents_commit: Option<bool>,
+    #[serde(default)]
+    pub agents_write: Option<bool>,
 }
 
 /// A name on commits as it is kept (trimmed), or what is wrong with it: 1 to 64 characters, at least one a letter or a
@@ -1161,8 +1284,8 @@ pub enum ChannelKind {
 pub struct Channel {
     pub id: Id,
     pub kind: ChannelKind,
-    /// The channel's slug: its fixed name (`#name` for the agent), made once from its first display name and never
-    /// changed; empty for a direct conversation.
+    /// The channel's slug (`#name` for the agent, `[[#name/path]]` in a link to its documents), made from its display
+    /// name and following it as it is renamed; empty for a direct conversation.
     pub name: String,
     /// The name people see, which those who manage the channel change freely (`channel_display_name` says what it may
     /// hold); empty for a direct conversation.
@@ -1192,6 +1315,36 @@ pub struct Channel {
     /// one sees it listed, until a head brings it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
+    /// How its repository's versions are written and cut (see `Versioning`).
+    #[serde(default)]
+    pub versioning: Versioning,
+}
+
+/// How a channel's repository is versioned, chosen as the channel is made and changed by those who run it: Polybius
+/// cuts its releases by its rules (its agents' `release` tool).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Versioning {
+    /// Phased Versioning (`vN-phase.i`): version branches `v1`, `v2`… cut from `dev`, phases and revisions tagged on them.
+    #[default]
+    Phased,
+    /// Semantic Versioning (`vX.Y.Z`), tagged on the main branch.
+    Semantic,
+}
+
+impl Versioning {
+    /// As kept in the database.
+    pub fn id(self) -> &'static str {
+        match self {
+            Versioning::Phased => "phased",
+            Versioning::Semantic => "semantic",
+        }
+    }
+
+    /// From the database (anything else: the default).
+    pub fn from_id(id: &str) -> Self {
+        if id == "semantic" { Versioning::Semantic } else { Versioning::Phased }
+    }
 }
 
 impl Channel {
@@ -1204,10 +1357,17 @@ impl Channel {
 /// The longest display name of a channel, in characters.
 pub const MAX_CHANNEL_NAME: usize = 64;
 
-/// A channel's display name as it is kept, or what is wrong with it, in words: trimmed at both ends, 1 to 64
+/// A name as it is kept (a channel's, a workspace's): its spaces, tabs and line breaks taken off at both ends, and each
+/// run of them inside made one space (`  Web   site ` is `Web site`).
+pub fn tidy_name(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A channel's display name as it is kept, or what is wrong with it, in words: tidied (`tidy_name`), 1 to 64
 /// characters, only letters and digits (of any script), spaces, `-`, `_` and `.`, and a letter or a digit at each end.
 pub fn channel_display_name(raw: &str) -> Result<String, &'static str> {
-    let name = raw.trim();
+    let name = tidy_name(raw);
+    let name = name.as_str();
     if name.is_empty() {
         return Err("A channel needs a name.");
     }
@@ -1234,15 +1394,20 @@ pub struct NewChannel {
     pub icon: Option<String>,
     #[serde(default)]
     pub members: Vec<Id>,
+    /// How its repository is versioned (Phased Versioning unless chosen).
+    #[serde(default)]
+    pub versioning: Versioning,
 }
 
 /// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it; an icon chosen
-/// takes the place of the picture). The slug never changes.
+/// takes the place of the picture). The slug follows the display name.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditChannel {
     pub display_name: Option<String>,
     pub topic: Option<String>,
     pub icon: Option<String>,
+    #[serde(default)]
+    pub versioning: Option<Versioning>,
 }
 
 /// What `POST /api/channels/{id}/members` takes: someone invited into the channel.
@@ -1361,16 +1526,36 @@ pub struct Message {
     /// The device it was sent from (see `SentFrom`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_from: Option<SentFrom>,
+    /// The agent that wrote it in its author's name, at their request (see `Via`); none for what its author wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+}
+
+/// An agent writing a message in a person's name, as that person asked it to (they let the agents write for them:
+/// `CommitSettings::agents_write`): the message is theirs (their name, their notifications), shown as written through
+/// the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Via {
+    /// The agent that wrote it.
+    pub agent_id: Id,
+    /// Where they asked for it: the conversation (and its thread) the agent worked in, if it worked in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_in: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_thread: Option<Id>,
 }
 
 impl Message {
     /// Whether the message is the person `me`'s own doing, so never new to them: what they wrote, or a change they
     /// made themselves (pushed from their own git, merged), whoever's commits it brought. A change someone else made,
-    /// even one told as from them (the agent's commits in their name, landed by Polybius), is not, nor is a notice of
-    /// Polybius's: they did not do it then, and need to see it arrived. The server counts what is unread by the same
+    /// even one told as from them (the agent's commits in their name, landed by Polybius), is not, nor is a message an
+    /// agent wrote in their name (`via`), nor a notice of Polybius's: they did not do it then, and need to see it
+    /// arrived. The server counts what is unread by the same
     /// rule (`reads::states`).
     pub fn is_own(&self, me: Id) -> bool {
-        !self.by_polybius && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
+        !self.by_polybius
+            && self.via.is_none()
+            && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
     }
 
     /// Whether it is the notice of an update (or a rollback) of Polybius: Polybius's words, kept as from whoever
@@ -1516,6 +1701,16 @@ pub struct Attachment {
 pub struct EditTranscript {
     pub transcript: String,
 }
+
+/// The extensions of the files shown as a page of text (a miniature and a preview of their beginning), beside Markdown
+/// documents: plain text, data and code.
+pub const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "text", "log", "csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml",
+    "html", "htm", "css", "scss", "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "py", "go", "c", "h", "cpp", "hpp", "cc",
+    "java", "kt", "swift", "rb", "php", "sh", "bash", "zsh", "fish", "sql", "lua", "r", "scala", "cs", "dart", "vue",
+    "svelte", "tex", "srt", "vtt", "diff", "patch", "graphql", "proto", "nix", "zig", "ex", "exs", "erl", "hs", "ml",
+    "clj", "el", "vim", "rst", "adoc", "org",
+];
 
 /// The playback speeds a voice message offers.
 pub const VOICE_SPEEDS: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
@@ -1691,6 +1886,10 @@ pub struct Workspace {
     /// browser's, on each device.
     #[serde(default)]
     pub language: Option<String>,
+    /// The clock the person reads times on, on every device they use (`EditProfile::clock`: `24` or `12`); none: the
+    /// language's own.
+    #[serde(default)]
+    pub clock: Option<String>,
     /// This workspace's slug (in its addresses: `?w=<slug>`, `/api/w/<slug>/…`).
     #[serde(default)]
     pub slug: String,
@@ -1799,6 +1998,21 @@ pub enum Event {
         #[serde(default)]
         posted: Option<Id>,
     },
+    /// A page's change to its writer's own draft was refused, made on an older copy than the server's (the page was away
+    /// while another device wrote there, or sent it): the draft as it is now (none: it ended), for that page's box to
+    /// show (sent to that page alone).
+    DraftStale {
+        channel_id: Id,
+        thread_root: Option<Id>,
+        draft: Option<Draft>,
+    },
+    /// A page's change to its writer's own draft was taken: the revision it made (sent to that page alone), which its
+    /// next change is made on (`DraftUpdate::base`).
+    DraftTaken {
+        channel_id: Id,
+        thread_root: Option<Id>,
+        revision: u64,
+    },
     /// A party read a place further (sent to the conversation's members).
     Read(ReadMark),
     /// A channel was archived, brought back or deleted, so the list of archived channels changed (sent to the heads).
@@ -1839,6 +2053,26 @@ pub enum Event {
     /// may watch them, who read the agent's list again if they show it).
     BrowserTabsChanged {
         agent: Id,
+    },
+    /// A call began or changed in a conversation (sent to its people, and to each page as its live connection opens,
+    /// for the calls under way in its person's conversations).
+    CallChanged(Call),
+    /// A conversation's call ended (sent to its people).
+    CallEnded {
+        channel_id: Id,
+    },
+    /// This page is in the conversation's call now, as `leg` (sent to that page alone): it offers to connect to each of
+    /// the `others` already there; those who come after offer to it.
+    CallJoined {
+        channel_id: Id,
+        leg: u64,
+        others: Vec<u64>,
+    },
+    /// What another leg of a call said to this page (sent to it alone): a WebRTC offer, answer or candidate, as sent.
+    CallRelay {
+        channel_id: Id,
+        from: u64,
+        data: String,
     },
 }
 
@@ -1957,6 +2191,20 @@ pub struct MoveEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushKey {
     pub public_key: String,
+}
+
+/// What `POST /api/push/test` answers once the test notification was handed to each device's push service: how each
+/// answered, to tell why one does not arrive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTested {
+    /// The devices whose push service took it (it shows unless the device holds it back).
+    pub accepted: u32,
+    /// The devices their push service no longer knows: forgotten (their notifications must be turned on again).
+    pub gone: u32,
+    /// What the push services that refused it said (`web.push.apple.com: 403 BadJwtToken`).
+    pub refused: Vec<String>,
+    /// The devices whose push service could not be reached.
+    pub unreachable: u32,
 }
 
 /// A device's push subscription (`POST /api/push/subscriptions`), as the browser gives it: where to send, and the
@@ -2506,6 +2754,29 @@ pub struct EditBackups {
     pub keep: Option<i64>,
 }
 
+/// Where the archive is (`GET` and `PUT /api/archive-folder`, admins only): the folder of Polybius's own that files and
+/// folders taken out of a channel's repository are kept in (none: no archive, and nothing can be archived).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveFolder {
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+/// What `POST /api/channels/{id}/entry/archive?path=` answers: the path taken out of the repository, and where it is
+/// kept in the archive, on the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Archived {
+    pub path: String,
+    pub kept: String,
+}
+
+/// Whether an agent may archive files and folders of the channels its asker may change (`GET` and `PUT
+/// /api/agents/{id}/archiving`, the heads; off until a head turns it on): its `archive` tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentArchiving {
+    pub on: bool,
+}
+
 /// One of the build folders Polybius cleans (only those it builds in itself, each a Cargo target folder): its name (the
 /// copy it builds, or `updates` for the folder updates build Polybius in), whether it is the updates' one, where it is
 /// on the server (in the workspace's folder if it is there, `channels/notes/copies/claude@cache`, else in full), what
@@ -2569,41 +2840,6 @@ pub const BUILD_LIMITS_GB: [u32; 5] = [5, 10, 20, 50, 100];
 pub const DEFAULT_BUILD_LIMIT_GB: u32 = 20;
 pub const MAX_BUILD_LIMIT_GB: u32 = 10_000;
 
-/// Which conduct text the agents are given, first of their instructions: Polybius's own default, the one the admins
-/// wrote, or none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ConductMode {
-    #[default]
-    Default,
-    Edited,
-    Off,
-}
-
-/// What `GET /api/conduct` answers (the admins only): the agents' conduct, for every workspace of this installation,
-/// which comes first in each agent's instructions, before the workspace's own: which text is given (`mode`), the
-/// admins' own text (the default's, until they write one), and Polybius's default. It applies from each agent's next
-/// session.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentConduct {
-    pub mode: ConductMode,
-    pub text: String,
-    pub default: String,
-}
-
-/// What `PUT /api/conduct` takes (the admins only): which text is given, and the admins' own text, each if given.
-/// (`DELETE /api/conduct` resets it to the default, forgetting the admins' text.)
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EditConduct {
-    #[serde(default)]
-    pub mode: Option<ConductMode>,
-    #[serde(default)]
-    pub text: Option<String>,
-}
-
-/// The longest conduct text, in characters.
-pub const MAX_CONDUCT: usize = 32_000;
-
 /// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2658,20 +2894,27 @@ pub struct UpdateNotice {
     pub words: Option<words::Words>,
 }
 
-/// The web client's previews (`GET /api/previews`): other versions of the interface, each built from a branch
-/// `design/<name>` of the source Polybius updates from and served beside the official one, for the team to try before
-/// one is adopted. Anyone may open one; those who may update build and remove them. `problem` says why the source's
-/// branches could not be read, if they could not (the previews built are listed all the same).
+/// A project's previews (`GET /api/previews` for Polybius's own interface, `GET /api/channels/{id}/previews` for a
+/// channel's): other versions of its web interface, each built from one of its branches (`design/<name>` unless its
+/// recipe says otherwise) and served beside what is official, to try before one is merged. Anyone who sees the project
+/// opens them; who may change it builds and removes them (`may_build`). `app`: opening one replaces Polybius's own
+/// interface on the device (the previews of the source Polybius updates from); else it opens on a page of its own.
+/// `recipe`: the project says how to build one (its `polybius.json`). `problem` says why its branches could not be
+/// read, if they could not (the previews built are listed all the same).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Previews {
     pub previews: Vec<Preview>,
     pub may_build: bool,
     pub problem: Option<String>,
+    #[serde(default)]
+    pub app: bool,
+    #[serde(default)]
+    pub recipe: bool,
 }
 
-/// One preview: its name (its branch's, `design/` taken off), its branch, what was built of it (if it was), the commit
-/// its branch is at in the source now (if the branch is still there), and whether it is being built or its last build
-/// failed.
+/// One preview: its name (its branch's, the recipe's prefix taken off), its branch, what was built of it (if it was),
+/// the commit its branch is at now (if the branch is still there), whether it is being built or its last build failed,
+/// and where it opens, once built.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preview {
     pub name: String,
@@ -2679,6 +2922,8 @@ pub struct Preview {
     pub built: Option<PreviewBuild>,
     pub tip: Option<String>,
     pub state: PreviewState,
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 /// A preview as it was built: from which commit, when, and by whom (a username).
@@ -2743,6 +2988,13 @@ pub struct Updates {
     pub previous: Option<String>,
     pub can_roll_back: bool,
     pub problem: Option<String>,
+    /// Whether Polybius installs an update by itself once a check finds it (restarting once no call is under way), and
+    /// how often it checks, in minutes: both set from a terminal on the server (`polybius update auto`, `polybius
+    /// update every`).
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub every_minutes: u32,
 }
 
 /// What `PUT /api/updates/grants/{user_id}` takes (the admins only): whether that party may update Polybius.
@@ -2829,6 +3081,32 @@ pub struct UsagePlace {
     pub subagent_tokens: u64,
 }
 
+/// An agent's usage limits on the Claude account it is signed in with (`GET /api/agents/{id}/limits`, a head): each of
+/// its windows, as Claude Code reports them for that account; none when it has none (an API key, an account without a
+/// subscription), with what Claude Code said instead (`problem`). Asked of Claude Code at most every few minutes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLimits {
+    pub limits: Vec<UsageLimit>,
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// When it was asked (milliseconds since 1970).
+    #[serde(default)]
+    pub asked: i64,
+}
+
+/// One window of an account's usage limit: the 5-hour one (`session`), the week's for all models (`week`), or the
+/// week's for one model (`model`, its name in `model`); the share of it used, in percent, and when it starts again
+/// (milliseconds since 1970), when Claude Code says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    pub window: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub used: u32,
+    #[serde(default)]
+    pub resets: Option<i64>,
+}
+
 /// What one agent asked of one provider through the gateway in the last 30 days.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderUsage {
@@ -2837,6 +3115,60 @@ pub struct ProviderUsage {
     pub requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// What the suggestions in the message box asked for this person (`agent` is then their handle), not an agent.
+    #[serde(default)]
+    pub suggestions: bool,
+}
+
+/// The suggestions in the message box (`GET /api/suggestions`): whether a head turned them on for the workspace, with
+/// which provider and model, whether the person asking turned them off for themselves, and, for a head, the providers
+/// to choose from and why the provider cannot be used, if it cannot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suggestions {
+    /// On for the workspace (a provider and a model chosen).
+    pub on: bool,
+    /// Turned off by the person asking, for themselves.
+    pub off_for_me: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Whether the person asking may change the workspace's choice (a head), and then the providers.
+    #[serde(default)]
+    pub manage: bool,
+    #[serde(default)]
+    pub providers: Vec<Choice>,
+}
+
+/// What `PUT /api/suggestions` changes, each if given: the workspace's (a head: on or off, the provider, the model) or
+/// one's own (off for oneself).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditSuggestions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_for_me: Option<bool>,
+}
+
+/// What `POST /api/channels/{id}/suggest` takes: the place (a thread's first message, else the conversation), what is
+/// written so far (up to the caret, which is at its end), and the language the person's Polybius is shown in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestFor {
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// What comes next, as suggested: the words to add after the text as they are (empty: nothing to suggest).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub text: String,
 }
 
 /// What `GET /api/providers` answers (heads and admins): the providers, the kinds, whether the asker may add or change

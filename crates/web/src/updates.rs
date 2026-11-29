@@ -404,6 +404,19 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
+    // How often it checks, and whether it installs by itself (set from a terminal on the server).
+    let auto_said = move || {
+        let Some(u) = info.get_clone() else { return view! {} };
+        let every = trf("Checks every {minutes} min.", &[("minutes", &u.every_minutes)]);
+        let auto = if u.automatic {
+            tr("Installs updates by itself, restarting once no call is under way.")
+        } else {
+            tr("Installs an update only when someone asks, from the server.")
+        };
+        let said = format!("{every} {auto}");
+        view! { p(class="hint mt-0") { (said) } }
+    };
+
     // The last check, and a check now.
     let checked = move || {
         let said = if checking() {
@@ -421,6 +434,7 @@ pub fn updates_card(store: Store) -> View {
                     (tr("Check now"))
                 }
             }
+            (auto_said())
         }
     };
 
@@ -519,11 +533,7 @@ pub fn updates_card(store: Store) -> View {
                     span(class="label") { (tr("Source")) }
                     div(class="flex items-center gap-1") {
                         input(class="field font-mono text-sm", placeholder="https://github.com/KosekaLabs/polybius", aria-label=tr("The source"), "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=source_text)
-                        (if source_changed() {
-                            view! { button(r#type="submit", class="btn btn-primary h-11 shrink-0") { (tr("Save")) } }
-                        } else {
-                            view! {}
-                        })
+                        button(r#type="submit", class="btn btn-primary h-11 shrink-0", disabled=move || !source_changed()) { (tr("Save")) }
                     }
                 }
                 p(class="hint") { (tr("Any git address (https or ssh) or a folder on the server. Leave it empty for the project's own repository.")) }

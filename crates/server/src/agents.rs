@@ -17,7 +17,7 @@
 //!   needs one.
 //!
 //! `POLYBIUS_AGENT_MODEL` picks the model (required for `openai`), `POLYBIUS_AGENT_EFFORT` the effort (Claude only), and
-//! `POLYBIUS_AGENT_USERNAME` and `POLYBIUS_AGENT_NAME` the agent's handle and name (`claude`, `Claude`). The heads
+//! `POLYBIUS_AGENT_USERNAME` and `POLYBIUS_AGENT_NAME` the agent's first handle and its name (`claude`, `Claude`). The heads
 //! choose in the settings, for each agent, the harness it works through, the model and the effort (over the
 //! environment's), and what it may do on its own as it works (its permission mode): see `harness::setting`. Without
 //! `POLYBIUS_AGENT` (and without an `ANTHROPIC_API_KEY`, which then means `anthropic`), there is no agent.
@@ -161,9 +161,41 @@ pub async fn configured_in(db: &crate::db::Db) -> Option<Agent> {
     if let Some(name) = crate::db::setting(db, NAME_SETTING).await.ok().flatten().filter(|n| !n.is_empty()) {
         agent.name = name;
     }
-    let choice = crate::harness::setting::of_agent(db, &agent.username).await;
+    // (Once it has joined, it is known by its id: its handle is its account's, whatever the heads renamed it to.)
+    let joined = match first_id(db).await {
+        Some(id) => crate::auth::user_by_id(db, id).await.ok().flatten().filter(|u| u.is_agent && !u.removed),
+        None => None,
+    };
+    let choice = match joined {
+        Some(user) => {
+            agent.username = user.username;
+            crate::harness::setting::of(db, Some(user.id)).await
+        }
+        None => crate::harness::setting::of_agent(db, &agent.username).await,
+    };
     chosen(&mut agent, choice);
     Some(agent)
+}
+
+/// The setting that keeps the workspace's first agent's id, once it has joined: it is found by it from then on, so
+/// `POLYBIUS_AGENT_USERNAME` only gives its first handle, and the heads may rename it.
+const FIRST_SETTING: &str = "first_agent";
+
+/// The workspace's first agent's id, if it has joined: the one kept (`first_agent`), else the agent with the configured
+/// handle that no head made, kept from then on.
+pub async fn first_id(db: &crate::db::Db) -> Option<Id> {
+    if let Some(id) = crate::db::setting(db, FIRST_SETTING).await.ok().flatten().and_then(|v| v.parse::<Id>().ok()) {
+        return Some(id);
+    }
+    let config = configured()?;
+    let user = user_where(db, "username = ?1 AND is_agent = 1", config.username.as_str()).await.ok().flatten()?;
+    if user.removed || !is_first(db, user.id).await {
+        return None;
+    }
+    if let Err(e) = crate::db::set_setting(db, FIRST_SETTING, Some(&user.id.to_string())).await {
+        tracing::warn!("Could not keep the first agent's id: {e:?}");
+    }
+    Some(user.id)
 }
 
 /// `agent` answering with the model and the effort `choice` names, where it names them.
@@ -235,9 +267,10 @@ pub async fn all(state: &AppState) -> Vec<User> {
 
 /// The workspace's first agent's account, if an agent is configured and it has joined.
 pub async fn first(state: &AppState) -> Option<User> {
-    let config = configured()?;
-    let found = user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await.ok().flatten();
-    found.filter(|u| !u.removed)
+    configured()?;
+    let id = first_id(&state.db).await?;
+    let found = crate::auth::user_by_id(&state.db, id).await.ok().flatten();
+    found.filter(|u| u.is_agent && !u.removed)
 }
 
 /// The agent `agent` as configured: where its answers come from (the server's configuration, the same for every
@@ -673,7 +706,8 @@ fn clean_name(raw: &str) -> ApiResult<String> {
 }
 
 /// An agent's handle, as given: 2 to 32 lowercase letters, digits, dots, hyphens and underscores, not starting with a
-/// dot, and free: no one on the server, and no agent of any workspace, has it (nor is it the configured agent's).
+/// dot, and free: no one on the server, and no agent of any workspace, has it or had it a while ago (see
+/// `mentions::RETIRED_FOR`), nor is it the configured agent's (but to the first agent, `except`).
 async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResult<String> {
     let handle = raw.trim().trim_start_matches('@').to_lowercase();
     let valid = handle.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
@@ -682,10 +716,15 @@ async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResu
             "A handle is 2 to 32 characters: lowercase letters, digits, dots, hyphens and underscores.".into(),
         ));
     }
-    let configured = configured().is_some_and(|a| a.username == handle);
+    // (The configured handle stays the first agent's to take back.)
+    let first = match except {
+        Some(id) => is_first(&state.db, id).await,
+        None => false,
+    };
+    let configured = !first && (handle == USERNAME || configured().is_some_and(|a| a.username == handle));
     let taken = crate::accounts::username_taken(&state.accounts, &handle, except).await?
         || user_where(&state.db, "username = ?1", handle.as_str()).await?.is_some_and(|u| Some(u.id) != except);
-    if handle == USERNAME || configured || taken {
+    if configured || taken {
         return Err(ApiError::Conflict(words("The handle {handle} is taken.").with("handle", handle)));
     }
     Ok(handle)
@@ -781,15 +820,13 @@ pub(crate) async fn another(state: &AppState, head: &User, handle: &str) -> User
     make(state, head, &form, Some(backend)).await.unwrap()
 }
 
-/// Changes an agent's handle (a head): not the first agent's, which is the server's configuration's. Its folders, its
-/// memory, its sessions and its rights stay, all kept by its id.
+/// Changes an agent's handle (a head), the first agent's too (`POLYBIUS_AGENT_USERNAME` only gave it its first). Its
+/// folders, its memory, its sessions and its rights stay, all kept by its id; every message mentioning it reads with
+/// its new handle, and the old one stays its own a while (see `mentions::RETIRED_FOR`).
 pub async fn rename(state: &AppState, me: &User, agent: &User, form: &polybius_protocol::RenameAgent) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
-    if is_first(&state.db, agent.id).await {
-        return Err(ApiError::BadRequest(
-            "This agent's handle is the server's configuration's (POLYBIUS_AGENT_USERNAME): it is changed there.".into(),
-        ));
-    }
+    // (The first agent's id is kept before its handle changes, so that it is still found by it.)
+    let _ = first_id(&state.db).await;
     let user = {
         let _gate = state.writes.lock().await;
         let handle = free_handle(state, &form.username, Some(agent.id)).await?;
@@ -797,6 +834,7 @@ pub async fn rename(state: &AppState, me: &User, agent: &User, form: &polybius_p
             let change = crate::accounts::Change { username: Some(&handle), ..Default::default() };
             crate::accounts::change(&state.accounts, agent.id, change).await?;
             crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(agent.id)).await?;
+            crate::mentions::retire(&state.accounts, agent.id, Some(state.workspace.id), &agent.username, &handle).await?;
         }
         crate::auth::user_by_id(&state.db, agent.id).await?.ok_or(ApiError::Internal)?
     };
@@ -982,8 +1020,13 @@ pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User, wa
             Ok(Some(channel)) => channel,
             _ => return,
         };
+        // (Its writer: the agent, also when it wrote in its asker's name.)
+        let writer = message.via.map_or(message.author_id, |via| via.agent_id);
         for agent in all(&state).await {
-            if agent.id == message.author_id || !addressed(&message.body, &channel, agent.id, &agent.username) {
+            if agent.id == message.author_id
+                || agent.id == writer
+                || !addressed(&message.body, &channel, agent.id, &agent.username)
+            {
                 continue;
             }
             if !wake {
@@ -992,10 +1035,10 @@ pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User, wa
                 crate::work::note_for(&state, place, agent.id, asker, &said).await;
                 continue;
             }
-            if !wake_allowed(message.author_id, agent.id) {
+            if !wake_allowed(writer, agent.id) {
                 tracing::warn!(
                     "Agent {} has woken {} {AGENT_WAKES} times within the hour: message {} does not wake it",
-                    message.author_id,
+                    writer,
                     agent.username,
                     message.id
                 );
@@ -1322,6 +1365,11 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
         if let Err(problem) = &run {
             state.live.send(crate::chat::audience(&channel), thinking(false));
             tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);
+            if !problem.ends_with("stopped it") {
+                let text = format!("{}'s scheduled wake-up could not start its session ({problem}).", agent.display_name);
+                let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, &agent.display_name, text);
+                crate::logbook::write_workspace(state, entry.in_place(&channel, place.1)).await;
+            }
         }
         return run;
     }
@@ -1750,6 +1798,7 @@ mod tests {
             by_polybius: false,
             notice: None,
             sent_from: None,
+            via: None,
         };
         // The placed one in the text, the others after it.
         assert_eq!(
@@ -1772,6 +1821,7 @@ mod tests {
             leads: Vec::new(),
             picture: None,
             archived_at: None,
+            versioning: Default::default(),
         }
     }
 
@@ -1890,6 +1940,7 @@ mod tests {
             by_polybius: false,
             notice: None,
             sent_from: None,
+            via: None,
         };
         // Read up to message 5 at the time 2,000.
         assert!(edited(&message(5, Some(2_001)), 5, 2_000));
@@ -1998,12 +2049,18 @@ mod tests {
         crate::memory::insert(&state.db, &memory).await.unwrap();
         assert!(crate::memory::of_agent(&state.db, claude.id).await.unwrap().is_empty());
         assert_eq!(crate::memory::of_agent(&state.db, aria.id).await.unwrap().len(), 1);
-        // Its handle changes (its things stay, by its id); the first agent's is the configuration's.
-        let renamed = rename(&state, ada, &aria, &polybius_protocol::RenameAgent { username: "ari".into() }).await.unwrap();
+        // Its handle changes (its things stay, by its id), the first agent's too; the old handle stays its own a while,
+        // and it may take it back.
+        let to = |handle: &str| polybius_protocol::RenameAgent { username: handle.into() };
+        let renamed = rename(&state, ada, &aria, &to("ari")).await.unwrap();
         assert_eq!(renamed.username, "ari");
         assert_eq!(state_for(&state, aria.id).await.layout.agent_home(), state.layout.root().join("agents/aria/home"));
-        let first = rename(&state, ada, claude, &polybius_protocol::RenameAgent { username: "cl".into() }).await;
-        assert!(matches!(first, Err(ApiError::BadRequest(_))));
+        assert!(matches!(make(&state, ada, &form("X", "aria"), backend()).await, Err(ApiError::Conflict(_))));
+        let first = rename(&state, ada, claude, &to("cl")).await.unwrap();
+        assert_eq!((first.id, first.username.as_str()), (claude.id, "cl"));
+        assert!(matches!(rename(&state, ada, &renamed, &to("claude")).await, Err(ApiError::Conflict(_))));
+        let claude = &rename(&state, ada, &first, &to("claude")).await.unwrap();
+        assert_eq!(claude.username, "claude");
         // Removed, its memory kept: no longer a party, its handle free again, its row kept for its messages.
         assert!(matches!(remove(&state, ada, claude, false).await, Err(ApiError::BadRequest(_))));
         remove(&state, ada, &renamed, false).await.unwrap();

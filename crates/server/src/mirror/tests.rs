@@ -708,7 +708,7 @@ async fn a_base_is_checked_as_a_repository_s_address_is() {
     assert_eq!(base_of(&state).await, "git@example.com:acme/");
     assert_eq!(crate::db::setting(&state.db, "mirror_base").await.unwrap().as_deref(), Some("git@example.com:acme/"));
     // From the command line, the same: said, set, and none.
-    assert!(base_words(&state, None).await.unwrap().contains("git@example.com:acme/<its name>.git"));
+    assert!(base_words(&state, None).await.unwrap().contains("git@example.com:acme/<its repository's name>.git"));
     assert!(base_words(&state, Some("https://example.com/acme/")).await.is_err());
     assert_eq!(
         base_words(&state, Some("ssh://git@example.com/acme/")).await.unwrap(),
@@ -722,7 +722,7 @@ async fn a_base_is_checked_as_a_repository_s_address_is() {
 }
 
 #[tokio::test]
-async fn a_channel_without_an_address_goes_under_the_base_and_its_own_address_comes_first() {
+async fn with_a_base_every_channel_goes_under_it_by_its_repository_s_name() {
     let (state, data, users, channel, host) = workspace("base").await;
     let ada = &users[0];
     let head = standing(&state, ada).await;
@@ -730,68 +730,56 @@ async fn a_channel_without_an_address_goes_under_the_base_and_its_own_address_co
     project(&work, &host);
     push_in(&work, &["dev", "v1", "feature"]);
     let on = EditMirror { on: Some(true), ..EditMirror::default() };
-    // Without a base or an address of its own, it goes nowhere, and cannot be turned on.
+    // Without a base or an address, it goes nowhere, and cannot be turned on; nor is a repository's name taken.
     assert!(dry_run(&state, &channel).await.unwrap_err().contains("address first"));
     assert!(matches!(change(&state, 1, &head, &on).await, Err(ApiError::BadRequest(_))));
+    let name_only = EditMirror { repository: Some("site".into()), ..EditMirror::default() };
+    assert!(
+        matches!(change(&state, 1, &head, &name_only).await, Err(ApiError::BadRequest(p)) if p.english().contains("whole address"))
+    );
     let seen = seen_by(&state, ada).await;
-    assert_eq!((seen.default_remote.as_deref(), seen.destination()), (None, ""));
+    assert_eq!((seen.base.as_deref(), seen.destination().as_str()), (None, ""));
 
-    // With a base: the base, the channel's short name, `.git`. Nothing is kept in the channel's settings.
-    let (there, base) = place(&data, "one", &["site"]);
+    // With a base: the base, the name its own name offers, `.git`.
+    let (there, base) = place(&data, "one", &["site", "web"]);
     set_base(&state, &base).await.unwrap();
     let site = format!("{base}site.git");
     let seen = seen_by(&state, ada).await;
-    assert_eq!((seen.default_remote.as_deref(), seen.destination()), (Some(site.as_str()), site.as_str()));
-    assert_eq!(seen.settings.remote, "");
+    assert_eq!((seen.base.as_deref(), seen.suggested.as_str()), (Some(base.as_str()), "site"));
+    assert_eq!(seen.destination(), site);
     assert!(!seen.settings.on, "a base turns nothing on");
     let plan = dry_run(&state, &channel).await.unwrap();
     assert_eq!((plan.remote.as_str(), plan.first, plan.commits), (site.as_str(), true, 3));
-    // Everything a publication goes through, it goes through: off until turned on, the first confirmed, then by itself.
-    assert!(publish(&state, &channel, true, Some(3)).await.unwrap_err().contains("off"));
+    // Turned on, the name offered is kept (a rename never moves it); everything else as ever.
     change(&state, 1, &head, &on).await.unwrap();
+    assert_eq!(settings_of(&state, 1).await.repository, "site");
     by_itself(&state, 1).await;
     assert!(publish(&state, &channel, true, None).await.unwrap_err().contains(&format!("first publication to {site}")));
     assert_eq!(run(&there.join("site.git"), &["for-each-ref"]), "", "nothing went out yet");
     let said = publish(&state, &channel, true, Some(3)).await.unwrap();
     assert_eq!(said, format!("Published 3 commits to {site} (dev, v1)."));
-    assert_eq!(published_of(&state, 1).await.unwrap().remote, site);
-    let tip = run(&there.join("site.git"), &["rev-parse", "dev"]);
-    commit(&work, &[("README.md", Some("# Site\n\nMore.\n"))], "docs: more", ("Cy", &format!("cy@{host}")), None);
-    push_in(&work, &["dev"]);
-    by_itself(&state, 1).await;
-    assert_eq!(run(&there.join("site.git"), &["rev-parse", "dev~1"]), tip);
     assert!(listing(&state).await.unwrap().contains(&format!("site (1): on, to {site}; published")));
 
-    // An address of its own comes first: a change of the repository, so it is off, and its first publication there is
-    // confirmed again. The base stays what it would go back to.
-    let own = remote(&data);
-    let own_address = own.to_string_lossy().into_owned();
-    change(&state, 1, &head, &EditMirror { remote: Some(own_address.clone()), ..EditMirror::default() }).await.unwrap();
+    // No address of its own under a base: only its repository's name, checked, and a new one turns it off.
+    let own = EditMirror { remote: Some(remote(&data).to_string_lossy().into_owned()), ..EditMirror::default() };
+    assert!(
+        matches!(change(&state, 1, &head, &own).await, Err(ApiError::BadRequest(p)) if p.english().contains("repository's name"))
+    );
+    let bad = EditMirror { repository: Some("a/b".into()), ..EditMirror::default() };
+    assert!(matches!(change(&state, 1, &head, &bad).await, Err(ApiError::BadRequest(_))));
+    change(&state, 1, &head, &EditMirror { repository: Some("web.git".into()), ..EditMirror::default() }).await.unwrap();
+    let web = format!("{base}web.git");
     let seen = seen_by(&state, ada).await;
-    assert_eq!((seen.destination(), seen.default_remote.as_deref()), (own_address.as_str(), Some(site.as_str())));
-    assert!(!seen.settings.on);
+    assert_eq!((seen.destination(), seen.settings.repository.as_str(), seen.settings.on), (web.clone(), "web", false));
     let plan = dry_run(&state, &channel).await.unwrap();
-    assert_eq!((plan.remote.as_str(), plan.first), (own_address.as_str(), true));
-    change(&state, 1, &head, &on).await.unwrap();
-    publish(&state, &channel, true, Some(plan.commits)).await.unwrap();
-    assert_eq!(run(&own, &["rev-parse", "dev~1"]), tip);
-    // A change of the base moves nothing of a channel with an address of its own.
-    let (elsewhere, other_base) = place(&data, "two", &["site"]);
-    assert_eq!(set_base(&state, &other_base).await.unwrap().1, Vec::<Id>::new());
-    assert!(settings_of(&state, 1).await.on);
-    assert_eq!(dry_run(&state, &channel).await.unwrap().remote, own_address);
-    set_base(&state, &base).await.unwrap();
+    assert_eq!((plan.remote.as_str(), plan.first), (web.as_str(), true));
 
-    // The address cleared, it goes back under the base: a change of the repository again.
-    change(&state, 1, &head, &EditMirror { remote: Some(String::new()), ..EditMirror::default() }).await.unwrap();
-    let seen = seen_by(&state, ada).await;
-    assert_eq!((seen.destination(), seen.settings.remote.as_str(), seen.settings.on), (site.as_str(), "", false));
-    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains("off"));
-    let plan = dry_run(&state, &channel).await.unwrap();
-    assert_eq!((plan.remote.as_str(), plan.first), (site.as_str(), true));
-    assert_eq!(run(&elsewhere.join("site.git"), &["for-each-ref"]), "", "nothing ever went to the other base");
+    // The base cleared: its repository under it becomes its whole address.
+    assert_eq!(set_base(&state, "").await.unwrap().1, Vec::<Id>::new());
+    let settings = settings_of(&state, 1).await;
+    assert_eq!((settings.remote.as_str(), settings.repository.as_str()), (web.as_str(), ""));
     drop(state);
-    for folder in [&data, &there, &own, &elsewhere] {
+    for folder in [&data, &there] {
         let _ = std::fs::remove_dir_all(folder);
     }
 }
@@ -820,9 +808,14 @@ async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_ag
         .await
         .unwrap();
 
-    let (first, first_base) = place(&data, "one", &["site"]);
-    let (second, second_base) = place(&data, "two", &["site"]);
-    set_base(&state, &first_base).await.unwrap();
+    let (first, first_base) = place(&data, "one", &["site", "docs"]);
+    let (second, second_base) = place(&data, "two", &["site", "docs"]);
+    // The first base: the channel with an address of its own goes under it too, by the name its own name offers (its
+    // address elsewhere, it is turned off).
+    let (_, off) = set_base(&state, &first_base).await.unwrap();
+    assert_eq!(off, [2]);
+    let docs = settings_of(&state, 2).await;
+    assert_eq!((docs.remote.as_str(), docs.repository.as_str(), docs.on), ("", "docs", false));
     change(&state, 1, &head, &on).await.unwrap();
     publish(&state, &channel, true, Some(3)).await.unwrap();
     let tip = run(&first.join("site.git"), &["rev-parse", "dev"]);
@@ -832,11 +825,11 @@ async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_ag
     assert_eq!(set_base(&state, &first_base).await.unwrap().1, Vec::<Id>::new());
     assert!(settings_of(&state, 1).await.on);
 
-    // Another base: the channel under it is turned off, the one with its own address is not.
+    // Another base: the channel turned on under it is turned off, each keeping its repository's name.
     let (kept, off) = set_base(&state, &second_base).await.unwrap();
     assert_eq!((kept.as_str(), off.as_slice()), (second_base.as_str(), &[1][..]));
-    assert!(!settings_of(&state, 1).await.on && settings_of(&state, 2).await.on);
-    assert_eq!(settings_of(&state, 2).await.remote, own_address);
+    assert!(!settings_of(&state, 1).await.on);
+    assert_eq!(settings_of(&state, 2).await.repository, "docs");
     commit(&work, &[("README.md", Some("# Site\n\nMore.\n"))], "docs: more", ("Cy", &format!("cy@{host}")), None);
     push_in(&work, &["dev"]);
     by_itself(&state, 1).await;
@@ -865,12 +858,15 @@ async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_ag
     assert_eq!(run(&first.join("site.git"), &["rev-parse", "dev"]), tip);
     assert_eq!(run(&second.join("site.git"), &["rev-list", "--count", "dev"]), "4");
 
-    // No base any more: the channel under it is off, and goes nowhere. The command line says which were turned off.
+    // No base any more: each keeps where it went, as its whole address, and stays on.
+    crate::db::set_setting(&state.db, BASE, Some(&second_base)).await.unwrap();
     let said = base_words(&state, Some("none")).await.unwrap();
-    assert!(said.starts_with("The workspace has no base any more.\nTurned off, where they go having changed: site."), "{said}");
-    assert!(!settings_of(&state, 1).await.on && settings_of(&state, 2).await.on);
-    assert!(dry_run(&state, &channel).await.unwrap_err().contains("address first"));
-    assert!(matches!(change(&state, 1, &head, &on).await, Err(ApiError::BadRequest(_))));
+    assert_eq!(said, "The workspace has no base any more.");
+    assert!(settings_of(&state, 1).await.on);
+    assert_eq!(settings_of(&state, 1).await.remote, there);
+    assert_eq!(settings_of(&state, 2).await.remote, format!("{second_base}docs.git"));
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!((plan.remote.as_str(), plan.first), (there.as_str(), false));
     drop(state);
     for folder in [&data, &first, &second, &own] {
         let _ = std::fs::remove_dir_all(folder);
@@ -892,7 +888,7 @@ async fn the_workspace_s_key_pushes_only_for_the_channels_under_the_base() {
     let said = key_words(&state, false).await.unwrap();
     let key = workspace_public_key(&state).unwrap();
     assert!(key.starts_with("ssh-ed25519 "), "{key}");
-    assert!(key.ends_with(&format!(" polybius publishes for {}", state.workspace.slug)), "{key}");
+    assert!(key.ends_with(&format!(" polybius publishes for {}", state.workspace.slug())), "{key}");
     assert!(said.ends_with(&key) && !said.contains("PRIVATE"), "{said}");
     assert_eq!(workspace_key(&state).parent(), deploy_key(&state.layout, 1).parent());
     #[cfg(unix)]
@@ -919,30 +915,23 @@ async fn the_workspace_s_key_pushes_only_for_the_channels_under_the_base() {
     assert!(ssh_with(&state.layout, 1, "example.com", &with, &under.settings.host_key).unwrap_err().contains("no host key"));
     assert!(base_host_key_words(&state, Some("just words")).await.is_err());
     base_host_key_words(&state, Some("example.com ssh-ed25519 AAAAbase")).await.unwrap();
-    change(
-        &state,
-        1,
-        &head,
-        &EditMirror { host_key: Some("example.com ssh-ed25519 AAAAown".into()), ..EditMirror::default() },
-    )
-    .await
-    .unwrap();
+    change(&state, 1, &head, &EditMirror { host_key: Some("example.com ssh-ed25519 AAAAown".into()), ..EditMirror::default() })
+        .await
+        .unwrap();
     let under = going(&state, &channel).await;
     assert_eq!(under.settings.host_key, "example.com ssh-ed25519 AAAAown\nexample.com ssh-ed25519 AAAAbase");
     assert_eq!(settings_of(&state, 1).await.host_key, "example.com ssh-ed25519 AAAAown", "the base's is not kept as its own");
     let command = ssh_with(&state.layout, 1, "example.com", &with, &under.settings.host_key).unwrap();
     assert!(command.contains(&format!("-i '{}'", with.display())) && command.contains("-o IdentitiesOnly=yes"), "{command}");
     let hosts = state.layout.mirror_keys().join("1.known_hosts");
-    assert_eq!(
-        std::fs::read_to_string(&hosts).unwrap(),
-        "example.com ssh-ed25519 AAAAown\nexample.com ssh-ed25519 AAAAbase\n"
-    );
+    assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "example.com ssh-ed25519 AAAAown\nexample.com ssh-ed25519 AAAAbase\n");
     // GitHub's pinned key, for a base there, as for a repository there.
     ssh_with(&state.layout, 1, "github.com", &with, "").unwrap();
     assert_eq!(std::fs::read_to_string(&hosts).unwrap(), format!("{GITHUB_HOST_KEY}\n"));
 
-    // A channel with an address of its own keeps its own deploy key and its own host key: neither the workspace's key
-    // nor the base's host key is its.
+    // Without a base, a channel has its own address, its own deploy key and its own host key: neither the workspace's
+    // key nor the base's host key is its.
+    set_base(&state, "").await.unwrap();
     let own = EditMirror { remote: Some("git@other.example:ada/site.git".into()), ..EditMirror::default() };
     change(&state, 1, &head, &own).await.unwrap();
     let apart = going(&state, &channel).await;
@@ -1020,7 +1009,7 @@ async fn the_base_is_the_heads_and_a_head_publishes_by_hand() {
     assert!(matches!(edit_base(State(state.clone()), as_who(bo).await, set()).await, Err(ApiError::Forbidden(_))));
     assert!(matches!(new_base_key(State(state.clone()), as_who(bo).await).await, Err(ApiError::Forbidden(_))));
     let Json(seen) = publish_by_hand(State(state.clone()), as_who(bo).await, Path(1), confirmed(None)).await.unwrap();
-    assert!(seen.may_allow && !seen.may_set && seen.default_remote.is_some());
+    assert!(seen.may_allow && !seen.may_set && seen.base.is_some());
     // Someone both, as before.
     let Json(seen) = base_view(State(state.clone()), as_who(ada).await).await.unwrap();
     assert_eq!(seen.base, base);

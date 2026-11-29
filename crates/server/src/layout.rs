@@ -7,9 +7,14 @@
 //! `terminals/`: see `program`), and the data in another, `~/polybius/`, each workspace in `workspaces/<workspace>/`
 //! there: its `workspace.db`, `AGENTS.md`, `instructions-history/`, `files/`, `avatars/`, each agent's folder in
 //! `agents/<agent>/` (`home/`, `sessions/`, `inbox/`, `outgoing/`, `claude-settings.json`) and each channel's in
-//! `channels/<slug>/` (`repository.git`, `data/`, `copies/<agent>`, its resident sessions' own
+//! `channels/<folder>/` (`repository.git`, `data/`, `copies/<agent>`, its resident sessions' own
 //! `copies/<agent>@<channel>-<thread>`, their build cache `copies/<agent>@cache`). The data folder's `layout.json` says
 //! which workspace and which program's folder are its own (see `Recorded`).
+//!
+//! A workspace's folder and a channel's are named by an identifier of twelve lowercase letters and digits that never
+//! changes (`random_folder`, `channel_folder`), whatever the workspace or the channel is called and however often it is
+//! renamed: names and slugs live only in the database, and nothing on disk moves when they change. No one is ever
+//! shown these identifiers.
 //!
 //! A data folder's layout is found from what is in it (`Layout::found_in`).
 
@@ -20,6 +25,7 @@ use std::sync::OnceLock;
 
 use polybius_protocol::{Channel, Id};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::jobs::{Place, Seat};
 
@@ -31,8 +37,12 @@ const DEFAULT_WEB: &str = "crates/web/dist";
 pub const RECORD: &str = "layout.json";
 /// The version `RECORD` gives the layout.
 const VERSION: u32 = 2;
-/// A workspace's folder name when nothing names it (a new workspace with no `POLYBIUS_WORKSPACE_NAME`).
-const DEFAULT_WORKSPACE: &str = "main";
+/// The workspace's folder name in a test's layout and the self-test's (`Layout::within`).
+const TEST_WORKSPACE: &str = "main";
+/// The characters a folder's identifier is made of.
+const FOLDER_CHARS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+/// How many characters a folder's identifier has.
+const FOLDER_LENGTH: usize = 12;
 /// The agent's folder name when nothing names it (its username's default, see `agents::USERNAME`).
 const DEFAULT_AGENT: &str = "claude";
 
@@ -72,27 +82,33 @@ pub struct Recorded {
     pub agent: String,
 }
 
-/// A name as a folder's: lowercase letters, digits and hyphens, at most 48 characters (none if nothing is left).
-pub fn folder_slug(name: &str) -> Option<String> {
-    let mut slug = String::new();
-    for c in name.chars().flat_map(char::to_lowercase) {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c);
-        } else if !slug.is_empty() && !slug.ends_with('-') {
-            slug.push('-');
-        }
+/// A new workspace's folder name: twelve lowercase letters and digits drawn at random, kept in the accounts (its row's
+/// `folder`) and never changed.
+pub fn random_folder() -> String {
+    let mut bytes = [0_u8; FOLDER_LENGTH];
+    if getrandom::fill(&mut bytes).is_err() {
+        // (No randomness from the system: the moment and the process's number, hashed, are as unlikely to meet.)
+        let seed = format!("{}:{}:{:?}", std::process::id(), crate::db::now(), std::time::Instant::now());
+        bytes.copy_from_slice(&Sha256::digest(seed.as_bytes())[..FOLDER_LENGTH]);
     }
-    let slug: String = slug.trim_end_matches('-').chars().take(48).collect();
-    let slug = slug.trim_end_matches('-').to_owned();
-    (!slug.is_empty()).then_some(slug)
+    folder_name_of(&bytes)
 }
 
-/// A new workspace's folder name: its name's (`POLYBIUS_WORKSPACE_NAME`), else `main`.
-fn default_workspace() -> String {
-    std::env::var("POLYBIUS_WORKSPACE_NAME")
-        .ok()
-        .and_then(|name| folder_slug(&name))
-        .unwrap_or_else(|| DEFAULT_WORKSPACE.to_owned())
+/// A channel's folder name: twelve lowercase letters and digits made from its number (unique in the installation, never
+/// given again), so it never changes and nothing needs to keep it.
+pub fn channel_folder(id: Id) -> String {
+    folder_name_of(&Sha256::digest(format!("polybius channel {id}").as_bytes())[..FOLDER_LENGTH])
+}
+
+/// Twelve bytes as a folder's identifier.
+fn folder_name_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| char::from(FOLDER_CHARS[usize::from(*b) % FOLDER_CHARS.len()])).collect()
+}
+
+/// Whether a folder's name is such an identifier.
+#[cfg(test)]
+pub fn is_folder_id(name: &str) -> bool {
+    name.len() == FOLDER_LENGTH && name.bytes().all(|b| FOLDER_CHARS.contains(&b))
 }
 
 /// The agent's folder name: its username (`POLYBIUS_AGENT_USERNAME`), if it can name a folder, else `claude`.
@@ -114,12 +130,6 @@ pub fn empty_or_absent(path: &Path) -> bool {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
-}
-
-/// The folder name a channel's slug gives (every slug made from a display name can), else its number.
-pub fn channel_folder_name(id: Id, slug: &str) -> String {
-    let fits = !slug.is_empty() && !slug.starts_with('.') && !slug.contains(['/', '\0']) && slug.len() <= 255;
-    if fits { slug.to_owned() } else { id.to_string() }
 }
 
 /// Whether one of two paths holds the other (or they are the same).
@@ -146,11 +156,11 @@ impl Layout {
     }
 
     /// The layout of a workspace kept whole in the one folder `data`, as a development checkout's is (and a test's):
-    /// the program's folder `.polybius` in it, the workspace `main`, the agent `claude`.
-    #[cfg(test)]
+    /// the program's folder `.polybius` in it, the workspace `main`, the agent `claude` (the tests', and the
+    /// self-test's).
     pub fn within(data: impl Into<PathBuf>) -> Self {
         let data = data.into();
-        Self::new(data.join(program::FOLDER), data, DEFAULT_WORKSPACE, DEFAULT_AGENT)
+        Self::new(data.join(program::FOLDER), data, TEST_WORKSPACE, DEFAULT_AGENT)
     }
 
     /// The layout as a data folder's `layout.json` records it.
@@ -169,8 +179,8 @@ impl Layout {
     /// - a `layout.json`: what it records;
     /// - a `workspaces/` folder holding one workspace (restored from a backup, say, without its `layout.json`): that
     ///   workspace, and its one agent;
-    /// - anything else (a new workspace): the workspace and the agent named as new ones are (`POLYBIUS_WORKSPACE_NAME`,
-    ///   `POLYBIUS_AGENT_USERNAME`).
+    /// - anything else (a new workspace): a new folder for the workspace (`random_folder`), and the agent named as a new
+    ///   one is (`POLYBIUS_AGENT_USERNAME`).
     ///
     /// In the last two, the program's folder is the one given (`program::home_given`), else `.polybius` in the data
     /// folder (a development checkout).
@@ -198,7 +208,7 @@ impl Layout {
             let agent = only(data.join("workspaces").join(&workspace).join("agents")).unwrap_or_else(default_agent);
             return Self::new(home, data, &workspace, &agent);
         }
-        Self::new(home, data, &default_workspace(), &default_agent())
+        Self::new(home, data, &random_folder(), &default_agent())
     }
 
     /// The same layout with its folders made absolute and their links resolved where they are there, so the paths
@@ -362,9 +372,9 @@ impl Layout {
         self.data.join(crate::accounts::FILE)
     }
 
-    /// Where the channel `id` (its slug `slug`) has its hosted repository: `channels/<slug>/repository.git`.
-    pub fn repository(&self, id: Id, slug: &str) -> PathBuf {
-        self.channels().join(channel_folder_name(id, slug)).join("repository.git")
+    /// Where the channel `id` has its hosted repository: `channels/<folder>/repository.git`.
+    pub fn repository(&self, id: Id) -> PathBuf {
+        self.channels().join(channel_folder(id)).join("repository.git")
     }
 
     /// The folder of the channels' own directories (each holds its channel's repository).
@@ -372,10 +382,10 @@ impl Layout {
         self.root.join(crate::channel_data::CHANNELS)
     }
 
-    /// A channel's own directory, which holds everything about it outside the database (none for a direct
-    /// conversation): its repository, its data folder and the agents' copies of it.
+    /// A channel's own directory, `channels/<folder>/` (see `channel_folder`), which holds everything about it outside
+    /// the database (none for a direct conversation): its repository, its data folder and the agents' copies of it.
     pub fn channel(&self, channel: &Channel) -> Option<PathBuf> {
-        crate::channel_data::channel_folder(&self.root, channel)
+        (channel.kind == polybius_protocol::ChannelKind::Channel).then(|| self.channels().join(channel_folder(channel.id)))
     }
 
     /// A channel's data folder, for its large, changing files outside git (none for a direct conversation).
@@ -576,12 +586,10 @@ impl Layout {
         self.channel_copies(channel).join(format!("{}@cache", self.agent_name()))
     }
 
-    /// The folder of the agents' copies of a channel, in its channel folder (by its number, should it have none of its
-    /// own): every agent's, with their build caches and those set aside (removed whole when the channel is deleted,
-    /// see `work::forget_copies`).
+    /// The folder of the agents' copies of a channel, in its channel folder: every agent's, with their build caches and
+    /// those set aside (removed whole when the channel is deleted, see `work::forget_copies`).
     pub fn channel_copies(&self, channel: &Channel) -> PathBuf {
-        let own = self.channel(channel).unwrap_or_else(|| self.channels().join(channel.id.to_string()));
-        own.join("copies")
+        self.channels().join(channel_folder(channel.id)).join("copies")
     }
 
     /// A resident session's own copies on disk, for its place, each to be removed whole once the session closes: each
@@ -833,6 +841,11 @@ pub(crate) mod tests {
         channel
     }
 
+    /// A channel's folder in the workspace's, followed by `rest`: `channels/<folder><rest>`.
+    fn c(id: Id, rest: &str) -> String {
+        format!("channels/{}{rest}", channel_folder(id))
+    }
+
     #[test]
     fn the_layout_puts_each_thing_in_its_place() {
         let (home, data) = (PathBuf::from("/home/ada/.polybius"), PathBuf::from("/home/ada/polybius"));
@@ -851,11 +864,10 @@ pub(crate) mod tests {
             (layout.database_index(), w("workspace.db-shm")),
             (layout.files(), w("files")),
             (layout.avatars(), w("avatars")),
-            (layout.repository(7, "design"), w("channels/design/repository.git")),
-            (layout.repository(7, ""), w("channels/7/repository.git")),
+            (layout.repository(7), w(&c(7, "/repository.git"))),
             (layout.channels(), w("channels")),
-            (layout.channel(&design).unwrap(), w("channels/design")),
-            (layout.channel_data(&design).unwrap(), w("channels/design/data")),
+            (layout.channel(&design).unwrap(), w(&c(7, ""))),
+            (layout.channel_data(&design).unwrap(), w(&c(7, "/data"))),
             (layout.instructions(), w("AGENTS.md")),
             (layout.instructions_history(), w("instructions-history")),
             (layout.push_key(), h("keys/push.key")),
@@ -874,12 +886,12 @@ pub(crate) mod tests {
             (layout.proposals(), w("agents/claude/home/proposals")),
             (layout.proposal(), w("agents/claude/home/proposals/AGENTS.md")),
             (layout.outgoing(3), w("agents/claude/outgoing/3.bundle")),
-            (layout.copy_of(&design, None), w("channels/design/copies/claude")),
-            (layout.copy_of(&design, Some((4, Some(9)))), w("channels/design/copies/claude@4-9")),
-            (layout.copy_aside(&design, None, 19), w("channels/design/copies/claude@kept-19")),
-            (layout.copy_aside(&design, Some((4, None)), 19), w("channels/design/copies/claude@4-0-kept-19")),
-            (layout.cache_of(&design), w("channels/design/copies/claude@cache")),
-            (layout.channel_copies(&design), w("channels/design/copies")),
+            (layout.copy_of(&design, None), w(&c(7, "/copies/claude"))),
+            (layout.copy_of(&design, Some((4, Some(9)))), w(&c(7, "/copies/claude@4-9"))),
+            (layout.copy_aside(&design, None, 19), w(&c(7, "/copies/claude@kept-19"))),
+            (layout.copy_aside(&design, Some((4, None)), 19), w(&c(7, "/copies/claude@4-0-kept-19"))),
+            (layout.cache_of(&design), w(&c(7, "/copies/claude@cache"))),
+            (layout.channel_copies(&design), w(&c(7, "/copies"))),
             (layout.sessions(), w("agents/claude/sessions")),
             (layout.session((1, None)), w("agents/claude/sessions/1-0")),
             (layout.session_inboxes(), w("agents/claude/inbox")),
@@ -893,7 +905,7 @@ pub(crate) mod tests {
             assert_eq!(path, expected);
         }
         assert_eq!(layout.channel(&channel(8, "direct", ChannelKind::Direct)), None);
-        assert_eq!(layout.channel_data(&channel(9, ".hidden", ChannelKind::Channel)), Some(w("channels/9/data")));
+        assert_eq!(layout.channel_data(&channel(9, "renamed", ChannelKind::Channel)), Some(w(&c(9, "/data"))));
         // (`POLYBIUS_AGENT_CLAUDE_CONFIG` aside, which no test sets.)
         if std::env::var("POLYBIUS_AGENT_CLAUDE_CONFIG").is_err() {
             assert_eq!(layout.claude_config(), w("agents/claude/home/.claude"));
@@ -911,11 +923,11 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(
-            layout.chore_folders(&w("channels/design/copies/claude")),
-            vec![w("agents/claude"), w("channels/design/copies")]
+            layout.chore_folders(&w(&c(7, "/copies/claude"))),
+            vec![w("agents/claude"), w(&c(7, "/copies"))]
         );
-        assert_eq!(layout.chore_folders(&w("channels/design/copies")), vec![w("agents/claude"), w("channels/design/copies")]);
-        assert_eq!(layout.chore_folders(&w("channels/design/data")), vec![w("agents/claude")]);
+        assert_eq!(layout.chore_folders(&w(&c(7, "/copies"))), vec![w("agents/claude"), w(&c(7, "/copies"))]);
+        assert_eq!(layout.chore_folders(&w(&c(7, "/data"))), vec![w("agents/claude")]);
         assert_eq!(layout.chore_folders(&w("agents/claude/home")), vec![w("agents/claude")]);
         assert_eq!(layout.base_of(&h("build-slot")), home.as_path());
         assert_eq!(layout.base_of(&w("files")), layout.root());
@@ -954,17 +966,17 @@ pub(crate) mod tests {
             (aria.agent_tmp(), w("agents/aria/home/tmp")),
             (aria.proposals(), w("agents/aria/home/proposals")),
             (aria.outgoing(3), w("agents/aria/outgoing/3.bundle")),
-            (aria.copy_of(&design, None), w("channels/design/copies/aria")),
-            (aria.copy_of(&design, Some((4, Some(9)))), w("channels/design/copies/aria@4-9")),
-            (aria.copy_aside(&design, None, 19), w("channels/design/copies/aria@kept-19")),
-            (aria.cache_of(&design), w("channels/design/copies/aria@cache")),
+            (aria.copy_of(&design, None), w(&c(7, "/copies/aria"))),
+            (aria.copy_of(&design, Some((4, Some(9)))), w(&c(7, "/copies/aria@4-9"))),
+            (aria.copy_aside(&design, None, 19), w(&c(7, "/copies/aria@kept-19"))),
+            (aria.cache_of(&design), w(&c(7, "/copies/aria@cache"))),
             (aria.sessions(), w("agents/aria/sessions")),
             (aria.session((1, None)), w("agents/aria/sessions/1-0")),
             (aria.session_inbox((4, Some(9))), w("agents/aria/inbox/4-9")),
             (aria.claude_settings(), w("agents/aria/claude-settings.json")),
             // (What is the workspace's is the same for every agent: the build slot is shared.)
             (aria.database(), first.database()),
-            (aria.repository(7, "design"), first.repository(7, "design")),
+            (aria.repository(7), first.repository(7)),
             (aria.channel_copies(&design), first.channel_copies(&design)),
             (aria.build_slot(), first.build_slot()),
             (aria.build_lock(), first.build_lock()),
@@ -984,7 +996,7 @@ pub(crate) mod tests {
                 w("agents/aria/inbox")
             ]
         );
-        assert_eq!(aria.chore_folders(&w("channels/design/copies/aria")), vec![w("agents/aria"), w("channels/design/copies")]);
+        assert_eq!(aria.chore_folders(&w(&c(7, "/copies/aria"))), vec![w("agents/aria"), w(&c(7, "/copies"))]);
         // The first agent's folder is beside it, and the record names the first agent whichever agent the layout is for.
         assert_eq!(first.agent(), w("agents/claude"));
         assert_eq!(aria.record(), first.record());
@@ -1010,10 +1022,11 @@ pub(crate) mod tests {
         assert_eq!(
             found,
             vec![
-                ("design".to_owned(), aria.cache_of(&design)),
-                ("notes".to_owned(), layout.cache_of(&notes)),
-                ("design".to_owned(), aria.copy_of(&design, None).join("target")),
-                ("notes".to_owned(), layout.copy_of(&notes, None).join("target")),
+                // (By their folders' names: #notes's before #design's.)
+                (channel_folder(8), layout.cache_of(&notes)),
+                (channel_folder(7), aria.cache_of(&design)),
+                (channel_folder(8), layout.copy_of(&notes, None).join("target")),
+                (channel_folder(7), aria.copy_of(&design, None).join("target")),
             ]
         );
         assert_eq!(layout.copy_build_folders(), found, "the same, whichever agent asks");
@@ -1032,7 +1045,7 @@ pub(crate) mod tests {
         let new = root.join("new");
         let found = Layout::found_with(new.clone(), home.clone());
         assert_eq!((found.home(), found.data()), (root.join("home").as_path(), new.as_path()));
-        assert_eq!((found.workspace(), found.first_agent()), (default_workspace().as_str(), default_agent().as_str()));
+        assert!(is_folder_id(found.workspace()) && found.first_agent() == default_agent());
         // One with something else in it (its lock, say): a new one all the same.
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();
@@ -1073,9 +1086,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn names_make_folder_names() {
-        assert_eq!(folder_slug("Atlas").as_deref(), Some("atlas"));
-        assert_eq!(folder_slug("  My team / 2026 ").as_deref(), Some("my-team-2026"));
-        assert_eq!(folder_slug("…"), None);
+    fn folders_are_named_by_identifiers_that_never_change() {
+        // A channel's: from its number alone, the same each time, another for another channel.
+        assert_eq!(channel_folder(7), channel_folder(7));
+        assert_ne!(channel_folder(7), channel_folder(8));
+        // A workspace's: drawn anew each time.
+        assert_ne!(random_folder(), random_folder());
+        for name in [channel_folder(7), channel_folder(1 << 40), random_folder()] {
+            assert!(is_folder_id(&name), "{name}");
+        }
+        for name in ["design", "acme-labs", "ABCDEFGHIJKL", "abcdefghijk", "abcdefghijk-"] {
+            assert!(!is_folder_id(name), "{name}");
+        }
     }
 }

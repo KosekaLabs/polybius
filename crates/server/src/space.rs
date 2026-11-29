@@ -23,13 +23,13 @@ const ICON_SETTING: &str = "space_icon";
 /// The workspace's name until an admin sets one, unless `POLYBIUS_WORKSPACE_NAME` says otherwise.
 const DEFAULT_NAME: &str = "Polybius";
 
-/// A name: trimmed, 1 to `max` characters, no control characters.
+/// A name: tidied (`tidy_name`), 1 to `max` characters, no control characters.
 fn clean_name(raw: &str, max: usize, what: polybius_protocol::words::Words) -> ApiResult<String> {
-    let name = raw.trim();
+    let name = polybius_protocol::tidy_name(raw);
     if name.is_empty() || name.chars().count() > max || name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest(words("{what} is 1 to {max} characters.").with("what", what).with("max", max)));
     }
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 /// The workspace as it is now.
@@ -44,7 +44,15 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
     let default_branch = crate::repos::default_branch(db).await;
     let agent_reads_own_channels = agent_reads_own(db).await;
-    Ok(Space { name, icon, default_branch, agent_reads_own_channels })
+    let suggestions = crate::suggest::choice(db).await.on;
+    Ok(Space { name, icon, default_branch, agent_reads_own_channels, archive: false, suggestions })
+}
+
+/// The workspace as its people are shown it: with whether the server has an archive.
+pub async fn shown(state: &AppState) -> ApiResult<Space> {
+    let mut space = space(&state.db).await?;
+    space.archive = crate::archiving::folder(state).await?.is_some();
+    Ok(space)
 }
 
 /// The setting that says whether the agent reads only the channels of the person asking (`1`) or every channel (`0`).
@@ -57,8 +65,8 @@ pub async fn agent_reads_own(db: &Db) -> bool {
 }
 
 /// Tells everyone the space changed, and returns it.
-async fn updated(state: &AppState) -> ApiResult<Space> {
-    let space = space(&state.db).await?;
+pub async fn updated(state: &AppState) -> ApiResult<Space> {
+    let space = shown(state).await?;
     state.live.send_all(Event::SpaceUpdated(space.clone()));
     Ok(space)
 }
@@ -81,6 +89,8 @@ pub async fn edit(
         let _gate = state.writes.lock().await;
         if let Some(name) = &name {
             set_setting(&state.db, "space_name", Some(name)).await?;
+            // Its slug follows its name.
+            crate::workspaces::follow_name(&state, name).await?;
         }
         if let Some(branch) = branch {
             set_setting(&state.db, crate::repos::DEFAULT_BRANCH, Some(branch)).await?;

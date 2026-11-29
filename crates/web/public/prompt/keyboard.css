@@ -310,6 +310,11 @@
 	padding-bottom: calc(var(--own-keyboard, 0px) + var(--space, 10px));
 }
 
+/* A terminal the keyboard types into is fitted above it (terminal.rs follows its size): the prompt stays in sight. */
+:root.own-keyboard-up:has(.xterm-helper-textarea:focus) .terminal-body {
+	margin-bottom: calc(var(--term-gap) + var(--own-keyboard, 0px));
+}
+
 @media (prefers-reduced-motion: reduce) {
 	[data-keyboard-room]:not([data-keyboard-room="own"]),
 	.dialog-frame {
@@ -466,6 +471,19 @@
 
 	.pkb-face {
 		font-size: 19px;
+	}
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * A tablet: no wider than a phone on its side, centred at the screen's bottom, its rows a little taller (keys as wide
+ * as the screen would be too far apart for the thumbs).
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+@media (min-width: 700px) and (min-height: 600px) {
+	.pkb {
+		--pkb-row: 52px;
+		max-width: 760px;
+		margin-inline: auto;
 	}
 }
 

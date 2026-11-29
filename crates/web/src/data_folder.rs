@@ -156,7 +156,7 @@ pub fn settings_row(store: Store, channel_id: Id) -> View {
                     view! { p(class="truncate font-mono text-xs text-faint", title=path.get_clone()) { (path.get_clone()) } }
                 })
             }
-            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { (tr("Open")) }
+            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.pane.set(Pane::Folder))) { (tr("Open")) }
         }
     }
 }

@@ -9,7 +9,8 @@
 //! another person's page, in a live event or through the API. Everyone still sees that someone is writing: typing
 //! comes from here in any case (a change to a draft's words is typing, which stops four seconds after the last one),
 //! and recording and attaching from the client's own signals (see `presence`), never from the draft's text. Sending a
-//! message ends its draft for everyone.
+//! message ends its draft for everyone. Its writer's other pages (another device, another tab) are told it live as
+//! it changes, so their message box shows what this one does.
 //!
 //! A draft belongs to one party in one place. A person's comes from their client; an agent's from its workspace tools
 //! (`agent_tools`), which write it, add files to it and send it.
@@ -20,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Activity, Attachment, Draft, DraftUpdate, Event, Id, PlaceActivity, Timestamp};
+use polybius_protocol::{Activity, Attachment, Draft, DraftUpdate, Event, Id, PlaceActivity, RecordingShown, Timestamp};
 
 use crate::{AppState, db::Db, presence::Audience};
 
@@ -45,10 +46,15 @@ struct Kept {
     attachments: Vec<Attachment>,
     /// The live connection recording a voice message there, if one is (only it can stop it, or its closing).
     recording: Option<u64>,
+    /// That recording, as the writer's other devices show it.
+    recording_shown: Option<RecordingShown>,
     started_at: Timestamp,
     updated_at: Timestamp,
     /// The place's other members when it was last told (its writer left out): those of them who see it heard of it.
     audience: Arc<[Id]>,
+    /// Its revision, and the page whose change made it (see `DraftUpdate::base`).
+    revision: u64,
+    page: Option<String>,
 }
 
 impl Kept {
@@ -73,6 +79,8 @@ pub struct Outcome {
     pub told: Told,
     pub typing: Option<bool>,
     pub began: bool,
+    /// The change was refused, made on an older copy: the draft as it is (none: it ended), for the page that sent it.
+    pub stale: Option<Option<Draft>>,
 }
 
 /// A draft as the database keeps it: its text, its files' ids, when it began and when it last changed.
@@ -94,6 +102,10 @@ pub struct Drafts {
     agents: HashSet<Id>,
     /// Whether the agents were read from the database yet.
     agents_known: bool,
+    /// The last revision given (they only grow, and start from the clock, so none is given twice across restarts).
+    last_revision: u64,
+    /// The revision each draft ended at (sent, or emptied): a page that missed the end cannot bring it back.
+    ended_at: HashMap<Key, (u64, Option<String>)>,
 }
 
 fn shown(key: Key, kept: &Kept) -> Draft {
@@ -104,9 +116,16 @@ fn shown(key: Key, kept: &Kept) -> Draft {
         body: kept.body.clone(),
         attachments: kept.attachments.clone(),
         recording: kept.recording.is_some(),
+        recording_shown: kept.recording.and(kept.recording_shown.clone()),
         started_at: kept.started_at,
         updated_at: kept.updated_at,
+        revision: kept.revision,
     }
+}
+
+/// What of a draft its writer's other pages show: its text, its files and the recording under way.
+fn same_as(draft: &Draft) -> (String, Vec<Id>, bool, Option<RecordingShown>) {
+    (draft.body.clone(), ids(&draft.attachments), draft.recording, draft.recording_shown.clone())
 }
 
 fn ended(key: Key, posted: Option<Id>) -> Event {
@@ -114,6 +133,37 @@ fn ended(key: Key, posted: Option<Id>) -> Event {
 }
 
 impl Drafts {
+    /// A new revision.
+    fn next_revision(&mut self) -> u64 {
+        #[allow(clippy::cast_sign_loss)]
+        let clock = (crate::db::now().max(0) as u64).saturating_mul(1000);
+        self.last_revision = (self.last_revision + 1).max(clock);
+        self.last_revision
+    }
+
+    /// Whether a change from `page`, made on the revision `base` (none: the page knew of no draft there), is stale: the
+    /// draft was changed since by another page, or ended by one. A change from no page (an agent's, an older client's)
+    /// never is. On a draft read back after a restart (no page made it), a page that knew of none, or of it or later,
+    /// goes on (what was typed while the server was away goes), and one that held an older draft is stale.
+    fn stale(&self, key: Key, base: Option<u64>, page: Option<&str>) -> bool {
+        let Some(page) = page else { return false };
+        match (self.kept.get(&key), base) {
+            (Some(kept), _) if kept.page.as_deref() == Some(page) => false,
+            // (A draft read back after a restart, or last changed from no page: a page that knew it, or a later one,
+            // goes on from it; one that held an older one is stale. Read back, its revision is when it was last saved.)
+            (Some(kept), Some(base)) if kept.page.is_none() => base < kept.revision,
+            (Some(kept), None) if kept.page.is_none() => false,
+            (Some(kept), Some(base)) => kept.revision != base,
+            // (It knew of none, and another page wrote one since.)
+            (Some(_), None) => true,
+            // (Ended since by another page; the page that emptied it goes on from nothing.)
+            (None, Some(base)) => {
+                self.ended_at.get(&key).is_some_and(|(ended, by)| *ended > base && by.as_deref() != Some(page))
+            }
+            (None, None) => false,
+        }
+    }
+
     fn shares(&self, user: Id) -> bool {
         !self.private.contains(&user)
     }
@@ -172,6 +222,10 @@ impl Drafts {
             return Outcome::default();
         }
         let key = (user, update.channel_id, update.thread_root);
+        if self.stale(key, update.base, update.page.as_deref()) {
+            let now = self.kept.get(&key).map(|kept| shown(key, kept));
+            return Outcome { stale: Some(now), ..Outcome::default() };
+        }
         let audience: Arc<[Id]> = members.iter().copied().filter(|m| *m != user).collect();
         let before = self.kept.get(&key).cloned();
         let body: String = update.body.chars().take(MAX_BODY).collect();
@@ -181,6 +235,12 @@ impl Drafts {
             _ if update.recording => Some(connection),
             Some(other) if other != connection => Some(other),
             _ => None,
+        };
+        // (As the recording connection last said it; another's change leaves it.)
+        let recording_shown = match recording {
+            Some(by) if by == connection => update.recording_shown.clone(),
+            Some(_) => before.as_ref().and_then(|k| k.recording_shown.clone()),
+            None => None,
         };
         let new_words = words(&body);
         let old_words = before.as_ref().map(|k| words(&k.body)).unwrap_or_default();
@@ -195,12 +255,19 @@ impl Drafts {
             body,
             attachments,
             recording,
+            recording_shown,
             started_at: before.as_ref().map_or(now, |k| k.started_at),
             updated_at: now,
             audience: audience.clone(),
+            revision: before.as_ref().map_or(0, |k| k.revision),
+            page: update.page.clone(),
         };
         if next.is_empty() {
-            return Outcome { told: self.end(key, None), typing, began: false };
+            let told = self.end(key, None);
+            if let Some(ended) = self.ended_at.get_mut(&key) {
+                ended.1.clone_from(&update.page);
+            }
+            return Outcome { told, typing, began: false, stale: None };
         }
         // (An emptied draft is gone: there is none before only when the box was empty.)
         let began = before.is_none();
@@ -208,9 +275,17 @@ impl Drafts {
             before.as_ref().is_none_or(|k| k.body != next.body || ids(&k.attachments) != ids(&next.attachments));
         let changed = changed_content || before.as_ref().is_some_and(|k| k.recording.is_some() != next.recording.is_some());
         if !changed {
-            // (The audience is kept as it was told.)
-            return Outcome { told: Vec::new(), typing, began };
+            // (The audience is kept as it was told; the recording, paused or going on, as it is now: only the writer's
+            // other pages show it.)
+            if let Some(kept) = self.kept.get_mut(&key) {
+                kept.recording_shown = next.recording_shown;
+                kept.recording = next.recording;
+            }
+            return Outcome { told: Vec::new(), typing, began, stale: None };
         }
+        let mut next = next;
+        next.revision = self.next_revision();
+        self.ended_at.remove(&key);
         if changed_content {
             self.unwritten.insert(key);
         }
@@ -222,12 +297,14 @@ impl Drafts {
         }
         told.extend(self.telling(user, &audience, Event::Draft(shown(key, &next))));
         self.kept.insert(key, next);
-        Outcome { told, typing, began }
+        Outcome { told, typing, began, stale: None }
     }
 
     /// Ends a draft: it was emptied, or sent (`posted`: the message it became). Its audience hears it is gone.
     pub fn end(&mut self, key: Key, posted: Option<Id>) -> Told {
         let Some(kept) = self.kept.remove(&key) else { return Vec::new() };
+        let revision = self.next_revision();
+        self.ended_at.insert(key, (revision, None));
         self.unwritten.insert(key);
         self.telling(key.0, &kept.audience, ended(key, posted)).into_iter().collect()
     }
@@ -265,18 +342,19 @@ impl Drafts {
         told
     }
 
+    /// Where `user`'s live connection `connection` records.
+    pub fn recorded_by(&self, user: Id, connection: u64) -> Vec<Key> {
+        self.kept.iter().filter(|(key, kept)| key.0 == user && kept.recording == Some(connection)).map(|(k, _)| *k).collect()
+    }
+
     /// A live connection of `user`'s closed: what it was recording stops.
     pub fn disconnected(&mut self, user: Id, connection: u64, now: Timestamp) -> Told {
-        let recorded: Vec<Key> = self
-            .kept
-            .iter()
-            .filter(|(key, kept)| key.0 == user && kept.recording == Some(connection))
-            .map(|(k, _)| *k)
-            .collect();
+        let recorded = self.recorded_by(user, connection);
         let mut told = Vec::new();
         for key in recorded {
             let Some(kept) = self.kept.get_mut(&key) else { continue };
             kept.recording = None;
+            kept.recording_shown = None;
             kept.updated_at = now;
             if kept.is_empty() {
                 told.extend(self.end(key, None));
@@ -334,7 +412,21 @@ impl Drafts {
         self.private.extend(private);
         for (key, body, attachments, started_at, updated_at, members) in drafts {
             let audience: Arc<[Id]> = members.into_iter().filter(|m| *m != key.0).collect();
-            let kept = Kept { body, attachments, recording: None, started_at, updated_at, audience };
+            // (Its revision is when it was last saved, as its pages' were made then: an older page's is stale.)
+            #[allow(clippy::cast_sign_loss)]
+            let revision = (updated_at.max(0) as u64).saturating_mul(1000);
+            self.last_revision = self.last_revision.max(revision);
+            let kept = Kept {
+                body,
+                attachments,
+                recording: None,
+                recording_shown: None,
+                started_at,
+                updated_at,
+                audience,
+                revision,
+                page: None,
+            };
             if !kept.is_empty() {
                 self.kept.insert(key, kept);
             }
@@ -344,6 +436,25 @@ impl Drafts {
     /// The files' ids a draft holds now (to tell whether they changed).
     pub fn attachment_ids(&self, key: Key) -> Option<Vec<Id>> {
         self.kept.get(&key).map(|k| ids(&k.attachments))
+    }
+
+    /// A file of drafts changed (a voice message's transcript came, or its writer corrected it): every draft holding it
+    /// holds it as it is now, and those who see those drafts are told.
+    pub fn renewed(&mut self, attachment: &Attachment) -> Told {
+        let mut told = Vec::new();
+        let keys: Vec<Key> =
+            self.kept.iter().filter(|(_, k)| k.attachments.iter().any(|a| a.id == attachment.id)).map(|(key, _)| *key).collect();
+        for key in keys {
+            let Some(kept) = self.kept.get_mut(&key) else { continue };
+            for held in kept.attachments.iter_mut().filter(|a| a.id == attachment.id) {
+                *held = attachment.clone();
+            }
+            let (audience, draft) = (kept.audience.clone(), shown(key, kept));
+            // (Its writer's pages too: their message box shows the transcript.)
+            told.push((Arc::from([key.0]), Event::Draft(draft.clone())));
+            told.extend(self.telling(key.0, &audience, Event::Draft(draft)));
+        }
+        told
     }
 
     /// The files a draft holds now.
@@ -399,8 +510,32 @@ pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate
     let now = crate::db::now();
     let before = state.live.drafts(|d| d.body(key)).unwrap_or_default();
     let after = update.body.clone();
-    let outcome = state.live.drafts(|d| d.update(me, connection, update, attachments, &audience.members, now));
+    // (What it was, the change and what it is, under one hold: two changes at once never tell an older state last.)
+    let (was, outcome, is) = state.live.drafts(|d| {
+        let was = d.draft(key).map(|d| same_as(&d));
+        let outcome = d.update(me, connection, update, attachments, &audience.members, now);
+        (was, outcome, d.draft(key))
+    });
+    // (A page that was away sent what it held then: it is told the draft as it is, and nothing changes.)
+    if let Some(draft) = outcome.stale {
+        state.live.send_to(connection, Event::DraftStale { channel_id: key.1, thread_root: key.2, draft });
+        return;
+    }
+    // The page is told the revision its change made, which its next one is made on.
+    if let Some(draft) = &is
+        && was.as_ref() != Some(&same_as(draft))
+    {
+        state.live.send_to(connection, Event::DraftTaken { channel_id: key.1, thread_root: key.2, revision: draft.revision });
+    }
     tell(state, outcome.told);
+    // The writer's other pages follow it: their message box there shows what this one does.
+    if is.as_ref().map(same_as) != was {
+        let event = match is {
+            Some(draft) => Event::Draft(draft),
+            None => ended(key, None),
+        };
+        state.live.send_except(vec![me], connection, event);
+    }
     // (An agent is told that someone writes to it: in their direct conversation, or a channel's draft that comes to
     // mention it, see `writing`.)
     if outcome.began {
@@ -425,6 +560,8 @@ pub async fn posted(state: &AppState, user: Id, channel_id: Id, thread_roots: &[
     for thread_root in thread_roots.iter().copied().collect::<HashSet<_>>() {
         let told = state.live.drafts(|d| d.end((user, channel_id, thread_root), Some(message)));
         tell(state, told);
+        // (Its writer's other pages empty their box there: it is a message now.)
+        state.live.send(Some(vec![user]), ended((user, channel_id, thread_root), Some(message)));
         typing(state, user, channel_id, thread_root, false, Audience::default()).await;
     }
 }
@@ -432,8 +569,17 @@ pub async fn posted(state: &AppState, user: Id, channel_id: Id, thread_roots: &[
 /// A live connection of `user`'s closed: what it was recording stops.
 pub fn disconnected(state: &AppState, user: Id, connection: u64) {
     let now = crate::db::now();
+    let stopped = state.live.drafts(|d| d.recorded_by(user, connection));
     let told = state.live.drafts(|d| d.disconnected(user, connection, now));
     tell(state, told);
+    // (Its writer's other pages no longer show it recording.)
+    for key in stopped {
+        let event = match state.live.drafts(|d| d.draft(key)) {
+            Some(draft) => Event::Draft(draft),
+            None => ended(key, None),
+        };
+        state.live.send(Some(vec![user]), event);
+    }
 }
 
 /// Whether `user` shares their drafts live, stored and told.
@@ -607,7 +753,7 @@ mod tests {
     }
 
     fn update(body: &str) -> DraftUpdate {
-        DraftUpdate { channel_id: HERE, thread_root: None, body: body.to_owned(), attachments: Vec::new(), recording: false }
+        DraftUpdate { channel_id: HERE, body: body.to_owned(), ..DraftUpdate::default() }
     }
 
     fn file(id: Id) -> Attachment {
@@ -624,6 +770,97 @@ mod tests {
 
     fn audience(told: &Told) -> Vec<Vec<Id>> {
         told.iter().map(|(who, _)| who.to_vec()).collect()
+    }
+
+    #[test]
+    fn a_file_renewed_is_renewed_in_every_draft_holding_it() {
+        let mut drafts = drafts();
+        let mut voice = file(5);
+        voice.kind = AttachmentKind::Voice;
+        let mut body = update("Hi \u{FFFC}");
+        body.attachments = vec![5];
+        drafts.update(ADA, 1, body, vec![voice.clone()], &members(), 1_000);
+        // Its transcript came: the draft holds it, and the agents there are told.
+        voice.transcript = Some("Hello there".into());
+        let told = drafts.renewed(&voice);
+        assert_eq!(audience(&told), vec![vec![ADA], vec![AI]], "its writer's pages, and the agents");
+        let draft = drafts.draft((ADA, HERE, None)).unwrap();
+        assert_eq!(draft.attachments[0].transcript.as_deref(), Some("Hello there"));
+        // A file no draft holds changes nothing.
+        assert!(drafts.renewed(&file(9)).is_empty());
+    }
+
+    #[test]
+    fn a_page_that_was_away_cannot_overwrite_what_another_wrote_since() {
+        let mut drafts = drafts();
+        let key = (ADA, HERE, None);
+        let from = |page: &str, base: Option<u64>, body: &str| DraftUpdate {
+            base,
+            page: Some(page.to_owned()),
+            ..update(body)
+        };
+        // The phone begins it; the computer hears it, then writes on, change after change.
+        assert!(drafts.update(ADA, 1, from("phone", None, "Old"), Vec::new(), &members(), 1_000).stale.is_none());
+        let heard = drafts.draft(key).unwrap().revision;
+        assert!(drafts.update(ADA, 2, from("desk", Some(heard), "New"), Vec::new(), &members(), 2_000).stale.is_none());
+        assert!(drafts.update(ADA, 2, from("desk", Some(heard), "Newer"), Vec::new(), &members(), 3_000).stale.is_none());
+        let now = drafts.draft(key).unwrap();
+        assert!(now.revision > heard, "each change a new revision");
+        // The phone, back from sleep, sends what it held: refused, and told the draft as it is.
+        let outcome = drafts.update(ADA, 3, from("phone", Some(heard), "Old"), Vec::new(), &members(), 4_000);
+        assert_eq!(outcome.stale.flatten().map(|d| d.body), Some("Newer".to_owned()));
+        assert_eq!(drafts.draft(key).unwrap().body, "Newer");
+        // Once it heard it, its own change goes.
+        let outcome = drafts.update(ADA, 3, from("phone", Some(now.revision), "Newer, from the phone"), Vec::new(), &members(), 5_000);
+        assert!(outcome.stale.is_none());
+        assert_eq!(drafts.draft(key).unwrap().body, "Newer, from the phone");
+        // Sent from the computer: a page that missed it cannot bring the draft back; one begun anew (no base) can.
+        let before_end = drafts.draft(key).unwrap().revision;
+        drafts.end(key, Some(9));
+        let outcome = drafts.update(ADA, 2, from("desk", Some(before_end), "Newer, from the phone"), Vec::new(), &members(), 6_000);
+        assert_eq!(outcome.stale, Some(None));
+        assert!(drafts.draft(key).is_none());
+        assert!(drafts.update(ADA, 2, from("desk", None, "Another"), Vec::new(), &members(), 7_000).stale.is_none());
+        assert_eq!(drafts.draft(key).unwrap().body, "Another");
+        // The phone, which knew of no draft there (it had sent its own), wakes and says its box is empty: refused, for
+        // the computer has begun one since.
+        let outcome = drafts.update(ADA, 3, from("phone", None, ""), Vec::new(), &members(), 7_500);
+        assert_eq!(outcome.stale.flatten().map(|d| d.body), Some("Another".to_owned()));
+        assert_eq!(drafts.draft(key).unwrap().body, "Another");
+        // A page that names no page (an agent, an older client) is never refused.
+        assert!(drafts.update(ADA, 4, update("Plain"), Vec::new(), &members(), 8_000).stale.is_none());
+        // Read back after a restart (last saved at 1 ms, so its revisions then were from 1 000 on), a draft takes the
+        // change of a page that knew it: what was typed meanwhile goes. A page that held an older one is refused.
+        let mut restarted = self::drafts();
+        restarted.restore(vec![(key, "Kept".into(), Vec::new(), 1, 1, members())], Vec::new());
+        let outcome = restarted.update(ADA, 6, from("tab", Some(999), "Ke"), Vec::new(), &members(), 9_000);
+        assert_eq!(outcome.stale.flatten().map(|d| d.body), Some("Kept".to_owned()));
+        let outcome = restarted.update(ADA, 5, from("phone", Some(1_000), "Kept, and typed while it was away"), Vec::new(), &members(), 9_000);
+        assert!(outcome.stale.is_none());
+        assert_eq!(restarted.draft(key).unwrap().body, "Kept, and typed while it was away");
+    }
+
+    #[test]
+    fn a_page_that_emptied_its_draft_goes_on_from_its_old_revision() {
+        // (Its own end is not echoed back to it: a late word of the revision it had may still come.)
+        let mut drafts = drafts();
+        let key = (ADA, HERE, None);
+        let from = |page: &str, base: Option<u64>, body: &str| DraftUpdate {
+            base,
+            page: Some(page.to_owned()),
+            ..update(body)
+        };
+        drafts.update(ADA, 1, from("phone", None, "hello"), Vec::new(), &members(), 1_000);
+        let had = drafts.draft(key).unwrap().revision;
+        drafts.update(ADA, 1, from("phone", None, ""), Vec::new(), &members(), 2_000);
+        assert!(drafts.draft(key).is_none());
+        let outcome = drafts.update(ADA, 1, from("phone", Some(had), "b"), Vec::new(), &members(), 3_000);
+        assert!(outcome.stale.is_none());
+        assert_eq!(drafts.draft(key).unwrap().body, "b");
+        // Another page that held it then is refused.
+        drafts.update(ADA, 1, from("phone", Some(drafts.draft(key).unwrap().revision), ""), Vec::new(), &members(), 4_000);
+        let outcome = drafts.update(ADA, 2, from("desk", Some(had), "hello!"), Vec::new(), &members(), 5_000);
+        assert_eq!(outcome.stale, Some(None));
     }
 
     #[test]
@@ -805,6 +1042,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_shows_its_time_and_live_key_as_its_device_says_them() {
+        let mut drafts = drafts();
+        let shown = |from, held_ms| RecordingShown { from, held_ms, live: "k1".into(), page: None };
+        let recording = |held| DraftUpdate { recording: true, recording_shown: Some(shown(100, held)), ..update("") };
+        drafts.update(ADA, 1, recording(None), Vec::new(), &members(), 0);
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, Some(shown(100, None)));
+        // Paused: kept, though nobody else is told (only her other pages show it).
+        assert!(drafts.update(ADA, 1, recording(Some(4_000)), Vec::new(), &members(), 5).told.is_empty());
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, Some(shown(100, Some(4_000))));
+        // Another device's change leaves it as the recording one said it.
+        drafts.update(ADA, 2, update("Hi"), Vec::new(), &members(), 6);
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, Some(shown(100, Some(4_000))));
+        // Its connection closing ends it.
+        assert_eq!(drafts.recorded_by(ADA, 1), vec![(ADA, HERE, None)]);
+        drafts.disconnected(ADA, 1, 7);
+        assert_eq!(drafts.draft((ADA, HERE, None)).unwrap().recording_shown, None);
+    }
+
+    #[test]
     fn sending_ends_the_draft_as_the_message() {
         let mut drafts = drafts();
         drafts.update(ADA, 1, DraftUpdate { thread_root: Some(40), ..update("In the thread") }, Vec::new(), &members(), 0);
@@ -941,11 +1197,14 @@ mod tests {
             thread_root: None,
             body: "Plan \u{FFFC}".into(),
             attachments: vec![1, 2],
-            recording: false,
+            ..DraftUpdate::default()
         };
         take(&state, 1, 1, draft, general.clone()).await;
         let events = heard.drain();
-        let relayed: Vec<_> = events.iter().filter(|(_, e)| matches!(e, Event::Draft(_))).collect();
+        // (Her own other pages get it too, for their box to follow.)
+        let own = |who: &Option<Vec<Id>>| who.as_deref() == Some(&[1][..]);
+        assert!(events.iter().any(|(who, e)| own(who) && matches!(e, Event::Draft(_))), "to her other pages");
+        let relayed: Vec<_> = events.iter().filter(|(who, e)| !own(who) && matches!(e, Event::Draft(_))).collect();
         assert_eq!(relayed.len(), 1);
         assert_eq!(relayed[0].0.as_deref(), Some(&[4][..]), "to the agent alone, never to Bo");
         let Event::Draft(shown) = &relayed[0].1 else { panic!() };
@@ -1014,14 +1273,19 @@ mod tests {
         let general = members_of(&state, 1).await;
         let secret = "Between you and the agent";
         take(&state, 1, 1, DraftUpdate { channel_id: 1, body: secret.into(), ..DraftUpdate::default() }, general).await;
-        // Not in any live event a person gets: only the agent's, and only that someone is writing.
+        // Not in any live event another person gets: only the agent's and its writer's own other pages, and only that
+        // someone is writing.
         let events = heard.drain();
         for (who, event) in &events {
             let said = format!("{event:?}");
             if said.contains(secret) {
-                assert_eq!(who.as_deref(), Some(&[4][..]), "{event:?}");
+                assert!(matches!(who.as_deref(), Some([4] | [1])), "{who:?} {event:?}");
             }
         }
+        assert!(
+            events.iter().any(|(who, e)| who.as_deref() == Some(&[1][..]) && matches!(e, Event::Draft(d) if d.body == secret)),
+            "its writer's other pages follow it"
+        );
         assert!(events.iter().any(|(_, e)| matches!(e, Event::Activity { active: true, .. })));
         // Nor through the API: Bo's workspace holds no draft of Ada's.
         let axum::Json(shown) =

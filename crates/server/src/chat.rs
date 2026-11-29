@@ -9,7 +9,7 @@ use axum::{
 use polybius_protocol::words::words;
 use polybius_protocol::{
     AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel,
-    NewDirect, NewMessage, Push, Role, SentFrom, User, Workspace,
+    NewDirect, NewMessage, Push, Role, SentFrom, User, Via, Workspace,
     access::{self, Act, Standing},
     words::Notice,
 };
@@ -32,7 +32,8 @@ const ICON_STYLES: &[&str] = &["linear", "bold", "bold-duotone", "line-duotone",
 /// The columns `message_from` reads, in order, with the thread's reply count and how many edits are kept.
 const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m.body, m.created_at, m.edited_at,
      (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push,
-     (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0), m.sent_from";
+     (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0), m.sent_from, m.via_agent,
+     m.via_asked_in, m.via_asked_thread";
 
 /// What the `push` column of a notice of Polybius's own holds (see `post_notice`) when it keeps no words, instead of a
 /// push.
@@ -88,6 +89,11 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         by_polybius,
         notice,
         sent_from: row.get::<Option<String>>(10)?.and_then(|json| serde_json::from_str(&json).ok()),
+        via: row.get::<Option<Id>>(11)?.map(|agent_id| polybius_protocol::Via {
+            agent_id,
+            asked_in: row.get(12).ok().flatten(),
+            asked_thread: row.get(13).ok().flatten(),
+        }),
     })
 }
 
@@ -127,7 +133,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
                         c.icon, c.created_by, r.name,
                         COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
                         (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND role = 'lead'),
-                        c.picture, c.archived_at
+                        c.picture, c.archived_at, c.versioning
                  FROM channels c LEFT JOIN repositories r ON r.channel_id = c.id
                  WHERE {condition} ORDER BY lower(shown), c.id"
             ),
@@ -151,6 +157,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             leads: ids(leads),
             picture: row.get(10)?,
             archived_at: row.get(11)?,
+            versioning: polybius_protocol::Versioning::from_id(&row.get::<String>(12)?),
         });
     }
     Ok(channels)
@@ -275,12 +282,16 @@ pub fn slug_of(display_name: &str) -> String {
     if slug.is_empty() { "channel".to_owned() } else { slug.to_owned() }
 }
 
-/// A new channel's slug: its display name's, with a number after it when another channel has it already.
-async fn free_slug(conn: &turso::Connection, display_name: &str) -> ApiResult<String> {
+/// A channel's slug: its display name's, with a number after it when another channel (but `except`, the one renamed)
+/// has it already.
+pub(crate) async fn free_slug(conn: &turso::Connection, display_name: &str, except: Option<Id>) -> ApiResult<String> {
     let slug = slug_of(display_name);
     for candidate in std::iter::once(slug.clone()).chain((2..1000).map(|n| format!("{slug}-{n}"))) {
         let mut rows = conn
-            .query("SELECT 1 FROM channels WHERE kind = 'channel' AND lower(name) = lower(?1)", [candidate.as_str()])
+            .query(
+                "SELECT 1 FROM channels WHERE kind = 'channel' AND lower(name) = lower(?1) AND id != ?2",
+                (candidate.as_str(), except.unwrap_or(0)),
+            )
             .await?;
         if rows.next().await?.is_none() {
             return Ok(candidate);
@@ -326,7 +337,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     )
     .await?;
     let channel_order = crate::order::order_for(&state.db, me.id).await?;
-    let space = crate::space::space(&state.db).await?;
+    let space = crate::space::shown(&state).await?;
     let powers = crate::access::powers(&state.db, &me).await?;
     let terminal = crate::terminal::offered(&Standing::new(&me, powers));
     let now = crate::db::now();
@@ -341,6 +352,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let update_available = crate::updates::mark_for(&me);
     let read_state = crate::reads::states(&state.db, me.id).await?;
     let language = crate::db::setting(&state.accounts, &crate::profile::language_key(me.id)).await?;
+    let clock = crate::db::setting(&state.accounts, &crate::profile::clock_key(me.id)).await?;
     let workspaces = crate::workspaces::entries_for(&state.install, me.id).await?;
     Ok(Json(Workspace {
         me,
@@ -358,7 +370,8 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         update_available,
         read_state,
         language,
-        slug: state.workspace.slug.clone(),
+        clock,
+        slug: state.workspace.slug(),
         workspaces,
     }))
 }
@@ -371,7 +384,13 @@ pub async fn create_channel(
 ) -> ApiResult<(StatusCode, Json<Channel>)> {
     to_completion(async move {
         crate::access::require_role(&me, Act::CreateChannel)?;
-        let channel = make_channel(&state, &me, &form.display_name, &form.topic, form.icon.as_deref(), form.members).await?;
+        let mut channel =
+            make_channel(&state, &me, &form.display_name, &form.topic, form.icon.as_deref(), form.members).await?;
+        if form.versioning != channel.versioning {
+            set_versioning(&state, channel.id, form.versioning).await?;
+            channel = channel_by_id(&state.db, channel.id).await?.ok_or(ApiError::Internal)?;
+            state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        }
         Ok((StatusCode::CREATED, Json(channel)))
     })
     .await
@@ -406,7 +425,7 @@ pub async fn make_channel(
         let conn = state.db.conn().await;
         let created = now();
         conn.execute("BEGIN", ()).await?;
-        let slug = match free_slug(&conn, &display_name).await {
+        let slug = match free_slug(&conn, &display_name, None).await {
             Ok(slug) => slug,
             Err(e) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -450,11 +469,23 @@ pub async fn make_channel(
     }
     let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
     let text = format!("Made #{} ({}).", channel.name, channel.shown_name());
-    crate::logbook::write_in(state, &channel, None, crate::logbook::Entry::new(crate::logbook::kind::PEOPLE, &me.display_name, text)).await;
+    crate::logbook::write_in(
+        state,
+        &channel,
+        None,
+        crate::logbook::Entry::new(crate::logbook::kind::PEOPLE, &me.display_name, text),
+    )
+    .await;
     // It goes at the end of the channels' order.
     crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
     Ok(channel)
+}
+
+/// Sets how the channel `id`'s repository is versioned.
+async fn set_versioning(state: &AppState, id: Id, versioning: polybius_protocol::Versioning) -> ApiResult<()> {
+    state.db.conn().await.execute("UPDATE channels SET versioning = ?1 WHERE id = ?2", (versioning.id(), id)).await?;
+    Ok(())
 }
 
 /// The channel `id` for a change to the channel itself: `me` must be in it, and it must be a channel (a direct
@@ -492,8 +523,8 @@ pub async fn channel_to_run(db: &Db, id: Id, access: &crate::access::Access) -> 
         .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into()))
 }
 
-/// `PATCH /api/channels/{id}`: whoever manages the channel changes its display name, topic or icon (its slug never
-/// changes).
+/// `PATCH /api/channels/{id}`: whoever manages the channel changes its display name, topic or icon. Its slug follows
+/// its name, and everything that goes by it (see `slugs`).
 pub async fn edit_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -505,7 +536,11 @@ pub async fn edit_channel(
         let topic = form.topic.as_deref().map(clean_topic);
         let icon = form.icon.as_deref().map(clean_icon).transpose()?;
         let _gate = state.writes.lock().await;
-        channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
+        let before = channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
+        let renamed = match &name {
+            Some(name) => crate::slugs::follow(&state, &before, name, &me).await?,
+            None => None,
+        };
         {
             let conn = state.db.conn().await;
             if let Some(name) = &name {
@@ -517,6 +552,9 @@ pub async fn edit_channel(
             if let Some(icon) = &icon {
                 conn.execute("UPDATE channels SET icon = ?1 WHERE id = ?2", (icon.as_deref(), id)).await?;
             }
+            if let Some(versioning) = form.versioning {
+                conn.execute("UPDATE channels SET versioning = ?1 WHERE id = ?2", (versioning.id(), id)).await?;
+            }
         }
         // An icon chosen takes the place of the picture.
         if icon.as_ref().is_some_and(Option::is_some) {
@@ -524,6 +562,19 @@ pub async fn edit_channel(
         }
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        if let Some((slug, moved)) = renamed {
+            let text = format!(
+                "Renamed #{} to #{slug} ({}): the links to its documents followed in {} messages, {} repositories' notes \
+                 and {} agents' memories.",
+                before.name,
+                channel.shown_name(),
+                moved.messages,
+                moved.repositories,
+                moved.memories,
+            );
+            let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text);
+            crate::logbook::write_in(&state, &channel, None, entry).await;
+        }
         Ok(Json(channel))
     })
     .await
@@ -722,12 +773,17 @@ pub struct Page {
     thread: Option<Id>,
     /// Only messages older than this one.
     before: Option<Id>,
+    /// Only messages newer than this one: the oldest of them (reading on towards the latest).
+    after: Option<Id>,
+    /// The messages around this one (a link to it followed): as many before it as after it, it among them.
+    around: Option<Id>,
     limit: Option<i64>,
 }
 
-/// `GET /api/channels/{id}/messages?thread=&before=&limit=`: a page of a place's messages, oldest first, its latest
-/// unless `before` asks for older ones: the conversation's outside threads (not the replies in threads), or with
-/// `thread`, that thread's (its first message and its replies).
+/// `GET /api/channels/{id}/messages?thread=&before=&after=&around=&limit=`: a page of a place's messages, oldest
+/// first, its latest unless `before` asks for older ones, `after` for the next ones after a message, or `around` for
+/// those around a message (a link to it followed, however far back): the conversation's outside threads (not the
+/// replies in threads), or with `thread`, that thread's (its first message and its replies).
 pub async fn list_messages(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -744,8 +800,55 @@ pub async fn list_messages(
         None => None,
     };
     let limit = page.limit.unwrap_or(50);
+    if let Some(at) = page.around {
+        return Ok(Json(messages_around(&state.db, id, thread_root, at, limit).await?));
+    }
+    if let Some(after) = page.after {
+        return Ok(Json(oldest_after(&state.db, id, thread_root, after, limit).await?));
+    }
     let before = page.before.unwrap_or(i64::MAX);
     Ok(Json(messages_before(&state.db, id, thread_root, before, limit).await?))
+}
+
+/// The messages of a place around the message `at`, oldest first: up to half of `limit` before it, it (when it is
+/// there), and up to half after it, so that a page shows it in the middle of what came before and after.
+pub async fn messages_around(db: &Db, channel_id: Id, thread_root: Option<Id>, at: Id, limit: i64) -> ApiResult<Vec<Message>> {
+    let half = (limit.clamp(2, MAX_PAGE) / 2).max(1);
+    let mut messages = newest_before(db, channel_id, thread_root, at.saturating_add(1), Some(half + 1)).await?;
+    messages.extend(oldest_after(db, channel_id, thread_root, at, half).await?);
+    Ok(messages)
+}
+
+/// The messages of a place that came after the message `after`, oldest first: the first `limit` of them (never more
+/// than a page holds), to read on from there towards the latest.
+pub async fn oldest_after(db: &Db, channel_id: Id, thread_root: Option<Id>, after: Id, limit: i64) -> ApiResult<Vec<Message>> {
+    let limit = limit.clamp(1, MAX_PAGE);
+    let mut messages = {
+        let conn = db.conn().await;
+        let here = in_place(thread_root);
+        let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {here} AND m.id > ?3 ORDER BY m.id LIMIT ?4");
+        let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after, limit)).await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
+    complete(db, &mut messages).await?;
+    Ok(messages)
+}
+
+/// `GET /api/messages/{id}`: a message, for who may read its conversation (a link to it followed: where it is, its
+/// conversation and its thread, to show it there).
+pub async fn get_message(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<Message>> {
+    let gone = || ApiError::NotFound("This message does not exist, or is not in a conversation of yours.".into());
+    let message = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
+    accessible_channel(&state.db, message.channel_id, &me).await.map_err(|_| gone())?;
+    Ok(Json(message))
 }
 
 /// The condition on `messages m` of a place, given as the conversation `?1` and the thread `?2` (0 for none): the
@@ -877,19 +980,89 @@ pub async fn post_message(
 ) -> ApiResult<(StatusCode, Json<Message>)> {
     // The device it is sent from, as the page names it.
     let key = headers.get(polybius_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+    // Its sending key, if the page gave one: the same message sent again is not posted twice.
+    let send_key = headers.get(polybius_protocol::SEND_KEY_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    if let Some(send_key) = &send_key
+        && !valid_send_key(send_key)
+    {
+        return Err(ApiError::BadRequest("This message's sending key is not one.".into()));
+    }
     to_completion(async move {
         let sent_from = crate::devices::sent_from(&state.accounts, me.id, &key).await;
-        let (message, channel) = post_as_from(&state, id, &me, form, sent_from).await?;
+        let Sent { message, channel, again } = post_keyed(&state, id, &me, form, sent_from, send_key).await?;
+        // (Sent already: the message it was, as it is now, told to no one again.)
+        if again {
+            return Ok((StatusCode::OK, Json(message)));
+        }
         crate::agents::consider(&state, &channel, &message, &me);
         Ok((StatusCode::CREATED, Json(message)))
     })
     .await
 }
 
+/// Whether a sending key is one (`SEND_KEY_HEADER`).
+fn valid_send_key(key: &str) -> bool {
+    (1..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The message `author` sent with the sending key `key`, if any.
+async fn sent_with(db: &Db, author: Id, key: &str) -> ApiResult<Option<Message>> {
+    let id: Option<Id> = {
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT id FROM messages WHERE author_id = ?1 AND send_key = ?2", (author, key)).await?;
+        match rows.next().await? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        }
+    };
+    match id {
+        Some(id) => message_by_id(db, id).await,
+        None => Ok(None),
+    }
+}
+
+/// A message posted with a sending key, or found already sent with it (`again`).
+struct Sent {
+    message: Message,
+    channel: Channel,
+    again: bool,
+}
+
+/// As `post_as_from`, keeping its sending key with it, so that it is never posted twice (`SEND_KEY_HEADER`): sent
+/// again with the same key, the message it was (as it is now) comes back, posted and told to no one again.
+async fn post_keyed(
+    state: &AppState,
+    id: Id,
+    me: &User,
+    form: NewMessage,
+    sent_from: Option<SentFrom>,
+    send_key: Option<String>,
+) -> ApiResult<Sent> {
+    let again = async |key: &str| -> ApiResult<Option<Sent>> {
+        let Some(message) = sent_with(&state.db, me.id, key).await? else { return Ok(None) };
+        let channel = accessible_channel(&state.db, message.channel_id, me).await?;
+        Ok(Some(Sent { message, channel, again: true }))
+    };
+    if let Some(key) = &send_key
+        && let Some(sent) = again(key).await?
+    {
+        return Ok(sent);
+    }
+    // The key is written with the message, in one statement, which the database holds unique per author: the same
+    // message sent twice at once is posted once, and the other finds it (a restart can come between nothing).
+    match post_as_from(state, id, me, form, sent_from, send_key.as_deref()).await {
+        Ok((message, channel)) => Ok(Sent { message, channel, again: false }),
+        Err(e) => match &send_key {
+            Some(key) => again(key).await?.ok_or(e),
+            None => Err(e),
+        },
+    }
+}
+
 /// Posts a message as `me` (a person, or an agent) in the conversation `id`, and tells everyone concerned.
 #[cfg(test)]
 pub async fn post_as(state: &AppState, id: Id, me: &User, form: NewMessage) -> ApiResult<(Message, Channel)> {
-    post_as_from(state, id, me, form, None).await
+    post_as_from(state, id, me, form, None, None).await
 }
 
 /// As `post_as`, sent from the device `sent_from`.
@@ -899,6 +1072,7 @@ async fn post_as_from(
     me: &User,
     form: NewMessage,
     sent_from: Option<SentFrom>,
+    send_key: Option<&str>,
 ) -> ApiResult<(Message, Channel)> {
     let anchor = match &form.anchor {
         Some(new) => {
@@ -909,7 +1083,7 @@ async fn post_as_from(
         }
         None => None,
     };
-    post_anchored_from(state, id, me, form, anchor, sent_from).await
+    post_anchored_from(state, id, me, form, anchor, sent_from, None, send_key).await
 }
 
 /// A message's attachments (each once, at most 20) and its text (none, if it is only its attachments).
@@ -957,10 +1131,26 @@ pub async fn post_anchored(
     form: NewMessage,
     anchor: Option<LineAnchor>,
 ) -> ApiResult<(Message, Channel)> {
-    post_anchored_from(state, id, me, form, anchor, None).await
+    post_anchored_from(state, id, me, form, anchor, None, None, None).await
 }
 
-/// As `post_anchored`, sent from the device `sent_from` (kept with the message).
+/// Posts a message in the conversation `id` in the name of `person`, written by the agent `via.agent_id` at their
+/// request: theirs (their name, in a place they may write, their notifications), shown as written through the agent.
+/// Their read mark and their draft there stay as they are: they did not write it then, and see it arrive. Whether
+/// they let the agents write for them, and whether the agent works for them, is the caller's to check.
+pub async fn post_via(state: &AppState, id: Id, person: &User, form: NewMessage, via: Via) -> ApiResult<(Message, Channel)> {
+    if person.is_agent {
+        return Err(ApiError::Forbidden("An agent writes only in a person's name.".into()));
+    }
+    if !form.attachments.is_empty() || form.anchor.is_some() {
+        return Err(ApiError::BadRequest("A message in someone's name holds only words.".into()));
+    }
+    post_anchored_from(state, id, person, form, None, None, Some(via), None).await
+}
+
+/// As `post_anchored`, sent from the device `sent_from` (kept with the message), or written in `me`'s name by an
+/// agent (`via`).
+#[allow(clippy::too_many_arguments)]
 async fn post_anchored_from(
     state: &AppState,
     id: Id,
@@ -968,6 +1158,8 @@ async fn post_anchored_from(
     form: NewMessage,
     anchor: Option<LineAnchor>,
     sent_from: Option<SentFrom>,
+    via: Option<Via>,
+    send_key: Option<&str>,
 ) -> ApiResult<(Message, Channel)> {
     let (attachments, body) = clean_form(&form)?;
     let elsewhere = || ApiError::BadRequest("A line is commented on in its pull request's thread.".into());
@@ -1000,13 +1192,18 @@ async fn post_anchored_from(
     };
     crate::files::check_unsent(&state.db, me.id, &attachments).await?;
     let body = place_files(&state.db, me.id, &attachments, body).await?;
+    // (Its mentions kept by id: see `mentions`.)
+    let body = crate::mentions::keep(state, &body).await;
     let message_id = {
         let conn = state.db.conn().await;
         let sent_from = sent_from.and_then(|d| serde_json::to_string(&d).ok());
+        let (via_agent, asked_in, asked_thread) =
+            via.map_or((None, None, None), |v| (Some(v.agent_id), v.asked_in, v.asked_thread));
         conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, sent_from)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (id, me.id, thread_root, body.as_str(), now(), sent_from),
+            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, sent_from, via_agent,
+                                   via_asked_in, via_asked_thread, send_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            (id, me.id, thread_root, body.as_str(), now(), sent_from, via_agent, asked_in, asked_thread, send_key),
         )
         .await?;
         conn.last_insert_rowid()
@@ -1033,10 +1230,13 @@ async fn post_anchored_from(
         None => None,
     };
     state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
-    // Its writer has read the place up to it (an agent, only if it had read what came before: see `reads::wrote`).
-    crate::reads::wrote(state, me, &channel, thread_root, message.id).await;
-    // The draft it was written in is gone, for everyone: it is this message now.
-    crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
+    // Its writer has read the place up to it (an agent, only if it had read what came before: see `reads::wrote`), and
+    // the draft it was written in is gone, for everyone: it is this message now. (Not so for a message an agent wrote
+    // in their name: they did not read or write there then.)
+    if via.is_none() {
+        crate::reads::wrote(state, me, &channel, thread_root, message.id).await;
+        crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
+    }
     // An agent writing in a place answered there again: the error bar its work left there goes (see `faults`).
     if me.is_agent {
         crate::faults::clear(state, &channel, thread_root, Some(me.id));
@@ -1131,6 +1331,7 @@ pub async fn retell(state: &AppState, message_id: Id) -> ApiResult<()> {
 /// What a message carries besides its row: its attachments, the pull request it is the card of, the line of a pull
 /// request's changes it comments on, and the agent's request it is the card of.
 async fn complete(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
+    crate::mentions::show(db, messages).await;
     crate::files::attach(db, messages).await?;
     crate::pulls::attach(db, messages).await?;
     crate::comments::attach(db, messages).await?;
@@ -1192,6 +1393,7 @@ pub async fn edit_message(
         // The text it had and the edit are kept (see `message_edits`), with the new text, the files added and those
         // taken off, as one change, read and written under the gate so no other edit comes between. An edit that
         // changes nothing is none.
+        let kept = crate::mentions::keep(&state, &body).await;
         let before = {
             let _gate = state.writes.lock().await;
             let gone = || ApiError::NotFound("This message does not exist.".into());
@@ -1214,7 +1416,7 @@ pub async fn edit_message(
                 } else {
                     crate::message_edits::record(&conn, &current, &current.body, &body, at).await?;
                 }
-                conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (body.as_str(), at, id)).await?;
+                conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (kept.as_str(), at, id)).await?;
                 for file in &added {
                     let taken = conn
                         .execute(
@@ -1340,20 +1542,29 @@ pub async fn messages_by_ids(db: &Db, ids: &[Id]) -> ApiResult<Vec<Message>> {
 
 /// The messages of the conversations `channels` holding every one of `words` (in their text, or a voice message's
 /// transcript; letters' case aside), older than `before`: their ids, newest first, `limit` at most.
-pub async fn search_ids(db: &Db, channels: &[Id], words: &[String], before: Id, limit: i64) -> ApiResult<Vec<Id>> {
+pub async fn search_ids(state: &AppState, channels: &[Id], words: &[String], before: Id, limit: i64) -> ApiResult<Vec<Id>> {
     if channels.is_empty() || words.is_empty() {
         return Ok(Vec::new());
     }
+    let db = &state.db;
     let mut params: Vec<turso::Value> = channels.iter().map(|id| turso::Value::Integer(*id)).collect();
     let places: Vec<String> = (1..=channels.len()).map(|n| format!("?{n}")).collect();
     let places = places.join(", ");
     let mut found = String::new();
-    for word in words {
+    // (A party's handle also finds the messages that mention it: they keep its id, see `mentions`.)
+    for (word, reference) in crate::mentions::searched(state, words).await {
         params.push(turso::Value::Text(word.to_lowercase()));
         let n = params.len();
+        let mentioned = match reference {
+            Some(reference) => {
+                params.push(turso::Value::Text(reference));
+                format!(" OR instr(m.body, ?{}) > 0", params.len())
+            }
+            None => String::new(),
+        };
         found.push_str(&format!(
-            " AND (instr(lower(m.body), ?{n}) > 0 OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id \
-             AND instr(lower(coalesce(a.transcript, '')), ?{n}) > 0))"
+            " AND (instr(lower(m.body), ?{n}) > 0{mentioned} OR EXISTS (SELECT 1 FROM attachments a WHERE \
+             a.message_id = m.id AND instr(lower(coalesce(a.transcript, '')), ?{n}) > 0))"
         ));
     }
     params.push(turso::Value::Integer(before));
@@ -1391,7 +1602,10 @@ mod tests {
             ("日本 チーム", "日本 チーム"),
             ("a", "a"),
             ("7", "7"),
-            ("a  b", "a  b"),
+            ("a  b", "a b"),
+            ("\tWeb \t  site\n", "Web site"),
+            ("tab\there", "tab here"),
+            ("line\nbreak", "line break"),
         ] {
             assert_eq!(clean_channel_name(given).unwrap(), kept, "{given}");
         }
@@ -1406,8 +1620,6 @@ mod tests {
             "a/b",
             "a#b",
             "hey!",
-            "tab\there",
-            "line\nbreak",
             "emoji 🙂",
             &"a".repeat(65),
         ] {
@@ -1425,7 +1637,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_channel_keeps_its_slug_when_renamed() {
+    async fn a_channels_slug_follows_its_name_and_everything_follows_its_slug() {
         let (state, data, users) = crate::deploy::tests::people("channel-slug").await;
         let ada = &users[0];
         let first = make_channel(&state, ada, "  Website redesign ", "", None, Vec::new()).await.unwrap();
@@ -1433,19 +1645,71 @@ mod tests {
         // Another channel called the same gets a slug of its own.
         let second = make_channel(&state, ada, "website Redesign", "", None, Vec::new()).await.unwrap();
         assert_eq!(second.name, "website-redesign-2");
+        // The first has a data folder with a file in it; the second links to its documents, in a message, in its notes,
+        // and in an agent's memory.
+        let kept = crate::channel_data::ready(&state.layout, &first).unwrap().join("run.log");
+        std::fs::write(&kept, "kept").unwrap();
+        let body = "Read [[#website-redesign/Base.md]] and https://x.example/?c=website-redesign&file=Plan.md, \
+                    not [[#website-redesign-2/Base.md]]";
+        let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let (linking, _) = post_as(&state, second.id, ada, form).await.unwrap();
+        let repo = state.git.path_of(second.id);
+        let tip = state.git.run(&repo, &["rev-parse", "refs/heads/dev"], None, 100).await.unwrap().text().trim().to_owned();
+        let note = format!("{}\n# See [[#website-redesign/Base.md]]\n", crate::repos::DEFAULT_GITIGNORE);
+        let identity = crate::repos::Identity::of(ada, "https://x.example");
+        let files = [(".gitignore".to_owned(), note)];
+        crate::edits::commit_texts(&state.git, &repo, "dev", &tip, &files, "docs: a link", &identity).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?1, 'fact', 'site', 'The site is in #website-redesign (not #website-redesign-2).', 'agent', 'active', 0, 0)",
+                [ada.id],
+            )
+            .await
+            .unwrap();
 
-        // Renamed, it shows its new name and keeps its slug.
+        // Renamed, it takes the slug its new name makes, and everything follows.
         let rename = |name: &str| EditChannel { display_name: Some(name.into()), ..EditChannel::default() };
+        let old_folder = state.layout.channel(&first).unwrap();
         let renamed =
             edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("Site"))).await.unwrap().0;
+        assert_eq!((renamed.name.as_str(), renamed.display_name.as_str()), ("site", "Site"));
+        // (Its folder, named by its identifier, never moves.)
+        assert_eq!(state.layout.channel(&renamed).unwrap(), old_folder);
+        assert_eq!(std::fs::read_to_string(old_folder.join("data/run.log")).unwrap(), "kept");
+        assert_eq!(state.git.path_of(first.id), old_folder.join("repository.git"));
+        assert!(state.git.refs(&state.git.path_of(first.id)).await.is_ok());
+        let linked = message_by_id(&state.db, linking.id).await.unwrap().unwrap();
         assert_eq!(
-            (renamed.name.as_str(), renamed.display_name.as_str(), renamed.shown_name()),
-            ("website-redesign", "Site", "Site")
+            linked.body,
+            "Read [[#site/Base.md]] and https://x.example/?c=site&file=Plan.md, not [[#website-redesign-2/Base.md]]"
         );
+        let shown = state.git.run(&repo, &["show", "dev:.gitignore"], None, 1 << 20).await.unwrap().text();
+        assert!(shown.ends_with("# See [[#site/Base.md]]\n"), "{shown}");
+        let memory: String = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT text FROM memories WHERE key = 'site'", ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(memory, "The site is in #site (not #website-redesign-2).");
+
+        // Called as another is, it takes a number after it; called the same again, nothing moves.
+        let two = edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(second.id), Json(rename("SITE")))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(two.name, "site-2");
+        let again =
+            edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("site"))).await.unwrap().0;
+        assert_eq!((again.name.as_str(), again.display_name.as_str()), ("site", "site"));
+        assert!(old_folder.join("data/run.log").exists());
         // A name it may not have changes nothing.
         let refused = edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("-Site"))).await;
         assert!(matches!(refused, Err(ApiError::BadRequest(_))));
-        assert_eq!(channel_by_id(&state.db, first.id).await.unwrap().unwrap().display_name, "Site");
+        assert_eq!(channel_by_id(&state.db, first.id).await.unwrap().unwrap().name, "site");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1795,13 +2059,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_sent_again_with_its_key_is_posted_once() {
+        let (state, data, users) = crate::deploy::tests::people("send-key").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let form = |body: &str| NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let first = post_keyed(&state, channel.id, ada, form("Lunch?"), None, Some("k-1".into())).await.unwrap();
+        assert!(!first.again);
+        // Its answer lost, the page sends it again: the same message comes back, not a second one.
+        let again = post_keyed(&state, channel.id, ada, form("Lunch?"), None, Some("k-1".into())).await.unwrap();
+        assert!(again.again);
+        assert_eq!(again.message.id, first.message.id);
+        // Another key, or another author with the same key, is another message.
+        let other = post_keyed(&state, channel.id, ada, form("Lunch?"), None, Some("k-2".into())).await.unwrap();
+        assert!(!other.again && other.message.id != first.message.id);
+        let bos = post_keyed(&state, channel.id, bo, form("Yes."), None, Some("k-1".into())).await.unwrap();
+        assert!(!bos.again && bos.message.id != first.message.id);
+        // Sent twice at once (a retry crossing the first), it is posted once, and both get it.
+        let (one, two) = tokio::join!(
+            post_keyed(&state, channel.id, ada, form("Now?"), None, Some("k-3".into())),
+            post_keyed(&state, channel.id, ada, form("Now?"), None, Some("k-3".into())),
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(one.message.id, two.message.id);
+        assert!(one.again != two.again, "one posted it, the other found it");
+        let kept = message_by_id(&state.db, one.message.id).await.unwrap().unwrap();
+        assert_eq!(kept.body, "Now?");
+        // Without a key, every send is a message.
+        let plain = post_keyed(&state, channel.id, ada, form("Lunch?"), None, None).await.unwrap();
+        assert!(!plain.again);
+        assert!(valid_send_key("a-Z_09") && !valid_send_key("") && !valid_send_key("a b") && !valid_send_key(&"x".repeat(65)));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn a_message_keeps_the_device_it_was_sent_from() {
         let (state, data, users) = crate::deploy::tests::people("sent-from").await;
         let (ada, bo) = (&users[0], &users[1]);
         let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
         let form = |body: &str| NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
         let phone = SentFrom { kind: polybius_protocol::Device::Phone, name: "iPhone".into() };
-        let (sent, _) = post_as_from(&state, channel.id, ada, form("From my phone."), Some(phone.clone())).await.unwrap();
+        let (sent, _) = post_as_from(&state, channel.id, ada, form("From my phone."), Some(phone.clone()), None).await.unwrap();
         assert_eq!(sent.sent_from.as_ref(), Some(&phone));
         assert_eq!(message_by_id(&state.db, sent.id).await.unwrap().unwrap().sent_from, Some(phone));
         // None known (an agent's, a page that names none).
@@ -1862,8 +2161,23 @@ mod tests {
         assert_eq!(page(bo, channel.id, Page { thread: Some(asked), ..Page::default() }).await.unwrap(), whole);
         let newest = Page { thread: Some(last), limit: Some(2), ..Page::default() };
         assert_eq!(page(bo, channel.id, newest).await.unwrap(), [replies[1], last]);
-        let older = Page { thread: Some(asked), before: Some(replies[1]), limit: Some(2) };
+        let older = Page { thread: Some(asked), before: Some(replies[1]), limit: Some(2), ..Page::default() };
         assert_eq!(page(bo, channel.id, older).await.unwrap(), [asked, replies[0]]);
+        // Reading on after a message: the next ones, oldest first; around a message: it in the middle.
+        let next = Page { after: Some(first), limit: Some(1), ..Page::default() };
+        assert_eq!(page(bo, channel.id, next).await.unwrap(), [asked]);
+        let around = Page { around: Some(asked), limit: Some(2), ..Page::default() };
+        assert_eq!(page(bo, channel.id, around).await.unwrap(), [first, asked, third]);
+        let around = Page { thread: Some(asked), around: Some(replies[0]), limit: Some(2), ..Page::default() };
+        assert_eq!(page(bo, channel.id, around).await.unwrap(), [asked, replies[0], replies[1]]);
+        // A message, for who is in its conversation only.
+        let got = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(replies[1])).await.unwrap().0;
+        assert_eq!((got.channel_id, got.thread_root), (channel.id, Some(asked)));
+        let outside = make_channel(&state, ada, "Secret", "", None, Vec::new()).await.unwrap();
+        let hidden = NewMessage { body: "Hidden.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let hidden = post_as(&state, outside.id, ada, hidden).await.unwrap().0.id;
+        let refused = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(hidden)).await;
+        assert!(matches!(refused, Err(ApiError::NotFound(_))));
         // A thread of another conversation is not one there, and a conversation is read only by who is in it.
         let elsewhere = page(ada, other.id, Page { thread: Some(asked), ..Page::default() }).await;
         assert!(matches!(elsewhere, Err(ApiError::NotFound(_))));

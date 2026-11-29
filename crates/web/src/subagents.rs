@@ -1,13 +1,13 @@
 //! How many subagents an agent may run at once, in its row of the Agents card (the admin only): a number from 0, with no
-//! upper limit, typed or one less or one more a press away, saved at once. The agent is told it at each turn, and Polybius refuses more.
+//! upper limit, typed or stepped (`ui::stepper`), saved at once. The agent is told it at each turn, and Polybius refuses more.
 
 use polybius_protocol::{Id, SubagentLimit};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, i18n::tr, store::Store, ui::icon};
+use crate::{api, i18n::tr, store::Store};
 
-/// The agent `agent`'s limit, with a button for one less and one for one more.
+/// The agent `agent`'s limit, a number that steps by one.
 pub fn limit_stepper(store: Store, agent: Id) -> View {
     let max = create_signal(None::<u32>);
     // What the field shows: the limit, or what is being typed until it is saved.
@@ -48,30 +48,27 @@ pub fn limit_stepper(store: Store, agent: Id) -> View {
             }
         });
     };
-    let less = move |_| {
-        if let Some(n) = max.get_untracked().filter(|n| *n > 0) {
-            set(n - 1);
-        }
-    };
-    let more = move |_| {
-        if let Some(n) = max.get_untracked() {
-            set(n + 1);
-        }
+    let step = move |up: bool| match max.get_untracked() {
+        Some(n) if up && n < u32::MAX => set(n + 1),
+        Some(n) if !up && n > 0 => set(n - 1),
+        _ => {}
     };
     // A number typed in the field is saved when it is left or Enter is pressed; anything else puts the limit back.
-    let typed_in = move |_| match typed.get_clone_untracked().trim().parse::<u32>() {
+    let typed_in = move |()| match typed.get_clone_untracked().trim().parse::<u32>() {
         Ok(n) => set(n),
         Err(_) => typed.set(max.get_untracked().map(|n| n.to_string()).unwrap_or_default()),
     };
     view! {
-        div(class="flex shrink-0 items-center gap-1/2", role="group", aria-label=tr("Subagents at once")) {
-            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("One less"), title=tr("One less"), disabled=move || max.get().is_none_or(|n| n == 0), on:click=less) {
-                (icon("minus-circle", "h-4 w-4"))
-            }
-            input(class="field w-14 px-1 text-center tabular-nums", r#type="number", inputmode="numeric", min="0", aria-label=tr("Subagents at once"), disabled=move || max.get().is_none(), bind:value=typed, on:change=typed_in)
-            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("One more"), title=tr("One more"), disabled=move || max.get().is_none_or(|n| n == u32::MAX), on:click=more) {
-                (icon("add-circle", "h-4 w-4"))
-            }
-        }
+        (crate::ui::stepper(
+            tr("Subagents at once").into(),
+            None,
+            None,
+            (tr("One more").into(), tr("One less").into()),
+            typed,
+            move || max.get().is_none(),
+            move |up| max.get().is_some_and(|n| if up { n < u32::MAX } else { n > 0 }),
+            step,
+            move || typed_in(()),
+        ))
     }
 }

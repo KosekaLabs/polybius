@@ -425,10 +425,10 @@ mod tests {
         let (engine, design) = (channel(7, "engine"), channel(8, "design"));
         let own = layout.copy_of(&engine, resident.then_some(place));
         let copies = [
-            copy_of(engine.clone(), own, layout.repository(7, "engine"), true),
-            copy_of(design.clone(), layout.copy_of(&design, None), layout.repository(8, "design"), false),
+            copy_of(engine.clone(), own, layout.repository(7), true),
+            copy_of(design.clone(), layout.copy_of(&design, None), layout.repository(8), false),
         ];
-        let archived = [(channel(9, "old"), layout.repository(9, "old"))];
+        let archived = [(channel(9, "old"), layout.repository(9))];
         let data = layout.channel_data(&engine).unwrap();
         let data_folders = [(engine, Mount { path: data, writable: true, only_for: None })];
         let mounts = [Mount { path: "/srv/runs".into(), writable: true, only_for: None }];
@@ -465,12 +465,12 @@ mod tests {
         let bound: Vec<(PathBuf, PathBuf, bool)> =
             view.binds().iter().map(|b| (b.host.clone(), b.container.clone(), b.rw)).collect();
         let expected: Vec<(PathBuf, PathBuf, bool)> = [
-            (at("channels/engine/copies/claude"), "/workspace/engine", true),
-            (at("channels/engine/repository.git"), "/workspace/engine.git", false),
-            (at("channels/design/copies/claude"), "/workspace/design", false),
-            (at("channels/design/repository.git"), "/workspace/design.git", false),
-            (at("channels/old/repository.git"), "/workspace/old.git", false),
-            (at("channels/engine/data"), "/workspace/engine.data", true),
+            (at(&format!("channels/{}/copies/claude", crate::layout::channel_folder(7))), "/workspace/engine", true),
+            (at(&format!("channels/{}/repository.git", crate::layout::channel_folder(7))), "/workspace/engine.git", false),
+            (at(&format!("channels/{}/copies/claude", crate::layout::channel_folder(8))), "/workspace/design", false),
+            (at(&format!("channels/{}/repository.git", crate::layout::channel_folder(8))), "/workspace/design.git", false),
+            (at(&format!("channels/{}/repository.git", crate::layout::channel_folder(9))), "/workspace/old.git", false),
+            (at(&format!("channels/{}/data", crate::layout::channel_folder(7))), "/workspace/engine.data", true),
             (at("agents/claude/home"), "/home/claude", true),
             (at("agents/claude/claude-settings.json"), "/home/claude/.claude/settings.json", false),
         ]
@@ -500,11 +500,11 @@ mod tests {
 
         // Both ways: a path of the container is found on the server, and back.
         for (shown, host) in [
-            ("/workspace/engine", at("channels/engine/copies/claude")),
+            ("/workspace/engine", at(&format!("channels/{}/copies/claude", crate::layout::channel_folder(7)))),
             ("/home/claude", at("agents/claude/home")),
-            ("/workspace/engine/src/main.rs", at("channels/engine/copies/claude/src/main.rs")),
-            ("/workspace/design.git/HEAD", at("channels/design/repository.git/HEAD")),
-            ("/workspace/engine.data/runs/1.log", at("channels/engine/data/runs/1.log")),
+            ("/workspace/engine/src/main.rs", at(&format!("channels/{}/copies/claude/src/main.rs", crate::layout::channel_folder(7)))),
+            ("/workspace/design.git/HEAD", at(&format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(8)))),
+            ("/workspace/engine.data/runs/1.log", at(&format!("channels/{}/data/runs/1.log", crate::layout::channel_folder(7)))),
             ("/home/claude/notes.md", at("agents/claude/home/notes.md")),
             ("/home/claude/.claude/CLAUDE.md", at("agents/claude/home/.claude/CLAUDE.md")),
             ("/home/claude/.claude/projects/-workspace/a.jsonl", at("agents/claude/sessions/4-9/projects/-workspace/a.jsonl")),
@@ -527,8 +527,8 @@ mod tests {
             at("channels/other/copies/claude"),
             at("agents/claude/inbox/4-0/3/a.png"),
             at("agents/claude/sessions/4-0/projects"),
-            at("channels/engine/copies/aria/src/main.rs"),
-            at("channels/engine/copies/claude@4-9/src/main.rs"),
+            at(&format!("channels/{}/copies/aria/src/main.rs", crate::layout::channel_folder(7))),
+            at(&format!("channels/{}/copies/claude@4-9/src/main.rs", crate::layout::channel_folder(7))),
         ] {
             assert_eq!(view.shown(&host), None, "{}", host.display());
         }
@@ -557,17 +557,17 @@ mod tests {
     #[test]
     fn a_resident_session_has_its_own_copy_where_the_shared_one_is_shown() {
         let (_, view) = sample(true);
-        let own = Bind::new(at("channels/engine/copies/claude@4-9"), "/workspace/engine", true);
-        let cache = Bind::new(at("channels/engine/copies/claude@cache"), "/workspace/engine/target", true);
+        let own = Bind::new(at(&format!("channels/{}/copies/claude@4-9", crate::layout::channel_folder(7))), "/workspace/engine", true);
+        let cache = Bind::new(at(&format!("channels/{}/copies/claude@cache", crate::layout::channel_folder(7))), "/workspace/engine/target", true);
         let position = |bind: &Bind| view.binds().iter().position(|b| b == bind);
         assert!(position(&own).unwrap() < position(&cache).unwrap(), "{:?}", view.binds());
         assert_eq!(
             view.host_of(Path::new("/workspace/engine/target/debug/x")),
-            Some(at("channels/engine/copies/claude@cache/debug/x"))
+            Some(at(&format!("channels/{}/copies/claude@cache/debug/x", crate::layout::channel_folder(7))))
         );
-        assert_eq!(view.host_of(Path::new("/workspace/engine/a.rs")), Some(at("channels/engine/copies/claude@4-9/a.rs")));
+        assert_eq!(view.host_of(Path::new("/workspace/engine/a.rs")), Some(at(&format!("channels/{}/copies/claude@4-9/a.rs", crate::layout::channel_folder(7)))));
         // (The copy it may only read stays the shared one.)
-        assert_eq!(view.host_of(Path::new("/workspace/design/b.md")), Some(at("channels/design/copies/claude/b.md")));
+        assert_eq!(view.host_of(Path::new("/workspace/design/b.md")), Some(at(&format!("channels/{}/copies/claude/b.md", crate::layout::channel_folder(8)))));
     }
 
     #[test]
@@ -590,7 +590,7 @@ mod tests {
         let place = (4, None);
         let engine = channel(7, "engine");
         let copy = layout.copy_of(&engine, None);
-        let copies = [copy_of(engine, copy.clone(), layout.repository(7, "engine"), true)];
+        let copies = [copy_of(engine, copy.clone(), layout.repository(7), true)];
         for folder in [copy.clone(), layout.agent_home().join(".claude"), layout.agent_tmp(), layout.session_inbox(place)] {
             std::fs::create_dir_all(folder).unwrap();
         }
@@ -651,7 +651,7 @@ mod tests {
         }
         let layout = Layout::within("/srv/space");
         let engine = channel(7, "engine");
-        outside(&layout, &chores(&layout, &layout.copy_of(&engine, None), Some(&layout.repository(7, "engine"))));
+        outside(&layout, &chores(&layout, &layout.copy_of(&engine, None), Some(&layout.repository(7))));
         outside(&layout, &chores(&layout, &layout.copy_of(&engine, Some((4, Some(9)))), None));
         outside(&layout, &signing_in(&layout, "claude").0);
     }

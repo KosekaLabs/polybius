@@ -350,7 +350,7 @@ fn empty(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View 
             Load::Ready(view) => view.head.clone().or_else(|| view.default_branch.clone()),
             _ => None,
         })
-        .unwrap_or_else(|| "main".into())
+        .unwrap_or_else(|| "dev".into())
     };
     let body = move || {
         if writing.get() {

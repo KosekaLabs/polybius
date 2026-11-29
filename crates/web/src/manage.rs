@@ -16,14 +16,13 @@ use polybius_protocol::{
     RenameAgent, Role, StoppedWork, User, access::Act,
 };
 use sycamore::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
     i18n::{plural, pluralf, tr, trf},
     settings::{card, picked_file, square_picture},
-    store::{Screen, Store},
+    store::Store,
     ui::{avatar, icon, with_code},
     updates::update_switch,
 };
@@ -81,14 +80,17 @@ impl Work {
                 busy
             })
         });
+        // (Asked first as it is made, then while its place shows: the Parties card, an agent's profile.)
         create_effect(move || {
             agents_busy.track();
-            if store.screen.get() == Screen::Settings {
+            store.screen.track();
+            store.pane.track();
+            if work.card.try_get().is_none() || crate::ui::shown(work.card) {
                 work.refresh();
             }
         });
         let ticker = Interval::new(WORK_EVERY_MS, move || {
-            if work.list.is_alive() && store.screen.get_untracked() == Screen::Settings && crate::ui::in_sight(work.card) {
+            if work.list.is_alive() && crate::ui::shown(work.card) {
                 work.refresh();
             }
         });
@@ -272,31 +274,103 @@ fn right(name: &'static str, what: &'static str, switch: View) -> View {
     }
 }
 
-/// The agents (the heads only): each one's picture, name, username, work under way (with its Stop) and rights; with
-/// several agents, Stop all agents at the top.
-pub fn agents_card(store: Store) -> View {
+/// Everyone in the workspace (whoever may see them): each party's picture, name, handle and role, a press away from
+/// its profile, where its settings are (`party_settings`), for whoever may change them. For the heads, Stop all agents
+/// (with several at work) and a new agent.
+pub fn parties_card(store: Store) -> View {
     let me = store.me_id();
+    let people = create_selector(move || store.users.with(|all| listed(all, me, Role::Member)));
     let agents = create_selector(move || store.users.with(|all| listed(all, me, Role::Agent)));
+    let manages_agents = untrack(|| store.may(Act::ManageAgent));
     let work = Work::follow(store);
     let several = create_selector(move || agents.with(|all| all.len() > 1));
-    let content = view! {
-        (if agents.with(Vec::is_empty) {
-            view! { p(class="hint") { (tr("No agent is in the workspace.")) } }
-        } else {
-            view! {}
-        })
-        (if several.get() { stop_all_row(store, work) } else { view! {} })
-        ul(class="divide-y divide-border") {
-            Keyed(list=agents, view=move |id| agent_row(store, id, work), key=|id| *id)
+    let row = move |id: Id| {
+        let who = create_selector(move || store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default());
+        view! {
+            li {
+                button(
+                    r#type="button",
+                    class="party-row",
+                    title=tr("Its profile and settings"),
+                    on:click=move |_| open_settings(store, id),
+                ) {
+                    (avatar(store, id, "h-9 w-9"))
+                    span(class="min-w-0 flex-1 text-left leading-tight") {
+                        span(class="flex min-w-0 items-center gap-1/2") {
+                            span(class="truncate font-medium") { (who.with(|(name, _)| name.clone())) }
+                            (crate::parties::role_tag_of(store, id))
+                        }
+                        span(class="block truncate text-xs text-faint") { (who.with(|(_, handle)| handle.clone())) }
+                    }
+                    (icon("alt-arrow-right", "h-4 w-4 text-faint"))
+                }
+            }
         }
-        (new_agent(store))
     };
-    let card = card(
-        tr("Agents"),
-        tr("Only the heads see this, make agents, change each one's picture, name and setup, and stop its work."),
-        content,
-    );
+    let content = view! {
+        (if manages_agents && several.get() { stop_all_row(store, work) } else { view! {} })
+        div {
+            span(class="label") { (tr("People")) }
+            (if people.with(Vec::is_empty) {
+                view! { p(class="hint mt-0") { (tr("No one else is in the workspace yet. Invite someone in the Workspace card.")) } }
+            } else {
+                view! {}
+            })
+            ul(class="party-list") { Keyed(list=people, view=row, key=|id| *id) }
+        }
+        div {
+            span(class="label") { (tr("Agents")) }
+            (if agents.with(Vec::is_empty) {
+                view! { p(class="hint mt-0") { (tr("No agent is in the workspace.")) } }
+            } else {
+                view! {}
+            })
+            ul(class="party-list") { Keyed(list=agents, view=row, key=|id| *id) }
+        }
+        (if manages_agents { new_agent(store) } else { view! {} })
+    };
+    let card = card(tr("Parties"), tr("The people and agents here. Each one's settings are in its profile."), content);
     view! { div(r#ref=work.card) { (card) } }
+}
+
+/// Opens a party's profile, on its settings.
+pub fn open_settings(store: Store, id: Id) {
+    crate::parties::open_profile(store, id);
+    // (Once the profile is in: its settings are at its end.)
+    gloo_timers::callback::Timeout::new(400, move || {
+        let target = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(&format!("settings-of-{id}")));
+        if let Some(target) = target {
+            let options = web_sys::ScrollIntoViewOptions::new();
+            options.set_behavior(web_sys::ScrollBehavior::Smooth);
+            options.set_block(web_sys::ScrollLogicalPosition::Start);
+            target.scroll_into_view_with_scroll_into_view_options(&options);
+        }
+    })
+    .forget();
+}
+
+/// A party's settings, at the end of its profile, for whoever may change them: an agent's (the heads: its picture,
+/// name, handle and bio, its work and its Stop, its rights, wake-ups, usage and memory) or a person's (the heads: their
+/// role, their channels and the crowns that make them a lead there, a recovery link). Nothing for anyone else, nor on
+/// one's own profile (one's own settings are one's own).
+pub fn party_settings(store: Store, id: Id) -> View {
+    let (agent, me) = (store.user(id).is_some_and(|u| u.is_agent), store.me_id());
+    let may = untrack(|| if agent { store.may(Act::ManageAgent) } else { store.may(Act::SeeParties) });
+    if !may || id == me {
+        return view! {};
+    }
+    let body = if agent {
+        let work = Work::follow(store);
+        view! { div(r#ref=work.card) { (agent_row(store, id, work)) } }
+    } else {
+        person_settings(store, id)
+    };
+    view! {
+        section(id=format!("settings-of-{id}"), class="glass pane space-y-2 p-2 sm:p-2") {
+            h2(class="text-lg font-semibold tracking-tight") { (tr("Settings")) }
+            (body)
+        }
+    }
 }
 
 /// Making another agent (the heads): its name and its handle. It answers from where the server's configuration says,
@@ -384,58 +458,6 @@ fn new_agent(store: Store) -> View {
     }
 }
 
-/// An agent's handle (the heads): editable for an agent made in the settings, read only for the first agent, whose
-/// handle is the server's configuration's (`first` says which, as the server does; unknown until its setup is read).
-fn handle_field(store: Store, id: Id, first: Signal<Option<bool>>) -> View {
-    let saved = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
-    let handle = create_signal(saved.get_clone_untracked());
-    create_effect(move || {
-        let now = saved.get_clone();
-        handle.set(now);
-    });
-    let changed = move || handle.with(|h| saved.with(|s| h.trim().trim_start_matches('@') != s));
-    let save = move |e: web_sys::SubmitEvent| {
-        e.prevent_default();
-        let form = RenameAgent { username: handle.get_clone() };
-        spawn_local(async move {
-            match api::patch::<User>(&format!("/api/agents/{id}"), &form).await {
-                Ok(user) => {
-                    store.notice.set(Some(trf("It is now @{handle}.", &[("handle", &user.username)])));
-                    store.apply(Event::UserUpdated(user));
-                }
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    view! {
-        (match first.get() {
-            Some(false) => view! {
-                form(class="block", on:submit=save) {
-                    div(class="flex items-end gap-1") {
-                        label(class="block min-w-0 flex-1") {
-                            span(class="label") { (tr("Handle")) }
-                            input(class="field", maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle)
-                        }
-                        (if changed() {
-                            view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                        } else {
-                            view! {}
-                        })
-                    }
-                    p(class="hint") { (tr("How people mention it, as @handle. Its folders, memory and rights stay as they are.")) }
-                }
-            },
-            _ => view! {
-                div {
-                    span(class="label") { (tr("Handle")) }
-                    p(class="text-sm") { "@" (saved.get_clone()) }
-                    p(class="hint") { (tr("How people mention it. The server's configuration sets it.")) }
-                }
-            },
-        })
-    }
-}
-
 /// Removing an agent made in the settings (the heads), once confirmed: its work stops, its messages stay, and its
 /// memory goes with it, or is kept, as chosen.
 fn remove_agent(store: Store, id: Id) -> View {
@@ -500,7 +522,7 @@ fn remove_agent(store: Store, id: Id) -> View {
     }
 }
 
-/// One agent: its picture (added, changed or removed), its name, its bio, its username (read only), its work under way
+/// One agent: its picture (added, changed or removed), its name, its handle and its bio (one Save), its work under way
 /// with its Stop, what its requests took lately, and its rights.
 fn agent_row(store: Store, id: Id, work: Work) -> View {
     let name = create_signal(
@@ -513,22 +535,6 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let saved_bio = create_selector(move || store.user(id).map(|u| u.bio).unwrap_or_default());
     let bio_changed = move || bio.with(|b| saved_bio.with(|s| b.trim() != s));
     let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err().map(bio_problem_words)));
-    let save_bio = move |e: web_sys::SubmitEvent| {
-        e.prevent_default();
-        let form = EditParty { bio: Some(bio.get_clone()), ..EditParty::default() };
-        spawn_local(async move {
-            match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
-                Ok(user) => {
-                    if bio.is_alive() {
-                        bio.set(user.bio.clone());
-                    }
-                    store.apply(Event::UserUpdated(user));
-                }
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |user: User| store.apply(Event::UserUpdated(user));
     let on_picture = move |e: web_sys::Event| {
@@ -545,7 +551,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
         });
     };
-    let remove_picture = move |_| {
+    let remove_picture = move || {
         spawn_local(async move {
             match api::delete::<User>(&format!("/api/parties/{id}/avatar")).await {
                 Ok(user) => take(user),
@@ -553,19 +559,44 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
         });
     };
+    // Its handle (the first agent's too: the server's configuration only gave it its first).
+    let saved_handle = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
+    let handle = create_signal(saved_handle.get_clone_untracked());
+    create_effect(move || {
+        let now = saved_handle.get_clone();
+        handle.set(now);
+    });
+    let handle_changed = move || handle.with(|h| saved_handle.with(|s| h.trim().trim_start_matches('@') != s));
+    // One Save for its name, handle and bio: what changed is saved.
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        let form = EditParty { display_name: Some(name.get_clone()), ..EditParty::default() };
+        let party = (changed() || bio_changed()).then(|| EditParty {
+            display_name: changed().then(|| name.get_clone()),
+            bio: bio_changed().then(|| bio.get_clone()),
+            username: None,
+        });
+        let rename = handle_changed().then(|| RenameAgent { username: handle.get_clone() });
         spawn_local(async move {
-            match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
-                Ok(user) => {
-                    if name.is_alive() {
-                        name.set(user.display_name.clone());
+            if let Some(form) = party {
+                match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
+                    Ok(user) => {
+                        if name.is_alive() {
+                            name.set(user.display_name.clone());
+                            bio.set(user.bio.clone());
+                        }
+                        take(user);
                     }
-                    store.notice.set(Some(trf("The agent is now called {name}.", &[("name", &user.display_name)])));
-                    take(user);
+                    Err(e) => return store.fail(e),
                 }
-                Err(e) => store.fail(e),
+            }
+            if let Some(form) = rename {
+                match api::patch::<User>(&format!("/api/agents/{id}"), &form).await {
+                    Ok(user) => {
+                        store.notice.set(Some(trf("It is now @{handle}.", &[("handle", &user.username)])));
+                        take(user);
+                    }
+                    Err(e) => store.fail(e),
+                }
             }
         });
     };
@@ -597,6 +628,13 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::subagents::limit_stepper(store, id),
     );
+    let archiving = right(
+        tr("Archive files and folders"),
+        tr(
+            "Gives it a tool that moves a file or a folder of a channel's repository into the server's archive, for the people who may change that channel.",
+        ),
+        crate::agent_access::archiving_switch(store, id),
+    );
     let foreground = right(
         tr("Foreground commands"),
         tr(
@@ -625,60 +663,51 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::context_window::idle_stepper(store, id),
     );
+    let picture = crate::ui::picture_editor(
+        avatar(store, id, "h-24 w-24"),
+        move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Add a picture").to_string() },
+        move || has_picture.get(),
+        move || uploading.get(),
+        on_picture,
+        remove_picture,
+    );
     let wake_ups = crate::wakeups::section(store, id);
     let usage = crate::usage::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
     view! {
-        li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
-            div(class="flex items-center gap-2") {
-                (avatar(store, id, "h-20 w-20 text-2xl"))
-                div(class="flex flex-wrap gap-1") {
-                    input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-                    button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                    }) {
-                        (icon("camera-add", "h-[18px] w-[18px]"))
-                        (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Add a picture") })
-                    }
-                    (if has_picture.get() {
-                        view! { button(r#type="button", class="btn btn-danger", on:click=remove_picture) { (tr("Remove")) } }
-                    } else {
-                        view! {}
-                    })
-                }
-            }
-            form(class="flex items-end gap-1", on:submit=save) {
-                label(class="block min-w-0 flex-1") {
-                    span(class="label") { (tr("Name")) }
-                    input(class="field", maxlength="64", bind:value=name)
-                }
-                (if changed() {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
-                } else {
-                    view! {}
-                })
-            }
-            form(class="block", on:submit=save_bio) {
-                label(class="block") {
-                    span(class="label") { (tr("Bio")) }
-                    textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about it…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
-                }
-                (match bio_problem.get() {
-                    Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
-                    None => view! { p(class="hint") { (tr("Shown on its profile, to everyone here.")) } },
-                })
-                (if bio_changed() {
-                    view! {
-                        div(class="flex justify-end pt-1/2") {
-                            button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { (tr("Save the bio")) }
+        div(class="space-y-2") {
+            form(class="space-y-1", on:submit=save) {
+                div(class="identity") {
+                    (picture)
+                    div(class="identity-fields") {
+                        div(class="identity-names") {
+                            label(class="block min-w-0") {
+                                span(class="label") { (tr("Name")) }
+                                input(class="field", maxlength="64", bind:value=name)
+                            }
+                            label(class="block min-w-0", title=tr("How people mention it, as @handle. Its folders, memory and rights stay as they are.").to_string()) {
+                                span(class="label") { (tr("Handle")) }
+                                div(class="field handle-field") {
+                                    span(aria-hidden="true") { "@" }
+                                    input(maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle)
+                                }
+                            }
+                        }
+                        label(class="block") {
+                            span(class="label") { (tr("Bio")) }
+                            textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about it…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                            (match bio_problem.get() {
+                                Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
+                                None => view! { p(class="hint") { (tr("Shown on its profile, to everyone here.")) } },
+                            })
                         }
                     }
-                } else {
-                    view! {}
-                })
+                }
+                div(class="form-foot") {
+                    button(r#type="submit", class="btn btn-primary", disabled=move || !(changed() || bio_changed() || handle_changed()) || bio_problem.get().is_some() || name.with(|n| n.trim().is_empty())) { (tr("Save")) }
+                }
             }
-            (handle_field(store, id, first))
             div {
                 span(class="label mb-0") { (tr("Work")) }
                 (work_row(store, id, work))
@@ -690,7 +719,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (subagents) (foreground) (session) (context) (idle) }
+                ul(class="divide-y divide-border text-sm") { (updates) (subagents) (archiving) (foreground) (session) (context) (idle) }
             }
             div {
                 span(class="label") { (tr("Wake-ups")) }
@@ -766,7 +795,7 @@ pub fn agents_server_card(store: Store) -> View {
         view! {
             li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
                 span(class="flex min-w-0 items-center gap-1") {
-                    (avatar(store, id, "h-8 w-8 text-[11px]"))
+                    (avatar(store, id, "h-8 w-8"))
                     span(class="min-w-0 leading-tight") {
                         span(class="block truncate font-medium") { (name) }
                         span(class="block truncate text-xs text-faint") { (handle) }
@@ -797,15 +826,16 @@ pub fn agents_server_card(store: Store) -> View {
 
 /// The people (the heads only): each one's picture, name, handle and role (with Make head, or Remove head), the channels
 /// they are in and those they lead, and their rights.
-pub fn members_card(store: Store) -> View {
-    let me = store.me_id();
-    let members = create_selector(move || store.users.with(|all| listed(all, me, Role::Member)));
+/// A person's settings (the heads), in their profile: their channels, as the server lists them, followed as who is in
+/// one's channels, or leads them, changes.
+fn person_settings(store: Store, id: Id) -> View {
     let places = create_signal(None::<Vec<PartyChannels>>);
     // The channels one is in: their pictures show (only to their members), and who is in them changing asks again.
     let mine = create_selector(move || {
         store.channels.with(|all| all.iter().map(|c| (c.id, c.members.clone(), c.leads.clone())).collect::<Mine>())
     });
-    let load = move || {
+    create_effect(move || {
+        mine.track();
         spawn_local(async move {
             match api::get::<Vec<PartyChannels>>("/api/parties").await {
                 Ok(list) if places.is_alive() => places.set(Some(list)),
@@ -813,33 +843,11 @@ pub fn members_card(store: Store) -> View {
                 Err(e) => store.fail(e),
             }
         });
-    };
-    // Asked again when someone joins, and when who is in, or leads, one of one's channels changes.
-    create_effect(move || {
-        members.track();
-        mine.track();
-        load();
     });
-    let content = view! {
-        (if members.with(Vec::is_empty) {
-            view! { p(class="hint") { (tr("No one else is in the workspace yet. Invite someone in the Workspace card.")) } }
-        } else {
-            view! {}
-        })
-        ul(class="divide-y divide-border") {
-            Keyed(list=members, view=move |id| member_row(store, id, places, mine), key=|id| *id)
-        }
-    };
-    card(
-        tr("People"),
-        tr(
-            "Only the heads see this. People change their own name and picture. A head runs the workspace; a crown makes someone a lead of that channel, who runs it.",
-        ),
-        content,
-    )
+    member_row(store, id, places, mine)
 }
 
-/// One's channels, as the People card follows them: each one's id, who is in it and who leads it.
+/// One's channels, as a person's settings follow them: each one's id, who is in it and who leads it.
 type Mine = Vec<(Id, Vec<Id>, Vec<Id>)>;
 
 /// Makes someone a lead of a channel, or no longer, and marks it so in the list (the heads).
@@ -1028,9 +1036,9 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
         view! {}
     };
     view! {
-        li(class="space-y-1 py-2 first:pt-0 last:pb-0") {
+        div(class="space-y-1") {
             div(class="flex items-center gap-1") {
-                (avatar(store, id, "h-10 w-10 text-sm"))
+                (avatar(store, id, "h-10 w-10"))
                 span(class="min-w-0 flex-1 leading-tight") {
                     span(class="flex min-w-0 items-center gap-1/2") {
                         span(class="truncate font-medium") { (who.with(|(name, _)| name.clone())) }
@@ -1044,11 +1052,49 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                 }
             }
             (recovery_part)
+            (if untrack(|| store.may(Act::RenameParty)) { person_handle(store, id) } else { view! {} })
             div {
                 span(class="label") { (count) }
                 (chips)
             }
             ul(class="divide-y divide-border text-sm") { (updates) }
+        }
+    }
+}
+
+/// A person's handle, as a head changes it: the same field as an agent's, with its Save.
+fn person_handle(store: Store, id: Id) -> View {
+    let saved = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
+    let handle = create_signal(saved.get_clone_untracked());
+    create_effect(move || {
+        let now = saved.get_clone();
+        handle.set(now);
+    });
+    let typed = move || handle.with(|h| h.trim().trim_start_matches('@').to_lowercase());
+    let changed = move || saved.with(|s| typed() != *s && typed().chars().count() >= 2);
+    let save = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = EditParty { username: Some(typed()), ..EditParty::default() };
+        spawn_local(async move {
+            match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
+                Ok(user) => {
+                    store.notice.set(Some(trf("They are now @{handle}.", &[("handle", &user.username)])));
+                    store.apply(Event::UserUpdated(user));
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    view! {
+        form(class="flex items-end gap-1", on:submit=save) {
+            label(class="block min-w-0 flex-1", title=tr("How people mention them, as @handle. Their old handle stays theirs for 30 days.").to_string()) {
+                span(class="label") { (tr("Handle")) }
+                div(class="field handle-field") {
+                    span(aria-hidden="true") { "@" }
+                    input(maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle)
+                }
+            }
+            button(r#type="submit", class="btn btn-glass h-11 shrink-0", disabled=move || !changed()) { (tr("Save")) }
         }
     }
 }
@@ -1064,7 +1110,7 @@ pub fn admins_card(store: Store) -> View {
         view! {
             li(class="setting-row py-1/2") {
                 span(class="flex min-w-0 items-center gap-1") {
-                    (avatar(store, id, "h-8 w-8 text-[11px]"))
+                    (avatar(store, id, "h-8 w-8"))
                     span(class="min-w-0 leading-tight") {
                         span(class="block truncate font-medium") { (name_shown) }
                         span(class="block truncate text-xs text-faint") { (handle) }

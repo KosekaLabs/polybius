@@ -1,0 +1,298 @@
+# The command line
+
+`polybius`, the program that is the server, is also its command line, on the server: every command, what it does, what it needs and what it answers. Most settings of the web app have a command here; a few things are done only here (making admins, restoring a backup, applying an update, importing a project).
+
+## How it runs
+
+- `polybius` alone (or `polybius serve`) runs the server. Every other word is a command.
+- `--data DIR` (or `--data=DIR`) names the workspace's folder; else the environment variable `POLYBIUS_DATA`; else `~/polybius` once installed (`./data` otherwise).
+- With the server running, a command goes through it: through a socket in the program folder's `run/`, which only the server's own user can open. With the server stopped, it works on the workspace directly, holding the workspace's lock so that the two never meet.
+- A server with several workspaces is told which one a workspace's command is for with `--workspace SLUG` (its short name): for `invite`, `workspace`, `channels`, `channel`, `import`, `export`, `memory`, `agent` and `mirror`. With one workspace, it is that one.
+- A few commands are for root only (`sudo polybius …`): making and unmaking admins, setting someone's commit identity. `polybius link` puts the command where `sudo` finds it.
+- Each command prints what it did, or why it could not, and exits with a non-zero code when it failed.
+
+## The server and its program
+
+### `polybius serve`
+
+Runs the server: what `polybius` alone does. It serves the web app and its API on its address (see `polybius port`), runs the agents' work, the backups, the checks for updates and the cleaning of build folders. Usually run as a user service of the server's user, which restarts it after an update.
+
+### `polybius link`
+
+Puts the command line where every `PATH` finds it, `sudo`'s too: `/usr/local/bin/polybius`, a link to the installed binary that follows its updates. Run as root, once: `sudo ~/.polybius/bin/polybius link`.
+
+### `polybius layout`
+
+Says where the workspace's data and the program are kept: the workspace's folder, the database, the files, the repositories, the data folders, the logs, the program and its versions.
+
+### `polybius port [N]`
+
+Shows the address people open and its port; with `N` (1 to 65535), moves Polybius to port `N`. When Tailscale serves Polybius over HTTPS to the team's devices, it serves it on that port; otherwise Polybius listens on it itself. Moving it moves everyone: open links and installed apps then need the new address. The Address card of the server's settings does the same.
+
+### `polybius self-test`
+
+Runs the agents' self-test: an agent's life through the code that runs it (a request, its turn, its tools, its commits coming in, a rollover…), with a stand-in for its harness, so no model is called. Every update runs it on the new version first, and refuses a version that fails it.
+
+### `polybius rehearse-migration`
+
+Starts this version on copies of the installation's databases (its accounts and every workspace's), never on the databases themselves: it migrates each copy, reads every row of it, says what it found, and removes the copies. Every update runs it on the new version first, with copies it makes while it holds each database, and refuses a version that fails it. Run by hand while the server runs, it copies the files as they are and tries a second copy before failing, as the server may have been writing one meanwhile. `--copies FOLDER` rehearses on copies already made (a folder marked as a rehearsal's: never the data folder).
+
+### `polybius help`
+
+Shows the command line's help: every command in one line or a few.
+
+## People, admins and workspaces
+
+### `polybius invite`
+
+Prints a link that makes one account, valid for a week; or that brings someone who already has an account on the server into the workspace. With several workspaces, `--workspace SLUG` says which. The first person invited into a new workspace is its head. The Workspace card of the workspace's settings makes links too.
+
+### `polybius admin`
+
+Lists the admins: those with access to the server from the web app (its terminals, updates, backups, address). There is always one at least.
+
+### `polybius admin grant USERNAME`
+
+Makes a person an admin. As root only (`sudo polybius admin grant USERNAME`), never from the web app.
+
+### `polybius admin revoke USERNAME`
+
+Takes that back, as root too. Never from the last admin.
+
+### `polybius workspaces`
+
+Lists the server's workspaces: each one's short name, name, heads and people.
+
+### `polybius workspace create NAME`
+
+Makes a workspace called `NAME`. Its short name in addresses follows its name, and follows it again as it is renamed. The first person invited into it (`polybius invite --workspace SLUG`, its short name as it says) is its head.
+
+### `polybius workspace`
+
+Lists the workspace's heads, who run it. There is always one at least.
+
+### `polybius workspace head USERNAME`
+
+Makes a person a head of the workspace. Someone with an account in another workspace of the server joins this one so.
+
+### `polybius workspace unhead USERNAME`
+
+Takes that back. Never from the last head.
+
+### `polybius commits`
+
+Lists the name and address each person's commits carry: what agents' commits in their name are authored by.
+
+### `polybius commits USERNAME NAME ADDRESS`
+
+Sets them for a person: the name may be several words, the address comes last. As root only (`sudo polybius commits …`): what the person would set in their own settings (In your name).
+
+### `polybius keys`
+
+Lists everyone's public signing keys. Polybius signs the commits it brings in from an agent's work: each person's with their own key, the agent's own with its key.
+
+### `polybius keys show USERNAME`
+
+Prints one person's or agent's public signing key, to add to GitHub as a signing key; made first if they sign and have none yet.
+
+## Channels and their repositories
+
+### `polybius channels`
+
+Lists the channels, with their numbers (what the commands below take, besides names).
+
+### `polybius channel archive CHANNEL`
+
+Archives a channel, by number or name: it keeps everything, but everyone is taken out of it and no one sees it listed. Who was in it is kept.
+
+### `polybius channel unarchive CHANNEL`
+
+Brings an archived channel back, with only the first head in it, as its lead: the others are invited back from its settings.
+
+### `polybius channel delete CHANNEL [--yes]`
+
+Deletes a channel for good: its messages, files and repository. It asks first, unless `--yes`. The backups made before still hold it.
+
+### `polybius import CHANNEL PATH`
+
+Brings a project into a channel, by number or name (a name no channel has makes the channel): a git repository's folder or a bundle file (`git bundle create x.bundle --all`), with its history and branches, or a plain folder's files. Imported again, the channel's branches follow the project.
+
+### `polybius export CHANNEL FILE`
+
+Writes a channel's repository, its branches and tags, to a git bundle (`FILE`), which `git clone` reads.
+
+## Backups and the archive
+
+### `polybius backup`
+
+Backs up the whole workspace now: its database, files, repositories and data folders, into the backups' folder.
+
+### `polybius backups`
+
+Lists the backups, newest first, and where they go.
+
+### `polybius backups folder DIR|none`
+
+Sets where backups go: a full path, to a folder of Polybius's own, empty at first. `none`: no backups.
+
+### `polybius backups keep N`
+
+Sets how many backups are kept; older ones go.
+
+### `polybius restore NAME|PATH`
+
+Puts a backup back in place of the workspace, by its name (as `polybius backups` lists it) or its path. The server must be stopped. What was there is set aside in the workspace's folder first, so nothing is lost.
+
+### `polybius archive`
+
+Says where the archive is: the folder that files and folders taken out of the channels' repositories are kept in (by an agent's `archive` tool).
+
+### `polybius archive folder DIR|none`
+
+Sets where the archive is, a folder of Polybius's own (`none`: no archive, and agents cannot archive).
+
+## Transcription and builds
+
+### `polybius transcription`
+
+Says whether voice messages are transcribed (Whisper large v3 turbo, on a graphics card), where that stands, the server's cards and their free memory, and the busy file.
+
+### `polybius transcription on|off`
+
+Turns transcription on (the model downloaded if need be, and loaded onto the card with the most memory free) or off (it leaves the card).
+
+### `polybius transcription busy-file PATH|none`
+
+While `PATH` exists (a training's marker, say), the model stays off the card, and voice messages wait for it. `none`: no busy file.
+
+### `polybius builds`
+
+Lists the build folders Polybius cleans (the agents' and the updates'), what they hold, and the last clean.
+
+### `polybius builds clean [--dry-run]`
+
+Cleans them now: what was not used for a while, and what is over each folder's limit, goes in whole pieces. `--dry-run` only says what would go.
+
+## Publishing
+
+See `publishing` for what publishing is and how it is kept safe.
+
+### `polybius mirror`
+
+Lists the channels whose code is published (to a public repository, without the team's notes), and where each stands. Each is set in its channel's settings.
+
+### `polybius mirror show CHANNEL`
+
+Says how a channel's code is published, and prints its deploy key's public half (to add to the repository, with write access), made first if it has none; the workspace's key's, for a channel that pushes with it.
+
+### `polybius mirror dry-run CHANNEL`
+
+Says exactly what publishing now would push (the commits, the files at the tip) and what the scan before any push finds. Nothing leaves the server.
+
+### `polybius mirror publish CHANNEL [--confirm N]`
+
+Publishes it now. Refused while publishing is off for it, or if the scan finds anything. The first publication to a repository needs `--confirm` with the number of commits it pushes, as the dry run says.
+
+### `polybius mirror base [ADDRESS|none]`
+
+Says the workspace's base, or sets it: where its channels' repositories are on a git host (`git@example.com:acme/`). Every channel is then published to the base followed by its repository's name and `.git` (`none`: each has its whole address again). A channel turned on whose repository changes with it is turned off, until it is turned on again and its first publication there confirmed.
+
+### `polybius mirror repository CHANNEL NAME`
+
+Names the channel's repository under the workspace's base. It is turned off if the name changes.
+
+### `polybius mirror host-key [LINE|none]`
+
+Says the host key the channels under the base trust, or sets it: a line of `known_hosts`, for a host other than GitHub.
+
+### `polybius mirror key [new]`
+
+Prints the workspace's key's public half, made first if it has none (`new`: made anew), for an account on the host that may write to the workspace's repositories. The channels under the base push with it.
+
+## Agents and their memory
+
+Every agent command is for the workspace's first agent (the configured one), or for the one `--agent HANDLE` names.
+
+### `polybius agent`
+
+Says how the agent is set up (its harness, model, intelligence, permissions, approvals, sign-in), and whether it can work in repositories.
+
+### `polybius agent list`
+
+Lists the workspace's agents.
+
+### `polybius agent create HANDLE NAME`
+
+Makes another agent in the workspace, with its own folders, memory, sessions and rights. Sign it in to its own Claude account in the settings (Agents) or with `polybius agent sign-in --agent HANDLE`.
+
+### `polybius agent remove HANDLE --yes [--erase-memory]`
+
+Removes an agent made so. Its messages stay; its memory is kept unless `--erase-memory`.
+
+### `polybius agent model ID|default`
+
+Sets the agent's model (`claude-opus-5-5`, `claude-sonnet-5-5`…), or the default.
+
+### `polybius agent effort LEVEL|default`
+
+Sets how hard it thinks: `low`, `medium`, `high`, `xhigh` (extra) or `max`.
+
+### `polybius agent permissions MODE|default`
+
+Sets what it may do on its own as it works: `plan` (read and propose), `accept-edits` (change files, run nothing), `auto` (Claude Code refuses what is risky) or `bypass` (anything, within its container: the default). Outside bypass, what it would ask about is asked in the conversation, on a card.
+
+### `polybius agent approvals WHO|default`
+
+Sets who approves what it asks in the conversation: `members` (the conversation's members, or a head: the default) or `heads` (the heads only).
+
+### `polybius agent sign-in`
+
+Signs the agent in to its own Claude account (once, in a terminal), so it can work in the workspace's repositories, contained on the server. `--agent HANDLE`: that agent. The settings do it too (Agents, Setup).
+
+### `polybius memory`
+
+Says where each agent's memory comes from (Polybius's, or its own file), and how much it keeps.
+
+### `polybius memory import --agent USERNAME [--file PATH] [--dry-run]`
+
+Imports an agent's old memory file (its own, or the one set aside when it moved to Polybius's memory; or `PATH`): one job of the agent, the file read only, sorting it into proposals for the heads to accept in the settings. `--dry-run` only says what it would do.
+
+## Updates
+
+See `updates` for how an update goes, step by step.
+
+### `polybius update`
+
+Checks Polybius's source for an update, and says what runs, what is out (the commits not in it yet), and how the last update went.
+
+### `polybius update apply`
+
+Builds the update on the server, then installs it and restarts into it (the server running). It backs up the database first and runs the self-test on the new version; a version that fails is not installed.
+
+### `polybius update source URL|default`
+
+Sets the git source Polybius updates from: an address (https, ssh) or a folder on the server. `default`: the project's own repository.
+
+### `polybius update follow NAME|default`
+
+Sets what is followed there: a version branch (`v1`), `dev`, or a tag (`v1-alameda.0`).
+
+### `polybius update auto on|off`
+
+Whether Polybius installs an update by itself once a check finds it (off by default). Its restart waits for the calls under way to end, and for the agents.
+
+### `polybius update every MINUTES|default`
+
+How often Polybius checks its source: every 360 minutes by default, 5 at least.
+
+### `polybius update allow USERNAME`
+
+Lets a member, or an agent, update Polybius and roll it back. An admin always may; an agent updates only for someone who may too.
+
+### `polybius update deny USERNAME`
+
+Takes that back.
+
+### `polybius rollback`
+
+Puts the version before back, and restarts into it.

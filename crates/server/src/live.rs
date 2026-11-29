@@ -30,13 +30,14 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use polybius_protocol::{
-    ActivitySignal, AppearanceSignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity, ViewingSignal,
+    ActivitySignal, AppearanceSignal, CallSignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity, ViewingSignal,
 };
 use tokio::sync::broadcast;
 
 use crate::{
     AppState,
     auth::CurrentUser,
+    calls::Calls,
     devices::Seen,
     drafts::Drafts,
     presence::{Audience, Changes, OpenOn, Status, Tracker},
@@ -50,10 +51,13 @@ enum Payload {
     Status(Arc<Status>),
 }
 
-/// What goes out and who may receive it (`None`: everyone signed in).
+/// What goes out and who may receive it (`None`: everyone signed in), or the one page it is for.
 #[derive(Clone)]
 struct Envelope {
     audience: Option<Arc<[Id]>>,
+    connection: Option<u64>,
+    /// A connection it is not for (the page it came from).
+    except: Option<u64>,
     payload: Payload,
 }
 
@@ -61,18 +65,31 @@ struct Envelope {
 /// only when it changed for them (so a change they may not see, such as where someone writes, tells them nothing).
 struct Reader {
     me: Id,
+    /// The connection it reads for (none: it takes nothing sent to one page).
+    connection: Option<u64>,
     /// The status each party was last told with, here.
     told: HashMap<Id, PartyStatus>,
 }
 
 impl Reader {
+    #[cfg(test)]
     fn new(me: Id) -> Self {
-        Self { me, told: HashMap::new() }
+        Self { me, connection: None, told: HashMap::new() }
+    }
+
+    fn on(me: Id, connection: u64) -> Self {
+        Self { me, connection: Some(connection), told: HashMap::new() }
     }
 
     /// The event to pass on, if any.
     fn read(&mut self, envelope: &Envelope) -> Option<Arc<Event>> {
         if envelope.audience.as_ref().is_some_and(|ids| !ids.contains(&self.me)) {
+            return None;
+        }
+        if envelope.connection.is_some() && envelope.connection != self.connection {
+            return None;
+        }
+        if envelope.except.is_some() && envelope.except == self.connection {
             return None;
         }
         match &envelope.payload {
@@ -96,6 +113,7 @@ pub struct Live {
     tracker: Arc<Mutex<Tracker>>,
     drafts: Arc<Mutex<Drafts>>,
     screens: Arc<Mutex<Screens>>,
+    calls: Arc<Mutex<Calls>>,
     next_connection: Arc<AtomicU64>,
 }
 
@@ -109,6 +127,7 @@ impl Live {
             tracker: Arc::default(),
             drafts: Arc::default(),
             screens: Arc::default(),
+            calls: Arc::default(),
             next_connection: Arc::default(),
         }
     }
@@ -136,6 +155,12 @@ impl Live {
         change(&mut screens)
     }
 
+    /// Reads or changes the calls under way.
+    pub fn calls<T>(&self, change: impl FnOnce(&mut Calls) -> T) -> T {
+        let mut calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut calls)
+    }
+
     /// Hears every event sent from now on, with its audience (for tests).
     #[cfg(test)]
     pub fn listen(&self) -> Listener {
@@ -152,7 +177,8 @@ impl Live {
     /// to its members.
     pub fn tell(&self, changes: &Changes) {
         for status in &changes.statuses {
-            let _ = self.tx.send(Envelope { audience: None, payload: Payload::Status(Arc::new(status.clone())) });
+            let _ =
+                self.tx.send(Envelope { audience: None, connection: None, except: None, payload: Payload::Status(Arc::new(status.clone())) });
         }
         for (activity, active, audience) in &changes.activities {
             self.send(Some(audience.to_vec()), Event::Activity { activity: *activity, active: *active });
@@ -162,7 +188,29 @@ impl Live {
     /// Sends `event` to the people in `audience` (`None`: everyone).
     pub fn send(&self, audience: Option<Vec<Id>>, event: Event) {
         // No client listening is not an error.
-        let _ = self.tx.send(Envelope { audience: audience.map(Into::into), payload: Payload::Event(Arc::new(event)) });
+        let _ = self.tx.send(Envelope {
+            audience: audience.map(Into::into),
+            connection: None,
+            except: None,
+            payload: Payload::Event(Arc::new(event)),
+        });
+    }
+
+    /// Sends `event` to one page alone: the one whose live connection is `connection`.
+    pub fn send_to(&self, connection: u64, event: Event) {
+        let _ =
+            self.tx.send(Envelope { audience: None, connection: Some(connection), except: None, payload: Payload::Event(Arc::new(event)) });
+    }
+
+    /// Sends `event` to the people in `audience`, on every page of theirs but the one whose live connection is `except`
+    /// (the page it came from).
+    pub fn send_except(&self, audience: Vec<Id>, except: u64, event: Event) {
+        let _ = self.tx.send(Envelope {
+            audience: Some(audience.into()),
+            connection: None,
+            except: Some(except),
+            payload: Payload::Event(Arc::new(event)),
+        });
     }
 
     /// Sends `event` to everyone signed in.
@@ -234,6 +282,10 @@ pub async fn connect(
     ws.on_upgrade(move |socket| forward(socket, events, me.id, on, state, session))
 }
 
+/// How often a page is asked to answer, and how long it may stay silent before it is taken as gone.
+const PING_EVERY: Duration = Duration::from_secs(30);
+const SILENT_FOR: Duration = Duration::from_secs(95);
+
 async fn forward(
     socket: WebSocket,
     mut events: broadcast::Receiver<Envelope>,
@@ -253,13 +305,29 @@ async fn forward(
         crate::devices::tell_changed(&state, me);
     }
     let mut members: HashMap<Id, (Instant, Audience)> = HashMap::new();
-    let mut reader = Reader::new(me);
+    let mut reader = Reader::on(me, connection);
+    // The calls under way in its person's conversations, for it to show (and ring for).
+    for call in state.live.calls(|calls| calls.of(me)) {
+        if let Ok(text) = serde_json::to_string(&Event::CallChanged(call)) {
+            let _ = outgoing.send(WsMessage::Text(text.into())).await;
+        }
+    }
     let mut check = tokio::time::interval(std::time::Duration::from_secs(60));
     check.tick().await; // the first tick is immediate; the session was just checked
+    // The page is asked to answer now and then (its browser does, by itself): one silent too long is gone, though its
+    // connection never said so (a device that slept, or lost its network), and it leaves its call.
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await;
+    let mut heard = Instant::now();
     loop {
         tokio::select! {
             _ = check.tick() => {
                 if !crate::auth::session_open(&state.accounts, &session).await {
+                    break;
+                }
+            },
+            _ = ping.tick() => {
+                if heard.elapsed() > SILENT_FOR || outgoing.send(WsMessage::Ping(Default::default())).await.is_err() {
                     break;
                 }
             },
@@ -274,54 +342,63 @@ async fn forward(
                 // Too far behind, or the server is stopping: the client reconnects and reloads.
                 Err(_) => break,
             },
-            message = incoming.next() => match message {
-                // The client says whether its page is visible, when its person uses it, and what they start or stop
-                // doing; axum answers pings. It closes, or the connection drops.
-                Some(Ok(WsMessage::Text(text))) => {
-                    let now = crate::db::now();
-                    let changes = match text.as_str() {
-                        "visible" | "hidden" => {
-                            let shown = text.as_str() == "visible";
-                            state.live.screens(|screens| screens.visible(connection, shown));
-                            state.live.track(|tracker| tracker.visible(connection, shown, now))
-                        }
-                        "active" => state.live.track(|tracker| tracker.used(connection, now)),
-                        other => {
-                            if let Ok(signal) = serde_json::from_str::<ActivitySignal>(other) {
-                                activity(&state, connection, me, signal, &mut members).await
-                            } else if let Ok(DraftSignal { draft }) = serde_json::from_str::<DraftSignal>(other) {
-                                let audience = audience_of(&state, draft.channel_id, me, &mut members).await;
-                                crate::drafts::take(&state, connection, me, draft, audience).await;
-                                state.live.track(|tracker| tracker.used(connection, now))
-                            } else if let Ok(AppearanceSignal { appearance }) = serde_json::from_str::<AppearanceSignal>(other) {
-                                // How its device shows Polybius now, kept with it.
-                                if let Some(id) = device
-                                    && crate::devices::appearance(&state.accounts, me, id, appearance).await.unwrap_or(false)
-                                {
-                                    crate::devices::tell_changed(&state, me);
-                                }
-                                Changes::default()
-                            } else if let Ok(ViewingSignal { viewing }) = serde_json::from_str::<ViewingSignal>(other) {
-                                // Only a conversation its person is in counts as shown.
-                                let viewing = match viewing {
-                                    Some(id) if audience_of(&state, id, me, &mut members).await.members.contains(&me) => Some(id),
-                                    _ => None,
-                                };
-                                state.live.screens(|screens| screens.view(connection, viewing));
-                                Changes::default()
-                            } else {
-                                Changes::default()
-                            }
-                        }
-                    };
-                    crate::presence::tell(&state, changes).await;
+            message = incoming.next() => {
+                if matches!(message, Some(Ok(_))) {
+                    heard = Instant::now();
                 }
-                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {}
+                match message {
+                    // The client says whether its page is visible, when its person uses it, and what they start or stop
+                    // doing; axum answers pings. It closes, or the connection drops.
+                    Some(Ok(WsMessage::Text(text))) => {
+                        let now = crate::db::now();
+                        let changes = match text.as_str() {
+                            "visible" | "hidden" => {
+                                let shown = text.as_str() == "visible";
+                                state.live.screens(|screens| screens.visible(connection, shown));
+                                state.live.track(|tracker| tracker.visible(connection, shown, now))
+                            }
+                            "active" => state.live.track(|tracker| tracker.used(connection, now)),
+                            other => {
+                                if let Ok(CallSignal { call }) = serde_json::from_str::<CallSignal>(other) {
+                                    crate::calls::act(&state, me, connection, call).await;
+                                    Changes::default()
+                                } else if let Ok(signal) = serde_json::from_str::<ActivitySignal>(other) {
+                                    activity(&state, connection, me, signal, &mut members).await
+                                } else if let Ok(DraftSignal { draft }) = serde_json::from_str::<DraftSignal>(other) {
+                                    let audience = audience_of(&state, draft.channel_id, me, &mut members).await;
+                                    crate::drafts::take(&state, connection, me, draft, audience).await;
+                                    state.live.track(|tracker| tracker.used(connection, now))
+                                } else if let Ok(AppearanceSignal { appearance }) = serde_json::from_str::<AppearanceSignal>(other) {
+                                    // How its device shows Polybius now, kept with it.
+                                    if let Some(id) = device
+                                        && crate::devices::appearance(&state.accounts, me, id, appearance).await.unwrap_or(false)
+                                    {
+                                        crate::devices::tell_changed(&state, me);
+                                    }
+                                    Changes::default()
+                                } else if let Ok(ViewingSignal { viewing }) = serde_json::from_str::<ViewingSignal>(other) {
+                                    // Only a conversation its person is in counts as shown.
+                                    let viewing = match viewing {
+                                        Some(id) if audience_of(&state, id, me, &mut members).await.members.contains(&me) => Some(id),
+                                        _ => None,
+                                    };
+                                    state.live.screens(|screens| screens.view(connection, viewing));
+                                    Changes::default()
+                                } else {
+                                    Changes::default()
+                                }
+                            }
+                        };
+                        crate::presence::tell(&state, changes).await;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
             },
         }
     }
     state.live.screens(|screens| screens.close(connection));
+    crate::calls::gone(&state, connection).await;
     // When its device was last used is kept as the page goes.
     let last_use = state.live.track(|tracker| tracker.connection_use(connection));
     let left = state.live.track(|tracker| tracker.disconnect(connection, crate::db::now()));
@@ -463,6 +540,19 @@ mod tests {
     /// What `reader`'s connection passes on to its person, of what went out.
     fn read(reader: &mut Reader, sent: &[Envelope]) -> Vec<Event> {
         sent.iter().filter_map(|envelope| reader.read(envelope)).map(|event| (*event).clone()).collect()
+    }
+
+    #[test]
+    fn what_is_sent_to_one_page_reaches_that_page_alone() {
+        let live = Live::new();
+        let mut heard = live.listen();
+        let (mut page, mut other_page, mut someone) = (Reader::on(ADA, 7), Reader::on(ADA, 8), Reader::on(BO, 9));
+        live.send_to(7, Event::CallEnded { channel_id: 1 });
+        live.send(Some(vec![ADA, BO]), Event::CallEnded { channel_id: 2 });
+        let sent = sent(&mut heard);
+        assert_eq!(read(&mut page, &sent), [Event::CallEnded { channel_id: 1 }, Event::CallEnded { channel_id: 2 }]);
+        assert_eq!(read(&mut other_page, &sent), [Event::CallEnded { channel_id: 2 }], "another page of the same person");
+        assert_eq!(read(&mut someone, &sent), [Event::CallEnded { channel_id: 2 }]);
     }
 
     #[test]
