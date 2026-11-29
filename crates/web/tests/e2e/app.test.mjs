@@ -1333,6 +1333,51 @@ async function steps(page) {
 	// (A document's page used to be written into its miniature's HTML: in a message's paragraph, its title or its
 	// paragraphs made the browser close that paragraph and the miniature with it, the page spilling out into the
 	// conversation, each time the conversation was shown again.)
+	// A channel's tasks: added in its Tasks (stacked last), one moved first by a head, one done; the sidebar's Tasks shows
+	// what is left, under the channel's name.
+	await test(page, "tasks are added in a channel, ordered, done, and shown in the workspace's Tasks", async () => {
+		const stage = ".conversation-stage"
+		await mark(`${stage} button, ${stage} [role=tab], ${stage} [role=radio]`, "Tasks", "tasks")
+		await page.click('[data-e2e="tasks"]')
+		const titles = `[...document.querySelectorAll(".tasks-stage .tasks-list-wrap > .tasks-list .tasks-title-text")].map((t) => t.textContent.trim()).join(" | ")`
+		for (const title of ["Write the release notes", "Check the links"]) {
+			await page.until(`!!document.querySelector('.tasks-stage input[placeholder="Add a task…"]')`, "the box to add a task")
+			await page.click('.tasks-stage input[placeholder="Add a task…"]')
+			await page.send("Input.insertText", {text: title})
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${titles}.includes(${JSON.stringify(title)})`, `the task "${title}" in the list`)
+		}
+		assert.equal(await page.eval(titles), "Write the release notes | Check the links", "the tasks are not stacked in the order given")
+		// Ada heads the workspace: she moves the second first.
+		await page.eval(`[...document.querySelectorAll(".tasks-stage .tasks-title")].find((b) => b.textContent.includes("Check the links")).setAttribute("data-e2e", "second")`)
+		await page.click('[data-e2e="second"]')
+		await mark(".tasks-stage .tasks-actions button", "Move first", "first")
+		await page.click('[data-e2e="first"]')
+		await page.until(`${titles} === "Check the links | Write the release notes"`, "the task moved first")
+		const {said} = await api(page, "GET", `/api/tasks?channel=${channelId}`)
+		assert.deepEqual(said.map((t) => [t.rank, t.title]), [[1, "Check the links"], [2, "Write the release notes"]])
+		// Done: it leaves the list, and shows among what was done lately.
+		await mark(".tasks-stage .tasks-actions button", "Done", "done-task")
+		await page.click('[data-e2e="done-task"]')
+		await page.until(`${titles} === "Write the release notes"`, "the task done, out of the list")
+		await mark(".tasks-stage .tasks-closed-toggle", "What was done lately", "closed")
+		await page.click('[data-e2e="closed"]')
+		await page.until(`[...document.querySelectorAll(".tasks-stage .tasks-row.closed .tasks-title-text")].some((t) => t.textContent.trim() === "Check the links")`, "the task among what was done")
+		// The sidebar's Tasks: one open, under the channel's name.
+		await page.until(`document.querySelector(".tasks-pill .tasks-count")?.textContent.trim() === "1"`, "one task open in the sidebar's Tasks")
+		await page.click(".tasks-pill")
+		await page.until(
+			`[...document.querySelectorAll(".tasks-page .tasks-pane")].some((p) => p.querySelector(".tasks-heading")?.textContent.trim() === ${JSON.stringify(channel)} && p.textContent.includes("Write the release notes"))`,
+			"the channel's task in the workspace's Tasks"
+		)
+		await blursFollowTheMethod(page)
+		await mark("aside button, nav button, aside li, nav li", channel, "back")
+		await page.click('[data-e2e="back"]')
+		await mark(`${stage} button, ${stage} [role=tab], ${stage} [role=radio]`, "Chat", "chat")
+		await page.click('[data-e2e="chat"]')
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+	})
+
 	await test(page, "a document's page stays inside its miniature", async () => {
 		const {root} = await page.send("DOM.getDocument", {depth: 0})
 		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})

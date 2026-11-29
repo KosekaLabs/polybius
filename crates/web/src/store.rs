@@ -11,7 +11,7 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
-    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, User, Workspace,
+    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, User, Workspace,
     access::{self, Act, Standing},
 };
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,8 @@ pub enum Screen {
     Search,
     /// The cards waiting for the person to decide (`waiting.rs`).
     Waiting,
+    /// Every list of tasks the person sees (`tasks.rs`).
+    Tasks,
 }
 
 /// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
@@ -84,6 +86,8 @@ pub enum Pane {
     Folder,
     Profile,
     Details,
+    /// A channel's tasks (`tasks.rs`).
+    Tasks,
 }
 
 /// What the repository shows.
@@ -399,6 +403,10 @@ pub struct Store {
     pub update_available: Signal<bool>,
     /// The cards still open that the person may decide, oldest first (`waiting.rs`).
     pub waiting: Signal<Vec<Message>>,
+    /// The open tasks of every list the person sees, each list's in its order (`tasks.rs`).
+    pub tasks: Signal<Vec<Task>>,
+    /// Counts each time the tasks were read again (a list's closed ones read again too, where they show).
+    pub tasks_changed: Signal<u64>,
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
     /// follows the one under way.
     pub updates_started: Signal<u32>,
@@ -597,6 +605,8 @@ impl Store {
             server_version: create_signal(None),
             update_available: create_signal(false),
             waiting: create_signal(Vec::new()),
+            tasks: create_signal(Vec::new()),
+            tasks_changed: create_signal(0),
             faults: create_signal(Vec::new()),
             updates_started: create_signal(0),
             held: create_signal(None),
@@ -729,6 +739,7 @@ impl Store {
                         self.take(workspace, true);
                         self.load_faults();
                         crate::waiting::load(self);
+                        crate::tasks::load(self);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
                         // An invite opened while signed in: an offer to join its workspace; and the other workspaces'
@@ -855,8 +866,9 @@ impl Store {
             Err(e) if e.status == 401 => self.fail(e),
             Err(_) => {}
         }
-        // A card posted or decided while the connection was down is missed no more.
+        // A card posted or decided while the connection was down is missed no more, nor a task.
         crate::waiting::load(self);
+        crate::tasks::load(self);
         // The work still under way shows again (a long piece of work outlasts many reconnections, on a phone above all).
         if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
             self.jobs.set(jobs);
@@ -958,6 +970,8 @@ impl Store {
             // (A profile, or a channel's details, shows only when asked for: `parties::open_profile`,
             // `channels::open_details`.)
             Pane::Profile | Pane::Details => false,
+            // (Another channel shows its own tasks.)
+            Pane::Tasks => channel.as_ref().is_some_and(|c| c.kind == ChannelKind::Channel),
         };
         if !keeps {
             self.pane.set(Pane::Chat);
@@ -1246,6 +1260,7 @@ impl Store {
             }
         }
         crate::waiting::heard(*self, &event);
+        crate::tasks::heard(*self, &event);
         match event {
             Event::MessagePosted { message, root } => {
                 // Its agent answering in a place takes the place's error bar away.
@@ -1433,8 +1448,8 @@ impl Store {
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
-            // (Heard above, by `waiting::heard`.)
-            Event::WaitingChanged => {}
+            // (Heard above, by `waiting::heard` and `tasks::heard`.)
+            Event::WaitingChanged | Event::TasksChanged { .. } => {}
             Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),

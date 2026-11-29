@@ -1,5 +1,6 @@
 //! How many subagents an agent may run at once, for all its work together: the admin sets it in the settings, for each agent
-//! (`agent_subagents_{agent}`, 4 until set, 0 to 10). It binds: the agent is told it as each turn begins, and Polybius refuses
+//! (`agent_subagents_{agent}`, `DEFAULT_SUBAGENTS` until set, at least `MIN_SUBAGENTS`: each task is reviewed by one
+//! before it is closed, see `tasks`). It binds: the agent is told it as each turn begins, and Polybius refuses
 //! a subagent beyond it. The harness asks first: Claude Code through a hook Polybius sets in its settings (a `PreToolUse` hook
 //! on the subagent tool, see `harness::claude_code::settings`): the hook is this very program (`polybius subagent-gate SOCKET`,
 //! read only in the container), which asks the server over the socket of the piece of work (`agent_tools`) and refuses the call
@@ -18,7 +19,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{DEFAULT_SUBAGENTS, Id, SubagentLimit, User};
+use polybius_protocol::{DEFAULT_SUBAGENTS, Id, MIN_SUBAGENTS, SubagentLimit, User};
 use serde_json::{Value, json};
 
 use crate::{
@@ -34,9 +35,11 @@ fn key(agent: Id) -> String {
 }
 
 /// How many subagents `agent` may run at once.
+/// (At least `MIN_SUBAGENTS`, whatever was kept before there was a least: every agent runs the review a task needs
+/// before it is closed, see `tasks`.)
 pub async fn limit(state: &AppState, agent: Id) -> u32 {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
-    kept.and_then(|n| n.parse::<u32>().ok()).unwrap_or(DEFAULT_SUBAGENTS)
+    kept.and_then(|n| n.parse::<u32>().ok()).unwrap_or(DEFAULT_SUBAGENTS).max(MIN_SUBAGENTS)
 }
 
 /// Where a subagent stands: seen asked for, let in by the gate (or seen running without it), or running in the
@@ -56,7 +59,23 @@ struct Ledger {
     tasks: HashMap<String, String>,
     /// What each was started for, as its tool use said (shown by the agent's `sessions` tool).
     descriptions: HashMap<String, String>,
+    /// When each was first seen (ms).
+    seen_at: HashMap<String, i64>,
+    /// Each agent's subagents that ran to their end, the latest last (at most `FINISHED_KEPT`): when each began and
+    /// ended, and what it was started for. A task is closed only once one ran since it began (see `tasks`).
+    finished: HashMap<Id, std::collections::VecDeque<Finished>>,
 }
+
+/// A subagent that ran to its end: when it began and ended (ms), and what it was started for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finished {
+    pub began: i64,
+    pub ended: i64,
+    pub description: String,
+}
+
+/// How many of an agent's finished subagents are kept.
+const FINISHED_KEPT: usize = 32;
 
 static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(Mutex::default);
 
@@ -75,10 +94,22 @@ impl Ledger {
             .count()
     }
 
-    fn end(&mut self, id: &str) {
-        self.uses.remove(id);
+    /// The subagent of the tool use `id` is gone: `finished` when it ran to its end (its tool answered, or its task
+    /// ended), not when it was refused or cut with its session.
+    fn end(&mut self, id: &str, finished: bool) {
+        let used = self.uses.remove(id);
         self.tasks.retain(|_, use_id| use_id != id);
-        self.descriptions.remove(id);
+        let description = self.descriptions.remove(id).unwrap_or_default();
+        let began = self.seen_at.remove(id);
+        if let (true, Some((seat, stage)), Some(began)) = (finished, used, began)
+            && stage != Stage::Asked
+        {
+            let kept = self.finished.entry(seat.agent).or_default();
+            kept.push_back(Finished { began, ended: crate::db::now(), description });
+            while kept.len() > FINISHED_KEPT {
+                kept.pop_front();
+            }
+        }
     }
 
     /// What one event of the harness's (in `seat`) says of its subagents.
@@ -87,6 +118,7 @@ impl Ledger {
             // (A subagent's own tool uses start nothing: subagents have none.)
             HarnessEvent::Tool { id: Some(id), kind: ToolKind::Subagent { description }, own: true } => {
                 self.uses.entry(id.clone()).or_insert((seat, Stage::Asked));
+                self.seen_at.entry(id.clone()).or_insert_with(crate::db::now);
                 if !description.is_empty() {
                     self.descriptions.insert(id.clone(), description.clone());
                 }
@@ -94,11 +126,12 @@ impl Ledger {
             // Its tool answered: a subagent in the foreground ended (or was refused); one in the background goes on.
             HarnessEvent::ToolDone { id: Some(id) } => {
                 if self.uses.get(id).is_some_and(|(_, stage)| *stage != Stage::Background) {
-                    self.end(id);
+                    self.end(id, true);
                 }
             }
             HarnessEvent::Subagent(SubagentEvent::Started { id, task, background }) => {
                 let stage = if *background { Stage::Background } else { Stage::Running };
+                self.seen_at.entry(id.clone()).or_insert_with(crate::db::now);
                 let entry = self.uses.entry(id.clone()).or_insert((seat, stage));
                 if stage == Stage::Background || entry.1 == Stage::Asked {
                     entry.1 = stage;
@@ -110,7 +143,7 @@ impl Ledger {
             HarnessEvent::Subagent(SubagentEvent::Ended { id, task }) => {
                 let by_task = task.as_ref().and_then(|t| self.tasks.get(t).cloned());
                 if let Some(id) = id.clone().or(by_task) {
-                    self.end(&id);
+                    self.end(&id, true);
                 }
             }
             _ => {}
@@ -178,7 +211,13 @@ pub fn snapshot(seat: Seat) -> Value {
                 Stage::Background => "background",
             };
             let tasks: Vec<&String> = ledger.tasks.iter().filter(|(_, use_id)| *use_id == id).map(|(t, _)| t).collect();
-            json!({ "id": id, "stage": stage, "tasks": tasks, "description": ledger.descriptions.get(id) })
+            json!({
+                "id": id,
+                "stage": stage,
+                "tasks": tasks,
+                "description": ledger.descriptions.get(id),
+                "began": ledger.seen_at.get(id),
+            })
         })
         .collect();
     Value::Array(uses)
@@ -196,6 +235,8 @@ pub fn restore(seat: Seat, kept: &Value) {
             _ => Stage::Asked,
         };
         ledger.uses.insert(id.to_owned(), (seat, stage));
+        let began = kept["began"].as_i64().unwrap_or_else(crate::db::now);
+        ledger.seen_at.insert(id.to_owned(), began);
         for task in kept["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             ledger.tasks.insert(task.to_owned(), id.to_owned());
         }
@@ -215,8 +256,22 @@ pub fn ended(seat: Seat) {
     let mut ledger = ledger();
     let gone: Vec<String> = ledger.uses.iter().filter(|(_, (at, _))| *at == seat).map(|(id, _)| id.clone()).collect();
     for id in gone {
-        ledger.end(&id);
+        ledger.end(&id, false);
     }
+}
+
+/// The latest of `agent`'s subagents that began at `since` or later and ran to its end, if any: the review a task needs
+/// before it is closed (see `tasks`).
+pub fn finished_since(agent: Id, since: i64) -> Option<Finished> {
+    ledger().finished.get(&agent)?.iter().rev().find(|f| f.began >= since).cloned()
+}
+
+/// Says that `agent` ran a subagent to its end (in tests, which have no harness).
+#[cfg(test)]
+pub fn finished_now(agent: Id, began: i64, description: &str) {
+    let mut ledger = ledger();
+    let ended = crate::db::now();
+    ledger.finished.entry(agent).or_default().push_back(Finished { began, ended, description: description.to_owned() });
 }
 
 /// Lets the subagent of the tool use `id` (in `seat`) start if fewer than `limit` of its agent's are at work, counting
@@ -230,6 +285,7 @@ fn admit(seat: Seat, id: Option<&str>, limit: u32) -> Result<(), usize> {
     }
     if let Some(id) = id {
         ledger.uses.entry(id.to_owned()).or_insert((seat, Stage::Running)).1 = Stage::Running;
+        ledger.seen_at.entry(id.to_owned()).or_insert_with(crate::db::now);
     }
     Ok(())
 }
@@ -270,15 +326,12 @@ pub fn in_place(seat: Seat) -> Vec<(String, bool)> {
 pub async fn told(state: &AppState, agent: Id) -> String {
     let limit = limit(state, agent).await;
     let running = at_work_of(agent);
-    match limit {
-        0 => "You may not start subagents (the admin's setting): do the work yourself, and Polybius refuses any.".to_owned(),
-        n => format!(
-            "You may run at most {n} subagent{} at once, for all your work together (the admin's setting); Polybius \
-             refuses one more. {running} run{} now.",
-            if n == 1 { "" } else { "s" },
-            if running == 1 { "s" } else { "" }
-        ),
-    }
+    format!(
+        "You may run at most {limit} subagent{} at once, for all your work together (the admin's setting); Polybius \
+         refuses one more. {running} run{} now.",
+        if limit == 1 { "" } else { "s" },
+        if running == 1 { "s" } else { "" }
+    )
 }
 
 /// The gate's question, as the server answers it for the piece of work of `agent` in `place`: the hook's own input, as
@@ -361,6 +414,11 @@ pub async fn edit(
     Json(form): Json<SubagentLimit>,
 ) -> ApiResult<Json<SubagentLimit>> {
     let agent = agent_for(&state, &me, id).await?;
+    if form.max < MIN_SUBAGENTS {
+        return Err(crate::error::ApiError::BadRequest(
+            "An agent runs at least one subagent: the review each task needs before it is closed.".into(),
+        ));
+    }
     crate::db::set_setting(&state.db, &key(agent.id), Some(&form.max.to_string())).await?;
     Ok(Json(SubagentLimit { max: limit(&state, agent.id).await }))
 }
@@ -543,7 +601,7 @@ mod tests {
         let (state, data, users) = crate::deploy::tests::people("subagents").await;
         let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
         let me = |u: &User| CurrentUser(u.clone());
-        // Four until set.
+        // `DEFAULT_SUBAGENTS` until set.
         let Json(limit) = view(State(state.clone()), me(ada), Path(claude.id)).await.unwrap();
         assert_eq!(limit.max, DEFAULT_SUBAGENTS);
         let refused = edit(State(state.clone()), me(bo), Path(claude.id), Json(SubagentLimit { max: 2 })).await;
@@ -566,11 +624,15 @@ mod tests {
         saw(seat, &result("g1"));
         assert_eq!(decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g2" })).await["ok"], true);
         ended(seat);
-        // None at all.
-        let Json(none) = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 0 })).await.unwrap();
-        assert_eq!(none.max, 0);
-        assert_eq!(decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g3" })).await["ok"], false);
-        assert!(told(&state, claude.id).await.starts_with("You may not start subagents"));
+        // The one that ran to its end counts as a review since it began (a task's, see `tasks`); the one cut with its
+        // session does not.
+        assert!(finished_since(claude.id, 0).is_some());
+        assert!(finished_since(claude.id, crate::db::now() + 60_000).is_none());
+        // Never below one: none is refused, and a none kept from before reads as one.
+        let none = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 0 })).await;
+        assert!(matches!(none, Err(ApiError::BadRequest(_))));
+        crate::db::set_setting(&state.db, &key(claude.id), Some("0")).await.unwrap();
+        assert_eq!(super::limit(&state, claude.id).await, 1);
 
         // The hook's question, through the socket of a piece of work, as the gate asks it.
         let Json(_) = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 1 })).await.unwrap();

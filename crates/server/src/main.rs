@@ -94,6 +94,7 @@ mod signing;
 mod slugs;
 mod space;
 mod suggest;
+mod tasks;
 mod speaking;
 mod subagents;
 mod terminal;
@@ -375,6 +376,9 @@ fn api() -> Router<AppState> {
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
         .route("/agent/waiting", get(approvals::waiting_cards))
+        .route("/tasks", get(tasks::view).post(tasks::create))
+        .route("/tasks/order", put(tasks::order))
+        .route("/tasks/{id}", patch(tasks::change))
         .route("/agents", post(agents::create_route))
         .route("/agents/work", get(jobs::work))
         .route("/agents/{id}", patch(agents::rename_route))

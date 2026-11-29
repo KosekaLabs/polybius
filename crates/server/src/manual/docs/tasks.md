@@ -1,0 +1,30 @@
+# Tasks
+
+What people ask to be done, kept as ranked lists, one for each channel and one for the workspace: how a request becomes a task, the order, who may add, edit, order and close them, where people see them, and what an agent does before closing one.
+
+## The lists
+
+Every request a person makes, to an agent or in the app, becomes a task, or several when it is large. Each channel has its list (the work of its project) and the workspace has one more, for what is tied to no channel. A list's open tasks are ranked from 1, the first to be done, to its last, with no gap; the agents do them in that order, the first first. A task is **open** (waiting its turn), **under way** (an agent is on it) or **waiting** (on a person's answer, a card, another agent: it says on what). It leaves its list **done**, once its work landed, or **dropped**, no longer to be done, and is kept with how it ended, by whom, when, and what was said: what landed, or why it was dropped.
+
+Every change (a task added, moved, edited, under way, waiting, done, dropped) is written in the list's log, the channel's or the workspace's, as the kind `task`: the history of what was asked and done.
+
+## Where people see them
+
+- A channel's **Tasks**, in the toggle at the end of its header (beside Chat, Repo and About): its open tasks in order, the box to add one, and, at the bottom, what was done lately.
+- The sidebar's **Tasks**, under the workspace's pill, with how many tasks are open: every list one sees, the workspace's first, then each channel's with open tasks, each with a way to its channel.
+
+A task opens to show what is asked in full, who put it in (an agent, for the person who asked), and what one may do with it: mark it done, move it first, edit it, drop it, or go to the message it was asked in.
+
+## Who may do what
+
+- **See a list:** a channel's, those who may see the channel (its members, and the heads); the workspace's, everyone.
+- **Add a task:** to a channel's list, whoever may have the channel changed (its members, and the heads); to the workspace's, any person. A task added goes last. An agent adds tasks for the person it works for, who is then the one who asked.
+- **Set the order:** only the workspace's heads, and in a channel's list its leads too: by dragging a task by its number (held a moment with a mouse, longer with a finger), or with "Move first". Anyone else's tasks are stacked in the order they are asked. The workspace's list is ordered by the heads alone.
+- **Edit or drop a task:** whoever asked for it, and those who may set the order.
+- **Mark a task under way, waiting or done:** whoever may add to its list (an agent does, as it works).
+
+## What an agent does
+
+The way the agents work with tasks is part of Polybius's own instructions, the same in every workspace (no workspace changes it): every request goes in as a task at once; the tasks are done in their order; a list is done whole, and a rollover or a restart drops none. Before an agent closes a task as done, one of its subagents reviews the work with a fresh eye and runs every test an agent can run (the browser tests, the rehearsal and the review the project asks for); the agent fixes what it finds, then closes the task saying what landed and what the review found. Polybius refuses to close it until such a subagent of that agent ran to its end since the task began. That is why an agent's subagent limit (`settings-workspace`, Agents) is never below one.
+
+The agents use two tools: `task` (add, edit, move, start, wait, open, done, drop) and `tasks` (the lists, or what was done lately).

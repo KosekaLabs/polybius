@@ -1,0 +1,593 @@
+//! The tasks: what people asked to be done, in ranked lists, one per channel (its Tasks, in the stage's toggle) and one
+//! for the workspace (what is tied to no channel). The workspace's view (the sidebar's Tasks) shows every list the
+//! person sees: the workspace's, then each channel's with tasks. The agents keep them with their tools as they work:
+//! every request becomes a task, and they do them in order, the first first.
+//!
+//! Here a person adds a task (it goes last), opens one to read it whole, edits or drops one they asked for, closes one
+//! as done, and, a head (or a channel's lead, in its list), sets the order: dragging a task by its number
+//! (`public/ui/reorder.js`, the list named `tasks:<channel id, 0 for the workspace's>`), or moving it first. The open
+//! tasks of every list they see are kept in the store and read again as any list changes (`Event::TasksChanged`); a
+//! list's latest closed ones are read when asked for.
+
+use polybius_protocol::{
+    Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskState,
+    access::Act,
+};
+use sycamore::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api,
+    i18n::{tr, trf},
+    store::{Screen, Store},
+    ui::icon,
+};
+
+/// Reads again the open tasks of every list the person sees. Several asked close together: only the latest answer is
+/// taken, so an older one arriving last never brings back a task that left.
+pub fn load(store: Store) {
+    thread_local! {
+        static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let asked = ASKED.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
+    spawn_local(async move {
+        if let Ok(tasks) = api::get::<Vec<Task>>("/api/tasks").await
+            && ASKED.with(std::cell::Cell::get) == asked
+        {
+            store.tasks.set(tasks);
+            store.tasks_changed.update(|n| *n += 1);
+        }
+    });
+}
+
+/// A list changed, wherever it is: the open tasks are read again (and a list's closed ones, where they show).
+pub fn heard(store: Store, event: &Event) {
+    if matches!(event, Event::TasksChanged { .. }) {
+        load(store);
+    }
+}
+
+/// Opens the workspace's view of every list (cross-faded, unless the sidebar slides away over it on a phone).
+pub fn open(store: Store) {
+    load(store);
+    if store.screen.get_untracked() == Screen::Tasks {
+        store.sidebar_open.set(false);
+    } else if store.sidebar_open.get_untracked() {
+        store.screen.set(Screen::Tasks);
+        store.sidebar_open.set(false);
+    } else {
+        crate::ui::cross_fade(move || store.screen.set(Screen::Tasks));
+    }
+}
+
+/// The key of a list: its channel's id, 0 for the workspace's.
+fn key(channel: Option<Id>) -> Id {
+    channel.unwrap_or(0)
+}
+
+/// Whether the person may add to the list (and close its tasks as done): a channel's, if they may have it changed (in
+/// it, or a head); the workspace's, anyone.
+fn may_add(store: Store, channel: Option<Id>) -> bool {
+    match channel {
+        None => true,
+        Some(id) => store.may(Act::ReachEveryChannel) || store.channel(id).is_some_and(|c| c.members.contains(&store.me_id())),
+    }
+}
+
+/// Whether the person may set the list's order: a head, or (a channel's list) one of its leads.
+fn may_rank(store: Store, channel: Option<Id>) -> bool {
+    match channel {
+        None => store.may(Act::RankTasks),
+        Some(id) => store.may_in(Act::RankTasks, id),
+    }
+}
+
+/// Whether the person may edit or drop `task`: they asked for it, or they may set the order.
+fn may_change(store: Store, task: &Task) -> bool {
+    task.asked_by == store.me_id() || may_rank(store, task.channel_id)
+}
+
+/// The name of whoever `id` is.
+fn name(store: Store, id: Id) -> String {
+    store.user(id).map(|u| u.display_name).unwrap_or_else(|| tr("someone no longer here").to_owned())
+}
+
+/// The sidebar's pill: the workspace's view of the tasks, with how many are open in the lists the person sees.
+pub fn side_pill(store: Store) -> View {
+    let count = create_selector(move || store.tasks.with(Vec::len));
+    let current = create_selector(move || store.screen.get() == Screen::Tasks);
+    view! {
+        div(class="side-entry tasks-entry") {
+            button(
+                r#type="button",
+                class=move || if current.get() { "row-pill side-row tasks-pill active" } else { "row-pill side-row tasks-pill" },
+                aria-current=move || if current.get() { "page" } else { "false" },
+                aria-label=move || trf("Tasks: {count}", &[("count", &count.get().to_string())]),
+                on:click=move |_| open(store),
+            ) {
+                span(class="channel-badge tasks-badge h-9 w-9 flex-none") { (icon("checklist-minimalistic", "h-[18px] w-[18px]")) }
+                span(class="min-w-0 flex-1 truncate") { (tr("Tasks")) }
+                (move || {
+                    let n = count.get();
+                    if n > 0 { view! { span(class="unread-count tasks-count") { (n.to_string()) } } } else { view! {} }
+                })
+            }
+        }
+    }
+}
+
+/// The workspace's view: the workspace's list, then each channel's with open tasks, in the sidebar's order.
+#[component]
+pub fn TasksView() -> View {
+    let store = use_context::<Store>();
+    let channels = create_memo(move || {
+        let order = store.channels.with(|all| all.iter().map(|c| c.id).collect::<Vec<_>>());
+        let with_tasks: std::collections::HashSet<Id> = store.tasks.with(|t| t.iter().filter_map(|t| t.channel_id).collect());
+        order.into_iter().filter(|id| with_tasks.contains(id)).collect::<Vec<_>>()
+    });
+    view! {
+        section(class="tasks-page relative h-full") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
+                div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
+                    (crate::ui::channel_badge(Some("checklist-minimalistic".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
+                    h1(class="min-w-0 flex-1 truncate px-1/3 text-[15px] font-semibold leading-tight tracking-tight") { (tr("Tasks")) }
+                }
+            }
+            div(
+                class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));",
+            ) {
+                div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") {
+                    section(class="glass pane tasks-pane p-2") {
+                        h2(class="tasks-heading") { (tr("The workspace")) }
+                        p(class="tasks-about") { (tr("What is tied to no channel.")) }
+                        (task_list(store, None))
+                    }
+                    Keyed(
+                        list=channels,
+                        view=move |id| {
+                            let title = store.channel(id).map(|c| store.title(&c)).unwrap_or_default();
+                            view! {
+                                section(class="glass pane tasks-pane p-2") {
+                                    div(class="tasks-heading-row") {
+                                        h2(class="tasks-heading") { (title) }
+                                        button(
+                                            r#type="button",
+                                            class="btn btn-ghost waiting-open",
+                                            on:click=move |_| open_in_channel(store, id),
+                                        ) {
+                                            (icon("arrow-right-up", "h-4 w-4"))
+                                            span { (tr("Open in the channel")) }
+                                        }
+                                    }
+                                    (task_list(store, Some(id)))
+                                }
+                            }
+                        },
+                        key=|id| *id,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Opens a channel's own Tasks.
+fn open_in_channel(store: Store, id: Id) {
+    crate::ui::cross_fade(move || {
+        store.open(id);
+        store.pane.set(crate::store::Pane::Tasks);
+        store.screen.set(Screen::Chat);
+    });
+}
+
+/// A channel's Tasks, in its stage: its list, then its latest closed tasks.
+pub fn channel_pane(store: Store, id: Id) -> View {
+    view! {
+        div(class="mx-auto w-full max-w-2xl") {
+            section(class="glass pane tasks-pane p-2") {
+                h2(class="tasks-heading") { (tr("Tasks")) }
+                (task_list(store, Some(id)))
+            }
+        }
+    }
+}
+
+/// A list: the box to add a task (for those who may), its open tasks in order (dragged by their numbers, for those who
+/// may set the order), then, when asked for, its latest closed ones.
+fn task_list(store: Store, channel: Option<Id>) -> View {
+    let list_key = key(channel);
+    let tasks = create_memo(move || store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).cloned().collect::<Vec<_>>()));
+    let ranks = create_selector(move || may_rank(store, channel));
+    let open_id = create_signal(None::<Id>);
+    let rows = move || {
+        let shown = tasks.get_clone();
+        if shown.is_empty() {
+            return view! { p(class="tasks-empty") { (tr("Nothing to do here.")) } };
+        }
+        untrack(|| {
+            View::from(
+                shown.into_iter().map(|task| row(store, task, open_id)).collect::<Vec<_>>(),
+            )
+        })
+    };
+    view! {
+        div(class="tasks-list-wrap") {
+            (if may_add(store, channel) { add_box(store, channel) } else { view! {} })
+            ol(
+                class="tasks-list",
+                data-reorder=format!("tasks:{list_key}"),
+                data-reorder-drag=move || ranks.get().then_some(""),
+            ) { (rows) }
+            (closed_section(store, channel))
+        }
+    }
+}
+
+/// The box that adds a task to the list, last: its title, and what it is in full when the person opens it.
+fn add_box(store: Store, channel: Option<Id>) -> View {
+    let title = create_signal(String::new());
+    let text = create_signal(String::new());
+    let more = create_signal(false);
+    let busy = create_signal(false);
+    let add = move || {
+        let given = title.get_clone_untracked();
+        if given.trim().is_empty() || busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let form = NewTask { channel_id: channel, title: given, text: text.get_clone_untracked(), rank: None };
+        spawn_local(async move {
+            match api::post::<Task>("/api/tasks", &form).await {
+                Ok(task) => {
+                    store.tasks.update(|all| {
+                        if !all.iter().any(|t| t.id == task.id) {
+                            all.push(task);
+                        }
+                    });
+                    title.set(String::new());
+                    text.set(String::new());
+                    more.set(false);
+                }
+                Err(e) => store.fail(e),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        form(class="tasks-add", on:submit=move |e: web_sys::SubmitEvent| {
+            e.prevent_default();
+            add();
+        }) {
+            div(class="tasks-add-line") {
+                input(
+                    class="field",
+                    maxlength="200",
+                    placeholder=tr("Add a task…"),
+                    aria-label=tr("A new task"),
+                    bind:value=title,
+                )
+                button(
+                    r#type="button",
+                    class="btn btn-icon",
+                    title=tr("Say more"),
+                    aria-label=tr("Say more"),
+                    aria-pressed=move || more.get().to_string(),
+                    on:click=move |_| more.set(!more.get_untracked()),
+                ) { (icon("pen", "h-4 w-4")) }
+                button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || title.with(|t| t.trim().is_empty())) {
+                    (tr("Add"))
+                }
+            }
+            (move || if more.get() {
+                view! {
+                    textarea(class="field tasks-add-text", rows="4", maxlength="16000", placeholder=tr("What is asked, in full…"), bind:value=text)
+                }
+            } else {
+                view! {}
+            })
+        }
+    }
+}
+
+/// Where a task stands, in words.
+fn state_words(store: Store, task: &Task) -> Option<String> {
+    match task.state {
+        TaskState::Open => None,
+        TaskState::UnderWay => Some(match task.agent_id {
+            Some(agent) => trf("Under way: {name}", &[("name", &name(store, agent))]),
+            None => tr("Under way").to_owned(),
+        }),
+        TaskState::Waiting => Some(trf("Waiting on {what}", &[("what", &task.waiting_on)])),
+    }
+}
+
+/// A task of the list: its number (by which it is dragged), its title and where it stands; opened, what it is in full
+/// and what one may do with it.
+fn row(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
+    let id = task.id;
+    let opened = create_selector(move || open_id.get() == Some(id));
+    let state = state_words(store, &task);
+    let state_class = match task.state {
+        TaskState::Open => "tasks-state",
+        TaskState::UnderWay => "tasks-state under-way",
+        TaskState::Waiting => "tasks-state waiting",
+    };
+    let asked = trf(
+        "Asked by {name}, {when}",
+        &[("name", &name(store, task.asked_by)), ("when", &format!("{} {}", crate::time::day(task.created_at), crate::time::clock(task.created_at)))],
+    );
+    let title = task.title.clone();
+    let rank = task.rank.to_string();
+    let rank_said = trf("Rank {rank}", &[("rank", &rank)]);
+    let whole = task.clone();
+    view! {
+        li(class=move || if opened.get() { "tasks-row open" } else { "tasks-row" }, data-reorder-id=id.to_string()) {
+            div(class="tasks-row-line") {
+                span(class="tasks-rank", data-reorder-handle="", aria-label=rank_said) { (rank) }
+                button(
+                    r#type="button",
+                    class="tasks-title",
+                    aria-expanded=move || opened.get().to_string(),
+                    on:click=move |_| open_id.set(if open_id.get_untracked() == Some(id) { None } else { Some(id) }),
+                ) {
+                    span(class="tasks-title-text") { (title) }
+                    span(class="search-meta") {
+                        (match state {
+                            Some(words) => view! { span(class=state_class) { (words) } },
+                            None => view! {},
+                        })
+                        span { (asked) }
+                    }
+                }
+            }
+            (move || if opened.get() { untrack(|| details(store, whole.clone(), open_id)) } else { view! {} })
+        }
+    }
+}
+
+/// An open task in full: its text, and what the person may do with it.
+fn details(store: Store, task: Task, open_id: Signal<Option<Id>>) -> View {
+    let editing = create_signal(false);
+    let title = create_signal(task.title.clone());
+    let text = create_signal(task.text.clone());
+    let busy = create_signal(false);
+    let id = task.id;
+    let change = move |form: TaskChange| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        spawn_local(async move {
+            match api::patch::<Task>(&format!("/api/tasks/{id}"), &form).await {
+                Ok(changed) => {
+                    store.tasks.update(|all| {
+                        if changed.outcome.is_some() {
+                            all.retain(|t| t.id != changed.id);
+                        } else if let Some(t) = all.iter_mut().find(|t| t.id == changed.id) {
+                            *t = changed;
+                        }
+                    });
+                    editing.set(false);
+                }
+                Err(e) => store.fail(e),
+            }
+            busy.set(false);
+        });
+    };
+    let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
+    let html = crate::markdown::render(&task.text, &usernames, None);
+    let has_text = !task.text.trim().is_empty();
+    let changes = may_change(store, &task);
+    let ranks = may_rank(store, task.channel_id) && task.rank > 1;
+    let closes = may_add(store, task.channel_id);
+    let message = task.message_id;
+    let added_by = (task.added_by != task.asked_by).then(|| trf("Put in by {name}", &[("name", &name(store, task.added_by))]));
+    view! {
+        div(class="tasks-details") {
+            (move || if editing.get() {
+                view! {
+                    form(class="tasks-edit", on:submit=move |e: web_sys::SubmitEvent| {
+                        e.prevent_default();
+                        change(TaskChange { title: Some(title.get_clone_untracked()), text: Some(text.get_clone_untracked()), ..TaskChange::default() });
+                    }) {
+                        input(class="field", maxlength="200", aria-label=tr("The task's title"), bind:value=title)
+                        textarea(class="field tasks-add-text", rows="6", maxlength="16000", aria-label=tr("What is asked, in full"), bind:value=text)
+                        div(class="tasks-actions") {
+                            button(r#type="submit", class="btn btn-small btn-primary", disabled=move || busy.get()) { (tr("Save")) }
+                            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(false)) { (tr("Cancel")) }
+                        }
+                    }
+                }
+            } else {
+                let html = html.clone();
+                let added_by = added_by.clone();
+                view! {
+                    (if has_text {
+                        view! { div(class="message-body tasks-text", dangerously_set_inner_html=html) }
+                    } else {
+                        view! {}
+                    })
+                    (match added_by {
+                        Some(words) => view! { p(class="search-meta") { (words) } },
+                        None => view! {},
+                    })
+                    div(class="tasks-actions") {
+                        (if closes {
+                            view! {
+                                button(
+                                    r#type="button",
+                                    class="btn btn-small btn-primary",
+                                    disabled=move || busy.get(),
+                                    on:click=move |_| {
+                                        change(TaskChange { close: Some(TaskOutcome::Done), ..TaskChange::default() });
+                                        open_id.set(None);
+                                    },
+                                ) {
+                                    (icon("check-circle", "h-4 w-4"))
+                                    span { (tr("Done")) }
+                                }
+                            }
+                        } else {
+                            view! {}
+                        })
+                        (if ranks {
+                            view! {
+                                button(
+                                    r#type="button",
+                                    class="btn btn-small btn-glass",
+                                    disabled=move || busy.get(),
+                                    on:click=move |_| {
+                                        crate::ui::before_reorder();
+                                        change(TaskChange { rank: Some(1), ..TaskChange::default() });
+                                    },
+                                ) {
+                                    (icon("double-alt-arrow-up", "h-4 w-4"))
+                                    span { (tr("Move first")) }
+                                }
+                            }
+                        } else {
+                            view! {}
+                        })
+                        (if changes {
+                            view! {
+                                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) {
+                                    (icon("pen", "h-4 w-4"))
+                                    span { (tr("Edit")) }
+                                }
+                                button(
+                                    r#type="button",
+                                    class="btn btn-small btn-danger",
+                                    disabled=move || busy.get(),
+                                    on:click=move |_| {
+                                        change(TaskChange { close: Some(TaskOutcome::Dropped), ..TaskChange::default() });
+                                        open_id.set(None);
+                                    },
+                                ) {
+                                    (icon("close-circle", "h-4 w-4"))
+                                    span { (tr("Drop")) }
+                                }
+                            }
+                        } else {
+                            view! {}
+                        })
+                        (match message {
+                            Some(at) => view! {
+                                button(r#type="button", class="btn btn-ghost waiting-open", on:click=move |_| store.go_to_message(at)) {
+                                    (icon("arrow-right-up", "h-4 w-4"))
+                                    span { (tr("Where it was asked")) }
+                                }
+                            },
+                            None => view! {},
+                        })
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// The list's latest closed tasks, read when the person asks for them (and again as the list changes while they show).
+fn closed_section(store: Store, channel: Option<Id>) -> View {
+    let shown = create_signal(false);
+    let closed = create_signal(None::<Vec<Task>>);
+    let read = move || {
+        let path = format!("/api/tasks?channel={}&closed=true", key(channel));
+        spawn_local(async move {
+            match api::get::<Vec<Task>>(&path).await {
+                Ok(found) if closed.is_alive() => closed.set(Some(found)),
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    create_effect(move || {
+        store.tasks_changed.track();
+        if untrack(|| shown.get()) {
+            read();
+        }
+    });
+    let body = move || {
+        if !shown.get() {
+            return view! {};
+        }
+        match closed.get_clone() {
+            None => view! { p(class="tasks-empty") { (tr("Loading…")) } },
+            Some(found) if found.is_empty() => view! { p(class="tasks-empty") { (tr("Nothing done here yet.")) } },
+            Some(found) => View::from(
+                found
+                    .into_iter()
+                    .map(|task| {
+                        let by = task.closed_by.map(|id| name(store, id)).unwrap_or_default();
+                        let when = task.closed_at.map(|at| format!("{} {}", crate::time::day(at), crate::time::clock(at))).unwrap_or_default();
+                        let said: [(&str, &dyn std::fmt::Display); 2] = [("name", &by), ("when", &when)];
+                        let meta = match task.outcome {
+                            Some(TaskOutcome::Dropped) => trf("Dropped by {name}, {when}", &said),
+                            _ => trf("Done by {name}, {when}", &said),
+                        };
+                        let note = task.note.clone();
+                        view! {
+                            li(class="tasks-row closed") {
+                                div(class="tasks-title") {
+                                    span(class="tasks-title-text") { (task.title.clone()) }
+                                    span(class="search-meta") { span { (meta) } }
+                                    (if note.is_empty() { view! {} } else { view! { span(class="tasks-note") { (note) } } })
+                                }
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    };
+    view! {
+        div(class="tasks-closed") {
+            button(
+                r#type="button",
+                class="btn btn-small btn-glass tasks-closed-toggle",
+                aria-expanded=move || shown.get().to_string(),
+                on:click=move |_| {
+                    let now = !shown.get_untracked();
+                    shown.set(now);
+                    if now {
+                        read();
+                    }
+                },
+            ) {
+                (icon("checklist", "h-4 w-4"))
+                span { (move || if shown.get() { tr("Hide what was done") } else { tr("What was done lately") }) }
+            }
+            ol(class="tasks-list") { (body) }
+        }
+    }
+}
+
+/// The new order of a list a head (or lead) dragged a task in (`reorder.js`): it shows at once and goes to the server,
+/// which tells everyone. `list` is the list's name (`tasks:<key>`), `ids` its tasks in their new order.
+pub fn reordered(store: Store, list: &str, ids: Vec<Id>) {
+    let Some(key) = list.strip_prefix("tasks:").and_then(|k| k.parse::<Id>().ok()) else { return };
+    let channel = (key != 0).then_some(key);
+    if !untrack(|| may_rank(store, channel)) {
+        return;
+    }
+    crate::ui::before_reorder();
+    store.tasks.update(|all| {
+        let (mut these, others): (Vec<Task>, Vec<Task>) = all.drain(..).partition(|t| t.channel_id == channel);
+        these.sort_by_key(|t| ids.iter().position(|id| *id == t.id).unwrap_or(usize::MAX));
+        for (index, task) in these.iter_mut().enumerate() {
+            task.rank = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        }
+        *all = others;
+        all.extend(these);
+    });
+    let form = TaskOrder { channel_id: channel, ids };
+    spawn_local(async move {
+        if let Err(e) = api::put::<Vec<Task>>("/api/tasks/order", &form).await {
+            store.fail(e);
+            load(store);
+        }
+    });
+}

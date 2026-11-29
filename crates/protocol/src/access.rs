@@ -62,6 +62,7 @@
 //! | `access.rs` grant or take back the lead | `GrantLead` | its leads, heads |
 //! | `archive.rs` archive | `ArchiveChannel` | its leads, heads |
 //! | `chat.rs` delete someone's message (pushes included); `files.rs` correct someone's transcript; `pulls.rs` edit someone's pull request | `Moderate` | its leads, heads |
+//! | `tasks.rs` place a task at a rank, move one, order a list; edit or drop someone else's task | `RankTasks` | its leads, heads (the workspace's list: heads) |
 //! | `agents.rs` `wake_up` (whom a scheduled wake-up is for) | (the head who turned them on, else the first head) | |
 //! | `cli.rs` the person a command acts as | (the first head) | |
 
@@ -207,6 +208,7 @@ pub enum Act {
     GrantLead,
     ArchiveChannel,
     Moderate,
+    RankTasks,
 }
 
 impl Act {
@@ -234,7 +236,7 @@ impl Act {
             EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
             | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
             | SetMirror | ManageProviders | SetSuggestions => Scope::Workspace,
-            EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
+            EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate | RankTasks => Scope::Channel,
         }
     }
 
@@ -281,6 +283,7 @@ impl Act {
             GrantLead => words("decide who leads this channel"),
             ArchiveChannel => words("archive this channel"),
             Moderate => words("change or delete what someone else wrote here"),
+            RankTasks => words("change the tasks' order"),
         }
     }
 }
@@ -423,7 +426,8 @@ mod tests {
         Act::ManageProviders,
         Act::SetSuggestions,
     ];
-    const CHANNEL: [Act; 5] = [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate];
+    const CHANNEL: [Act; 6] =
+        [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate, Act::RankTasks];
 
     #[test]
     fn each_act_has_its_scope() {

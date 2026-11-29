@@ -693,13 +693,15 @@ pub const DEFAULT_WAKE_MINUTES: i64 = 60;
 pub const MAX_WAKE_MINUTES: i64 = 7 * 24 * 60;
 
 /// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,
-/// the heads only): from 0, with no upper limit (`MAX_SUBAGENTS` is only `u32::MAX`), `DEFAULT_SUBAGENTS` until a head sets it. The agent is told it at each
-/// turn, and Polybius refuses a subagent beyond it; a limit lowered stops none already running.
+/// the heads only): from `MIN_SUBAGENTS` (1: every agent runs the subagent that reviews a task before it is closed),
+/// with no upper limit (`MAX_SUBAGENTS` is only `u32::MAX`), `DEFAULT_SUBAGENTS` until a head sets it. The agent is told
+/// it at each turn, and Polybius refuses a subagent beyond it; a limit lowered stops none already running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentLimit {
     pub max: u32,
 }
 
+pub const MIN_SUBAGENTS: u32 = 1;
 pub const MAX_SUBAGENTS: u32 = u32::MAX;
 pub const DEFAULT_SUBAGENTS: u32 = 4;
 
@@ -2053,6 +2055,12 @@ pub enum Event {
     /// "Waiting for you" holds cards of conversations they are not in, whose own events never reach them): each reads
     /// the cards waiting for them again.
     WaitingChanged,
+    /// A list of tasks changed: a task added, edited, moved, started, waiting, done or dropped (sent to every person;
+    /// the event says only which list, and those who show it read it again, as they may see it).
+    TasksChanged {
+        /// The channel whose list it is; none for the workspace's.
+        channel_id: Option<Id>,
+    },
     /// An agent's browser tabs changed: one opened, closed, renamed, shared, or went to another page (sent to those who
     /// may watch them, who read the agent's list again if they show it).
     BrowserTabsChanged {
@@ -3309,6 +3317,109 @@ pub struct AgentSignIn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentCode {
     pub code: String,
+}
+
+/// Where a task is: waiting its turn in the list, being worked on, or held up (by a person, a card, another agent:
+/// `Task::waiting_on` says what).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    #[default]
+    Open,
+    UnderWay,
+    Waiting,
+}
+
+impl TaskState {
+    /// As it is kept, and as the agents' tools say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskState::Open => "open",
+            TaskState::UnderWay => "under way",
+            TaskState::Waiting => "waiting",
+        }
+    }
+}
+
+/// How a task left its list: its work done (landed), or dropped (no longer wanted, or not to be done).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Done,
+    Dropped,
+}
+
+/// A task: something a person asked to be done, in a ranked list, a channel's or the workspace's (`GET /api/tasks`,
+/// and `Event::TasksChanged` as lists change). The open ones are ranked from 1 (done first) to the list's length,
+/// with no gap; a new one goes last, unless a head (or, in a channel's list, one of its leads) places it. A task done
+/// or dropped leaves the list (its rank is then 0) and is kept, with how it ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: Id,
+    /// The channel whose list it is in; none for the workspace's list.
+    pub channel_id: Option<Id>,
+    pub rank: u32,
+    pub title: String,
+    /// What is asked, in full (Markdown); may be empty when the title says it all.
+    pub text: String,
+    /// Who asked for it.
+    pub asked_by: Id,
+    /// Who put it in the list: the person who asked, or an agent for them.
+    pub added_by: Id,
+    pub created_at: Timestamp,
+    /// The message it was asked in, if any.
+    pub message_id: Option<Id>,
+    pub state: TaskState,
+    /// The agent working on it (once one started it), and when it last took it up.
+    pub agent_id: Option<Id>,
+    pub started_at: Option<Timestamp>,
+    /// What it waits for, while waiting.
+    pub waiting_on: String,
+    pub updated_at: Timestamp,
+    /// Once it left the list: how, by whom, when, and what was said (what landed, or why it was dropped).
+    pub outcome: Option<TaskOutcome>,
+    pub closed_by: Option<Id>,
+    pub closed_at: Option<Timestamp>,
+    pub note: String,
+}
+
+/// What `POST /api/tasks` takes: a new task, in a channel's list (or the workspace's, with none), asked by the person
+/// adding it. It goes last, unless `rank` is given by someone who may set the order.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewTask {
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub rank: Option<u32>,
+}
+
+/// What `PATCH /api/tasks/{id}` takes: what changes (a field left out stays).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskChange {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Its new rank (1: first), for someone who may set the order.
+    #[serde(default)]
+    pub rank: Option<u32>,
+    /// It leaves the list: done or dropped, with a word on it (`note`).
+    #[serde(default)]
+    pub close: Option<TaskOutcome>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// What `PUT /api/tasks/order` takes: a list's open tasks in their new order (someone who may set it: a head, or one
+/// of the channel's leads).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskOrder {
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    pub ids: Vec<Id>,
 }
 
 /// An agent's piece of work under way in a conversation (or a thread in it), as its members see it (`GET

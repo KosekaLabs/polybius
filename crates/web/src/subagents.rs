@@ -1,7 +1,8 @@
-//! How many subagents an agent may run at once, in its row of the Agents card (the admin only): a number from 0, with no
-//! upper limit, typed or stepped (`ui::stepper`), saved at once. The agent is told it at each turn, and Polybius refuses more.
+//! How many subagents an agent may run at once, in its row of the Agents card (the admin only): a number from 1 (each
+//! task is reviewed by a subagent before it is closed), with no upper limit, typed or stepped (`ui::stepper`), saved at
+//! once. The agent is told it at each turn, and Polybius refuses more.
 
-use polybius_protocol::{Id, SubagentLimit};
+use polybius_protocol::{Id, MIN_SUBAGENTS, SubagentLimit};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -50,12 +51,12 @@ pub fn limit_stepper(store: Store, agent: Id) -> View {
     };
     let step = move |up: bool| match max.get_untracked() {
         Some(n) if up && n < u32::MAX => set(n + 1),
-        Some(n) if !up && n > 0 => set(n - 1),
+        Some(n) if !up && n > MIN_SUBAGENTS => set(n - 1),
         _ => {}
     };
     // A number typed in the field is saved when it is left or Enter is pressed; anything else puts the limit back.
     let typed_in = move |()| match typed.get_clone_untracked().trim().parse::<u32>() {
-        Ok(n) => set(n),
+        Ok(n) => set(n.max(MIN_SUBAGENTS)),
         Err(_) => typed.set(max.get_untracked().map(|n| n.to_string()).unwrap_or_default()),
     };
     view! {
@@ -66,7 +67,7 @@ pub fn limit_stepper(store: Store, agent: Id) -> View {
             (tr("One more").into(), tr("One less").into()),
             typed,
             move || max.get().is_none(),
-            move |up| max.get().is_some_and(|n| if up { n < u32::MAX } else { n > 0 }),
+            move |up| max.get().is_some_and(|n| if up { n < u32::MAX } else { n > MIN_SUBAGENTS }),
             step,
             move || typed_in(()),
         ))

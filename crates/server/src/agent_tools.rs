@@ -62,6 +62,7 @@ mod history;
 mod lookups;
 mod own;
 mod sessions;
+mod tasking;
 mod terminal_read;
 mod unpack;
 mod voice;
@@ -601,6 +602,8 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "commits" => lookups::commits(state, arguments).await,
         "notices" => lookups::notices(state, caller, arguments).await,
         "requests" => lookups::requests(state, caller, arguments).await,
+        "task" => tasking::task(state, caller, arguments).await,
+        "tasks" => tasking::tasks(state, caller, arguments).await,
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
@@ -1810,8 +1813,8 @@ fn workspace_listing() -> Value {
                 `logs/`. Polybius writes in them what happened: `work` (an agent's work beginning and ending, for whom, \
                 how it went), `notice` (what Polybius said in a conversation), `commits` (commits coming in), `card` \
                 (cards decided), `server` (updates, starts), `session` (rollovers), `wake-up`, `voice` (transcriptions), \
-                `people` (joining, channels made), `settings` and `error` (what went wrong: the workspace's error log); \
-                and `note`, what agents and people wrote (`log`), the project's history included. Gives the entries \
+                `people` (joining, channels made), `settings`, `task` (tasks added, moved, done, dropped) and `error` \
+                (what went wrong: the workspace's error log); and `note`, what agents and people wrote (`log`), the project's history included. Gives the entries \
                 from `from` to `to`, oldest first, each with its moment, kind, who and where (the newest `last` if \
                 there are more). The workspace's shows only what is about the conversations the person you work for is \
                 in, unless they have a terminal on the server. To trace back what went on, and before you work in a \
@@ -1825,7 +1828,7 @@ fn workspace_listing() -> Value {
                     "to": { "type": "string", "description": "Until when, in UTC (a day: to its end). Now if not \
                         given." },
                     "kind": { "type": "string", "description": "Only entries of this kind (`note`, `work`, `notice`, \
-                        `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `error`)." },
+                        `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `task`, `error`)." },
                     "last": { "type": "integer", "description": "At most so many entries, the newest of the span \
                         (100 if not given, at most 500)." },
                 },
@@ -2180,6 +2183,60 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "task",
+            "description": "Changes one task of a ranked list (a channel's, or the workspace's for what is tied to no \
+                channel), for the person you work for: `add` puts in a new one, asked by them (last in the list: only \
+                the workspace's heads, or a channel's leads in its list, place one at a `rank`); `edit` gives it a new \
+                `title` or `text`; `move` gives it a new `rank` (heads and leads only); `start` says you are on it, \
+                `wait` that it waits (`waiting_on`: a person, a card, another agent), `open` that it waits its turn \
+                again; `done` closes it once its work landed (`note`: what landed; `review`: what your subagent's \
+                review found and ran; refused until a subagent of yours ran to its end since the task began), `drop` \
+                takes it out unfinished (`note`: why, and who decided). Every change is told to the list's people and \
+                written in its log. Answers the task, with how many stay open and the first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "done", "drop"],
+                        "description": "What to do." },
+                    "list": { "type": "string", "description": "For `add`: the list, `#channel` or `workspace`." },
+                    "task": { "type": "integer", "description": "The task's number (all but `add`), as `tasks` shows it." },
+                    "title": { "type": "string", "description": "What it is, in a few words (one line, 200 characters at \
+                        most)." },
+                    "text": { "type": "string", "description": "What is asked, in full, in Markdown (16,000 characters at \
+                        most): enough for whoever does it, without the conversation." },
+                    "rank": { "type": "integer", "description": "Its place (1: first), for `add` or `move`: heads and \
+                        leads only." },
+                    "message": { "type": "integer", "description": "For `add`: the message it was asked in, as `read` gives \
+                        its id." },
+                    "waiting_on": { "type": "string", "description": "For `wait`: what it waits for, in a few words." },
+                    "note": { "type": "string", "description": "For `done`: what landed (commits, where it is, what is \
+                        left); for `drop`: why, and who decided." },
+                    "review": { "type": "string", "description": "For `done`: what your subagent's review found, what it \
+                        ran (the tests, the rehearsal) and what you changed after it." },
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": "tasks",
+            "description": "The tasks, in their order (1 first): a list's (`#channel`, or `workspace`), or every list the \
+                person you work for sees (the workspace's, then each channel's with tasks). Each with its number, rank, \
+                title, text (cut short past 600 characters: `task` for one whole), who asked and when, the message it \
+                came from, its state (open, under way, waiting and on what) and the agent on it; with `closed`, the \
+                latest done or dropped instead, with how each ended. Each list says whether that person may set its \
+                order (`may_rank`). Look at it before you start work, and after a rollover: the first open task is next.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list": { "type": "string", "description": "`#channel`, or `workspace`; not given: every list." },
+                    "task": { "type": "integer", "description": "One task, whole, by its number." },
+                    "closed": { "type": "boolean", "description": "true: the latest closed tasks (done or dropped)." },
+                    "limit": { "type": "integer", "description": "With `closed`: how many per list (50 if not given, at \
+                        most 200)." },
+                },
+            },
+        },
+        {
             "name": "time",
             "description": "What time it is now for a person, where they are: their time zone (as their device is set), \
                 its offset from UTC today (summer time included), and the date, day and time there; the time in UTC \
@@ -2505,6 +2562,8 @@ pub(crate) mod tests {
                 "edit",
                 "delete",
                 "requests",
+                "task",
+                "tasks",
                 "time",
                 "location",
                 "job",
