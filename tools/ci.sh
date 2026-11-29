@@ -12,6 +12,8 @@ LOGS="${CI_LOGS:-$HOME/tmp/ci}/$(git rev-parse --short HEAD)"
 rm -rf "$LOGS" && mkdir -p "$LOGS"
 # (Every step at the lowest priority.)
 renice -n 19 -p $$ >/dev/null
+# (The server's tests open many databases at once: as many open files as the system lets.)
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 FAILED=()
 STARTED=$(date -u +%FT%TZ)
 
