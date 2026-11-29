@@ -227,7 +227,8 @@
 	   made such a page scroll heavily; and all that lies behind these panes is the window's wash, already soft, so
 	   they look the same without it (only a touch less of the wash's colour shows through). The blur under the page's
 	   header stays, as over a conversation. */
-	.glass-page .glass {
+	.glass-page .glass,
+	.glass-page .btn-glass {
 		-webkit-backdrop-filter: none;
 		backdrop-filter: none;
 	}
@@ -1124,9 +1125,13 @@
 		background-color: rgb(var(--record));
 	}
 
+	/* A button of glass is the one glass: over content (a header's buttons over the conversation) it blurs what
+	   passes behind it as every pane of glass does. On a page of cards that scrolls whole, nothing passes behind it. */
 	.btn-glass {
 		background-color: var(--glass);
 		background-image: var(--glass-sheen);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 		color: rgb(var(--text));
 		box-shadow:
 			inset 0 0 0 1px var(--glass-edge),
@@ -2551,6 +2556,17 @@
 		border-radius: 9999px;
 		background-color: rgb(var(--accent) / 0.12);
 		color: rgb(var(--accent));
+	}
+
+	/* A badge on a bar (the sidebar's pills at its top, the Server's; a channel's face in the main area's header)
+	   floats over what scrolls under the bar: there it is the one glass, its accent laid over it, so it blurs what
+	   passes behind it as every see-through thing over content does, and still reads as the badges of the list. */
+	.pane-bar .channel-badge,
+	.main-head .channel-badge {
+		background-color: var(--glass);
+		background-image: linear-gradient(rgb(var(--accent) / 0.12), rgb(var(--accent) / 0.12));
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 	}
 
 	/* ---------------------------------------------------------------------------------------------------------------

@@ -404,14 +404,14 @@ const GLASS_PROBLEMS = `((within) => {
 	// scrolls whole, and a pane of glass with its own blur (what is on it sees only it).
 	const apart = (e) => e.closest(".fog-field, .backdrop, .sidebar-veil")
 	const scrolls = (s) => /auto|scroll|overlay/.test(s.overflowY) || /auto|scroll|overlay/.test(s.overflowX)
-	const pane = (e, s) => e.classList.contains("glass") && !e.classList.contains("layered") && backdrop(s) !== "none"
+	const pane = (e, s) => e.classList.contains("glass") && (e.classList.contains("layered") || backdrop(s) !== "none")
 	// Whether content can pass behind \`e\`: it, or what holds it up to what scrolls it, floats (fixed, sticky, absolute).
 	const floats = (e) => {
 		for (let at = e; at && at !== document.body; at = at.parentElement) {
 			const s = getComputedStyle(at)
-			if (at !== e && (pane(at, s) || at.classList.contains("glass-page"))) return false
-			if (/fixed|sticky|absolute/.test(s.position)) return true
-			if (at !== e && scrolls(s)) return false
+			// What scrolls holds \`e\` as content, whether it floats itself or not (a list is often absolute).
+			if (at !== e && (pane(at, s) || at.classList.contains("glass-page") || scrolls(s))) return false
+			if (/fixed|sticky|absolute/.test(s.position)) return at
 		}
 		return false
 	}
@@ -431,7 +431,9 @@ const GLASS_PROBLEMS = `((within) => {
 				if (bf !== blur) problem = "a blur of its own (" + bf + ", not " + blur + ")"
 				else if (st.backgroundColor !== glass) problem = "a tint of its own (" + st.backgroundColor + ", not " + glass + ")"
 			} else if (a > 0.02 && a < 0.98 && !pseudo && floats(el)) {
-				problem = st.backgroundColor === glass ? "over content, with no blur" : "see-through over content (" + st.backgroundColor + "), not the glass"
+				const over = floats(el)
+				const where = over === el ? "" : " (on " + name(over) + ")"
+				problem = (st.backgroundColor === glass ? "over content, with no blur" : "see-through over content (" + st.backgroundColor + "), not the glass") + where
 			}
 			if (problem && !seen.has(what + problem)) {
 				seen.add(what + problem)
