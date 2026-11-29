@@ -1336,6 +1336,10 @@ async function steps(page) {
 		assert.ok(far.status < 300 && far.said?.id, `the message far back was not posted (${far.status})`)
 		for (let i = 0; i < 120; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `Later ${i}`, thread_root: null})
 		await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `See [the message far back](/?m=${far.said.id}).`, thread_root: null})
+		// (The page loaded again, so that it holds only the latest messages, as one opened later would: those posted
+		// while it watched are all in it.)
+		await page.send("Page.reload")
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the page again", 30_000)
 		const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === "the message far back")`
 		await page.until(`!!${link}`, "the link to it, shown as a link")
 		await page.eval(`${link}.scrollIntoView({block: "center"})`)
