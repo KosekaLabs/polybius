@@ -1258,8 +1258,9 @@ async function steps(page) {
 		// (The note's name is asked with the browser's own prompt: answered here. A click while the panes still cross-fade
 		// meets the fade's picture of the page, not the button: tried again once if it asked nothing.)
 		await page.eval(`window.prompt = () => { window.e2eAsked = true; return "Plan" }`)
+		// (The files' own tool, at the foot of their pane: this design's quick notes have a New note of their own.)
 		for (let tries = 0; tries < 2; tries++) {
-			await page.click('button[aria-label="New note"]')
+			await page.click('.pane-bar button[aria-label="New note"]')
 			if (await page.until("window.e2eAsked", "the note's name to be asked", 2_000).catch(() => false)) break
 		}
 		await page.until(`[...document.querySelectorAll(".note-body h1")].some((h) => h.textContent.trim() === "Plan")`, "the new note, open")
