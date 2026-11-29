@@ -3722,7 +3722,7 @@
 
 	/* A sound file (`attachments::audio_chip_html`, played by `public/audio/files.js`): not a voice message, and seen
 	   to be other: an outlined pill, round play on the accent, where it is and its length, a thin line to seek along
-	   with its knob, its speed and its type (which downloads it). Its line is as tall as two of the text's lines,
+	   with its knob, its speed, its type, and a download button (an arrow, as every download is drawn). Its line is as tall as two of the text's lines,
 	   margins included, so the text keeps to its lines. */
 	.audio-chip {
 		--played: 0;
@@ -3834,19 +3834,34 @@
 
 	.audio-chip-type {
 		flex: none;
-		padding: 0.3em 0.55em;
-		border-radius: 9999px;
-		background-color: var(--hover);
 		color: rgb(var(--muted));
 		font-size: 0.75em;
 		font-weight: 600;
 		letter-spacing: 0.02em;
-		text-decoration: none;
+	}
+
+	.audio-chip-download {
+		position: relative;
+		flex: none;
+		width: 1.9em;
+		height: 1.9em;
+		margin-right: -0.4em;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+	}
+
+	.audio-chip-download::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: currentColor;
+		-webkit-mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.15em no-repeat;
+		mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.15em no-repeat;
 	}
 
 	@media (hover: hover) {
 		.audio-chip-speed:hover,
-		.audio-chip-type:hover {
+		.audio-chip-download:hover {
 			background-color: var(--hover);
 			color: rgb(var(--text));
 		}
