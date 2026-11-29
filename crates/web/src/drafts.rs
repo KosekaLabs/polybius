@@ -637,6 +637,7 @@ mod tests {
             body: "x".into(),
             attachments: Vec::new(),
             recording: false,
+            recording_shown: None,
             started_at,
             updated_at: started_at,
         };
