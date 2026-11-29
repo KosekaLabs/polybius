@@ -3856,22 +3856,22 @@
 		}
 	}
 
-	/* Its preview: the document's beginning, to read, fading out at its foot. */
+	/* Its preview: the document, to read through, scrolled under the mouse (read whole once it comes: its beginning
+	   until then). */
 	.file-preview:has(> .file-preview-page) {
 		width: min(360px, calc(100vw - var(--space-2)));
 	}
 
 	.file-preview-page {
 		max-height: min(360px, 50vh);
-		overflow: hidden;
+		overflow-y: auto;
+		overscroll-behavior: contain;
 		padding: var(--space-1-2) var(--space);
 		border-radius: calc(min(var(--radius), 20px) - var(--space-1-2));
 		background-color: var(--hover);
 		color: rgb(var(--text));
 		font-size: 0.8125rem;
 		line-height: 1.5;
-		-webkit-mask-image: linear-gradient(to bottom, #000 80%, transparent);
-		mask-image: linear-gradient(to bottom, #000 80%, transparent);
 	}
 
 	/* A document's chip says its name (a file's says its type): in the text's colour, cut short with an ellipsis (its
@@ -3930,7 +3930,8 @@
 	}
 
 	/* A file's preview where it shows whole (over its chip, under it, beside it): its name and size, then the picture or a card
-	   with its icon and type. Shown by a tap, it is a button that opens the file. */
+	   with its icon and type. The mouse goes into it (a document scrolls there); a picture's or a video's, shown by a tap,
+	   is a button that opens it. */
 	.file-preview {
 		position: fixed;
 		z-index: 70;
@@ -3942,7 +3943,6 @@
 		max-width: min(288px, calc(100vw - var(--space-2)));
 		padding: var(--space-1-2);
 		border-radius: min(var(--radius), 20px);
-		pointer-events: none;
 		transform-origin: bottom center;
 		animation: spawn var(--spawn) var(--ease) both;
 	}
