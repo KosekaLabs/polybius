@@ -915,9 +915,17 @@ fn new_send_key() -> String {
     format!("{now:x}-{random:x}")
 }
 
-/// Posts a message (text, attachments, or both) and shows it at once. With its sending key: an answer lost, it is
-/// sent again once; still lost, its key is kept for when it is sent again from the box.
-async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: String, attachments: Vec<Id>) -> api::ApiResult<()> {
+/// Posts a message (text, attachments, or both), on its way as `leaving` (see `sending`), and shows it at once. With its
+/// sending key: an answer lost, it is sent again once; still lost, and not seen arriving live, its key is kept for when
+/// it is sent again from the box.
+async fn post(
+    store: Store,
+    channel_id: Id,
+    thread_root: Option<Id>,
+    body: String,
+    attachments: Vec<Id>,
+    leaving: &str,
+) -> api::ApiResult<()> {
     let what = ((channel_id, thread_root), body.clone(), attachments.clone());
     let key = SEND_KEYS.with_borrow_mut(|keys| keys.entry(what.clone()).or_insert_with(new_send_key).clone());
     let form = NewMessage { body, thread_root, attachments, anchor: None };
@@ -927,13 +935,20 @@ async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: Strin
         gloo_timers::future::TimeoutFuture::new(RESEND_AFTER_MS).await;
         sent = api::post_keyed_within::<Message>(&path, &form, POST_WAIT_MS, &key).await;
     }
-    // (Answered, posted or refused: its key is done with.)
-    if !sent.as_ref().is_err_and(api::ApiError::unanswered) {
+    // (Answered, posted or refused, or seen arriving live: its key is done with, so the same words sent later are
+    // another message.)
+    if !sent.as_ref().is_err_and(api::ApiError::unanswered) || crate::sending::arrived(store, leaving) {
         SEND_KEYS.with_borrow_mut(|keys| keys.remove(&what));
     }
     let message = sent?;
     // The live event brings it too; showing it now, in the pane of its place, covers a live connection that is down.
+    // (A conversation shown from further back goes back to its latest, which holds it: put after what shows, it would
+    // leave out what came between.)
     for pane in store.showing(&message) {
+        if !pane.in_thread && pane.more_after.get_untracked() {
+            store.back_to_latest();
+            continue;
+        }
         pane.messages.update(|list| {
             if !list.iter().any(|m| m.id == message.id) {
                 list.push(message.clone());
@@ -964,7 +979,7 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
     let body = written.marked();
     let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
     crate::sending::posting(store, &leaving, &body);
-    let result = post(store, key.0, key.1, body, attachments).await;
+    let result = post(store, key.0, key.1, body, attachments, &leaving).await;
     if let Err(e) = result
         && !crate::sending::arrived(store, &leaving)
     {
@@ -1087,7 +1102,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         let body = written.with_voice(&voice).marked();
                         let attachments = std::iter::once(voice.id).chain(files).collect();
                         crate::sending::posting(store, &leaving, &body);
-                        let result = post(store, channel_id, thread_root, body, attachments).await;
+                        let result = post(store, channel_id, thread_root, body, attachments, &leaving).await;
                         if let Err(e) = result
                             && !crate::sending::arrived(store, &leaving)
                         {
