@@ -1349,7 +1349,8 @@ async function steps(page) {
 		// Far more than a page of messages after the one linked: it is shown with those around it alone.
 		const far = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "The message far back", thread_root: null})
 		assert.ok(far.status < 300 && far.said?.id, `the message far back was not posted (${far.status})`)
-		for (let i = 0; i < 120; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `Later ${i}`, thread_root: null})
+		const LATER = 200
+		for (let i = 0; i < LATER; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `Later ${i}`, thread_root: null})
 		await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `See [the message far back](/?m=${far.said.id}).`, thread_root: null})
 		// (The page loaded again, so that it holds only the latest messages, as one opened later would: those posted
 		// while it watched are all in it.)
@@ -1365,9 +1366,15 @@ async function steps(page) {
 			`(() => { const r = ${row}.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight })()`,
 			"the message far back in view"
 		)
-		// Only the messages around it are in the page, not the whole history.
-		const shown = await page.eval(`[...document.querySelectorAll(".msg")].filter((m) => !m.closest(".thread-pane")).length`)
-		assert.ok(shown <= 60, `${shown} messages were shown for a link far back, not only those around it`)
+		// Only the messages around it are in the page, not the whole history: those around it, and the next page read
+		// ahead as the list nears its end (two screens of short messages), never up to the latest.
+		const rows = `[...document.querySelectorAll(".msg")].filter((m) => !m.closest(".thread-pane"))`
+		const shown = await page.eval(`${rows}.length`)
+		assert.ok(shown < LATER, `${shown} messages were shown for a link far back, not only those around it`)
+		assert.ok(
+			!(await page.eval(`${rows}.some((m) => m.textContent.includes("See the message far back"))`)),
+			"the latest message was in the page as well, for a link far back"
+		)
 		await page.until(`!![...document.querySelectorAll(".to-latest.shown button")].length`, "the way back to the latest")
 		await page.click(".to-latest.shown button")
 		await page.until(

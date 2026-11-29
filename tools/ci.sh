@@ -1,0 +1,50 @@
+#!/bin/bash
+# Polybius's whole check before an update, on the server it runs on: every check, in order, and a record of how it went
+# for the commit it ran on. tools/ci.sh [record-file]: run from anywhere; exit 0 only if every step passed.
+# Gentle on a shared server: `nice -n 19`, two build jobs at most.
+set -u
+cd "$(dirname "$0")/.." || exit 2
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+COMMIT=$(git rev-parse HEAD)
+DIRTY=$(git status --porcelain --untracked-files=no | head -1)
+LOGS=$(mktemp -d)
+FAILED=()
+STARTED=$(date -u +%FT%TZ)
+
+step() { # step NAME COMMAND...: runs it, keeps its output, says how it went
+	local name=$1; shift
+	local log="$LOGS/${name// /-}.log"
+	local t0=$SECONDS
+	if (nice -n 19 "$@") >"$log" 2>&1; then
+		echo "ok    $name ($((SECONDS - t0)) s)"
+	else
+		echo "FAIL  $name ($((SECONDS - t0)) s): $log"
+		tail -25 "$log" | sed 's/^/      /'
+		FAILED+=("$name")
+	fi
+}
+# Clippy passes only with no warning at all.
+clippy_clean() { "$@" 2>&1 | tee /dev/stderr | { ! grep -qE '^(warning|error)'; }; }
+
+echo "== Polybius CI on $COMMIT${DIRTY:+ (uncommitted changes: this round does not count)}"
+step "server clippy" clippy_clean cargo clippy -p polybius-server -p polybius-protocol --all-targets
+step "server tests" cargo test -p polybius-server -p polybius-protocol
+step "web clippy" bash -c 'cd crates/web && cargo clippy --target wasm32-unknown-unknown 2>&1 | tee /dev/stderr | { ! grep -qE "^(warning|error)"; }'
+step "web tests" bash -c 'cd crates/web && cargo test'
+for t in crates/web/tests/prompt/*.test.mjs crates/web/tests/voice/*.test.mjs crates/web/tests/ui/*.test.mjs; do
+	step "js $(basename "$t" .test.mjs)" node "$t"
+done
+step "server build" cargo build -p polybius-server
+step "web build" bash -c 'cd crates/web && trunk build'
+# The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits.
+step "browser test" node crates/web/tests/e2e/app.test.mjs
+grep -hE "measured:" "$LOGS"/browser-test.log 2>/dev/null | sed 's/^/      /'
+
+RESULT=$([ ${#FAILED[@]} -eq 0 ] && echo passed || echo failed)
+[ -n "$DIRTY" ] && RESULT="$RESULT, uncommitted changes"
+echo "== $RESULT${FAILED:+: ${FAILED[*]}} (logs in $LOGS)"
+if [ -n "${1:-}" ]; then
+	printf '{"commit":"%s","started":"%s","ended":"%s","result":"%s","failed":"%s","logs":"%s"}\n' \
+		"$COMMIT" "$STARTED" "$(date -u +%FT%TZ)" "$RESULT" "${FAILED[*]:-}" "$LOGS" >>"$1"
+fi
+[ "$RESULT" = passed ]
