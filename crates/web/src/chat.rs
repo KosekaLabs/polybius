@@ -483,6 +483,7 @@ fn message_view(
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
     let copied = create_signal(false);
+    let linked = create_signal(false);
     // Held on a touch screen, a message shows its actions until a tap on it, the next press elsewhere or a button used.
     let key = (id, in_thread);
     let held = create_selector(move || store.held.get() == Some(key));
@@ -552,6 +553,30 @@ fn message_view(
     };
     // Copies the message's text in one click (each file placed in it by its name), and says so by a check in place of
     // its icon for a moment.
+    // Its link, to paste anywhere: followed, it shows this message, however far back (`doc_links::follow_message`).
+    let copy_link = move |_| {
+        let link = match web_sys::window().and_then(|w| w.location().origin().ok()) {
+            Some(origin) => format!("{origin}{}", crate::doc_links::message_address(id)),
+            None => crate::doc_links::message_address(id),
+        };
+        crate::code::copy_then(link, move |done| {
+            if !done {
+                store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
+                return;
+            }
+            if !linked.is_alive() {
+                return;
+            }
+            linked.set(true);
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(1_500).await;
+                if linked.is_alive() {
+                    linked.set(false);
+                }
+                release();
+            });
+        });
+    };
     let copy = move |_| {
         let body = current.with_untracked(|m| {
             m.as_ref().map_or_else(String::new, |m| {
@@ -890,6 +915,14 @@ fn message_view(
                     }
                 } else {
                     view! {}
+                })
+                ({
+                    let said = move || if linked.get() { tr("Link copied") } else { tr("Copy the link") };
+                    view! {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label=said, title=said, data-copy-link="", on:click=copy_link) {
+                            (if linked.get() { icon("check-circle", "h-4 w-4") } else { icon("link-minimalistic-2", "h-4 w-4") })
+                        }
+                    }
                 })
                 (if editable {
                     view! {
@@ -1551,7 +1584,17 @@ pub fn Conversation() -> View {
         let opened = count_before == 0;
         last_seen.set((count, last));
         let mine = store.conversation.messages.with(|m| m.last().is_some_and(|m| m.author_id == store.me_id()));
-        if opened {
+        // (Shown from further back, around a message a link led to, it stays there; read on to newer ones as the
+        // person scrolls down, it stays where they read.)
+        let further_back = store.conversation.target.get_untracked().is_some() || store.conversation.more_after.get_untracked();
+        let held = further_back || store.conversation.loading_newer.get_untracked();
+        if store.conversation.to_end.get_untracked() && !store.conversation.more_after.get_untracked() {
+            // (Back to the latest, asked for: they came in place of what showed further back.)
+            store.conversation.to_end.set(false);
+            scroll_to_end(list);
+        } else if held {
+            // Nothing moves.
+        } else if opened {
             scroll_to_end(list);
         } else if grew_at_end && mine {
             glide_to_end(list);
@@ -1726,24 +1769,53 @@ fn conversation_body(
     follow_sending(store, (channel_id, None), list);
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
-    // Back from the files or the code, the conversation opens at its latest message, as it does at first.
+    let newer_ahead = load_newer_ahead(store, list);
+    light_up(store.conversation.target, list);
+    let away = create_signal(false);
+    // (Set only when it changes: a scroll otherwise changes nothing of the page.)
+    let note_away = move || {
+        let now = far_from_end(list) || store.conversation.more_after.get_untracked();
+        if away.get_untracked() != now {
+            away.set(now);
+        }
+    };
+    create_effect(move || {
+        store.conversation.more_after.track();
+        note_away();
+    });
+    // Back from the files or the code, the conversation opens at its latest message, as it does at first (unless a
+    // link to a message led here: it shows that message).
     let mounted = create_signal(());
+    let at_latest = move || store.conversation.target.get_untracked().is_none() && !store.conversation.more_after.get_untracked();
     on_mount(move || {
-        scroll_to_end(list);
+        if at_latest() {
+            scroll_to_end(list);
+        }
         // Again once cards, pictures and the composer's height have settled (if the view is still there).
         gloo_timers::callback::Timeout::new(160, move || {
-            if mounted.is_alive() {
+            if mounted.is_alive() && at_latest() {
                 scroll_to_end(list);
             }
         })
         .forget();
     });
+    let to_latest = move |_| {
+        if store.conversation.more_after.get_untracked() {
+            store.back_to_latest();
+        } else {
+            glide_to_end(list);
+        }
+    };
     view! {
         div(
             r#ref=list,
             class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
-            on:scroll=move |_| older_ahead(),
+            on:scroll=move |_| {
+                older_ahead();
+                newer_ahead();
+                note_away();
+            },
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (if laid_out.with(Vec::is_empty) {
@@ -1768,8 +1840,101 @@ fn conversation_body(
                 (drafts_view)
             }
         }
+        (back_to_latest(away, to_latest))
         (composer_view)
     }
+}
+
+/// How many screens from the end of a list it must be scrolled up for the way back to its latest to show.
+const AWAY_SCREENS: i32 = 1;
+
+/// Whether a list is scrolled up from its end by more than a screen.
+fn far_from_end(node: NodeRef) -> bool {
+    node.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()).is_some_and(|e| {
+        e.scroll_height() - e.scroll_top() - e.client_height() > e.client_height() * AWAY_SCREENS
+    })
+}
+
+/// The way back to a conversation's latest messages: a button of glass at the stage's left, in the column of the
+/// messages' pictures, just above the message box, while the person reads more than a screen up (or a link led to a
+/// message further back); a press brings the latest back, gliding there.
+fn back_to_latest(away: Signal<bool>, to_latest: impl Fn(web_sys::MouseEvent) + 'static) -> View {
+    view! {
+        div(class=move || if away.get() { "to-latest shown" } else { "to-latest" }, aria-hidden=move || (!away.get()).to_string()) {
+            div(class="mx-auto w-full max-w-[60rem]") {
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-glass h-9 w-9",
+                    title=tr("Back to the latest"),
+                    aria-label=tr("Back to the latest"),
+                    tabindex=move || if away.get() { "0" } else { "-1" },
+                    on:click=to_latest,
+                ) {
+                    (icon("double-alt-arrow-down", "h-5 w-5"))
+                }
+            }
+        }
+    }
+}
+
+/// How many screens from its end a list shown from further back loads its next messages.
+const NEWER_AHEAD_SCREENS: i32 = 2;
+
+/// Loads the next messages, when a conversation is shown from further back (a link to a message followed), as the
+/// person scrolls down towards them. What is in view stays in place: they come in below it.
+fn load_newer_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
+    move || {
+        if !store.conversation.more_after.get_untracked() || store.conversation.loading_newer.get_untracked() {
+            return;
+        }
+        let Some(e) = list.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
+        if e.scroll_height() - e.scroll_top() - e.client_height() < e.client_height() * NEWER_AHEAD_SCREENS {
+            store.load_newer();
+        }
+    }
+}
+
+/// Brings the message a link led to into view in a list, and lights it up a moment, once it shows there (looked for
+/// every 50 ms, for 3 s at most, as its page loads).
+fn light_up(target: Signal<Option<Id>>, list: NodeRef) {
+    create_effect(move || {
+        let Some(id) = target.get() else { return };
+        look_for_target(target, list, id, 0);
+    });
+}
+
+fn look_for_target(target: Signal<Option<Id>>, list: NodeRef, id: Id, tries: u32) {
+    Timeout::new(if tries == 0 { 0 } else { 50 }, move || {
+        if !target.is_alive() || target.get_untracked() != Some(id) {
+            return;
+        }
+        let found = list
+            .try_get()
+            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            .and_then(|l| l.query_selector(&format!("[data-message=\"{id}\"]")).ok().flatten());
+        let Some(row) = found else {
+            if tries < 60 {
+                look_for_target(target, list, id, tries + 1);
+            } else {
+                target.set(None);
+            }
+            return;
+        };
+        let options = web_sys::ScrollIntoViewOptions::new();
+        options.set_block(web_sys::ScrollLogicalPosition::Center);
+        row.scroll_into_view_with_scroll_into_view_options(&options);
+        let classes = row.class_list();
+        let _ = classes.remove_1("msg-lit");
+        // (Read again, so the light starts over for a link followed twice.)
+        let _ = row.client_width();
+        let _ = classes.add_1("msg-lit");
+        Timeout::new(2_400, move || {
+            let _ = row.class_list().remove_1("msg-lit");
+        })
+        .forget();
+        target.set(None);
+    })
+    .forget();
 }
 
 #[component]
@@ -1777,6 +1942,7 @@ pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
+    light_up(store.thread.target, list);
     // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());

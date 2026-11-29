@@ -427,6 +427,15 @@ pub struct Shown {
     pub more_before: Signal<bool>,
     /// Whether a page of older messages is being loaded.
     pub loading_older: Signal<bool>,
+    /// Whether newer messages exist after the last one loaded: the place is shown from further back (a link to a
+    /// message followed), apart from its latest, which new messages then do not join until it is read on to them.
+    pub more_after: Signal<bool>,
+    /// Whether a page of newer messages is being loaded.
+    pub loading_newer: Signal<bool>,
+    /// The message to bring into view and light up once it shows (a link to it followed).
+    pub target: Signal<Option<Id>>,
+    /// Whether the list is to go to its end once its latest page is in (back to the latest, asked for).
+    pub to_end: Signal<bool>,
 }
 
 impl Shown {
@@ -436,12 +445,24 @@ impl Shown {
             true => create_selector(move || messages.with(|m| m.first().map(|m| m.id))),
             false => *create_signal(None),
         };
-        Self { in_thread, root, messages, more_before: create_signal(false), loading_older: create_signal(false) }
+        Self {
+            in_thread,
+            root,
+            messages,
+            more_before: create_signal(false),
+            loading_older: create_signal(false),
+            more_after: create_signal(false),
+            loading_newer: create_signal(false),
+            target: create_signal(None),
+            to_end: create_signal(false),
+        }
     }
 
     /// Shows nothing any more (the thread's pane closes; another conversation opens).
     pub fn close(self) {
         self.more_before.set(false);
+        self.more_after.set(false);
+        self.target.set(None);
         self.messages.set(Vec::new());
     }
 
@@ -465,9 +486,15 @@ impl Shown {
 
 /// A page of a place's messages, oldest first: its latest, or those before the message `before`.
 async fn page(place: Place, before: Option<Id>) -> api::ApiResult<Vec<Message>> {
-    let thread = place.1.map(|root| format!("&thread={root}")).unwrap_or_default();
     let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
-    api::get(&format!("/api/channels/{}/messages?limit={PAGE}{thread}{before}", place.0)).await
+    page_where(place, &before).await
+}
+
+/// A page of a place's messages, oldest first, as `more` asks for them (`&before=`, `&after=`, `&around=`; nothing:
+/// its latest).
+async fn page_where(place: Place, more: &str) -> api::ApiResult<Vec<Message>> {
+    let thread = place.1.map(|root| format!("&thread={root}")).unwrap_or_default();
+    api::get(&format!("/api/channels/{}/messages?limit={PAGE}{thread}{more}", place.0)).await
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -761,6 +788,11 @@ impl Store {
             self.refresh_conversation(id);
             return;
         }
+        // A link to a message opened the app: its conversation (or thread), on it, once the one open last time is.
+        let message = crate::doc_links::message_in_address();
+        if let Some(at) = message {
+            self.go_to_message(at);
+        }
         // A link to a channel's document opened the app: the document, in its channel's files (or, outside the channel,
         // a word that there is no access, over the conversation open last time).
         if let Some(link) = crate::doc_links::in_address() {
@@ -837,6 +869,10 @@ impl Store {
     fn refresh_conversation(self, id: Id) {
         let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
         self.load_reads(id);
+        // (Shown from further back, it is read on to its latest page by page: `load_newer`.)
+        if self.conversation.more_after.get_untracked() {
+            return;
+        }
         spawn_local(async move {
             if let Ok(messages) = page((id, None), None).await
                 && self.current.get_untracked() == Some(id)
@@ -880,6 +916,12 @@ impl Store {
 
     /// Opens a conversation and loads its latest messages.
     pub fn open(self, id: Id) {
+        self.open_at(id, None);
+    }
+
+    /// Opens a conversation and loads its latest messages, or with `at`, those around that message (a link to it
+    /// followed), which then shows in view, lit up.
+    fn open_at(self, id: Id, at: Option<Id>) {
         if self.current.get_untracked() != Some(id) {
             self.thread.close();
             self.reads.set(Vec::new());
@@ -909,8 +951,15 @@ impl Store {
             let _ = s.set_item(LAST_CHANNEL_KEY, &id.to_string());
         }
         self.load_reads(id);
+        if let Some(at) = at {
+            self.show_around(id, at);
+            return;
+        }
+        self.conversation.more_after.set(false);
         spawn_local(async move {
             match page((id, None), None).await {
+                // (Unless a link to a message showed it further back meanwhile.)
+                Ok(_) if self.conversation.more_after.get_untracked() || self.conversation.target.get_untracked().is_some() => {}
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     self.conversation.more_before.set(messages.len() == PAGE);
                     // A message that arrived live while the page was loading is kept.
@@ -919,6 +968,118 @@ impl Store {
                 Ok(_) => {}
                 Err(e) => self.fail(e),
             }
+        });
+    }
+
+    /// Shows the conversation open around one of its messages: those loaded, if it is among them; else a page around
+    /// it in place of what showed (none of the history between it and the latest is loaded), with the newer ones
+    /// read on to as the person scrolls down (`load_newer`). The message comes into view, lit up.
+    fn show_around(self, id: Id, at: Id) {
+        if self.conversation.messages.with_untracked(|m| m.iter().any(|m| m.id == at)) {
+            self.conversation.target.set(Some(at));
+            return;
+        }
+        spawn_local(async move {
+            match page_where((id, None), &format!("&around={at}")).await {
+                Ok(messages) if self.current.get_untracked() == Some(id) => {
+                    let half = PAGE / 2;
+                    let before = messages.iter().filter(|m| m.id < at).count();
+                    let after = messages.iter().filter(|m| m.id > at).count();
+                    self.conversation.more_before.set(before >= half);
+                    self.conversation.more_after.set(after >= half);
+                    self.conversation.target.set(Some(at));
+                    self.conversation.messages.set(messages);
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+
+    /// Follows a link to a message (`/?m=<id>`): its conversation opens on it, or its thread, beside it, on the
+    /// reply; it comes into view, lit up, however far back it is. One that is gone, or in a conversation the person
+    /// is not in, is said so.
+    pub fn go_to_message(self, at: Id) {
+        spawn_local(async move {
+            let message = match api::get::<Message>(&format!("/api/messages/{at}")).await {
+                Ok(message) => message,
+                Err(_) => {
+                    self.notice.set(Some(crate::i18n::tr("That message is gone, or in a conversation you are not in.").into()));
+                    return;
+                }
+            };
+            let channel = message.channel_id;
+            self.pane.set(Pane::Chat);
+            match message.thread_root {
+                // A reply: its thread opens beside the conversation, on it.
+                Some(root) => {
+                    if self.current.get_untracked() != Some(channel) {
+                        self.open_at(channel, Some(root));
+                    } else {
+                        self.screen.set(Screen::Chat);
+                        self.show_around(channel, root);
+                    }
+                    self.thread.target.set(Some(at));
+                    self.open_thread(root);
+                }
+                None if self.current.get_untracked() == Some(channel) => {
+                    self.screen.set(Screen::Chat);
+                    self.sidebar_open.set(false);
+                    self.show_around(channel, at);
+                }
+                None => self.open_at(channel, Some(at)),
+            }
+        });
+    }
+
+    /// Back to the latest messages of the conversation open: its latest page in place of what showed, when it was shown
+    /// from further back; else nothing to load (the list then glides to its end: `chat.rs`).
+    pub fn back_to_latest(self) {
+        let Some(id) = self.current.get_untracked() else { return };
+        if !self.conversation.more_after.get_untracked() {
+            return;
+        }
+        self.conversation.to_end.set(true);
+        spawn_local(async move {
+            match page((id, None), None).await {
+                Ok(messages) if self.current.get_untracked() == Some(id) => {
+                    self.conversation.more_before.set(messages.len() == PAGE);
+                    self.conversation.more_after.set(false);
+                    self.conversation.target.set(None);
+                    self.conversation.messages.set(messages);
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+
+    /// Loads the page of messages after the last one shown, when it is shown from further back (once at a time);
+    /// once it reaches the latest, new messages join it again as they come.
+    pub fn load_newer(self) {
+        let last = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
+        let (Some(id), Some(last)) = (self.current.get_untracked(), last) else {
+            return;
+        };
+        if !self.conversation.more_after.get_untracked() || self.conversation.loading_newer.get_untracked() {
+            return;
+        }
+        self.conversation.loading_newer.set(true);
+        spawn_local(async move {
+            match page_where((id, None), &format!("&after={last}")).await {
+                Ok(newer) if self.current.get_untracked() == Some(id) => {
+                    let caught_up = newer.len() < PAGE;
+                    self.conversation.messages.update(|shown| *shown = merge(std::mem::take(shown), newer));
+                    if caught_up {
+                        self.conversation.more_after.set(false);
+                        // (What came while the last page loaded.)
+                        self.refresh_conversation(id);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+            self.conversation.loading_newer.set(false);
         });
     }
 
@@ -1068,6 +1229,10 @@ impl Store {
                 }
                 // It comes into each pane that shows its place.
                 for pane in self.showing(&message) {
+                    // (Shown from further back, a conversation is read on to its latest: it joins it then.)
+                    if !pane.in_thread && pane.more_after.get_untracked() {
+                        continue;
+                    }
                     pane.messages.update(|list| Self::upsert_message(list, &message));
                 }
             }

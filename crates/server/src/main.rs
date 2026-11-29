@@ -418,7 +418,7 @@ fn api() -> Router<AppState> {
         .route("/reads", get(reads::mine))
         .route("/channels/{id}/voice-positions", get(voice::positions))
         .route("/directs", post(chat::open_direct))
-        .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
+        .route("/messages/{id}", get(chat::get_message).patch(chat::edit_message).delete(chat::delete_message))
         .route("/messages/{id}/edits", get(message_edits::versions))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
         .route(

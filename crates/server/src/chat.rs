@@ -773,12 +773,17 @@ pub struct Page {
     thread: Option<Id>,
     /// Only messages older than this one.
     before: Option<Id>,
+    /// Only messages newer than this one: the oldest of them (reading on towards the latest).
+    after: Option<Id>,
+    /// The messages around this one (a link to it followed): as many before it as after it, it among them.
+    around: Option<Id>,
     limit: Option<i64>,
 }
 
-/// `GET /api/channels/{id}/messages?thread=&before=&limit=`: a page of a place's messages, oldest first, its latest
-/// unless `before` asks for older ones: the conversation's outside threads (not the replies in threads), or with
-/// `thread`, that thread's (its first message and its replies).
+/// `GET /api/channels/{id}/messages?thread=&before=&after=&around=&limit=`: a page of a place's messages, oldest
+/// first, its latest unless `before` asks for older ones, `after` for the next ones after a message, or `around` for
+/// those around a message (a link to it followed, however far back): the conversation's outside threads (not the
+/// replies in threads), or with `thread`, that thread's (its first message and its replies).
 pub async fn list_messages(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -795,8 +800,55 @@ pub async fn list_messages(
         None => None,
     };
     let limit = page.limit.unwrap_or(50);
+    if let Some(at) = page.around {
+        return Ok(Json(messages_around(&state.db, id, thread_root, at, limit).await?));
+    }
+    if let Some(after) = page.after {
+        return Ok(Json(oldest_after(&state.db, id, thread_root, after, limit).await?));
+    }
     let before = page.before.unwrap_or(i64::MAX);
     Ok(Json(messages_before(&state.db, id, thread_root, before, limit).await?))
+}
+
+/// The messages of a place around the message `at`, oldest first: up to half of `limit` before it, it (when it is
+/// there), and up to half after it, so that a page shows it in the middle of what came before and after.
+pub async fn messages_around(db: &Db, channel_id: Id, thread_root: Option<Id>, at: Id, limit: i64) -> ApiResult<Vec<Message>> {
+    let half = (limit.clamp(2, MAX_PAGE) / 2).max(1);
+    let mut messages = newest_before(db, channel_id, thread_root, at.saturating_add(1), Some(half + 1)).await?;
+    messages.extend(oldest_after(db, channel_id, thread_root, at, half).await?);
+    Ok(messages)
+}
+
+/// The messages of a place that came after the message `after`, oldest first: the first `limit` of them (never more
+/// than a page holds), to read on from there towards the latest.
+pub async fn oldest_after(db: &Db, channel_id: Id, thread_root: Option<Id>, after: Id, limit: i64) -> ApiResult<Vec<Message>> {
+    let limit = limit.clamp(1, MAX_PAGE);
+    let mut messages = {
+        let conn = db.conn().await;
+        let here = in_place(thread_root);
+        let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {here} AND m.id > ?3 ORDER BY m.id LIMIT ?4");
+        let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after, limit)).await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
+    complete(db, &mut messages).await?;
+    Ok(messages)
+}
+
+/// `GET /api/messages/{id}`: a message, for who may read its conversation (a link to it followed: where it is, its
+/// conversation and its thread, to show it there).
+pub async fn get_message(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<Message>> {
+    let gone = || ApiError::NotFound("This message does not exist, or is not in a conversation of yours.".into());
+    let message = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
+    accessible_channel(&state.db, message.channel_id, &me).await.map_err(|_| gone())?;
+    Ok(Json(message))
 }
 
 /// The condition on `messages m` of a place, given as the conversation `?1` and the thread `?2` (0 for none): the
@@ -2001,8 +2053,23 @@ mod tests {
         assert_eq!(page(bo, channel.id, Page { thread: Some(asked), ..Page::default() }).await.unwrap(), whole);
         let newest = Page { thread: Some(last), limit: Some(2), ..Page::default() };
         assert_eq!(page(bo, channel.id, newest).await.unwrap(), [replies[1], last]);
-        let older = Page { thread: Some(asked), before: Some(replies[1]), limit: Some(2) };
+        let older = Page { thread: Some(asked), before: Some(replies[1]), limit: Some(2), ..Page::default() };
         assert_eq!(page(bo, channel.id, older).await.unwrap(), [asked, replies[0]]);
+        // Reading on after a message: the next ones, oldest first; around a message: it in the middle.
+        let next = Page { after: Some(first), limit: Some(1), ..Page::default() };
+        assert_eq!(page(bo, channel.id, next).await.unwrap(), [asked]);
+        let around = Page { around: Some(asked), limit: Some(2), ..Page::default() };
+        assert_eq!(page(bo, channel.id, around).await.unwrap(), [first, asked, third]);
+        let around = Page { thread: Some(asked), around: Some(replies[0]), limit: Some(2), ..Page::default() };
+        assert_eq!(page(bo, channel.id, around).await.unwrap(), [asked, replies[0], replies[1]]);
+        // A message, for who is in its conversation only.
+        let got = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(replies[1])).await.unwrap().0;
+        assert_eq!((got.channel_id, got.thread_root), (channel.id, Some(asked)));
+        let outside = make_channel(&state, ada, "Secret", "", None, Vec::new()).await.unwrap();
+        let hidden = NewMessage { body: "Hidden.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let hidden = post_as(&state, outside.id, ada, hidden).await.unwrap().0.id;
+        let refused = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(hidden)).await;
+        assert!(matches!(refused, Err(ApiError::NotFound(_))));
         // A thread of another conversation is not one there, and a conversation is read only by who is in it.
         let elsewhere = page(ada, other.id, Page { thread: Some(asked), ..Page::default() }).await;
         assert!(matches!(elsewhere, Err(ApiError::NotFound(_))));

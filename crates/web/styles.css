@@ -2783,6 +2783,39 @@
 		padding-bottom: var(--msg-inset);
 	}
 
+	/* The message a link led to, lit up a moment as it comes into view. */
+	.msg.msg-lit {
+		animation: flash 2.4s ease;
+	}
+
+	/* The way back to a conversation's latest messages (chat.rs `back_to_latest`): the one glass, round, in the column
+	   of the messages' pictures (the list's edges, then a message's inset), just above the message box; it shows while
+	   the person reads more than a screen up. */
+	.to-latest {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space));
+		z-index: 20;
+		padding-left: calc(var(--edge-left, var(--space)) + var(--msg-inset));
+		padding-right: calc(var(--edge-right, var(--space)) + var(--msg-inset));
+		pointer-events: none;
+		opacity: 0;
+		transform: translateY(var(--space-1-2));
+		transition:
+			opacity var(--fast) var(--ease),
+			transform var(--fast) var(--ease);
+	}
+
+	.to-latest.shown {
+		opacity: 1;
+		transform: none;
+	}
+
+	.to-latest.shown > div > button {
+		pointer-events: auto;
+	}
+
 	.msg.msg-held {
 		background-color: var(--hover);
 	}

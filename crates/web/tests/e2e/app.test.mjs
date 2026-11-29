@@ -1319,9 +1319,45 @@ async function steps(page) {
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured: ${said}`)
-			if (typing <= BUDGET.typing && caret <= BUDGET.caret && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) return
+			if (typing <= BUDGET.typing && caret <= BUDGET.caret && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
+			if (attempt === 3) assert.fail(`the app is slow: ${said}`)
 		}
-		assert.fail(`the app is slow: ${said}`)
+		// The letters typed to measure go, so the next steps find the box empty (it keeps a draft through a reload).
+		await page.click(".pbx-editor")
+		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, commands: ["selectAll"]})
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
+		await page.key("Backspace", "Backspace", 8)
+		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied after measuring")
+	})
+
+	await test(page, "a link to a message far back shows it, lit up, and the way back brings the latest", async () => {
+		// Far more than a page of messages after the one linked: it is shown with those around it alone.
+		const far = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "The message far back", thread_root: null})
+		assert.ok(far.status < 300 && far.said?.id, `the message far back was not posted (${far.status})`)
+		for (let i = 0; i < 120; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `Later ${i}`, thread_root: null})
+		await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `See [the message far back](/?m=${far.said.id}).`, thread_root: null})
+		const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === "the message far back")`
+		await page.until(`!!${link}`, "the link to it, shown as a link")
+		await page.eval(`${link}.scrollIntoView({block: "center"})`)
+		await page.eval(`${link}.click()`)
+		const row = `document.querySelector('.msg[data-message="${far.said.id}"]')`
+		await page.until(`!!${row} && ${row}.classList.contains("msg-lit")`, "the message far back, lit up")
+		await page.until(
+			`(() => { const r = ${row}.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight })()`,
+			"the message far back in view"
+		)
+		// Only the messages around it are in the page, not the whole history.
+		const shown = await page.eval(`[...document.querySelectorAll(".msg")].filter((m) => !m.closest(".thread-pane")).length`)
+		assert.ok(shown <= 60, `${shown} messages were shown for a link far back, not only those around it`)
+		await page.until(`!![...document.querySelectorAll(".to-latest.shown button")].length`, "the way back to the latest")
+		await page.click(".to-latest.shown button")
+		await page.until(
+			`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("See the message far back"))`,
+			"the latest messages back"
+		)
+		const scroller = `document.querySelector('.msg[data-message]').closest("[class*=overflow-y-auto]")`
+		await page.until(`(() => { const e = ${scroller}; return e.scrollHeight - e.scrollTop - e.clientHeight < 4 })()`, "the conversation at its end")
+		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
 
 	// Whether a heading of the page reads `words`.
