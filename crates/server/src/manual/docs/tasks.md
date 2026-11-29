@@ -6,7 +6,9 @@ What people ask to be done, kept as ranked lists, one for each channel and one f
 
 Every request a person makes, to an agent or in the app, becomes a task, or several when it is large. Each channel has its list (the work of its project) and the workspace has one more, for what is tied to no channel. A list's open tasks are ranked from 1, the first to be done, to its last, with no gap; the agents do them in that order, the first first. A task is **open** (waiting its turn), **under way** (an agent is on it) or **waiting** (on a person's answer, a card, another agent: it says on what). It leaves its list **done**, once its work landed, or **dropped**, no longer to be done, and is kept with how it ended, by whom, when, and what was said: what landed, or why it was dropped.
 
-Every change (a task added, moved, edited, under way, waiting, done, dropped) is written in the list's log, the channel's or the workspace's, as the kind `task`: the history of what was asked and done.
+A task may also be **patched**: a temporary solution landed (a fix for a bug, a partial version of a feature) while its final, clean solution is still to come. It stays in its list, marked patched, with what landed for now and what the final solution is, until that final one is done.
+
+Every change (a task added, moved, edited, under way, waiting, patched, done, dropped) is written in the list's log, the channel's or the workspace's, as the kind `task`: the history of what was asked and done.
 
 ## Where people see them
 
@@ -27,4 +29,6 @@ A task opens to show what is asked in full, who put it in (an agent, for the per
 
 The way the agents work with tasks is part of Polybius's own instructions, the same in every workspace (no workspace changes it): every request goes in as a task at once; the tasks are done in their order; a list is done whole, and a rollover or a restart drops none. Before an agent closes a task as done, one of its subagents reviews the work with a fresh eye and runs every test an agent can run (the browser tests, the rehearsal and the review the project asks for); the agent fixes what it finds, then closes the task saying what landed and what the review found. Polybius refuses to close it until such a subagent of that agent ran to its end since the task began. That is why an agent's subagent limit (`settings-workspace`, Agents) is never below one.
 
-The agents use two tools: `task` (add, edit, move, start, wait, open, done, drop) and `tasks` (the lists, or what was done lately).
+An agent always builds the final solution. Only when it cannot come now does it ask whoever asked for the task whether a temporary one will do, saying what each would be; it patches the task only once they agree, and the patch keeps the message in which they did.
+
+The agents use two tools: `task` (add, edit, move, start, wait, open, patch, done, drop) and `tasks` (the lists, or what was done lately).

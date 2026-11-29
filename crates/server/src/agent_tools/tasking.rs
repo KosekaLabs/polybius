@@ -35,7 +35,7 @@ async fn list_named(state: &AppState, given: &str) -> Result<List, String> {
             tasks::list_of(&state.db, channel.id).await.map_err(said)
         }
         _ => Err("A list of tasks is a channel's (`#name`) or the workspace's (`workspace`): a direct conversation's \
-                  requests go into the workspace's, or into the channel they are about."
+                  requests go into the workspace's (which everyone sees), or into the channel they are about."
             .into()),
     }
 }
@@ -97,6 +97,15 @@ fn shown(task: &Task, list: &List, who: &HashMap<Id, String>, whole: bool) -> Va
     if task.state == TaskState::Waiting && task.outcome.is_none() {
         shown["waiting_on"] = json!(task.waiting_on);
     }
+    if let Some(patch) = &task.patch {
+        shown["patch"] = json!({
+            "landed": patch.landed,
+            "final": patch.final_solution,
+            "by": name(patch.by),
+            "at": format!("{} UTC", crate::db::utc(patch.at)),
+            "agreed_in": patch.agreed_in,
+        });
+    }
     if let Some(outcome) = task.outcome {
         shown["outcome"] = json!(match outcome {
             TaskOutcome::Done => "done",
@@ -140,6 +149,10 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
             }
             let title = text("title").unwrap_or_default();
             let body = text("text").unwrap_or_default();
+            // (The message it was asked in, only one the person sees.)
+            if let Some(id) = args["message"].as_i64() {
+                super::lookups::message_for(state, caller, id).await?;
+            }
             let adding = tasks::Adding {
                 list: &list,
                 title: &title,
@@ -177,6 +190,14 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
             let now_is = tasks::set_state(state, person, agent, &list, &task, to, &waiting_on).await.map_err(said)?;
             (now_is, list)
         }
+        "patch" => {
+            let (task, list) = task_named(state, caller, args).await?;
+            let (landed, final_solution) = (text("note").unwrap_or_default(), text("final").unwrap_or_default());
+            let patching =
+                tasks::Patching { landed: &landed, final_solution: &final_solution, agreed_in: args["agreed"].as_i64() };
+            let patched = tasks::patch(state, person, agent, &list, &task, patching).await.map_err(said)?;
+            (patched, list)
+        }
         "done" | "drop" => {
             let (task, list) = task_named(state, caller, args).await?;
             let outcome = if action == "done" { TaskOutcome::Done } else { TaskOutcome::Dropped };
@@ -200,9 +221,9 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
             .map_err(said)?;
             (closed, list)
         }
-        "" => return Err("Say what to do (`action`): add, edit, move, start, wait, open, done or drop.".into()),
+        "" => return Err("Say what to do (`action`): add, edit, move, start, wait, open, patch, done or drop.".into()),
         other => {
-            return Err(format!("There is no action {other}: add, edit, move, start, wait, open, done or drop."));
+            return Err(format!("There is no action {other}: add, edit, move, start, wait, open, patch, done or drop."));
         }
     };
     let (task, list) = changed;

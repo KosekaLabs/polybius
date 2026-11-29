@@ -2189,14 +2189,16 @@ fn workspace_listing() -> Value {
                 the workspace's heads, or a channel's leads in its list, place one at a `rank`); `edit` gives it a new \
                 `title` or `text`; `move` gives it a new `rank` (heads and leads only); `start` says you are on it, \
                 `wait` that it waits (`waiting_on`: a person, a card, another agent), `open` that it waits its turn \
-                again; `done` closes it once its work landed (`note`: what landed; `review`: what your subagent's \
+                again; `patch` records a temporary solution that landed while the final one is still to come (`note`: what \
+                landed; `final`: the final solution; `agreed`: the message in which whoever asked agreed to it), the \
+                task staying in its list; `done` closes it once its work landed (`note`: what landed; `review`: what your subagent's \
                 review found and ran; refused until a subagent of yours ran to its end since the task began), `drop` \
                 takes it out unfinished (`note`: why, and who decided). Every change is told to the list's people and \
                 written in its log. Answers the task, with how many stay open and the first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "done", "drop"],
+                    "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "patch", "done", "drop"],
                         "description": "What to do." },
                     "list": { "type": "string", "description": "For `add`: the list, `#channel` or `workspace`." },
                     "task": { "type": "integer", "description": "The task's number (all but `add`), as `tasks` shows it." },
@@ -2210,7 +2212,11 @@ fn workspace_listing() -> Value {
                         its id." },
                     "waiting_on": { "type": "string", "description": "For `wait`: what it waits for, in a few words." },
                     "note": { "type": "string", "description": "For `done`: what landed (commits, where it is, what is \
-                        left); for `drop`: why, and who decided." },
+                        left); for `patch`: what landed for now and what it leaves out; for `drop`: why, and who \
+                        decided." },
+                    "final": { "type": "string", "description": "For `patch`: the final, clean solution still to come." },
+                    "agreed": { "type": "integer", "description": "For `patch`: the message in which whoever asked for \
+                        the task agreed to a temporary solution, as `read` gives its id." },
                     "review": { "type": "string", "description": "For `done`: what your subagent's review found, what it \
                         ran (the tests, the rehearsal) and what you changed after it." },
                 },
@@ -2592,12 +2598,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[53..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[55..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[56..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[58..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
