@@ -3890,6 +3890,34 @@
 		color: rgb(var(--muted));
 	}
 
+	/* Its download button: the one glass, round, in its top corner, an arrow as every download is drawn. It shows on
+	   every file with a miniature, a picture's, a page's and a square's alike. */
+	.file-chip-download {
+		display: none;
+	}
+
+	a.file-chip[data-image] .file-chip-download,
+	a.file-chip[data-page] .file-chip-download,
+	a.file-chip[data-tile] .file-chip-download {
+		position: absolute;
+		top: 0.4em;
+		right: 0.4em;
+		display: block;
+		width: 1.9em;
+		height: 1.9em;
+		border-radius: 9999px;
+		cursor: pointer;
+	}
+
+	.file-chip-download::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: currentColor;
+		-webkit-mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.1em no-repeat;
+		mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.1em no-repeat;
+	}
+
 	/* Its type (PNG, PDF…), drawn rather than written: copying the text does not take it. */
 	.file-chip-type {
 		display: inline-block;
