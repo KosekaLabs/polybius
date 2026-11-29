@@ -2575,6 +2575,13 @@
 		backdrop-filter: var(--blur);
 	}
 
+	/* A badge on the rail's face (barre-icones), which floats over the conversation: its accent laid on the face's own
+	   surface, so that it stays opaque, as the face under it is. */
+	.rail-face .channel-badge {
+		background-color: rgb(var(--surface));
+		background-image: linear-gradient(rgb(var(--accent) / 0.12), rgb(var(--accent) / 0.12));
+	}
+
 	/* ---------------------------------------------------------------------------------------------------------------
 	 * The theme balls of the settings (their colours: themes.css).
 	 * ------------------------------------------------------------------------------------------------------------- */
