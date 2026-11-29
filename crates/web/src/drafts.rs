@@ -832,8 +832,10 @@ mod tests {
             body: "x".into(),
             attachments: Vec::new(),
             recording: false,
+            recording_shown: None,
             started_at: 0,
             updated_at: 0,
+            revision: 0,
         };
         let doing = |user_id, thread_root| PlaceActivity { channel_id: 4, thread_root, user_id, activity: Activity::Typing };
         let job = |user_id: Id, waiting: bool| -> AgentJob {

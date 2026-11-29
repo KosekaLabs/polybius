@@ -679,7 +679,6 @@ pub fn Dialogs() -> View {
             None => view! {},
             Some(kind) => untrack(|| match kind {
                 Dialog::NewChannel => dialog(close, tr("New channel"), false, new_channel(store)),
-                Dialog::RailNewChannel => dialog(close, tr("New channel"), false, crate::rail::new_channel_preview()),
                 Dialog::RailEdit => dialog(close, tr("Edit the sidebar"), false, crate::rail::edit_preview(store, close)),
                 Dialog::NewDirect => dialog(close, tr("New conversation"), false, crate::parties::new_conversation(store)),
                 Dialog::EntryIcon(id) => dialog(close, tr("Icon"), false, crate::notes::entry_icon(store, id)),
