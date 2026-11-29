@@ -531,6 +531,21 @@ async function signUp(page, name, username) {
 			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
 			input.dispatchEvent(new Event("input", {bubbles: true})) })()`)
 	}
+	// The way to sign in instead is the first thing under the card's words, above every field.
+	const order = await page.eval(`(() => {
+		const other = document.querySelector("[data-other-way]")
+		const first = document.querySelector('input[autocomplete="name"]')
+		return other && first ? other.getBoundingClientRect().bottom <= first.getBoundingClientRect().top : null
+	})()`)
+	assert.equal(order, true, "\"I already have an account\" above the form's fields")
+	// The card's parts, one at a time: on twice, then the passkey.
+	for (const part of ["Commits", "Settings"]) {
+		await page.click('button[type="submit"]')
+		await page.until(
+			`[...document.querySelectorAll(".segment")].some((s) => s.getAttribute("aria-pressed") === "true" && s.textContent.trim() === ${JSON.stringify(part)})`,
+			`the sign-up's part "${part}"`
+		)
+	}
 	await page.click('button[type="submit"]')
 	await page.until(`!document.querySelector('input[autocomplete="username"]') && !!document.querySelector("aside, nav")`, "the app, signed in", 30_000)
 }
