@@ -702,7 +702,7 @@ fn hide_preview_soon() {
 }
 
 /// Whether a click opens a chip's file: a picture or a video, in a tab of its own. Any other file shows its preview,
-/// and only its download button downloads it (Amon, 2026-11-29).
+/// and only its download button downloads it.
 fn opens(chip: &web_sys::Element) -> bool {
     chip.has_attribute("data-image") || chip.has_attribute("data-video")
 }

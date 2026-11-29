@@ -81,7 +81,7 @@
 	   double from `--blur-first`: 0.5, 1, 2 and 4 px, four layers. */
 	--blur-curve: 2;
 	/* And at a quarter of that square: at a distance d along the ramp, ¼ d² of the full blur, which is full
-	   at 2 ramps (blur.js; Amon, 2026-11-29). */
+	   at 2 ramps (blur.js). */
 	--blur-gain: 0.25;
 	--blur-first: 0.5px;
 	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
