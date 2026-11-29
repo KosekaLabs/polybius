@@ -7660,8 +7660,9 @@
 		outline: none;
 	}
 
-	/* Behind the strip of folders, a blur of its own that grows towards the screen's foot, over a glass that gathers
-	   there too: the notes passing behind it fall back, and the folders' names stand out. */
+	/* Behind the strip of folders, a blur of its own that grows towards the screen's foot (data-blur="to bottom",
+	   blur.js's one method, its tint coming in with it): the notes passing behind it fall back, and the folders' names
+	   stand out. */
 	.shelf-band {
 		position: absolute;
 		left: calc(-1 * var(--reach-left, 0px));
@@ -7670,33 +7671,6 @@
 		z-index: 9;
 		height: calc(var(--foot-axis) + var(--safe-bottom) + 3rem);
 		pointer-events: none;
-	}
-
-	.shelf-band > span {
-		position: absolute;
-		inset: 0;
-	}
-
-	.shelf-band > span:nth-child(1) {
-		-webkit-backdrop-filter: blur(2px);
-		backdrop-filter: blur(2px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 35%);
-		mask-image: linear-gradient(to bottom, transparent 0%, #000 35%);
-	}
-
-	.shelf-band > span:nth-child(2) {
-		-webkit-backdrop-filter: blur(7px);
-		backdrop-filter: blur(7px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 22%, #000 62%);
-		mask-image: linear-gradient(to bottom, transparent 22%, #000 62%);
-	}
-
-	.shelf-band > span:nth-child(3) {
-		background-image: linear-gradient(to bottom, transparent, var(--glass) 70%);
-		-webkit-backdrop-filter: blur(16px) saturate(1.2);
-		backdrop-filter: blur(16px) saturate(1.2);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 40%, #000 88%);
-		mask-image: linear-gradient(to bottom, transparent 40%, #000 88%);
 	}
 
 	/* The notes and the folders' view over them. As the view comes up (`--sheet`, 0 to 1: it follows a finger, then
@@ -9178,6 +9152,11 @@
 	.rail-veil.on {
 		transform: none;
 		transition-duration: 0.3s;
+	}
+
+	.rail-veil-field {
+		position: absolute;
+		inset: 0;
 	}
 
 	/* On a phone, the sidebar takes the whole screen, edge to edge, with no pane of its own: no outline, no shadow, and
