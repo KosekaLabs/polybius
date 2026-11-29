@@ -261,6 +261,12 @@ impl Content {
     }
 }
 
+/// How long the recording under way is, in milliseconds (its pill on the message's way shows it).
+#[allow(clippy::cast_possible_truncation)]
+fn recorded_ms(recorder: Recorder) -> i64 {
+    (recorder.elapsed.get_untracked() * 1000.0).round() as i64
+}
+
 /// The prompt a draft shows: its text (with a place for each file, added at the end for a draft written before files
 /// sat in the text) and its files.
 fn content_of(draft: &Draft) -> Content {
@@ -1048,7 +1054,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         });
         // The live draft goes at once, before the message it becomes.
         crate::drafts::flush(key);
-        let leaving = crate::sending::begin(store, key, written.draft(), with_voice);
+        let leaving = crate::sending::begin(store, key, written.draft(), with_voice.then(|| recorded_ms(recorder)));
         if with_voice {
             // (Kept with the recording's pieces on this device until it is sent: a reload brings them back with it.)
             recorder.send_with(key, &written.draft());
@@ -1087,7 +1093,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             }
             let (written, leaving) = WITH_VOICE
                 .with_borrow_mut(|w| w.remove(&key))
-                .unwrap_or_else(|| (Content::default(), crate::sending::begin(store, key, Draft::default(), true)));
+                .unwrap_or_else(|| (Content::default(), crate::sending::begin(store, key, Draft::default(), Some(ms))));
             spawn_local(async move {
                 let waits = if written.is_empty() {
                     tr("The voice message could not be sent. It waits in the message box: send it again.")
@@ -1421,9 +1427,10 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     view! {
         div(
             class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            data-size-var="--composer-height",
-            // (In a conversation, on the stage, whose blur over the message box stays whatever shows: chat or profile.
-            // A thread's, outside it, on its own pane.)
+            data-size-var="--composer-height --stage-foot",
+            // (In a conversation, on the stage, whose blur over the message box stays whatever shows: a conversation,
+            // a profile, the settings, the cards waiting (`--stage-foot`, styles.css). A thread's, outside it, on its
+            // own pane.)
             data-size-var-on=".main-area",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {

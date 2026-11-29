@@ -24,7 +24,12 @@ import {fileURLToPath} from "node:url"
 import net from "node:net"
 import http from "node:http"
 
+import {EnginePage, Unsupported, engineOf} from "./engines.mjs"
+
 const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
+// The engine the person's page runs in: Chromium (the default), or Gecko (`firefox`, through Playwright: engines.mjs).
+// The other people, and the sign-up's passkey, stay in Chromium.
+const ENGINE = process.env.POLYBIUS_E2E_ENGINE || "chromium"
 const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E_ONLY) : null
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
@@ -143,6 +148,10 @@ class Page {
 			}
 			if (message.method === "Fetch.requestPaused") {
 				this.held.push(message.params.requestId)
+			} else if (message.method === "Tracing.dataCollected") {
+				;(this.traced ??= []).push(...message.params.value)
+			} else if (message.method === "Tracing.tracingComplete") {
+				this.traceDone?.()
 			} else if (message.method === "Runtime.consoleAPICalled") {
 				const text = message.params.args.map((a) => a.value ?? a.description ?? "").join(" ")
 				this.console.push(`${message.params.type}: ${text}`)
@@ -274,6 +283,11 @@ class Page {
 	}
 }
 
+// The page's own methods (waiting, clicking, typing) serve a page in another engine too: they speak through `send`.
+for (const name of Object.getOwnPropertyNames(Page.prototype)) {
+	if (!["constructor", "send"].includes(name) && !(name in EnginePage.prototype)) EnginePage.prototype[name] = Page.prototype[name]
+}
+
 // Once a step fails, the steps after it (which build on it) are not tried.
 let stopped = false
 
@@ -293,6 +307,10 @@ async function test(page, name, body) {
 		checks++
 		console.log(`ok ${name}`)
 	} catch (error) {
+		if (error instanceof Unsupported) {
+			console.log(`left out in ${ENGINE}: ${name} (${error.message})`)
+			return
+		}
 		failures++
 		console.error(`FAIL ${name}\n  ${(error.stack || error.message).split("\n").slice(0, 8).join("\n  ")}`)
 		if (page.console.length) console.error(`  console:\n    ${page.console.slice(-10).join("\n    ")}`)
@@ -330,7 +348,7 @@ const BLUR_PROBLEMS = `((within) => {
 		const vertical = /top|bottom/.test(field.dataset.blur)
 		const size = vertical ? field.clientHeight : field.clientWidth
 		if (!size) continue
-		// (Its ramp as blur.js lays it: --blur-ramp, stretched to where ½ d², --blur-gain times the curve, is full.)
+		// (Its ramp as blur.js lays it: --blur-ramp, stretched to where ¼ d², --blur-gain times the curve, is full.)
 		const gain = px(style.getPropertyValue("--blur-gain")) || 1
 		const power = px(style.getPropertyValue("--blur-curve")) || 1
 		const stretch = gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(power, 1)) : 1
@@ -576,6 +594,17 @@ function api(page, method, path, body) {
 
 async function steps(page) {
 	await test(page, "the first account is made with its passkey", () => signUp(page, "Ada Lovelace", "ada"))
+	// In another engine, the person goes on there, signed in with the session the passkey opened.
+	if (ENGINE !== "chromium" && !stopped) {
+		const {cookies} = await page.send("Network.getCookies", {urls: [site]})
+		// (A camera and a microphone made up by the browser, granted without asking, as Chromium's flags do there.)
+		const media = {"media.navigator.streams.fake": true, "media.navigator.permission.disabled": true}
+		const browser = await engineOf(ENGINE).launch(ENGINE === "firefox" ? {firefoxUserPrefs: media} : {})
+		cleanups.unshift(() => browser.close().catch(() => {}))
+		page = await EnginePage.open(browser, cookies, site)
+		await page.until(`!!document.querySelector("aside, nav")`, `the app in ${ENGINE}`, LOAD_MS)
+		console.log(`(the steps go on in ${ENGINE})`)
+	}
 
 	const channel = "Testing room"
 	let channelId = null
@@ -1383,7 +1412,8 @@ async function steps(page) {
 			return median(times)
 		}
 		const scroller = `(() => { let e = [...document.querySelectorAll(".msg")].at(-1); while (e && !(e.scrollHeight > e.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(e).overflowY))) e = e.parentElement; return e })()`
-		const layouts = async () => (await page.send("Performance.getMetrics")).metrics.find((m) => m.name === "LayoutCount").value
+		// (Chromium counts the page's layouts; another engine does not tell: none counted there.)
+		const layouts = async () => (page instanceof EnginePage ? 0 : (await page.send("Performance.getMetrics")).metrics.find((m) => m.name === "LayoutCount").value)
 		await page.send("Performance.enable", {})
 		const scrolled = async () => {
 			await page.eval(`(${scroller}).scrollTop = (${scroller}).scrollHeight`)
@@ -1408,7 +1438,12 @@ async function steps(page) {
 				await page.send("Profiler.enable", {})
 				await page.send("Profiler.setSamplingInterval", {interval: 200})
 				await page.send("Profiler.start", {})
+				page.traced = []
+				await page.send("Tracing.start", {categories: "devtools.timeline,disabled-by-default-devtools.timeline,blink,cc,viz,gpu", transferMode: "ReportEvents"})
 			}
+			// (With a profile: each read of a size, by who reads it, to find the layouts a key forces.)
+			if (profile && attempt === 1)
+				await page.eval(`(() => { window.__reads = new Map(); const count = (proto, name, getter) => { const d = Object.getOwnPropertyDescriptor(proto, name); if (!d) return; const wrap = (f) => function (...a) { const at = (new Error().stack.split("\\n")[2] || "").trim(); window.__reads.set(name + " " + at, (window.__reads.get(name + " " + at) || 0) + 1); return f.apply(this, a) }; if (getter) Object.defineProperty(proto, name, {...d, get: wrap(d.get)}); else proto[name] = wrap(d.value) }; for (const n of ["scrollHeight", "clientHeight", "offsetHeight", "offsetWidth", "offsetTop", "offsetLeft", "scrollTop", "clientWidth", "scrollWidth"]) count(Element.prototype, n, true) || count(HTMLElement.prototype, n, true); for (const n of ["getBoundingClientRect", "getClientRects"]) { count(Element.prototype, n, false); count(Range.prototype, n, false) }; count(window, "getComputedStyle", false) })()`)
 			const typing = await keys("a", "KeyA", 65, "a")
 			const caret = await keys("ArrowLeft", "ArrowLeft", 37, null)
 			// (Back at the end, the letters typed are erased one by one, as Backspace held does.)
@@ -1416,12 +1451,18 @@ async function steps(page) {
 			const erasing = await keys("Backspace", "Backspace", 8, null)
 			if (profile && attempt === 1) {
 				const {profile: taken} = await page.send("Profiler.stop", {})
+				const traced = new Promise((done) => (page.traceDone = done))
+				await page.send("Tracing.end", {})
+				await traced
 				mkdirSync(profile, {recursive: true})
 				writeFileSync(join(profile, "keys.cpuprofile"), JSON.stringify(taken))
+				writeFileSync(join(profile, "keys.trace.json"), JSON.stringify(page.traced))
+				const reads = await page.eval(`[...window.__reads].sort((a, b) => b[1] - a[1]).slice(0, 40)`)
+				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
-			console.log(`  measured: ${said}`)
+			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
 			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
 			console.log(`  speed: typing=${typing} caret=${caret} scroll=${scroll.ms} erasing=${erasing}`)
 			if (typing <= BUDGET.typing && caret <= BUDGET.caret && erasing <= BUDGET.erasing && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
@@ -1480,9 +1521,16 @@ async function steps(page) {
 	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
 
 	await test(page, "the settings change the mode and the language", async () => {
+		// The stage's two blurs keep the conversation's heights in the settings, and the settings draw none of their own.
+		const stageBlurs = `[...document.querySelectorAll(".main-area > .stage-blur")].map((b) => getComputedStyle(b).visibility === "hidden" ? 0 : Math.round(b.getBoundingClientRect().height))`
+		const inChat = await page.eval(stageBlurs)
+		assert.ok(inChat.length === 2 && inChat.every((h) => h > 0), `the stage's blurs in the conversation: ${inChat}`)
 		await mark("button", "Settings", "settings")
 		await page.click('[data-e2e="settings"]')
 		await page.until(heading("Settings"), "the settings")
+		await sleep(500)
+		assert.deepEqual(await page.eval(stageBlurs), inChat, "the stage's blurs as high in the settings as in the conversation")
+		assert.equal(await page.eval(`[...document.querySelectorAll(".main-area > .view-layer:not(.away) [data-blur]")].filter((f) => f.getClientRects().length).length`), 0, "a blur of the settings' own")
 		for (const [mode, shown] of [["Dark", "dark"], ["Light", "light"]]) {
 			await mark("button, [role=radio], [role=tab]", mode, `mode-${shown}`)
 			await page.click(`[data-e2e="mode-${shown}"]`)

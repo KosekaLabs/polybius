@@ -652,7 +652,14 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                             div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=text)
                         },
                     })
-                    (crate::attachments::chips_view(&shown.with(|(_, left)| left.clone())))
+                    (crate::attachments::chips_view(&shown.with(|(_, left)| {
+                        left.iter().filter(|a| a.kind != polybius_protocol::AttachmentKind::Voice).cloned().collect::<Vec<_>>()
+                    })))
+                    // (A voice message it holds apart from its text, as its pill: never as a file to download.)
+                    (shown.with(|(_, left)| left.iter().filter(|a| a.kind == polybius_protocol::AttachmentKind::Voice).map(|v| {
+                        let html = crate::attachments::voice_chip_html(v, None);
+                        view! { div(class="voice-message", dangerously_set_inner_html=html) }
+                    }).collect::<Vec<View>>()))
                 }
             }
         }

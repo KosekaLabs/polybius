@@ -896,17 +896,21 @@
 		}
 	}
 
-	/* The stage's own two blurs (app.rs): one under the header, one over the foot, whatever view shows in the stage;
-	   the views carry none of their own. Over a message box (a conversation, the search) the lower one is the box's;
-	   where nothing is below (the settings, the cards waiting), it is the window's edge, short, over the home indicator
-	   on a phone; over a channel's files (panes with bars of their own) and the server's resources (the key numbers'
-	   bar, the terminals' pane) neither shows. */
-	.main-area[data-foot="edge"] > .stage-blur.lower {
-		--blur-ramp: var(--header-ramp);
-		bottom: 0;
-		z-index: 20;
-		height: calc(var(--safe-bottom) + var(--header-ramp));
-		transform: none;
+	/* The stage's own two blurs (app.rs): one under the header, one over the foot, the same height and look whatever
+	   view shows in the stage (a conversation, the settings, the search, the cards waiting): the conversation's header's
+	   height and its message box's (`--stage-head`, `--stage-foot`, kept by the conversation alone: chat.rs,
+	   composer.rs), never remade per view. The views carry none of their own. Over a channel's files (panes with bars
+	   of their own) and the server's resources (the key numbers' bar, the terminals' pane) neither shows. */
+	.main-area > .stage-blur.upper {
+		height: calc(var(--stage-head, var(--header-height, 64px)) + var(--header-ramp));
+	}
+
+	.main-area > .stage-blur.lower {
+		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));
+	}
+
+	:root.own-keyboard .main-area > .stage-blur.lower {
+		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp) + var(--own-keyboard, 0px));
 	}
 
 	.main-area[data-head="none"] > .stage-blur.upper,
@@ -1984,22 +1988,24 @@
 		transform: none;
 	}
 
-	/* A voice message playing from a conversation: its entry's picture dims under a stop square in the accent, fading
-	 * in and out (the veil, inside the picture's frame, under a person's presence dot), and a press on the picture stops
-	 * it without opening the conversation (a button over the picture, apart from the entry's row, before it). */
+	/* A voice message playing from a conversation: its entry's picture goes under the glass, with a stop square in the
+	 * accent, fading in and out (the veil, inside the picture's frame, under a person's presence dot), and a press on
+	 * the picture stops it without opening the conversation (a button over the picture, apart from the entry's row,
+	 * before it). The veil is the one glass, as every see-through thing over content. */
 	.voice-veil {
 		position: absolute;
 		inset: 0;
 		display: grid;
 		place-items: center;
 		border-radius: 9999px;
-		background-color: rgb(var(--bg) / 0.62);
+		background-color: var(--glass);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 		color: rgb(var(--accent));
 		opacity: 0;
 		pointer-events: none;
 		transition:
 			opacity 0.2s var(--ease-out),
-			background-color 0.2s var(--ease-out),
 			color 0.2s var(--ease-out);
 	}
 
@@ -2077,7 +2083,6 @@
 
 	@media (hover: hover) {
 		.voice-stop:hover + .side-row .voice-veil {
-			background-color: rgb(var(--bg) / 0.78);
 			color: var(--accent-strong);
 		}
 

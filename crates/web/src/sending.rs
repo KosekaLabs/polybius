@@ -5,7 +5,7 @@
 //! server has one, this device keeps it (`keep.rs`), so a reload brings it back to its box rather than losing it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, Id, Message};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message};
 use sycamore::prelude::*;
 
 use crate::{
@@ -16,8 +16,6 @@ use crate::{
     ui::avatar,
 };
 
-/// Where a file sits in a draft's text.
-const OBJECT: char = '\u{FFFC}';
 /// How often a message on its way looks whether its files are in and its turn has come, in milliseconds.
 const LOOK_EVERY_MS: u32 = 80;
 /// How long a message waits for those sent before it in its place, in milliseconds: one stuck never holds the next.
@@ -32,6 +30,8 @@ pub struct Leaving {
     pub draft: Draft,
     /// Whether a voice message being recorded goes with it (its recording keeps it through a reload).
     pub voice: bool,
+    /// How long that recording was when it was sent, in milliseconds (its pill shows that length until it is in).
+    pub voice_ms: i64,
     /// Whether one of its files could not be uploaded.
     pub lost: bool,
     /// The newest message shown in its place when it was sent (`Id::MAX`, its place not being shown).
@@ -86,13 +86,14 @@ fn pane_of(store: Store, place: DraftKey) -> Option<Signal<Vec<Message>>> {
 }
 
 /// A message leaves its box: it shows at once, on its way. Answers what names it.
-pub fn begin(store: Store, place: DraftKey, draft: Draft, voice: bool) -> String {
+pub fn begin(store: Store, place: DraftKey, draft: Draft, voice: Option<i64>) -> String {
     let id = crate::composer::new_key();
+    let (voice, voice_ms) = (voice.is_some(), voice.unwrap_or(0));
     let after = pane_of(store, place).map_or(Id::MAX, |pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.id)));
     if !voice {
         keep::keep_sending(&id, place, &draft);
     }
-    let leaving = Leaving { id: id.clone(), place, draft, voice, lost: false, after, body: None };
+    let leaving = Leaving { id: id.clone(), place, draft, voice, voice_ms, lost: false, after, body: None };
     store.sending.update(|all| all.push(leaving));
     id
 }
@@ -172,36 +173,78 @@ pub fn bubbles(store: Store, place: DraftKey) -> View {
     }
 }
 
-/// What a message on its way shows: its text, its files that are in, and the names of those still uploading.
-fn shown_of(store: Store, leaving: &Leaving) -> (String, Vec<Attachment>, Vec<String>) {
-    let text: String = leaving.draft.text.chars().filter(|c| *c != OBJECT).collect();
-    let text = text.trim();
-    let html = if text.is_empty() {
-        String::new()
-    } else {
-        let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
-        crate::markdown::render_message(text, &usernames, &[], None).0
-    };
-    let mut files = Vec::new();
-    let mut names = Vec::new();
+/// What a message on its way shows, as it will read once sent (`Shown`): its text with its files in their places, the
+/// files it does not place after it as chips, its voice messages as their pills (one still uploading, or still being
+/// recorded, as a pill of its length too: never for a moment as a file to download), and the names of the other files
+/// still uploading.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Shown {
+    html: String,
+    files: Vec<Attachment>,
+    voices: Vec<Attachment>,
+    uploading: Vec<String>,
+}
+
+/// A voice message not uploaded yet, as its pill shows it: its length, nothing to play.
+fn voice_on_its_way(ms: i64) -> Attachment {
+    Attachment {
+        id: 0,
+        name: String::new(),
+        mime: String::new(),
+        size: 0,
+        kind: AttachmentKind::Voice,
+        duration_ms: Some(ms),
+        transcript: None,
+    }
+}
+
+fn shown_of(usernames: &[String], leaving: &Leaving) -> Shown {
+    let mut uploaded = Vec::new();
+    let mut places = Vec::new();
+    let mut shown = Shown::default();
     for file in &leaving.draft.files {
         match file {
-            DraftFile::Uploaded(attachment) => files.push(attachment.clone()),
-            DraftFile::Uploading(upload) if upload.voice_ms.is_some() => names.push(tr("Voice message").to_owned()),
-            DraftFile::Uploading(upload) => names.push(upload.name.clone()),
+            DraftFile::Uploaded(attachment) => {
+                places.push(Some(attachment.id));
+                uploaded.push(attachment.clone());
+            }
+            DraftFile::Uploading(upload) => {
+                places.push(None);
+                match upload.voice_ms {
+                    Some(ms) => shown.voices.push(voice_on_its_way(ms)),
+                    None => shown.uploading.push(upload.name.clone()),
+                }
+            }
         }
     }
     if leaving.voice {
-        names.push(tr("Voice message").to_owned());
+        shown.voices.push(voice_on_its_way(leaving.voice_ms));
     }
-    (html, files, names)
+    let body = polybius_protocol::marks::marks_from_places(&leaving.draft.text, &places);
+    let body = body.trim();
+    let placed = if body.is_empty() {
+        Vec::new()
+    } else {
+        let (html, placed) = crate::markdown::render_message(body, usernames, &uploaded, None);
+        shown.html = html;
+        placed
+    };
+    for attachment in uploaded.into_iter().filter(|a| !placed.contains(&a.id)) {
+        if attachment.kind == AttachmentKind::Voice {
+            shown.voices.insert(0, attachment);
+        } else {
+            shown.files.push(attachment);
+        }
+    }
+    shown
 }
 
 fn bubble(store: Store, id: String) -> View {
     let current = create_selector(move || store.sending.with(|all| all.iter().find(|l| l.id == id).cloned()));
     let shown = create_selector(move || {
         let leaving = current.get_clone();
-        leaving.map_or_else(Default::default, |l| shown_of(store, &l))
+        let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
+        leaving.map_or_else(Shown::default, |l| shown_of(&usernames, &l))
     });
     let me = store.me_id();
     let name = store.user(me).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
@@ -219,14 +262,18 @@ fn bubble(store: Store, id: String) -> View {
                     span(class="text-xs text-faint") { (tr("Sending…")) }
                 }
                 div(class="msg-blocks") {
-                    (match shown.with(|(html, _, _)| html.clone()) {
+                    (match shown.with(|s| s.html.clone()) {
                         text if text.is_empty() => view! {},
                         text => view! {
                             div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=text)
                         },
                     })
-                    (crate::attachments::chips_view(&shown.with(|(_, files, _)| files.clone())))
-                    (match shown.with(|(_, _, names)| names.join(" · ")) {
+                    (crate::attachments::chips_view(&shown.with(|s| s.files.clone())))
+                    (shown.with(|s| s.voices.iter().map(|v| {
+                        let html = crate::attachments::voice_chip_html(v, None);
+                        view! { div(class="voice-message", dangerously_set_inner_html=html) }
+                    }).collect::<Vec<View>>()))
+                    (match shown.with(|s| s.uploading.join(" · ")) {
                         names if names.is_empty() => view! {},
                         names => view! { p(class="truncate text-xs text-muted", data-sending-files="") { (names) } },
                     })
@@ -238,10 +285,11 @@ fn bubble(store: Store, id: String) -> View {
 
 #[cfg(test)]
 mod tests {
-    use polybius_protocol::AttachmentKind;
-
     use super::*;
     use crate::store::Upload;
+
+    /// Where a file sits in a draft's text.
+    const OBJECT: char = '\u{FFFC}';
 
     fn upload(key: &str) -> DraftFile {
         DraftFile::Uploading(Upload {
@@ -268,7 +316,7 @@ mod tests {
 
     fn leaving(id: &str, place: DraftKey, files: Vec<DraftFile>) -> Leaving {
         let text = format!("Look{}", OBJECT.to_string().repeat(files.len()));
-        Leaving { id: id.into(), place, draft: Draft { text, files }, voice: false, lost: false, after: 10, body: None }
+        Leaving { id: id.into(), place, draft: Draft { text, files }, voice: false, voice_ms: 0, lost: false, after: 10, body: None }
     }
 
     /// A message sent while its file uploads waits for it on its way, never in the box (it used to be refused there).
@@ -311,6 +359,37 @@ mod tests {
             "created_at": 0, "edited_at": null, "reply_count": 0,
         }))
         .unwrap()
+    }
+
+    fn voice(id: Id) -> Attachment {
+        Attachment { kind: AttachmentKind::Voice, duration_ms: Some(4_000), name: "voice.webm".into(), ..attachment(id) }
+    }
+
+    /// A voice message on its way shows as its pill, uploaded or not, never as a file to download.
+    #[test]
+    fn a_voice_message_on_its_way_keeps_its_look() {
+        let mut sent = leaving("a", (1, None), vec![DraftFile::Uploaded(voice(5)), upload("u1")]);
+        sent.draft.text = format!("Hi {OBJECT} and {OBJECT}");
+        let shown = shown_of(&[], &sent);
+        assert!(shown.files.is_empty(), "no voice message among the files");
+        assert_eq!(shown.uploading, vec!["big.pdf".to_owned()]);
+        assert!(shown.html.contains("voice-chip") || shown.voices.iter().any(|v| v.id == 5), "the voice message as a pill");
+        assert!(!shown.html.contains("file-chip"), "not as a file: {}", shown.html);
+        // Still uploading, or still being recorded: a pill of its length.
+        let mut recording = leaving("b", (1, None), vec![DraftFile::Uploading(Upload { voice_ms: Some(3_000), ..up("u2") })]);
+        recording.voice = true;
+        recording.voice_ms = 2_500;
+        let shown = shown_of(&[], &recording);
+        assert!(shown.uploading.is_empty());
+        assert_eq!(shown.voices.iter().map(|v| v.duration_ms).collect::<Vec<_>>(), vec![Some(3_000), Some(2_500)]);
+        assert!(shown.voices.iter().all(|v| v.kind == AttachmentKind::Voice));
+    }
+
+    fn up(key: &str) -> Upload {
+        match upload(key) {
+            DraftFile::Uploading(upload) => upload,
+            DraftFile::Uploaded(_) => unreachable!(),
+        }
     }
 
     /// The answer lost (a phone's connection dying), the message already in the conversation is not sent back.
