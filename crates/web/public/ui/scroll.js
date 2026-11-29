@@ -20,23 +20,52 @@ function held(element, style) {
 	return axes.join(" ")
 }
 
-// Marks `from` and every element around it, up to the page's body, as they scroll now.
+// Marks `from` and every element around it, up to the page's body, as they scroll now: every size read first, then
+// every mark written (a mark written between two reads made the browser work out the page's styles again at each
+// element, many times for each key typed).
 function mark(from) {
+	const found = []
 	for (let element = from; element && element !== document.body && element.nodeType === 1; ) {
-		const axes = held(element, getComputedStyle(element))
+		found.push([element, held(element, getComputedStyle(element))])
+		element = element.parentElement ?? (element.getRootNode() instanceof ShadowRoot ? element.getRootNode().host : null)
+	}
+	for (const [element, axes] of found) {
 		if (axes) {
 			if (element.getAttribute(ATTRIBUTE) !== axes) element.setAttribute(ATTRIBUTE, axes)
 		} else if (element.hasAttribute(ATTRIBUTE)) {
 			element.removeAttribute(ATTRIBUTE)
 		}
-		element = element.parentElement ?? (element.getRootNode() instanceof ShadowRoot ? element.getRootNode().host : null)
 	}
 }
 
-// The pointer arrives over an element (before any wheel turns there), a finger touches, a field is focused or typed
-// in: what is under it is marked as it is now.
+// Typing is looked at once a frame, after the text changed, never at each key as it comes: a key read the sizes of
+// everything around the field before its own change was drawn.
+let typedIn = null
+function markTyped(target) {
+	if (typedIn) {
+		typedIn = target
+		return
+	}
+	typedIn = target
+	requestAnimationFrame(() => {
+		const target = typedIn
+		typedIn = null
+		if (target?.isConnected) mark(target)
+	})
+}
+
+// The pointer arrives over an element (before any wheel turns there), a finger touches, a field is focused: what is
+// under it is marked as it is now; a field typed in, once a frame.
 for (const kind of ["pointerover", "touchstart", "focusin", "input"]) {
-	document.addEventListener(kind, (event) => mark(event.composedPath?.()[0] ?? event.target), {capture: true, passive: true})
+	document.addEventListener(
+		kind,
+		(event) => {
+			const target = event.composedPath?.()[0] ?? event.target
+			if (kind === "input") markTyped(target)
+			else mark(target)
+		},
+		{capture: true, passive: true},
+	)
 }
 
 // While the wheel turns or something scrolls, what is under it may change size (a list loading more, a note opening),
