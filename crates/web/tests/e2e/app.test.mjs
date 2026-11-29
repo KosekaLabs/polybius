@@ -1326,6 +1326,24 @@ async function steps(page) {
 		await page.until(inside, "the document's page inside its miniature, shown again")
 	})
 
+	// A click on a document shows its preview, never downloads it (only its button does); the mouse goes into the
+	// preview, which stays, and its page scrolls (the whole document, once read).
+	await test("a click on a document shows its preview, which holds under the mouse and scrolls", async () => {
+		await page.eval(`window.__chipClicks = []; window.addEventListener("click", (e) => { if (e.target.closest?.(".file-chip")) window.__chipClicks.push(e.defaultPrevented) })`)
+		const chip = '.msg .file-chip[data-file]:not([data-image]):not([data-video])'
+		await page.until(`!!document.querySelector('${chip}')`, "the document's chip in the conversation")
+		await page.click(chip)
+		const shown = `(() => { const p = document.querySelector(".file-preview"); return !!p && !p.hidden && !!p.querySelector(".file-preview-page") })()`
+		await page.until(shown, "the document's preview, from a click")
+		assert.deepEqual(await page.eval(`window.__chipClicks`), [true], "the click on the chip was the preview's, not the link's (no download)")
+		await page.hover(".file-preview .file-preview-page")
+		await sleep(700)
+		assert.ok(await page.eval(shown), "the preview stays with the mouse in it")
+		assert.equal(await page.eval(`getComputedStyle(document.querySelector(".file-preview-page")).overflowY`), "auto", "its page scrolls")
+		await page.key("Escape", "Escape", 27)
+		await page.until(`document.querySelector(".file-preview").hidden`, "the preview gone on Escape")
+	})
+
 	// The app stays quick in a conversation with many messages: a key typed in the box, the caret moved, the
 	// conversation scrolled, each shows on screen within a budget (from the key or the scroll to the frame that
 	// shows it, the median of many), and scrolling makes the page lay nothing out again. The budgets hold on this
