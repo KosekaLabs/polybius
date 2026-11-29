@@ -3722,7 +3722,8 @@
 
 	/* A sound file (`attachments::audio_chip_html`, played by `public/audio/files.js`): not a voice message, and seen
 	   to be other: an outlined pill, round play on the accent, where it is and its length, a thin line to seek along
-	   with its knob, its speed, its type, and a download button (an arrow, as every download is drawn). Its line is as tall as two of the text's lines,
+	   with its knob, its speed, and a download button (an arrow, as every download is drawn): no type, which says
+	   nothing worth knowing of a sound. Its line is as tall as two of the text's lines,
 	   margins included, so the text keeps to its lines. */
 	.audio-chip {
 		--played: 0;
@@ -3830,14 +3831,6 @@
 		color: rgb(var(--muted));
 		font-size: 0.85em;
 		font-variant-numeric: tabular-nums;
-	}
-
-	.audio-chip-type {
-		flex: none;
-		color: rgb(var(--muted));
-		font-size: 0.75em;
-		font-weight: 600;
-		letter-spacing: 0.02em;
 	}
 
 	.audio-chip-download {

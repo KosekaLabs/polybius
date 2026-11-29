@@ -974,10 +974,8 @@ function drawAudio(chip, face, type, file) {
 	speed.setAttribute("aria-label", tr("Playback speed"))
 	speed.title = tr("Playback speed")
 	speed.textContent = "1×"
-	const kind = element("span", "pbx-audio-type")
-	kind.textContent = typeOf(file)
 	type.removeAttribute("data-type")
-	type.replaceChildren(track, speed, kind)
+	type.replaceChildren(track, speed)
 	window.polybiusAudioFiles?.show(chip)
 	// (Its length, read from the file when the server has not said it yet.)
 	if (!(ms > 0) && address && window.polybiusAudioFiles) {
