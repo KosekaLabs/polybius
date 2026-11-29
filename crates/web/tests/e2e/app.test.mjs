@@ -1401,6 +1401,9 @@ async function steps(page) {
 				page.traced = []
 				await page.send("Tracing.start", {categories: "devtools.timeline,disabled-by-default-devtools.timeline,blink,cc,viz,gpu", transferMode: "ReportEvents"})
 			}
+			// (With a profile: each read of a size, by who reads it, to find the layouts a key forces.)
+			if (profile && attempt === 1)
+				await page.eval(`(() => { window.__reads = new Map(); const count = (proto, name, getter) => { const d = Object.getOwnPropertyDescriptor(proto, name); if (!d) return; const wrap = (f) => function (...a) { const at = (new Error().stack.split("\\n")[2] || "").trim(); window.__reads.set(name + " " + at, (window.__reads.get(name + " " + at) || 0) + 1); return f.apply(this, a) }; if (getter) Object.defineProperty(proto, name, {...d, get: wrap(d.get)}); else proto[name] = wrap(d.value) }; for (const n of ["scrollHeight", "clientHeight", "offsetHeight", "offsetWidth", "offsetTop", "offsetLeft", "scrollTop", "clientWidth", "scrollWidth"]) count(Element.prototype, n, true) || count(HTMLElement.prototype, n, true); for (const n of ["getBoundingClientRect", "getClientRects"]) { count(Element.prototype, n, false); count(Range.prototype, n, false) }; count(window, "getComputedStyle", false) })()`)
 			const typing = await keys("a", "KeyA", 65, "a")
 			const caret = await keys("ArrowLeft", "ArrowLeft", 37, null)
 			// (Back at the end, the letters typed are erased one by one, as Backspace held does.)
@@ -1414,6 +1417,8 @@ async function steps(page) {
 				mkdirSync(profile, {recursive: true})
 				writeFileSync(join(profile, "keys.cpuprofile"), JSON.stringify(taken))
 				writeFileSync(join(profile, "keys.trace.json"), JSON.stringify(page.traced))
+				const reads = await page.eval(`[...window.__reads].sort((a, b) => b[1] - a[1]).slice(0, 40)`)
+				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
