@@ -143,6 +143,10 @@ class Page {
 			}
 			if (message.method === "Fetch.requestPaused") {
 				this.held.push(message.params.requestId)
+			} else if (message.method === "Tracing.dataCollected") {
+				;(this.traced ??= []).push(...message.params.value)
+			} else if (message.method === "Tracing.tracingComplete") {
+				this.traceDone?.()
 			} else if (message.method === "Runtime.consoleAPICalled") {
 				const text = message.params.args.map((a) => a.value ?? a.description ?? "").join(" ")
 				this.console.push(`${message.params.type}: ${text}`)
@@ -1394,6 +1398,8 @@ async function steps(page) {
 				await page.send("Profiler.enable", {})
 				await page.send("Profiler.setSamplingInterval", {interval: 200})
 				await page.send("Profiler.start", {})
+				page.traced = []
+				await page.send("Tracing.start", {categories: "devtools.timeline,disabled-by-default-devtools.timeline,blink,cc,viz,gpu", transferMode: "ReportEvents"})
 			}
 			const typing = await keys("a", "KeyA", 65, "a")
 			const caret = await keys("ArrowLeft", "ArrowLeft", 37, null)
@@ -1402,8 +1408,12 @@ async function steps(page) {
 			const erasing = await keys("Backspace", "Backspace", 8, null)
 			if (profile && attempt === 1) {
 				const {profile: taken} = await page.send("Profiler.stop", {})
+				const traced = new Promise((done) => (page.traceDone = done))
+				await page.send("Tracing.end", {})
+				await traced
 				mkdirSync(profile, {recursive: true})
 				writeFileSync(join(profile, "keys.cpuprofile"), JSON.stringify(taken))
+				writeFileSync(join(profile, "keys.trace.json"), JSON.stringify(page.traced))
 			}
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`

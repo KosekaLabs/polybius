@@ -4,8 +4,8 @@
 # a busy machine weighs on both alike. Fails when this commit is noticeably slower: a median more than SLOWER percent
 # (20 if not given) above the live one's, and by more than SLACK ms (5), on any of the three.
 # tools/speed-vs-live.sh: run from anywhere, after this commit's server and web builds (as tools/ci.sh makes them).
-# The live version is the commit the live program says it runs (`$POLYBIUS_LIVE --version`: the installed program by
-# default), built once in a worktree of its own under $CI_LOGS/live (kept for the next round) with the same commands.
+# The live version is POLYBIUS_LIVE_COMMIT, else the commit the live program says it runs (`$POLYBIUS_LIVE --version`:
+# the installed program by default), built once in a worktree of its own under $CI_LOGS/live (kept for the next round) with the same commands.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 REPO=$PWD
@@ -13,14 +13,21 @@ SLOWER=${SLOWER:-20}
 SLACK=${SLACK:-5}
 ROUNDS=${ROUNDS:-3}
 CI=${CI_LOGS:-$HOME/tmp/ci}
-LIVE_PROGRAM=${POLYBIUS_LIVE:-$(command -v /opt/polybius/polybius polybius 2>/dev/null | head -1)}
-if [ -z "$LIVE_PROGRAM" ]; then
-	echo "No live program to compare with (POLYBIUS_LIVE): name it."
-	exit 1
+# (The live commit as given, `POLYBIUS_LIVE_COMMIT`; else as the live program says it.)
+LIVE=${POLYBIUS_LIVE_COMMIT:-}
+if [ -z "$LIVE" ]; then
+	LIVE_PROGRAM=${POLYBIUS_LIVE:-}
+	# (In an agent's container the installed program is mounted at /opt/polybius/polybius; on a server, `polybius`.)
+	[ -z "$LIVE_PROGRAM" ] && [ -x /opt/polybius/polybius ] && LIVE_PROGRAM=/opt/polybius/polybius
+	[ -z "$LIVE_PROGRAM" ] && LIVE_PROGRAM=$(command -v polybius 2>/dev/null)
+	if [ -z "$LIVE_PROGRAM" ]; then
+		echo "No live version to compare with: name its commit (POLYBIUS_LIVE_COMMIT) or its program (POLYBIUS_LIVE)."
+		exit 1
+	fi
+	LIVE=$("$LIVE_PROGRAM" --version 2>/dev/null | grep -oE 'commit [0-9a-f]{7,40}' | cut -d' ' -f2)
 fi
-LIVE=$("$LIVE_PROGRAM" --version 2>/dev/null | grep -oE 'commit [0-9a-f]{7,40}' | cut -d' ' -f2)
 if [ -z "$LIVE" ] || ! git cat-file -e "$LIVE^{commit}" 2>/dev/null; then
-	echo "The live program ($LIVE_PROGRAM) names no commit of this repository: ${LIVE:-none}."
+	echo "The live version names no commit of this repository: ${LIVE:-none}."
 	exit 1
 fi
 echo "live: $LIVE; this: $(git rev-parse HEAD)"
