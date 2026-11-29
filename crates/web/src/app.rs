@@ -322,34 +322,6 @@ fn swipe_for_sidebar(store: Store) {
     on_cancel.forget();
 }
 
-/// What the preview's guided tour (public/tour/tour.js, "barre-icones" preview) asks of the app, which it cannot do
-/// with a click: the sidebar brought in or put away on a phone (a swipe does it there), and a channel open (the rail
-/// opens one with a sweep), unless one is. It asks with a `polybius-tour` event on the window, its `detail` naming
-/// what: `sidebar-open`, `sidebar-close` or `channel`.
-fn tour_hooks(store: Store) {
-    use wasm_bindgen::{JsCast, closure::Closure};
-    let on_ask = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
-        match e.detail().as_string().as_deref() {
-            Some("sidebar-open") => store.sidebar_open.set(true),
-            Some("sidebar-close") => store.sidebar_open.set(false),
-            Some("channel") => {
-                let open = store.current.get_untracked();
-                let channels = store.channels.with_untracked(|cs| crate::chat::listed_channels(cs));
-                let in_one = open.is_some_and(|id| channels.contains(&id)) && store.screen.get_untracked() == Screen::Chat;
-                if !in_one && let Some(&first) = channels.first() {
-                    store.screen.set(Screen::Chat);
-                    store.open(first);
-                }
-            }
-            _ => {}
-        }
-    });
-    if let Some(window) = web_sys::window() {
-        let _ = window.add_event_listener_with_callback("polybius-tour", on_ask.as_ref().unchecked_ref());
-    }
-    on_ask.forget(); // lives as long as the page
-}
-
 /// Escape closes what lies on top: a dialog, the sidebar on a phone, else the thread. Not while writing (a message
 /// being edited takes Escape to cancel).
 fn close_on_escape(store: Store) {
@@ -475,7 +447,6 @@ pub fn App() -> View {
     });
     close_on_escape(store);
     swipe_for_sidebar(store);
-    tour_hooks(store);
     crate::version::watch(store);
     crate::stillness::watch();
     crate::live::report_viewing(store);
