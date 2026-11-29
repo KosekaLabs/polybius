@@ -247,13 +247,18 @@ fn add_box(store: Store, channel: Option<Id>) -> View {
                             all.push(task);
                         }
                     });
-                    title.set(String::new());
-                    text.set(String::new());
-                    more.set(false);
+                    // (The box may be gone meanwhile: another pane, another channel.)
+                    if title.is_alive() {
+                        title.set(String::new());
+                        text.set(String::new());
+                        more.set(false);
+                    }
                 }
                 Err(e) => store.fail(e),
             }
-            busy.set(false);
+            if busy.is_alive() {
+                busy.set(false);
+            }
         });
     };
     view! {
@@ -355,7 +360,7 @@ fn row(store: Store, id: Id, open_id: Signal<Option<Id>>) -> View {
                     }
                 }
             }
-            (move || if opened.get() { untrack(|| details(store, task)) } else { view! {} })
+            (move || if opened.get() { untrack(|| details(store, id, task)) } else { view! {} })
         }
     }
 }
@@ -363,16 +368,19 @@ fn row(store: Store, id: Id, open_id: Signal<Option<Id>>) -> View {
 /// An open task in full, as the store has it now (`task`): its text, and what the person may do with it. Its own
 /// signals may be gone by the time the server answers (the task left the list, or the row was closed): each is set only
 /// while it lives.
-fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
+fn details(store: Store, id: Id, task: ReadSignal<Option<Task>>) -> View {
     let editing = create_signal(false);
     let title = create_signal(String::new());
     let text = create_signal(String::new());
     let busy = create_signal(false);
+    let exists = create_selector(move || task.with(Option::is_some));
     let change = move |id: Id, form: TaskChange| {
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
+        // (A task moved changes the others' ranks too: the list is read again.)
+        let moved = form.rank.is_some();
         spawn_local(async move {
             match api::patch::<Task>(&format!("/api/tasks/{id}"), &form).await {
                 Ok(changed) => {
@@ -383,6 +391,9 @@ fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
                             *t = changed;
                         }
                     });
+                    if moved {
+                        load(store);
+                    }
                     if editing.is_alive() {
                         editing.set(false);
                     }
@@ -397,9 +408,12 @@ fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
     let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
     view! {
         div(class="tasks-details") {
+            // (The form follows only whether it is edited and the task is still there: a change of the task meanwhile
+            // never rebuilds it under the person's hands.)
             (move || {
-                let Some(now) = task.get_clone() else { return view! {} };
-                let id = now.id;
+                if !exists.get() {
+                    return view! {};
+                }
                 if editing.get() {
                     return view! {
                         form(class="tasks-edit", on:submit=move |e: web_sys::SubmitEvent| {
@@ -415,6 +429,9 @@ fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
                         }
                     };
                 }
+                let usernames = usernames.clone();
+                view! { (move || {
+                let Some(now) = task.get_clone() else { return view! {} };
                 let html = crate::markdown::render(&now.text, &usernames, None);
                 let has_text = !now.text.trim().is_empty();
                 let changes = may_change(store, &now);
@@ -512,6 +529,7 @@ fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
                         })
                     }
                 }
+                }) }
             })
         }
     }

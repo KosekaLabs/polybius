@@ -187,11 +187,12 @@ function onEnterAnywhere(event) {
 		if (!editor.isConnected || editor.getClientRects().length === 0 || editor.closest("[inert], .view-layer.away")) return false
 		return typeof editor.checkVisibility !== "function" || editor.checkVisibility({visibilityProperty: true})
 	}
-	const box = lastBox && boxes.has(lastBox) && shown(lastBox) ? lastBox : [...boxes].find(shown)
-	if (!box) return
-	// (The focus in another view than the box's, the Tasks or Settings over the conversation: Enter is that view's.)
+	// (The focus in a view, the box is that view's: the last one used there, else the first shown there; none, and
+	// Enter is the view's own, the Tasks or Settings over the conversation.)
 	const layer = at && at !== document.body ? at.closest(".view-layer") : null
-	if (layer && !layer.contains(box.editor)) return
+	const here = (box) => shown(box) && (!layer || layer.contains(box.editor))
+	const box = lastBox && boxes.has(lastBox) && here(lastBox) ? lastBox : [...boxes].find(here)
+	if (!box) return
 	event.preventDefault()
 	box.sendFromAway()
 }
