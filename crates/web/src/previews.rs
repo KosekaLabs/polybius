@@ -200,21 +200,21 @@ pub fn previews_card(store: Store) -> View {
     let back = here.clone().map(|name| {
         let said = trf("This device shows the preview {name}.", &[("name", &name)]);
         // (A preview that brings a guided tour of what it changes, public/tour/tour.js, offers it again here.)
-        let tour = web_sys::window()
-            .is_some_and(|w| js_sys::Reflect::has(&w, &"polybiusTour".into()).unwrap_or(false))
-            .then(|| {
-                let start = move |_| {
-                    if let Some(window) = web_sys::window() {
-                        let _ = window.dispatch_event(&web_sys::Event::new("polybius-tour-start").expect("an event"));
-                    }
-                };
-                view! {
-                    button(r#type="button", class="btn btn-glass btn-small", on:click=start) {
-                        (icon("compass", "h-4 w-4")) (tr("Guided tour"))
-                    }
+        let offers = web_sys::window().is_some_and(|w| js_sys::Reflect::has(&w, &"polybiusTour".into()).unwrap_or(false));
+        let tour = if offers {
+            let start = move |_| {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.dispatch_event(&web_sys::Event::new("polybius-tour-start").expect("an event"));
                 }
-            })
-            .unwrap_or_default();
+            };
+            view! {
+                button(r#type="button", class="btn btn-glass btn-small", on:click=start) {
+                    (icon("compass", "h-4 w-4")) (tr("Guided tour"))
+                }
+            }
+        } else {
+            view! {}
+        };
         view! {
             div(class="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-accent/10 p-1 text-sm") {
                 span { (said) }
