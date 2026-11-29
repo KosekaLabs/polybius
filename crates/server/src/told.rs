@@ -178,6 +178,135 @@ pub async fn log(state: &AppState, agent: Id, asker: Id, (channel_id, thread_roo
     }
 }
 
+// Notices no session could take.
+
+/// What a notice no session could take is logged as: this, then its own kind (`undelivered watch`).
+const UNDELIVERED: &str = "undelivered ";
+/// How often the notices no session could take are given again.
+const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How long after it was first given a notice no session could take is given again (it stays in the agent's
+/// `notices` after that, as undelivered).
+const RETRY_FOR: i64 = 24 * 60 * 60 * 1000;
+
+/// The notices being given again, by workspace and number (one at a time each: a session that starts can take long).
+static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, Id)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn retrying() -> std::sync::MutexGuard<'static, std::collections::HashSet<(std::path::PathBuf, Id)>> {
+    RETRYING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps a notice for `agent` (`words`, of the kind `kind`) that no session could take in `channel` (the thread
+/// `thread_root` in it), for `asker`, because its session could not start (`problem`): so it is never lost, it is
+/// logged as undelivered (the agent's `notices` show it so), written into the workspace's error log, and given again
+/// every `RETRY_EVERY` for a day, through restarts, until a session takes it (see `retry_undelivered`).
+#[allow(clippy::too_many_arguments)]
+pub async fn keep_undelivered(
+    state: &AppState,
+    agent: &User,
+    asker: Id,
+    channel: &Channel,
+    thread_root: Option<Id>,
+    kind: &str,
+    words: &str,
+    problem: &str,
+) {
+    log(state, agent.id, asker, (channel.id, thread_root), &format!("{UNDELIVERED}{kind}"), words).await;
+    let text = format!(
+        "{} could not be told its {kind}, as no session of its could start ({problem}): Polybius tells it again every {} \
+         minutes, for a day.",
+        agent.display_name,
+        RETRY_EVERY.as_secs() / 60
+    );
+    tracing::warn!("{text}");
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, &agent.display_name, text);
+    crate::logbook::write_workspace(state, entry.in_place(channel, thread_root)).await;
+}
+
+/// Says how giving again the undelivered notice `id` went (`taken`: a session took it): taken, its undelivered entry
+/// goes (the session logged it anew as it took it); else it stays, to be given again.
+pub async fn retried(state: &AppState, id: Id, taken: bool) {
+    if taken {
+        let conn = state.db.conn().await;
+        if let Err(e) = conn.execute("DELETE FROM agent_notices WHERE id = ?1", [id]).await {
+            tracing::warn!("The undelivered notice {id} could not be dropped: {e}");
+        }
+    }
+    retrying().remove(&(state.layout.root().to_path_buf(), id));
+}
+
+/// The kind a notice given again goes in as, from the kind it was logged as.
+fn kind_named(kind: &str) -> &'static str {
+    match kind {
+        "job" => "job",
+        "watch" => "watch",
+        "session" => "session",
+        _ => "note",
+    }
+}
+
+/// Gives again, every `RETRY_EVERY` (the first time soon after the server starts), the notices of the workspace
+/// (`state`) that no session could take (see `keep_undelivered`), from the last day.
+pub fn retry_undelivered(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            retry_once(&state).await;
+            tokio::time::sleep(RETRY_EVERY).await;
+        }
+    });
+}
+
+/// The workspace's undelivered notices from the last day: each one's number, agent, asker, place, kind and words.
+async fn undelivered(state: &AppState) -> Vec<(Id, Id, Id, Place, String, String)> {
+    let conn = state.db.conn().await;
+    let rows = conn
+        .query(
+            "SELECT id, agent_id, asker_id, channel_id, thread_root, kind, words FROM agent_notices
+             WHERE kind LIKE ?1 AND at >= ?2 ORDER BY id",
+            (format!("{UNDELIVERED}%"), crate::db::now() - RETRY_FOR),
+        )
+        .await;
+    let mut found = Vec::new();
+    let Ok(mut rows) = rows else { return found };
+    while let Ok(Some(row)) = rows.next().await {
+        let read = || -> turso::Result<(Id, Id, Id, Place, String, String)> {
+            let kind: String = row.get(5)?;
+            let kind = kind.strip_prefix(UNDELIVERED).unwrap_or(&kind).to_owned();
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, (row.get(3)?, row.get(4)?), kind, row.get(6)?))
+        };
+        if let Ok(notice) = read() {
+            found.push(notice);
+        }
+    }
+    found
+}
+
+/// Gives each undelivered notice of the last day again, unless it is being given already.
+async fn retry_once(state: &AppState) {
+    let root = state.layout.root().to_path_buf();
+    for (id, agent, asker, (channel_id, thread_root), kind, words) in undelivered(state).await {
+        if !retrying().insert((root.clone(), id)) {
+            continue;
+        }
+        let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
+        let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
+        let (Some(agent), Some(asker), Some(channel)) = (user(agent).await, user(asker).await, channel) else {
+            retried(state, id, false).await;
+            continue;
+        };
+        let said =
+            format!("(No session of yours could start to be told this at first: Polybius tells you again now.)\n{words}");
+        let kind = kind_named(&kind);
+        let given = crate::agent_tools::wake_kept(state, &agent, &asker, &channel, thread_root, said, kind, None, Some(id));
+        if let Err(problem) = given.await {
+            tracing::info!("{}'s undelivered notice {id} waits on: {problem}", agent.username);
+            retried(state, id, false).await;
+        }
+    }
+}
+
 /// The newest `limit` notices given to `agent` (after the notice `after`, and from the time `from`, when given),
 /// oldest first.
 pub async fn logged(state: &AppState, agent: Id, after: Option<Id>, from: Option<i64>, limit: i64) -> Vec<Logged> {
@@ -256,6 +385,7 @@ where
         by_polybius: false,
         notice: None,
         sent_from: None,
+        via: None,
     };
     let place = (channel.id, thread_root);
     let job = Job::unseen(state, place, agent.id, person.id);
@@ -324,6 +454,48 @@ mod tests {
         assert_eq!(got.len() as i64, KEPT);
         assert_eq!(got.last().unwrap().words, format!("Notice {}.", KEPT - 1));
         assert_eq!(got[0].words, "Notice 0.");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_notice_no_session_could_take_is_kept_logged_as_an_error_and_given_again_for_a_day() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("told-undelivered").await;
+        let (bo, agent) = (&users[1], &users[3]);
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let words = "A note from Polybius: your watch 7 fired.";
+        keep_undelivered(&state, agent, bo.id, &team, Some(1), "watch", words, "it could not start").await;
+        // Its notices show it, undelivered.
+        let got = logged(&state, agent.id, None, None, 10).await;
+        assert_eq!((got.len(), got[0].kind.as_str(), got[0].words.as_str()), (1, "undelivered watch", words));
+        assert_eq!(got[0].place, (3, Some(1)));
+        // The workspace's error log says so, in its place.
+        let kinds = [crate::logbook::kind::ERROR.to_owned()];
+        let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &kinds, last: 10 };
+        let errors = crate::logbook::read(&state, &crate::logbook::Book::Workspace, &span, |_| true).await;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].text.contains("could not be told its watch") && errors[0].text.contains("it could not start"));
+        assert_eq!((errors[0].channel, errors[0].thread), (Some(3), Some(1)));
+        // Given again: the agent cannot work here (it is not signed in), so it waits on, given again later.
+        let pending = undelivered(&state).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].4.as_str(), pending[0].5.as_str()), ("watch", words));
+        retry_once(&state).await;
+        assert_eq!(undelivered(&state).await.len(), 1);
+        assert!(!retrying().contains(&(state.layout.root().to_path_buf(), got[0].id)));
+        // Older than a day, it is no longer given again (its notices still show it).
+        let conn = state.db.conn().await;
+        conn.execute("UPDATE agent_notices SET at = ?1", [crate::db::now() - RETRY_FOR - 1000]).await.unwrap();
+        drop(conn);
+        assert!(undelivered(&state).await.is_empty());
+        assert_eq!(logged(&state, agent.id, None, None, 10).await.len(), 1);
+        // Taken, it goes (the session logged it anew).
+        retried(&state, got[0].id, true).await;
+        assert!(logged(&state, agent.id, None, None, 10).await.is_empty());
+        assert_eq!(
+            (kind_named("job"), kind_named("session"), kind_named("note"), kind_named("odd")),
+            ("job", "session", "note", "note")
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

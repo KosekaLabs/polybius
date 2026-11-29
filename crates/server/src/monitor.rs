@@ -241,7 +241,8 @@ impl Monitor {
         {
             let mut kept = lock(&self.kept);
             kept.history.push_back(Point::of(&sample));
-            while kept.history.front().is_some_and(|p| p.at < sample.at - HISTORY_MS) {
+            // (One point from before the ten minutes stays, so the charts' lines reach their left edge.)
+            while kept.history.get(1).is_some_and(|p| p.at <= sample.at - HISTORY_MS) {
                 kept.history.pop_front();
             }
             kept.latest = Some(Box::new(sample.clone()));
@@ -1156,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn the_history_reaches_back_ten_minutes() {
+    fn the_history_reaches_back_ten_minutes_and_a_point_more() {
         let monitor = Monitor::new();
         for at in [0, 60_000, HISTORY_MS, HISTORY_MS + 90_000] {
             monitor.keep(Sample { at, ..Sample::default() });
@@ -1166,7 +1167,8 @@ mod tests {
             return;
         };
         let kept: Vec<i64> = history.iter().map(|p| p.at).collect();
-        assert_eq!(kept, [HISTORY_MS, HISTORY_MS + 90_000]);
+        // (With the one from just before the ten minutes, for the charts' left edge.)
+        assert_eq!(kept, [60_000, HISTORY_MS, HISTORY_MS + 90_000]);
         assert_eq!(latest.map(|s| s.at), Some(HISTORY_MS + 90_000));
     }
 

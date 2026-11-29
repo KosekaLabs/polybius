@@ -2,15 +2,15 @@
 //! settings, a dialog over the whole app: its display name, picture or icon and topic, who leads it, its people
 //! (inviting, removing, leaving), its files, its data folder and its repository. Its leads and the workspace's heads
 //! change them (`access`); the others see them. A channel keeps one lead at least, who leaves only once someone else
-//! leads it (or archives it, `archive.rs`), and only a head takes a head out. A channel keeps its slug, its fixed name,
-//! whatever its display name becomes. A direct conversation opens from its party in the sidebar, or from the parties'
+//! leads it (or archives it, `archive.rs`), and only a head takes a head out. A channel's slug follows its display name
+//! (the server moves everything that goes by it). A direct conversation opens from its party in the sidebar, or from the parties'
 //! + (`parties.rs`).
 
 use polybius_protocol::{
-    AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, Role, access::Act, channel_display_name,
+    AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, Role, Versioning, access::Act,
+    channel_display_name,
 };
 use sycamore::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
     parties::{face, role_tag_in, role_tag_of},
     settings::{picked_file, square_picture},
     store::{Dialog, Pane, Store},
-    ui::{channel_badge, channel_face, dialog, icon, with_code},
+    ui::{Segment, channel_badge, channel_face, dialog, icon, segmented},
 };
 
 /// Someone to choose (to invite, to talk with): a pill with their picture, names and role.
@@ -75,36 +75,30 @@ fn name_problem_words(problem: &'static str) -> &'static str {
     }
 }
 
-/// The channel's name, topic and icon fields, shared by the creation and the settings: `face` draws its picture or
-/// icon, `under_name` says more under the name. The name is checked as it is written.
+/// The channel's name, topic and icon fields, shared by the creation and the settings, laid out as every picture
+/// beside its names (`.identity`): `face` is its picture or icon on the left (a button), the name over the topic on
+/// its right. The name is checked as it is written, what is wrong said on its label's line (nothing moves).
 fn identity_fields(
     name: Signal<String>,
     topic: Signal<String>,
     chosen_icon: Signal<Option<String>>,
     picking: Signal<bool>,
     locked: bool,
-    face: impl Fn() -> View + 'static,
-    under_name: View,
+    face: View,
 ) -> View {
     let problem = name_problem(name);
     view! {
-        div(class="flex items-start gap-1") {
-            // The picture sits beside the name's field, centred on it: an unseen copy of the field's label above it
-            // takes the label's height (the picture is as tall as the field).
-            div(class="flex flex-none flex-col") {
-                span(class="label invisible w-0 overflow-hidden whitespace-nowrap px-0", aria-hidden="true") { (tr("Name")) }
-                button(
-                    r#type="button",
-                    class="rounded-full transition-transform hover:scale-105 disabled:hover:scale-100",
-                    disabled=locked,
-                    aria-label=tr("Choose the icon"),
-                    title=tr("Choose the icon"),
-                    on:click=move |_| picking.set(!picking.get()),
-                ) { (face()) }
-            }
-            div(class="min-w-0 flex-1 space-y-1") {
-                label(class="block") {
-                    span(class="label") { (tr("Name")) }
+        div(class="identity") {
+            (face)
+            div(class="identity-fields") {
+                label(class="block", title=tr("Letters, digits, spaces, hyphens, underscores and dots.")) {
+                    span(class="label flex justify-between gap-1") {
+                        span { (tr("Name")) }
+                        (match problem.get() {
+                            Some(problem) => view! { span(class="truncate font-normal text-record", aria-live="polite") { (problem) } },
+                            None => view! {},
+                        })
+                    }
                     input(
                         class="field",
                         placeholder=tr("Website redesign"),
@@ -113,11 +107,6 @@ fn identity_fields(
                         aria-invalid=move || problem.get().is_some().to_string(),
                         bind:value=name,
                     )
-                    (match problem.get() {
-                        Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
-                        None => view! {},
-                    })
-                    (under_name)
                 }
                 label(class="block") {
                     span(class="label") { (tr("Topic")) }
@@ -142,13 +131,30 @@ fn identity_fields(
     }
 }
 
+/// How a channel's repository is versioned: Phased Versioning (the default) or Semantic Versioning.
+fn versioning_field(chosen: impl Fn() -> Option<Versioning> + 'static, pick: impl Fn(Versioning) + 'static) -> View {
+    let segments = vec![
+        Segment::new(Versioning::Phased, tr("Phased Versioning")),
+        Segment::new(Versioning::Semantic, tr("Semantic Versioning")),
+    ];
+    let control = segmented(segments, chosen, pick, "glass-chip", tr("Versioning"));
+    view! {
+        div {
+            span(class="label") { (tr("Versioning")) }
+            (control)
+            p(class="hint") { (tr("How its repository's versions are written: its agents cut releases by these rules (vN-phase.i, or vX.Y.Z).")) }
+        }
+    }
+}
+
 /// Creating a channel.
 fn new_channel(store: Store) -> View {
     let name = create_signal(String::new());
     let topic = create_signal(String::new());
-    let chosen_icon = create_signal(Some("linear/chat-round-dots".to_owned()));
+    let chosen_icon = create_signal(None::<String>); // a hash, until one is chosen
     let picking = create_signal(false);
     let invited = create_signal(Vec::<Id>::new());
+    let versioning = create_signal(Versioning::default());
     let busy = create_signal(false);
     let me = store.me_id();
     let others: Vec<View> = store
@@ -183,6 +189,7 @@ fn new_channel(store: Store) -> View {
             topic: topic.get_clone(),
             icon: chosen_icon.get_clone(),
             members: invited.get_clone(),
+            versioning: versioning.get(),
         };
         spawn_local(async move {
             match api::post::<Channel>("/api/channels", &form).await {
@@ -222,14 +229,14 @@ fn new_channel(store: Store) -> View {
                 chosen_icon,
                 picking,
                 false,
-                move || channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
-                view! { p(class="hint") { (tr("Letters, digits, spaces, hyphens, underscores and dots.")) } },
+                icon_button(picking, false, view! { (channel_badge(chosen_icon.get_clone(), "h-24 w-24", "h-10 w-10")) }),
             ))
             div {
                 span(class="label") { (tr("People")) }
                 div(class="space-y-1/5") { (others) }
                 (agent_hint)
             }
+            (versioning_field(move || Some(versioning.get()), move |v| versioning.set(v)))
             div(class="flex justify-end gap-1 pt-1/3") {
                 button(r#type="button", class="btn", on:click=move |_| store.dialog.set(None)) { (tr("Cancel")) }
                 button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || name.with(|n| channel_display_name(n).is_err())) {
@@ -240,9 +247,24 @@ fn new_channel(store: Store) -> View {
     }
 }
 
-/// The channel's picture, in its settings: uploaded (made square, as a profile picture is), changed or removed.
-fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View {
-    let picker = create_node_ref();
+/// A channel's icon as a button that opens the icon picker (making a channel, or a channel without a picture's way
+/// to choose one): grows a touch under the pointer.
+fn icon_button(picking: Signal<bool>, locked: bool, face: View) -> View {
+    view! {
+        button(
+            r#type="button",
+            class="flex-none self-start rounded-full transition-transform hover:scale-105 disabled:hover:scale-100",
+            disabled=locked,
+            aria-label=tr("Choose the icon"),
+            title=tr("Choose the icon"),
+            on:click=move |_| picking.set(!picking.get()),
+        ) { (face) }
+    }
+}
+
+/// The channel's picture, in its settings (`ui::picture_editor`): uploaded (made square, as a profile picture is),
+/// changed or removed. `face` shows it (or its icon).
+fn channel_picture(store: Store, id: Id, has_picture: ReadSignal<bool>, face: View) -> View {
     let uploading = create_signal(false);
     let on_picture = move |e: web_sys::Event| {
         let Some(file) = picked_file(&e) else { return };
@@ -258,7 +280,7 @@ fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View 
             }
         });
     };
-    let remove = move |_| {
+    let remove = move || {
         spawn_local(async move {
             match api::delete::<Channel>(&format!("/api/channels/{id}/picture")).await {
                 Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
@@ -266,22 +288,14 @@ fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View 
             }
         });
     };
-    view! {
-        div(class="flex flex-wrap gap-1 pt-1/2") {
-            input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
-            button(r#type="button", class="btn btn-small btn-glass", disabled=move || uploading.get(), on:click=move |_| {
-                if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-            }) {
-                (icon("camera-add", "h-4 w-4"))
-                (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Upload a picture") })
-            }
-            (if has_picture.get() {
-                view! { button(r#type="button", class="btn btn-small btn-danger", on:click=remove) { (tr("Remove the picture")) } }
-            } else {
-                view! {}
-            })
-        }
-    }
+    crate::ui::picture_editor(
+        face,
+        move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Upload a picture").to_string() },
+        move || has_picture.get(),
+        move || uploading.get(),
+        on_picture,
+        remove,
+    )
 }
 
 /// Makes someone in the channel one of its leads, or no longer (its leads and the heads).
@@ -372,9 +386,29 @@ fn place_in_list(store: Store, id: Id) -> View {
     }
 }
 
-/// A channel's settings: its display name, picture or icon and topic, who leads it, its folder, its people, and for a
-/// head its place among the channels. Its leads and the heads change them; the others see them.
-fn channel_settings(store: Store, id: Id) -> View {
+/// Shows a channel's details and settings in the stage, as a direct conversation shows its profile: the channel opens
+/// (if another was), on its details; the Chat segment of its header's toggle brings the conversation back.
+pub fn open_details(store: Store, id: Id) {
+    if store.current.get_untracked() != Some(id) || store.screen.get_untracked() != crate::store::Screen::Chat {
+        store.open(id);
+    }
+    crate::ui::cross_fade(move || store.pane.set(Pane::Details));
+}
+
+/// From the channel's header: its details, or back to its conversation from them.
+pub fn toggle_details(store: Store, id: Id) {
+    if store.pane.get_untracked() == Pane::Details && store.current.get_untracked() == Some(id) {
+        crate::ui::cross_fade(move || store.pane.set(Pane::Chat));
+    } else {
+        open_details(store, id);
+    }
+}
+
+/// A channel's details and settings, in the stage (`Pane::Details`): what its leads and the heads change, and what
+/// anyone in it sees (its people, its files, its versioning).
+/// Its display name, picture or icon and topic, who leads it, its folder, its people, and for a head its place among the
+/// channels: its leads and the heads change them; the others see them.
+pub(crate) fn channel_settings(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { (tr("This channel is gone.")) } };
     };
@@ -407,7 +441,6 @@ fn channel_settings(store: Store, id: Id) -> View {
     });
     let i_am_head = untrack(|| store.role_of(me, None) == Some(Role::Head));
     let creator = channel.created_by;
-    let slug = channel.name.clone();
 
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
@@ -419,6 +452,7 @@ fn channel_settings(store: Store, id: Id) -> View {
             display_name: Some(name.get_clone()),
             topic: Some(topic.get_clone()),
             icon: icon_changed().then(|| chosen_icon.get_clone().unwrap_or_default()),
+            versioning: None,
         };
         spawn_local(async move {
             match api::patch::<Channel>(&format!("/api/channels/{id}"), &form).await {
@@ -465,15 +499,24 @@ fn channel_settings(store: Store, id: Id) -> View {
     });
     // Its picture, unless an icon was just chosen to take its place.
     let shown_face = move || match picture.get().filter(|_| !icon_changed()) {
-        Some(version) => channel_face(id, Some(version), None, "h-11 w-11", "h-5 w-5"),
-        None => channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
+        Some(version) => channel_face(id, Some(version), None, "h-24 w-24", "h-10 w-10"),
+        None => channel_badge(chosen_icon.get_clone(), "h-24 w-24", "h-10 w-10"),
     };
-    let fixed_name = with_code(tr("Its fixed name, which never changes, is {slug}."), &[("slug", format!("#{slug}"))]);
-    let under_name = view! {
-        p(class="hint") { (fixed_name) }
-        (if may_manage { picture_buttons(store, id, has_picture) } else { view! {} })
+    // Its leads and the heads change its picture (the picture is the button) and choose its icon (shown while it has
+    // no picture, and chosen from beside the picture's Remove); the others see them.
+    let face_view = if may_manage {
+        view! {
+            div(class="flex flex-none flex-col items-center") {
+                (channel_picture(store, id, has_picture, view! { (shown_face) }))
+                button(r#type="button", class="btn btn-small", on:click=move |_| picking.set(!picking.get())) {
+                    (icon("palette", "h-4 w-4")) (tr("Icon"))
+                }
+            }
+        }
+    } else {
+        view! { div(class="flex-none") { (shown_face) } }
     };
-    let identity = identity_fields(name, topic, chosen_icon, picking, !may_manage, shown_face, under_name);
+    let identity = identity_fields(name, topic, chosen_icon, picking, !may_manage, face_view);
 
     view! {
         div(class="space-y-2") {
@@ -482,13 +525,13 @@ fn channel_settings(store: Store, id: Id) -> View {
             })
             form(class="space-y-2", on:submit=save) {
                 (identity)
-                (if changed() {
+                (if may_manage {
                     view! {
-                        div(class="flex justify-end gap-1") {
-                            button(r#type="button", class="btn", on:click=move |_| {
+                        div(class="form-foot") {
+                            button(r#type="button", class="btn", disabled=move || !changed(), on:click=move |_| {
                                 if let Some((n, t, i)) = saved.get_clone() { name.set(n); topic.set(t); chosen_icon.set(i); }
                             }) { (tr("Undo")) }
-                            button(r#type="submit", class="btn btn-primary", disabled=move || name.with(|n| channel_display_name(n).is_err())) { (tr("Save")) }
+                            button(r#type="submit", class="btn btn-primary", disabled=move || !changed() || name.with(|n| channel_display_name(n).is_err())) { (tr("Save")) }
                         }
                     }
                 } else {
@@ -502,8 +545,29 @@ fn channel_settings(store: Store, id: Id) -> View {
                     p(class="text-sm font-medium") { (tr("Files")) }
                     p(class="text-xs text-muted") { (tr("Notes, canvases, pages, PDFs and code, kept in this channel's repository.")) }
                 }
-                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { (tr("Open")) }
+                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.pane.set(Pane::Folder))) { (tr("Open")) }
             }
+            (crate::instructions::channel_section(store, id, false))
+            (if may_manage {
+                versioning_field(
+                    move || store.channel(id).map(|c| c.versioning),
+                    move |v| {
+                        let form = EditChannel { versioning: Some(v), ..EditChannel::default() };
+                        spawn_local(async move {
+                            match api::patch::<Channel>(&format!("/api/channels/{id}"), &form).await {
+                                Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
+                                Err(e) => store.fail(e),
+                            }
+                        });
+                    },
+                )
+            } else {
+                let said = match untrack(|| store.channel(id).map(|c| c.versioning)).unwrap_or_default() {
+                    Versioning::Phased => tr("Its repository follows Phased Versioning."),
+                    Versioning::Semantic => tr("Its repository follows Semantic Versioning."),
+                };
+                view! { p(class="hint") { (said) } }
+            })
             (crate::data_folder::settings_row(store, id))
             (crate::memory::channel_section(store, id))
             (crate::mirror::settings_row(store, id))
@@ -618,12 +682,7 @@ pub fn Dialogs() -> View {
                 Dialog::RailNewChannel => dialog(close, tr("New channel"), false, crate::rail::new_channel_preview()),
                 Dialog::RailEdit => dialog(close, tr("Edit the sidebar"), false, crate::rail::edit_preview(store, close)),
                 Dialog::NewDirect => dialog(close, tr("New conversation"), false, crate::parties::new_conversation(store)),
-                Dialog::Channel(id) => {
-                    let manages = store.may_in(Act::EditChannel, id);
-                    dialog(close, if manages { tr("Channel settings") } else { tr("Channel") }, false, channel_settings(store, id))
-                }
                 Dialog::EntryIcon(id) => dialog(close, tr("Icon"), false, crate::notes::entry_icon(store, id)),
-                Dialog::Profile(id) => dialog(close, tr("Profile"), true, crate::profile::party_profile(store, id)),
                 Dialog::History(id) => {
                     dialog(close, tr("Edit history"), false, crate::message_history::versions_view(store, id))
                 }

@@ -105,6 +105,16 @@ impl Harness for ClaudeCode {
 
     fn launch(&self, spec: &SessionSpec<'_>) -> Result<Launch, String> {
         let mut launch = self.container(spec.view, spec.desk.is_some(), spec.tools.is_some());
+        // What the agent is told goes in a file, never on the command line: Linux refuses to start a program one of
+        // whose arguments passes 128 KiB, and the manual alone comes near it. Written whole, then named, so that a
+        // session still running keeps the one it read.
+        std::fs::create_dir_all(spec.folder).map_err(|e| format!("{} could not be made ({e})", spec.folder.display()))?;
+        let told = spec.folder.join(SYSTEM_FILE);
+        let partial = spec.folder.join(format!("{SYSTEM_FILE}.part"));
+        std::fs::write(&partial, spec.system)
+            .and_then(|()| std::fs::rename(&partial, &told))
+            .map_err(|e| format!("{} could not be written ({e})", told.display()))?;
+        launch.mounts.push(crate::work::view::Bind { host: told, container: SYSTEM_SHOWN.into(), rw: false });
         launch.args = arguments(spec);
         Ok(launch)
     }
@@ -113,6 +123,11 @@ impl Harness for ClaudeCode {
         Box::new(Stream { resident })
     }
 }
+
+/// The file in the place's folder that holds what the agent is told (its system prompt, after Claude Code's own), and
+/// where its container shows it, read only.
+pub const SYSTEM_FILE: &str = "system-prompt.md";
+pub const SYSTEM_SHOWN: &str = "/run/polybius/system-prompt.md";
 
 /// Claude Code's program, resolved (it is bound by its real folder in a container).
 pub fn program(bin: &str) -> Result<PathBuf, String> {
@@ -136,7 +151,7 @@ fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
     add(&["--permission-mode", mode(spec.permissions)]);
     args.extend(approval_arguments(spec.desk));
     args.extend(mcp_arguments(spec.desk, spec.tools));
-    args.extend(["--strict-mcp-config", "--append-system-prompt", spec.system].map(str::to_owned));
+    args.extend(["--strict-mcp-config", "--append-system-prompt-file", SYSTEM_SHOWN].map(str::to_owned));
     if let Some(model) = spec.model {
         args.extend(["--model".to_owned(), model.to_owned()]);
     }

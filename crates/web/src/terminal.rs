@@ -680,6 +680,10 @@ impl Terminals {
             send_size(id, read("cols") as u32, read("rows") as u32);
         });
         terminal.on_data(typed.as_ref().unchecked_ref());
+        // (Polybius's keyboard on a phone sends its keys through this: `keyboard.js`.)
+        if let Ok(Some(field)) = host.query_selector("textarea") {
+            let _ = js_sys::Reflect::set(&field, &JsValue::from_str("polybiusType"), typed.as_ref());
+        }
         terminal.on_binary(binary.as_ref().unchecked_ref());
         terminal.on_resize(resized.as_ref().unchecked_ref());
         LIVE.with_borrow_mut(|live| {
@@ -999,6 +1003,27 @@ pub fn listen_for_code_buttons(store: Store, terminals: Terminals) {
         else {
             return;
         };
+        // (A quote's Copy copies its text as it reads, line breaks included.)
+        if let Some(quote) = button.closest(".quote-block").ok().flatten() {
+            e.stop_propagation();
+            e.prevent_default();
+            let text = quote
+                .query_selector("blockquote")
+                .ok()
+                .flatten()
+                .and_then(|q| q.dyn_into::<web_sys::HtmlElement>().ok())
+                .map(|q| q.inner_text())
+                .unwrap_or_default();
+            let shown = button.clone();
+            crate::code::copy_then(text.trim().to_owned(), move |copied| {
+                if copied {
+                    show_copied(shown);
+                } else {
+                    store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
+                }
+            });
+            return;
+        }
         let Some(block) = button.closest(".code-block").ok().flatten() else { return };
         e.stop_propagation();
         e.prevent_default();

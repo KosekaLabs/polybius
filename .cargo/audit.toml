@@ -1,0 +1,9 @@
+# What `cargo audit` checks the dependencies against (the RustSec advisories), with the advisories accepted on purpose,
+# each with its reason. Review them when the dependency that brings them changes.
+
+[advisories]
+ignore = [
+    # paste is unmaintained, not vulnerable; it comes in through Sycamore (sycamore-core, sycamore-reactive) and goes
+    # away when Sycamore drops it.
+    "RUSTSEC-2024-0436",
+]

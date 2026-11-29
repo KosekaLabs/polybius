@@ -260,6 +260,7 @@ mod tests {
             built: None,
             tip: Some("abcdef0123".into()),
             state: PreviewState::Idle,
+            link: None,
         };
         assert_eq!(state_in_words(&preview, |_| "today".to_owned()), "Not built yet.");
         preview.built = Some(built);

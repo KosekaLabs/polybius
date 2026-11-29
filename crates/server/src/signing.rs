@@ -16,7 +16,8 @@
 //! `agents_commit:<id>` in the settings table): the name and address on their commits (by default their name and the
 //! address Polybius gives them, GitHub's own if they linked their GitHub account, see `Identity::of`), whether their
 //! commits are signed (on), and whether the agents commit in their name (on; off, an agent's work for them is
-//! committed in the agent's own name, signed with its key, and says who asked).
+//! committed in the agent's own name, signed with its key, and says who asked). Beside them, `agents_write:<id>`:
+//! whether the agents may write messages in their name when they ask (on; see `chat::post_via`).
 //!
 //! Polybius never signs or rewrites a history: there is no command, setting or right for it, and none must be added.
 //! Only the commits coming in from an agent's work are signed, once, as they come in. The one other place a key of
@@ -56,6 +57,19 @@ fn sign_key(user: Id) -> String {
 /// The setting saying the agents do not commit in a person's name (`off`; absent: they do).
 fn agents_key(user: Id) -> String {
     format!("agents_commit:{user}")
+}
+
+/// The setting saying the agents do not write messages in a person's name (`off`; absent: they may, when asked).
+fn writes_key(user: Id) -> String {
+    format!("agents_write:{user}")
+}
+
+/// Whether the agents may write messages in `user`'s name when they ask (never in an agent's).
+pub async fn agents_write(state: &AppState, user: &User) -> bool {
+    if user.is_agent {
+        return false;
+    }
+    crate::db::setting(&state.accounts, &writes_key(user.id)).await.ok().flatten().is_none_or(|v| v != "off")
 }
 
 /// How the commits made for someone are made.
@@ -335,6 +349,7 @@ async fn settings_of(state: &AppState, me: &User) -> CommitSettings {
         suggested_email: derived.address,
         sign: choices.sign,
         agents_commit: choices.agents_commit,
+        agents_write: agents_write(state, me).await,
         public_key: public_key(&state.layout, me.id),
         retired_keys: retired(&state.layout, me.id),
         key_problem: key_problem.map(|_| "The server could not make a signing key (is ssh-keygen installed?).".to_owned()),
@@ -358,6 +373,9 @@ async fn keep(state: &AppState, me: &User, form: &EditCommits) -> ApiResult<()> 
     }
     if let Some(on) = form.agents_commit {
         crate::db::set_setting(db, &agents_key(me.id), (!on).then_some("off")).await?;
+    }
+    if let Some(on) = form.agents_write {
+        crate::db::set_setting(db, &writes_key(me.id), (!on).then_some("off")).await?;
     }
     Ok(())
 }
@@ -414,6 +432,7 @@ pub async fn signed_up(state: &AppState, user: &User, form: &SignUp) {
         email: Some(form.commit_email.clone()),
         sign: Some(form.sign_commits),
         agents_commit: Some(form.agents_commit),
+        agents_write: None,
     };
     if let Err(e) = keep(state, user, &choices).await {
         tracing::warn!("Could not keep how @{}'s commits are made: {e}", user.username);
@@ -425,9 +444,16 @@ pub async fn signed_up(state: &AppState, user: &User, form: &SignUp) {
     }
 }
 
-/// Checks a sign-up's choices about commits before the account is made, so a bad name or address is refused first.
+/// Checks a sign-up's choices about commits before the account is made, so a missing or bad name or address is
+/// refused first: every account says the name and the address its commits carry (the address need not receive mail).
 pub fn check_sign_up(form: &SignUp) -> ApiResult<()> {
     let bad = |problem: &'static str| ApiError::BadRequest(problem.into());
+    if form.commit_name.trim().is_empty() {
+        return Err(bad("Give the name your commits will carry."));
+    }
+    if form.commit_email.trim().is_empty() {
+        return Err(bad("Give the address your commits will carry (it need not receive mail)."));
+    }
     polybius_protocol::clean_commit_name(&form.commit_name).map_err(bad)?;
     polybius_protocol::clean_commit_email(&form.commit_email).map_err(bad)?;
     Ok(())
@@ -495,13 +521,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_server_admin_sets_the_name_and_address_on_someones_commits() {
         let (state, data, _) = crate::agent_tools::tests::workspace("commit-identities").await;
-        let said = set_identity(&state, "@Bo", "Bo Brown", "bo@koseka.example").await.unwrap();
-        assert_eq!(said, "@bo's commits carry Bo Brown <bo@koseka.example> from now on.");
+        let said = set_identity(&state, "@Bo", "Bo Brown", "bo@example.com").await.unwrap();
+        assert_eq!(said, "@bo's commits carry Bo Brown <bo@example.com> from now on.");
         let listed = identities(&state).await.unwrap();
-        assert!(listed.contains("@bo: Bo Brown <bo@koseka.example>"), "{listed}");
+        assert!(listed.contains("@bo: Bo Brown <bo@example.com>"), "{listed}");
         assert!(!listed.contains("@claude"), "{listed}");
         assert!(set_identity(&state, "bo", "Bo", "not an address").await.is_err());
-        assert!(set_identity(&state, "claude", "Claude", "claude@koseka.example").await.is_err());
+        assert!(set_identity(&state, "claude", "Claude", "claude@example.com").await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

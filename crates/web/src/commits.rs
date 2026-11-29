@@ -1,6 +1,7 @@
-//! The commits the agents make for one (Settings, the card under one's profile): the name and address on them, whether
-//! Polybius signs them with one's own key, whether the agents commit in one's name, and the public key to add to
-//! GitHub as a signing key (copied, and rotated). The server keeps the private half: it never leaves it.
+//! What the agents do in one's name (Settings, the card under one's profile): the commits they make for one (the name
+//! and address on them, whether Polybius signs them with one's own key, whether the agents commit in one's name, and
+//! the public key to add to GitHub as a signing key, copied and rotated), and whether they may write messages in one's
+//! name when one asks. The server keeps the private half: it never leaves it.
 
 use polybius_protocol::{CommitSettings, EditCommits};
 use sycamore::prelude::*;
@@ -120,6 +121,17 @@ pub fn commits_card(store: Store) -> View {
         });
         switched(EditCommits { agents_commit: Some(on), ..EditCommits::default() });
     };
+    let set_writes = move |on: bool| {
+        if settings.with_untracked(|s| s.as_ref().is_none_or(|s| s.agents_write == on)) {
+            return;
+        }
+        settings.update(|s| {
+            if let Some(s) = s {
+                s.agents_write = on;
+            }
+        });
+        switched(EditCommits { agents_write: Some(on), ..EditCommits::default() });
+    };
     let rotate = move |_| {
         busy.set(true);
         spawn_local(async move {
@@ -159,42 +171,53 @@ pub fn commits_card(store: Store) -> View {
             Some(key) => view! {
                 div(class="space-y-1/2") {
                     span(class="label") { (tr("Your public signing key")) }
-                    input(
-                        class="field font-mono text-xs",
-                        readonly=true,
-                        aria-label=tr("Your public signing key"),
-                        value=key,
-                        on:focus=|e: web_sys::FocusEvent| {
-                            if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
-                                input.select();
+                    // The key in its field, Copy inside it as on a code block; a new key to its left, GitHub to its right.
+                    div(class="flex items-center gap-1") {
+                        button(
+                            r#type="button",
+                            class="btn btn-glass btn-icon shrink-0",
+                            aria-label=tr("Make a new key"),
+                            title=tr("Make a new key"),
+                            aria-pressed=move || confirming.get().to_string(),
+                            on:click=move |_| confirming.set(!confirming.get_untracked()),
+                        ) {
+                            (icon("refresh", "h-[18px] w-[18px]"))
+                        }
+                        div(class="key-field") {
+                            input(
+                                class="field font-mono text-xs",
+                                readonly=true,
+                                aria-label=tr("Your public signing key"),
+                                value=key,
+                                on:focus=|e: web_sys::FocusEvent| {
+                                    if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                                        input.select();
+                                    }
+                                },
+                            )
+                            button(r#type="button", class="code-action", aria-label=tr("Copy"), title=tr("Copy"), on:click=copy_key) {
+                                (icon("copy", ""))
                             }
-                        },
-                    )
+                        }
+                        a(class="btn btn-glass shrink-0", href=GITHUB_NEW_KEY, target="_blank", rel="noopener noreferrer") {
+                            (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (tr("Open GitHub"))
+                        }
+                    }
                     p(class="hint") {
                         (tr("Add it to your GitHub account: Settings, SSH and GPG keys, New SSH key, with Signing key as its type."))
                     }
-                    div(class="flex flex-wrap gap-1") {
-                        button(r#type="button", class="btn btn-glass", on:click=copy_key) {
-                            (icon("copy", "h-[18px] w-[18px]")) (tr("Copy"))
-                        }
-                        a(class="btn btn-glass", href=GITHUB_NEW_KEY, target="_blank", rel="noopener noreferrer") {
-                            (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (tr("Open GitHub"))
-                        }
-                        (if confirming.get() {
-                            view! {
+                    (if confirming.get() {
+                        view! {
+                            div(class="flex flex-wrap gap-1") {
                                 button(r#type="button", class="btn btn-danger", disabled=move || busy.get(), on:click=rotate) {
                                     (if busy.get() { tr("Making it…") } else { tr("Make a new key") })
                                 }
                                 button(r#type="button", class="btn", on:click=move |_| confirming.set(false)) { (tr("Cancel")) }
                             }
-                        } else {
-                            view! {
-                                button(r#type="button", class="btn btn-glass", on:click=move |_| confirming.set(true)) {
-                                    (icon("refresh", "h-[18px] w-[18px]")) (tr("Rotate"))
-                                }
-                            }
-                        })
-                    }
+                        }
+                    } else {
+                        view! {}
+                    })
                     (if confirming.get() {
                         view! { p(class="hint") { (tr("This key stops signing for good, and GitHub needs the new one. What it signed stays verified.")) } }
                     } else {
@@ -250,15 +273,9 @@ pub fn commits_card(store: Store) -> View {
                                 (tr("GitHub shows a signed commit as Verified only if this address is one of your GitHub account's. Empty, it goes back to the one suggested."))
                             }
                         }
-                        (if changed() {
-                            view! {
-                                div(class="flex justify-end") {
-                                    button(r#type="submit", class="btn btn-primary") { (tr("Save")) }
-                                }
-                            }
-                        } else {
-                            view! {}
-                        })
+                        div(class="form-foot") {
+                            button(r#type="submit", class="btn btn-primary", disabled=move || !changed()) { (tr("Save")) }
+                        }
                     }
                 }
             }
@@ -281,9 +298,18 @@ pub fn commits_card(store: Store) -> View {
                 (tr("Off, an agent commits in its own name for you, signed with its own key, and says you asked."))
             }
         }
+        div(class="space-y-1/2") {
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { (tr("Let agents write messages for me")) }
+                (crate::ui::switch(move || settings.with(|s| s.as_ref().is_some_and(|s| s.agents_write)), set_writes, tr("Let agents write messages for me")))
+            }
+            p(class="hint") {
+                (tr("When you ask an agent to write to someone for you, in a channel or a direct conversation, the message goes in your name, marked as written by that agent. Off, an agent writes only as itself."))
+            }
+        }
         (key_part)
     };
-    card(tr("Commits"), tr("How the commits the agents make for you are made."), content)
+    card(tr("In your name"), tr("What the agents do in your name: the commits they make for you, and the messages they write for you."), content)
 }
 
 #[cfg(test)]

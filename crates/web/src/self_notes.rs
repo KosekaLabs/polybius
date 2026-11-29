@@ -414,7 +414,7 @@ fn grid(
         div(
             r#ref=scroller,
             class="notes-under absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space));",
+            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) - var(--space));",
             on:scroll=move |_| more(),
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
@@ -457,7 +457,7 @@ fn grid(
         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
         // (The strip of folders stands over a blur of its own, so the notes passing behind it fall back.)
         div(class="shelf-band", aria-hidden="true") { span {} span {} span {} }
-        div(class="notes-foot notes-shelf", data-size-var="--composer-height") {
+        div(class="notes-foot notes-shelf", data-size-var="--composer-height", data-size-var-on=".main-area") {
             button(
                 r#type="button",
                 class="btn btn-icon btn-glass notes-new",
@@ -537,7 +537,7 @@ fn card(
             div(class="note-tile", aria-hidden="true") {
                 div(class="note-body") {
                     div(class="note-fade") { (voices) (files) (words) }
-                    div(class="note-fog") { span {} span {} span {} span {} }
+                    div(class="note-fog", data-blur="to bottom", aria-hidden="true")
                 }
                 (if copied.get() == Some(id) {
                     view! { span(class="note-copied") { (icon("check-circle", "h-5 w-5")) } }

@@ -12,13 +12,16 @@ use polybius_protocol::{Id, User};
 
 use crate::{AppState, backups, error::ApiError, layout::Layout};
 
-const HELP: &str = "\
+pub(crate) const HELP: &str = "\
 Polybius: a team's conversations, notes and files, on one server.
 
 Usage: polybius [--data DIR] [COMMAND]
 
 Commands:
   serve                        Runs the server (what `polybius` alone does).
+  link                         Puts the command line where every PATH finds it, sudo's too: /usr/local/bin/polybius,
+                               a link to the installed binary that follows its updates (as root, once:
+                               `sudo ~/.polybius/bin/polybius link`).
   invite                       Prints a link that makes one account (valid a week), or brings someone who has one
                                into the workspace.
   admin                        Lists the admins: those with access to the server from the web app (its terminal,
@@ -27,9 +30,9 @@ Commands:
                                from the web app.
   admin revoke USERNAME        Takes that back (never from the last admin), as root too.
   workspaces                   Lists the server's workspaces: each one's short name, name, heads and people.
-  workspace create SLUG NAME   Makes a workspace: SLUG is its short name in addresses (2 to 32 lowercase letters,
-                               digits and hyphens), NAME the name people see. The first person invited into it
-                               (`polybius invite --workspace SLUG`) is its head.
+  workspace create NAME        Makes a workspace called NAME; its short name in addresses follows its name (and
+                               follows it as it is renamed). The first person invited into it
+                               (`polybius invite --workspace SLUG`, its short name as it says) is its head.
   workspace                    Lists the workspace's heads, who run it. There is always one at least.
   workspace head USERNAME      Makes a person a head of the workspace (someone with an account in another
                                workspace joins it so).
@@ -50,6 +53,9 @@ Commands:
   backups                      Lists the backups, and where they go.
   backups folder DIR|none      Sets where backups go (none: no backups).
   backups keep N               Sets how many backups are kept.
+  archive                      Says where the archive is: the folder files and folders taken out of the channels'
+                               repositories are kept in.
+  archive folder DIR|none      Sets where the archive is, a folder of Polybius's own (none: no archive).
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
                                set aside in the workspace's folder first.
   transcription                Says whether voice messages are transcribed (Whisper large v3 turbo, on a graphics
@@ -63,10 +69,6 @@ Commands:
                                hold, and the last clean.
   builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's
                                limit, goes in whole pieces (--dry-run: only says what would go).
-  conduct                      Shows the agents' conduct: the rules every agent gets first, before its workspace's
-                               own instructions (Polybius's default, the admins' own text, or none).
-  conduct edit FILE            Gives the agents the conduct written in FILE instead of the default.
-  conduct reset                Gives them Polybius's default again (the text given before is forgotten).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
   mirror                       Lists the channels whose code is published (to a public repository, without the
@@ -81,9 +83,12 @@ Commands:
                                publication to a repository needs --confirm with the number of commits it pushes, as
                                the dry run says.
   mirror base [ADDRESS|none]   Says the workspace's base, or sets it: where its channels' repositories are on a git
-                               host (git@example.com:acme/). A channel with no address of its own is published to
-                               the base followed by its name and .git. Changing it turns off every channel published
-                               under it, until each is turned on again and its first publication there confirmed.
+                               host (git@example.com:acme/). Every channel is then published to the base followed by
+                               its repository's name and .git (none: each has its whole address again). A channel
+                               turned on whose repository changes with it is turned off, until it is turned on again
+                               and its first publication there confirmed.
+  mirror repository CHANNEL NAME
+                               Names the channel's repository under the workspace's base (turned off if it changes).
   mirror host-key [LINE|none]  Says the host key the channels under the base trust, or sets it (a line of
                                known_hosts, for a host other than GitHub).
   mirror key [new]             Prints the workspace's key's public half, made first if it has none (new: made anew),
@@ -131,6 +136,9 @@ Commands:
   update source URL|default    Sets the git source Polybius updates from: an address (https, ssh) or a folder on
                                the server (default: the project's own repository).
   update follow NAME|default   Sets what is followed there: a version branch (v1), dev, or a tag (v1-alameda.0).
+  update auto on|off           Whether Polybius installs an update by itself once a check finds it (off by default);
+                               its restart waits for the calls under way to end, and for the agents.
+  update every MINUTES|default How often Polybius checks its source (default: every 360 minutes; 5 at least).
   update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (an admin always may;
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
@@ -138,12 +146,15 @@ Commands:
   layout                       Says where the workspace's data and the program are kept.
   self-test                    Runs the agents' self-test: an agent's life through the code that runs it, with a
                                stand-in for its harness (no model). Every update runs it on the new version first.
+  rehearse-migration           Starts this version on a copy of the installation's databases, never on the data
+                               itself: it migrates and reads each through, then the copies go. Every update runs
+                               it on the new version first.
   help                         Shows this.
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
 the commands go through it. A server with several workspaces is told which one a workspace's command is for with
---workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror); with one, it is that
-one.
+--workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, mirror); with one, it
+is that one.
 ";
 
 /// What a command answers: whether it worked, and what to say.
@@ -204,6 +215,8 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     match words.first().map(String::as_str) {
         None | Some("serve") => crate::serve(layout).await,
         Some("restore") => restore(&layout, &words[1..]).await,
+        Some("rehearse-migration") => crate::migration_rehearsal::run(layout.data(), &words[1..]).await,
+        Some("link") => link(&words[1..]),
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
             // (Which workspace, said apart from the command's own words while they are read here, then passed on.)
@@ -239,8 +252,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
-            let takes_path = matches!(words.first().map(String::as_str), Some("import" | "export"))
-                || (words.first().is_some_and(|w| w == "conduct") && words.get(1).is_some_and(|w| w == "edit"));
+            let takes_path = matches!(words.first().map(String::as_str), Some("import" | "export"));
             if takes_path && let Some(path) = words.get_mut(2) {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
@@ -269,8 +281,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 bail!("Making an admin, or unmaking one, takes root on the server: sudo polybius admin {verb} USERNAME");
             }
             if !root && words.first().is_some_and(|w| w == "commits") && words.len() > 1 {
-                bail!("Setting the name and address on someone's commits takes root on the server: sudo polybius commits \
-                       USERNAME NAME ADDRESS");
+                bail!(
+                    "Setting the name and address on someone's commits takes root on the server: sudo polybius commits \
+                       USERNAME NAME ADDRESS"
+                );
             }
             let asked = if root {
                 let stream = tokio::net::UnixStream::connect(layout.command_socket()).await.ok();
@@ -353,6 +367,11 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
     crate::workspaces::open_others(&state.install, &state.layout).await;
+    // (As the server does as it starts: the agents' conduct, once kept apart, is at the head of each workspace's
+    // instructions.)
+    crate::conduct::into_instructions(&state.install)
+        .await
+        .context("Could not move the agents' conduct into the workspaces' instructions.")?;
     Ok(match execute_as(&state, words, false, root).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
@@ -602,12 +621,13 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             }
             Ok(lines.join("\n"))
         }
-        ("workspace", ["create", slug, name @ ..]) if !name.is_empty() => {
+        ("workspace", ["create", name @ ..]) if !name.is_empty() => {
             let name = name.join(" ");
-            let made = crate::workspaces::create(&state.install, None, slug, &name).await.map_err(said)?;
+            let made = crate::workspaces::create(&state.install, None, &name).await.map_err(said)?;
             Ok(format!(
                 "Made the workspace {} ({name}). Invite its first person, its head, with `polybius invite --workspace {}`.",
-                made.workspace.slug, made.workspace.slug
+                made.workspace.slug(),
+                made.workspace.slug()
             ))
         }
         ("admin", []) => {
@@ -675,6 +695,10 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let count = count.parse::<u64>().map_err(|_| format!("{count} is not a number of commits."))?;
             let (id, _) = channel_for(state, None, channel).await?;
             crate::mirror::publish_words(state, id, Some(count)).await
+        }
+        ("mirror", ["repository", channel, name]) => {
+            let (id, _) = channel_for(state, None, channel).await?;
+            crate::mirror::repository_words(state, id, name).await
         }
         ("mirror", ["base"]) => crate::mirror::base_words(state, None).await,
         ("mirror", ["base", address]) => crate::mirror::base_words(state, Some(address)).await,
@@ -810,12 +834,24 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 None => Ok("No more backups.".into()),
             }
         }
+        ("archive", []) => match crate::archiving::folder(state).await.map_err(said)? {
+            Some(folder) => Ok(format!("The archive is in {}.", folder.display())),
+            None => Ok("There is no archive yet: choose its folder with `polybius archive folder DIR`.".into()),
+        },
+        ("archive", ["folder", dir]) => {
+            let dir = if dir.eq_ignore_ascii_case("none") { "" } else { dir };
+            let now = crate::archiving::set(state, dir).await.map_err(said)?;
+            crate::space::updated(state).await.map_err(said)?;
+            match now {
+                Some(folder) => Ok(format!("The archive is in {} from now on.", folder.display())),
+                None => Ok("No more archive: nothing can be archived until a folder is chosen.".into()),
+            }
+        }
         ("backups", ["keep", count]) => {
             let count: i64 = count.parse().map_err(|_| "Keep a number of backups (1 to 365).")?;
             backups::set(state, None, Some(count)).await.map_err(said)?;
             Ok(format!("The last {count} backups are kept."))
         }
-        ("conduct", rest) => crate::conduct::command(state, rest).await,
         ("layout", []) => Ok(crate::layout::described(&state.layout)),
         ("transcription", rest) => crate::transcribe::command(state, rest).await,
         ("builds", []) => crate::builds::described(state).await.map_err(said),
@@ -869,6 +905,25 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             crate::updates::choose(state, None, &form).await.map_err(said)?;
             let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!("Polybius follows {follows}{}.", if name.is_empty() { ", the default" } else { "" }))
+        }
+        ("update", ["auto", on @ ("on" | "off")]) => {
+            let on = *on == "on";
+            crate::updates::set_automatic(state, on).await.map_err(said)?;
+            Ok(if on {
+                "Polybius installs its updates by itself now, once a check finds one: its restart waits for the calls \
+                 under way to end, and for the agents."
+                    .into()
+            } else {
+                "Polybius no longer installs its updates by itself: `polybius update apply` does.".into()
+            })
+        }
+        ("update", ["every", minutes]) => {
+            let minutes = match *minutes {
+                "default" => None,
+                given => Some(given.parse::<u32>().map_err(|_| "How often is a number of minutes (5 at least), or default.")?),
+            };
+            crate::updates::set_every(state, minutes).await.map_err(said)?;
+            Ok(format!("Polybius checks its source every {} minutes.", crate::updates::every(state).await))
         }
         ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
@@ -1168,6 +1223,45 @@ async fn agent_sign_in(layout: &Layout, words: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Where the command line is linked for everyone, sudo included (its `secure_path` holds `/usr/local/bin`).
+const LINKED: &str = "/usr/local/bin/polybius";
+
+/// `polybius link`, as root: makes `LINKED` a link to the installed binary (`~/.polybius/bin/polybius`), which every
+/// update replaces in place, so `polybius` and `sudo polybius` both run the binary installed now. A link there already
+/// is replaced; anything else there is someone else's, and left.
+fn link(rest: &[String]) -> Result<()> {
+    if !rest.is_empty() {
+        bail!("`polybius link` takes nothing more.");
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("Linking the command line takes root on the server: sudo ~/.polybius/bin/polybius link");
+    }
+    let Some(home) = crate::layout::program::home_given() else {
+        bail!("This binary is not an installed Polybius's (in ~/.polybius/bin): there is nothing to link.");
+    };
+    let binary = home.join("bin").join("polybius");
+    linked_at(&binary, Path::new(LINKED))?;
+    println!("{LINKED} runs {} now, for everyone and with sudo.", binary.display());
+    Ok(())
+}
+
+/// Makes `at` a link to `binary` (replacing a link, never anything else), in one step.
+fn linked_at(binary: &Path, at: &Path) -> Result<()> {
+    if let Ok(found) = std::fs::symlink_metadata(at)
+        && !found.file_type().is_symlink()
+    {
+        bail!("{} is there already and is not a link: it is someone else's, so it is left.", at.display());
+    }
+    let folder = at.parent().context("The link has no folder.")?;
+    std::fs::create_dir_all(folder).context(format!("Could not make {}.", folder.display()))?;
+    let part = folder.join(".polybius.link");
+    let _ = std::fs::remove_file(&part);
+    std::os::unix::fs::symlink(binary, &part).context(format!("Could not link {}.", at.display()))?;
+    std::fs::rename(&part, at).context(format!("Could not link {}.", at.display()))?;
+    Ok(())
+}
+
 /// Puts a backup back (`polybius restore NAME|PATH`): by its name in the backups' folder, or its path. The server must
 /// be stopped: the workspace's lock says so.
 async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
@@ -1192,7 +1286,7 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
         }
         let folder = chosen.or_else(|| {
             let given = std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty())?;
-            Some(backups::within(Path::new(given.trim())))
+            Some(PathBuf::from(given.trim()))
         });
         let Some(folder) = folder else { bail!("Where the backups are is not known: give the backup's path.") };
         folder.join(given)
@@ -1234,6 +1328,14 @@ mod tests {
         assert_eq!(run(&["update", "source", &missing]).await.unwrap(), format!("Polybius updates from {missing}."));
         assert_eq!(run(&["update", "follow", "dev"]).await.unwrap(), "Polybius follows dev.");
         assert!(run(&["update", "follow", "../x"]).await.unwrap_err().starts_with("../x is neither"));
+        assert!(run(&["update", "auto", "on"]).await.unwrap().starts_with("Polybius installs its updates by itself now"));
+        assert!(run(&["update"]).await.unwrap().contains("It installs its updates by itself"));
+        assert!(run(&["update", "auto", "off"]).await.unwrap().starts_with("Polybius no longer installs"));
+        assert!(run(&["update", "auto", "maybe"]).await.is_err());
+        assert_eq!(run(&["update", "every", "15"]).await.unwrap(), "Polybius checks its source every 15 minutes.");
+        assert_eq!(run(&["update", "every", "1"]).await.unwrap(), "Polybius checks its source every 5 minutes.");
+        assert!(run(&["update", "every", "soon"]).await.is_err());
+        assert_eq!(run(&["update", "every", "default"]).await.unwrap(), "Polybius checks its source every 360 minutes.");
         assert_eq!(run(&["update", "follow", "default"]).await.unwrap(), "Polybius follows v1, the default.");
         // Who may update.
         assert_eq!(run(&["update", "allow", "bo"]).await.unwrap(), "Bo (@bo) may update Polybius now.");
@@ -1309,6 +1411,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[test]
+    fn the_command_line_is_linked_and_never_over_someone_else_s_file() {
+        let folder = std::env::temp_dir().join(format!("polybius-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (one, two) = (folder.join("one"), folder.join("two"));
+        let at = folder.join("bin/polybius");
+        linked_at(&one, &at).unwrap();
+        assert_eq!(std::fs::read_link(&at).unwrap(), one);
+        // (A link of before is replaced.)
+        linked_at(&two, &at).unwrap();
+        assert_eq!(std::fs::read_link(&at).unwrap(), two);
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, "someone's").unwrap();
+        assert!(linked_at(&one, &at).is_err());
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "someone's");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[tokio::test]
     async fn a_workspace_command_says_which_workspace_on_a_server_with_several() {
         let two = crate::workspaces::tests::two("cli").await;
@@ -1334,13 +1455,13 @@ mod tests {
         // The server's own commands need none; the workspaces are listed, and one made.
         let all = run(&["workspaces"]).await.unwrap();
         assert!(all.contains("first") && all.contains("second  Second  (heads: Ada (@ada); 2 people)"), "{all}");
-        let made = run(&["workspace", "create", "ops", "Ops", "team"]).await.unwrap();
-        assert!(made.contains("--workspace ops"), "{made}");
-        assert_eq!(crate::space::space(&two.install.by_slug("ops").unwrap().db).await.unwrap().name, "Ops team");
+        let made = run(&["workspace", "create", "Ops", "team"]).await.unwrap();
+        assert!(made.contains("--workspace ops-team"), "{made}");
+        assert_eq!(crate::space::space(&two.install.by_slug("ops-team").unwrap().db).await.unwrap().name, "Ops team");
         // An invite to it makes its first person its head; Bo, who has an account, is made one there.
-        assert!(run(&["invite", "--workspace", "ops"]).await.unwrap().contains("its head"));
-        assert!(run(&["workspace", "head", "bo", "--workspace", "ops"]).await.unwrap().contains("joined the workspace"));
-        let ops = two.install.by_slug("ops").unwrap();
+        assert!(run(&["invite", "--workspace", "ops-team"]).await.unwrap().contains("its head"));
+        assert!(run(&["workspace", "head", "bo", "--workspace", "ops-team"]).await.unwrap().contains("joined the workspace"));
+        let ops = two.install.by_slug("ops-team").unwrap();
         assert_eq!(crate::access::heads(&ops.db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [two.bo.id]);
     }
 }

@@ -64,16 +64,17 @@ pub fn role_tag_in(store: Store, user_id: Id, channel: Option<Id>) -> View {
 }
 
 /// A party's picture, with a dot while they are here, person or agent: green while they are online, grey while they are
-/// idle; an agent offline but set up and ready to work, a quiet ring of green (available). None while they are offline.
+/// idle; an agent offline but set up and ready to work, a quiet ring of green (available); offline here but connected in
+/// another workspace of the server, a quiet grey ring (elsewhere). None while they are offline.
 /// The dot sits in a cut-out of the picture, so what lies behind shows around it.
 pub fn face(store: Store, user_id: Id, size: &'static str) -> View {
     let presence = create_selector(move || {
-        store.statuses.with(|all| all.get(&user_id).map(|s| (s.presence, s.ready)).unwrap_or_default())
+        store.statuses.with(|all| all.get(&user_id).map(|s| (s.presence, s.ready, s.elsewhere)).unwrap_or_default())
     });
     let picture = avatar(store, user_id, size);
     // (While a dot shows, the picture gives way around it: styles.css, `.face.present`.)
     let class = move || {
-        if presence.get() == (Presence::Offline, false) {
+        if presence.get() == (Presence::Offline, false, false) {
             "face relative inline-flex flex-none"
         } else {
             "face present relative inline-flex flex-none"
@@ -83,10 +84,11 @@ pub fn face(store: Store, user_id: Id, size: &'static str) -> View {
         span(class=class) {
             (picture)
             (match presence.get() {
-                (Presence::Online, _) => view! { span(class="presence online", aria-hidden="true") },
-                (Presence::Idle, _) => view! { span(class="presence idle", aria-hidden="true") },
-                (Presence::Offline, true) => view! { span(class="presence ready", aria-hidden="true") },
-                (Presence::Offline, false) => view! {},
+                (Presence::Online, ..) => view! { span(class="presence online", aria-hidden="true") },
+                (Presence::Idle, ..) => view! { span(class="presence idle", aria-hidden="true") },
+                (Presence::Offline, true, _) => view! { span(class="presence ready", aria-hidden="true") },
+                (Presence::Offline, false, true) => view! { span(class="presence elsewhere", aria-hidden="true") },
+                (Presence::Offline, false, false) => view! {},
             })
         }
     }
@@ -150,11 +152,15 @@ fn last_online_words(now: f64, at: i64, offset: i64) -> String {
 }
 
 /// Whether a party is here, in words: `Online`, `Idle for 12 min`, `Available` (an agent set up and ready, not at
-/// work), `Last online 3 h ago`, or `Offline` (never online yet). `offset` is the time zone's offset, in minutes behind
+/// work), `In another workspace` (connected in another workspace of the server, never what they do there), `Last
+/// online 3 h ago`, or `Offline` (never online yet). `offset` is the time zone's offset, in minutes behind
 /// UTC, for a date.
 pub fn presence_words(status: Option<&PartyStatus>, now: f64, offset: i64) -> String {
     if status.is_some_and(|s| s.presence == Presence::Offline && s.ready) {
         return tr("Available").to_owned();
+    }
+    if status.is_some_and(|s| s.presence == Presence::Offline && s.elsewhere) {
+        return tr("In another workspace").to_owned();
     }
     match status.map(|s| (s.presence, s.last_active, s.last_online)) {
         Some((Presence::Online, ..)) => tr("Online").to_owned(),
@@ -191,6 +197,7 @@ fn tool_words(tool: ToolUse) -> &'static str {
         ToolUse::Delegating => tr("Delegating…"),
         ToolUse::Planning => tr("Planning…"),
         ToolUse::Remembering => tr("Remembering…"),
+        ToolUse::Memorizing => tr("Memorizing…"),
         ToolUse::Writing => tr("Writing…"),
         ToolUse::Rolling => tr("Regrouping…"),
         ToolUse::Building => tr("Building…"),
@@ -461,6 +468,26 @@ pub fn open_direct(store: Store, user_id: Id) {
     });
 }
 
+/// Shows someone's profile (one's own, with oneself) in the stage: one's conversation with them opens (started if
+/// there is none yet) on their profile, whose button in its header brings the conversation back.
+pub fn open_profile(store: Store, user_id: Id) {
+    if let Some(id) = direct_with(store, user_id) {
+        store.open(id);
+        crate::ui::cross_fade(move || store.pane.set(crate::store::Pane::Profile));
+        return;
+    }
+    spawn_local(async move {
+        match api::post::<Channel>("/api/directs", &NewDirect { user_id }).await {
+            Ok(channel) => {
+                store.apply(Event::ChannelUpdated(channel.clone()));
+                store.open(channel.id);
+                store.pane.set(crate::store::Pane::Profile);
+            }
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
 /// Where a party's lines show: their entry in the sidebar, or the header of one's direct conversation with them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lines {
@@ -550,9 +577,9 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
     let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
     let lines = party_lines(store, user_id, now, Lines::Entry);
-    let held = crate::chat::hold_to_open(store, Dialog::Profile(user_id));
+    let held = crate::chat::hold_to_open(store, crate::chat::Held::Profile(user_id));
     view! {
-        div(class="side-entry with-profile") {
+        div(class="side-entry with-action") {
             (stop_voice)
             button(
                 r#type="button",
@@ -573,7 +600,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                 class="btn btn-icon side-action side-gear",
                 aria-label=move || trf("{name}'s profile", &[("name", &name.get_clone())]),
                 title=tr("Profile"),
-                on:click=move |_| store.dialog.set(Some(Dialog::Profile(user_id))),
+                on:click=move |_| open_profile(store, user_id),
             ) { (icon("user-circle", "h-5 w-5")) }
         }
     }
@@ -757,6 +784,9 @@ mod tests {
         // An agent set up and ready, not at work: available, not gone.
         let ready = PartyStatus { ready: true, ..offline };
         assert_eq!(presence_words(Some(&ready), now, 0), "Available");
+        let elsewhere =
+            PartyStatus { presence: Presence::Offline, elsewhere: true, last_online: Some(1), ..PartyStatus::default() };
+        assert_eq!(presence_words(Some(&elsewhere), now, 0), "In another workspace");
     }
 
     #[test]
@@ -889,6 +919,7 @@ mod tests {
             (ToolUse::Delegating, "Delegating…"),
             (ToolUse::Planning, "Planning…"),
             (ToolUse::Remembering, "Remembering…"),
+            (ToolUse::Memorizing, "Memorizing…"),
             (ToolUse::Writing, "Writing…"),
             (ToolUse::Rolling, "Regrouping…"),
             (ToolUse::Building, "Building…"),

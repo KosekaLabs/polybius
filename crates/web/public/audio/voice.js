@@ -12,7 +12,8 @@
 // object (the browser's own rate, its pitch kept).
 //
 // window.polybiusVoice = {create, prepare}: `create()` makes the player (one per page), `prepare(url)` decodes a
-// file ahead.
+// file ahead. window.polybiusVoicePause() pauses the voice message playing (an audio file starting: one sound at a
+// time).
 
 // How much decoded sound is kept ahead, in samples (about six minutes at 48 kHz): the one playing is always kept.
 const KEPT_SAMPLES = 48000 * 60 * 6
@@ -326,6 +327,8 @@ class Voice extends EventTarget {
 	}
 
 	play() {
+		// (An audio file playing pauses: one sound at a time.)
+		window.polybiusAudioFiles?.pause()
 		if (this._element) return this._element.play()
 		// (Within the press: a context wakes only then.)
 		const ctx = audioContext()
@@ -378,3 +381,8 @@ function create() {
 }
 
 window.polybiusVoice = {create, prepare}
+
+// Pauses the voice message playing, if one is (an audio file starting: one sound at a time).
+window.polybiusVoicePause = () => {
+	if (made && !made.paused) made.pause()
+}

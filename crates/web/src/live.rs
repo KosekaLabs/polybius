@@ -181,7 +181,7 @@ fn screen_words(window: &web_sys::Window) -> Option<String> {
 }
 
 /// Whether the page runs added to the home screen (its own window, without the browser's bars).
-fn on_home_screen(window: &web_sys::Window) -> bool {
+pub(crate) fn on_home_screen(window: &web_sys::Window) -> bool {
     let standalone = window.match_media("(display-mode: standalone)").ok().flatten().is_some_and(|query| query.matches());
     // (Safari on an iPhone says so its own way.)
     standalone
@@ -269,6 +269,8 @@ pub fn connect(store: Store) {
                 let _ = outgoing.send(Message::Text(viewing(store))).await;
                 // The drafts go again as they are now: the server may have missed changes, or restarted.
                 crate::drafts::resend();
+                // What it knew of calls is told again; a call it was in, it joins again.
+                crate::calls::reconnected(store);
                 let received = incoming.map(Input::Received).chain(stream::once(std::future::ready(Input::Closed)));
                 let mut inputs = stream::select(received, said.map(Input::Say));
                 while let Some(input) = inputs.next().await {

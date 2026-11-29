@@ -41,9 +41,36 @@ test("in a conversation, no send button but for a message edited; the record but
 test("the send bar shows on a touch screen, with something to send, unless Polybius's keyboard is up", () => {
 	const shown = '.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus])'
 	assert.match(rule(".pbx-sendbar"), /display:\s*none/)
-	assert.match(rule(`${shown} .pbx-sendbar`), /display:\s*flex/)
+	assert.match(rule(`${shown} .pbx-sendbar`), /display:\s*block/)
 	assert.match(rule(`${shown} .pbx-round`), /bottom:\s*calc\(var\(--pbx-inset\) \+ var\(--pbx-bar\)\)/)
-	assert.match(rule(shown), /padding-bottom:\s*var\(--pbx-bar\)/)
+})
+
+// (2026-11-24: the bar was a full-width band holding the strip, which cut the text above it at a line.)
+test("the send bar is the strip alone, see-through and blurring the text that scrolls behind it", () => {
+	const shown = '.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus])'
+	const bar = rule(`${shown} .pbx-sendbar`)
+	assert.match(bar, /width:\s*34%/)
+	assert.match(bar, /max-width:\s*140px/)
+	assert.match(bar, /height:\s*6px/)
+	assert.match(bar, /(^|\s)backdrop-filter:\s*blur\(/)
+	assert.ok(!/background/.test(bar), "nothing painted around the strip")
+	assert.match(rule(".pbx-sendbar-line"), /opacity:\s*0\.\d+/)
+	// The box keeps no room of its own for it: the text goes on to the box's bottom, and its room is inside the text.
+	assert.ok(!/padding-bottom/.test(rule(shown)), "no band under the text")
+	assert.match(rule('.pbx[data-look="bubble"] .pbx-editor'), /calc\(var\(--pbx-pad\) \+ var\(--pbx-bar, 0px\)\)/)
+	assert.match(rule('.pbx[data-look="bubble"][data-overflows] .pbx-editor'), /padding-bottom:\s*calc\(var\(--pbx-pad\) \+ var\(--pbx-bar, 0px\) \+ var\(--pbx-fade-depth, 0px\)\)/)
+})
+
+// (2026-11-24: the blurred echo past the box's edges stopped at a line instead of melting into the conversation.)
+test("the echo past the box's edges melts into the conversation, to nothing at the bands' far ends", () => {
+	const melt = rule(".pbx-band").match(/--pbx-melt:\s*([^;]+);/)
+	assert.ok(melt, "the bands fade")
+	assert.match(melt[1].trim(), /^#000 0%,/)
+	assert.match(melt[1].trim(), /transparent 100%$/)
+	assert.match(rule(".pbx-band-top"), /(^|\s)mask-image:\s*linear-gradient\(to top, var\(--pbx-melt\)\)/)
+	assert.match(rule(".pbx-band-bottom"), /(^|\s)mask-image:\s*linear-gradient\(to bottom, var\(--pbx-melt\)\)/)
+	// The echo goes on through the whole band, not cut where the box's own text ends.
+	assert.match(rule(".pbx-echo-window"), /height:\s*100%/)
 })
 
 console.log(`styles: ${checks} passed, ${failures} failed`)

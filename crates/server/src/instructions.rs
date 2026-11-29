@@ -32,6 +32,68 @@ pub fn current(layout: &Layout) -> std::io::Result<Option<String>> {
     }
 }
 
+/// `GET /api/space/instructions`: the workspace's `AGENTS.md` as it is (empty if there is none), for its heads to edit
+/// in its settings.
+pub async fn get(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    crate::auth::CurrentUser(me): crate::auth::CurrentUser,
+) -> crate::error::ApiResult<axum::Json<polybius_protocol::Instructions>> {
+    crate::access::require_role(&me, polybius_protocol::access::Act::EditWorkspace)?;
+    let layout = state.layout.clone();
+    let now = tokio::task::spawn_blocking(move || current(&layout)).await.map_err(|_| crate::error::ApiError::Internal)?;
+    let content = now.map_err(|e| {
+        tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
+        crate::error::ApiError::Internal
+    })?;
+    Ok(axum::Json(polybius_protocol::Instructions { content: content.unwrap_or_default(), base: None }))
+}
+
+/// `PUT /api/space/instructions`: a head writes the workspace's `AGENTS.md` from its settings, as an approved proposal
+/// is written (`apply`: the version before kept, a change made since the editing began merged in, or refused if the
+/// two clash), and every session of its agents under way is told to read it again.
+pub async fn put(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    crate::auth::CurrentUser(me): crate::auth::CurrentUser,
+    axum::Json(form): axum::Json<polybius_protocol::Instructions>,
+) -> crate::error::ApiResult<axum::Json<polybius_protocol::Instructions>> {
+    use crate::error::ApiError;
+    crate::access::require_role(&me, polybius_protocol::access::Act::EditWorkspace)?;
+    if form.content.len() > MAX_PROPOSAL {
+        return Err(ApiError::BadRequest(polybius_protocol::words::words("{file} is too long.").with("file", INSTRUCTIONS)));
+    }
+    let layout = state.layout.clone();
+    let base = form.base.clone().filter(|b| !b.is_empty());
+    let content = form.content.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        let _one = PROPOSALS_WRITE.lock().map_err(|_| Unwritten::Failed("locked".into()))?;
+        apply(&layout, base.as_deref(), &content, crate::db::now())
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    let applied = match written {
+        Ok(applied) => applied,
+        Err(Unwritten::Changed) => {
+            return Err(ApiError::Conflict(
+                polybius_protocol::words::words("{file} changed meanwhile, in the same lines: open it again to see it as it is.")
+                    .with("file", INSTRUCTIONS),
+            ));
+        }
+        Err(Unwritten::Failed(problem)) => {
+            tracing::error!("The workspace's {INSTRUCTIONS} could not be written: {problem}");
+            return Err(ApiError::Internal);
+        }
+    };
+    tracing::info!("{} wrote the workspace's {INSTRUCTIONS} from its settings", me.username);
+    let reached = crate::work::tell_every_session(&changed(&me.display_name, applied == Applied::Made)).await;
+    tracing::info!("{reached} session(s) of the agent told that {INSTRUCTIONS} changed");
+    let layout = state.layout.clone();
+    let now = tokio::task::spawn_blocking(move || current(&layout)).await.map_err(|_| ApiError::Internal)?;
+    Ok(axum::Json(polybius_protocol::Instructions { content: now.ok().flatten().unwrap_or_default(), base: None }))
+}
+
+/// One write of the instructions from the settings at a time (a proposal's own are under the approvals' lock).
+static PROPOSALS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Why an approved proposal was not written.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unwritten {

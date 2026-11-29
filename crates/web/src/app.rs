@@ -27,21 +27,8 @@ fn notice(store: Store) -> View {
     view! { (move || notice_view(store, text.get_clone(), leaving)) }
 }
 
-/// Where the message box in sight begins, from the window's top, if one is in sight.
-fn composer_top() -> Option<f64> {
-    use wasm_bindgen::JsCast;
-    let window = web_sys::window()?;
-    let height = window.inner_height().ok()?.as_f64()?;
-    let zones = window.document()?.query_selector_all(".composer-zone").ok()?;
-    (0..zones.length())
-        .filter_map(|i| zones.item(i)?.dyn_into::<web_sys::Element>().ok())
-        .map(|zone| zone.get_bounding_client_rect())
-        .filter(|rect| rect.height() > 0.0 && rect.width() > 0.0 && rect.top() > 0.0 && rect.top() < height)
-        .map(|rect| rect.top())
-        .reduce(f64::max)
-}
-
-/// A notice goes away by itself: a ring around its close button empties clockwise from 12 o'clock over 5 seconds
+/// A notice shows at the top, as Polybius's every notice does (under "Polybius was updated" when that shows), never
+/// over the message box. It goes away by itself: a ring around its close button empties clockwise from 12 o'clock over 5 seconds
 /// (`.toast-countdown`, styles.css), paused while a pointer rests on the notice or a finger holds it, and the notice
 /// goes when it is empty. The button still closes it at once. A new notice starts its own ring.
 fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) -> View {
@@ -54,12 +41,8 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
                     store.notice.set(None);
                 }
             };
-            // Above the message box, where one shows, so what is typed there stays in sight.
-            let place = composer_top().map_or_else(String::new, |top| {
-                format!("top: {top:.0}px; bottom: auto; translate: 0 calc(-100% - var(--space-1-2));")
-            });
             view! {
-                div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, style=place, role="status") {
+                div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, role="status") {
                     span(class="text-text") { (text) }
                     button(r#type="button", class="toast-close btn btn-icon btn-small", aria-label=tr("Dismiss"), on:click=move |_| store.notice.set(None)) {
                         svg("class"="toast-countdown", "viewBox"="0 0 36 36", "aria-hidden"="true") {
@@ -78,8 +61,9 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
 /// view, Settings) brings the sidebar in, as its button does, and one swiped from right to left across the sidebar puts
 /// it away; the sidebar follows the finger, and once it lifts, goes the rest of the way (a third of the way, or a quick
 /// flick) or back. Not where a swipe means something else: the message box, a field, a voice message's bar, a code
-/// block or a table (which scroll sideways), a chart (whose point follows the finger), the terminal, a dialog (a
-/// whiteboard and a page are frames of their own, whose touches the page never sees).
+/// block, a table or anything else that scrolls sideways (whichever way the finger goes, even at its start), a chart
+/// (whose point follows the finger), the terminal, a dialog (a whiteboard and a page are frames of their own, whose
+/// touches the page never sees).
 /// How the sidebar settles once a finger lets it go: in how long, and how fast it starts (the curve's first control
 /// point's height, its first being at 0.22 of the time).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +85,33 @@ fn settle(left: f64, toward: f64, travel: f64) -> Settle {
     // The start's slope, as the share of the way per share of the time: the finger's speed, scaled to the motion.
     let start = if left > 0.5 { toward.max(0.0) * ms / left } else { 0.0 };
     Settle { ms, lift: (start * 0.22).clamp(0.0, 1.0) }
+}
+
+/// Whether `element` or what holds it scrolls sideways (a tab strip, a list of chips, a wide table): a finger swiped
+/// across it is its own, whichever way, and never the sidebar's. (More than a few pixels wider than it shows: a list
+/// that scrolls up and down scrolls sideways too as far as CSS goes, and a pixel past its edge is no reason to take
+/// its swipe. The page itself is no such thing.)
+fn scrolls_sideways(element: &web_sys::Element) -> bool {
+    const SLACK_PX: i32 = 8;
+    let Some(window) = web_sys::window() else { return false };
+    let mut at = Some(element.clone());
+    while let Some(element) = at {
+        if matches!(element.tag_name().as_str(), "BODY" | "HTML") {
+            return false;
+        }
+        if element.scroll_width() > element.client_width() + SLACK_PX
+            && window
+                .get_computed_style(&element)
+                .ok()
+                .flatten()
+                .and_then(|style| style.get_property_value("overflow-x").ok())
+                .is_some_and(|overflow| matches!(overflow.as_str(), "auto" | "scroll" | "overlay"))
+        {
+            return true;
+        }
+        at = element.parent_element();
+    }
+    false
 }
 
 fn swipe_for_sidebar(store: Store) {
@@ -199,7 +210,12 @@ fn swipe_for_sidebar(store: Store) {
                 .is_some();
             let open = store.sidebar_open.get_untracked();
             let in_a_view = store.dialog.with_untracked(Option::is_none);
-            let usable = crate::store::narrow() && !several && !elsewhere && (open || in_a_view);
+            // (Read last, only for a touch that may move it: it lays the page out.)
+            let usable = crate::store::narrow()
+                && !several
+                && !elsewhere
+                && (open || in_a_view)
+                && !e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|el| scrolls_sideways(&el));
             // The way it travels: the pane's width and the gap it hides into past the window's edge. (Read only for a
             // touch that may move it: reading it lays the page out, which a key of Polybius's keyboard paid for at
             // every press.)
@@ -367,21 +383,32 @@ pub fn App() -> View {
     provide_context(recorder);
     // Two taps of the right Option (Alt, AltGr) key record too, on a computer.
     crate::record_key::install(store, recorder);
+    // The microphone is never left open with nothing recording and no call: every few seconds, what was is closed.
+    let sweep = gloo_timers::callback::Interval::new(3_000, move || {
+        crate::attachments::sweep_microphone();
+        crate::calls::sweep(store);
+    });
+    on_cleanup(move || drop(sweep));
     // The members of the place where it records hear of it, and see it in its live draft, wherever the person is.
+    // The person's other devices show it in the same box, its time and what is heard so far, told again as it pauses
+    // or goes on.
     let told = std::rc::Rc::new(std::cell::Cell::new(None::<crate::store::DraftKey>));
     create_effect(move || {
         let now = recorder.recording_in();
+        // (Tracks whether it is paused, and which recording it is: told again as either changes.)
+        let shown = now.map(|_| recorder.shown().unwrap_or_default());
         let before = told.replace(now);
-        if before == now {
-            return;
-        }
-        if let Some(place) = before {
+        if let Some(place) = before
+            && before != now
+        {
             crate::activity::recording(place, false);
-            crate::drafts::recording(place, false);
+            crate::drafts::recording(place, None);
         }
         if let Some(place) = now {
-            crate::activity::recording(place, true);
-            crate::drafts::recording(place, true);
+            if before != now {
+                crate::activity::recording(place, true);
+            }
+            crate::drafts::recording(place, shown);
         }
     });
     crate::terminal::listen_for_code_buttons(store, terminals);
@@ -402,8 +429,10 @@ pub fn App() -> View {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
             Screen::Settings => Some(tr("Settings").to_owned()),
+            Screen::WorkspaceSettings => Some(tr("Workspace settings").to_owned()),
             Screen::Server => Some(tr("Server").to_owned()),
             Screen::Search => Some(tr("Search").to_owned()),
+            Screen::Waiting => Some(tr("Waiting for you").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
         tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
@@ -419,6 +448,7 @@ pub fn App() -> View {
     close_on_escape(store);
     swipe_for_sidebar(store);
     crate::version::watch(store);
+    crate::stillness::watch();
     crate::live::report_viewing(store);
     crate::reads::catch_up(store);
     let thread_open = create_selector(move || {
@@ -440,9 +470,13 @@ pub fn App() -> View {
     // view shows. Whoever no longer has it is taken back to the conversation.
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
     let search_made = create_signal(false);
+    let waiting_made = create_signal(false);
     create_effect(move || {
         if screen.get() == Screen::Search && !search_made.get_untracked() {
             search_made.set(true);
+        }
+        if screen.get() == Screen::Waiting && !waiting_made.get_untracked() {
+            waiting_made.set(true);
         }
     });
     create_effect(move || {
@@ -450,34 +484,31 @@ pub fn App() -> View {
             store.screen.set(Screen::Chat);
         }
     });
-    // The conversation stays in the page under the settings, as it was left. The settings are made when they first
-    // open and kept while they are away for a minute (back at once if they open again), then let go, to be made afresh.
-    let settings_made = create_signal(false);
-    let settings_left = create_signal(0u32);
-    create_effect(move || {
-        if screen.get() == Screen::Settings {
-            // (Only if let go: a signal set tells its views even when its value stays, and they would make the settings
-            // afresh each time they open.)
-            if !settings_made.get_untracked() {
-                settings_made.set(true);
-            }
-            return;
-        }
-        if !settings_made.get_untracked() {
-            return;
-        }
-        let left = settings_left.get_untracked().wrapping_add(1);
-        settings_left.set(left);
-        gloo_timers::callback::Timeout::new(SETTINGS_KEPT_MS, move || {
-            if settings_made.is_alive()
-                && settings_left.get_untracked() == left
-                && store.screen.get_untracked() != Screen::Settings
-            {
-                settings_made.set(false);
-            }
-        })
-        .forget();
-    });
+    // The conversation stays in the page under the settings (one's own, and the workspace's), as it was left. Each is
+    // made when it first opens and kept while it is away for a minute (back at once if it opens again), then let go, to
+    // be made afresh.
+    let settings_made = kept_while_away(store, Screen::Settings);
+    let space_settings_made = kept_while_away(store, Screen::WorkspaceSettings);
+    // The stage's two blurs, one under the headers and one over its foot, whatever shows in it: what passes under them
+    // at the top (a header, or nothing: a channel's files, whose panes have their own bars) and at the bottom (a message
+    // box, the window's edge, or nothing). The views in the stage carry none of their own (styles.css, `.stage-blur`).
+    let stage_head = move || match (screen.get(), store.pane.get()) {
+        (Screen::Chat, Pane::Folder) => "none",
+        _ => "header",
+    };
+    let stage_foot = move || match (screen.get(), store.pane.get()) {
+        (Screen::Chat, Pane::Folder) => "none",
+        (Screen::Chat, _) | (Screen::Search, _) => "composer",
+        _ => "edge",
+    };
+    let stage_screen = move || match screen.get() {
+        Screen::Chat => "chat",
+        Screen::Settings => "settings",
+        Screen::WorkspaceSettings => "workspace-settings",
+        Screen::Server => "server",
+        Screen::Search => "search",
+        Screen::Waiting => "waiting",
+    };
 
     view! {
         (match phase.get() {
@@ -510,12 +541,20 @@ pub fn App() -> View {
                     }
                     // On a computer, the gap beside the sidebar: dragged, it widens or narrows it.
                     crate::sidebar_width::SidebarEdge()
-                    main(class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" }) {
+                    main(
+                        class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" },
+                        data-screen=stage_screen,
+                        data-head=stage_head,
+                        data-foot=stage_foot,
+                    ) {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Chat), "inert"=move || crate::ui::inert(screen.get() != Screen::Chat)) {
                             Conversation()
                         }
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Settings), "inert"=move || crate::ui::inert(screen.get() != Screen::Settings)) {
                             (move || if settings_made.get() { untrack(|| view! { Settings() }) } else { view! {} })
+                        }
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::WorkspaceSettings), "inert"=move || crate::ui::inert(screen.get() != Screen::WorkspaceSettings)) {
+                            (move || if space_settings_made.get() { untrack(|| view! { crate::settings::WorkspaceSettings() }) } else { view! {} })
                         }
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Server), "inert"=move || crate::ui::inert(screen.get() != Screen::Server)) {
                             (move || if server_view.get() { untrack(|| view! { crate::server::ServerView() }) } else { view! {} })
@@ -524,6 +563,14 @@ pub fn App() -> View {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Search), "inert"=move || crate::ui::inert(screen.get() != Screen::Search)) {
                             (move || if search_made.get() { untrack(|| view! { crate::search::SearchView() }) } else { view! {} })
                         }
+                        // The cards waiting for the person, made the first time it opens.
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Waiting), "inert"=move || crate::ui::inert(screen.get() != Screen::Waiting)) {
+                            (move || if waiting_made.get() { untrack(|| view! { crate::waiting::WaitingView() }) } else { view! {} })
+                        }
+                        // (Over the views, under their headers and message boxes: they never go as one view gives
+                        // way to another, only their heights follow what shows.)
+                        div(class="menu-blur upper stage-blur", data-blur="to top", aria-hidden="true")
+                        div(class="menu-blur lower stage-blur", data-blur="to bottom", aria-hidden="true")
                         // ("barre-icones" preview: the channels and the parties, in a rail at the right edge.)
                         crate::rail::Rail()
                     }
@@ -541,6 +588,7 @@ pub fn App() -> View {
                     ThreadPanel()
                     (if terminal.get() { view! { crate::terminal::RunMenu() } } else { view! {} })
                     Dialogs()
+                    crate::calls::CallLayer()
                     // ("barre-icones" preview: a swipe up from the message box searches the channels and the parties.)
                     crate::quick_search::QuickSearch()
                 }
@@ -549,6 +597,35 @@ pub fn App() -> View {
         (notice(store))
         (crate::version::pill(store))
     }
+}
+
+/// Whether the view `which` is made: from when it first opens, and while it is away for a minute after (back at once if
+/// it opens again), then let go, to be made afresh.
+fn kept_while_away(store: Store, which: Screen) -> Signal<bool> {
+    let made = create_signal(false);
+    let left = create_signal(0u32);
+    create_effect(move || {
+        if store.screen.get() == which {
+            // (Only if let go: a signal set tells its views even when its value stays, and they would make the view
+            // afresh each time it opens.)
+            if !made.get_untracked() {
+                made.set(true);
+            }
+            return;
+        }
+        if !made.get_untracked() {
+            return;
+        }
+        let gone = left.get_untracked().wrapping_add(1);
+        left.set(gone);
+        gloo_timers::callback::Timeout::new(SETTINGS_KEPT_MS, move || {
+            if made.is_alive() && left.get_untracked() == gone && store.screen.get_untracked() != which {
+                made.set(false);
+            }
+        })
+        .forget();
+    });
+    made
 }
 
 #[cfg(test)]

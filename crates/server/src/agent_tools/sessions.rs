@@ -237,9 +237,30 @@ pub(crate) async fn wake(
     kind: &'static str,
     from: Option<Place>,
 ) -> Result<&'static str, String> {
+    wake_kept(state, agent, asker, channel, thread, said, kind, from, None).await
+}
+
+/// `wake`, for a notice no session could take at first (`kept`: its number, see `told::keep_undelivered`), or for a
+/// new one (none). A session that cannot start for a new one keeps it undelivered, given again later; for one given
+/// again, how it went is said back (`told::retried`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wake_kept(
+    state: &AppState,
+    agent: &User,
+    asker: &User,
+    channel: &polybius_protocol::Channel,
+    thread: Option<Id>,
+    said: String,
+    kind: &'static str,
+    from: Option<Place>,
+    kept: Option<Id>,
+) -> Result<&'static str, String> {
     let place = (channel.id, thread);
     if crate::work::message_session_as(place, agent.id, &said, kind, from).await {
         tracing::info!("{}'s session in channel {} was told {kind}", agent.username, channel.id);
+        if let Some(id) = kept {
+            crate::told::retried(state, id, true).await;
+        }
         return Ok("into that session, now (woken if it was idle)");
     }
     // No session lives there: one starts there for it (once other work there ends, ten minutes at most).
@@ -256,14 +277,30 @@ pub(crate) async fn wake(
         if crate::resident::enabled() {
             let job = crate::jobs::Job::begin(&own, &channel, place, agent.id, asker.id);
             let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, &said, kind, from, job, false);
-            if let Err(problem) = run.await {
-                tracing::warn!("{} could not be told {what}: {problem}", agent.username);
+            match (run.await, kept) {
+                (Ok(()), Some(id)) => crate::told::retried(&own, id, true).await,
+                (Ok(()), None) => {}
+                (Err(problem), Some(id)) => {
+                    tracing::info!("{} could not be told {what} again: {problem}", agent.username);
+                    crate::told::retried(&own, id, false).await;
+                }
+                // (Stopped by someone: not to be given again.)
+                (Err(problem), None) if problem.ends_with("stopped it") => {
+                    tracing::info!("{} was not told {what}: {problem}", agent.username);
+                    crate::work::note_for(&own, place, agent.id, asker.id, &said).await;
+                }
+                (Err(problem), None) => {
+                    crate::told::keep_undelivered(&own, &agent, asker.id, &channel, thread, kind, &said, &problem).await;
+                }
             }
             return;
         }
         let say = move |_: bool| said.clone();
         let at = crate::db::now();
         crate::told::deliver_as_work(&own, &config, &agent, &asker, &channel, thread, at, &say, WAIT_AT_MOST, what).await;
+        if let Some(id) = kept {
+            crate::told::retried(&own, id, true).await;
+        }
     });
     Ok(if crate::jobs::snapshot().iter().any(|j| (j.channel_id, j.thread_root) == place) {
         "once the work under way there ends (ten minutes at most), in a session that starts there for it"

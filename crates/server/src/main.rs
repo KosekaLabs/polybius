@@ -2,6 +2,9 @@
 //! WebSocket, and the web client's build. The notes, whiteboards, voice and agents grow from here (see the project's
 //! `Blueprint.md`).
 
+// (The agents' tools are listed in one `json!`, deeper than the default allows.)
+#![recursion_limit = "256"]
+
 mod access;
 mod accounts;
 mod address;
@@ -12,11 +15,14 @@ mod agents;
 mod announce;
 mod approvals;
 mod archive;
+mod archiving;
 mod auth;
 mod backups;
 mod bash_gate;
 mod browser;
 mod builds;
+mod call_relay;
+mod calls;
 mod channel_data;
 mod chat;
 mod cli;
@@ -30,6 +36,7 @@ mod devices;
 mod due;
 mod downloads;
 mod drafts;
+mod drain;
 mod edits;
 mod ended;
 mod error;
@@ -45,15 +52,21 @@ mod internal_words;
 mod jobs;
 mod joined;
 mod keeper;
+mod kept_folder;
 mod languages;
 mod layout;
+mod limits;
 mod live;
 mod logbook;
+mod manual;
 mod memory;
+mod mentions;
 mod message_edits;
+mod migration_rehearsal;
 mod mirror;
 mod monitor;
 mod notes_order;
+mod note_titles;
 mod notices;
 mod order;
 mod parties;
@@ -78,7 +91,9 @@ mod selftest;
 mod server_read;
 mod session_limit;
 mod signing;
+mod slugs;
 mod space;
+mod suggest;
 mod speaking;
 mod subagents;
 mod terminal;
@@ -87,6 +102,7 @@ mod transcribe;
 mod under_way;
 mod updates;
 mod usage;
+mod versioning;
 mod voice;
 mod wake;
 mod wakeups;
@@ -295,6 +311,7 @@ fn api() -> Router<AppState> {
         .route("/push/test", post(push::test))
         .route("/workspace", get(chat::workspace))
         .route("/space", patch(space::edit))
+        .route("/space/instructions", get(instructions::get).put(instructions::put))
         .route(
             "/space/icon",
             get(space::icon).put(space::set_icon).delete(space::remove_icon).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
@@ -324,6 +341,7 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/mirror/publish", post(mirror::publish_by_hand))
         .route("/mirror", get(mirror::base_view).patch(mirror::edit_base))
         .route("/mirror/key", post(mirror::new_base_key))
+        .route("/mirror/check", post(mirror::check_base))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/search", get(search::search))
@@ -340,9 +358,9 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}", get(pulls::view).patch(pulls::edit))
         .route("/pulls/{id}/reviews", post(pulls::review))
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
+        .route("/archive-folder", get(archiving::view).put(archiving::edit))
         .route("/transcription", get(transcribe::view).put(transcribe::edit))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
-        .route("/conduct", get(conduct::view).put(conduct::edit).delete(conduct::reset_to_default))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit))
         .route("/updates/check", post(updates::check_now))
@@ -352,9 +370,11 @@ fn api() -> Router<AppState> {
         .route("/providers", get(providers::list).post(providers::create))
         .route("/providers/{id}", put(providers::edit).delete(providers::remove))
         .route("/providers/{id}/models", get(providers::models))
+        .route("/suggestions", get(suggest::view).put(suggest::edit))
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
+        .route("/agent/waiting", get(approvals::waiting_cards))
         .route("/agents", post(agents::create_route))
         .route("/agents/work", get(jobs::work))
         .route("/agents/{id}", patch(agents::rename_route))
@@ -368,6 +388,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/running/stop", post(running::stop))
         .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
         .route("/agents/{id}/usage", get(usage::view))
+        .route("/agents/{id}/limits", get(limits::view))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
         .route("/agents/{id}/bash-ceiling", get(bash_gate::view).put(bash_gate::edit))
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
@@ -376,6 +397,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
+        .route("/agents/{id}/archiving", get(archiving::view_agent).put(archiving::edit_agent))
         .route("/agents/{id}/server", get(server_read::view).put(server_read::edit))
         .route("/agents/{id}/memory", get(memory::api::list).delete(memory::api::erase_all))
         .route("/agents/{id}/memory/core", get(memory::api::core))
@@ -392,11 +414,12 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/conflicts", get(conflicts::list))
         .route("/pulls/{id}/resolve", post(conflicts::resolve).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/channels/{id}/messages", get(chat::list_messages).post(chat::post_message))
+        .route("/channels/{id}/suggest", post(suggest::suggest))
         .route("/channels/{id}/reads", get(reads::list).post(reads::read))
         .route("/reads", get(reads::mine))
         .route("/channels/{id}/voice-positions", get(voice::positions))
         .route("/directs", post(chat::open_direct))
-        .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
+        .route("/messages/{id}", get(chat::get_message).patch(chat::edit_message).delete(chat::delete_message))
         .route("/messages/{id}/edits", get(message_edits::versions))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
         .route(
@@ -408,6 +431,7 @@ fn api() -> Router<AppState> {
         .route("/faults/{id}", delete(faults::close))
         .route("/errors", get(faults::day))
         .route("/files/{id}", get(files::serve))
+        .route("/files/{id}/page", get(files::page))
         .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))
         .route("/channels/{id}/tree", get(folders::tree))
@@ -419,12 +443,14 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/move", post(folders::move_entry))
         .route("/channels/{id}/icon", put(folders::set_icon))
         .route("/channels/{id}/entry", delete(folders::delete_entry))
+        .route("/channels/{id}/entry/archive", post(folders::archive_entry))
         .route(
             "/channels/{id}/raw",
             get(folders::raw).post(folders::upload_raw).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)),
         )
         .route("/channels/{id}/archive", get(folders::archive))
         .route("/live", get(live::connect))
+        .route("/calls/ice", get(calls::ice))
         .merge(terminal::routes(terminal::shared()))
         .merge(monitor::routes())
         .merge(browser::watching::routes())
@@ -575,6 +601,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     for workspace in install.all() {
         instructions::recover(&workspace.layout);
     }
+    // (The agents' conduct, once kept apart, is at the head of each workspace's instructions.)
+    conduct::into_instructions(&install).await.context("Could not move the agents' conduct into the workspaces' instructions.")?;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;
@@ -601,6 +629,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
         tracing::error!("Agents cannot work through OpenCode: {e}");
     }
     updates::start(&state).await;
+    call_relay::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;
 
@@ -735,6 +764,9 @@ fn main() -> Result<()> {
         Some("tool-time") => return whereabouts::tool_time(),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
         Some("session-keeper") => return keeper::main(args.get(1)),
+        // What runs a resident session's harness in its container, and keeps its background commands going through a
+        // rollover (see `drain`).
+        Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
         // One voice message transcribed on the graphics card, in a process of its own (see `transcribe`).
         Some("whisper-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}

@@ -1,0 +1,43 @@
+# Updates
+
+How Polybius updates itself from its source: what it follows, checks, who may update, what an update does step by step, updates by themselves, rolling back, and what people and agents see meanwhile.
+
+## The source and what is followed
+
+Polybius updates itself from its source, as a project follows a dependency. The source is any git repository, an address (`https://…`, `ssh://…`, `git@host:path`) or a folder on the server: the project's own repository unless an admin chooses another (Updates card, or `polybius update source URL`). What it follows there is chosen by those who may update (Updates card, or `polybius update follow NAME`):
+
+- a **version branch** (`v1`, `v2`…): fixes and features, never a breaking change;
+- **`dev`**: for those who develop Polybius; each new commit is an update;
+- a **tag** (`v1-alameda.0`): one version, kept.
+
+Unless someone chooses, it follows the version branch the running build came from, else `v1`. When a newer version branch is out than the one followed, it says so, with a move to it that is never made on its own: a new version may need care.
+
+## Checks
+
+Polybius checks its source every 6 hours (or as often as an admin sets with `polybius update every MINUTES`, 5 at least), when the Updates card opens and when asked (Check now, or `polybius update`), with a cheap look at what the source has. The Updates card shows the version running, whether an update is out and its new commits (with their authors and dates); those who may update see a quiet mark on the settings' gear meanwhile.
+
+## Who updates
+
+The admins, and the members and agents an admin lets (May update, in the settings; or `polybius update allow USERNAME`, `deny` to take it back). People update only from a terminal on the server, in the Server view (`polybius update apply`). An agent updates through its `update` tool, only when it is let and the person it works for may update and has a terminal on the server.
+
+## What an update does
+
+1. It fetches the commit followed into its build folder and builds it there (the server and its interface), at the lowest priority.
+2. It tries the new binary: the agents' self-test (`polybius self-test`), the migration's rehearsal (`polybius rehearse-migration`: the new version opens copies of the installation's databases, never the databases themselves, migrates them and reads them through) and the whole interface in a real browser. A version that fails any of them is not installed.
+3. It backs the workspace up (where backups go, else a copy of the database in the workspace's folder).
+4. It waits for the agents: no new piece of work starts meanwhile (what is asked waits, and runs once the server is back); the work under way finishes and comes in as usual, for 10 minutes at most. Past those, sessions still at work are told Polybius restarts in 2 minutes, to commit what is done; past those too, they are stopped (their commits come onto the main branch, what they left uncommitted onto a branch of its own), and what they were asked runs again after the restart.
+5. It puts the new binary and interface in place of the running ones (keeping those as `.old`) and restarts into it. Everyone is disconnected for a few seconds; the bar at the app's top asks each page to reload once its client is new.
+
+The Updates card says how it goes, as it goes ("Updating to v1 · abc1234…", then "Updated to v1 · abc1234", or why it failed); its log is `update.log` in the program folder's `logs/`, and `polybius update` shows its end. After the restart, the agents' sessions resume, and each agent cut short is woken to carry on.
+
+## Updates by themselves
+
+With `polybius update auto on` (an admin, from a terminal on the server; `off` takes it back), Polybius installs an update itself once a check finds one, as above: never one that goes back to an older version, and not again an update to a commit whose update failed (until another commit comes). Every update's restart, by itself or asked, waits for the calls under way to end (2 hours at most), then for the agents.
+
+## Rolling back
+
+`polybius rollback` (or Roll back in the Updates card) puts the version before (the `.old` binary and interface) back the same way, and restarts into it. A version that does not start is rolled back by itself when the service manager starts it again. Who may update may roll back.
+
+## Installed by a package manager
+
+When the folder of Polybius's program is not its user's to change, or with `POLYBIUS_UPDATES=notify`, Polybius does not update itself: it still checks, and says when an update is out and how to get it.

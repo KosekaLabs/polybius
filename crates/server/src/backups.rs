@@ -5,8 +5,8 @@
 //! place is set (by `POLYBIUS_BACKUPS`, set at installation, or by an admin in the settings), and one whenever it is
 //! asked (the settings, or `polybius backup`); it keeps the last few, fourteen unless told otherwise.
 //!
-//! The folder chosen (`/var/backups`, say) holds them in `polybius-backup/`, each a mirror of the program's folder and
-//! the data folder (see `layout`): `.polybius/` (its `env` and `keys/`) and `polybius/` (its `layout.json` and
+//! The folder chosen is Polybius's own, empty at first (`polybius` in the server's folder for backups: `/backup/polybius`,
+//! say), and holds them directly, each a mirror of the program's folder and the data folder (see `layout`): `.polybius/` (its `env` and `keys/`) and `polybius/` (its `layout.json` and
 //! `workspaces/<ws>/`, as there, without the agent's copies, build caches or sessions). A build cache in a channel's
 //! data folder or the agent's home is left out: any folder that says it is one with a `CACHEDIR.TAG` (the cache
 //! directories' convention, which Cargo follows in every `target`).
@@ -70,8 +70,6 @@ pub fn is_backup_name(name: &str) -> bool {
         && bytes.iter().enumerate().all(|(at, b)| if matches!(at, 4 | 7 | 10) { *b == b'-' } else { b.is_ascii_digit() })
 }
 
-/// The folder that holds Polybius's backups in the folder chosen for them.
-pub const MIRROR: &str = "polybius-backup";
 /// The program's folder in a backup, and the data folder there.
 const PROGRAM: &str = ".polybius";
 const DATA: &str = "polybius";
@@ -81,19 +79,9 @@ pub async fn folder(state: &AppState) -> ApiResult<Option<PathBuf>> {
     folder_in(&state.accounts).await
 }
 
-/// Where backups go, from the database alone (for a restore, the server stopped): `polybius-backup/` in the folder
-/// chosen for them (see `chosen_in`).
+/// Where backups go, from the database alone (for a restore, the server stopped): the folder an admin chose (empty:
+/// none), else `POLYBIUS_BACKUPS`, else none.
 pub async fn folder_in(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
-    Ok(chosen_in(db).await?.map(|chosen| within(&chosen)))
-}
-
-/// Where the backups are in the folder chosen for them (see `folder_in`).
-pub fn within(chosen: &FsPath) -> PathBuf {
-    chosen.join(MIRROR)
-}
-
-/// The folder chosen for backups: the setting an admin chose (empty: none), else `POLYBIUS_BACKUPS`, else none.
-pub async fn chosen_in(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
     let chosen = match setting(db, "backup_folder").await? {
         Some(chosen) => chosen,
         None => std::env::var("POLYBIUS_BACKUPS").unwrap_or_default(),
@@ -591,56 +579,13 @@ pub fn schedule(state: AppState) {
     });
 }
 
-/// A place for backups, checked: absolute, outside the workspace's own folder, and one Polybius can write in (with its
-/// `polybius-backup/` made in it).
-async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
-    use std::path::Component;
-    let folder = PathBuf::from(raw.trim());
-    if !folder.is_absolute() || folder.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
-        return Err(ApiError::BadRequest("Give the backups' folder as a full path (/var/backups/polybius, say).".into()));
-    }
-    // Where it would be, checked before anything is made: its nearest folder that exists, resolved, and the rest.
-    let mut existing = folder.as_path();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else { break };
-        rest.push(name.to_owned());
-        existing = parent;
-    }
-    let mut resolved =
-        tokio::fs::canonicalize(existing).await.map_err(|_| ApiError::BadRequest("This folder cannot be used.".into()))?;
-    resolved.extend(rest.iter().rev());
-    if state.layout.overlaps(&resolved) {
-        return Err(ApiError::BadRequest("Backups go outside the workspace's own folder.".into()));
-    }
-    // (Nor where the web client is served from: a backup holds the workspace's secrets.)
-    let web = std::fs::canonicalize(state.layout.web()).unwrap_or_else(|_| state.layout.web());
-    if resolved.starts_with(&web) || web.starts_with(&resolved) {
-        return Err(ApiError::BadRequest("Backups cannot go where the web client is served from.".into()));
-    }
-    let made = !resolved.exists();
-    tokio::fs::create_dir_all(&resolved)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", resolved.display()).into()))?;
-    if made {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(0o700)).await;
-    }
-    let folder = resolved;
-    let backups = within(&folder);
-    if !backups.exists() {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::create_dir_all(&backups)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", backups.display()).into()))?;
-        let _ = tokio::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700)).await;
-    }
-    let probe = backups.join(".polybius-probe");
-    tokio::fs::write(&probe, b"")
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("Polybius cannot write in {}: {e}.", folder.display()).into()))?;
-    let _ = tokio::fs::remove_file(&probe).await;
-    Ok(folder)
+/// Whether a folder holds nothing but Polybius's backups (made or being made), or nothing: one it may keep them in.
+fn holds_only_backups(folder: &FsPath) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    entries.flatten().all(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        is_backup_name(name.strip_suffix(".partial").unwrap_or(&name)) || name == crate::kept_folder::PROBE
+    })
 }
 
 async fn overview(state: &AppState) -> ApiResult<Backups> {
@@ -658,10 +603,8 @@ async fn overview(state: &AppState) -> ApiResult<Backups> {
         .as_ref()
         .filter(|(made_in, _)| folder.as_ref() == Some(made_in))
         .map(|(_, problem)| problem.clone());
-    // (The folder as chosen: the backups are in its `polybius-backup/`.)
-    let chosen = chosen_in(&state.accounts).await?;
     Ok(Backups {
-        folder: chosen.map(|f| f.to_string_lossy().into_owned()),
+        folder: folder.map(|f| f.to_string_lossy().into_owned()),
         keep: keep(state).await?,
         backups,
         running: RUNNING.try_lock().is_err(),
@@ -711,7 +654,7 @@ pub async fn set(state: &AppState, folder: Option<&str>, keep: Option<i64>) -> A
         if raw.trim().is_empty() {
             set_setting(&state.accounts, "backup_folder", Some("")).await?;
         } else {
-            let folder = check_folder(state, raw).await?;
+            let folder = crate::kept_folder::choose(state, raw, crate::kept_folder::Kept::Backups, holds_only_backups).await?;
             set_setting(&state.accounts, "backup_folder", Some(&folder.to_string_lossy())).await?;
         }
     }
@@ -1162,15 +1105,15 @@ mod tests {
         let (state, root) = new_workspace("mirror").await;
         let layout = state.layout.clone();
         let w = layout.root().to_owned();
-        std::fs::create_dir_all(w.join("channels/general/data/runs")).unwrap();
-        std::fs::write(w.join("channels/general/data/runs/loss.log"), b"0.5").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/data/runs", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1))), b"0.5").unwrap();
         // A build cache in the data folder, marked as Cargo marks its `target`.
-        let cache = w.join("channels/general/data/builds/dev/target");
+        let cache = w.join(format!("channels/{}/data/builds/dev/target", crate::layout::channel_folder(1)));
         std::fs::create_dir_all(cache.join("debug")).unwrap();
         std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55").unwrap();
         std::fs::write(cache.join("debug/engine"), b"binary").unwrap();
-        std::fs::create_dir_all(w.join("channels/general/copies/claude")).unwrap();
-        std::fs::write(w.join("channels/general/copies/claude/work.rs"), b"wip").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/copies/claude", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1))), b"wip").unwrap();
         std::fs::write(layout.instructions(), b"# Rules").unwrap();
         std::fs::write(layout.environment(), b"POLYBIUS_TERMINAL=1\n").unwrap();
         let home = layout.agent_home();
@@ -1184,18 +1127,18 @@ mod tests {
         std::fs::create_dir_all(layout.session((1, None))).unwrap();
         std::fs::write(layout.session((1, None)).join("transcript"), b"chat").unwrap();
         // An earlier backup, beside: what did not change is linked to it.
-        let chosen = root.join("backups");
-        let place = within(&chosen);
+        let chosen = root.join("backups/polybius");
+        let place = chosen.clone();
         let earlier = place.join("2026-11-01-000000");
-        let earlier_log = earlier.join("polybius/workspaces/atlas/channels/general/data/runs/loss.log");
+        let earlier_log = earlier.join("polybius/workspaces/atlas").join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1)));
         std::fs::create_dir_all(earlier_log.parent().unwrap()).unwrap();
         std::fs::write(earlier.join("backup.json"), br#"{"made_at":0,"version":"0","size":0}"#).unwrap();
-        let log = w.join("channels/general/data/runs/loss.log");
+        let log = w.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1)));
         std::fs::copy(&log, &earlier_log).unwrap();
         let modified = std::fs::metadata(&log).unwrap().modified().unwrap();
         std::fs::File::open(&earlier_log).unwrap().set_modified(modified).unwrap();
         crate::db::set_setting(&state.accounts, "backup_folder", Some(&chosen.to_string_lossy())).await.unwrap();
-        assert_eq!(folder(&state).await.unwrap(), Some(chosen.join("polybius-backup")));
+        assert_eq!(folder(&state).await.unwrap(), Some(chosen.clone()));
         let made = made(&state, &place).await;
         let backup = place.join(&made.name);
         let ws = backup.join("polybius/workspaces/atlas");
@@ -1205,19 +1148,19 @@ mod tests {
             backup.join("polybius/layout.json"),
             ws.join("workspace.db"),
             ws.join("AGENTS.md"),
-            ws.join("channels/general/repository.git/HEAD"),
-            ws.join("channels/team/repository.git/HEAD"),
-            ws.join("channels/general/data/runs/loss.log"),
+            ws.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(1))),
+            ws.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(3))),
+            ws.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1))),
             ws.join("agents/claude/home/.claude/CLAUDE.md"),
             ws.join("agents/claude/home/tmp/notes.md"),
         ] {
             assert!(present.is_file(), "{} is in the backup", present.display());
         }
         for absent in [
-            ws.join("channels/general/copies"),
+            ws.join(format!("channels/{}/copies", crate::layout::channel_folder(1))),
             ws.join("agents/claude/home/.cache"),
             ws.join("agents/claude/home/tmp/wt/target"),
-            ws.join("channels/general/data/builds/dev/target"),
+            ws.join(format!("channels/{}/data/builds/dev/target", crate::layout::channel_folder(1))),
             ws.join("agents/claude/sessions"),
         ] {
             assert!(std::fs::symlink_metadata(&absent).is_err(), "{} is not in the backup", absent.display());
@@ -1225,7 +1168,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let inode = |path: &FsPath| std::fs::metadata(path).unwrap().ino();
         assert_eq!(
-            inode(&ws.join("channels/general/data/runs/loss.log")),
+            inode(&ws.join(format!("channels/{}/data/runs/loss.log", crate::layout::channel_folder(1)))),
             inode(&earlier_log),
             "linked to the earlier backup's"
         );
@@ -1242,11 +1185,11 @@ mod tests {
         }
         std::fs::remove_dir_all(from.git.path_of(3)).unwrap();
         let w = from.layout.root().to_owned();
-        std::fs::create_dir_all(w.join("channels/general/data")).unwrap();
-        std::fs::write(w.join("channels/general/data/model.bin"), b"weights").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/data", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1))), b"weights").unwrap();
         std::fs::create_dir_all(from.layout.signing_keys()).unwrap();
         std::fs::write(from.layout.signing_keys().join("1"), b"key").unwrap();
-        let place = within(&from_root.join("backups"));
+        let place = from_root.join("backups/polybius");
         std::fs::create_dir_all(&place).unwrap();
         let backup = made(&from, &place).await;
         let push = std::fs::read(from.layout.push_key()).unwrap();
@@ -1255,24 +1198,40 @@ mod tests {
         let (state, root) = new_workspace("restore-into").await;
         let layout = state.layout.clone();
         let w = layout.root().to_owned();
-        std::fs::create_dir_all(w.join("channels/general/copies/claude")).unwrap();
-        std::fs::write(w.join("channels/general/copies/claude/work.rs"), b"wip").unwrap();
+        std::fs::create_dir_all(w.join(format!("channels/{}/copies/claude", crate::layout::channel_folder(1)))).unwrap();
+        std::fs::write(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1))), b"wip").unwrap();
         assert_ne!(std::fs::read(layout.push_key()).unwrap(), push);
         drop(state);
         let aside = restore(&layout, &place.join(&backup.name)).await.unwrap();
-        assert_eq!(std::fs::read(w.join("channels/general/repository.git/HEAD")).unwrap(), b"backed up 1");
-        assert_eq!(std::fs::read(w.join("channels/design/repository.git/HEAD")).unwrap(), b"backed up 2");
-        assert!(!w.join("channels/team/repository.git").exists(), "not in the backup: set aside");
-        assert!(aside.join("channels/team/repository.git/HEAD").is_file());
-        assert_eq!(std::fs::read(w.join("channels/general/data/model.bin")).unwrap(), b"weights");
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(1)))).unwrap(), b"backed up 1");
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(2)))).unwrap(), b"backed up 2");
+        assert!(!w.join(format!("channels/{}/repository.git", crate::layout::channel_folder(3))).exists(), "not in the backup: set aside");
+        assert!(aside.join(format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(3))).is_file());
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1)))).unwrap(), b"weights");
         assert_eq!(std::fs::read(layout.push_key()).unwrap(), push);
         assert_eq!(std::fs::read(layout.signing_keys().join("1")).unwrap(), b"key");
-        assert_eq!(std::fs::read(w.join("channels/general/copies/claude/work.rs")).unwrap(), b"wip", "the copies stay");
+        assert_eq!(std::fs::read(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1)))).unwrap(), b"wip", "the copies stay");
         assert!(layout.database().is_file() && layout.accounts().is_file());
         // The workspace opens again on what came back.
         let state = crate::open_workspace(layout).await.unwrap();
         drop(state);
         let _ = std::fs::remove_dir_all(&from_root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The folder chosen for backups is Polybius's own: empty, or holding only its backups.
+    #[tokio::test]
+    async fn backups_go_only_into_a_folder_of_polybius_s_own() {
+        let (state, root) = new_workspace("own-folder").await;
+        let shared = root.join("backup");
+        std::fs::create_dir_all(shared.join("lost+found")).unwrap();
+        assert!(set(&state, Some(&shared.to_string_lossy()), None).await.is_err());
+        let own = shared.join("polybius");
+        assert_eq!(set(&state, Some(&own.to_string_lossy()), None).await.unwrap(), Some(own.clone()));
+        std::fs::create_dir_all(own.join("2026-11-01-000000")).unwrap();
+        std::fs::create_dir_all(own.join("2026-11-02-000000.partial")).unwrap();
+        assert_eq!(set(&state, Some(&own.to_string_lossy()), None).await.unwrap(), Some(own.clone()));
+        std::fs::write(own.join("notes.txt"), b"mine").unwrap();
+        assert!(set(&state, Some(&own.to_string_lossy()), None).await.is_err());
     }
 }

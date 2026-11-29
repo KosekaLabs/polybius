@@ -163,6 +163,16 @@ struct Resident {
     output: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 }
 
+/// Ends a worker let go of, if any, and reaps its process (a `Child` merely dropped is killed but may stay a zombie of
+/// the server's until it ends).
+fn end(worker: Option<Resident>) {
+    if let Some(mut worker) = worker {
+        tokio::spawn(async move {
+            let _ = worker.child.kill().await;
+        });
+    }
+}
+
 /// What the worker is asked: the recording at `audio`, from `from` seconds to `to` (its end if none), in `language`
 /// (as Whisper names it) if given, else the one it hears.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -174,6 +184,9 @@ pub struct Ask {
     pub to: Option<f64>,
     #[serde(default)]
     pub language: Option<String>,
+    /// The names it may hear, to write them as they are spelt (see `super::names`).
+    #[serde(default)]
+    pub prompt: String,
 }
 
 /// What the worker answers: first that the model is loaded (`ready`, with the MiB its memory pool holds), then each
@@ -237,7 +250,7 @@ pub async fn follow(state: &AppState) {
         && let Some(r) = resident.as_mut()
         && r.child.try_wait().ok().flatten().is_some()
     {
-        *resident = None;
+        end(resident.take());
         failed("its process ended".into());
     }
     if now().held.is_some() {
@@ -315,7 +328,7 @@ fn release(why: &str) {
         }
     }
     if let Ok(mut resident) = RESIDENT.try_lock() {
-        *resident = None;
+        end(resident.take());
     }
 }
 
@@ -342,7 +355,7 @@ pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Optio
                     // (The worker is well: the recording was not.)
                     Ok(Err(problem)) => return Err(problem),
                     Err(problem) => {
-                        *resident = None;
+                        end(resident.take());
                         // (Unless the busy file or the switch ended it, which said why.)
                         if now().held.is_some() {
                             tracing::warn!("Transcription on the graphics card failed: {problem}");
@@ -532,10 +545,9 @@ fn pool_size(_card: usize) -> u64 {
 
 /// What `ask` names, transcribed by `engine`.
 fn heard(engine: &mut Engine, ask: &Ask) -> Result<Heard, String> {
-    let audio = super::decode(Path::new(&ask.audio))?;
-    let audio = super::between(&audio, ask.from, ask.to);
+    let audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
     let forced = ask.language.as_deref().map(|code| engine.language(code)).transpose()?;
-    engine.transcribe(audio, forced).map_err(|e| e.to_string())
+    engine.transcribe(&audio, forced, &ask.prompt).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -572,9 +584,9 @@ mod tests {
         let Ok(dir) = std::env::var("POLYBIUS_WHISPER_TEST") else { return };
         let dir = Path::new(&dir);
         let Ok(device) = Device::new_cuda(0) else { return };
-        let audio = super::super::decode(&dir.join("sample.wav")).unwrap();
-        let on_card = Engine::load(dir, device).unwrap().transcribe(&audio, None).unwrap();
-        let on_cpu = Engine::load(dir, Device::Cpu).unwrap().transcribe(&audio, None).unwrap();
+        let audio = super::super::decode(&dir.join("sample.wav"), 0.0, None).unwrap();
+        let on_card = Engine::load(dir, device).unwrap().transcribe(&audio, None, "").unwrap();
+        let on_cpu = Engine::load(dir, Device::Cpu).unwrap().transcribe(&audio, None, "").unwrap();
         assert_eq!(on_card.text, on_cpu.text);
     }
 }

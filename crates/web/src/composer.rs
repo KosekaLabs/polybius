@@ -22,6 +22,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
 };
 
 use gloo_timers::future::TimeoutFuture;
@@ -42,7 +43,7 @@ use crate::{
 /// Where a file sits in the text.
 const OBJECT: char = '\u{FFFC}';
 /// The image types shown as pictures (the server's list).
-const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 
 /// A file in the prompt, as the island describes it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -67,6 +68,13 @@ struct FileRef {
     /// A voice message's transcript, once known (shown in its chip's preview).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript: Option<String>,
+    /// A document's page (a Markdown document's, a text's or a PDF's, once uploaded), the address its miniature is
+    /// drawn from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+    /// A sound file's length, once known (the server measures it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_ms: Option<i64>,
 }
 
 impl FileRef {
@@ -79,10 +87,14 @@ impl FileRef {
             mime: attachment.mime.clone(),
             size: attachment.size,
             kind: if image { "image" } else { "file" }.into(),
-            url: image.then(|| crate::attachments::file_url(attachment)),
+            // (A picture's, a video's and a sound's address: it shows, or plays, from there.)
+            url: (image || attachment.mime.starts_with("video/") || attachment.mime.starts_with("audio/"))
+                .then(|| crate::attachments::file_url(attachment)),
             pending: false,
             voice_ms: if attachment.kind == AttachmentKind::Voice { attachment.duration_ms } else { None },
             transcript: attachment.transcript.clone(),
+            page: crate::attachments::shows_page(attachment).then(|| crate::attachments::page_url(attachment.id)),
+            audio_ms: if attachment.kind == AttachmentKind::File { attachment.duration_ms } else { None },
         }
     }
 
@@ -100,6 +112,8 @@ impl FileRef {
             pending: true,
             voice_ms: upload.voice_ms,
             transcript: None,
+            page: None,
+            audio_ms: None,
         }
     }
 
@@ -124,7 +138,7 @@ impl FileRef {
             mime: self.mime.clone(),
             size: self.size,
             kind,
-            duration_ms: self.voice_ms,
+            duration_ms: self.voice_ms.or(self.audio_ms),
             transcript: self.transcript.clone(),
         })
     }
@@ -259,7 +273,7 @@ fn content_of(draft: &Draft) -> Content {
 }
 
 /// A party the island offers when an `@` starts a word: the handle a mention writes, the name, the role, and the face
-/// (the profile picture's address; else an agent's star; else the initials on one of the theme's gradients).
+/// (the profile picture's address; else an agent's star; else a person on one of the theme's gradients).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct Party {
     username: String,
@@ -267,7 +281,6 @@ struct Party {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<String>,
-    initials: String,
     tone: i64,
     agent: bool,
 }
@@ -280,7 +293,6 @@ impl Party {
             name: user.display_name.clone(),
             role,
             picture: user.avatar.map(|version| crate::api::ws_path(&format!("/api/users/{}/avatar?v={version}", user.id))),
-            initials: crate::ui::initials(&user.display_name),
             tone: user.id.rem_euclid(3),
             agent: user.is_agent,
         }
@@ -369,7 +381,13 @@ thread_local! {
 
 /// The record key's double tap starts a voice message: in the message box last written in, if it is open in the
 /// conversation shown (or its thread), else in the conversation's own message box, else in the last one written in.
+/// Only while a conversation shows: elsewhere (the settings, the server, search) it starts nothing, and says so (a
+/// recording under way is still put in its box from anywhere: `record_key.rs`).
 pub fn record_with_key(store: Store) {
+    if store.screen.get_untracked() != crate::store::Screen::Chat {
+        store.notice.set(Some(tr("Open a conversation or a channel to record a voice message.").into()));
+        return;
+    }
     let shown = store.current.get_untracked();
     let last = LAST_FOCUSED.get();
     let start = RECORDS.with(|r| {
@@ -384,6 +402,29 @@ pub fn record_with_key(store: Store) {
     if let Some(start) = start {
         start();
     }
+}
+
+/// A conversation shown again in the stage (opened, or come back to from elsewhere): its message box takes the focus,
+/// its caret after its last character or file, so Enter sends what it holds. Not while a dialog is open over it, nor
+/// with the focus already in a field shown (another box, a thread's).
+pub fn focus_shown(store: Store, channel_id: Id) {
+    if store.dialog.get_untracked().is_some() {
+        return;
+    }
+    let Some(prompt) = prompt_of((channel_id, None)) else { return };
+    let typing_elsewhere = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element()).is_some_and(|e| {
+        let tag = e.tag_name();
+        let editable =
+            tag == "INPUT" || tag == "TEXTAREA" || e.get_attribute("contenteditable").is_some_and(|c| c != "false");
+        // (A field of a view gone, inert now, is not where one types.)
+        editable && e.closest("[inert]").ok().flatten().is_none()
+    });
+    if typing_elsewhere {
+        return;
+    }
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &JsValue::from_str("end"), &JsValue::TRUE);
+    call(&prompt, "focus", &[options.into()]);
 }
 
 fn prompt_of(key: DraftKey) -> Option<JsValue> {
@@ -452,7 +493,11 @@ fn settle(store: Store, key: DraftKey, upload: &str, into: Option<Attachment>) {
 /// after a reload is in the draft already. Once it is in, it takes its place, in the message box open then if one is,
 /// else in the draft.
 pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::Blob, fresh: bool) {
-    if IMAGE_TYPES.contains(&upload.mime.as_str())
+    // (A picture shows, and a video or a sound plays, from this device's copy while it uploads.)
+    let shown_here = IMAGE_TYPES.contains(&upload.mime.as_str())
+        || upload.mime.starts_with("video/")
+        || upload.mime.starts_with("audio/");
+    if shown_here
         && let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob)
     {
         PREVIEWS.with(|p| p.borrow_mut().insert(upload.key.clone(), url));
@@ -480,6 +525,18 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
     spawn_local(async move {
         let result = upload_retrying(store, key, &upload, &blob).await;
         crate::activity::end_attaching(key);
+        // A voice message the server refused stays: in its message box, and its bytes on this device, so that it is
+        // tried again when Polybius opens next. A recording is never lost to an upload that failed.
+        if upload.voice_ms.is_some()
+            && let Some(Err(e)) = &result
+            && e.status != 401
+        {
+            store.notice.set(Some(trf(
+                "The voice message could not be uploaded ({problem}). It stays in the message box and on this device, and is tried again when Polybius opens next.",
+                &[("problem", &e.message)],
+            )));
+            return;
+        }
         crate::keep::forget_upload(&upload.key);
         if let Some(url) = PREVIEWS.with(|p| p.borrow_mut().remove(&upload.key)) {
             // The miniature switches to the uploaded picture first, so the preview is not needed past this point.
@@ -508,18 +565,22 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
     });
 }
 
-/// How long a voice message in a message box waits for its transcript (the server makes it as it is uploaded), and how
-/// often it asks, in milliseconds.
-const TRANSCRIPT_WAIT_MS: u32 = 120_000;
+/// How long a voice message in a message box waits for its transcript at most (the server makes it as it is uploaded:
+/// a long one, or one behind others on the card, can take minutes), and how often it asks, in milliseconds: often at
+/// first, then less.
+const TRANSCRIPT_WAIT_MS: u32 = 30 * 60_000;
 const TRANSCRIPT_EVERY_MS: u32 = 2_000;
+const TRANSCRIPT_LATER_EVERY_MS: u32 = 5_000;
+const TRANSCRIPT_SOON_MS: u32 = 120_000;
 
 /// Asks for the transcript of the voice message `id` in a place's draft until it is made, then gives it to its chip
-/// (shown in its preview) and to the draft: while it is still there, a couple of minutes at most.
+/// (shown in its preview, where it may then be corrected) and to the draft: as long as it is still there.
 async fn await_transcript(store: Store, key: DraftKey, id: Id) {
     let mut waited = 0;
     while waited < TRANSCRIPT_WAIT_MS {
-        TimeoutFuture::new(TRANSCRIPT_EVERY_MS).await;
-        waited += TRANSCRIPT_EVERY_MS;
+        let every = if waited < TRANSCRIPT_SOON_MS { TRANSCRIPT_EVERY_MS } else { TRANSCRIPT_LATER_EVERY_MS };
+        TimeoutFuture::new(every).await;
+        waited += every;
         let held = store.draft(key).files.iter().any(|f| matches!(f, DraftFile::Uploaded(a) if a.id == id));
         if !held && prompt_of(key).is_none_or(|prompt| !content(&prompt).files.iter().any(|f| f.id == Some(id))) {
             return;
@@ -639,7 +700,9 @@ pub fn resume(store: Store, mut uploads: Vec<(DraftKey, Upload)>) {
             }
         }
         if came_back {
-            store.notice.set(Some(tr("A message was still being sent when the page closed. It waits in its message box.").into()));
+            store
+                .notice
+                .set(Some(tr("A message was still being sent when the page closed. It waits in its message box.").into()));
         }
         for left in &recordings {
             if let Some(with) = left.with.as_ref().filter(|_| store.channel(left.key.0).is_some()) {
@@ -832,12 +895,66 @@ fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &J
 /// otherwise hold it for as long as the browser cares to.
 const POST_WAIT_MS: u32 = 30_000;
 
-/// Posts a message (text, attachments, or both) and shows it at once.
-async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: String, attachments: Vec<Id>) -> api::ApiResult<()> {
+/// How long a message whose answer was lost waits before it is sent again, once, with its sending key (milliseconds).
+const RESEND_AFTER_MS: u32 = 2_000;
+
+/// What a message on its way is: its place, its text and its files.
+type Sending = (DraftKey, String, Vec<Id>);
+
+thread_local! {
+    /// The sending key of each message not known to have arrived, by what it is (its place, text and files): sent again
+    /// (by itself, or by its writer once it came back to the box), it keeps its key, and the server posts it once.
+    static SEND_KEYS: std::cell::RefCell<std::collections::HashMap<Sending, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// One's own message arrived in a place, live: the sending keys kept there are done with (a message whose answer was
+/// lost, and that was posted, arrived before it).
+pub fn forget_send_keys(place: DraftKey) {
+    SEND_KEYS.with_borrow_mut(|keys| keys.retain(|(at, _, _), _| *at != place));
+}
+
+/// A new sending key: unlikely ever to be another's.
+fn new_send_key() -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (now, random) = (js_sys::Date::now() as u64, (js_sys::Math::random() * 9_007_199_254_740_991.0) as u64);
+    format!("{now:x}-{random:x}")
+}
+
+/// Posts a message (text, attachments, or both), on its way as `leaving` (see `sending`), and shows it at once. With its
+/// sending key: an answer lost, it is sent again once; still lost, and not seen arriving live, its key is kept for when
+/// it is sent again from the box.
+async fn post(
+    store: Store,
+    channel_id: Id,
+    thread_root: Option<Id>,
+    body: String,
+    attachments: Vec<Id>,
+    leaving: &str,
+) -> api::ApiResult<()> {
+    let what = ((channel_id, thread_root), body.clone(), attachments.clone());
+    let key = SEND_KEYS.with_borrow_mut(|keys| keys.entry(what.clone()).or_insert_with(new_send_key).clone());
     let form = NewMessage { body, thread_root, attachments, anchor: None };
-    let message = api::post_within::<Message>(&format!("/api/channels/{channel_id}/messages"), &form, POST_WAIT_MS).await?;
+    let path = format!("/api/channels/{channel_id}/messages");
+    let mut sent = api::post_keyed_within::<Message>(&path, &form, POST_WAIT_MS, &key).await;
+    if sent.as_ref().is_err_and(api::ApiError::unanswered) {
+        gloo_timers::future::TimeoutFuture::new(RESEND_AFTER_MS).await;
+        sent = api::post_keyed_within::<Message>(&path, &form, POST_WAIT_MS, &key).await;
+    }
+    // (Answered, posted or refused, or seen arriving live: its key is done with, so the same words sent later are
+    // another message.)
+    if !sent.as_ref().is_err_and(api::ApiError::unanswered) || crate::sending::arrived(store, leaving) {
+        SEND_KEYS.with_borrow_mut(|keys| keys.remove(&what));
+    }
+    let message = sent?;
     // The live event brings it too; showing it now, in the pane of its place, covers a live connection that is down.
+    // (A conversation shown from further back goes back to its latest, which holds it: put after what shows, it would
+    // leave out what came between.)
     for pane in store.showing(&message) {
+        if !pane.in_thread && pane.more_after.get_untracked() {
+            store.back_to_latest();
+            continue;
+        }
         pane.messages.update(|list| {
             if !list.iter().any(|m| m.id == message.id) {
                 list.push(message.clone());
@@ -868,7 +985,7 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
     let body = written.marked();
     let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
     crate::sending::posting(store, &leaving, &body);
-    let result = post(store, key.0, key.1, body, attachments).await;
+    let result = post(store, key.0, key.1, body, attachments, &leaving).await;
     if let Err(e) = result
         && !crate::sending::arrived(store, &leaving)
     {
@@ -991,7 +1108,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         let body = written.with_voice(&voice).marked();
                         let attachments = std::iter::once(voice.id).chain(files).collect();
                         crate::sending::posting(store, &leaving, &body);
-                        let result = post(store, channel_id, thread_root, body, attachments).await;
+                        let result = post(store, channel_id, thread_root, body, attachments, &leaving).await;
                         if let Err(e) = result
                             && !crate::sending::arrived(store, &leaving)
                         {
@@ -1129,7 +1246,27 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             set("onSpeed", &on_speed.into_js_value());
             set("onSeek", &on_seek.into_js_value());
             set("onDiscard", &on_discard.into_js_value());
+            // The box asks how the message goes on (suggestions on): the server's words, given back for that text.
+            let on_suggest = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                let Some(text) = value.as_string() else { return };
+                let form = polybius_protocol::SuggestFor {
+                    thread_root,
+                    text: text.clone(),
+                    language: Some(crate::i18n::locale()),
+                };
+                spawn_local(async move {
+                    let path = format!("/api/channels/{channel_id}/suggest");
+                    let Ok(suggestion) = api::post::<polybius_protocol::Suggestion>(&path, &form).await else { return };
+                    if suggestion.text.is_empty() || !handle.is_alive() {
+                        return;
+                    }
+                    if let Some(prompt) = handle.get_clone_untracked() {
+                        call(&prompt, "offerSuggestion", &[JsValue::from_str(&text), JsValue::from_str(&suggestion.text)]);
+                    }
+                });
+            });
             set("onCorrect", &on_correct.into_js_value());
+            set("onSuggest", &on_suggest.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
@@ -1170,7 +1307,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         let Some(prompt) = handle.get_clone() else { return };
         let shown = content(&prompt);
         let draft = store.draft(key);
-        if shown.is_empty() {
+        // (Only a box holding nothing at all: a space typed, or a recording under way, is something.)
+        if shown.text.is_empty() && shown.files.is_empty() && shown.voice_at.is_none() {
             if !text.is_empty() || !draft.files.is_empty() {
                 call(&prompt, "setContent", &[to_js(&content_of(&draft))]);
             }
@@ -1178,6 +1316,26 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
         for file in draft.files.iter().filter(|f| !shown.files.iter().any(|s| s.shows(f))) {
             call(&prompt, "insertFile", &[to_js(&FileRef::of_file(file))]);
+        }
+    });
+
+    // What the person wrote in this place on another device shows here as it is there (`drafts::take_own`, which
+    // leaves alone a box the person is writing in).
+    let elsewhere = create_selector(move || store.drafts_elsewhere.with(|all| all.get(&key).copied()));
+    create_effect(move || {
+        if elsewhere.get().is_none() {
+            return;
+        }
+        let Some(prompt) = handle.get_clone() else { return };
+        let draft = store.draft(key);
+        call(&prompt, "setContent", &[to_js(&content_of(&draft))]);
+    });
+
+    // Suggestions as one writes, while a head has them on and the person has not turned them off.
+    create_effect(move || {
+        let on = store.space.with(|s| s.suggestions) && !store.suggestions_off.get();
+        if let Some(prompt) = handle.get_clone() {
+            call(&prompt, "setSuggesting", &[JsValue::from_bool(on)]);
         }
     });
 
@@ -1193,10 +1351,29 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // (The conversation's members hear while a voice message is recorded here, wherever the person is: `App`.)
 
     // The recording's pill shows its state: a recording here, under way or back to (it went on meanwhile).
+    // One recorded on another device of the person's shows here too, its time running as there (`elsewhere`: the
+    // microphone is red only there, and the recording is stopped only there).
+    let elsewhere_recording = create_selector(move || store.recordings_elsewhere.with(|all| all.get(&key).cloned()));
+    let tick = create_signal(0u32);
+    let ticker = Rc::new(RefCell::new(None::<gloo_timers::callback::Interval>));
+    {
+        let ticker = ticker.clone();
+        create_effect(move || {
+            let running = elsewhere_recording.with(|r| r.as_ref().is_some_and(|r| r.held_ms.is_none()));
+            *ticker.borrow_mut() = running.then(|| gloo_timers::callback::Interval::new(250, move || tick.update(|t| *t = t.wrapping_add(1))));
+        });
+    }
+    on_cleanup(move || drop(ticker.borrow_mut().take()));
     create_effect(move || {
         let here = recorder.busy_in(key);
-        let state = if here { "recording" } else { "idle" };
-        let label = if here { recorder.elapsed_text() } else { String::new() };
+        let (state, label) = if here {
+            ("recording", recorder.elapsed_text())
+        } else if let Some(there) = elsewhere_recording.get_clone() {
+            tick.track();
+            ("elsewhere", elsewhere_time(&there, js_sys::Date::now()))
+        } else {
+            ("idle", String::new())
+        };
         if let Some(prompt) = handle.get_clone() {
             call(&prompt, "setRecording", &[to_js(&serde_json::json!({ "state": state, "label": label }))]);
         }
@@ -1204,8 +1381,15 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // While a voice message records here, what is heard of it so far shows in its transcript's menu, growing as its
     // parts are transcribed on the server (`/api/voice/live/{key}`, asked every two seconds).
+    // (So does one recorded on another device of the person's: what is heard of it is theirs to read.)
+    let live_key = create_selector(move || {
+        recorder
+            .live_key_in(key)
+            .or_else(|| elsewhere_recording.with(|r| r.as_ref().map(|r| r.live.clone()).filter(|l| !l.is_empty())))
+    });
+    let live_key_untracked = move || live_key.get_clone_untracked();
     create_effect(move || {
-        let Some(live) = recorder.live_key_in(key) else { return };
+        let Some(live) = live_key.get_clone() else { return };
         spawn_local(async move {
             #[derive(Deserialize)]
             struct Heard {
@@ -1214,7 +1398,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             let mut said = String::new();
             loop {
                 TimeoutFuture::new(2_000).await;
-                if !handle.is_alive() || recorder.live_key_in_untracked(key).as_deref() != Some(live.as_str()) {
+                if !handle.is_alive() || live_key_untracked().as_deref() != Some(live.as_str()) {
                     return;
                 }
                 let Ok(heard) = api::get::<Heard>(&format!("/api/voice/live/{live}")).await else { continue };
@@ -1238,6 +1422,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         div(
             class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             data-size-var="--composer-height",
+            // (In a conversation, on the stage, whose blur over the message box stays whatever shows: chat or profile.
+            // A thread's, outside it, on its own pane.)
+            data-size-var-on=".main-area",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (fault)
@@ -1255,13 +1442,24 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     }
 }
 
+/// A recording's time as another device of the person's shows it, at `now` (milliseconds, this device's clock): from
+/// when it would have begun had it never paused, else its length while paused; 0:00 until it has begun.
+fn elsewhere_time(shown: &polybius_protocol::RecordingShown, now: f64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let ms = match shown.held_ms {
+        _ if shown.live.is_empty() => 0.0,
+        Some(held) => held as f64,
+        None => (now - shown.from as f64).max(0.0),
+    };
+    crate::attachments::clock_text(ms / 1000.0)
+}
+
 /// What went wrong in the place `key` (an agent's work that failed there, said by Polybius: `faults` on the server), as
 /// a bar over its message box with its time, until it is closed (for everyone there) or the agent answers there again.
 /// (Over the box's blur past its top edge, as the line saying who is writing.)
 fn fault_bar(store: Store, key: DraftKey) -> View {
-    let fault = create_selector(move || {
-        store.faults.with(|f| f.iter().find(|f| (f.channel_id, f.thread_root) == key).cloned())
-    });
+    let fault =
+        create_selector(move || store.faults.with(|f| f.iter().find(|f| (f.channel_id, f.thread_root) == key).cloned()));
     view! {
         (match fault.get_clone() {
             Some(fault) => {

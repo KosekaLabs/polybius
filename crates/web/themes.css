@@ -59,18 +59,33 @@
 	   inset there (styles.css, `.msg-follow`). */
 	--msg-join: var(--space-1-5);
 
-	/* How far a header's blur reaches below it, and a pane's bar's past it (into what scrolls under the bar). */
-	--header-ramp: var(--space-4);
-	--bar-ramp: var(--space-2);
+	/* How far a header's blur reaches below it, the message box's above it, and a pane's bar's past it (into what
+	   scrolls under the bar). What scrolls rests just past each. */
+	--header-ramp: calc(var(--space) * 6.4);
+	--composer-ramp: calc(var(--space) * 6.4);
+	--bar-ramp: var(--space-3);
 
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
-	--blur-radius: 8px;
+	/* What stands between a file in a text (a pill, a picture, a voice message) and the words beside it: about a space,
+	   on each side, part of the file itself (never a space character of the text, to delete or leave behind). A file
+	   that leads its line keeps none on its left. Never less than the outline of a picked file needs (2px, 1px from
+	   it) and 2px clear of it, so a picked file's outline never touches or slips under the file beside it. */
+	--chip-gap: max(0.28em, 5px);
+
+	--blur-radius: 4px;
 	--blur-saturate: 1.25;
 	--blur: blur(var(--blur-radius)) saturate(var(--blur-saturate));
-	--blur-slope: 0.06;
 	--blur-step: 1.6px;
-	--blur-slope-tight: 0.2;
-	--blur-step-fine: 0.6px;
+	/* How the blur grows along a ramp: as the square of the distance (slowly at first, then faster), so the eye sees it
+	   come in evenly, with no line where it starts. 1 would grow it evenly (`--blur-step` apart). On a curve, the steps
+	   double from `--blur-first`: 0.5, 1, 2 and 4 px, four layers. */
+	--blur-curve: 2;
+	/* And at half that square: at a distance d along the ramp, ½ d² of the full blur, which is full
+	   at √2 ramps (blur.js). */
+	--blur-gain: 0.5;
+	--blur-first: 0.5px;
+	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
+	--echo-ramp: 64px;
 	--scroll-edge: 10px;
 	--scroll-edge-clear: 2px;
 	--scroll-blur: 12px;
@@ -114,9 +129,8 @@
 	   (prompt.css reads it). */
 	--prompt-line: calc(1.5em + 12px);
 
-	/* Initials on a gradient. */
+	/* A glyph on a gradient (a person without a picture). */
 	--avatar-text: #fff;
-	--avatar-shade: 0 1px 2px rgb(0 0 0 / 0.3);
 
 	/* Motion: three durations for everything that changes (a colour on hover, a tip or a pressed control: fast; a menu,
 	   a switch's pill or a view: mid; a pane or a dialog: slow), and their curves. */
@@ -151,6 +165,16 @@
 	--swatch-bg: rgb(var(--bg));
 }
 
+/* Firefox (and the browsers made from it, Zen among them) draws backdrop blurs slowly: a field's stack of layers was
+   drawn again at every key typed, every move of the caret and every frame of a scroll, and typing lagged on a computer
+   (2026-11-25). There, each layer takes a larger step of blur, so a field is two or three layers rather than five
+   or six: the same reach and the same full blur, in coarser steps. */
+@supports (-moz-appearance: none) {
+	:root {
+		--blur-step: 4px;
+	}
+}
+
 :root.keyboard {
 	--home-bar: 0px;
 	--safe-bottom: 0px;
@@ -163,14 +187,15 @@
 	--keyboard-lift: var(--own-keyboard, 0px);
 }
 
-/* On a phone the row sits in the pane's top corner as a picture sits in a pill, concentric with it: a 36px picture
-   centred in it is a space from the pane's top, as from its side. The panes stand a space below the safe area's edge,
+/* On a phone the workspace's 36px picture stands as far from the pane's top as from its side: the bar's space and
+   the row's half space (`.pane-head`'s px-1, `.side-row`), the row centring the picture in its height. The panes
+   stand a space below the safe area's edge,
    as on a computer: in a home-screen app iOS 26 draws a blur of its own under its status bar, reaching a little below
    it, over the page, which no style reaches (a band of the app's background behind the clock was tried: iOS blurs over
    it all the same); a space lower, the top line is clear of it. */
 @media (max-width: 767px) {
 	:root {
-		--top-inset: calc(var(--radius) - var(--entry-height) / 2);
+		--top-inset: calc(var(--space) + var(--space-1-2) - (var(--entry-height) - 2.25rem) / 2);
 	}
 }
 

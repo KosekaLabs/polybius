@@ -1,5 +1,5 @@
 //! The interface's small parts, shared by every screen: icons (Solar, drawn in the text's colour), people's pictures
-//! (their profile picture, or their initials on a gradient of the theme), channel badges, and the floating dialog.
+//! (their profile picture, or a person on a gradient of the theme), channel badges, and the floating dialog.
 
 use polybius_protocol::Id;
 use sycamore::{prelude::*, web::StringAttribute};
@@ -20,18 +20,11 @@ pub fn icon(name: impl AsRef<str>, class: &str) -> View {
     view! { span(class=class, style=style, aria-hidden="true") }
 }
 
-/// Up to two initials of a name.
-pub fn initials(name: &str) -> String {
-    let mut letters = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
-    let first = letters.next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
-    match letters.next() {
-        Some(second) => format!("{first}{}", second.to_uppercase()),
-        None => first,
-    }
-}
+/// The person drawn for someone without a picture.
+pub const PERSON: &str = "user-rounded";
 
-/// Someone's picture: their profile picture, or their initials on one of the theme's gradients (an agent's: a star on
-/// the accent). It follows their profile as it changes. `size` gives its classes (`h-9 w-9 text-xs`).
+/// Someone's picture: their profile picture, or a person (never initials, whatever their name holds) on one of the
+/// theme's gradients (an agent's: a star on the accent). The person is not the profile's own icon (`user-circle`). It follows their profile as it changes. `size` gives its classes (`h-9 w-9 text-xs`).
 pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
     let who = create_selector(move || store.user(user_id).map(|u| (u.display_name, u.avatar, u.is_agent)));
     view! {
@@ -45,16 +38,16 @@ pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
             },
             Some((name, None, false)) => {
                 let class = format!("avatar g{} {size}", user_id.rem_euclid(3));
-                let letters = initials(&name);
-                view! { span(class=class, title=name) { (letters) } }
+                view! { span(class=class, title=name) { (icon(PERSON, "h-[55%] w-[55%]")) } }
             }
-            None => view! { span(class=format!("avatar g0 {size}")) { "?" } },
+            None => view! { span(class=format!("avatar g0 {size}")) { (icon(PERSON, "h-[55%] w-[55%]")) } },
         })
     }
 }
 
-/// The workspace's icon: the picture the admin set, else Polybius's own on a disc of glass. `size` gives its classes
-/// (`h-9 w-9`), `mark` the size of Polybius's own inside it.
+/// The workspace's icon: the picture a head set, else a workspace's own glyph (buildings) in a soft circle of the
+/// accent, as a channel's hash (never Polybius's mark: the workspace is its people's, not the app's). `size` gives its
+/// classes (`h-9 w-9`), `mark` the size of the glyph inside it.
 pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> View {
     let version = create_selector(move || store.space.with(|s| s.icon));
     view! {
@@ -63,11 +56,7 @@ pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> V
                 let src = crate::api::ws_path(&format!("/api/space/icon?v={version}"));
                 view! { img(class=format!("face-picture rounded-full {size}"), src=src, alt="", draggable="false") }
             }
-            None => view! {
-                span(class=format!("face-picture grid place-items-center rounded-full glass-chip {size}")) {
-                    img(src="/icons/mark.svg", alt="", class=format!("polybius-mark {mark}"))
-                }
-            },
+            None => channel_badge(Some("linear/buildings-2".into()), size, mark),
         })
     }
 }
@@ -130,9 +119,7 @@ pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, widt
             .flatten()
             .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
         // (On a phone, a field focused unasked brings up the keyboard over half the dialog.)
-        let coarse =
-            web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|q| q.matches());
-        let _ = match field.filter(|_| !coarse) {
+        let _ = match field.filter(|_| !touch_only()) {
             Some(field) => field.focus(),
             None => pane.focus(),
         };
@@ -343,16 +330,161 @@ pub fn layer_class(shown: bool) -> &'static str {
     if shown { "view-layer" } else { "view-layer away" }
 }
 
+/// A picture that may be changed (one's own, an agent's, a channel's, the workspace's icon), the app's only way to
+/// change one: the picture itself is the button (under the pointer, a camera comes over it as the picture blurs behind
+/// it), and the way to remove it lies just below it, kept in its place, unseen, while there is none (nothing moves
+/// when one comes or goes). `picture` is the picture as shown; `label` says what a press does ("Change the picture");
+/// `on_file` takes the file picked.
+pub fn picture_editor(
+    picture: View,
+    label: impl Fn() -> String + Copy + 'static,
+    has_picture: impl Fn() -> bool + Copy + 'static,
+    uploading: impl Fn() -> bool + Copy + 'static,
+    on_file: impl Fn(web_sys::Event) + 'static,
+    remove: impl Fn() + Copy + 'static,
+) -> View {
+    let picker = create_node_ref();
+    let pick = move |_| {
+        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+            input.click();
+        }
+    };
+    view! {
+        div(class="picture-edit") {
+            input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_file)
+            button(
+                r#type="button",
+                class=move || if uploading() { "picture-change busy" } else { "picture-change" },
+                aria-label=move || if uploading() { tr("Uploading…").to_string() } else { label() },
+                title=move || if uploading() { tr("Uploading…").to_string() } else { label() },
+                disabled=uploading,
+                on:click=pick,
+            ) {
+                (picture)
+                span(class="picture-veil", aria-hidden="true") { (icon("camera-add", "h-[38%] w-[38%]")) }
+            }
+            button(
+                r#type="button",
+                class=move || if has_picture() { "btn btn-small btn-danger" } else { "btn btn-small btn-danger invisible" },
+                on:click=move |_| remove(),
+            ) { (tr("Remove")) }
+        }
+    }
+}
+
+/// A number field, the app's only one that steps: the value, its unit after it (a "K" of thousands, say: dimmer, part
+/// of the field, never typed or erased), and a step up and a step down stacked on its right, inside it; ↑ and ↓ in the
+/// field step it as they do. What is typed is kept (`commit`) when the field is left or Enter is pressed. `label` names
+/// it for screen readers; `more` and `less` name its steps (their tips); `can` says whether a step up (`true`) or down
+/// may be taken, `step` takes it.
+#[allow(clippy::too_many_arguments)]
+pub fn stepper(
+    label: String,
+    title: Option<String>,
+    unit: Option<String>,
+    (more, less): (String, String),
+    typed: Signal<String>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    can: impl Fn(bool) -> bool + Copy + 'static,
+    step: impl Fn(bool) + Copy + 'static,
+    commit: impl Fn() + Copy + 'static,
+) -> View {
+    let input = create_node_ref();
+    // (As wide as what it holds, so the unit follows the value.)
+    let width = move || format!("width: {}ch", typed.with(|t| t.chars().count()).max(1));
+    let on_key = move |e: web_sys::KeyboardEvent| {
+        let up = match e.key().as_str() {
+            "ArrowUp" => true,
+            "ArrowDown" => false,
+            _ => return,
+        };
+        e.prevent_default();
+        commit();
+        if can(up) {
+            step(up);
+        }
+    };
+    // (A press anywhere in the field but its steps puts the caret in the value.)
+    let focus_value = move |e: web_sys::MouseEvent| {
+        let on_step = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|t| t.closest(".stepper-step").ok().flatten().is_some());
+        if on_step {
+            return;
+        }
+        if let Some(field) = input.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+            e.prevent_default();
+            let _ = field.focus();
+        }
+    };
+    let arrow = move |up: bool, name: String| {
+        let (glyph, name_label) = (if up { "alt-arrow-up" } else { "alt-arrow-down" }, name.clone());
+        view! {
+            button(
+                r#type="button",
+                class="stepper-step",
+                tabindex="-1",
+                aria-label=name_label,
+                title=name,
+                disabled=move || disabled() || !can(up),
+                on:click=move |_| {
+                    commit();
+                    step(up);
+                },
+            ) { (icon(glyph, "h-3 w-3")) }
+        }
+    };
+    let title = title.unwrap_or_default();
+    let group_label = label.clone();
+    let (up_view, down_view) = (arrow(true, more), arrow(false, less));
+    let unit_view = match unit {
+        Some(unit) => view! { span(class="stepper-unit", aria-hidden="true") { (unit) } },
+        None => view! {},
+    };
+    view! {
+        div(
+            class=move || if disabled() { "field stepper disabled" } else { "field stepper" },
+            role="group",
+            aria-label=group_label,
+            on:mousedown=focus_value,
+        ) {
+            input(
+                r#ref=input,
+                class="stepper-value",
+                r#type="text",
+                inputmode="numeric",
+                aria-label=label,
+                title=title,
+                style=width,
+                disabled=disabled,
+                bind:value=typed,
+                on:change=move |_| commit(),
+                on:keydown=on_key,
+            )
+            (unit_view)
+            span(class="stepper-steps") {
+                (up_view)
+                (down_view)
+            }
+        }
+    }
+}
+
+/// Whether the page is used with a finger (a phone, a tablet): there, a field focused unasked brings the keyboard up,
+/// so nothing takes the focus by itself.
+pub fn touch_only() -> bool {
+    web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|q| q.matches())
+}
+
 /// The `inert` attribute of a view kept hidden: it takes no focus, no click and no key, and screen readers skip it.
 pub fn inert(hidden: bool) -> Option<&'static str> {
     hidden.then_some("")
 }
 
-/// Runs `change` (a switch from one view to another) as a quick cross-fade where the browser has view transitions,
-/// else at once. The page is pictured before and after, so the glass and its blurs fade as they look. One runs at a
-/// time, and none is left hanging (`transition.rs`).
+/// Runs `change` (a switch from one view to another) at once: the views it swaps (each a `view-layer`) cross-fade
+/// (styles.css) under the stage's blurs, which stay as they are, never pictured, hidden or drawn again. (A view
+/// transition pictured the page, and a browser may picture it without its blurs: they went for a moment, then came
+/// back at once.)
 pub fn cross_fade(change: impl FnOnce() + 'static) {
-    crate::transition::run(crate::transition::Kind::Switch, change);
+    change();
 }
 
 /// Says that the lists one drags to reorder (`public/ui/reorder.js`) are about to change their order: their entries are
@@ -368,6 +500,15 @@ pub fn before_reorder() {
     if let Some((snapshot, island)) = snapshot {
         let _ = snapshot.call0(&island);
     }
+}
+
+/// Whether an element shows: in sight (`in_sight`), and not in a view kept hidden under another (`layer_class`).
+pub fn shown(node: NodeRef) -> bool {
+    in_sight(node)
+        && node
+            .try_get()
+            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            .is_some_and(|e| e.closest(".view-layer.away").ok().flatten().is_none())
 }
 
 /// Whether an element is in sight: the page shows, and part of the element is inside the window. What asks the server

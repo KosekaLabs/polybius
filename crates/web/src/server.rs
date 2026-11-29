@@ -10,11 +10,10 @@
 //! The view stays in the page while another shows (as the conversation stays under the settings), so the terminals go
 //! on, drawn and connected; the stats' live connection is open only while it shows.
 //!
-//! The server button sits in one's own element at the sidebar's foot, left of the gear, for whoever has the view. Where
-//! the page's live connection to the server stands is said to everyone under the workspace's name, at the sidebar's
-//! top: a small light and a word or two (`status_line`): connected, connecting, reconnecting, or offline when the device
-//! itself has no network. While it is down the view says so too, with the time of the last contact, and the stats and
-//! the terminals come back by themselves with it.
+//! The server button sits in one's own element at the sidebar's foot, left of the gear, for whoever has the view. While
+//! the page's live connection to the server is down the view says so, with the time of the last contact, and the stats
+//! and the terminals come back by themselves with it. (Nothing says the connection is up: the main area's connecting
+//! screen, with the mark, is the only sign that the page is still reaching the server.)
 
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
@@ -64,23 +63,6 @@ fn link(store: Store) -> Link {
     }
 }
 
-fn link_words(link: Link) -> &'static str {
-    match link {
-        Link::Up => tr("Connected"),
-        Link::Down => tr("Reconnecting…"),
-        Link::Connecting => tr("Connecting…"),
-        Link::Offline => tr("Offline"),
-    }
-}
-
-fn link_light(link: Link) -> &'static str {
-    match link {
-        Link::Up => "link-light",
-        Link::Down | Link::Connecting => "link-light waiting",
-        Link::Offline => "link-light down",
-    }
-}
-
 /// Keeps `device_online` as the browser says, listening once for the page's life.
 fn watch_device(store: Store) {
     thread_local!(static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -92,18 +74,6 @@ fn watch_device(store: Store) {
         let listener = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || store.device_online.set(up));
         let _ = window.add_event_listener_with_callback(kind, listener.as_ref().unchecked_ref());
         listener.forget();
-    }
-}
-
-/// Where the connection stands, under the workspace's name: a light, then a word or two. For everyone.
-pub fn status_line(store: Store) -> View {
-    watch_device(store);
-    let state = create_selector(move || link(store));
-    view! {
-        span(class="link-status", role="status", aria-live="polite") {
-            span(class=move || link_light(state.get()), aria-hidden="true")
-            span(class="truncate") { (move || link_words(state.get())) }
-        }
     }
 }
 
@@ -138,6 +108,19 @@ enum Side {
     Settings,
 }
 
+/// A choice in the header: the resources (on a phone, their stats alone, or the terminals alone, when there are both),
+/// or the admin's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Resources,
+    Stats,
+    Terminal,
+    Admin,
+}
+
+/// The admin's settings' icon: a shield with a keyhole, never the gear of one's own settings.
+const ADMIN_ICON: &str = "shield-keyhole-minimalistic";
+
 /// Opens the Server view (cross-faded, unless the sidebar slides away over it on a phone).
 pub fn open(store: Store) {
     if store.screen.get_untracked() == Screen::Server {
@@ -150,27 +133,32 @@ pub fn open(store: Store) {
     }
 }
 
-/// The server button, in one's own element at the sidebar's foot, left of the gear: for whoever has the view.
-pub fn foot_button(store: Store) -> View {
+/// The server's own pill, under the workspace's at the top of the sidebar, for whoever has its view (an admin): its
+/// icon and name, a quiet mark while an update of Polybius is out (for those who may update), and the view it opens.
+pub fn side_pill(store: Store) -> View {
     let has = create_selector(move || has_view(store));
     let current = create_selector(move || store.screen.get() == Screen::Server);
     view! {
         (if has.get() {
             view! {
-                button(
-                    r#type="button",
-                    class="btn btn-icon side-action server-button",
-                    aria-label=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
-                    title=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
-                    aria-pressed=move || current.get().to_string(),
-                    on:click=move |_| open(store),
-                ) {
-                    (icon("server-minimalistic", "h-5 w-5"))
-                    (if store.update_available.get() {
-                        view! { span(class="dot update-mark", aria-hidden="true") }
-                    } else {
-                        view! {}
-                    })
+                div(class="side-entry server-entry") {
+                    button(
+                        r#type="button",
+                        class=move || if current.get() { "row-pill side-row server-pill active" } else { "row-pill side-row server-pill" },
+                        aria-current=move || if current.get() { "page" } else { "false" },
+                        aria-label=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
+                        on:click=move |_| open(store),
+                    ) {
+                        span(class="relative inline-flex flex-none") {
+                            span(class="channel-badge server-badge h-9 w-9") { (icon("server-minimalistic", "h-[18px] w-[18px]")) }
+                            (if store.update_available.get() {
+                                view! { span(class="dot update-mark", aria-hidden="true") }
+                            } else {
+                                view! {}
+                            })
+                        }
+                        span(class="min-w-0 flex-1 truncate") { (tr("Server")) }
+                    }
                 }
             }
         } else {
@@ -336,48 +324,73 @@ fn header(
             view! { p(class="truncate text-xs text-muted") { (tr("Your terminals on the server")) } }
         }
     };
-    // The resources or the settings, for whoever has both.
+    // What the view shows. On a computer: the resources (the stats and the terminals, side by side) or the admin's
+    // settings, for whoever has both. On a phone, where the stats and the terminals take turns, one choice among all
+    // that shows: the resources, the terminals, the admin's settings.
     let choose = move || {
-        if !sides.get() {
-            return view! {};
-        }
+        let configures = sides.get();
+        let parts = both.get();
         untrack(|| {
-            let segments = [(Side::Resources, "chart-2", tr("Resources")), (Side::Settings, "settings-minimalistic", tr("Settings"))]
-                .into_iter()
-                .map(|(value, glyph, label)| {
-                    let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
-                    Segment::new(value, content).named(label).with_tip(label)
+            let mut phone = Vec::new();
+            if parts {
+                phone.push((Tab::Stats, "chart-2", tr("Resources")));
+                phone.push((Tab::Terminal, "programming", tr("Terminal")));
+            } else if configures {
+                phone.push((Tab::Resources, "chart-2", tr("Resources")));
+            }
+            if configures {
+                phone.push((Tab::Admin, ADMIN_ICON, tr("Admin")));
+            }
+            let computer = if configures {
+                vec![(Tab::Resources, "chart-2", tr("Resources")), (Tab::Admin, ADMIN_ICON, tr("Admin"))]
+            } else {
+                Vec::new()
+            };
+            let segments = |tabs: Vec<(Tab, &'static str, &'static str)>| {
+                tabs.into_iter()
+                    .map(|(value, glyph, label)| {
+                        let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
+                        Segment::new(value, content).named(label).with_tip(label)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let show = move |tab: Tab| {
+                crate::ui::cross_fade(move || match tab {
+                    Tab::Admin => side.set(Side::Settings),
+                    Tab::Resources => side.set(Side::Resources),
+                    Tab::Stats | Tab::Terminal => {
+                        side.set(Side::Resources);
+                        terminals.part.set(if tab == Tab::Stats { Part::Stats } else { Part::Terminal });
+                    }
                 })
-                .collect::<Vec<_>>();
-            let show = move |value| crate::ui::cross_fade(move || side.set(value));
-            segmented(segments, move || Some(side.get()), show, "glass-chip shrink-0", tr("Show"))
-        })
-    };
-    let parts = move || {
-        if !both.get() || side.get() == Side::Settings {
-            return view! {};
-        }
-        untrack(|| {
-            let segments = [(Part::Stats, "chart-2", tr("Stats")), (Part::Terminal, "programming", tr("Terminal"))]
-                .into_iter()
-                .map(|(part, glyph, label)| {
-                    let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
-                    Segment::new(part, content).named(label).with_tip(label)
-                })
-                .collect::<Vec<_>>();
-            let show = move |part| crate::ui::cross_fade(move || terminals.part.set(part));
-            segmented(segments, move || Some(terminals.part.get()), show, "glass-chip shrink-0 md:hidden", tr("Parts"))
+            };
+            let chosen = move |phone: bool| {
+                if side.get() == Side::Settings {
+                    Tab::Admin
+                } else if phone && both.get() {
+                    if terminals.part.get() == Part::Terminal { Tab::Terminal } else { Tab::Stats }
+                } else {
+                    Tab::Resources
+                }
+            };
+            let phone = (phone.len() > 1).then(|| {
+                segmented(segments(phone), move || Some(chosen(true)), show, "glass-chip shrink-0 md:hidden", tr("Show"))
+            });
+            let computer = (computer.len() > 1).then(|| {
+                segmented(segments(computer), move || Some(chosen(false)), show, "glass-chip shrink-0 hidden md:inline-flex", tr("Show"))
+            });
+            let (phone, computer) = (phone.unwrap_or_default(), computer.unwrap_or_default());
+            view! { (phone) (computer) }
         })
     };
     view! {
-        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
             div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
                 (crate::ui::channel_badge(Some("server-minimalistic".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
                 div(class="min-w-0 flex-1 px-1/3") {
                     h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (tr("Server")) }
                     (subtitle)
                 }
-                (parts)
                 (choose)
             }
         }
@@ -418,13 +431,14 @@ pub fn ServerView() -> View {
             view! {
                 div(
                     class="server-settings glass-page absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                    style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+                    style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--header-ramp) + var(--safe-bottom));",
                 ) {
                     div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
                 }
             }
         })
     };
+    watch_device(store);
     let state = create_selector(move || link(store));
     let height = create_signal(
         storage()
@@ -502,26 +516,11 @@ pub fn ServerView() -> View {
                 (terminals_pane)
             }
             div(class="server-settings-layer", "inert"=move || crate::ui::inert(side.get() != Side::Settings)) {
+                // (The cards pass under the header and down to the window's edge through the stage's blurs, as the
+                // settings' do: app.rs.)
                 (settings)
-                div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
             }
             (down)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_connection_in_words() {
-        assert_eq!(link_words(Link::Up), "Connected");
-        assert_eq!(link_words(Link::Down), "Reconnecting…");
-        assert_eq!(link_words(Link::Offline), "Offline");
-        assert_eq!(link_light(Link::Up), "link-light");
-        assert_eq!(link_light(Link::Down), "link-light waiting");
-        assert_eq!(link_light(Link::Connecting), "link-light waiting");
-        assert_eq!(link_light(Link::Offline), "link-light down");
     }
 }

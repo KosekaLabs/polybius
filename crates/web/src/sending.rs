@@ -205,7 +205,7 @@ fn bubble(store: Store, id: String) -> View {
     });
     let me = store.me_id();
     let name = store.user(me).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
-    let picture = avatar(store, me, "h-9 w-9 text-xs");
+    let picture = avatar(store, me, "h-9 w-9");
     let tag = role_tag_in(store, me, store.current.get_untracked());
     view! {
         div(class="draft-live spawn mt-1", data-sending="", aria-live="off") {

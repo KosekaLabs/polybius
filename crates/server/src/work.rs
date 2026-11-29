@@ -110,8 +110,8 @@ pub async fn message_session_as(
     session::message(crate::jobs::Seat::new(at, agent), text, kind, from).await
 }
 
-/// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed,
-/// or the agents' conduct): those at work at once, the others with their next input (see `session::tell_all`).
+/// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
+/// those at work at once, the others with their next input (see `session::tell_all`).
 /// Answers how many sessions it reaches.
 pub async fn tell_every_session(text: &str) -> usize {
     session::tell_all(text).await
@@ -541,8 +541,10 @@ pub(crate) fn browser(chrome: &FsPath, profile: &FsPath) -> Result<tokio::proces
 
 /// The whole app tried in a real browser before an update installs it (`test`, the build's
 /// `crates/web/tests/e2e/app.test.mjs`): Node (`node`, its folder), the agents' headless browser (`chrome`), the new
-/// server (`binary`) and web client (`site`), all read only, contained without the network (the test's server and
-/// browser speak over the container's own loopback), with a private `/tmp` for their data and what a failure shows.
+/// server (`binary`) and web client (`site`), all read only, contained with a private `/tmp` for their data and what a
+/// failure shows. With the network: the test's call joins two pages by WebRTC, which never uses the loopback (Chrome
+/// leaves it out of the networks it looks through), so without a network the pages find no way to each other. (Its
+/// server listens on the loopback alone, and is given no ICE servers.)
 pub(crate) fn browser_test(
     node: &FsPath,
     chrome: &FsPath,
@@ -551,7 +553,7 @@ pub(crate) fn browser_test(
     site: &FsPath,
 ) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
-    let mut command = jail(&bwrap, false);
+    let mut command = jail(&bwrap, true);
     for folder in [Some(node), chrome.parent(), test.parent(), binary.parent(), Some(site)].into_iter().flatten() {
         command.arg("--ro-bind").arg(folder.as_os_str()).arg(folder.as_os_str());
     }
@@ -969,9 +971,7 @@ fn instructions(
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
          agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
          {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
-         asked to approve it when your work ends. The agents' conduct (the rules given before it, above) is the same: to \
-         change it, write its whole new version to {conduct}; an admin is asked to approve it when your work ends, and \
-         nothing changes until one does. Each channel you are given is there under its repository's name: `<name>` is \
+         asked to approve it when your work ends. Each channel you are given is there under its repository's name: `<name>` is \
          your copy of it, on its own main branch (named below), where you work; `<name>.git`, beside it, is the \
          repository itself, all its branches and history, read only; and `<name>.data` is the channel's data folder, when \
          you are given it (those are listed further down). Yours:\n\
@@ -998,7 +998,6 @@ fn instructions(
         root = view::WORKSPACE,
         instructions = INSTRUCTIONS,
         proposal = view.proposal().display(),
-        conduct = view.proposal().with_file_name(crate::conduct::FILE).display(),
         listed = listed.join("\n"),
         slot = view::TOOLS,
         home = view.home().display(),
@@ -1052,9 +1051,8 @@ pub(crate) async fn take_proposal(state: &AppState, max: usize) -> Result<Option
     take_proposal_of(state, INSTRUCTIONS, max).await
 }
 
-/// The same, for the proposal in the file `file` of the agent's proposals (the workspace's instructions, or the agents'
-/// conduct: see `conduct::offer`).
-pub(crate) async fn take_proposal_of(state: &AppState, file: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+/// The same, for the proposal in the file `file` of the agent's proposals.
+async fn take_proposal_of(state: &AppState, file: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
     use base64::Engine;
     let (agent, proposals) = (state.layout.agent(), state.layout.proposals());
     // (Nothing there: no container to start.)
@@ -1223,11 +1221,20 @@ async fn prepare_in(
         // The copy knows no remote: the agent reads the repository itself, and never pushes.
         copy_git(state, &path, None, &["remote", "remove", "origin"], &[]).await?;
         reset(state, &copy, &repo, &copy.base).await?;
-        lanes::restore(state, &copy).await;
     }
-    // What lanes it begins with, so that those it deletes are kept no more, and those it never had are (see `lanes`).
+    // The lanes its agent's other sessions kept come into it, made anew or not (see `lanes`); then what lanes it begins
+    // with is noted, so that those it deletes are kept no more, and those it never had are.
+    lanes::restore(state, &copy).await;
     lanes::began(state, &copy).await;
     Ok(Some(copy))
+}
+
+/// Keeps the lanes of a piece of work's copies, which stay, for the agent's next sessions (see `lanes`): a session's own
+/// copies keep theirs as it closes.
+async fn keep_lanes(state: &AppState, copies: &[Copy]) {
+    for copy in copies.iter().filter(|c| c.writable) {
+        lanes::keep(state, copy).await;
+    }
 }
 
 /// Puts a copy back on its main branch, at the commit `to`, with git's own files in it as git makes them (a hook, a
@@ -1414,6 +1421,11 @@ fn contained(
     }
     if let Some(agent_tools) = agent_tools {
         agent_tools.bind(&mut command);
+    }
+    // A resident session's harness runs under this program's supervisor, which keeps the commands it left running in
+    // the background going through a rollover (see `drain`).
+    if resident && program.is_some() {
+        command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
     }
     command.arg(harness.program.as_os_str()).args(&harness.args);
     command
@@ -1851,6 +1863,9 @@ async fn set_up_with(
             if reads_server {
                 told.push_str(crate::server_read::TOLD);
             }
+            if crate::archiving::agent_may(state, me.id).await {
+                told.push_str(crate::archiving::TOLD);
+            }
             if crate::terminal::shared().enabled() && crate::server_read::reads_terminals_for(state, me, asker).await {
                 told.push_str(crate::server_read::TOLD_TERMINALS);
             }
@@ -1968,7 +1983,8 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
-    let system = system_prompt(state, system).await;
+    let listed = tools.as_ref().map(crate::agent_tools::Tools::listed);
+    let system = system_prompt(&system, listed.as_ref());
     Ok(Setup { copies, identity, place, permissions, desk, tools, system, view, gpu, speaks })
 }
 
@@ -1985,12 +2001,77 @@ fn to_post(speaks: bool, at: crate::jobs::Seat, answer: Result<String, String>) 
     })
 }
 
-/// The system prompt the agent is given, after its harness's own: the agents' conduct first, as the admins set it (see
-/// `conduct`), then what Polybius tells it of the workspace and of this piece of work (`told`), then how its sessions go
-/// on. (Read as a session starts: a change to the conduct applies from the next one.)
-async fn system_prompt(state: &AppState, told: String) -> String {
-    let told = format!("{told}\n\n{}", crate::jobs::CONTINUING);
-    crate::conduct::first(crate::conduct::text(&state.accounts).await.as_deref(), &told)
+/// The system prompt the agent is given, after its harness's own: Polybius's manual first (see `manual`: how its work
+/// runs, and each of the tools of `listing`, the tool server's as this agent is given them), then what Polybius tells it
+/// of the workspace and of this piece of work (`told`), then how its sessions go on. Rules of behaviour are not
+/// Polybius's to give: they are each workspace's, in its `AGENTS.md`, which the harness reads.
+fn system_prompt(told: &str, listing: Option<&serde_json::Value>) -> String {
+    let manual = crate::manual::prompt(listing, &format!("mcp__{}__", crate::agent_tools::SERVER));
+    format!(
+        "# Polybius's manual for agents\n\n{manual}\n\n# This workspace and this piece of work\n\n{told}\n\n{}",
+        crate::jobs::CONTINUING
+    )
+}
+
+/// The longest of what an agent may be told in a piece of work, for the self-test: well past what a command line takes
+/// as one argument (128 KiB on Linux), so that it shows the harness never puts it there.
+pub(crate) const LONGEST_TOLD: usize = 512 * 1024;
+
+/// Starts Claude Code's command line as a session's would be, with `program` in its place (one that only ends) and the
+/// whole manual with every tool, then `LONGEST_TOLD` more: whether it starts, in `folder` (for the self-test, see
+/// `selftest`).
+pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), String> {
+    use crate::harness::{Harness, SessionSpec};
+    let layout = Layout::within(folder);
+    let place = (1, None);
+    let sessions = layout.session(place);
+    let given = view::Given {
+        layout: &layout,
+        agent: "agent",
+        copies: &[],
+        archived: &[],
+        data: &[],
+        mounts: &[],
+        masks: &[],
+        sessions: &sessions,
+        place,
+        resident: true,
+    };
+    let view = view::View::of(&given);
+    let told = "Told at length. ".repeat(LONGEST_TOLD / 16);
+    let system = system_prompt(&told, Some(&crate::agent_tools::every_tool()));
+    let spec = SessionSpec {
+        view: &view,
+        folder: &sessions,
+        session: "self-test",
+        resuming: false,
+        resident: true,
+        permissions: "bypass",
+        system: &system,
+        model: Some("a-model"),
+        effort: Some("high"),
+        desk: None,
+        tools: None,
+    };
+    let launch = crate::harness::claude_code::ClaudeCode::at(program).launch(&spec)?;
+    let status = std::process::Command::new(&launch.program)
+        .args(&launch.args)
+        .envs(launch.env.iter().map(|(k, v)| (*k, v)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("Claude Code's command line did not start, told {} KiB ({e})", system.len() / 1024))?;
+    if !status.success() {
+        return Err(format!("its stand-in ended with {status}"));
+    }
+    let told = launch.mounts.iter().find(|m| m.container == FsPath::new(crate::harness::claude_code::SYSTEM_SHOWN));
+    match told.map(|m| std::fs::read_to_string(&m.host)) {
+        Some(Ok(written)) if written == system => Ok(()),
+        Some(Ok(_)) => Err("what the agent is told was not written whole".into()),
+        Some(Err(e)) => Err(format!("what the agent is told could not be read back ({e})")),
+        None => Err("what the agent is told is not shown in its container".into()),
+    }
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -2246,7 +2327,9 @@ pub async fn work(
     let Some(run) = run else {
         // (Cut short by a restart: it stays under way, and is carried on once the server is back.)
         under_way.keep();
-        return Ok(cut(state, &copies, me, &asker, channel, job).await);
+        let done = cut(state, &copies, me, &asker, channel, job).await;
+        keep_lanes(state, &copies).await;
+        return Ok(done);
     };
     let answer = run.answer(&limit_words);
     let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
@@ -2276,9 +2359,9 @@ pub async fn work(
             changes.extend(designs::bring_in(state, copy, me, Some(&asker)).await);
         }
     }
+    keep_lanes(state, &copies).await;
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
-    crate::conduct::offer(state, channel, job.place().1, &asker, me).await;
     // An update it asked for once its work ended starts now, from what just came in (see `updates::after_turn`).
     if crate::updates::after_turn_pending(job.seat()) {
         let (state, seat, failed) = (state.clone(), job.seat(), answer.is_err());
@@ -2319,7 +2402,6 @@ async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel
         }
     }
     crate::instructions::offer(state, channel, job.place().1, asker, me).await;
-    crate::conduct::offer(state, channel, job.place().1, asker, me).await;
     Done { resumes: true, ..Done::ended(crate::ended::cut_short(&me.display_name), changes) }
 }
 
@@ -2476,7 +2558,14 @@ async fn bring_in_as(
         .map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&outgoing);
     let result = match fetched {
-        Ok(ran) if ran.ok => land(state, &repo, copy, me, &asked_by, &identity, &now, &tip, landing).await,
+        Ok(ran) if ran.ok => {
+            // The notes they touched come in with their names as their titles (see `note_titles`).
+            let message = format!("docs: the notes' titles say their names\n\nAsked-by: {asked_by}\n");
+            let tip = crate::note_titles::follow(&state.git, &repo, base, &tip, &message, &identity)
+                .await
+                .unwrap_or_else(|| tip.clone());
+            land(state, &repo, copy, me, &asked_by, &identity, &now, &tip, landing).await
+        }
         Ok(ran) => Err(format!("git fetch failed: {}", ran.stderr.trim())),
         Err(problem) => Err(problem),
     };
@@ -4023,6 +4112,68 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_that_stays_gets_the_lanes_kept_and_keeps_its_own() {
+        let (state, data) = landing_workspace("lanes-stay").await;
+        // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
+        ready_folders(&state.layout).unwrap();
+        let (channel, _, _, _) = channel_with(&state, "lanes-stay", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let own = async |thread: Id| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        };
+        let shared = async || prepare(&state, &claude, channel.clone(), true).await.unwrap().unwrap();
+        let at = async |copy: &Copy, lane: &str| {
+            copy_git(&state, &copy.path, None, &["rev-parse", &format!("refs/heads/{lane}")], &[]).await.ok()
+        };
+        let commit_on = async |copy: &Copy, lane: &str, file: &str| {
+            copy_git(&state, &copy.path, None, &["checkout", "--quiet", lane], &[]).await.unwrap();
+            std::fs::write(copy.path.join(file), "x\n").unwrap();
+            copy_git(&state, &copy.path, None, &["add", file], &[]).await.unwrap();
+            let commit = ["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", file];
+            copy_git(&state, &copy.path, None, &commit, &[]).await.unwrap();
+            copy_git(&state, &copy.path, None, &["checkout", "--quiet", "dev"], &[]).await.unwrap();
+        };
+        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
+        if let Err(problem) = prepare(&state, &claude, channel.clone(), true).await {
+            assert!(problem.contains("namespace"), "{problem}");
+            eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+            return;
+        }
+        // The shared copy, a piece of work's, has a lane; a session's own copy, made later, has the same lane further on,
+        // and a lane of its own, and closes.
+        let first = shared().await;
+        copy_git(&state, &first.path, None, &["branch", "ws-a"], &[]).await.unwrap();
+        lanes::keep(&state, &first).await;
+        let talk = own(7).await;
+        assert!(lanes::told(std::slice::from_ref(&talk)).is_some());
+        commit_on(&talk, "ws-a", "a.md").await;
+        copy_git(&state, &talk.path, None, &["branch", "ws-b"], &[]).await.unwrap();
+        let (a, b) = (at(&talk, "ws-a").await.unwrap(), at(&talk, "ws-b").await.unwrap());
+        lanes::keep(&state, &talk).await;
+        std::fs::remove_dir_all(&talk.path).unwrap();
+        // The shared copy, made ready again (it stays: it is not made anew), gets both, its lane moved on.
+        let again = shared().await;
+        assert_eq!(at(&again, "ws-a").await.as_deref(), Some(a.as_str()));
+        assert_eq!(at(&again, "ws-b").await.as_deref(), Some(b.as_str()));
+        let told = lanes::told(std::slice::from_ref(&again)).unwrap();
+        assert!(told.contains("ws-b") && told.contains("ws-a (moved on to"), "{told}");
+        // The two go different ways on one lane: neither commit is dropped.
+        let wake = own(9).await;
+        commit_on(&again, "ws-a", "shared.md").await;
+        commit_on(&wake, "ws-a", "wake.md").await;
+        let (theirs, ours) = (at(&wake, "ws-a").await.unwrap(), at(&again, "ws-a").await.unwrap());
+        lanes::keep(&state, &wake).await;
+        std::fs::remove_dir_all(&wake.path).unwrap();
+        lanes::keep(&state, &again).await;
+        let last = own(11).await;
+        assert_eq!(at(&last, "ws-a").await.as_deref(), Some(ours.as_str()), "the last kept wins the name");
+        let beside = format!("ws-a@{}", &theirs[..8]);
+        assert_eq!(at(&last, &beside).await.as_deref(), Some(theirs.as_str()), "the other is kept beside it");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn for_whom_a_copy_works_is_noted_so_work_kept_from_it_is_theirs() {
         let (state, data) = landing_workspace("noted").await;
         let (channel, repo, _, base) = channel_with(&state, "noted", &[("a.rs", "fn a() {}\n")]).await;
@@ -4199,7 +4350,8 @@ pub(crate) mod tests {
     #[test]
     fn claude_code_is_launched_as_it_was() {
         use crate::harness::{Harness, SessionSpec};
-        let layout = &Layout::within("/srv/workspace");
+        let root = std::env::temp_dir().join(format!("polybius-launch-{}", std::process::id()));
+        let layout = &Layout::within(&root);
         let plain = plain_view(layout, &[], &[]);
         let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
         let folder = layout.session((1, None));
@@ -4232,8 +4384,8 @@ pub(crate) mod tests {
             "--permission-prompts",
             "none",
             "--strict-mcp-config",
-            "--append-system-prompt",
-            "Told.",
+            "--append-system-prompt-file",
+            "/run/polybius/system-prompt.md",
             "--model",
             "claude-opus-5-5",
         ];
@@ -4271,6 +4423,12 @@ pub(crate) mod tests {
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/opt/claude/versions/1", "/opt/claude/versions/1"]));
+        // What it is told, in a file of the place's folder (never on its command line), shown read only.
+        let told = folder.join(crate::harness::claude_code::SYSTEM_FILE);
+        assert_eq!(std::fs::read_to_string(&told).unwrap(), "Told.");
+        let told = told.display().to_string();
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", told.as_str(), "/run/polybius/system-prompt.md"]), "{args:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with nothing given (for other
@@ -4580,7 +4738,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_agents_conduct_comes_first_and_the_rest_follows() {
+    async fn the_manual_comes_first_and_the_rest_follows() {
         let (state, data) = landing_workspace("conduct").await;
         let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
@@ -4607,22 +4765,19 @@ pub(crate) mod tests {
             Some(tools),
             None,
         );
-        // The default, first, under its heading; then what Polybius tells it, its tools included; then how it goes on.
-        let system = system_prompt(&state, told.clone()).await;
-        assert!(system.starts_with("# Agents' conduct\n\n"), "{system}");
-        let conduct = system.find(crate::conduct::DEFAULT.lines().next().unwrap()).unwrap();
-        let rest = system.find("You are Claude, an agent of this team's workspace").unwrap();
+        // Polybius's manual first, under its heading, with the tools given; then what Polybius tells it of this work; then
+        // how it goes on. No rules of behaviour: those are the workspace's own, in its AGENTS.md.
+        let listed = crate::agent_tools::every_tool();
+        let system = system_prompt(&told, Some(&listed));
+        assert!(system.starts_with("# Polybius's manual for agents\n\n"), "{system}");
+        let manual = system.find("## Your workspace tools").unwrap();
+        let rest = system.find("# This workspace and this piece of work\n\nYou are Claude, an agent of this team's workspace").unwrap();
         let tools = system.find("Your workspace tools (`mcp__polybius-workspace__…`)").unwrap();
-        assert!(conduct < rest && rest < tools, "{system}");
+        assert!(manual < rest && rest < tools, "{system}");
+        assert!(system.contains("### `docs` (`mcp__polybius-workspace__docs`)"), "{system}");
         assert!(system.ends_with(crate::jobs::CONTINUING), "{system}");
-        // The admins' own, in its place; none at all when it is off.
-        let mine = polybius_protocol::EditConduct { mode: None, text: Some("Sing your answers.".into()) };
-        crate::conduct::set(&state.accounts, &mine).await.unwrap();
-        let system = system_prompt(&state, told.clone()).await;
-        assert!(system.contains("Sing your answers.") && !system.contains("# How you work here"), "{system}");
-        let off = polybius_protocol::EditConduct { mode: Some(polybius_protocol::ConductMode::Off), text: None };
-        crate::conduct::set(&state.accounts, &off).await.unwrap();
-        assert_eq!(system_prompt(&state, told.clone()).await, format!("{told}\n\n{}", crate::jobs::CONTINUING));
+        // Without its tools, the manual alone.
+        assert!(!system_prompt(&told, None).contains("## Your workspace tools"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4883,5 +5038,19 @@ pub(crate) mod tests {
         drop(quiet);
         assert!(!paused() && !GATE.borrow().cut);
         std::fs::remove_dir_all(folder("cap")).unwrap();
+    }
+
+    /// The update's browser test calls between two pages: WebRTC never looks through the loopback, so its container
+    /// keeps the network (an update to calls failed in it, the pages finding no way to each other).
+    #[test]
+    fn the_browser_test_keeps_the_network_for_its_call() {
+        if bubblewrap().is_none() {
+            return;
+        }
+        let at = FsPath::new("/opt/x/bin");
+        let command = browser_test(at, &at.join("chrome"), &at.join("app.test.mjs"), &at.join("polybius"), at).unwrap();
+        let args: Vec<_> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--share-net"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--unshare-all"), "{args:?}");
     }
 }

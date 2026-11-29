@@ -139,7 +139,7 @@ fn marked(text: &str, words: &[String]) -> View {
 
 /// Opens the conversation holding `message`, at it (its thread, for a reply): once it shows, it is scrolled to the
 /// middle and lit a moment. Older messages are loaded until it is there, if it is older than the first page.
-fn open_message(store: Store, message: &Message) {
+pub(crate) fn open_message(store: Store, message: &Message) {
     let (channel, id, root) = (message.channel_id, message.id, message.thread_root);
     store.open(channel);
     if let Some(root) = root {
@@ -315,7 +315,7 @@ pub fn SearchView() -> View {
                         .unwrap_or_default();
                     let place = place_of(m.channel_id);
                     let when = format!("{} {}", crate::time::day(m.created_at), crate::time::clock(m.created_at));
-                    let picture = avatar(store, m.author_id, "h-8 w-8 text-xs");
+                    let picture = avatar(store, m.author_id, "h-8 w-8");
                     let opened = m.clone();
                     view! {
                         button(r#type="button", class="search-row", on:click=move |_| open_message(store, &opened)) {
@@ -410,7 +410,7 @@ pub fn SearchView() -> View {
                 let id = u.id;
                 let name = marked(&u.display_name, &words);
                 let handle = marked(&format!("@{}", u.username), &words);
-                let picture = avatar(store, id, "h-8 w-8 text-xs");
+                let picture = avatar(store, id, "h-8 w-8");
                 view! {
                     button(r#type="button", class="search-row", on:click=move |_| crate::parties::open_direct(store, id)) {
                         span(class="flex-none") { (picture) }
@@ -486,8 +486,7 @@ pub fn SearchView() -> View {
 
     view! {
         section(class="search-page relative h-full") {
-            div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
                 div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
                     (crate::ui::channel_badge(Some("magnifier".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
                     h1(class="min-w-0 flex-1 truncate px-1/3 text-[15px] font-semibold leading-tight tracking-tight") { (tr("Search")) }
@@ -496,15 +495,15 @@ pub fn SearchView() -> View {
             }
             div(
                 class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
                 aria-live="polite",
             ) {
                 div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") { (body) }
             }
-            div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
             div(
                 class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 data-size-var="--composer-height",
+                data-size-var-on=".main-area",
             ) {
                 div(class="mx-auto w-full max-w-[60rem]") {
                     div(class="draft-bubble search-bubble px-1 pt-1") {

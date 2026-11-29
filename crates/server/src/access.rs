@@ -667,6 +667,7 @@ pub(crate) mod tests {
             topic: String::new(),
             icon: None,
             members: Vec::new(),
+            versioning: Default::default(),
         });
         let made = crate::chat::create_channel(State(state.clone()), CurrentUser(cy.clone()), form).await;
         assert!(matches!(made, Err(ApiError::Forbidden(_))));

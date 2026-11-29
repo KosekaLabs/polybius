@@ -25,6 +25,15 @@
 	initial-value: 0;
 }
 
+/* A blur gradient's ramp (blur.js): how far its blur grows from nothing to the full blur, past which what a bar floats
+   over is fully blurred. Registered, so that blur.js reads it in px whatever it is written in; not inherited, so that
+   a field inside another has only its own. */
+@property --blur-ramp {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
 /* A key number's share (server.rs, `.summary-gauge`), registered so that its ring turns smoothly to the next sample. */
 @property --share {
 	syntax: "<number>";
@@ -218,7 +227,9 @@
 	   made such a page scroll heavily; and all that lies behind these panes is the window's wash, already soft, so
 	   they look the same without it (only a touch less of the wash's colour shows through). The blur under the page's
 	   header stays, as over a conversation. */
-	.glass-page .glass {
+	.glass-page .glass,
+	.glass-page .btn-glass,
+	.glass-page .segmented-glass {
 		-webkit-backdrop-filter: none;
 		backdrop-filter: none;
 	}
@@ -302,9 +313,10 @@
 		bottom: 0;
 	}
 
-	/* A page in Files (notes.rs, `page_view`) fills its pane: no header over it, only its status and the switch to its
-	   code, floating over its top corner, which take the clicks there and let the rest through to the page. On a
-	   phone, a grabber at its top centre pulls it down to put it away; let go, it slides back or away. */
+	/* A page or a note in Files (notes.rs, `page_view`, `note_view`) fills its pane: no header over it and no blur, only
+	   its status and the switch to its code (a page's) or to editing it (a note's), floating over its top corner, which
+	   take the clicks there and let the rest through. On a phone, a grabber at its top centre pulls it down to put it
+	   away; let go, it slides back or away. */
 	.page-sheet {
 		transition:
 			transform 0.24s var(--ease-out),
@@ -343,6 +355,7 @@
 	}
 
 	.pane-blur {
+		--blur-ramp: var(--bar-ramp);
 		position: absolute;
 		left: 0;
 		right: 0;
@@ -662,17 +675,38 @@
 		}
 	}
 
-	/* Views kept in the page while another shows in their place (ui.rs, `layer_class`): laid over one another, the one
-	   not shown hidden (and inert), each kept as it was left. No opacity or transform here: either would make the layer
-	   the backdrop of the glass inside it, which would then blur nothing. */
+	/* Views kept in the page while another shows in their place (ui.rs, `layer_class`): a view of the stage, or of a
+	   conversation (its chat, files, a profile, a channel's details), laid over one another, the one not shown hidden
+	   (and inert), each kept as it was left. Switching cross-fades them, quickly (a view's time, --mid), under the
+	   stage's blurs, which stay as they are (app.rs). The fade is on each layer's children, never on the layer: a layer
+	   fading would be a group of its own meanwhile, its header and message box under the blurs that lie over the
+	   layers. (The layer that goes stays visible until its fade ends.) */
 	.view-layer {
 		position: absolute;
 		inset: 0;
+		transition: visibility 0s linear 0s;
+	}
+
+	.view-layer > * {
+		transition: opacity var(--mid) var(--ease);
 	}
 
 	.view-layer.away {
 		visibility: hidden;
 		pointer-events: none;
+		transition-delay: var(--mid);
+	}
+
+	.view-layer.away > * {
+		opacity: 0;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.view-layer,
+		.view-layer.away,
+		.view-layer > * {
+			transition: none;
+		}
 	}
 
 	/* Where a dialog floats (ui.rs, `dialog`): a space from the window's edges, and clear of a phone's notch, rounded
@@ -769,6 +803,18 @@
 			right 0.42s var(--ease-out);
 	}
 
+	/* Only their tint reaches past the main area: their blur layers stop at its edges, where what passes under them
+	   ends (a blur over the window's wash alone changes nothing). Under the sidebar, a blur layer of theirs made the
+	   sidebar's own blurs work it out afresh at every keystroke and every frame of a scroll: the message box and the
+	   conversation lagged. The layers follow the main area as the field does, in step with it. */
+	.menu-blur > .fog-layer:not(.fog-tint) {
+		left: var(--reach-left, 0px);
+		right: var(--reach-right, 0px);
+		transition:
+			left 0.42s var(--ease-out),
+			right 0.42s var(--ease-out);
+	}
+
 	/* Something unread in another conversation, on a phone (chat.rs): a soft glow of the theme's accent from the
 	   screen's top down past the header, over the header's blur and under its row. It fades in as the first such thing
 	   comes; there from the first frame when a conversation opens with something unread elsewhere. None on a computer,
@@ -809,22 +855,24 @@
 	}
 
 	.menu-blur.upper {
+		--blur-ramp: var(--header-ramp);
 		top: 0;
 		z-index: 20;
 		height: calc(var(--header-height, 64px) + var(--header-ramp));
 	}
 
 	.menu-blur.lower {
+		--blur-ramp: var(--composer-ramp);
 		bottom: 0;
 		z-index: 4;
-		height: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));
+		height: calc(var(--composer-height, 90px) + var(--composer-ramp));
 	}
 
 	/* Polybius's own keyboard in the page (themes.css): the blur rises with the composer, on the compositor, and reaches
 	   down past the window's bottom all the while, so what passes behind the keyboard and around it is blurred too. */
 	:root.own-keyboard .menu-blur.lower {
 		bottom: calc(-1 * var(--own-keyboard, 0px));
-		height: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--own-keyboard, 0px));
+		height: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--own-keyboard, 0px));
 		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
 		transition:
 			left 0.42s var(--ease-out),
@@ -835,6 +883,7 @@
 	/* On a phone, a view that scrolls down to the window's bottom without a message box (the settings, the server's
 	   stats) passes under a blur there too, short, over the home indicator (and as tall as a bar of buttons more). */
 	.menu-blur.edge-blur {
+		--blur-ramp: var(--header-ramp);
 		bottom: 0;
 		z-index: 20;
 		display: none;
@@ -847,6 +896,25 @@
 		}
 	}
 
+	/* The stage's own two blurs (app.rs): one under the header, one over the foot, whatever view shows in the stage;
+	   the views carry none of their own. Over a message box (a conversation, the search) the lower one is the box's;
+	   where nothing is below (the settings, the cards waiting), it is the window's edge, short, over the home indicator
+	   on a phone; over a channel's files (panes with bars of their own) and the server's resources (the key numbers'
+	   bar, the terminals' pane) neither shows. */
+	.main-area[data-foot="edge"] > .stage-blur.lower {
+		--blur-ramp: var(--header-ramp);
+		bottom: 0;
+		z-index: 20;
+		height: calc(var(--safe-bottom) + var(--header-ramp));
+		transform: none;
+	}
+
+	.main-area[data-head="none"] > .stage-blur.upper,
+	.main-area[data-foot="none"] > .stage-blur.lower,
+	.main-area[data-screen="server"]:has(> .view-layer:not(.away) .server-view:not(.settings)) > .stage-blur {
+		visibility: hidden;
+	}
+
 	/* What went wrong in a place (composer.rs, `fault_bar`): a pill of glass over the message box, in the record colour,
 	   with its time and a close button. Never a message. */
 	.fault-bar {
@@ -855,8 +923,8 @@
 		gap: var(--space-1-2);
 		padding: var(--space-1-3) var(--space-1-3) var(--space-1-3) var(--space);
 		border-radius: 1.25rem;
-		background-color: color-mix(in srgb, rgb(var(--record)) 12%, rgb(var(--surface)));
-		background-image: var(--glass-sheen);
+		background-color: var(--glass);
+		background-image: var(--glass-sheen), linear-gradient(color-mix(in srgb, rgb(var(--record)) 12%, transparent), color-mix(in srgb, rgb(var(--record)) 12%, transparent));
 		box-shadow:
 			inset 0 0 0 1px rgb(var(--record) / 0.35),
 			var(--glass-lift);
@@ -1059,9 +1127,14 @@
 		background-color: rgb(var(--record));
 	}
 
-	.btn-glass {
+	/* A button of glass is the one glass: over content (a header's buttons over the conversation) it blurs what
+	   passes behind it as every pane of glass does. On a page of cards that scrolls whole, nothing passes behind it. */
+	.btn-glass,
+	.segmented.segmented-glass {
 		background-color: var(--glass);
 		background-image: var(--glass-sheen);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 		color: rgb(var(--text));
 		box-shadow:
 			inset 0 0 0 1px var(--glass-edge),
@@ -1069,14 +1142,26 @@
 			var(--glass-lift);
 	}
 
+	/* What destroys or stops, in the record colour. Its words make a pill of that colour, a shade deeper under the
+	   pointer: red words alone read as a link. An icon alone (a bin) is red bare, its pill showing only under the
+	   pointer. */
 	.btn-danger {
 		color: rgb(var(--record));
+	}
+
+	.btn-danger:not(.btn-icon) {
+		background-color: color-mix(in srgb, rgb(var(--record)) 12%, transparent);
 	}
 
 	.btn-danger:hover,
 	.btn-danger:focus-visible {
 		background-color: var(--record-soft);
 		color: rgb(var(--record));
+	}
+
+	.btn-danger:not(.btn-icon):hover,
+	.btn-danger:not(.btn-icon):focus-visible {
+		background-color: color-mix(in srgb, rgb(var(--record)) 22%, transparent);
 	}
 
 	/* A field: a pill of soft glass. */
@@ -1120,6 +1205,203 @@
 		-webkit-appearance: none;
 		appearance: none;
 		margin: 0;
+	}
+
+	/* A picture that changes (ui.rs, `picture_editor`): the picture is the button; under the pointer (or while it
+	   uploads) a camera comes over it, the picture softly blurred and dimmed behind it, fading in and out. Its Remove
+	   just below it. */
+	.picture-edit {
+		display: flex;
+		flex: none;
+		flex-direction: column;
+		align-items: center;
+		gap: var(--space);
+	}
+
+	.picture-change {
+		position: relative;
+		display: block;
+		border-radius: 9999px;
+		cursor: pointer;
+	}
+
+	.picture-veil {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-items: center;
+		border-radius: inherit;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		color: rgb(var(--text));
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		opacity: 0;
+		transition: opacity var(--mid) var(--ease);
+	}
+
+	.picture-change:hover > .picture-veil,
+	.picture-change:focus-visible > .picture-veil,
+	.picture-change.busy > .picture-veil {
+		opacity: 1;
+	}
+
+	.picture-change:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 2px var(--warm-border);
+	}
+
+	/* A picture beside what names it (one's profile, an agent's, a channel's): the picture on the left; on its right,
+	   the name and the handle side by side, and under them the bio (or the topic). On a narrow phone, the picture
+	   above them. */
+	.identity {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-2);
+	}
+
+	.identity-fields {
+		display: grid;
+		flex: 1;
+		min-width: 0;
+		gap: var(--space);
+	}
+
+	.identity-names {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		gap: var(--space);
+	}
+
+	.identity-names > :only-child {
+		grid-column: 1 / -1;
+	}
+
+	@media (max-width: 539px) {
+		.identity {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.identity > .picture-edit {
+			align-self: center;
+		}
+	}
+
+	/* An AGENTS.md, edited in place (instructions.rs): code's type, tall enough to read a page of it. */
+	textarea.field.instructions-field {
+		min-height: 18rem;
+		font-family: var(--font-mono);
+		font-size: 0.8125rem;
+		line-height: 1.55;
+		resize: vertical;
+	}
+
+	/* The Parties card's list (manage.rs, `parties_card`): a row a party, a press away from its profile's settings. */
+	.party-list {
+		display: grid;
+		gap: 2px;
+	}
+
+	.party-row {
+		display: flex;
+		width: 100%;
+		align-items: center;
+		gap: var(--space);
+		padding: calc(var(--space) / 2);
+		border-radius: var(--radius);
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	.party-row:hover,
+	.party-row:focus-visible {
+		outline: none;
+		background-color: var(--hover);
+	}
+
+	/* A form's Save, always in its place: greyed until something changes, so nothing moves when it can be pressed
+	   (`.btn-primary:disabled`). */
+	.form-foot {
+		display: flex;
+		justify-content: flex-end;
+		gap: var(--space);
+	}
+
+	/* A number that steps (ui.rs, `stepper`): the value, its unit just after it (dimmer, part of the field, never typed),
+	   and a step up over a step down inside the field on its right, each showing its own little pill under the
+	   pointer. As wide as it holds, never wider. */
+	.field.stepper {
+		display: inline-flex;
+		width: auto;
+		align-items: center;
+		gap: 0.15em;
+		padding: 0 3px 0 calc(var(--space) * 1.5);
+		cursor: text;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.field.stepper.disabled {
+		opacity: 0.6;
+	}
+
+	.stepper-value {
+		min-width: 1ch;
+		height: 100%;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: right;
+	}
+
+	.stepper-value:focus {
+		outline: none;
+	}
+
+	.stepper-unit {
+		color: rgb(var(--faint));
+		user-select: none;
+	}
+
+	.stepper-steps {
+		display: flex;
+		flex-direction: column;
+		justify-content: center;
+		gap: 1px;
+		height: 100%;
+		margin-left: var(--space);
+	}
+
+	.stepper-step {
+		display: grid;
+		width: 1.5rem;
+		height: calc(50% - 3px);
+		place-items: center;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+		cursor: pointer;
+		transition-property: background-color, color;
+		transition-duration: var(--fast);
+		transition-timing-function: var(--ease);
+	}
+
+	.stepper-steps > .stepper-step:first-child {
+		margin-top: 3px;
+	}
+
+	.stepper-steps > .stepper-step:last-child {
+		margin-bottom: 3px;
+	}
+
+	.stepper-step:hover {
+		background-color: var(--hover);
+		color: rgb(var(--text));
+	}
+
+	.stepper-step:disabled {
+		opacity: 0.35;
+		pointer-events: none;
 	}
 
 	/* A field for a handle: the @ and the name in one line of the same type, with no gap. */
@@ -1197,6 +1479,38 @@
 		color: rgb(var(--faint));
 		font-size: 0.75rem;
 		line-height: 1.45;
+	}
+
+	/* A setting reads in one order everywhere: what it is (its label), a line on what it does (its hint), then what
+	   changes it (a field, a choice, a button). Its hint is written after its control in the code; it shows before it.
+	   A problem with what was typed (a hint in the record colour) stays after the control, where the eye is. */
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > * {
+		order: 2;
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .label {
+		order: 0;
+		margin-bottom: var(--space-1-3);
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint:not(.text-record) {
+		order: 1;
+		margin-top: 0;
+		margin-bottom: var(--space);
+	}
+
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint.text-record {
+		order: 3;
+	}
+
+	/* (Its control keeps its own width: a choice or a button is not stretched across.) */
+	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > :is(.segmented, .btn, button) {
+		justify-self: start;
 	}
 
 	/* A choice among a few (ui.rs, `segmented`): its segments in a soft tray, all as wide as the widest (the track is a
@@ -1337,6 +1651,14 @@
 
 	.segment:hover {
 		color: rgb(var(--text));
+	}
+
+	/* A toggle of icons alone (a header's: what the stage shows), as tall as the buttons beside it, each icon in a
+	   round segment. */
+	.segmented-icons .segment {
+		width: calc(2.5rem - 2 * var(--space-1-3));
+		height: calc(2.5rem - 2 * var(--space-1-3));
+		padding: 0;
 	}
 
 	.segment:active {
@@ -1482,8 +1804,15 @@
 	 * --top-edge.) */
 	.pane-head {
 		box-sizing: content-box;
-		height: var(--entry-height);
+		min-height: var(--entry-height);
 		padding-top: var(--top-inset);
+	}
+
+	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Waiting for you, the channels', the
+	 * parties'): one entry apart by the same gap, so a pill added under the header's sits as the lists' do. The header
+	 * grows with what it holds (its height is measured, `--bar-top`), and the list starts under it all. */
+	.pane-head > .side-entry + .side-entry {
+		margin-top: var(--space-1-5);
 	}
 
 	/* The header of the main area (a conversation's, a channel's, the settings', the Server view's): its line, as tall
@@ -1508,8 +1837,9 @@
 		margin: auto 0;
 	}
 
-	/* A channel's gear, for whoever manages it: shown while its entry is hovered, or while it has the keyboard's focus,
-	 * at the pill's end; the name keeps clear of it meanwhile. A touch screen opens the settings with a long press. */
+	/* The button at an entry's end (a channel's "About", a party's profile, people and agents alike): shown while its
+	 * entry is hovered, or while it has the keyboard's focus; the name keeps clear of it meanwhile. A touch screen
+	 * opens it with a long press. */
 	.side-gear {
 		opacity: 0;
 		pointer-events: none;
@@ -1522,24 +1852,12 @@
 	}
 
 	@media (hover: hover) {
-		.side-entry.manageable:hover > .side-gear {
+		.side-entry.with-action:hover > .side-gear {
 			opacity: 1;
 			pointer-events: auto;
 		}
 
-		.side-entry.manageable:hover > .side-row {
-			padding-right: calc(2.25rem + var(--space));
-		}
-	}
-
-	/* A party's profile button: the same, at the end of every party's entry, people and agents alike. */
-	@media (hover: hover) {
-		.side-entry.with-profile:hover > .side-gear {
-			opacity: 1;
-			pointer-events: auto;
-		}
-
-		.side-entry.with-profile:hover > .side-row {
+		.side-entry.with-action:hover > .side-row {
 			padding-right: calc(2.25rem + var(--space));
 		}
 	}
@@ -1861,7 +2179,8 @@
 
 	/* Centred by the eye, not by the font's box: a word's lowercase letters (their x-height, the middle of a "c") on
 	   the tag's middle, and a number's digits (their cap height) on it. The line is trimmed to those letters (from the
-	   x-height, or the cap height, down to the baseline), and the tag's height shared equally above and below it. A
+	   x-height, or the cap height, down to the baseline), and the tag's height shared equally above and below it (the
+	   cap height for words that start with a capital, "This device": `.cap-tag`). A
 	   browser without the trim keeps the font's box centred (within half a pixel: Geist's box is centred on the
 	   capitals). */
 	@supports (text-box: trim-both ex alphabetic) {
@@ -1872,7 +2191,8 @@
 		}
 
 		.count-tag,
-		.device-tag {
+		.device-tag,
+		.cap-tag {
 			padding-block: calc((var(--tag-height) - 1cap) / 2);
 			text-box: trim-both cap alphabetic;
 		}
@@ -1987,6 +2307,12 @@
 	.presence.ready {
 		background: transparent;
 		box-shadow: inset 0 0 0 1.5px var(--ready);
+	}
+
+	/* Connected in another workspace of the server, not here: a quiet ring of the idle grey. */
+	.presence.elsewhere {
+		background: transparent;
+		box-shadow: inset 0 0 0 1.5px rgb(var(--faint));
 	}
 
 	/* A device in a list: its kind's icon in a soft circle, and while it is open, a dot as a party's presence has one:
@@ -2203,9 +2529,6 @@
 		overflow: hidden;
 		border-radius: 9999px;
 		color: var(--avatar-text);
-		font-weight: 600;
-		line-height: 1;
-		text-shadow: var(--avatar-shade);
 		user-select: none;
 	}
 
@@ -2239,6 +2562,17 @@
 		border-radius: 9999px;
 		background-color: rgb(var(--accent) / 0.12);
 		color: rgb(var(--accent));
+	}
+
+	/* A badge on a bar (the sidebar's pills at its top, the Server's; a channel's face in the main area's header)
+	   floats over what scrolls under the bar: there it is the one glass, its accent laid over it, so it blurs what
+	   passes behind it as every see-through thing over content does, and still reads as the badges of the list. */
+	.pane-bar .channel-badge,
+	.main-head .channel-badge {
+		background-color: var(--glass);
+		background-image: linear-gradient(rgb(var(--accent) / 0.12), rgb(var(--accent) / 0.12));
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 	}
 
 	/* ---------------------------------------------------------------------------------------------------------------
@@ -2318,7 +2652,7 @@
 		width: 75%;
 		height: 75%;
 		animation-name: ball-drift-a;
-		animation-duration: 9s;
+		animation-duration: 4.5s;
 	}
 
 	.ball > :nth-child(1)::before {
@@ -2331,7 +2665,7 @@
 		width: 75%;
 		height: 75%;
 		animation-name: ball-drift-b;
-		animation-duration: 11s;
+		animation-duration: 5.5s;
 	}
 
 	.ball > :nth-child(2)::before {
@@ -2344,7 +2678,7 @@
 		width: 55%;
 		height: 55%;
 		animation-name: ball-drift-c;
-		animation-duration: 13s;
+		animation-duration: 6.5s;
 	}
 
 	.ball > :nth-child(3)::before {
@@ -2354,7 +2688,7 @@
 	/* Each ball drifts out of step with its neighbours. */
 	.swatch:nth-child(2) > .ball > *,
 	:nth-child(2) > .swatch > .ball > * {
-		animation-delay: -4s;
+		animation-delay: -2s;
 	}
 
 	.swatch:nth-child(3) > .ball > *,
@@ -2455,8 +2789,122 @@
 		padding-bottom: var(--msg-inset);
 	}
 
+	/* The message a link led to, lit up a moment as it comes into view. */
+	.msg.msg-lit {
+		animation: flash 2.4s ease;
+	}
+
+	/* The way back to a conversation's latest messages (chat.rs `back_to_latest`): the one glass, round, in the column
+	   of the messages' pictures (the list's edges, then a message's inset), just above the message box; it shows while
+	   the person reads more than a screen up. */
+	.to-latest {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space));
+		z-index: 20;
+		padding-left: calc(var(--edge-left, var(--space)) + var(--msg-inset));
+		padding-right: calc(var(--edge-right, var(--space)) + var(--msg-inset));
+		pointer-events: none;
+		opacity: 0;
+		transform: translateY(var(--space-1-2));
+		transition:
+			opacity var(--fast) var(--ease),
+			transform var(--fast) var(--ease);
+	}
+
+	.to-latest.shown {
+		opacity: 1;
+		transform: none;
+	}
+
+	.to-latest.shown > div > button {
+		pointer-events: auto;
+	}
+
 	.msg.msg-held {
 		background-color: var(--hover);
+	}
+
+	/* A message an agent wrote in its author's name (`via`): the message itself says so, not a note beside it. Its own
+	   frame, tinted with the accent and ringed by a dashed line of it (written through someone else's hand), the
+	   agent's picture on the author's (`.via-badge`), and the agent named beside them (`.via-chip`). Messages of a
+	   group so written run as one frame: where two meet, their rounded corners and their ring's edge go. */
+	.msg.msg-via {
+		position: relative;
+		background-color: rgb(var(--accent-soft) / 0.45);
+	}
+
+	/* (Its ring is drawn over it, not as its outline: where two such messages meet, the edges between them go, and
+	   nothing else is clipped, its tools floating at its top included.) */
+	.msg.msg-via::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		border: 1px dashed rgb(var(--accent) / 0.55);
+		border-radius: inherit;
+		pointer-events: none;
+	}
+
+	.msg.msg-via:has(+ .msg-via.msg-follow) {
+		border-bottom-left-radius: 0;
+		border-bottom-right-radius: 0;
+	}
+
+	.msg.msg-via:has(+ .msg-via.msg-follow)::before {
+		border-bottom: none;
+	}
+
+	.msg-via + .msg.msg-via.msg-follow {
+		border-top-left-radius: 0;
+		border-top-right-radius: 0;
+	}
+
+	.msg-via + .msg.msg-via.msg-follow::before {
+		border-top: none;
+	}
+
+	@media (hover: hover) {
+		.msg.msg-via:hover {
+			background-color: rgb(var(--accent-soft) / 0.7);
+		}
+	}
+
+	.via-badge {
+		position: absolute;
+		right: -0.25rem;
+		bottom: -0.25rem;
+		display: inline-flex;
+		border-radius: 9999px;
+		box-shadow: 0 0 0 2px rgb(var(--bg));
+	}
+
+	.via-chip {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		align-self: center;
+		gap: var(--space-1-4);
+		height: 0.9375rem;
+		padding: 0 var(--space-1-2);
+		border-radius: 9999px;
+		background: rgb(var(--accent) / 0.16);
+		color: var(--accent-strong);
+		font-size: 0.625rem;
+		font-weight: 600;
+		line-height: 1;
+		white-space: nowrap;
+	}
+
+	button.via-chip {
+		cursor: pointer;
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	@media (hover: hover) {
+		button.via-chip:hover {
+			background: rgb(var(--accent) / 0.26);
+		}
 	}
 
 	/* Hovered, a message shows its actions on devices that hover: only the message under the pointer, never one
@@ -2585,6 +3033,11 @@
 		transition:
 			opacity var(--spawn) var(--ease),
 			transform var(--spawn) var(--ease);
+	}
+
+	/* A message edited in place shows no tools: they would cover its box and its save button. */
+	.msg.msg-editing > .glass.msg-actions {
+		display: none;
 	}
 
 	.msg.msg-held > .glass.msg-actions,
@@ -2728,6 +3181,12 @@
 		margin-top: var(--space);
 	}
 
+	/* Empty lines a message was written with, beyond the one between two paragraphs (markdown.rs): each one line. */
+	.message-body > .blank-lines {
+		height: calc(var(--lines) * 1.45em);
+		height: calc(var(--lines) * 1lh);
+	}
+
 	.message-body a,
 	.note-body a {
 		color: var(--link);
@@ -2739,13 +3198,14 @@
 	/* A file in a message's text, where it was placed, as the message box shows it (`attachments::chip_html`): a pill
 	   with its miniature or icon and its type, wrapping like a word. Its name and size show in its preview (a mouse
 	   resting on it, or a tap); a click opens it. A channel's document named in a message (`doc_links::chip_html`) is
-	   the same pill, with its icon and its name; a click opens it in place. */
+	   the same pill, with its icon and its name, never a miniature; a click opens it in place. A web address is the
+	   same pill again, with the web's icon and the address, short (`doc_links::web_chip_html`). */
 	a.file-chip,
 	a.doc-chip {
 		position: relative;
 		display: inline-block;
 		height: 1.36em;
-		margin: 0 0.14em;
+		margin: 0 var(--chip-gap);
 		padding: 0 0.6em 0 0.18em;
 		overflow: hidden;
 		border-radius: 9999px;
@@ -2783,7 +3243,7 @@
 		gap: 0;
 		max-width: 100%;
 		height: 2.75em;
-		margin: 0.2em 0.1em;
+		margin: 0.2em var(--chip-gap);
 		padding: 0 0.3em;
 		border-radius: 9999px;
 		background-color: var(--hover);
@@ -3018,8 +3478,10 @@
 	/* A picture in a message stands exactly as the message box showed it (`prompt.css`, `.pbx-shot`): as tall on every
 	   picture, its margins included, as a whole number of the text's lines (eight, five on a phone), so the text beside
 	   it and under it keeps to its lines; as wide as the picture is, at most half the message's width, never cut (one
-	   wider shown whole, smaller, within it); at the left of its line, the text wrapping around it as in a document (the
-	   message holds it: `.message-body`, or `.msg-files` for the files after its text). (The message's line is 1.625 of
+	   wider shown whole, smaller, within it); in the text's flow where it was put, as a word is: after the words before
+	   it, on their line if it fits there, else on the next line, never before them, its top on its line's top and the
+	   words beside it on that first line (the message holds it: `.message-body`, or `.msg-files` for the files after
+	   its text). (The message's line is 1.625 of
 	   its text's size, Tailwind's `leading-relaxed`, `--msg-em`; the margins, 0.45 of it, as in the box.) */
 	.message-body,
 	.msg-files {
@@ -3036,15 +3498,30 @@
 	}
 
 	a.file-chip[data-image] {
-		float: left;
 		max-width: 50%;
 		height: var(--shot, 13em);
-		margin: calc(var(--msg-em, 1em) * 0.15) 0.6em calc(var(--msg-em, 1em) * 0.3) 0;
+		margin: calc(var(--msg-em, 1em) * 0.15) var(--chip-gap) calc(var(--msg-em, 1em) * 0.3);
 		padding: 0;
 		border-radius: 0.7em;
 		background-image: none;
 		line-height: normal;
-		vertical-align: bottom;
+		vertical-align: top;
+	}
+
+	/* One that leads its line (markdown.rs, `lead_miniatures`) stands at the line's start as a block of lines: the text
+	   after it goes on beside it, line under line, then under it once past its foot, as in the message box. */
+	a.file-chip.lead[data-image],
+	a.file-chip.lead[data-page] {
+		float: left;
+	}
+
+	a.file-chip.lead {
+		margin-left: 0;
+	}
+
+	/* (A message holds its miniatures whole: the next message starts under them.) */
+	.message-body {
+		display: flow-root;
 	}
 
 	a.file-chip[data-image] .file-chip-face {
@@ -3070,6 +3547,376 @@
 		display: none;
 	}
 
+	/* A document (Markdown, `attachments::chip_html`) stands as a picture's miniature does, as a small page: its
+	   beginning, rendered small on the page's paper, fading out at its foot, its type in a corner. */
+	a.file-chip[data-page] {
+		height: var(--shot, 13em);
+		margin: calc(var(--msg-em, 1em) * 0.15) var(--chip-gap) calc(var(--msg-em, 1em) * 0.3);
+		padding: 0;
+		border-radius: 0.7em;
+		background-image: none;
+		line-height: normal;
+		vertical-align: top;
+	}
+
+	a.file-chip[data-page] .file-chip-face {
+		display: block;
+		width: calc(var(--shot, 13em) * 0.72);
+		height: 100%;
+		margin: 0;
+		border-radius: 0;
+	}
+
+	.file-page {
+		display: block;
+		width: 100%;
+		height: 100%;
+		overflow: hidden;
+		background-color: rgb(var(--bg));
+		-webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
+		mask-image: linear-gradient(to bottom, #000 70%, transparent);
+	}
+
+	/* A PDF's: its first page, drawn on white paper, whole (no fading foot); its icon under it, shown when it could
+	   not be drawn. */
+	.file-page-pdf {
+		position: relative;
+		display: grid;
+		place-items: center;
+		-webkit-mask-image: none;
+		mask-image: none;
+	}
+
+	.file-page-pdf > img {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		object-position: top;
+		background-color: #fff;
+	}
+
+	.file-page-pdf > .icon {
+		width: 32%;
+		height: auto;
+		aspect-ratio: 1;
+	}
+
+	.file-page-pdf > img[data-failed] {
+		display: none;
+	}
+
+	.file-preview-pdf {
+		background-color: #fff;
+	}
+
+	/* A document's page, laid out as a page is (a page's width, its text and titles at their own sizes), then drawn
+	   small, as a whole: a miniature, its lines as on the page, never a few big words a line. */
+	.message-body .file-page-text,
+	.file-page-text {
+		--page-scale: 0.3;
+		display: block;
+		width: calc(100% / var(--page-scale));
+		min-height: calc(100% / var(--page-scale));
+		padding: 1.75rem 2rem;
+		color: rgb(var(--text));
+		font-size: 0.875rem;
+		line-height: 1.5;
+		white-space: normal;
+		transform: scale(var(--page-scale));
+		transform-origin: top left;
+		pointer-events: none;
+		user-select: none;
+	}
+
+	.file-page-text img {
+		max-width: 100%;
+	}
+
+	a.file-chip[data-page] .file-chip-type {
+		position: absolute;
+		right: 0.45em;
+		bottom: 0.35em;
+		padding: 0 0.45em;
+		border-radius: 9999px;
+		background-color: color-mix(in srgb, rgb(var(--muted)) 16%, var(--glass));
+		line-height: 1.6;
+	}
+
+	/* A text's or a code's page: as written, in the code's font, its lines kept. */
+	.file-page-text.file-page-code,
+	.file-preview-page.file-page-code {
+		font-family: var(--font-mono);
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	.file-preview-page.file-page-code {
+		font-size: 0.75rem;
+		line-height: 1.5;
+	}
+
+	/* A video stands as a picture does, its first frame for its miniature, a play glyph over it. */
+	a.file-chip[data-video] .file-chip-face video {
+		display: block;
+		width: auto;
+		max-width: 100%;
+		height: var(--shot, 13em);
+		object-fit: contain;
+		pointer-events: none;
+	}
+
+	.file-chip-glyph {
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		width: 2.6em;
+		height: 2.6em;
+		border-radius: 9999px;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			var(--glass-light);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		translate: -50% -50%;
+		pointer-events: none;
+	}
+
+	.file-chip-glyph::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: rgb(var(--text));
+		-webkit-mask: url("/icons/solar/bold/play.svg") 56% 50% / 46% no-repeat;
+		mask: url("/icons/solar/bold/play.svg") 56% 50% / 46% no-repeat;
+	}
+
+	/* Any other file (an archive, an installer, a font…): a square as tall as four of the text's lines, its margins
+	   included (three on a phone), standing in the text as a picture does, the icon of its kind on it and its type
+	   under the icon. */
+	.message-body,
+	.msg-files {
+		--tile: calc(var(--msg-em) * (1.625 * 4 - 0.45));
+	}
+
+	@media (max-width: 640px) {
+		.message-body,
+		.msg-files {
+			--tile: calc(var(--msg-em) * (1.625 * 3 - 0.45));
+		}
+	}
+
+	a.file-chip[data-tile] {
+		width: var(--tile, 6em);
+		height: var(--tile, 6em);
+		margin: calc(var(--msg-em, 1em) * 0.15) var(--chip-gap) calc(var(--msg-em, 1em) * 0.3);
+		padding: 0;
+		border-radius: 0.7em;
+		background-image: none;
+		line-height: normal;
+		vertical-align: top;
+	}
+
+	a.file-chip[data-tile] .file-chip-face {
+		display: block;
+		width: 100%;
+		height: 100%;
+		margin: 0;
+		border-radius: 0;
+	}
+
+	a.file-chip[data-tile] .file-chip-type {
+		display: none;
+	}
+
+	.file-tile {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 0.3em;
+		width: 100%;
+		height: 100%;
+		color: rgb(var(--muted));
+	}
+
+	.file-tile > .icon {
+		width: 38%;
+		height: auto;
+		aspect-ratio: 1;
+	}
+
+	.file-tile-type {
+		max-width: 90%;
+		overflow: hidden;
+		font-size: 0.75em;
+		font-weight: 600;
+		letter-spacing: 0.02em;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	/* A sound file (`attachments::audio_chip_html`, played by `public/audio/files.js`): not a voice message, and seen
+	   to be other: an outlined pill, round play on the accent, where it is and its length, a thin line to seek along
+	   with its knob, its speed, and a download button (an arrow, as every download is drawn): no type, which says
+	   nothing worth knowing of a sound. Its line is as tall as two of the text's lines,
+	   margins included, so the text keeps to its lines. */
+	.audio-chip {
+		--played: 0;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.55em;
+		max-width: 100%;
+		width: 22em;
+		height: 2.4em;
+		margin: calc((1.625em * 2 / 0.875 - 2.4em) / 2) var(--chip-gap);
+		padding: 0 0.7em 0 0.3em;
+		border-radius: 9999px;
+		box-shadow: inset 0 0 0 1px rgb(var(--border));
+		color: rgb(var(--text));
+		font-size: 0.875em;
+		line-height: 1;
+		vertical-align: middle;
+		-webkit-user-select: none;
+		user-select: none;
+	}
+
+	.audio-chip-play {
+		position: relative;
+		flex: none;
+		width: 1.9em;
+		height: 1.9em;
+		border-radius: 9999px;
+		background-color: rgb(var(--accent));
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.audio-chip-play::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: rgb(var(--bg));
+		-webkit-mask: url("/icons/solar/bold/play.svg") 56% 50% / 50% no-repeat;
+		mask: url("/icons/solar/bold/play.svg") 56% 50% / 50% no-repeat;
+	}
+
+	.audio-chip[data-playing] .audio-chip-play::before {
+		-webkit-mask-image: url("/icons/solar/bold/pause.svg");
+		mask-image: url("/icons/solar/bold/pause.svg");
+		-webkit-mask-position: center;
+		mask-position: center;
+	}
+
+	.audio-chip-play:active {
+		transform: scale(0.92);
+	}
+
+	.audio-chip-time {
+		flex: none;
+		color: rgb(var(--muted));
+		font-size: 0.85em;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.audio-chip-track {
+		position: relative;
+		flex: 1 1 auto;
+		min-width: 3em;
+		height: 100%;
+		cursor: pointer;
+		touch-action: none;
+	}
+
+	.audio-chip-track:focus-visible {
+		outline: none;
+	}
+
+	.audio-chip-line {
+		position: absolute;
+		top: calc(50% - 2px);
+		left: 0;
+		right: 0;
+		height: 4px;
+		border-radius: 9999px;
+		background: linear-gradient(to right, rgb(var(--text)) calc(var(--played) * 100%), rgb(var(--muted) / 0.3) 0);
+	}
+
+	.audio-chip-line::after {
+		content: "";
+		position: absolute;
+		top: 50%;
+		left: calc(var(--played) * 100%);
+		width: 0.75em;
+		height: 0.75em;
+		border-radius: 9999px;
+		background-color: rgb(var(--text));
+		translate: -50% -50%;
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.audio-chip[data-dragging] .audio-chip-line::after,
+	.audio-chip-track:focus-visible .audio-chip-line::after {
+		transform: scale(1.3);
+	}
+
+	.audio-chip-speed {
+		flex: none;
+		width: 2.6em;
+		padding: 0.3em 0;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+		font-size: 0.85em;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.audio-chip-download {
+		position: relative;
+		flex: none;
+		width: 1.9em;
+		height: 1.9em;
+		margin-right: -0.4em;
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+	}
+
+	.audio-chip-download::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: currentColor;
+		-webkit-mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.15em no-repeat;
+		mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.15em no-repeat;
+	}
+
+	@media (hover: hover) {
+		.audio-chip-speed:hover,
+		.audio-chip-download:hover {
+			background-color: var(--hover);
+			color: rgb(var(--text));
+		}
+	}
+
+	/* Its preview: the document, to read through, scrolled under the mouse (read whole once it comes: its beginning
+	   until then). */
+	.file-preview:has(> .file-preview-page) {
+		width: min(360px, calc(100vw - var(--space-2)));
+	}
+
+	.file-preview-page {
+		max-height: min(360px, 50vh);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding: var(--space-1-2) var(--space);
+		border-radius: calc(min(var(--radius), 20px) - var(--space-1-2));
+		background-color: var(--hover);
+		color: rgb(var(--text));
+		font-size: 0.8125rem;
+		line-height: 1.5;
+	}
+
 	/* A document's chip says its name (a file's says its type): in the text's colour, cut short with an ellipsis (its
 	   margins counted, so that a long one stays within its line). */
 	a.doc-chip {
@@ -3080,6 +3927,34 @@
 
 	a.doc-chip .file-chip-face {
 		color: rgb(var(--muted));
+	}
+
+	/* Its download button: the one glass, round, in its top corner, an arrow as every download is drawn. It shows on
+	   every file with a miniature, a picture's, a page's and a square's alike. */
+	.file-chip-download {
+		display: none;
+	}
+
+	a.file-chip[data-image] .file-chip-download,
+	a.file-chip[data-page] .file-chip-download,
+	a.file-chip[data-tile] .file-chip-download {
+		position: absolute;
+		top: 0.4em;
+		right: 0.4em;
+		display: block;
+		width: 1.9em;
+		height: 1.9em;
+		border-radius: 9999px;
+		cursor: pointer;
+	}
+
+	.file-chip-download::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background-color: currentColor;
+		-webkit-mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.1em no-repeat;
+		mask: url("/icons/solar/linear/download-minimalistic.svg") center / 1.1em no-repeat;
 	}
 
 	/* Its type (PNG, PDF…), drawn rather than written: copying the text does not take it. */
@@ -3097,8 +3972,9 @@
 		content: attr(data-type);
 	}
 
-	/* A file's preview over its chip (under it, without room above): its name and size, then the picture or a card
-	   with its icon and type. Shown by a tap, it is a button that opens the file. */
+	/* A file's preview where it shows whole (over its chip, under it, beside it): its name and size, then the picture or a card
+	   with its icon and type. The mouse goes into it (a document scrolls there); a picture's or a video's, shown by a tap,
+	   is a button that opens it. */
 	.file-preview {
 		position: fixed;
 		z-index: 70;
@@ -3110,13 +3986,31 @@
 		max-width: min(288px, calc(100vw - var(--space-2)));
 		padding: var(--space-1-2);
 		border-radius: min(var(--radius), 20px);
-		pointer-events: none;
 		transform-origin: bottom center;
 		animation: spawn var(--spawn) var(--ease) both;
 	}
 
 	.file-preview[hidden] {
 		display: none;
+	}
+
+	/* Made shorter where the window has no room for it whole (`attachments::place_preview`): its picture, its page or
+	   its card shrinks, its name stays. */
+	:where(.file-preview > :not(.file-preview-name)) {
+		min-height: 0;
+	}
+
+	.file-preview > .file-preview-name {
+		flex-shrink: 0;
+	}
+
+	/* Beside its chip, it grows from that side. */
+	.file-preview[data-side="right"] {
+		transform-origin: left center;
+	}
+
+	.file-preview[data-side="left"] {
+		transform-origin: right center;
 	}
 
 	/* On a computer, a picture's preview is large: most of the window, as far as the picture goes. */
@@ -3196,12 +4090,14 @@
 	}
 
 	/* A voice message's transcript, in its menu (`attachments::voice_said_html`, and the message box's, prompt.js): it
-	   scrolls edge to edge of the menu, under its header ("Voice message" and its length) and the menu's bottom edge,
-	   each over a blur gradient (data-blur, blur.js) as a conversation's messages pass under its header: only the
-	   header's words stay sharp over the text going by. `--said-inset` is the menu's padding, which it reaches over. */
+	   scrolls edge to edge of the menu, under its header, a pill of glass the menu's whole width ("Voice message" on its
+	   left, its length on its right) that blurs what passes under it, as the conversation's header buttons do. No blur
+	   gradient inside the menu (too much in so small a window). `--said-inset` is the menu's padding,
+	   which it reaches over. */
 	.voice-said {
-		--said-head: 2.125rem;
-		--said-ramp: var(--space);
+		--said-pill: 2rem;
+		--said-head: calc(var(--said-pill) + var(--said-inset, var(--space-1-2)));
+		--said-ramp: var(--space-1-2);
 		position: relative;
 		margin: calc(-1 * var(--said-inset, var(--space-1-2)));
 		overflow: hidden;
@@ -3212,8 +4108,8 @@
 	.voice-said-scroll {
 		max-height: 14rem;
 		overflow-y: auto;
-		padding: var(--said-head) calc(var(--said-inset, var(--space-1-2)) + var(--space-1-2)) var(--said-ramp);
-		scroll-padding-top: var(--said-head);
+		padding: calc(var(--said-head) + var(--said-ramp)) calc(var(--said-inset, var(--space-1-2)) + var(--space-1-2)) calc(var(--said-inset, var(--space-1-2)) + var(--space-1-2));
+		scroll-padding-top: calc(var(--said-head) + var(--said-ramp));
 	}
 
 	.voice-said-text {
@@ -3236,38 +4132,26 @@
 		outline: none;
 	}
 
-	.voice-said-blur {
-		position: absolute;
-		left: 0;
-		right: 0;
-		z-index: 1;
-		pointer-events: none;
-	}
-
-	.voice-said-blur.upper {
-		top: 0;
-		height: calc(var(--said-head) + var(--said-ramp));
-		border-top-left-radius: inherit;
-		border-top-right-radius: inherit;
-	}
-
-	.voice-said-blur.lower {
-		bottom: 0;
-		height: var(--said-ramp);
-		border-bottom-left-radius: inherit;
-		border-bottom-right-radius: inherit;
-	}
-
 	.voice-said-head {
 		position: absolute;
-		top: 0;
-		left: 0;
-		right: 0;
+		top: var(--said-inset, var(--space-1-2));
+		left: var(--said-inset, var(--space-1-2));
+		right: var(--said-inset, var(--space-1-2));
 		z-index: 2;
 		display: flex;
 		align-items: center;
-		height: var(--said-head);
-		padding: 0 calc(var(--said-inset, var(--space-1-2)) + var(--space-1-2));
+		justify-content: space-between;
+		gap: 0.5em;
+		height: var(--said-pill);
+		padding: 0 var(--space);
+		border-radius: 9999px;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		box-shadow:
+			inset 0 0 0 1px var(--glass-edge),
+			var(--glass-light);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 		color: rgb(var(--text));
 		font-size: 0.8125rem;
 		font-weight: 500;
@@ -3283,7 +4167,7 @@
 	}
 
 	.voice-said-length {
-		margin-left: 0.5em;
+		margin-left: auto;
 		color: rgb(var(--muted));
 		font-weight: 400;
 		font-variant-numeric: tabular-nums;
@@ -3334,7 +4218,8 @@
 	   Hidden, they blur nothing (an invisible blur over every block would still be redrawn on every frame of a
 	   scroll): the blur comes at once with them, and goes once they have faded. Each fades by itself, not their row: a
 	   row partly faded would hide from their blur what lies behind it. */
-	.code-block {
+	.code-block,
+	.quote-block {
 		position: relative;
 	}
 
@@ -3370,10 +4255,12 @@
 	}
 
 	.code-block:hover .code-action,
-	.code-block:focus-within .code-action {
+	.code-block:focus-within .code-action,
+	.quote-block:hover .code-action,
+	.quote-block:focus-within .code-action {
 		opacity: 1;
-		-webkit-backdrop-filter: blur(var(--blur-radius));
-		backdrop-filter: blur(var(--blur-radius));
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 		transition:
 			opacity var(--motion),
 			color var(--fast) var(--ease),
@@ -3383,8 +4270,8 @@
 	@media (hover: none) {
 		.code-action {
 			opacity: 1;
-			-webkit-backdrop-filter: blur(var(--blur-radius));
-			backdrop-filter: blur(var(--blur-radius));
+			-webkit-backdrop-filter: var(--blur);
+			backdrop-filter: var(--blur);
 		}
 	}
 
@@ -3412,6 +4299,33 @@
 	.code-block.one-line .code-action .icon {
 		width: 0.75rem;
 		height: 0.75rem;
+	}
+
+	/* A check that came out right (a base found on its host). */
+	.hint-ok {
+		color: var(--ready);
+	}
+
+	/* A field with its Copy inside it, at its right end, as on a code block, always shown (the signing key). */
+	.key-field {
+		position: relative;
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+
+	.key-field .field {
+		width: 100%;
+		padding-right: calc(1.75rem + var(--space) * 1.5);
+	}
+
+	.key-field .code-action {
+		position: absolute;
+		top: 50%;
+		right: calc(var(--space) * 0.75);
+		translate: 0 -50%;
+		opacity: 1;
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 	}
 
 	.code-run {
@@ -3753,6 +4667,13 @@
 	}
 
 	/* (Its words start where the options' icons do.) */
+	/* A line between groups of choices that need no heading (the languages: Automatic, English, the others). */
+	.menu-rule {
+		height: 1px;
+		margin: var(--space-1-3) var(--space-1-2);
+		background-color: rgb(var(--border));
+	}
+
 	.menu-heading {
 		padding: var(--space-1-2) var(--space) var(--space-1-3) var(--space-1-2);
 		color: rgb(var(--faint));
@@ -3833,8 +4754,8 @@
 
 	/* The switcher (workspaces.rs): the workspace's picture and name at the top of the sidebar, the same pill as one's
 	   own at its bottom (`.row-pill`, `.side-row`), search at its end where the gear is in one's own; it lights under the
-	   pointer and opens the menu of one's workspaces. The name a step above an entry's, and a step below a title, so
-	   the connection's line under it has room. */
+	   pointer and opens the menu of one's workspaces. The name alone beside the picture, as large as a title and centred
+	   on it: no chevron, no word of the connection. */
 	.workspace-switch {
 		color: rgb(var(--text));
 	}
@@ -3852,21 +4773,10 @@
 	.workspace-name {
 		min-width: 0;
 		color: rgb(var(--text));
-		font-size: 0.9375rem;
+		font-size: 1.125rem;
 		font-weight: 600;
-		letter-spacing: -0.01em;
+		letter-spacing: -0.025em;
 		line-height: 1.25;
-	}
-
-	.workspace-switch .link-status {
-		margin-top: 2px;
-	}
-
-	.workspace-chevron {
-		display: inline-grid;
-		flex: none;
-		place-items: center;
-		color: rgb(var(--muted));
 	}
 
 	/* Something unread in another workspace: the "new" marker on the switcher's picture, at its upper right. */
@@ -3901,7 +4811,7 @@
 		max-width: min(18rem, calc(100vw - 16px));
 		padding: 3px var(--space);
 		border-radius: 9999px;
-		background-color: color-mix(in srgb, rgb(var(--surface)) 74%, transparent);
+		background-color: var(--glass);
 		background-image: var(--glass-sheen);
 		-webkit-backdrop-filter: var(--blur);
 		backdrop-filter: var(--blur);
@@ -3938,11 +4848,14 @@
 			transform var(--fast) var(--ease-soft);
 	}
 
-	/* A notice at the bottom of what can be seen, above a phone's keyboard: the window's bottom, or, with the keyboard
-	   over a page it does not shrink (index.html), the bottom of the part that can be seen. */
+	/* A notice at the top of what can be seen, where every notice of Polybius's shows ("Polybius was updated" too),
+	   never over the message box: as far from the window's top as the sidebar, under "Polybius was updated" when that
+	   shows; with the keyboard over a page it does not shrink (index.html), from the top of the part that can be seen. */
 	.toast {
+		--toast-top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		--spawn-shift: -6px;
 		position: fixed;
-		bottom: calc(1.25rem + var(--safe-bottom));
+		top: var(--toast-top);
 		left: 0;
 		right: 0;
 		z-index: 80;
@@ -3955,13 +4868,15 @@
 		padding: var(--space-1-2) var(--space-1-2) var(--space-1-2) var(--space-2);
 		border-radius: 9999px;
 		font-size: 0.875rem;
-		animation: rise var(--motion) both;
+		animation: spawn var(--spawn) var(--ease) both;
 	}
 
 	:root.overlaid .toast {
-		top: calc(var(--app-top, 0px) + var(--app-height, 100dvh) - 1.25rem - var(--safe-bottom));
-		bottom: auto;
-		translate: 0 -100%;
+		--toast-top: calc(var(--app-top, 0px) + var(--space));
+	}
+
+	:root:has(.update-pill) .toast {
+		top: calc(var(--toast-top) + 2.75rem);
 	}
 
 	/* A notice goes away by itself (app.rs): a ring around its close button empties clockwise from 12 o'clock over 5
@@ -5089,6 +6004,7 @@
 	   computer (on a phone they do not show). */
 	@media (min-width: 768px) {
 		.server-view .server-blur {
+			--blur-ramp: var(--bar-ramp);
 			height: calc(var(--details-top) + var(--bar-ramp));
 		}
 	}
@@ -5197,6 +6113,7 @@
 	/* The blur the cards pass under behind the terminals: from a bar's ramp above the pane down to the window's bottom,
 	   growing as the message box's does, under the pane's glass. */
 	.server-view .terminal-blur {
+		--blur-ramp: var(--bar-ramp);
 		bottom: 0;
 		z-index: 20;
 		display: none;
@@ -5398,66 +6315,35 @@
 		color: rgb(var(--record));
 	}
 
-	/* The server button, in one's own element, left of the gear (accented while its view shows). */
-	.server-button[aria-pressed="true"],
+	/* Search in the workspace's pill, accented while its view shows; for a head, left of the workspace's gear, the
+	 * pill's name keeping clear of both. */
 	.search-button[aria-pressed="true"] {
 		color: rgb(var(--accent));
 	}
 
-	.side-action.server-button {
+	.side-entry:has(> .workspace-gear) > .side-action.search-button {
 		right: calc(var(--side-axis) - 1.125rem + 2.25rem + var(--space-1-3));
 	}
 
-	.side-row.has-action.has-two {
+	.side-entry:has(> .workspace-gear) > .side-row.has-action {
 		padding-right: calc(4.5rem + var(--space-1-3) + var(--space));
 	}
 
 	@media (max-width: 767px) {
-		.side-action.server-button {
+		.side-entry:has(> .workspace-gear) > .side-action.search-button {
 			right: calc(var(--side-axis) - 1.375rem + 2.75rem);
 		}
 
-		.side-row.has-action.has-two {
+		.side-entry:has(> .workspace-gear) > .side-row.has-action {
 			padding-right: calc(5.5rem + var(--space-1-2));
 		}
 	}
 
-	/* Where the page's connection to the server stands, under the workspace's name, for everyone: a light (green while
-	 * connected, amber and breathing while connecting or reconnecting, red while the device has no network) and a word
-	 * or two. A light that is not a dot on a button: a dot means something new, in Polybius. */
-	.link-status {
-		display: flex;
-		min-width: 0;
-		align-items: center;
-		gap: var(--space-1-3);
-		color: rgb(var(--muted));
-		font-size: 0.75rem;
-		font-weight: 450;
-		line-height: 1.2;
-	}
-
-	.link-light {
-		flex: none;
-		width: 0.4375rem;
-		height: 0.4375rem;
-		border-radius: 9999px;
-		background-color: var(--ready);
-		box-shadow: 0 0 0 2px color-mix(in srgb, var(--ready) 22%, transparent);
-		transition:
-			background-color var(--mid) var(--ease),
-			box-shadow var(--mid) var(--ease);
-	}
-
-	.link-light.waiting {
-		--link-wait: #d59a35;
-		background-color: var(--link-wait);
-		box-shadow: 0 0 0 2px color-mix(in srgb, var(--link-wait) 24%, transparent);
-		animation: blink 2s ease-in-out infinite;
-	}
-
-	.link-light.down {
-		background-color: rgb(var(--record));
-		box-shadow: 0 0 0 2px rgb(var(--record) / 0.22);
+	/* The server's own pill, under the workspace's (an admin's): its icon in a soft circle, as a channel's, and the
+	 * update's quiet mark on it while one is out. */
+	.server-pill .dot.update-mark {
+		top: 0;
+		right: 0;
 	}
 
 	/* (The Server view's own "Reconnecting…" line, and a browser tab's.) */
@@ -5477,7 +6363,6 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.link-light.waiting,
 		.link-dot.down {
 			animation: none;
 		}
@@ -5554,6 +6439,21 @@
 		color: rgb(var(--faint));
 		font-size: 0.75rem;
 		line-height: 1.4;
+	}
+
+	/* Waiting for you: where and when a card was posted, and the way there, above it. */
+	.waiting-where {
+		align-items: center;
+		padding: 0 var(--space-1-2);
+		margin-bottom: var(--space-1-2);
+	}
+
+	.waiting-open {
+		margin-left: auto;
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		font-size: 0.75rem;
 	}
 
 	.search-text {
@@ -5652,6 +6552,7 @@
 	   gap more put it twice as far from the right edge as from the top.) */
 	.terminal-new {
 		position: sticky;
+		z-index: 2;
 		right: 0;
 		display: grid;
 		flex: none;
@@ -5668,8 +6569,8 @@
 			inset 0 0 0 1px var(--glass-edge),
 			var(--glass-light);
 		color: rgb(var(--muted));
-		-webkit-backdrop-filter: blur(var(--blur-radius));
-		backdrop-filter: blur(var(--blur-radius));
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 		transition:
 			color var(--fast) var(--ease),
 			transform var(--fast) var(--ease);
@@ -5685,9 +6586,12 @@
 		transform: scale(0.94);
 	}
 
-	/* (A pixel short of the pane's top, its glass's lit rim: .pane-blur.) */
+	/* (A pixel short of the pane's top, its glass's lit rim: .pane-blur. Over the tabs, icons included: an icon is
+	   masked, and a masked box is painted as a positioned one, over a blur coming before it with no order of its own.) */
 	.terminal-tabs-blur {
+		--blur-ramp: var(--bar-ramp);
 		position: absolute;
+		z-index: 1;
 		top: 1px;
 		bottom: 0;
 		width: calc(var(--term-gap) + 2.25rem + var(--bar-ramp));
@@ -6045,10 +6949,12 @@
 	}
 
 	/* The calendar: a column per week, a square per day, 2 pixels of surface between them. It scrolls sideways where it
-	 * does not fit (a phone), its newest weeks in view. */
+	 * does not fit (a phone), its newest weeks in view. A scroller cuts what passes its edges: room on each side, taken
+	 * back by the margins, so the ring of a square at the edge (below) shows whole, the calendar where it was. */
 	.heat-scroll {
 		overflow-x: auto;
-		padding: var(--space-1-3) 0;
+		margin: 0 -3px;
+		padding: var(--space-1-3) 3px;
 		scrollbar-width: thin;
 	}
 
@@ -6554,52 +7460,17 @@
 		font-weight: 500;
 	}
 
-	/* ...under a blur that grows as it goes: four layers over its lower part, each blurring more, each coming in while
-	   the one before is still coming in, so no step shows. They reach past the text's sides and foot (the card hides
-	   what overflows), so that no edge of a blur shows either. Where a backdrop cannot be blurred, the fading alone. */
+	/* ...under a blur gradient (data-blur, blur.js: the same as everywhere) over its lower part, all ramp, without the
+	   tint (nothing floats over it: the words only go soft and fade). It reaches past the text's sides and foot (the
+	   card hides what overflows), so that no edge of a blur shows either. */
 	.note-fog {
 		position: absolute;
 		inset: 48% -0.75rem 0;
 		pointer-events: none;
 	}
 
-	.note-fog > span {
-		position: absolute;
-		inset: 0;
-	}
-
-	.note-fog > span:nth-child(1) {
-		-webkit-backdrop-filter: blur(0.75px);
-		backdrop-filter: blur(0.75px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 30%);
-		mask-image: linear-gradient(to bottom, transparent 0%, #000 30%);
-	}
-
-	.note-fog > span:nth-child(2) {
-		-webkit-backdrop-filter: blur(1.75px);
-		backdrop-filter: blur(1.75px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 20%, #000 52%);
-		mask-image: linear-gradient(to bottom, transparent 20%, #000 52%);
-	}
-
-	.note-fog > span:nth-child(3) {
-		-webkit-backdrop-filter: blur(3.5px);
-		backdrop-filter: blur(3.5px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 42%, #000 76%);
-		mask-image: linear-gradient(to bottom, transparent 42%, #000 76%);
-	}
-
-	.note-fog > span:nth-child(4) {
-		-webkit-backdrop-filter: blur(6px);
-		backdrop-filter: blur(6px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 64%, #000 100%);
-		mask-image: linear-gradient(to bottom, transparent 64%, #000 100%);
-	}
-
-	@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-		.note-fog {
-			display: none;
-		}
+	.note-fog .fog-tint {
+		display: none;
 	}
 
 	/* Under the tile: the title (else the start of the text), centred, on two lines at most, then the day. */
@@ -8617,4 +9488,169 @@
 			opacity: 0;
 		}
 	}
+}
+
+/* Calls (calls.rs): the cards of calls ringing, at the window's top, over everything; and the panel of the call one is
+   in, a card of glass at the right, under the conversation's header (on a phone, across), or over the whole window. */
+@layer components {
+	.call-rings {
+		position: fixed;
+		z-index: 65;
+		top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		left: 50%;
+		transform: translateX(-50%);
+		width: min(26rem, calc(100% - 2 * var(--space)));
+		display: flex;
+		flex-direction: column;
+		gap: var(--space);
+		pointer-events: none;
+	}
+
+	/* Who calls, with decline and answer; beneath, what to give and take once answered. */
+	.call-ring {
+		display: flex;
+		flex-direction: column;
+		gap: calc(var(--space) / 2);
+		padding: var(--space);
+		border-radius: 1.75rem;
+		pointer-events: auto;
+		animation: call-ring-in 240ms ease-out;
+	}
+
+	.call-ring-head {
+		display: flex;
+		align-items: center;
+		gap: var(--space);
+	}
+
+	.call-ring-choices {
+		display: flex;
+		justify-content: center;
+		gap: calc(var(--space) / 2);
+	}
+
+	@keyframes call-ring-in {
+		from {
+			opacity: 0;
+			transform: translateY(-0.75rem) scale(0.98);
+		}
+	}
+
+	.call-panel {
+		position: fixed;
+		z-index: 55;
+		top: calc(4.75rem + env(safe-area-inset-top, 0px));
+		right: calc(var(--space) + env(safe-area-inset-right, 0px));
+		width: min(22rem, calc(100% - 2 * var(--space)));
+		display: flex;
+		flex-direction: column;
+		gap: var(--space);
+		padding: var(--space);
+		border-radius: 1.5rem;
+	}
+
+	.call-panel.large {
+		inset: calc(var(--space) + env(safe-area-inset-top, 0px)) calc(var(--space) + env(safe-area-inset-right, 0px))
+			calc(var(--space) + env(safe-area-inset-bottom, 0px)) calc(var(--space) + env(safe-area-inset-left, 0px));
+		width: auto;
+	}
+
+	.call-head {
+		padding: 0 calc(var(--space) / 2);
+		min-width: 0;
+	}
+
+	.call-tiles {
+		display: grid;
+		grid-template-columns: 1fr;
+		gap: calc(var(--space) / 2);
+	}
+
+	.call-panel.many .call-tiles {
+		grid-template-columns: 1fr 1fr;
+	}
+
+	.call-panel.large .call-tiles {
+		flex: 1;
+		min-height: 0;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+		grid-auto-rows: 1fr;
+	}
+
+	.call-tile {
+		position: relative;
+		overflow: hidden;
+		aspect-ratio: 16 / 9;
+		border-radius: 1rem;
+		background-color: color-mix(in srgb, rgb(var(--surface)) 70%, transparent);
+	}
+
+	.call-panel.large .call-tile {
+		aspect-ratio: auto;
+		min-height: 0;
+	}
+
+	.call-video {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+	}
+
+	.call-panel.large .call-video {
+		object-fit: contain;
+	}
+
+	.call-video.mirrored {
+		transform: scaleX(-1);
+	}
+
+	/* A camera off: its element stays (it carries the sound), unseen. */
+	.call-video.off {
+		opacity: 0;
+	}
+
+	.call-face {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.call-name {
+		position: absolute;
+		left: calc(var(--space) / 2);
+		bottom: calc(var(--space) / 2);
+		max-width: calc(100% - var(--space));
+		display: flex;
+		align-items: center;
+		gap: 0.25rem;
+		padding: 0.125rem 0.5rem;
+		border-radius: 9999px;
+		background-color: var(--glass);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		font-size: 0.75rem;
+	}
+
+	.call-buttons {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: calc(var(--space) / 2);
+	}
+}
+
+/* While no one looks at the page (hidden, or its window not the one in use: `stillness.rs`), the endless animations
+   wait where they are: each of their frames under the glass makes the browser blur again. A recording's own marks
+   keep moving, to say it still records. */
+html[data-still] .thinking-dots > *,
+html[data-still] .dot.down,
+html[data-still] .link-dot.down,
+html[data-still] .ball > *,
+html[data-still] .pbx-caret[data-shown],
+html[data-still] .pbx-chip[data-pending]::after {
+	animation-play-state: paused !important;
 }

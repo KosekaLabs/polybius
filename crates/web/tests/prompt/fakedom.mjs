@@ -116,6 +116,9 @@ export class FakeText extends FakeNode {
 	set textContent(value) {
 		this.data = String(value)
 	}
+	cloneNode() {
+		return new FakeText(this.data)
+	}
 }
 
 class ClassList {
@@ -257,6 +260,13 @@ export class FakeElement extends FakeNode {
 	getBoundingClientRect() {
 		return {left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0}
 	}
+	// (Shown, unless hidden: an element of a test is always in the page.)
+	get isConnected() {
+		return true
+	}
+	getClientRects() {
+		return this.hidden ? [] : [this.getBoundingClientRect()]
+	}
 	focus() {
 		document.activeElement = this
 	}
@@ -270,6 +280,19 @@ export class FakeElement extends FakeNode {
 	}
 	get offsetHeight() {
 		return 0
+	}
+	get offsetTop() {
+		return 0
+	}
+	get offsetLeft() {
+		return 0
+	}
+	cloneNode(deep) {
+		const copy = new FakeElement(this.tagName)
+		copy.className = this.className
+		for (const [name, value] of this.attributes) copy.attributes.set(name, value)
+		if (deep) for (const kid of this.childNodes) copy.append(kid.cloneNode(true))
+		return copy
 	}
 }
 
@@ -314,6 +337,8 @@ export const document = {
 	head: new FakeElement("head"),
 	body: new FakeElement("body"),
 	activeElement: null,
+	// (Nothing lies over a test's box: no dialog.)
+	querySelector: () => null,
 	getSelection: () => selection,
 	addEventListener: (type, handler) => documentHandlers.addEventListener(type, handler),
 	removeEventListener: (type, handler) => documentHandlers.removeEventListener(type, handler),

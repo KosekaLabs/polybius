@@ -25,14 +25,16 @@
 //!
 //! **The workspace's base.** An organisation usually has one place on a git host, so the heads may give the workspace
 //! a base (`mirror_base` in the settings table: `git@example.com:acme/`, `ssh://git@example.com/acme/`), checked as a
-//! repository's address is. A channel with no address of its own is then published under it, at the base followed by
-//! the channel's short name and `.git` (`derived_remote`); an address of its own comes first, and clearing it goes back
-//! under the base. Everything above holds for such an address as for one typed: a change of the base is a change of the
-//! repository for every channel under it, each turned off until it is turned on again and its first publication there
-//! confirmed. The base's host key (`mirror_base_host_key`) is trusted by the channels under it, with their own. The
-//! workspace may have a key of its own too (`workspace-<workspace>` among the same keys, made on request, only its
-//! public half ever shown), for an account on the host that writes to all its repositories: a channel under the base
-//! pushes with it when there is one, else with its own deploy key, as a channel with an address of its own always does.
+//! repository's address is, in its settings or with `polybius mirror base`. With a base, **every** channel is
+//! published under it: its settings name only its repository there (`repository`; its name offers one, kept as it is
+//! turned on, so a rename never moves it), never an address of its own, and it goes to the base followed by that name
+//! and `.git` (`derived_remote`). Without one, each channel has its repository's whole address. Giving, changing or
+//! clearing the base moves each channel's settings with it (`set_base`), and a channel turned on whose repository
+//! changes with it is turned off until it is turned on again and its first publication there confirmed. The base's
+//! host key (`mirror_base_host_key`) is trusted by the channels under it, with their own. The workspace may have a key
+//! of its own too (`workspace-<workspace>` among the same keys, made on request, only its public half ever shown), for
+//! an account on the host that writes to all its repositories: a channel under the base pushes with it when there is
+//! one, else with its own deploy key, as a channel with an address of its own always does.
 
 mod export;
 mod rules;
@@ -53,9 +55,9 @@ use polybius_protocol::{
     Channel, ChannelKind, Id,
     access::{self, Act, Standing},
     mirror::{
-        AddressRewrite, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
+        AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
         FindingKind, GITHUB, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
-        PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
+        MirrorBaseCheck, PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
     },
     words::{Words, words},
 };
@@ -117,6 +119,7 @@ pub fn defaults(state: &AppState) -> MirrorSettings {
     let owned = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     MirrorSettings {
         remote: String::new(),
+        repository: String::new(),
         branches: owned(&DEFAULT_BRANCHES),
         exclude: owned(&DEFAULT_EXCLUDE),
         rewrites: vec![AddressRewrite { from: format!("*@{}", host_of(&state.public_origin)), to: GITHUB.to_owned() }],
@@ -206,8 +209,8 @@ pub async fn make_key(state: &AppState, channel: &Channel) -> Result<String, Str
 /// Answers its public half.
 pub async fn make_workspace_key(state: &AppState) -> Result<String, String> {
     let key = workspace_key(state);
-    make_key_at(state, &key, &format!("polybius publishes for {}", state.workspace.slug)).await?;
-    tracing::info!("Made the key the workspace {} publishes with", state.workspace.slug);
+    make_key_at(state, &key, &format!("polybius publishes for {}", state.workspace.slug())).await?;
+    tracing::info!("Made the key the workspace {} publishes with", state.workspace.slug());
     workspace_public_key(state).ok_or_else(|| "the new key is not where it should be".to_owned())
 }
 
@@ -334,10 +337,16 @@ async fn workspace_base(state: &AppState) -> Base {
     }
 }
 
-/// Where a channel with no address of its own is published under the base `base`: the base, then the channel's name as
-/// its folder has it (its short name, which a rename never changes), then `.git`.
-fn under(base: &str, channel: &Channel) -> String {
-    derived_remote(base, &crate::layout::channel_folder_name(channel.id, &channel.name))
+/// The name of a channel's repository under the workspace's base: the one chosen (kept as it is turned on), else the
+/// one its name offers (`repository_name_of`).
+fn repository_of(settings: &MirrorSettings, channel: &Channel) -> String {
+    if settings.repository.is_empty() { suggested(channel) } else { settings.repository.clone() }
+}
+
+/// The repository's name a channel's name offers under the base.
+fn suggested(channel: &Channel) -> String {
+    let name = if channel.display_name.is_empty() { &channel.name } else { &channel.display_name };
+    polybius_protocol::mirror::repository_name_of(name)
 }
 
 /// The key a publication pushes with: the channel's deploy key, or the workspace's.
@@ -354,13 +363,13 @@ struct Going {
     key: Key,
 }
 
-/// Settles where the publication of `channel` set as `settings` goes: to its own address with its own deploy key; with
-/// none, under the workspace's base (see `under`), trusting the base's host key too, with the workspace's key
-/// if it has one; without a base either, nowhere.
+/// Settles where the publication of `channel` set as `settings` goes: with a base, under it (every channel: see
+/// `repository_of`), trusting the base's host key too, with the workspace's key if it has one; without one, to its own
+/// address with its own deploy key, or nowhere yet.
 fn aim(mut settings: MirrorSettings, channel: &Channel, base: &Base) -> Going {
     let mut key = Key::Channel;
-    if settings.remote.is_empty() && !base.address.is_empty() {
-        settings.remote = under(&base.address, channel);
+    if !base.address.is_empty() {
+        settings.remote = derived_remote(&base.address, &repository_of(&settings, channel));
         if !base.host_key.is_empty() {
             settings.host_key = format!("{}\n{}", settings.host_key, base.host_key).trim().to_owned();
         }
@@ -952,7 +961,8 @@ async fn view_of(state: &AppState, channel: &Channel, standing: &Standing) -> Mi
         channel_id: channel.id,
         settings,
         defaults: defaults(state),
-        default_remote: (!base.address.is_empty()).then(|| under(&base.address, channel)),
+        base: (!base.address.is_empty()).then(|| base.address.clone()),
+        suggested: suggested(channel),
         public_key: if may_allow { public_key(&state.layout, channel.id) } else { None },
         workspace_key: if may_allow && with_workspace_key { workspace_public_key(state) } else { None },
         published: published_of(state, channel.id).await,
@@ -984,6 +994,7 @@ pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<
 /// Changes the settings as `form` says (each checked), as `standing` may.
 async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror) -> ApiResult<()> {
     let heads = form.remote.is_some()
+        || form.repository.is_some()
         || form.branches.is_some()
         || form.exclude.is_some()
         || form.rewrites.is_some()
@@ -1000,14 +1011,29 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
     let bad = |problem: String| ApiError::BadRequest(problem.into());
     let _one = CHANGES.lock().await;
     let mut settings = settings_of(state, id).await;
+    let base = base_of(state).await;
     if let Some(remote) = &form.remote {
         let remote = clean_remote(&state.layout, remote).map_err(bad)?;
-        // Somewhere else (an address of its own given, changed, or cleared: back under the workspace's base), it waits
-        // to be turned on again.
+        if !base.is_empty() && !remote.is_empty() {
+            return Err(bad(format!(
+                "The workspace publishes every channel under its base, {base}: give only the repository's name there."
+            )));
+        }
+        // Somewhere else, it waits to be turned on again.
         if remote != settings.remote {
             settings.on = false;
         }
         settings.remote = remote;
+    }
+    if let Some(repository) = &form.repository {
+        if base.is_empty() {
+            return Err(bad("The workspace has no base: give the repository's whole address.".into()));
+        }
+        let repository = polybius_protocol::mirror::clean_repository_name(repository).map_err(|p| bad(p.to_owned()))?;
+        if repository != settings.repository {
+            settings.on = false;
+        }
+        settings.repository = repository;
     }
     if let Some(branches) = &form.branches {
         settings.branches = rules::clean_branches(branches).map_err(bad)?;
@@ -1041,6 +1067,10 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
             // (Where it would go, and with which key: its own address and deploy key, or the workspace's.)
             let channel = hosted(state, id).await?;
             let going = aim(settings.clone(), &channel, &workspace_base(state).await);
+            // (Under the base, the name offered is kept as it is turned on: a rename of the channel never moves it.)
+            if !base.is_empty() && settings.repository.is_empty() {
+                settings.repository = suggested(&channel);
+            }
             match remote_of(&state.layout, &going.settings.remote) {
                 _ if going.settings.remote.is_empty() => return Err(bad("Give the repository's address first.".into())),
                 Ok(Remote::Ssh(_)) if going.key == Key::Channel && public_key(&state.layout, id).is_none() => {
@@ -1128,40 +1158,80 @@ async fn set_channels(state: &AppState) -> Result<Vec<Id>, String> {
     Ok(ids)
 }
 
-/// The channels published under the workspace's base now: no address of their own, and turned on.
-async fn under_the_base(state: &AppState) -> Result<Vec<Id>, String> {
-    let mut under = Vec::new();
+/// The channels published now (turned on): with a base, all under it.
+async fn turned_on(state: &AppState) -> Result<Vec<Id>, String> {
+    let mut on = Vec::new();
     for id in set_channels(state).await? {
-        if read::<MirrorSettings>(state, &settings_key(id)).await.is_some_and(|s| s.remote.is_empty() && s.on) {
-            under.push(id);
+        if read::<MirrorSettings>(state, &settings_key(id)).await.is_some_and(|s| s.on) {
+            on.push(id);
         }
     }
-    Ok(under)
+    Ok(on)
 }
 
-/// Sets the workspace's base (empty: none), checked. Where every channel under the base goes changes with it, which is
-/// a change of its repository: each one turned on is turned off first, and waits to be turned on again, its first
-/// publication there confirmed. Answers the base as kept, and the channels turned off.
+/// Sets the workspace's base (empty: none), checked. With a base, every channel goes under it, each naming only its
+/// repository there; without one, each has its whole address. So each channel's settings move with it:
+///
+/// - a base given where there was none: a channel's address becomes its repository's name under it (the rest of its
+///   address, when it was under it already; else the name its own name offers) and its address is cleared;
+/// - the base cleared: a channel's repository under it becomes its whole address;
+/// - one base for another: each keeps its repository's name.
+///
+/// Where a channel turned on goes changes with it (but when its address was already that one), which is a change of
+/// its repository: it is turned off, and waits to be turned on again, its first publication there confirmed. Answers
+/// the base as kept, and the channels turned off.
 pub async fn set_base(state: &AppState, given: &str) -> ApiResult<(String, Vec<Id>)> {
     let base = clean_base(&state.layout, given).map_err(ApiError::BadRequest)?;
     let _one = CHANGES.lock().await;
-    if base == base_of(state).await {
+    let before = workspace_base(state).await;
+    if base == before.address {
         return Ok((base, Vec::new()));
     }
-    // (Off first, then the new base: nothing is ever on for a place no one turned it on for. If they cannot be told,
-    // the base stays.)
-    let off = under_the_base(state).await.map_err(|problem| {
-        tracing::error!("Could not tell which channels are published under the workspace's base: {problem}");
+    let channels = set_channels(state).await.map_err(|problem| {
+        tracing::error!("Could not tell which channels' publication was set: {problem}");
         ApiError::Internal
     })?;
-    for id in &off {
-        let mut settings = settings_of(state, *id).await;
-        settings.on = false;
-        write(state, &settings_key(*id), &settings).await?;
+    let after = Base { address: base.clone(), host_key: before.host_key.clone(), has_key: before.has_key };
+    let mut off = Vec::new();
+    for id in channels {
+        let Ok(channel) = hosted(state, id).await else { continue };
+        let kept = settings_of(state, id).await;
+        let was = aim(kept.clone(), &channel, &before).settings.remote;
+        let settings = moved_with_base(kept, &channel, &before.address, &base);
+        let now = aim(settings.clone(), &channel, &after).settings.remote;
+        let mut settings = settings;
+        if settings.on && now != was {
+            settings.on = false;
+            off.push(id);
+        }
+        write(state, &settings_key(id), &settings).await?;
     }
     crate::db::set_setting(&state.db, BASE, Some(base.as_str()).filter(|b| !b.is_empty())).await?;
     tracing::info!("The workspace's publishing base is {:?} now; {} channels were turned off", base, off.len());
     Ok((base, off))
+}
+
+/// A channel's settings as the workspace's base goes from `from` to `to` (see `set_base`).
+fn moved_with_base(mut settings: MirrorSettings, channel: &Channel, from: &str, to: &str) -> MirrorSettings {
+    match (from.is_empty(), to.is_empty()) {
+        (true, false) => {
+            if settings.repository.is_empty() {
+                let rest = settings
+                    .remote
+                    .strip_prefix(to)
+                    .and_then(|rest| rest.strip_suffix(".git"))
+                    .and_then(|rest| polybius_protocol::mirror::clean_repository_name(rest).ok());
+                settings.repository = rest.unwrap_or_else(|| suggested(channel));
+            }
+            settings.remote.clear();
+        }
+        (false, true) => {
+            settings.remote = derived_remote(from, &repository_of(&settings, channel));
+            settings.repository.clear();
+        }
+        _ => {}
+    }
+    settings
 }
 
 /// Sets the host key the channels under the workspace's base trust (empty: none), checked as a channel's is.
@@ -1174,12 +1244,11 @@ pub async fn set_base_host_key(state: &AppState, given: &str) -> ApiResult<Strin
 /// The workspace's publishing, as its heads see it.
 async fn base_view_of(state: &AppState) -> MirrorBase {
     let base = workspace_base(state).await;
-    let channels = if base.address.is_empty() { Vec::new() } else { under_the_base(state).await.unwrap_or_default() };
+    let channels = if base.address.is_empty() { Vec::new() } else { turned_on(state).await.unwrap_or_default() };
     MirrorBase { base: base.address, host_key: base.host_key, public_key: workspace_public_key(state), channels }
 }
 
-/// `GET /api/mirror`: where the workspace's channels are published unless a channel says otherwise, and its key (its
-/// heads).
+/// `GET /api/mirror`: where the workspace's channels are published (with a base, all under it), and its key (its heads).
 pub async fn base_view(State(state): State<AppState>, access: Access) -> ApiResult<Json<MirrorBase>> {
     access.require(Act::SetMirror)?;
     Ok(Json(base_view_of(&state).await))
@@ -1205,6 +1274,98 @@ pub async fn edit_base(
         Ok(Json(base_view_of(&state).await))
     })
     .await
+}
+
+/// The account a base names on GitHub (`git@github.com:Org/`, `ssh://git@github.com/Org/`): its login, or why it names
+/// none; `None` for another host.
+fn github_owner(base: &str) -> Option<Result<String, Words>> {
+    let path = if let Some(rest) = base.strip_prefix("ssh://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority.rsplit('@').next().unwrap_or(authority).split(':').next().unwrap_or_default();
+        if !is_github(host) {
+            return None;
+        }
+        path
+    } else {
+        let (before, path) = base.split_once(':')?;
+        if !is_github(before.rsplit('@').next().unwrap_or(before)) {
+            return None;
+        }
+        path
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let valid = |login: &str| {
+        !login.is_empty()
+            && login.len() <= 39
+            && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !login.starts_with('-')
+    };
+    Some(match parts.as_slice() {
+        [login] if valid(login) => Ok((*login).to_owned()),
+        _ => Err(words("On GitHub, a base is an account or an organisation: git@github.com:Org/")),
+    })
+}
+
+fn is_github(host: &str) -> bool {
+    matches!(host.to_ascii_lowercase().as_str(), "github.com" | "ssh.github.com")
+}
+
+/// Whether `login` is an account on GitHub, asked of its public API (no sign-in): its login as GitHub writes it,
+/// whether it is an organisation, and its name; `None` when GitHub could not be asked or did not say.
+async fn github_account(login: &str) -> Option<MirrorBaseCheck> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .user_agent(concat!("Polybius/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default()
+    });
+    let response = client
+        .get(format!("https://api.github.com/users/{login}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    match response.status().as_u16() {
+        404 => Some(MirrorBaseCheck::Missing { login: login.to_owned() }),
+        200 => {
+            let account: serde_json::Value = response.json().await.ok()?;
+            let field = |name: &str| account.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+            Some(MirrorBaseCheck::Found {
+                login: field("login").unwrap_or_else(|| login.to_owned()),
+                organization: field("type").as_deref() == Some("Organization"),
+                name: field("name").filter(|n| !n.trim().is_empty()),
+            })
+        }
+        status => {
+            tracing::info!("GitHub answered {status} when asked about a base's account");
+            None
+        }
+    }
+}
+
+/// `POST /api/mirror/check`: a head writing a base learns, before saving it, whether it is an address a base can be
+/// and, on GitHub, whether its account is there.
+pub async fn check_base(
+    State(state): State<AppState>,
+    access: Access,
+    Json(form): Json<CheckMirrorBase>,
+) -> ApiResult<Json<MirrorBaseCheck>> {
+    access.require(Act::SetMirror)?;
+    let base = clean_base(&state.layout, &form.base).map_err(ApiError::BadRequest)?;
+    let host = match remote_of(&state.layout, &derived_remote(&base, "repository")) {
+        Ok(Remote::Ssh(host)) => host,
+        Ok(Remote::Folder(path)) => path.display().to_string(),
+        Err(problem) => return Err(ApiError::BadRequest(problem.into())),
+    };
+    match github_owner(&base) {
+        Some(Ok(login)) => {
+            Ok(Json(github_account(&login).await.unwrap_or(MirrorBaseCheck::Unknown { host })))
+        }
+        Some(Err(problem)) => Err(ApiError::BadRequest(problem)),
+        None => Ok(Json(MirrorBaseCheck::Unknown { host })),
+    }
 }
 
 /// `POST /api/mirror/key`: a head makes the workspace's key (a new one, if it had one).
@@ -1251,7 +1412,7 @@ pub async fn listing(state: &AppState) -> Result<String, String> {
     }
     let base = base_of(state).await;
     if !base.is_empty() {
-        lines.push(format!("The workspace's base: {base} (a channel with no address of its own goes under it)."));
+        lines.push(format!("The workspace's base: {base} (every channel goes under it)."));
     }
     Ok(lines.join("\n"))
 }
@@ -1265,21 +1426,44 @@ async fn named(state: &AppState, channels: &[Id]) -> String {
     names.join(", ")
 }
 
+/// `polybius mirror repository CHANNEL NAME`: names the channel's repository under the workspace's base, as a head
+/// does in its settings.
+pub async fn repository_words(state: &AppState, id: Id, name: &str) -> Result<String, String> {
+    let channel = hosted(state, id).await.map_err(|e| e.to_string())?;
+    {
+        let _one = CHANGES.lock().await;
+        if base_of(state).await.is_empty() {
+            return Err("The workspace has no base (`polybius mirror base ADDRESS`): a channel has its whole address.".into());
+        }
+        let name = polybius_protocol::mirror::clean_repository_name(name)?;
+        let mut settings = settings_of(state, id).await;
+        if name != settings.repository {
+            settings.on = false;
+            settings.repository = name;
+            write(state, &settings_key(id), &settings).await.map_err(|e| e.to_string())?;
+        }
+    }
+    let going = going(state, &channel).await;
+    let on = if going.settings.on { "on" } else { "off until turned on again" };
+    Ok(format!("{} goes to {} ({on}).", channel.name, going.settings.remote))
+}
+
 /// `polybius mirror base [ADDRESS|none]`: says the workspace's base, or sets it (`none`: no base any more).
 pub async fn base_words(state: &AppState, given: Option<&str>) -> Result<String, String> {
     let Some(given) = given else {
         let base = workspace_base(state).await;
         if base.address.is_empty() {
-            return Ok("The workspace has no base: each channel names its own repository. Give one with `polybius mirror \
-                       base ADDRESS` (git@example.com:acme/)."
+            return Ok("The workspace has no base: each channel has its repository's whole address. Give one with \
+                       `polybius mirror base ADDRESS` (git@example.com:acme/): every channel then goes under it."
                 .into());
         }
         let mut lines = vec![format!(
-            "The workspace's base: {}. A channel with no address of its own is published to {}.",
+            "The workspace's base: {}. Every channel is published under it, to {} (`polybius mirror repository CHANNEL \
+             NAME` names it).",
             base.address,
-            derived_remote(&base.address, "<its name>")
+            derived_remote(&base.address, "<its repository's name>")
         )];
-        let under = under_the_base(state).await?;
+        let under = turned_on(state).await?;
         if !under.is_empty() {
             lines.push(format!("Published under it now: {}.", named(state, &under).await));
         }
@@ -1371,9 +1555,14 @@ pub async fn shown(state: &AppState, id: Id) -> Result<String, String> {
         key_line,
     ];
     if settings.remote.is_empty() {
-        lines.insert(1, "It has no address of its own, and the workspace no base (`polybius mirror base`).".into());
-    } else if settings_of(state, id).await.remote.is_empty() {
-        lines.insert(1, "It has no address of its own: it goes under the workspace's base (`polybius mirror base`).".into());
+        lines.insert(1, "It has no address yet, and the workspace no base (`polybius mirror base`).".into());
+    } else if !base_of(state).await.is_empty() {
+        lines.insert(
+            1,
+            "It goes under the workspace's base (`polybius mirror base`), its repository's name set in its settings or \
+             with `polybius mirror repository CHANNEL NAME`."
+                .into(),
+        );
     }
     if let Some(last) = read::<MirrorRun>(state, &last_key(id)).await {
         lines.push(format!("Last run, {}: {}", crate::backups::age(last.at), last.said));

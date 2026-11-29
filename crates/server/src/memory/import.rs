@@ -155,7 +155,7 @@ pub async fn start(state: &AppState, agent: &User, by: &User, file: Option<PathB
         RUNNING.lock().unwrap_or_else(PoisonError::into_inner).remove(&job.agent.id);
     });
     Ok(format!(
-        "The import of {} ({size}) started, in {}: {} sorts it into proposals, which the heads see in Settings, Agents, \
+        "The import of {} ({size}) started, in {}: {} sorts it into proposals, which the heads see in its settings, at the end of its profile: \
          Memory (and each person their private ones, on {}'s profile).",
         file.display(),
         said(count),

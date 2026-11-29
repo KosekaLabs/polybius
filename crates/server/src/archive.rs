@@ -651,20 +651,21 @@ mod tests {
         // The agents' copies of it, and the agent's inbox and sessions there, beside those of the other channel.
         let root = state.layout.root().to_owned();
         let copy = |inside: &str| root.join(inside);
+        let (design, general) = (crate::layout::channel_folder(id), crate::layout::channel_folder(kept.id));
         let gone = [
-            "channels/design/copies/claude".to_owned(),
-            "channels/design/copies/claude@kept-12".to_owned(),
-            "channels/design/copies/claude@9-0".to_owned(),
-            "channels/design/copies/claude@cache".to_owned(),
-            "channels/design/copies/aria".to_owned(),
+            format!("channels/{design}/copies/claude"),
+            format!("channels/{design}/copies/claude@kept-12"),
+            format!("channels/{design}/copies/claude@9-0"),
+            format!("channels/{design}/copies/claude@cache"),
+            format!("channels/{design}/copies/aria"),
             format!("agents/claude/inbox/{id}-0"),
             format!("agents/claude/sessions/{id}-{id}"),
         ];
         let stays = [
-            "channels/general/copies/claude".to_owned(),
-            "channels/general/copies/claude@kept-12".to_owned(),
-            "channels/general/copies/claude@9-0".to_owned(),
-            "channels/general/copies/claude@cache".to_owned(),
+            format!("channels/{general}/copies/claude"),
+            format!("channels/{general}/copies/claude@kept-12"),
+            format!("channels/{general}/copies/claude@9-0"),
+            format!("channels/{general}/copies/claude@cache"),
             format!("agents/claude/inbox/{}-0", kept.id),
             format!("agents/claude/sessions/{}-{id}", kept.id),
         ];

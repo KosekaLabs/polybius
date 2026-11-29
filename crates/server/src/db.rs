@@ -8,7 +8,7 @@ use mabe::{Context, Result};
 use tokio::sync::{Mutex, MutexGuard};
 
 /// The schema, one step per entry, applied in order.
-const MIGRATIONS: &[&str] = &[
+pub const MIGRATIONS: &[&str] = &[
     // 1: accounts, sessions, invites, channels and their members, messages.
     "
     CREATE TABLE users (
@@ -767,6 +767,27 @@ Expired: nobody answered in time.'
     GROUP BY mb.user_id, mb.channel_id, m.thread_root;
     DELETE FROM settings WHERE key IN ('unread_since', 'unread_threads_since');
     ",
+    // SVG pictures are shown as pictures (their scripts never run, see `files::SANDBOX`): those sent as files to
+    // download until now become pictures too.
+    "UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';",
+    // How each channel's repository is versioned: Phased Versioning unless chosen.
+    "ALTER TABLE channels ADD COLUMN versioning TEXT NOT NULL DEFAULT 'phased';",
+    // An agent writing a message in its author's name, at their request (see `Via`): the agent, and the conversation
+    // (and thread) where it was asked.
+    "
+    ALTER TABLE messages ADD COLUMN via_agent INTEGER;
+    ALTER TABLE messages ADD COLUMN via_asked_in INTEGER;
+    ALTER TABLE messages ADD COLUMN via_asked_thread INTEGER;
+    ",
+    // A channel with no icon of its own shows a hash: those given the speech bubble a new channel used to start with
+    // go back to it.
+    "UPDATE channels SET icon = NULL WHERE icon = 'linear/chat-round-dots';",
+    // A message's sending key (`SEND_KEY_HEADER`): sent again with the same key by the same author, it is not posted
+    // twice.
+    "
+    ALTER TABLE messages ADD COLUMN send_key TEXT;
+    CREATE UNIQUE INDEX messages_send_key ON messages(author_id, send_key) WHERE send_key IS NOT NULL;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
@@ -777,6 +798,17 @@ pub struct Db {
     conn: Arc<Mutex<turso::Connection>>,
     /// Its schema's steps (a workspace's `MIGRATIONS`, or the installation's accounts' own: see `accounts`).
     migrations: &'static [&'static str],
+}
+
+/// What a migration's rehearsal found in a copy of a database (see `Db::rehearse`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rehearsed {
+    /// Its version before (how many migrations it had had), and after.
+    pub before: usize,
+    pub after: usize,
+    /// How many tables it has, and rows in all of them, every one read.
+    pub tables: usize,
+    pub rows: i64,
 }
 
 impl Db {
@@ -813,20 +845,62 @@ impl Db {
         Self::open_at(path, migrations, version - 1).await
     }
 
-    /// The connection, for one request's statements.
-    pub async fn conn(&self) -> MutexGuard<'_, turso::Connection> {
-        self.conn.lock().await
+    /// Opens a *copy* of a database at `path`, runs the migrations of `migrations` it lacks, then reads every row of
+    /// every table: the migration's rehearsal (see `migration_rehearsal`). Never given the live file: a migration that
+    /// ran cannot be taken back. Data newer than these migrations (an update to an older version) fails too.
+    pub async fn rehearse(path: &str, migrations: &'static [&'static str]) -> Result<Rehearsed> {
+        let db = Self::open_at(path, migrations, 0).await?;
+        let before = db.version().await?;
+        if before > migrations.len() {
+            mabe::bail!("The data is newer than this version: it is at version {before}, this version knows {}.", migrations.len());
+        }
+        db.migrate(migrations.len()).await?;
+        let after = db.version().await?;
+        if after != migrations.len() {
+            mabe::bail!("It is at version {after} after its migrations, not {}.", migrations.len());
+        }
+        let conn = db.conn().await;
+        let mut names = Vec::new();
+        let mut rows = conn
+            .query("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", ())
+            .await
+            .context("Could not list its tables.")?;
+        while let Some(row) = rows.next().await.context("Could not list its tables.")? {
+            names.push(row.get::<String>(0).context("A table's name could not be read.")?);
+        }
+        drop(rows);
+        let mut counted = 0_i64;
+        for name in &names {
+            let quoted = name.replace('"', "\"\"");
+            // (Every row read, not only counted: a count reads the table's tree, never its rows.)
+            let mut rows =
+                conn.query(format!("SELECT * FROM \"{quoted}\""), ()).await.context(format!("Could not read the table {name}."))?;
+            while rows.next().await.context(format!("Could not read the table {name}."))?.is_some() {
+                counted += 1;
+            }
+        }
+        Ok(Rehearsed { before, after, tables: names.len(), rows: counted })
     }
 
-    async fn migrate(&self, steps: usize) -> Result<()> {
+    /// How many migrations the database has had (its `user_version`).
+    async fn version(&self) -> Result<usize> {
         let conn = self.conn().await;
         let mut rows = conn.query("PRAGMA user_version", ()).await.context("Could not read the schema version.")?;
         let done: i64 = match rows.next().await.context("Could not read the schema version.")? {
             Some(row) => row.get(0).context("The schema version is not a number.")?,
             None => 0,
         };
-        drop(rows);
-        let done = usize::try_from(done).unwrap_or(0);
+        Ok(usize::try_from(done).unwrap_or(0))
+    }
+
+    /// The connection, for one request's statements.
+    pub async fn conn(&self) -> MutexGuard<'_, turso::Connection> {
+        self.conn.lock().await
+    }
+
+    async fn migrate(&self, steps: usize) -> Result<()> {
+        let done = self.version().await?;
+        let conn = self.conn().await;
         for (step, sql) in self.migrations.iter().enumerate().take(steps).skip(done) {
             let version = step + 1;
             conn.execute_batch(format!("BEGIN; {sql} PRAGMA user_version = {version}; COMMIT;"))

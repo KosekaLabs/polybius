@@ -2,7 +2,7 @@
 // the tests beside this file. Run them with Node: for test in crates/web/tests/prompt/*.test.mjs; do node "$test"; done
 import fs from "node:fs"
 import vm from "node:vm"
-import {NodeConst, document, selection} from "./fakedom.mjs"
+import {FakeElement, NodeConst, document, selection} from "./fakedom.mjs"
 
 const NAMES = [
 	"layoutOf",
@@ -17,6 +17,7 @@ const NAMES = [
 	"previousStop",
 	"wordBefore",
 	"wordAfter",
+	"wordAround",
 	"lineStartOf",
 	"lineEndOf",
 	"normalise",
@@ -31,7 +32,8 @@ export function load(file, platform = "Linux x86_64") {
 	source += `\n;globalThis.__pbx = {${NAMES.map((name) => `${name}: typeof ${name} === "undefined" ? undefined : ${name}`).join(", ")}}\n`
 	const frames = []
 	const context = vm.createContext({
-		window: {addEventListener() {}, removeEventListener() {}},
+		// (A window that keeps its listeners, for what is pressed with the focus outside the box.)
+		window: new FakeElement("window"),
 		document,
 		getSelection: () => selection,
 		getComputedStyle: () => ({
@@ -55,6 +57,8 @@ export function load(file, platform = "Linux x86_64") {
 		URL,
 		matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
 		structuredClone,
+		// (The host's, which a test may stand in for.)
+		fetch: (...args) => globalThis.fetch(...args),
 		console,
 	})
 	vm.runInContext(source, context, {filename: file})

@@ -62,6 +62,8 @@ const KEEP_COPIES: usize = 10;
 const MARK: &str = "polybius-build";
 /// How long a restart waits for the agent to finish what it is doing.
 const AGENT_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a restart waits for the calls under way to end.
+const CALL_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Then how long the agent has, once told that the restart comes.
 const LAST_CALL: Duration = Duration::from_secs(2 * 60);
 /// How long the agent's sessions have to close, their changes coming in, once the wait is over.
@@ -190,6 +192,9 @@ struct Restart {
     /// For whom the agent updated, when it did.
     #[serde(default)]
     asked_by: Option<Id>,
+    /// An update Polybius installed by itself (see `updates::install_by_itself`): `by` is then the admin it ran as.
+    #[serde(default)]
+    by_itself: bool,
 }
 
 /// The record, from its file.
@@ -472,6 +477,8 @@ pub struct Target {
     pub reference: String,
     pub followed: String,
     pub commit: String,
+    /// Polybius installs it by itself, no one having asked (see `updates::install_by_itself`).
+    pub by_itself: bool,
 }
 
 /// What an update works with, once everything it needs is there.
@@ -503,7 +510,13 @@ async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
 
 /// Why an update cannot start here, if it cannot (what `ready` would say, without a target).
 pub(crate) async fn cannot_start(state: &AppState) -> Option<String> {
-    let target = Target { source: String::new(), reference: String::new(), followed: String::new(), commit: String::new() };
+    let target = Target {
+        source: String::new(),
+        reference: String::new(),
+        followed: String::new(),
+        commit: String::new(),
+        by_itself: false,
+    };
     match ready(state, target).await {
         Ok(_) => None,
         Err(ApiError::BadRequest(problem)) => Some(problem.english()),
@@ -518,6 +531,9 @@ async fn tell_agents(text: &str) {
     let reached = crate::work::tell_every_session(text).await;
     tracing::info!("The agents' sessions are told of the update ({reached})");
 }
+
+/// Who started an update Polybius installs by itself, in words for the agents.
+const BY_ITSELF: &str = "Polybius itself (it installs updates by itself)";
 
 /// Who did something, in words for the agents: `Ada`, or `Claude, for Ada` when an agent did it for someone.
 fn by_whom(who: &User, asker: Option<&User>) -> String {
@@ -553,6 +569,7 @@ pub async fn start(
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("An update is under way already.".into()));
     };
+    let by = if target.by_itself { BY_ITSELF.to_owned() } else { by_whom(who, asker) };
     let ready = ready(state, target).await?;
     let started_at = now();
     let commit = ready.target.commit.clone();
@@ -567,7 +584,7 @@ pub async fn start(
          then Polybius restarts, once the work under way ends. Once it is back, it carries on the work the restart cut \
          short, and wakes every other agent once in its wake-ups' thread, in a fresh session (keep your handoff \
          current before you end).",
-        by_whom(who, asker),
+        by,
         time_now()
     ))
     .await;
@@ -657,6 +674,11 @@ async fn run(
     step(commit, words("Testing the agents"), started_at);
     let tested = self_test(&binary).await?;
     note(&log, &tested);
+    // The new version on a copy of the real data, never the data itself: a version that cannot migrate it, or read it
+    // after, is never installed.
+    step(commit, words("Rehearsing the migration on a copy of the data"), started_at);
+    let rehearsed = rehearse_migration(state, &binary).await?;
+    note(&log, &rehearsed);
     // The interface, used as a person would in a real browser: a version that crashes there is never installed.
     step(commit, words("Trying the interface in a browser"), started_at);
     let tried = try_in_browser(&state.layout, &ready.build, &binary, &site).await?;
@@ -690,6 +712,7 @@ async fn run(
             by: who.id,
             starts: 0,
             asked_by: asker,
+            by_itself: target.by_itself,
         }),
         last: read_record(&state.layout).last,
     };
@@ -944,24 +967,73 @@ async fn try_in_browser(layout: &Layout, build: &Path, binary: &Path, site: &Pat
 
 /// Runs the new binary's agents' self-test (`polybius self-test`, see `selftest`): what it said, or why it failed.
 async fn self_test(binary: &Path) -> Result<String, String> {
+    run_new(binary, &["self-test".as_ref()], Duration::from_secs(180), "the new version's agents' self-test", "the new version breaks the agents").await
+}
+
+/// Runs the new binary with `args`, with nothing of the server's environment but its home, for `limit` at most: what
+/// it printed, or why it failed (`what` did not run or end; `failed`, with the last line it wrote of why).
+async fn run_new(binary: &Path, args: &[&std::ffi::OsStr], limit: Duration, what: &str, failed: &str) -> Result<String, String> {
     let mut command = Command::new(binary);
-    command.arg("self-test").env_clear().stdin(Stdio::null()).kill_on_drop(true);
+    command.args(args).env_clear().stdin(Stdio::null()).kill_on_drop(true);
     if let Some(home) = home() {
         command.env("HOME", home);
     }
-    let output = match tokio::time::timeout(Duration::from_secs(180), command.output()).await {
+    let output = match tokio::time::timeout(limit, command.output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("the new version's agents' self-test did not run ({e})")),
-        Err(_) => return Err("the new version's agents' self-test did not end in time".into()),
+        Ok(Err(e)) => return Err(format!("{what} did not run ({e})")),
+        Err(_) => return Err(format!("{what} did not end in time")),
     };
     let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !output.status.success() {
         let problem = String::from_utf8_lossy(&output.stderr);
         let problem = problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no word of why").trim();
         let problem: String = problem.trim_start_matches("Error: ").chars().take(600).collect();
-        return Err(format!("the new version breaks the agents ({problem})"));
+        return Err(format!("{failed} ({problem})"));
     }
     Ok(said)
+}
+
+/// Rehearses the migration on the new binary (`polybius rehearse-migration`, see `migration_rehearsal`), with copies
+/// of the installation's databases made here, each one moment of it (held, its log written into it, while it is
+/// copied), in a private folder beside the database's copies, removed after (and those a stopped server left, before):
+/// what it said, or why it failed.
+async fn rehearse_migration(state: &AppState, binary: &Path) -> Result<String, String> {
+    use crate::migration_rehearsal::{ACCOUNTS, PREFIX, WORKSPACES, copy_database, new_folder, remove_old};
+    let copies = state.layout.database_copies();
+    let folder = copies.join(format!("{PREFIX}{}", now()));
+    let made = async {
+        std::fs::create_dir_all(&copies).map_err(|e| e.to_string())?;
+        remove_old(&copies);
+        new_folder(&folder).map_err(|e| e.to_string())?;
+        {
+            let conn = state.accounts.conn().await;
+            checkpoint(&conn, "the accounts").await;
+            copy_database(&state.layout.accounts(), &folder.join(ACCOUNTS)).await.map_err(|e| e.to_string())?;
+        }
+        for workspace in state.install.all() {
+            let conn = workspace.db.conn().await;
+            checkpoint(&conn, workspace.layout.workspace()).await;
+            let to = folder.join(WORKSPACES).join(format!("{}.db", workspace.layout.workspace()));
+            copy_database(&workspace.layout.database(), &to).await.map_err(|e| e.to_string())?;
+        }
+        Ok::<(), String>(())
+    };
+    let outcome = match made.await {
+        Err(e) => Err(format!("the data could not be copied for the migration's rehearsal ({e})")),
+        Ok(()) => {
+            let args = ["rehearse-migration".as_ref(), "--copies".as_ref(), folder.as_os_str()];
+            run_new(binary, &args, Duration::from_secs(600), "the migration's rehearsal", "the new version does not migrate a copy of the data").await
+        }
+    };
+    let _ = std::fs::remove_dir_all(&folder);
+    outcome
+}
+
+/// Writes a database's log into it before it is copied (its log is copied too, if that fails).
+async fn checkpoint(conn: &turso::Connection, which: &str) {
+    if let Err(e) = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+        tracing::warn!("The log of {which}'s database could not be written into it before its copy ({e}): it is copied with it.");
+    }
 }
 
 /// Backs the workspace up before the new version migrates its database: a whole backup where backups go, if they go
@@ -985,19 +1057,10 @@ async fn back_up(state: &AppState) -> Result<String, String> {
     {
         // Held while it is copied, so the copy is one moment of it.
         let conn = state.db.conn().await;
-        let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
-        let files = [
-            (state.layout.database(), "polybius.db"),
-            (state.layout.database_log(), "polybius.db-wal"),
-            (state.layout.database_index(), "polybius.db-shm"),
-        ];
-        for (from, name) in files {
-            if from.is_file() {
-                tokio::fs::copy(&from, target.join(name))
-                    .await
-                    .map_err(|e| format!("the database could not be copied ({e})"))?;
-            }
-        }
+        checkpoint(&conn, state.layout.workspace()).await;
+        crate::migration_rehearsal::copy_database(&state.layout.database(), &target.join("polybius.db"))
+            .await
+            .map_err(|e| format!("the database could not be copied ({e})"))?;
     }
     let mut kept: Vec<String> = std::fs::read_dir(&copies)
         .into_iter()
@@ -1139,6 +1202,7 @@ fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> st
 /// arguments and environment. What is said of it (`doing`) says once that the restart waits for the agent, who is told
 /// that `what` ("An update", "A rollback") waits. Answers only if it could not (what `swap` answered, if it failed).
 async fn restart(state: &AppState, doing: Words, what: &str, swap: impl FnOnce() -> Result<(), String>) -> String {
+    wait_for_calls(state).await;
     let wait = agent_wait(what);
     tell_agents(&format!(
         "{what} restarts Polybius: the restart begins at {}. It waits for the work under way to end ({} minutes at most, \
@@ -1190,6 +1254,25 @@ async fn restart_with(
     drop(quiet);
     crate::pending::resume_set_aside(state);
     error.to_string()
+}
+
+/// A restart ends the calls under way (in every workspace): it waits for them to end first, `CALL_WAIT` at most.
+async fn wait_for_calls(state: &AppState) {
+    let since = std::time::Instant::now();
+    let mut said = false;
+    while calls_under_way(state) && since.elapsed() < CALL_WAIT {
+        if !said {
+            set_step(words("Waiting for the calls under way to end"));
+            tracing::info!("The restart waits for the calls under way to end");
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Whether a call is under way, in any workspace.
+pub(crate) fn calls_under_way(state: &AppState) -> bool {
+    state.install.all().iter().any(|workspace| workspace.live.calls(|calls| calls.any()))
 }
 
 /// Replaces this process with the server's binary (as it is now), run with the same arguments and environment.
@@ -1251,6 +1334,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
                 by: who.id,
                 starts: 0,
                 asked_by: None,
+                by_itself: false,
             }),
             last: read_record(&state.layout).last,
         };
@@ -1331,6 +1415,7 @@ pub fn recover(layout: &Layout) {
             by: restart.by,
             starts: 0,
             asked_by: None,
+            by_itself: false,
         }),
         last: record.last.clone(),
     };
@@ -1375,6 +1460,9 @@ pub async fn restart_said(state: &AppState) -> String {
         Some(id) => user(id).await,
         None => None,
     };
+    if restart.by_itself {
+        return format!("{what} by {BY_ITSELF}");
+    }
     match user(restart.by).await {
         Some(who) => format!("{what} by {}", by_whom(&who, asker.as_ref())),
         None => what,
@@ -1419,6 +1507,7 @@ pub fn started(state: &AppState) {
         let who = crate::auth::user_by_id(&state.db, restart.by).await.ok().flatten();
         let what = body.english();
         let what = match &who {
+            _ if restart.by_itself => format!("{} by {BY_ITSELF}", lowered(&what)),
             Some(who) => format!("{} by {}", lowered(&what), by_whom(who, asker.as_ref())),
             None => lowered(&what),
         };
@@ -1772,6 +1861,7 @@ pub(crate) mod tests {
             by: users[0].id,
             starts: 1,
             asked_by: None,
+            by_itself: false,
         };
         write_record(&state.layout, &Record { previous: Some(gone.to_owned()), restart: Some(restart), last: None }).unwrap();
         // (No version is kept beside a test's binary: nothing to roll back to, said without a look at any history.)
@@ -1800,6 +1890,7 @@ pub(crate) mod tests {
             by: 1,
             starts: 0,
             asked_by: None,
+            by_itself: false,
         };
         let outcome = |restart: &Restart| outcome(restart).english();
         assert_eq!(outcome(&restart(Why::Update, Some(one), None, Some("dev"))), "Updated to dev · 0123456");

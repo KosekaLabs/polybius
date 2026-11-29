@@ -41,11 +41,16 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Chat,
+    /// One's own settings (`settings.rs`, `Settings`).
     Settings,
+    /// The workspace's settings, its heads' (`settings.rs`, `WorkspaceSettings`).
+    WorkspaceSettings,
     /// The server: its resources live, and the admin's terminals (`server.rs`).
     Server,
     /// Searching the workspace (`search.rs`).
     Search,
+    /// The cards waiting for the person to decide (`waiting.rs`).
+    Waiting,
 }
 
 /// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
@@ -59,12 +64,8 @@ pub enum Dialog {
     RailEdit,
     /// Starting a direct conversation (with oneself: notes to self).
     NewDirect,
-    /// A channel's details: its name, topic and icon, its people, its folder.
-    Channel(Id),
     /// The icon of a file or a folder of a conversation (the one in `icon_target`).
     EntryIcon(Id),
-    /// A party's profile.
-    Profile(Id),
     /// The versions of an edited message.
     History(Id),
     /// Making a workspace (an admin).
@@ -78,11 +79,15 @@ pub enum Dialog {
     BrowserTab(u32),
 }
 
-/// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).
+/// What a conversation shows in the stage: its messages, its files (its notes, and its repository's code, history and
+/// branches), in a direct conversation the other party's profile (one's own in one's notes to self), or in a channel
+/// its details and settings (`channels::open_details`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Chat,
     Folder,
+    Profile,
+    Details,
 }
 
 /// What the repository shows.
@@ -288,6 +293,8 @@ pub struct Store {
     pub channel_order: Signal<Vec<Id>>,
     /// The space: its name and its icon.
     pub space: Signal<Space>,
+    /// Whether the person turned the suggestions in the message box off for themselves (`suggest`).
+    pub suggestions_off: Signal<bool>,
     /// The workspaces one is in (this one among them), for the switcher.
     pub workspaces: Signal<Vec<polybius_protocol::WorkspaceEntry>>,
     /// The dialog open over the app, if any.
@@ -350,6 +357,10 @@ pub struct Store {
     pub terminals_version: Signal<u32>,
     /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
     pub browser_tabs_version: Signal<(Id, u32)>,
+    /// The calls under way in one's conversations, by conversation (`calls.rs`).
+    pub calls: Signal<HashMap<Id, polybius_protocol::Call>>,
+    /// The call this page is in, if any.
+    pub in_call: Signal<Option<crate::calls::InCall>>,
     /// The person whose devices changed last, and how many changes there were: what lists their devices reads them again.
     pub devices_changed: Signal<(Id, u32)>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
@@ -367,6 +378,12 @@ pub struct Store {
     pub icon_target: Signal<Option<String>>,
     /// The drafts, by conversation and thread, so switching away and back loses nothing.
     pub drafts: Signal<HashMap<DraftKey, Draft>>,
+    /// How many times each place's draft was changed on another device of the person's (`drafts::take_own`): its
+    /// message box shows it as it is there.
+    pub drafts_elsewhere: Signal<HashMap<DraftKey, u64>>,
+    /// The voice messages being recorded on another device of the person's, by place: its message box shows each as
+    /// that device's does (its time, what is heard so far), the microphone red only there.
+    pub recordings_elsewhere: Signal<HashMap<DraftKey, polybius_protocol::RecordingShown>>,
     /// How the agents' pieces of work under way go, where the person may see them: what each is doing now, since when,
     /// and who asked.
     pub jobs: Signal<Vec<AgentJob>>,
@@ -391,6 +408,8 @@ pub struct Store {
     /// Whether an update of Polybius, or a newer version of it, is out (told only to those who may update): a quiet
     /// mark on the settings' gear.
     pub update_available: Signal<bool>,
+    /// The cards still open that the person may decide, oldest first (`waiting.rs`).
+    pub waiting: Signal<Vec<Message>>,
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
     /// follows the one under way.
     pub updates_started: Signal<u32>,
@@ -414,7 +433,7 @@ const PAGE: usize = 50;
 #[derive(Clone, Copy)]
 pub struct Shown {
     /// Whether it is the thread's pane.
-    in_thread: bool,
+    pub in_thread: bool,
     /// The thread shown, by its first message: none in the conversation's pane, and in the thread's while it is closed.
     /// (The first of `messages`, in the thread's pane: it is open while it shows something, so what it shows and
     /// whether it is open change as one.)
@@ -425,6 +444,15 @@ pub struct Shown {
     pub more_before: Signal<bool>,
     /// Whether a page of older messages is being loaded.
     pub loading_older: Signal<bool>,
+    /// Whether newer messages exist after the last one loaded: the place is shown from further back (a link to a
+    /// message followed), apart from its latest, which new messages then do not join until it is read on to them.
+    pub more_after: Signal<bool>,
+    /// Whether a page of newer messages is being loaded.
+    pub loading_newer: Signal<bool>,
+    /// The message to bring into view and light up once it shows (a link to it followed).
+    pub target: Signal<Option<Id>>,
+    /// Whether the list is to go to its end once its latest page is in (back to the latest, asked for).
+    pub to_end: Signal<bool>,
 }
 
 impl Shown {
@@ -434,12 +462,24 @@ impl Shown {
             true => create_selector(move || messages.with(|m| m.first().map(|m| m.id))),
             false => *create_signal(None),
         };
-        Self { in_thread, root, messages, more_before: create_signal(false), loading_older: create_signal(false) }
+        Self {
+            in_thread,
+            root,
+            messages,
+            more_before: create_signal(false),
+            loading_older: create_signal(false),
+            more_after: create_signal(false),
+            loading_newer: create_signal(false),
+            target: create_signal(None),
+            to_end: create_signal(false),
+        }
     }
 
     /// Shows nothing any more (the thread's pane closes; another conversation opens).
     pub fn close(self) {
         self.more_before.set(false);
+        self.more_after.set(false);
+        self.target.set(None);
         self.messages.set(Vec::new());
     }
 
@@ -463,9 +503,15 @@ impl Shown {
 
 /// A page of a place's messages, oldest first: its latest, or those before the message `before`.
 async fn page(place: Place, before: Option<Id>) -> api::ApiResult<Vec<Message>> {
-    let thread = place.1.map(|root| format!("&thread={root}")).unwrap_or_default();
     let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
-    api::get(&format!("/api/channels/{}/messages?limit={PAGE}{thread}{before}", place.0)).await
+    page_where(place, &before).await
+}
+
+/// A page of a place's messages, oldest first, as `more` asks for them (`&before=`, `&after=`, `&around=`; nothing:
+/// its latest).
+async fn page_where(place: Place, more: &str) -> api::ApiResult<Vec<Message>> {
+    let thread = place.1.map(|root| format!("&thread={root}")).unwrap_or_default();
+    api::get(&format!("/api/channels/{}/messages?limit={PAGE}{thread}{more}", place.0)).await
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -475,6 +521,14 @@ fn storage() -> Option<web_sys::Storage> {
 /// Whether the window is a phone's (narrower than the sidebar and a conversation side by side).
 pub fn narrow() -> bool {
     web_sys::window().and_then(|w| w.match_media("(max-width: 767px)").ok().flatten()).is_some_and(|q| q.matches())
+}
+
+/// The latest page of a conversation in place of what showed further back, with what arrived live after it while it
+/// loaded (nothing of what showed before it: there is no hole).
+fn latest_with_newer(latest: Vec<Message>, shown: &mut Vec<Message>) -> Vec<Message> {
+    let last = latest.last().map_or(0, |m| m.id);
+    let newer: Vec<Message> = std::mem::take(shown).into_iter().filter(|m| m.id > last).collect();
+    merge(latest, newer)
 }
 
 /// Messages merged by id, oldest first: what was loaded, and what arrived live meanwhile.
@@ -500,6 +554,7 @@ impl Store {
             channels: create_signal(Vec::new()),
             channel_order: create_signal(Vec::new()),
             space: create_signal(Space::default()),
+            suggestions_off: create_signal(false),
             workspaces: create_signal(Vec::new()),
             dialog: create_signal(None),
             invite: create_signal(None),
@@ -535,11 +590,15 @@ impl Store {
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
             browser_tabs_version: create_signal((0, 0)),
+            calls: create_signal(HashMap::new()),
+            in_call: create_signal(None),
             devices_changed: create_signal((0, 0)),
             code_focus: create_signal(None),
             review_drafts: create_signal(HashMap::new()),
             resolve_drafts: create_signal(HashMap::new()),
             drafts: create_signal(HashMap::new()),
+            drafts_elsewhere: create_signal(HashMap::new()),
+            recordings_elsewhere: create_signal(HashMap::new()),
             live_generation: create_signal(0),
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),
@@ -551,6 +610,7 @@ impl Store {
             sending: create_signal(Vec::new()),
             server_version: create_signal(None),
             update_available: create_signal(false),
+            waiting: create_signal(Vec::new()),
             faults: create_signal(Vec::new()),
             updates_started: create_signal(0),
             held: create_signal(None),
@@ -682,6 +742,7 @@ impl Store {
                         self.notice.set(None);
                         self.take(workspace, true);
                         self.load_faults();
+                        crate::waiting::load(self);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
                         // An invite opened while signed in: an offer to join its workspace; and the other workspaces'
@@ -717,6 +778,7 @@ impl Store {
     fn take(&self, workspace: Workspace, initial: bool) {
         // First, so that the workspace's views are made in the language the person chose (on any device).
         crate::i18n::adopt(workspace.language.as_deref(), initial);
+        crate::clock::adopt(workspace.clock.as_deref());
         let me = workspace.me.id;
         crate::keep::set_me(me);
         self.me.set(Some(workspace.me));
@@ -726,6 +788,12 @@ impl Store {
         self.channel_order.set(workspace.channel_order);
         self.channels.set(channels);
         self.space.set(workspace.space);
+        let off = self.suggestions_off;
+        spawn_local(async move {
+            if let Ok(suggestions) = api::get::<polybius_protocol::Suggestions>("/api/suggestions").await {
+                off.set(suggestions.off_for_me);
+            }
+        });
         // (The workspace the server answered is the one this page shows from now on, and the address says so.)
         if !workspace.slug.is_empty() {
             crate::api::set_workspace(&workspace.slug);
@@ -749,6 +817,11 @@ impl Store {
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);
             return;
+        }
+        // A link to a message opened the app: its conversation (or thread), on it, once the one open last time is.
+        let message = crate::doc_links::message_in_address();
+        if let Some(at) = message {
+            self.go_to_message(at);
         }
         // A link to a channel's document opened the app: the document, in its channel's files (or, outside the channel,
         // a word that there is no access, over the conversation open last time).
@@ -826,6 +899,10 @@ impl Store {
     fn refresh_conversation(self, id: Id) {
         let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
         self.load_reads(id);
+        // (Shown from further back, it is read on to its latest page by page: `load_newer`.)
+        if self.conversation.more_after.get_untracked() {
+            return;
+        }
         spawn_local(async move {
             if let Ok(messages) = page((id, None), None).await
                 && self.current.get_untracked() == Some(id)
@@ -869,6 +946,12 @@ impl Store {
 
     /// Opens a conversation and loads its latest messages.
     pub fn open(self, id: Id) {
+        self.open_at(id, None);
+    }
+
+    /// Opens a conversation and loads its latest messages, or with `at`, those around that message (a link to it
+    /// followed), which then shows in view, lit up.
+    fn open_at(self, id: Id, at: Option<Id>) {
         if self.current.get_untracked() != Some(id) {
             self.thread.close();
             self.reads.set(Vec::new());
@@ -884,6 +967,9 @@ impl Store {
         let keeps = match self.pane.get_untracked() {
             Pane::Chat => true,
             Pane::Folder => channel.as_ref().is_some_and(|c| c.repository.is_some()),
+            // (A profile, or a channel's details, shows only when asked for: `parties::open_profile`,
+            // `channels::open_details`.)
+            Pane::Profile | Pane::Details => false,
         };
         if !keeps {
             self.pane.set(Pane::Chat);
@@ -895,16 +981,148 @@ impl Store {
             let _ = s.set_item(LAST_CHANNEL_KEY, &id.to_string());
         }
         self.load_reads(id);
+        if let Some(at) = at {
+            self.show_around(id, at);
+            return;
+        }
+        // (Shown from further back, what showed is replaced, never merged: nothing between it and the latest is loaded.)
+        let further_back = self.conversation.more_after.get_untracked();
+        self.conversation.more_after.set(false);
         spawn_local(async move {
             match page((id, None), None).await {
+                // (Unless a link to a message showed it further back meanwhile.)
+                Ok(_) if self.conversation.more_after.get_untracked() || self.conversation.target.get_untracked().is_some() => {}
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     self.conversation.more_before.set(messages.len() == PAGE);
-                    // A message that arrived live while the page was loading is kept.
-                    self.conversation.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
+                    if further_back {
+                        self.conversation.messages.update(|shown| *shown = latest_with_newer(messages, shown));
+                    } else {
+                        // A message that arrived live while the page was loading is kept.
+                        self.conversation.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => self.fail(e),
             }
+        });
+    }
+
+    /// Shows the conversation open around one of its messages: those loaded, if it is among them; else a page around
+    /// it in place of what showed (none of the history between it and the latest is loaded), with the newer ones
+    /// read on to as the person scrolls down (`load_newer`). The message comes into view, lit up.
+    fn show_around(self, id: Id, at: Id) {
+        if self.conversation.messages.with_untracked(|m| m.iter().any(|m| m.id == at)) {
+            self.conversation.target.set(Some(at));
+            return;
+        }
+        spawn_local(async move {
+            match page_where((id, None), &format!("&around={at}")).await {
+                Ok(messages) if self.current.get_untracked() == Some(id) => {
+                    let half = PAGE / 2;
+                    let before = messages.iter().filter(|m| m.id < at).count();
+                    let after = messages.iter().filter(|m| m.id > at).count();
+                    self.conversation.more_before.set(before >= half);
+                    self.conversation.more_after.set(after >= half);
+                    self.conversation.target.set(Some(at));
+                    self.conversation.messages.set(messages);
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+
+    /// Follows a link to a message (`/?m=<id>`): its conversation opens on it, or its thread, beside it, on the
+    /// reply; it comes into view, lit up, however far back it is. One that is gone, or in a conversation the person
+    /// is not in, is said so.
+    pub fn go_to_message(self, at: Id) {
+        spawn_local(async move {
+            let message = match api::get::<Message>(&format!("/api/messages/{at}")).await {
+                Ok(message) => message,
+                Err(_) => {
+                    self.notice.set(Some(crate::i18n::tr("That message is gone, or in a conversation you are not in.").into()));
+                    return;
+                }
+            };
+            let channel = message.channel_id;
+            self.pane.set(Pane::Chat);
+            match message.thread_root {
+                // A reply: its thread opens beside the conversation, on it.
+                Some(root) => {
+                    if self.current.get_untracked() != Some(channel) {
+                        self.open_at(channel, Some(root));
+                    } else {
+                        self.screen.set(Screen::Chat);
+                        self.show_around(channel, root);
+                    }
+                    self.thread.target.set(Some(at));
+                    self.open_thread(root);
+                }
+                None if self.current.get_untracked() == Some(channel) => {
+                    self.screen.set(Screen::Chat);
+                    self.sidebar_open.set(false);
+                    self.show_around(channel, at);
+                }
+                None => self.open_at(channel, Some(at)),
+            }
+        });
+    }
+
+    /// Back to the latest messages of the conversation open: its latest page in place of what showed, when it was shown
+    /// from further back; else nothing to load (the list then glides to its end: `chat.rs`).
+    pub fn back_to_latest(self) {
+        let Some(id) = self.current.get_untracked() else { return };
+        if !self.conversation.more_after.get_untracked() {
+            return;
+        }
+        self.conversation.to_end.set(true);
+        // (From now on, what arrives live joins what shows, and is kept once the latest page is in.)
+        self.conversation.more_after.set(false);
+        spawn_local(async move {
+            match page((id, None), None).await {
+                Ok(messages) if self.current.get_untracked() == Some(id) => {
+                    self.conversation.more_before.set(messages.len() == PAGE);
+                    self.conversation.target.set(None);
+                    self.conversation.messages.update(|shown| *shown = latest_with_newer(messages, shown));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // (What shows is still from further back: what follows it can be loaded again.)
+                    if self.current.get_untracked() == Some(id) {
+                        self.conversation.more_after.set(true);
+                    }
+                    self.fail(e)
+                }
+            }
+        });
+    }
+
+    /// Loads the page of messages after the last one shown, when it is shown from further back (once at a time);
+    /// once it reaches the latest, new messages join it again as they come.
+    pub fn load_newer(self) {
+        let last = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
+        let (Some(id), Some(last)) = (self.current.get_untracked(), last) else {
+            return;
+        };
+        if !self.conversation.more_after.get_untracked() || self.conversation.loading_newer.get_untracked() {
+            return;
+        }
+        self.conversation.loading_newer.set(true);
+        spawn_local(async move {
+            match page_where((id, None), &format!("&after={last}")).await {
+                Ok(newer) if self.current.get_untracked() == Some(id) => {
+                    let caught_up = newer.len() < PAGE;
+                    self.conversation.messages.update(|shown| *shown = merge(std::mem::take(shown), newer));
+                    if caught_up {
+                        self.conversation.more_after.set(false);
+                        // (What came while the last page loaded.)
+                        self.refresh_conversation(id);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+            self.conversation.loading_newer.set(false);
         });
     }
 
@@ -1028,10 +1246,15 @@ impl Store {
                 crate::reads::ask_standing(*self);
             }
         }
+        crate::waiting::heard(*self, &event);
         match event {
             Event::MessagePosted { message, root } => {
                 // Its agent answering in a place takes the place's error bar away.
                 let place = (message.channel_id, message.thread_root);
+                // (One's own message seen arriving: the sending keys kept there are done with.)
+                if message.author_id == self.me_id() {
+                    crate::composer::forget_send_keys(place);
+                }
                 if !message.by_polybius
                     && self.faults.with_untracked(|f| {
                         f.iter().any(|f| (f.channel_id, f.thread_root) == place && f.agent_id == message.author_id)
@@ -1053,6 +1276,10 @@ impl Store {
                 }
                 // It comes into each pane that shows its place.
                 for pane in self.showing(&message) {
+                    // (Shown from further back, a conversation is read on to its latest: it joins it then.)
+                    if !pane.in_thread && pane.more_after.get_untracked() {
+                        continue;
+                    }
                     pane.messages.update(|list| Self::upsert_message(list, &message));
                 }
             }
@@ -1125,15 +1352,26 @@ impl Store {
                         self.open(next);
                     }
                 }
-                if self.dialog.get_untracked() == Some(Dialog::Channel(channel_id)) {
-                    self.dialog.set(None);
-                }
             }
             Event::FolderChanged { channel_id, path, content: false } => self.folder_changed.set(Some((channel_id, path))),
             Event::FolderChanged { channel_id, path, content: true } => self.note_saved.set(Some((channel_id, path))),
             Event::UserJoined(user) | Event::UserUpdated(user) => {
                 if self.me_id() == user.id {
                     self.me.set(Some(user.clone()));
+                }
+                // Renamed: the messages shown mention them by their new handle (as they read once loaded again).
+                let before = self.users.with_untracked(|all| all.iter().find(|u| u.id == user.id).map(|u| u.username.clone()));
+                if let Some(old) = before.filter(|old| *old != user.username) {
+                    let old = old.to_lowercase();
+                    for shown in [self.conversation.messages, self.thread.messages] {
+                        if shown.with_untracked(|all| all.iter().any(|m| m.body.to_lowercase().contains(&format!("@{old}")))) {
+                            shown.update(|all| {
+                                for m in all.iter_mut() {
+                                    m.body = polybius_protocol::handles::renamed(&m.body, &old, &user.username);
+                                }
+                            });
+                        }
+                    }
                 }
                 self.users.update(|list| match list.iter_mut().find(|u| u.id == user.id) {
                     Some(existing) => *existing = user,
@@ -1162,7 +1400,10 @@ impl Store {
                 }
             }),
             Event::Draft(draft) => {
-                if draft.user_id != self.me_id() {
+                // (The person's own, written on another device of theirs: their box here shows it.)
+                if draft.user_id == self.me_id() {
+                    crate::drafts::take_own(*self, &draft);
+                } else {
                     self.shared_drafts.update(|all| {
                         let same = |d: &SharedDraft| {
                             (d.user_id, d.channel_id, d.thread_root) == (draft.user_id, draft.channel_id, draft.thread_root)
@@ -1174,9 +1415,18 @@ impl Store {
                     });
                 }
             }
-            Event::DraftEnded { user_id, channel_id, thread_root, .. } => self.shared_drafts.update(|all| {
-                all.retain(|d| (d.user_id, d.channel_id, d.thread_root) != (user_id, channel_id, thread_root));
-            }),
+            Event::DraftStale { channel_id, thread_root, draft } => {
+                crate::drafts::take_stale(*self, (channel_id, thread_root), draft.as_ref());
+            }
+            Event::DraftTaken { channel_id, thread_root, revision } => crate::drafts::taken((channel_id, thread_root), revision),
+            Event::DraftEnded { user_id, channel_id, thread_root, .. } => {
+                if user_id == self.me_id() {
+                    crate::drafts::take_own_ended(*self, (channel_id, thread_root));
+                }
+                self.shared_drafts.update(|all| {
+                    all.retain(|d| (d.user_id, d.channel_id, d.thread_root) != (user_id, channel_id, thread_root));
+                });
+            }
             Event::Read(mark) => {
                 if self.current.get_untracked() == Some(mark.channel_id) {
                     self.reads.update(|known| crate::reads::take(known, mark));
@@ -1185,6 +1435,10 @@ impl Store {
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
+            Event::CallChanged(call) => crate::calls::changed(*self, call),
+            Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),
+            Event::CallJoined { channel_id, leg, others } => crate::calls::joined(*self, channel_id, leg, &others),
+            Event::CallRelay { channel_id, from, data } => crate::calls::relayed(*self, channel_id, from, &data),
             Event::UpdateAvailable { available } => self.update_available.set(available),
             Event::Fault(fault) => self.faults.update(|f| {
                 f.retain(|o| (o.channel_id, o.thread_root) != (fault.channel_id, fault.thread_root));
@@ -1215,7 +1469,16 @@ impl Store {
             Event::DevicesChanged { user_id } => {
                 self.devices_changed.update(|(who, n)| (*who, *n) = (user_id, n.wrapping_add(1)))
             }
-            Event::WorkspacesChanged(list) => self.workspaces.set(list),
+            Event::WorkspacesChanged(list) => {
+                // The workspace this page shows, renamed: its slug follows its name, and so does the page's address.
+                if let Some(here) = crate::api::workspace() {
+                    let id = self.workspaces.with_untracked(|known| known.iter().find(|w| w.slug == here).map(|w| w.id));
+                    if let Some(renamed) = id.and_then(|id| list.iter().find(|w| w.id == id)).filter(|w| w.slug != here) {
+                        crate::api::set_workspace(&renamed.slug);
+                    }
+                }
+                self.workspaces.set(list)
+            }
         }
     }
 
@@ -1310,6 +1573,7 @@ mod tests {
             leads: Vec::new(),
             picture: None,
             archived_at: None,
+            versioning: Default::default(),
         }
     }
 

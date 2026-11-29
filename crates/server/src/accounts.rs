@@ -229,6 +229,31 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE users DROP COLUMN password_hash;
     ",
+    // 6: what the suggestions in the message box (see `suggest`) asked of each provider for each person, in each
+    // workspace, by day (requests, tokens in and out).
+    "
+    CREATE TABLE suggestion_usage (
+        workspace_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        provider_id INTEGER NOT NULL,
+        day INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (workspace_id, user_id, provider_id, day)
+    );
+    ",
+    // 7: the handles renamed a while ago, still their party's until a time (see `mentions`): a person's (no
+    // workspace), or an agent's in its workspace.
+    "
+    CREATE TABLE retired_handles (
+        handle TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        workspace_id INTEGER,
+        until INTEGER NOT NULL
+    );
+    CREATE INDEX retired_handles_by_handle ON retired_handles(handle);
+    ",
 ];
 
 /// The powers over the server, kept here.
@@ -327,17 +352,17 @@ pub fn role_of(id: &str) -> Role {
 }
 
 /// Makes the workspace laid out as `layout`, its database `db`, the first of an installation that has none yet: its
-/// slug its folder's name, its name the workspace's own, its ids from 0.
+/// name the workspace's own, its slug its name's, its folder the layout's, its ids from 0.
 async fn first_workspace(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<()> {
-    let slug = layout.workspace();
     let name = crate::space::space(db).await?.name;
+    let slug = crate::workspaces::slug_of(&name);
     accounts
         .conn()
         .await
         .execute(
             "INSERT INTO workspaces (id, slug, name, folder, id_base, created_by, created_at)
-             VALUES (1, ?1, ?2, ?1, 0, NULL, ?3)",
-            (slug, name.as_str(), now()),
+             VALUES (1, ?1, ?2, ?3, 0, NULL, ?4)",
+            (slug.as_str(), name.as_str(), layout.workspace(), now()),
         )
         .await?;
     tracing::info!("The workspace {slug} is the installation's first.");
@@ -560,7 +585,10 @@ pub async fn username_taken(accounts: &Db, username: &str, except: Option<Id>) -
             return Ok(true);
         }
     }
-    Ok(false)
+    drop(rows);
+    drop(conn);
+    // (A handle renamed a while ago is still its party's: see `mentions::RETIRED_FOR`.)
+    Ok(crate::mentions::retired_holder(accounts, username, None, except).await?.is_some())
 }
 
 /// How many people the installation has.
@@ -717,6 +745,8 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
     let kept = if handle.contains('~') { handle } else { format!("{handle}~{agent}") };
     conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
     conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
+    // (Its handles are free again, those it had before too.)
+    conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
     drop(conn);
     db.conn()
         .await
@@ -835,13 +865,14 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let layout = Layout::new(folder.join(".polybius"), &folder, "atlas", "claude");
         let state = crate::open_workspace(layout.clone()).await.unwrap();
-        // Named from its folder, its name the workspace's own, its ids from 0.
+        // Its name the workspace's own, its slug its name's, its folder the layout's, its ids from 0.
         let name = crate::space::space(&state.db).await.unwrap().name;
+        let slug = crate::workspaces::slug_of(&name);
         assert_eq!(
             workspaces(&state.accounts).await.unwrap(),
-            [WorkspaceRow { id: 1, slug: "atlas".into(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
+            [WorkspaceRow { id: 1, slug: slug.clone(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
         );
-        assert_eq!(*state.workspace, crate::workspaces::Here { id: 1, slug: "atlas".into(), id_base: 0 });
+        assert_eq!((state.workspace.id, state.workspace.slug(), state.workspace.id_base), (1, slug, 0));
         // A second start makes none again.
         drop(state);
         let state = crate::open_workspace(layout).await.unwrap();

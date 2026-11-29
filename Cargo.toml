@@ -6,7 +6,6 @@ members = ["crates/protocol", "crates/server", "crates/web"]
 version = "0.0.0"
 edition = "2024"
 authors = ["Amon Rayfa <amon@koseka.net>"]
-description = "One app for a team's conversations, notes and whiteboards, with its agents in the room."
 repository = "https://github.com/KosekaLabs/polybius"
 license = "Apache-2.0"
 readme = "README.md"

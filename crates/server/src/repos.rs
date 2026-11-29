@@ -238,12 +238,12 @@ impl Git {
     /// Where the channel's hosted repository is (or would be).
     pub fn path_of(&self, channel_id: Id) -> PathBuf {
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        paths.get(&channel_id).cloned().unwrap_or_else(|| self.layout.repository(channel_id, ""))
+        paths.get(&channel_id).cloned().unwrap_or_else(|| self.layout.repository(channel_id))
     }
 
-    /// Notes where the repository of the channel `id`, whose slug is `slug`, is (see `Layout::repository`).
-    pub fn place(&self, id: Id, slug: &str) {
-        let path = self.layout.repository(id, slug);
+    /// Notes where the repository of the channel `id` is (see `Layout::repository`).
+    pub fn place(&self, id: Id) {
+        let path = self.layout.repository(id);
         self.paths.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, path);
     }
 
@@ -610,7 +610,7 @@ impl Git {
     }
 
     /// Points `HEAD` (the repository's main branch, and the one shown first) at a branch that exists, when the one it
-    /// names has none yet and branches come: `main`, else `master`, else the first one.
+    /// names has none yet and branches come: `dev`, else `main`, else `master`, else the first one.
     pub async fn settle_head(&self, repo: &FsPath, refs: &Refs) {
         let head = match self.run(repo, &["symbolic-ref", "--quiet", "HEAD"], None, 1024).await {
             Ok(ran) => ran.text().trim().to_owned(),
@@ -620,7 +620,7 @@ impl Git {
             return;
         }
         let branches: Vec<&String> = refs.keys().filter(|r| r.starts_with("refs/heads/")).collect();
-        let pick = ["refs/heads/main", "refs/heads/master"]
+        let pick = ["refs/heads/dev", "refs/heads/main", "refs/heads/master"]
             .into_iter()
             .find(|wanted| branches.iter().any(|b| b == wanted))
             .map(str::to_owned)
@@ -762,11 +762,11 @@ async fn bring_in_fetched(
     }
     let head = self_head(&state.git, &repo).await?;
     let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
-    // (Without a HEAD to read, the channel's own main branch's name, else main, else master, else the first.)
+    // (Without a HEAD to read, the channel's own main branch's name, else dev, else main, else master, else the first.)
     let shown_first = remote_head
         .filter(|h| branches.iter().any(|(b, _)| b == h))
         .or_else(|| {
-            [main.as_str(), "main", "master"].iter().find(|w| branches.iter().any(|(b, _)| b == *w)).map(|w| (*w).to_owned())
+            [main.as_str(), "dev", "main", "master"].iter().find(|w| branches.iter().any(|(b, _)| b == *w)).map(|w| (*w).to_owned())
         })
         .unwrap_or_else(|| branches[0].0.to_owned());
     let imported_tip =
@@ -1010,14 +1010,14 @@ pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User)
     Ok(format!("{} came into {} with its history.", folder.display(), channel.name))
 }
 
-/// A bundle's main branch, from what `git bundle list-heads` says: the branch at its `HEAD`'s commit (`main`, else
-/// `master`, when several are), if it holds one.
+/// A bundle's main branch, from what `git bundle list-heads` says: the branch at its `HEAD`'s commit (`dev`, else
+/// `main`, else `master`, when several are), if it holds one.
 fn bundle_head(listed: &str) -> Option<String> {
     let heads: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.trim().split_once(' ')).collect();
     let (at, _) = heads.iter().find(|(_, name)| *name == "HEAD")?;
     let there: Vec<&str> =
         heads.iter().filter(|(object, _)| object == at).filter_map(|(_, name)| name.strip_prefix("refs/heads/")).collect();
-    ["main", "master"].into_iter().find(|w| there.contains(w)).or_else(|| there.first().copied()).map(str::to_owned)
+    ["dev", "main", "master"].into_iter().find(|w| there.contains(w)).or_else(|| there.first().copied()).map(str::to_owned)
 }
 
 /// Where a repository's `HEAD` points (`refs/heads/…`): its main branch, whatever it is called.
@@ -1035,11 +1035,11 @@ pub(crate) async fn self_head(git: &Git, repo: &FsPath) -> ApiResult<String> {
 /// The setting that holds the branch a new repository starts on.
 pub const DEFAULT_BRANCH: &str = "default_branch";
 
-/// The branch a new repository starts on, as the admin set it (`main` until then).
+/// The branch a new repository starts on, as a head set it (`dev` until then).
 pub async fn default_branch(db: &crate::db::Db) -> String {
     match crate::db::setting(db, DEFAULT_BRANCH).await {
         Ok(Some(branch)) if !branch.trim().is_empty() => branch,
-        _ => "main".to_owned(),
+        _ => "dev".to_owned(),
     }
 }
 
@@ -1075,7 +1075,9 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
     for name in candidates {
         let taken = {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT 1 FROM repositories WHERE name = ?1", [name.as_str()]).await?;
+            let mut rows = conn
+                .query("SELECT 1 FROM repositories WHERE name = ?1 AND channel_id != ?2", (name.as_str(), channel.id))
+                .await?;
             rows.next().await?.is_some()
         };
         if !taken {
@@ -1083,6 +1085,19 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
         }
     }
     Err(ApiError::Internal)
+}
+
+/// A channel renamed: its repository's name follows (see `slugs`).
+pub async fn rename_repository(state: &AppState, channel: &Channel) {
+    let renamed = async {
+        let name = repository_name(state, channel).await?;
+        state.db.conn().await.execute("UPDATE repositories SET name = ?1 WHERE channel_id = ?2", (name.as_str(), channel.id)).await?;
+        Ok::<_, ApiError>(())
+    }
+    .await;
+    if let Err(e) = renamed {
+        tracing::error!("Could not rename #{}'s repository: {e:?}", channel.name);
+    }
 }
 
 /// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on the
@@ -1120,7 +1135,7 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
             }
         }
     }
-    state.git.place(id, &channel.name);
+    state.git.place(id);
     let path = state.git.path_of(id);
     if !path.exists() {
         let branch = default_branch(&state.db).await;
@@ -1160,9 +1175,9 @@ async fn only_seeded(git: &Git, repo: &FsPath, commit: &str) -> bool {
 /// Notes where every channel's repository is (see `Git::place`), as the workspace opens, before anything looks for one.
 pub async fn place_all(db: &crate::db::Db, git: &Git) -> ApiResult<()> {
     let conn = db.conn().await;
-    let mut rows = conn.query("SELECT id, name FROM channels", ()).await?;
+    let mut rows = conn.query("SELECT id FROM channels", ()).await?;
     while let Some(row) = rows.next().await? {
-        git.place(row.get(0)?, &row.get::<String>(1)?);
+        git.place(row.get(0)?);
     }
     Ok(())
 }
@@ -1974,17 +1989,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_workspace_starts_its_repositories_on_main_and_an_older_one_keeps_dev() {
+    async fn a_new_workspace_starts_its_repositories_on_dev_until_a_head_chooses_another() {
         let (state, _) = workspace("new").await;
-        assert_eq!(default_branch(&state.db).await, "main");
+        assert_eq!(default_branch(&state.db).await, "dev");
         let id = channel(&state, "design").await;
-        // (Its first commit, the default .gitignore, on main.)
-        assert_eq!(head_and_branches(&state.git.path_of(id)), ("main".to_owned(), vec!["main".to_owned()]));
+        // (Its first commit, the default .gitignore, on dev.)
+        assert_eq!(head_and_branches(&state.git.path_of(id)), ("dev".to_owned(), vec!["dev".to_owned()]));
         // The admin chooses another for the repositories to come; those made keep theirs.
         crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some("trunk")).await.unwrap();
         let next = channel(&state, "engine").await;
         assert_eq!(head_and_branches(&state.git.path_of(next)).0, "trunk");
-        assert_eq!(head_and_branches(&state.git.path_of(id)).0, "main");
+        assert_eq!(head_and_branches(&state.git.path_of(id)).0, "dev");
         assert_eq!(crate::space::space(&state.db).await.unwrap().default_branch, "trunk");
         std::fs::remove_dir_all(state.layout.root()).unwrap();
     }
@@ -1992,7 +2007,6 @@ mod tests {
     #[tokio::test]
     async fn an_import_keeps_the_projects_own_main_branch() {
         let (state, ada) = workspace("import").await;
-        crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some("dev")).await.unwrap();
         let one = project("one", &["feature"]);
         // Into an empty repository (on dev, this workspace's default): the project's main stays main, HEAD with it.
         let empty = channel(&state, "empty").await;
@@ -2049,6 +2063,8 @@ mod tests {
         assert_eq!(bundle_head(listed).as_deref(), Some("trunk"));
         let both = "bbb refs/heads/next\nbbb refs/heads/main\nbbb HEAD\n";
         assert_eq!(bundle_head(both).as_deref(), Some("main"));
+        let three = "bbb refs/heads/main\nbbb refs/heads/dev\nbbb HEAD\n";
+        assert_eq!(bundle_head(three).as_deref(), Some("dev"));
         assert_eq!(bundle_head("aaa refs/heads/main\n"), None);
     }
 }

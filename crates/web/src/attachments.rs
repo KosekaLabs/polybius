@@ -86,6 +86,108 @@ fn extension_of(name: &str) -> String {
     }
 }
 
+/// Whether a file is a PDF, shown as a page: its first page, drawn by the server (`GET /api/files/{id}/page`).
+fn is_pdf(attachment: &Attachment) -> bool {
+    attachment.mime.to_ascii_lowercase().starts_with("application/pdf") || extension_of(&attachment.name) == "pdf"
+}
+
+/// The address of a PDF's first page, drawn.
+pub fn page_url(id: Id) -> String {
+    api::ws_path(&format!("/api/files/{id}/page"))
+}
+
+/// Whether a file shows as a page (a Markdown document or a PDF), not a picture.
+pub fn shows_page(attachment: &Attachment) -> bool {
+    matches!(look_of(attachment), Look::Pdf | Look::Markdown | Look::Text)
+}
+
+/// Whether a file is a Markdown document, shown as a page: its miniature, and its beginning in its preview.
+fn is_markdown(attachment: &Attachment) -> bool {
+    let mime = attachment.mime.to_ascii_lowercase();
+    mime.starts_with("text/markdown") || matches!(extension_of(&attachment.name).as_str(), "md" | "markdown")
+}
+
+/// How much of a Markdown document its miniature and preview show (its beginning), in bytes.
+const PAGE_BYTES: usize = 6000;
+
+thread_local! {
+    /// The Markdown documents' beginnings, rendered, by file (none while it is fetched).
+    static PAGES: RefCell<std::collections::HashMap<Id, Option<String>>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// A Markdown document's beginning, rendered, if it was fetched; else it is fetched (once), and every miniature of it
+/// on the page (`[data-page-of]`) is filled once it is there.
+///
+/// (A miniature's HTML never holds it: a page's blocks, its titles and paragraphs, inside a miniature standing in a
+/// message's paragraph would make the browser close that paragraph, and the miniature with it, as it reads the HTML,
+/// the rest of the page spilling out into the conversation. It goes into the miniature as the miniature's own HTML,
+/// once the miniature is on the page: `fill_pages`.)
+fn page_of(attachment: &Attachment, look: Look) -> Option<String> {
+    let id = attachment.id;
+    if let Some(known) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
+        return known;
+    }
+    // Nothing is fetched outside a browser (the tests).
+    if !cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    PAGES.with_borrow_mut(|pages| pages.insert(id, None));
+    let path = format!("/api/files/{id}/page");
+    spawn_local(async move {
+        let Ok(bytes) = api::get_bytes(&path).await else {
+            PAGES.with_borrow_mut(|pages| pages.remove(&id));
+            return;
+        };
+        let html = match look {
+            Look::Markdown => crate::markdown::render(&beginning(&bytes), &[], None),
+            _ => crate::markdown::escape(&beginning(&bytes)),
+        };
+        PAGES.with_borrow_mut(|pages| pages.insert(id, Some(html.clone())));
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        if let Ok(found) = document.query_selector_all(&format!("[data-page-of=\"{id}\"]")) {
+            for i in 0..found.length() {
+                if let Some(element) = found.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                    element.set_inner_html(&html);
+                }
+            }
+        }
+    });
+    None
+}
+
+/// Fills the miniatures of documents under `root` (`root` too) that are still empty with their beginning, if it was
+/// fetched (else it fills them as it arrives: `page_of`).
+fn fill_pages(root: &web_sys::Element) {
+    let fill = |element: &web_sys::Element| {
+        if !element.inner_html().is_empty() {
+            return;
+        }
+        let Some(id) = element.get_attribute("data-page-of").and_then(|id| id.parse::<Id>().ok()) else { return };
+        if let Some(Some(html)) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
+            element.set_inner_html(&html);
+        }
+    };
+    if root.has_attribute("data-page-of") {
+        fill(root);
+    }
+    if let Ok(found) = root.query_selector_all("[data-page-of]") {
+        for i in 0..found.length() {
+            if let Some(element) = found.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                fill(&element);
+            }
+        }
+    }
+}
+
+/// A document's beginning: its first `PAGE_BYTES`, cut between two characters.
+fn beginning(bytes: &[u8]) -> String {
+    let mut end = bytes.len().min(PAGE_BYTES);
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 fn is_picture(attachment: &Attachment) -> bool {
     attachment.kind == AttachmentKind::Image || attachment.mime.to_ascii_lowercase().starts_with("image/")
 }
@@ -146,31 +248,149 @@ pub fn icon_name(attachment: &Attachment) -> &'static str {
     }
 }
 
-/// A file as a chip, the way the message box shows it: its miniature (a picture's) or its icon, then its type. It
-/// opens the file (a picture in a tab of its own, another file downloads, through the address that says so); its name
-/// and size show in its preview, on a hover or a tap (`listen_for_chips`). The text around it flows as it would around
-/// a word.
+/// How a file shows, in a message as in the message box (`prompt.js`, `lookOf`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// A picture, as its miniature.
+    Picture,
+    /// A video, as a picture: its first frame.
+    Video,
+    /// A PDF, as a small page: its first page, drawn by the server.
+    Pdf,
+    /// A Markdown document, as a small page: its beginning, rendered.
+    Markdown,
+    /// Plain text or code, as a small page: its beginning, as written.
+    Text,
+    /// Sound (not a voice message): a player of its own.
+    Audio,
+    /// Anything else: a square with the icon of its kind and its type.
+    Tile,
+}
+
+pub fn look_of(attachment: &Attachment) -> Look {
+    let mime = attachment.mime.to_ascii_lowercase();
+    let extension = extension_of(&attachment.name);
+    if is_picture(attachment) {
+        Look::Picture
+    } else if attachment.kind == AttachmentKind::File && mime.starts_with("video/") {
+        Look::Video
+    } else if attachment.kind == AttachmentKind::File && mime.starts_with("audio/") {
+        Look::Audio
+    } else if is_pdf(attachment) {
+        Look::Pdf
+    } else if is_markdown(attachment) {
+        Look::Markdown
+    } else if mime.starts_with("text/") || polybius_protocol::TEXT_EXTENSIONS.contains(&extension.as_str()) {
+        Look::Text
+    } else {
+        Look::Tile
+    }
+}
+
+/// A file as a chip, the way the message box shows it, standing in the text as a picture in a document does: a
+/// picture's miniature, a video's first frame, a document's page (a PDF's first page, a Markdown document's or a text's
+/// beginning), or a square with the icon of its kind and its type; sound has its own player (`audio_chip_html`). A
+/// click opens a picture or a video in a tab of its own, and shows any other file's preview; its name and size show in
+/// its preview, on a hover or a tap (`listen_for_chips`). Only the round glass button in its top corner downloads it,
+/// whatever it is (`download_from`).
 pub fn chip_html(attachment: &Attachment) -> String {
     use crate::markdown::escape;
-    let picture = is_picture(attachment);
-    let url = if picture { file_url(attachment) } else { download_url(attachment) };
+    let look = look_of(attachment);
+    if look == Look::Audio {
+        return audio_chip_html(attachment);
+    }
+    let shown_inline = matches!(look, Look::Picture | Look::Video);
+    let url = if shown_inline { file_url(attachment) } else { download_url(attachment) };
     let name = escape(&attachment.name);
-    let face = if picture {
-        format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#)
-    } else {
-        format!(r#"<span class="icon" style="--i:url({})"></span>"#, crate::ui::icon_url(icon_name(attachment)))
-    };
-    let download = if picture { String::new() } else { format!(r#" download="{name}""#) };
-    let target = if picture { r#" target="_blank" rel="noopener""# } else { "" };
     let label = type_label(attachment);
+    let icon = |name: &str| format!(r#"<span class="icon" style="--i:url({})"></span>"#, crate::ui::icon_url(name));
+    let face = match look {
+        Look::Picture => format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#),
+        // Its first frame (the address's `#t` makes every browser draw one), a play glyph over it.
+        Look::Video => format!(
+            r#"<video src="{url}#t=0.1" muted playsinline preload="metadata" disablepictureinpicture tabindex="-1"></video><span class="file-chip-glyph" aria-hidden="true"></span>"#
+        ),
+        // A page: the PDF's first page, drawn; its icon under it, in case it cannot be (`listen_for_chips`).
+        Look::Pdf => format!(
+            r#"<span class="file-page file-page-pdf">{}<img src="{}" alt="" loading="lazy" draggable="false"></span>"#,
+            icon(icon_name(attachment)),
+            page_url(attachment.id),
+        ),
+        // A page: the document's beginning, small, standing as a picture's miniature does.
+        Look::Markdown | Look::Text => format!(
+            r#"<span class="file-page"><span class="file-page-text{}" data-page-of="{}">{}</span></span>"#,
+            if look == Look::Markdown { " message-body" } else { " file-page-code" },
+            attachment.id,
+            // (Fetched now if it was not yet; it goes in once the miniature is on the page: `page_of`.)
+            page_of(attachment, look).map(|_| "").unwrap_or_default()
+        ),
+        Look::Tile | Look::Audio => {
+            format!(r#"<span class="file-tile">{}<span class="file-tile-type">{}</span></span>"#, icon(icon_name(attachment)), escape(&label))
+        }
+    };
+    let download = if shown_inline { String::new() } else { format!(r#" download="{name}""#) };
+    let target = if shown_inline { r#" target="_blank" rel="noopener""# } else { "" };
+    let shape = match look {
+        Look::Picture => r#" data-image="""#,
+        Look::Video => r#" data-image="" data-video="""#,
+        Look::Pdf | Look::Markdown | Look::Text => r#" data-page="""#,
+        Look::Tile | Look::Audio => r#" data-tile="""#,
+    };
     format!(
-        r#"<a class="file-chip" href="{url}"{target}{download} data-file="{id}" data-name="{name}" data-size="{size}" data-type="{label}" data-icon="{icon}"{image} aria-label="{name}"><span class="file-chip-face" aria-hidden="true">{face}</span><span class="file-chip-type" data-type="{label}" aria-hidden="true"></span></a>"#,
+        r#"<a class="file-chip" href="{url}"{target}{download} data-file="{id}" data-name="{name}" data-size="{size}" data-type="{label}" data-icon="{icon}"{shape} aria-label="{name}"><span class="file-chip-face" aria-hidden="true">{face}</span><span class="file-chip-type" data-type="{label}" aria-hidden="true"></span><span class="file-chip-download btn-glass" role="button" data-download="{save}" aria-label="{save_label}" title="{save_label}"></span></a>"#,
         id = attachment.id,
+        save = escape(&download_url(attachment)),
+        save_label = escape(&trf("Download {name}", &[("name", &attachment.name)])),
         size = escape(&size_text(attachment.size)),
         label = escape(&label),
         icon = icon_name(attachment),
-        image = if picture { r#" data-image="""# } else { "" },
     )
+}
+
+/// A sound file's element (an MP3, say: not a voice message), the same in a message as in the message box
+/// (`prompt.js`, `drawAudio`): play (pause while it plays), where it is and its length (no limit to it), a line to seek
+/// along, its speed, and its type, which downloads it. No bars and no transcript: an agent transcribes it with its own
+/// tool, if asked. It plays in the page's player for sound files (`public/audio/files.js`), streamed.
+pub fn audio_chip_html(attachment: &Attachment) -> String {
+    use crate::markdown::escape;
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0).max(0.0);
+    let total = if seconds > 0.0 { long_clock_text(seconds) } else { "–:––".to_owned() };
+    let name = escape(&attachment.name);
+    let play = escape(tr("Play"));
+    let speed_label = escape(tr("Playback speed"));
+    let position = escape(&trf("Position in {name}", &[("name", &attachment.name)]));
+    let download = escape(&trf("Download {name}", &[("name", &attachment.name)]));
+    format!(
+        concat!(
+            r#"<span class="audio-chip" role="group" data-audio="{src}" data-ms="{ms}" data-file="{id}" data-name="{name}" data-size="{size}" aria-label="{name}" style="--played:0">"#,
+            r#"<button type="button" class="audio-chip-play" data-part="play" aria-label="{play}" title="{play}"></button>"#,
+            r#"<span class="audio-chip-time"><span data-part="at">0:00</span> / <span data-part="total">{total}</span></span>"#,
+            r#"<span class="audio-chip-track" data-part="track" role="slider" tabindex="0" aria-label="{position}" aria-valuemin="0" aria-valuemax="{max:.0}" aria-valuenow="0"><span class="audio-chip-line"></span></span>"#,
+            r#"<button type="button" class="audio-chip-speed" data-part="speed" aria-label="{speed_label}" title="{speed_label}">1×</button>"#,
+            r#"<a class="audio-chip-download" data-part="download" href="{href}" download="{name}" aria-label="{download}" title="{download}"></a>"#,
+            r#"</span>"#,
+        ),
+        src = escape(&file_url(attachment)),
+        ms = attachment.duration_ms.unwrap_or(0),
+        id = attachment.id,
+        name = name,
+        size = escape(&size_text(attachment.size)),
+        play = play,
+        total = total,
+        position = position,
+        max = seconds,
+        speed_label = speed_label,
+        href = escape(&download_url(attachment)),
+        download = download,
+    )
+}
+
+/// A length as a sound file shows it: `3:24`, `1:02:09` past an hour.
+pub(crate) fn long_clock_text(seconds: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    let s = if seconds.is_finite() && seconds > 0.0 { seconds.floor() as i64 } else { 0 };
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 /// A voice message's element, the same wherever it shows (alone in its message, placed in its text where it was
@@ -285,17 +505,16 @@ fn is_shown(chip: &web_sys::Element) -> bool {
 }
 
 /// A voice message's transcript in its menu (`said`, its paragraph, escaped), under its header: "Voice message" and its
-/// length (`length`, escaped). The transcript scrolls edge to edge of the menu, under the header and the menu's bottom
-/// edge, each over a blur gradient (`data-blur`, blur.js), as a conversation's messages pass under its header: only
-/// the header's words stay sharp over it. The message box draws the same (prompt.js, `drawPreview`).
+/// length (`length`, escaped), in a pill of glass the menu's whole width, its length on the right. The transcript
+/// scrolls edge to edge of the menu, under that pill, which blurs it as the conversation's header buttons blur what
+/// passes under them (no blur gradient inside so small a window). The message box draws the same (prompt.js,
+/// `drawPreview`).
 fn voice_said_html(length: &str, said: &str) -> String {
     let name = crate::markdown::escape(tr("Voice message"));
     format!(
         concat!(
             r#"<div class="voice-said">"#,
             r#"<div class="voice-said-scroll">{said}</div>"#,
-            r#"<div class="voice-said-blur upper" data-blur="to top" aria-hidden="true"></div>"#,
-            r#"<div class="voice-said-blur lower" data-blur="to bottom" aria-hidden="true"></div>"#,
             r#"<div class="voice-said-head"><span>{name}</span><span class="voice-said-length">{length}</span></div>"#,
             r#"</div>"#,
         ),
@@ -305,7 +524,7 @@ fn voice_said_html(length: &str, said: &str) -> String {
     )
 }
 
-/// Shows a chip's preview over it (under it, without the room above): the file's name and size, then the picture or a
+/// Shows a chip's preview where it shows whole (`place_preview`): the file's name and size, then the picture or a
 /// card with the file's icon and type. Shown by a tap, a tap on it opens the file.
 fn show_preview(chip: &web_sys::Element, tapped: bool) {
     use crate::markdown::escape;
@@ -335,8 +554,7 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     hide_preview();
     let read = |name: &str| escape(&chip.get_attribute(name).unwrap_or_default());
     // A voice message's: its length, and its transcript, to read (sent, it is no longer corrected). A long one
-    // scrolls under its header ("Voice message" and its length) and the menu's bottom edge, through blur gradients as
-    // a conversation's messages pass under its header (`voice_said_html`).
+    // scrolls under its header, a pill of glass ("Voice message" and its length: `voice_said_html`).
     if chip.has_attribute("data-voice") {
         let said = if chip.has_attribute("data-transcript") {
             format!(r#"<p class="voice-said-text">{}</p>"#, read("data-transcript"))
@@ -357,8 +575,28 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     }
     let size = read("data-size");
     let size = if size.is_empty() { String::new() } else { format!(r#"<span class="file-preview-size">{size}</span>"#) };
-    let shown = if chip.has_attribute("data-image") {
+    let page_of = chip.query_selector("[data-page-of]").ok().flatten();
+    let code = page_of.as_ref().is_some_and(|p| p.class_list().contains("file-page-code"));
+    let page = page_of.map(|p| p.inner_html()).filter(|p| !p.is_empty());
+    let drawn = chip
+        .query_selector(".file-page-pdf img:not([data-failed])")
+        .ok()
+        .flatten()
+        .and_then(|img| img.get_attribute("src"));
+    let shown = if chip.has_attribute("data-video") {
+        // A video, to watch there.
+        format!(r#"<video class="file-preview-picture" src="{}" controls playsinline preload="metadata"></video>"#, read("href"))
+    } else if chip.has_attribute("data-image") {
         format!(r#"<img class="file-preview-picture" src="{}" alt="" draggable="false">"#, read("href"))
+    } else if let Some(drawn) = drawn {
+        // A PDF's first page, larger.
+        format!(r#"<img class="file-preview-picture file-preview-pdf" src="{}" alt="" draggable="false">"#, escape(&drawn))
+    } else if let Some(page) = page {
+        // A document's beginning, to read: a Markdown document's rendered, a text's as written.
+        let class = if code { "file-page-code" } else { "message-body" };
+        let id = read("data-file");
+        let page = read_whole(&id, code).unwrap_or(page);
+        format!(r#"<div class="file-preview-page {class}" data-whole-of="{id}">{page}</div>"#)
     } else {
         format!(
             r#"<div class="file-preview-card"><span class="icon" style="--i:url({})"></span><span class="file-preview-type">{}</span></div>"#,
@@ -367,7 +605,7 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
         )
     };
     element.set_inner_html(&format!(r#"<div class="file-preview-name"><span>{}</span>{size}</div>{shown}"#, read("data-name")));
-    if tapped {
+    if tapped && opens(chip) {
         let _ = element.set_attribute("data-tapped", "");
         let _ = element.set_attribute("aria-label", tr("Open the file"));
     } else {
@@ -380,8 +618,10 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     place_preview();
 }
 
-/// Puts the preview over its chip, centred on it as far as the window allows; under it when the room above, in the
-/// part of the page one sees (on a phone, above the keyboard), is too small for it.
+/// Puts the preview where it shows whole, in the part of the page one sees (on a phone, above the keyboard): over its
+/// chip, centred on it as far as the window allows; else under it; else beside it (to its right, else its left),
+/// level with it as far as the window allows; else, when it fits nowhere whole, on the side with the most room, made
+/// as short as that room (its picture or page shrinks to it). Never cut by the window's edges.
 fn place_preview() {
     let Some(window) = web_sys::window() else { return };
     let (Some(element), Some(chip)) = PREVIEW.with_borrow(|(e, c)| (e.clone(), c.clone())) else { return };
@@ -391,22 +631,47 @@ fn place_preview() {
     let margin = 10.0;
     let gap = 5.0;
     let rect = chip.get_bounding_client_rect();
+    // The part of the page one sees, in the page's own coordinates (a phone's keyboard takes the rest).
+    let (seen_top, seen_left, seen_width, seen_height) = match window.visual_viewport() {
+        Some(seen) => (seen.offset_top(), seen.offset_left(), seen.width(), seen.height()),
+        None => (
+            0.0,
+            0.0,
+            window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0),
+            window.inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(0.0),
+        ),
+    };
+    let seen_right = seen_left + seen_width;
+    let seen_bottom = seen_top + seen_height;
+    let style = element.style();
+    // Its whole height first, at most the window's.
+    let _ = style.set_property("max-height", &format!("{:.0}px", (seen_height - 2.0 * margin).max(80.0)));
     let width = f64::from(element.offset_width());
     let height = f64::from(element.offset_height());
-    // The part of the page one sees, in the page's own coordinates (a phone's keyboard takes the rest).
-    let (seen_top, seen_left, seen_width) = match window.visual_viewport() {
-        Some(seen) => (seen.offset_top(), seen.offset_left(), seen.width()),
-        None => (0.0, 0.0, window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0)),
+    let centred = (rect.left() + rect.width() / 2.0 - width / 2.0).min(seen_right - width - margin).max(seen_left + margin);
+    let level = (rect.top() + rect.height() / 2.0 - height / 2.0).min(seen_bottom - height - margin).max(seen_top + margin);
+    let room_above = rect.top() - gap - (seen_top + margin);
+    let room_below = seen_bottom - margin - (rect.bottom() + gap);
+    let (left, top, side) = if height <= room_above {
+        (centred, rect.top() - gap - height, "above")
+    } else if height <= room_below {
+        (centred, rect.bottom() + gap, "below")
+    } else if rect.right() + gap + width <= seen_right - margin {
+        (rect.right() + gap, level, "right")
+    } else if rect.left() - gap - width >= seen_left + margin {
+        (rect.left() - gap - width, level, "left")
+    } else if room_above >= room_below {
+        let _ = style.set_property("max-height", &format!("{:.0}px", room_above.max(80.0)));
+        let height = f64::from(element.offset_height());
+        (centred, rect.top() - gap - height, "above")
+    } else {
+        let _ = style.set_property("max-height", &format!("{:.0}px", room_below.max(80.0)));
+        (centred, rect.bottom() + gap, "below")
     };
-    let left =
-        (rect.left() + rect.width() / 2.0 - width / 2.0).min(seen_left + seen_width - width - margin).max(seen_left + margin);
-    let above = rect.top() - height - gap;
-    let below = above < seen_top + margin;
-    let top = if below { rect.bottom() + gap } else { above };
-    let style = element.style();
     let _ = style.set_property("left", &format!("{left:.0}px"));
     let _ = style.set_property("top", &format!("{top:.0}px"));
-    let _ = if below { element.set_attribute("data-below", "") } else { element.remove_attribute("data-below") };
+    let _ = element.set_attribute("data-side", side);
+    let _ = if side == "below" { element.set_attribute("data-below", "") } else { element.remove_attribute("data-below") };
 }
 
 fn hide_preview() {
@@ -436,32 +701,113 @@ fn hide_preview_soon() {
     .forget();
 }
 
-/// Opens a chip's file as a click on it would: a picture in a tab of its own, another file downloaded.
+/// Whether a click opens a chip's file: a picture or a video, in a tab of its own. Any other file shows its preview,
+/// and only its download button downloads it (Amon, 2026-11-29).
+fn opens(chip: &web_sys::Element) -> bool {
+    chip.has_attribute("data-image") || chip.has_attribute("data-video")
+}
+
+/// Opens a chip's picture or video in a tab of its own (over the app, on the home screen: on an iPhone, in a sheet
+/// with its Done button).
 fn open_chip(chip: &web_sys::Element) {
     let Some(window) = web_sys::window() else { return };
     let href = chip.get_attribute("href").unwrap_or_default();
-    if href.is_empty() {
+    if href.is_empty() || !opens(chip) {
         return;
     }
-    if chip.has_attribute("data-image") {
-        let _ = window.open_with_url_and_target_and_features(&href, "_blank", "noopener");
-        return;
+    let _ = window.open_with_url_and_target_and_features(&href, "_blank", "noopener");
+}
+
+/// The most of a document its preview reads through, in bytes: beyond it, the preview shows that much and the
+/// download button has the rest.
+const WHOLE_BYTES: usize = 512 * 1024;
+
+thread_local! {
+    /// The documents read whole for their previews, rendered, by file (none while it is fetched).
+    static WHOLE: RefCell<std::collections::HashMap<String, Option<String>>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// A document's whole text for its preview (`id`, its file; `code`, a text shown as written, else Markdown), if it was
+/// fetched; else it is fetched (once), and put in the preview if it still shows that document. The preview scrolls
+/// through it under the mouse.
+fn read_whole(id: &str, code: bool) -> Option<String> {
+    if let Some(known) = WHOLE.with_borrow(|whole| whole.get(id).cloned()) {
+        return known;
     }
-    let Some(document) = window.document() else { return };
-    let Some(link) = document.create_element("a").ok().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else {
-        return;
-    };
-    let _ = link.set_attribute("href", &href);
-    let _ = link.set_attribute("download", &chip.get_attribute("data-name").unwrap_or_default());
-    link.click();
+    if !cfg!(target_arch = "wasm32") || id.is_empty() {
+        return None;
+    }
+    WHOLE.with_borrow_mut(|whole| whole.insert(id.to_owned(), None));
+    let id = id.to_owned();
+    spawn_local(async move {
+        let Ok(bytes) = api::get_bytes(&format!("/api/files/{id}")).await else {
+            WHOLE.with_borrow_mut(|whole| whole.remove(&id));
+            return;
+        };
+        let mut end = bytes.len().min(WHOLE_BYTES);
+        while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        let text = String::from_utf8_lossy(&bytes[..end]);
+        let html = if code { crate::markdown::escape(&text) } else { crate::markdown::render(&text, &[], None) };
+        WHOLE.with_borrow_mut(|whole| whole.insert(id.clone(), Some(html.clone())));
+        let page = PREVIEW.with_borrow(|(element, _)| element.clone())
+            .and_then(|e| e.query_selector(&format!("[data-whole-of=\"{id}\"]")).ok().flatten());
+        if let Some(page) = page {
+            page.set_inner_html(&html);
+            place_preview();
+        }
+    });
+    None
 }
 
 /// The previews of the files' chips in messages and live drafts, for the whole page: a mouse resting on a chip shows
-/// its preview, and a click opens the file; on a touch screen a tap shows the preview (a tap on it opens the file,
-/// elsewhere hides it). One set of listeners for the page's life.
+/// its preview, which the mouse may go into (a document scrolls there); a click opens a picture or a video, and shows
+/// any other file's preview; on a touch screen a tap shows the preview (a tap on a picture's or a video's opens it,
+/// elsewhere hides it). Only a chip's download button downloads. One set of listeners for the page's life.
+/// The address a file's download button (`chip_html`) under `target` downloads from, if it is on one.
+fn download_button(target: Option<web_sys::EventTarget>) -> Option<String> {
+    let element = target?.dyn_into::<web_sys::Element>().ok()?;
+    element.closest("[data-download]").ok().flatten()?.get_attribute("data-download")
+}
+
+/// Downloads what `address` serves, as a link with `download` does.
+fn download_from(address: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Some(link) = document.create_element("a").ok().and_then(|a| a.dyn_into::<web_sys::HtmlElement>().ok()) else {
+        return;
+    };
+    let _ = link.set_attribute("href", address);
+    let _ = link.set_attribute("download", "");
+    link.click();
+}
+
 pub fn listen_for_chips() {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
+    // A document's miniature put on the page is filled with its beginning (`page_of`).
+    let added = Closure::<dyn FnMut(js_sys::Array)>::new(|records: js_sys::Array| {
+        for record in records.iter() {
+            let Ok(nodes) = js_sys::Reflect::get(&record, &JsValue::from_str("addedNodes")) else { continue };
+            let Ok(nodes) = nodes.dyn_into::<web_sys::NodeList>() else { continue };
+            for i in 0..nodes.length() {
+                if let Some(element) = nodes.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                    fill_pages(&element);
+                }
+            }
+        }
+    });
+    if let (Ok(observer), Some(body)) = (web_sys::MutationObserver::new(added.as_ref().unchecked_ref()), document.body()) {
+        let options = web_sys::MutationObserverInit::new();
+        options.set_child_list(true);
+        options.set_subtree(true);
+        let _ = observer.observe_with_options(&body, &options);
+        std::mem::forget(observer); // watches as long as the page
+    }
+    added.forget(); // lives as long as the page
+    if let Some(body) = document.body() {
+        fill_pages(&body);
+    }
     let on_press = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
         LAST_POINTER.with_borrow_mut(|p| *p = e.pointer_type());
         let on_shown = chip_at(e.target()).is_some_and(|chip| is_shown(&chip));
@@ -471,9 +817,25 @@ pub fn listen_for_chips() {
     });
     let _ = document.add_event_listener_with_callback_and_bool("pointerdown", on_press.as_ref().unchecked_ref(), true);
     on_press.forget(); // lives as long as the page
+    // A PDF whose first page could not be drawn shows its icon instead (under it, `chip_html`).
+    let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
+        let Some(img) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+        if img.tag_name().eq_ignore_ascii_case("img") && img.closest(".file-page-pdf").ok().flatten().is_some() {
+            let _ = img.set_attribute("data-failed", "");
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool("error", on_error.as_ref().unchecked_ref(), true);
+    on_error.forget(); // lives as long as the page
     // (After the conversation's own: a press that held a message, or a tap that closed its actions, comes no further.)
     let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
         if e.default_prevented() {
+            return;
+        }
+        // A file's download button downloads it, and nothing else: no preview, no opening.
+        if let Some(address) = download_button(e.target()) {
+            e.prevent_default();
+            hide_preview();
+            download_from(&address);
             return;
         }
         if in_preview(e.target()) {
@@ -481,7 +843,8 @@ pub fn listen_for_chips() {
             if shown_chip().is_some_and(|chip| chip.has_attribute("data-voice")) {
                 return;
             }
-            if let Some(chip) = shown_chip() {
+            // A picture's or a video's opens it; a document's is read (and scrolled) there, and opens nothing.
+            if let Some(chip) = shown_chip().filter(opens) {
                 e.prevent_default();
                 hide_preview();
                 open_chip(&chip);
@@ -508,9 +871,21 @@ pub fn listen_for_chips() {
             }
             return;
         }
-        // A click with a mouse, or from the keyboard, opens the file as a link does.
+        // A click with a mouse, or from the keyboard: a picture or a video opens as a link does (over the app, on the
+        // home screen); any other file shows its preview and stays there, never downloaded (its button does that).
         if mouse || e.detail() == 0 {
-            hide_preview();
+            if opens(&chip) {
+                hide_preview();
+                if web_sys::window().is_some_and(|w| crate::live::on_home_screen(&w)) {
+                    e.prevent_default();
+                    open_chip(&chip);
+                }
+            } else {
+                e.prevent_default();
+                if !is_shown(&chip) {
+                    show_preview(&chip, false);
+                }
+            }
             return;
         }
         e.prevent_default();
@@ -574,8 +949,9 @@ pub fn listen_for_chips() {
             return;
         }
         PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
+        // (A moment, so that the mouse crosses the gap to the preview, to read and scroll it.)
         if is_shown(&chip) && !into_preview {
-            hide_preview();
+            hide_preview_soon();
         }
     });
     let _ = document.add_event_listener_with_callback("pointerout", on_out.as_ref().unchecked_ref());
@@ -681,12 +1057,14 @@ type RecorderCallbacks = (Closure<dyn FnMut(web_sys::BlobEvent)>, Closure<dyn Fn
 /// How long each piece of a recording is, in milliseconds.
 const PIECE_MS: i32 = 1_000;
 
-/// How a recording ends: sent, kept in its place's draft (its message box went away), or thrown away.
+/// How a recording ends: sent, kept in its place's draft (its message box went away), thrown away, or cut by the device
+/// with nobody asking (a call, another app taking the microphone): what it holds is kept in its draft, never sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Send,
     Keep,
     Discard,
+    Cut,
 }
 
 /// A recording's pieces kept on this device, until it is safe elsewhere (sent, or kept in its draft).
@@ -715,7 +1093,46 @@ thread_local! {
     static WARM_COUNT: Cell<u32> = const { Cell::new(0) };
     /// Whether the page may open the microphone without asking the person (it did, or the browser says so).
     static GRANTED: Cell<bool> = const { Cell::new(false) };
+    /// Every microphone stream the page opened to record, with when (`sweep_microphone` closes those left open).
+    static OPENED: RefCell<Vec<(web_sys::MediaStream, f64)>> = const { RefCell::new(Vec::new()) };
+    /// The streams recordings under way record from, by their id.
+    static RECORDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
+
+/// How long a stream just opened is left alone by `sweep_microphone`, in milliseconds: the recording it is for may not
+/// have begun yet.
+const OPENING_MS: f64 = 5_000.0;
+
+/// Keeps a stream the page opened, for `sweep_microphone`.
+fn opened(stream: &web_sys::MediaStream) {
+    OPENED.with_borrow_mut(|opened| opened.push((stream.clone(), js_sys::Date::now())));
+}
+
+/// Closes every microphone stream the page opened to record that no recording takes any more: whatever path left one
+/// open, the microphone (and the browser's light for it) is never left on with nothing recording. Run every few
+/// seconds (`App`); the microphone opened ahead (`warm_microphone`) is left to its own end.
+pub fn sweep_microphone() {
+    if WARM.with_borrow(Option::is_some) {
+        return;
+    }
+    let now = js_sys::Date::now();
+    let recording = RECORDING.with_borrow(Clone::clone);
+    let left: Vec<web_sys::MediaStream> = OPENED.with_borrow_mut(|opened| {
+        let (keep, close): (Vec<_>, Vec<_>) = std::mem::take(opened)
+            .into_iter()
+            .filter(|(stream, _)| stream.active())
+            .partition(|(stream, at)| recording.contains(&stream.id()) || now - at < OPENING_MS);
+        *opened = keep;
+        close.into_iter().map(|(stream, _)| stream).collect()
+    });
+    for stream in left {
+        close_stream(&stream);
+    }
+}
+
+/// How long a recording started by the record key waits before it records, in milliseconds: the key's click and the
+/// microphone's opening pass meanwhile (`Recorder::begin`).
+const KEY_SETTLE_MS: u32 = 150;
 
 /// How long the microphone opened ahead waits for its recording, in milliseconds, before it is closed again.
 const WARM_MS: u32 = 1_500;
@@ -734,7 +1151,12 @@ pub fn warm_microphone() {
     let Ok(asked) = devices.get_user_media_with_constraints(&constraints) else { return };
     let count = WARM_COUNT.get().wrapping_add(1);
     WARM_COUNT.set(count);
-    WARM.set(Some((asked, count)));
+    WARM.set(Some((asked.clone(), count)));
+    spawn_local(async move {
+        if let Ok(stream) = JsFuture::from(asked).await.and_then(|s| s.dyn_into::<web_sys::MediaStream>()) {
+            opened(&stream);
+        }
+    });
     spawn_local(async move {
         gloo_timers::future::TimeoutFuture::new(WARM_MS).await;
         let unused = WARM.with_borrow_mut(|warm| match warm {
@@ -775,6 +1197,8 @@ fn take_warm() -> Option<js_sys::Promise> {
 
 /// Closes a stream's tracks (the microphone's light goes out once none is open).
 fn close_stream(stream: &web_sys::MediaStream) {
+    let id = stream.id();
+    RECORDING.with_borrow_mut(|recording| recording.retain(|r| *r != id));
     for track in stream.get_tracks().iter() {
         if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
             track.stop();
@@ -855,11 +1279,7 @@ impl Recording {
         }
         ENDING.with(|ending| ending.borrow_mut().push(Rc::clone(self)));
         let _ = self.recorder.stop();
-        for track in self.stream.get_tracks().iter() {
-            if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
-                track.stop();
-            }
-        }
+        close_stream(&self.stream);
         crate::player::microphone(false);
     }
 }
@@ -929,7 +1349,7 @@ impl Recorder {
         self.paused.set(false);
         self.abandoned.set(false);
         spawn_local(async move {
-            let result = self.begin(place, done).await.map(Rc::new);
+            let result = self.begin(store, place, done).await.map(Rc::new);
             // The composer may be gone by now (the microphone prompt can take a while): then nothing is kept.
             if !self.session.is_alive() {
                 if let Ok(recording) = result {
@@ -963,6 +1383,7 @@ impl Recorder {
 
     async fn begin(
         self,
+        store: Store,
         place: DraftKey,
         done: impl Fn(web_sys::Blob, i64, bool, Pieces) + 'static,
     ) -> Result<Recording, JsValue> {
@@ -978,15 +1399,23 @@ impl Recorder {
                 && let Ok(stream) = JsFuture::from(warm).await.and_then(|s| s.dyn_into::<web_sys::MediaStream>())
             {
                 if stream.active() {
-                    return Ok(stream);
+                    return Ok((stream, true));
                 }
                 close_stream(&stream);
             }
-            JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?.dyn_into::<web_sys::MediaStream>()
+            let stream = JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?;
+            stream.dyn_into::<web_sys::MediaStream>().map(|stream| (stream, false))
         };
         let stream: web_sys::MediaStream = match asked.await {
-            Ok(stream) => {
+            Ok((stream, by_key)) => {
+                // (Started by the record key, the microphone open since its first tap: the second tap's click, a
+                // moment ago, and the microphone's gain still high from just opening, made a knock at the recording's
+                // start. It starts once they have passed, before anyone speaks.)
+                if by_key {
+                    gloo_timers::future::TimeoutFuture::new(KEY_SETTLE_MS).await;
+                }
                 GRANTED.set(true);
+                opened(&stream);
                 stream
             }
             Err(e) => {
@@ -1010,7 +1439,8 @@ impl Recorder {
             }
         };
         let chunks: Rc<RefCell<Vec<web_sys::Blob>>> = Rc::default();
-        let end = Rc::new(Cell::new(End::Send));
+        // (Until someone ends it: a recorder that stops with nobody asking was cut.)
+        let end = Rc::new(Cell::new(End::Cut));
         let clock = Rc::new(RefCell::new(Clock { banked: 0.0, since: Some(js_sys::Date::now()) }));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let id = js_sys::Date::now() as u64;
@@ -1021,7 +1451,8 @@ impl Recorder {
             let clock = Rc::clone(&clock);
             let recorder = recorder.clone();
             Closure::<dyn FnMut(web_sys::BlobEvent)>::new(move |e: web_sys::BlobEvent| {
-                let Some(data) = e.data() else { return };
+                // (An empty piece, as Safari gives while the microphone is taken from it, is no piece.)
+                let Some(data) = e.data().filter(|d| d.size() > 0.0) else { return };
                 let seq = u32::try_from(chunks.borrow().len()).unwrap_or(u32::MAX);
                 let mime = recorded_type(&recorder, Some(&data));
                 #[allow(clippy::cast_possible_truncation)]
@@ -1040,6 +1471,7 @@ impl Recorder {
             let end = Rc::clone(&end);
             let clock = Rc::clone(&clock);
             let recorder = recorder.clone();
+            let stream = stream.clone();
             let session = self.session;
             let place_now = self.place;
             Closure::<dyn FnMut()>::new(move || {
@@ -1058,6 +1490,21 @@ impl Recorder {
                 };
                 spawn_local(async move { drop((finished, current)) });
                 let pieces = Pieces { place, id };
+                if end.get() == End::Cut {
+                    // (`Recording::stop` did not run: the microphone is still to close.)
+                    close_stream(&stream);
+                    crate::player::microphone(false);
+                    let said = if chunks.borrow().is_empty() {
+                        tr("The recording was interrupted before anything was recorded.")
+                    } else {
+                        tr("The recording was interrupted. What was recorded until then is kept.")
+                    };
+                    store.notice.set(Some(said.to_owned()));
+                    if chunks.borrow().is_empty() {
+                        pieces.forget();
+                        return;
+                    }
+                }
                 if end.get() == End::Discard {
                     pieces.forget();
                     spawn_local(async move {
@@ -1092,6 +1539,7 @@ impl Recorder {
                 elapsed.set(ticking.borrow().total_ms() / 1000.0);
             }
         });
+        RECORDING.with_borrow_mut(|recording| recording.push(stream.id()));
         Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop) })
     }
 
@@ -1171,12 +1619,16 @@ impl Recorder {
         self.session.with(|s| s.as_ref().map(|r| r.id.to_string()))
     }
 
-    /// `live_key_in`, not tracked: safe outside any reactive root (in a task of its own), where `untrack` panics.
-    pub fn live_key_in_untracked(&self, place: DraftKey) -> Option<String> {
-        if self.place.get_untracked() != Some(place) {
-            return None;
-        }
-        self.session.with_untracked(|s| s.as_ref().map(|r| r.id.to_string()))
+    /// The recording under way, as the person's other devices show it (`RecordingShown`), once it has started: tracks
+    /// whether it is paused and which it is, not its time (read as it is now: the other devices count on from it).
+    pub fn shown(&self) -> Option<polybius_protocol::RecordingShown> {
+        let paused = self.paused.get();
+        let live = self.session.with(|s| s.as_ref().map(|r| r.id.to_string()))?;
+        #[allow(clippy::cast_possible_truncation)]
+        let elapsed_ms = (self.elapsed.get_untracked() * 1000.0).round() as i64;
+        #[allow(clippy::cast_possible_truncation)]
+        let now = js_sys::Date::now() as i64;
+        Some(polybius_protocol::RecordingShown { from: now - elapsed_ms, held_ms: paused.then_some(elapsed_ms), live, page: None })
     }
 }
 
@@ -1242,7 +1694,12 @@ mod tests {
         assert_eq!(parts, ["play", "left", "bars", "speed", "text"]);
         assert!(html.contains(r#"data-part="left" aria-hidden="true">1:16</span></button>"#), "{html}");
         assert!(html.contains(">1×</button>"), "{html}");
-        assert!(html.contains(r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play" title="Play"><span"#), "{html}");
+        assert!(
+            html.contains(
+                r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play" title="Play"><span"#
+            ),
+            "{html}"
+        );
         assert!(html.contains(r#"aria-haspopup="dialog""#));
         // Its bars: two lines of all of them, the same rhythm as its message's before.
         assert_eq!(html.matches(r#"<span style="height:"#).count(), 2 * VOICE_BARS);

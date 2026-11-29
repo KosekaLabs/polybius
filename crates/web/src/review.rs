@@ -536,7 +536,7 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
             (Some(anchor), true) => quote(anchor, None),
             _ => view! {},
         };
-        let picture = avatar(store, message.author_id, "h-7 w-7 text-[10px]");
+        let picture = avatar(store, message.author_id, "h-7 w-7");
         let tag = crate::parties::role_tag_in(store, message.author_id, Some(message.channel_id));
         view! {
             div(class="line-comment", id=format!("lc-{id}")) {
