@@ -1978,22 +1978,24 @@
 		transform: none;
 	}
 
-	/* A voice message playing from a conversation: its entry's picture dims under a stop square in the accent, fading
-	 * in and out (the veil, inside the picture's frame, under a person's presence dot), and a press on the picture stops
-	 * it without opening the conversation (a button over the picture, apart from the entry's row, before it). */
+	/* A voice message playing from a conversation: its entry's picture goes under the glass, with a stop square in the
+	 * accent, fading in and out (the veil, inside the picture's frame, under a person's presence dot), and a press on
+	 * the picture stops it without opening the conversation (a button over the picture, apart from the entry's row,
+	 * before it). The veil is the one glass, as every see-through thing over content. */
 	.voice-veil {
 		position: absolute;
 		inset: 0;
 		display: grid;
 		place-items: center;
 		border-radius: 9999px;
-		background-color: rgb(var(--bg) / 0.62);
+		background-color: var(--glass);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 		color: rgb(var(--accent));
 		opacity: 0;
 		pointer-events: none;
 		transition:
 			opacity 0.2s var(--ease-out),
-			background-color 0.2s var(--ease-out),
 			color 0.2s var(--ease-out);
 	}
 
@@ -2071,7 +2073,6 @@
 
 	@media (hover: hover) {
 		.voice-stop:hover + .side-row .voice-veil {
-			background-color: rgb(var(--bg) / 0.78);
 			color: var(--accent-strong);
 		}
 
