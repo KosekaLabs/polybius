@@ -105,7 +105,7 @@ pub struct Drafts {
     /// The last revision given (they only grow, and start from the clock, so none is given twice across restarts).
     last_revision: u64,
     /// The revision each draft ended at (sent, or emptied): a page that missed the end cannot bring it back.
-    ended_at: HashMap<Key, u64>,
+    ended_at: HashMap<Key, (u64, Option<String>)>,
 }
 
 fn shown(key: Key, kept: &Kept) -> Draft {
@@ -142,17 +142,24 @@ impl Drafts {
     }
 
     /// Whether a change from `page`, made on the revision `base` (none: the page knew of no draft there), is stale: the
-    /// draft was changed since by another page, or ended. A change from no page (an agent's, an older client's) never
-    /// is, nor one on a draft read back after a restart, until its first change (no page made it: what was typed while
-    /// the server was away goes).
+    /// draft was changed since by another page, or ended by one. A change from no page (an agent's, an older client's)
+    /// never is. On a draft read back after a restart (no page made it), a page that knew of none, or of it or later,
+    /// goes on (what was typed while the server was away goes), and one that held an older draft is stale.
     fn stale(&self, key: Key, base: Option<u64>, page: Option<&str>) -> bool {
         let Some(page) = page else { return false };
         match (self.kept.get(&key), base) {
-            (Some(kept), _) if kept.page.is_none() || kept.page.as_deref() == Some(page) => false,
+            (Some(kept), _) if kept.page.as_deref() == Some(page) => false,
+            // (A draft read back after a restart, or last changed from no page: a page that knew it, or a later one,
+            // goes on from it; one that held an older one is stale. Read back, its revision is when it was last saved.)
+            (Some(kept), Some(base)) if kept.page.is_none() => base < kept.revision,
+            (Some(kept), None) if kept.page.is_none() => false,
             (Some(kept), Some(base)) => kept.revision != base,
             // (It knew of none, and another page wrote one since.)
             (Some(_), None) => true,
-            (None, Some(base)) => self.ended_at.get(&key).is_some_and(|ended| *ended > base),
+            // (Ended since by another page; the page that emptied it goes on from nothing.)
+            (None, Some(base)) => {
+                self.ended_at.get(&key).is_some_and(|(ended, by)| *ended > base && by.as_deref() != Some(page))
+            }
             (None, None) => false,
         }
     }
@@ -261,7 +268,11 @@ impl Drafts {
             page: update.page.clone(),
         };
         if next.is_empty() {
-            return Outcome { told: self.end(key, None), typing, began: false, stale: None };
+            let told = self.end(key, None);
+            if let Some(ended) = self.ended_at.get_mut(&key) {
+                ended.1.clone_from(&update.page);
+            }
+            return Outcome { told, typing, began: false, stale: None };
         }
         // (An emptied draft is gone: there is none before only when the box was empty.)
         let began = before.is_none();
@@ -298,7 +309,7 @@ impl Drafts {
     pub fn end(&mut self, key: Key, posted: Option<Id>) -> Told {
         let Some(kept) = self.kept.remove(&key) else { return Vec::new() };
         let revision = self.next_revision();
-        self.ended_at.insert(key, revision);
+        self.ended_at.insert(key, (revision, None));
         self.unwritten.insert(key);
         self.telling(key.0, &kept.audience, ended(key, posted)).into_iter().collect()
     }
@@ -406,7 +417,10 @@ impl Drafts {
         self.private.extend(private);
         for (key, body, attachments, started_at, updated_at, members) in drafts {
             let audience: Arc<[Id]> = members.into_iter().filter(|m| *m != key.0).collect();
-            let revision = self.next_revision();
+            // (Its revision is when it was last saved, as its pages' were made then: an older page's is stale.)
+            #[allow(clippy::cast_sign_loss)]
+            let revision = (updated_at.max(0) as u64).saturating_mul(1000);
+            self.last_revision = self.last_revision.max(revision);
             let kept = Kept {
                 body,
                 attachments,
@@ -820,12 +834,38 @@ mod tests {
         assert_eq!(drafts.draft(key).unwrap().body, "Another");
         // A page that names no page (an agent, an older client) is never refused.
         assert!(drafts.update(ADA, 4, update("Plain"), Vec::new(), &members(), 8_000).stale.is_none());
-        // Read back after a restart, a draft takes its first change from any page: what was typed meanwhile goes.
+        // Read back after a restart (last saved at 1 ms, so its revisions then were from 1 000 on), a draft takes the
+        // change of a page that knew it: what was typed meanwhile goes. A page that held an older one is refused.
         let mut restarted = self::drafts();
         restarted.restore(vec![(key, "Kept".into(), Vec::new(), 1, 1, members())], Vec::new());
-        let outcome = restarted.update(ADA, 5, from("phone", Some(1), "Kept, and typed while it was away"), Vec::new(), &members(), 9_000);
+        let outcome = restarted.update(ADA, 6, from("tab", Some(999), "Ke"), Vec::new(), &members(), 9_000);
+        assert_eq!(outcome.stale.flatten().map(|d| d.body), Some("Kept".to_owned()));
+        let outcome = restarted.update(ADA, 5, from("phone", Some(1_000), "Kept, and typed while it was away"), Vec::new(), &members(), 9_000);
         assert!(outcome.stale.is_none());
         assert_eq!(restarted.draft(key).unwrap().body, "Kept, and typed while it was away");
+    }
+
+    #[test]
+    fn a_page_that_emptied_its_draft_goes_on_from_its_old_revision() {
+        // (Its own end is not echoed back to it: a late word of the revision it had may still come.)
+        let mut drafts = drafts();
+        let key = (ADA, HERE, None);
+        let from = |page: &str, base: Option<u64>, body: &str| DraftUpdate {
+            base,
+            page: Some(page.to_owned()),
+            ..update(body)
+        };
+        drafts.update(ADA, 1, from("phone", None, "hello"), Vec::new(), &members(), 1_000);
+        let had = drafts.draft(key).unwrap().revision;
+        drafts.update(ADA, 1, from("phone", None, ""), Vec::new(), &members(), 2_000);
+        assert!(drafts.draft(key).is_none());
+        let outcome = drafts.update(ADA, 1, from("phone", Some(had), "b"), Vec::new(), &members(), 3_000);
+        assert!(outcome.stale.is_none());
+        assert_eq!(drafts.draft(key).unwrap().body, "b");
+        // Another page that held it then is refused.
+        drafts.update(ADA, 1, from("phone", Some(drafts.draft(key).unwrap().revision), ""), Vec::new(), &members(), 4_000);
+        let outcome = drafts.update(ADA, 2, from("desk", Some(had), "hello!"), Vec::new(), &members(), 5_000);
+        assert_eq!(outcome.stale, Some(None));
     }
 
     #[test]

@@ -1072,7 +1072,13 @@ impl Store {
                     self.conversation.messages.update(|shown| *shown = latest_with_newer(messages, shown));
                 }
                 Ok(_) => {}
-                Err(e) => self.fail(e),
+                Err(e) => {
+                    // (What shows is still from further back: what follows it can be loaded again.)
+                    if self.current.get_untracked() == Some(id) {
+                        self.conversation.more_after.set(true);
+                    }
+                    self.fail(e)
+                }
             }
         });
     }
