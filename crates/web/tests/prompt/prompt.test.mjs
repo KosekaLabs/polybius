@@ -187,6 +187,18 @@ test("one word at a time", () => {
 	assert.equal(P.wordAfter(t, t.indexOf("world"), false), t.indexOf("next"))
 })
 
+test("the word a double tap selects in a transcript: that word only, never what follows it", () => {
+	const t = "Bonjour, c'est l'été ici."
+	const word = (at) => t.slice(...P.wordAround(t, at))
+	assert.equal(word(0), "Bonjour")
+	assert.equal(word(3), "Bonjour")
+	assert.equal(word(7), "Bonjour")
+	assert.equal(word(t.indexOf("ici") + 1), "ici")
+	assert.equal(word(t.indexOf("été") + 1).endsWith("été"), true)
+	assert.deepEqual([...P.wordAround("a  b", 2)], [2, 2])
+	assert.deepEqual([...P.wordAround("", 0)], [0, 0])
+})
+
 test("lines of the text", () => {
 	const t = "\nab\n\ncd"
 	assert.equal(P.lineStartOf(t, 0), 0)

@@ -17,6 +17,7 @@ const NAMES = [
 	"previousStop",
 	"wordBefore",
 	"wordAfter",
+	"wordAround",
 	"lineStartOf",
 	"lineEndOf",
 	"normalise",

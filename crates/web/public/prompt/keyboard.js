@@ -2115,6 +2115,12 @@ function onFieldFocus(event) {
 		makeRoom(null)
 		return
 	}
+	// (A field over the message box, a voice message's transcript in its menu, rises onto the keyboard with the box:
+	// no room under it, which left a keyboard's height of nothing under the transcript, and nothing to scroll.)
+	if (field.closest?.(".pbx")) {
+		makeRoom(null)
+		return
+	}
 	makeRoom(field)
 	setTimeout(() => {
 		if (shown?.editor === field && typeof field.scrollIntoView === "function") field.scrollIntoView({block: "nearest", behavior: "smooth"})

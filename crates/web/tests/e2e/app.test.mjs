@@ -1511,6 +1511,27 @@ async function steps(page) {
 			})()`,
 			"Polybius's keyboard on the transcript"
 		)
+		// (Its scroller took a keyboard's height of room under it, a large empty space: the box rises on its own.)
+		assert.equal(await page.eval(`document.querySelector(".pbx-preview .voice-said-scroll").hasAttribute("data-keyboard-room")`), false, "no keyboard's room under the transcript")
+		// Two quick taps on its first word select that word, and only it (an iPhone selected all that followed).
+		const first = await page.eval(`(() => {
+			const field = document.querySelector(${JSON.stringify(said)})
+			const node = field.firstChild
+			const word = node.data.match(/[\\p{L}\\p{N}]+/u)
+			const range = document.createRange()
+			range.setStart(node, word.index)
+			range.setEnd(node, word.index + word[0].length)
+			const box = range.getBoundingClientRect()
+			return {x: box.left + box.width / 2, y: box.top + box.height / 2, word: word[0]}
+		})()`)
+		for (let i = 0; i < 2; i++) {
+			await page.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: first.x, y: first.y}]})
+			await sleep(40)
+			await page.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
+			await sleep(80)
+		}
+		await page.until(`getSelection().toString() === ${JSON.stringify(first.word)}`, `the word "${first.word}" alone selected`)
+		await page.eval(`getSelection().collapseToEnd()`)
 		const before = await page.eval(`${text}.length`)
 		await page.tap('.pkb-key[aria-label="x"], .pkb-key[aria-label="X"]')
 		await page.until(`${text}.length === ${before + 1} && /x/i.test(${text})`, "the key typed into the transcript")

@@ -98,6 +98,8 @@ const PREVIEW_GAP = 5
 const HOVER_DELAY = 300
 // How far a finger may move on a chip for its lift to still be a tap (pixels).
 const TAP_SLOP = 10
+// How soon a second tap follows the first to make a double tap (milliseconds).
+const DOUBLE_TAP = 350
 
 // Plain-text editing, where the browser has it: no formatting can get in, whatever is pasted or dropped.
 const PLAIN_ONLY = (() => {
@@ -1355,6 +1357,31 @@ function pointIn(editor, state, offset) {
 const APPLE = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform || "")
 const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, {granularity: "grapheme"}) : null
 
+const words = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, {granularity: "word"}) : null
+
+// The word of `text` at `offset` (the one it is in, else the one it touches), as [start, end): empty where there is
+// none (spaces, punctuation).
+function wordAround(text, offset) {
+	const at = Math.max(0, Math.min(offset, text.length))
+	if (words) {
+		let touching = null
+		for (const {segment, index, isWordLike} of words.segment(text)) {
+			if (!isWordLike) continue
+			const end = index + segment.length
+			if (index <= at && at < end) return [index, end]
+			if (end === at) touching = [index, end]
+			if (index > at) break
+		}
+		return touching ?? [at, at]
+	}
+	const letter = /[\p{L}\p{N}\p{M}_'’-]/u
+	let start = at
+	let end = at
+	while (start > 0 && letter.test(text[start - 1])) start--
+	while (end < text.length && letter.test(text[end])) end++
+	return [start, end]
+}
+
 // The offset one character after `offset` (a letter with its accents, an emoji, a chip).
 function nextStop(text, offset) {
 	if (offset >= text.length) return text.length
@@ -2385,6 +2412,30 @@ function mount(host, options) {
 		const corrected = copyFile(file)
 		corrected.transcript = now
 		notify("onCorrect", corrected)
+	}
+
+	// Selects the word of `said` (a transcript being corrected) under the point (x, y) of the screen, and only it, its
+	// field focused: whether there was a word there.
+	function selectWordAt(said, x, y) {
+		let node = null
+		let at = 0
+		if (document.caretPositionFromPoint) {
+			const position = document.caretPositionFromPoint(x, y)
+			if (position) [node, at] = [position.offsetNode, position.offset]
+		} else if (document.caretRangeFromPoint) {
+			const range = document.caretRangeFromPoint(x, y)
+			if (range) [node, at] = [range.startContainer, range.startOffset]
+		}
+		if (!node || node.nodeType !== 3 || !said.contains(node)) return false
+		const [from, to] = wordAround(node.data, at)
+		if (from === to) return false
+		if (document.activeElement !== said) said.focus({preventScroll: true})
+		try {
+			getSelection()?.setBaseAndExtent(node, from, node, to)
+		} catch {
+			return false
+		}
+		return true
 	}
 
 	// The text of a transcript being corrected, its new lines kept, however the browser made them.
@@ -3987,6 +4038,33 @@ function mount(host, options) {
 		const said = transcriptIn(event)
 		if (said) keepTranscript(said)
 	})
+	// Two quick taps on a word of a transcript being corrected select that word, and only it: an iPhone's own double
+	// tap there selected everything from the word to the transcript's end. The second tap's lift is the box's, never
+	// the browser's (no zoom, no selection of its own).
+	let saidTap = null
+	listen(
+		preview,
+		"touchend",
+		(event) => {
+			const said = transcriptIn(event)
+			const point = event.changedTouches?.[0]
+			if (!said || !point || event.touches.length) {
+				saidTap = null
+				return
+			}
+			const now = Date.now()
+			const again =
+				saidTap && saidTap.said === said && now - saidTap.at <= DOUBLE_TAP && Math.hypot(point.clientX - saidTap.x, point.clientY - saidTap.y) <= TAP_SLOP * 3
+			if (!again) {
+				saidTap = {said, at: now, x: point.clientX, y: point.clientY}
+				return
+			}
+			saidTap = null
+			if (!selectWordAt(said, point.clientX, point.clientY)) return
+			if (event.cancelable !== false) event.preventDefault()
+		},
+		{passive: false}
+	)
 
 	listen(mentions, "click", (event) => {
 		const index = partyIndex(event)
