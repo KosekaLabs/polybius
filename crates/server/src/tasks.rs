@@ -225,6 +225,51 @@ pub async fn lists_for(db: &Db, user: &User) -> ApiResult<Vec<List>> {
     Ok(lists)
 }
 
+/// What the agent `me` is told of the tasks as each request begins, working for `asker`: to put the request in a list
+/// first, the tasks it has taken up (under way or waiting) in the lists `asker` sees, and how many are open in each.
+pub async fn told(state: &AppState, me: &User, asker: &User) -> String {
+    const SHOWN: usize = 10;
+    let mut told = "Tasks (your manual, Tasks, binding): put this request into its list with `task` (`add`) before you \
+                    start on it, unless it is there already; work the list in its order, and `tasks` shows it."
+        .to_owned();
+    let Ok(lists) = lists_for(&state.db, asker).await else { return told };
+    let mut mine = Vec::new();
+    let mut counts = Vec::new();
+    for list in &lists {
+        let Ok(open) = open(&state.db, list).await else { continue };
+        if !open.is_empty() {
+            counts.push(format!("{} {}", list.name(), open.len()));
+        }
+        for task in open.into_iter().filter(|t| t.agent_id == Some(me.id) && t.state != TaskState::Open) {
+            let waiting = if task.state == TaskState::Waiting && !task.waiting_on.is_empty() {
+                format!(", on {}", task.waiting_on)
+            } else {
+                String::new()
+            };
+            mine.push(format!(
+                "task {} in {} (rank {}, {}{waiting}): {}",
+                task.id,
+                list.name(),
+                task.rank,
+                task.state.as_str(),
+                task.title
+            ));
+        }
+    }
+    if !mine.is_empty() {
+        let more = mine.len().saturating_sub(SHOWN);
+        mine.truncate(SHOWN);
+        told += &format!(" Yours taken up: {}.", mine.join("; "));
+        if more > 0 {
+            told += &format!(" ({more} more: `tasks`.)");
+        }
+    }
+    if !counts.is_empty() {
+        told += &format!(" Open, in the lists {} sees: {}.", asker.display_name, counts.join(", "));
+    }
+    told
+}
+
 /// Who did something, as the log says it: a person, or an agent for one.
 pub fn who(person: &User, agent: Option<&User>) -> String {
     match agent {
