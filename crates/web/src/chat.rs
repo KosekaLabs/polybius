@@ -381,7 +381,7 @@ pub fn Sidebar() -> View {
                     on:contextmenu=move |e: web_sys::MouseEvent| if crate::chat::held_press() { e.prevent_default() },
                 ) {
                     span(class="relative inline-flex flex-none") {
-                        (avatar(store, me, "h-9 w-9 text-xs"))
+                        (avatar(store, me, "h-9 w-9"))
                         (crate::player::stop_veil(move || notes.get()))
                     }
                     span(class="min-w-0 flex-1 leading-tight") {
@@ -795,12 +795,12 @@ fn message_view(
     } else if with_header && let Some(via) = via {
         view! {
             span(class="via-face relative inline-flex flex-none") {
-                (avatar(store, author, "h-9 w-9 text-xs"))
-                span(class="via-badge", aria-hidden="true") { (avatar(store, via.agent_id, "h-[18px] w-[18px] text-[8px]")) }
+                (avatar(store, author, "h-9 w-9"))
+                span(class="via-badge", aria-hidden="true") { (avatar(store, via.agent_id, "h-[18px] w-[18px]")) }
             }
         }
     } else if with_header {
-        avatar(store, author, "h-9 w-9 text-xs")
+        avatar(store, author, "h-9 w-9")
     } else {
         view! { span(class="block w-9 pt-1/3 text-center text-[10px] tabular-nums text-faint") { (time::clock(at)) } }
     };
@@ -1504,7 +1504,7 @@ fn conversation_header(store: Store) -> View {
                                     .map(|(index, user)| {
                                         let user = *user;
                                         let style = if index == 0 { "" } else { "margin-right: -0.875rem" };
-                                        view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
+                                        view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7")) } }
                                     })
                                     .collect();
                                 view! {

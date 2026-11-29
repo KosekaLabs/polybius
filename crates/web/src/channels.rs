@@ -387,7 +387,7 @@ fn place_in_list(store: Store, id: Id) -> View {
 }
 
 /// Shows a channel's details and settings in the stage, as a direct conversation shows its profile: the channel opens
-/// (if another was), on its details, whose button in its header brings the conversation back.
+/// (if another was), on its details; the Chat segment of its header's toggle brings the conversation back.
 pub fn open_details(store: Store, id: Id) {
     if store.current.get_untracked() != Some(id) || store.screen.get_untracked() != crate::store::Screen::Chat {
         store.open(id);

@@ -2519,9 +2519,6 @@
 		overflow: hidden;
 		border-radius: 9999px;
 		color: var(--avatar-text);
-		font-weight: 600;
-		line-height: 1;
-		text-shadow: var(--avatar-shade);
 		user-select: none;
 	}
 

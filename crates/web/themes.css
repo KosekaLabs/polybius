@@ -129,9 +129,8 @@
 	   (prompt.css reads it). */
 	--prompt-line: calc(1.5em + 12px);
 
-	/* Initials on a gradient. */
+	/* A glyph on a gradient (a person without a picture). */
 	--avatar-text: #fff;
-	--avatar-shade: 0 1px 2px rgb(0 0 0 / 0.3);
 
 	/* Motion: three durations for everything that changes (a colour on hover, a tip or a pressed control: fast; a menu,
 	   a switch's pill or a view: mid; a pane or a dialog: slow), and their curves. */

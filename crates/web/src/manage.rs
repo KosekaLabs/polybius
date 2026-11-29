@@ -294,7 +294,7 @@ pub fn parties_card(store: Store) -> View {
                     title=tr("Its profile and settings"),
                     on:click=move |_| open_settings(store, id),
                 ) {
-                    (avatar(store, id, "h-9 w-9 text-xs"))
+                    (avatar(store, id, "h-9 w-9"))
                     span(class="min-w-0 flex-1 text-left leading-tight") {
                         span(class="flex min-w-0 items-center gap-1/2") {
                             span(class="truncate font-medium") { (who.with(|(name, _)| name.clone())) }
@@ -664,7 +664,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         crate::context_window::idle_stepper(store, id),
     );
     let picture = crate::ui::picture_editor(
-        avatar(store, id, "h-24 w-24 text-3xl"),
+        avatar(store, id, "h-24 w-24"),
         move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Add a picture").to_string() },
         move || has_picture.get(),
         move || uploading.get(),
@@ -795,7 +795,7 @@ pub fn agents_server_card(store: Store) -> View {
         view! {
             li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
                 span(class="flex min-w-0 items-center gap-1") {
-                    (avatar(store, id, "h-8 w-8 text-[11px]"))
+                    (avatar(store, id, "h-8 w-8"))
                     span(class="min-w-0 leading-tight") {
                         span(class="block truncate font-medium") { (name) }
                         span(class="block truncate text-xs text-faint") { (handle) }
@@ -1038,7 +1038,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
     view! {
         div(class="space-y-1") {
             div(class="flex items-center gap-1") {
-                (avatar(store, id, "h-10 w-10 text-sm"))
+                (avatar(store, id, "h-10 w-10"))
                 span(class="min-w-0 flex-1 leading-tight") {
                     span(class="flex min-w-0 items-center gap-1/2") {
                         span(class="truncate font-medium") { (who.with(|(name, _)| name.clone())) }
@@ -1110,7 +1110,7 @@ pub fn admins_card(store: Store) -> View {
         view! {
             li(class="setting-row py-1/2") {
                 span(class="flex min-w-0 items-center gap-1") {
-                    (avatar(store, id, "h-8 w-8 text-[11px]"))
+                    (avatar(store, id, "h-8 w-8"))
                     span(class="min-w-0 leading-tight") {
                         span(class="block truncate font-medium") { (name_shown) }
                         span(class="block truncate text-xs text-faint") { (handle) }

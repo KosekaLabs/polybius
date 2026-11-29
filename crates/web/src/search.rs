@@ -315,7 +315,7 @@ pub fn SearchView() -> View {
                         .unwrap_or_default();
                     let place = place_of(m.channel_id);
                     let when = format!("{} {}", crate::time::day(m.created_at), crate::time::clock(m.created_at));
-                    let picture = avatar(store, m.author_id, "h-8 w-8 text-xs");
+                    let picture = avatar(store, m.author_id, "h-8 w-8");
                     let opened = m.clone();
                     view! {
                         button(r#type="button", class="search-row", on:click=move |_| open_message(store, &opened)) {
@@ -410,7 +410,7 @@ pub fn SearchView() -> View {
                 let id = u.id;
                 let name = marked(&u.display_name, &words);
                 let handle = marked(&format!("@{}", u.username), &words);
-                let picture = avatar(store, id, "h-8 w-8 text-xs");
+                let picture = avatar(store, id, "h-8 w-8");
                 view! {
                     button(r#type="button", class="search-row", on:click=move |_| crate::parties::open_direct(store, id)) {
                         span(class="flex-none") { (picture) }
