@@ -2997,7 +2997,12 @@ pub(crate) mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["text"], "Hello.");
         assert_eq!(messages[1]["text"], format!("Look at [attached: plan.png, at {}] please.", shown.display()));
-        assert_eq!(messages[1]["attachments"], json!([format!("plan.png, at {}", shown.display()), "voice message: Call me."]));
+        // (A voice message comes with its sound, beside its transcript.)
+        let sound = shown.with_file_name("voice.webm");
+        assert_eq!(
+            messages[1]["attachments"],
+            json!([format!("plan.png, at {}", shown.display()), format!("voice message: Call me. (its sound at {})", sound.display())])
+        );
         assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "png");
         // Its mark moved there (its read receipt): nothing is new any more.
         let read_up_to = |state: AppState| async move {
