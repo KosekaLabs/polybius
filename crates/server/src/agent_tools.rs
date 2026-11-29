@@ -56,6 +56,7 @@ use crate::{AppState, db::now, jobs::Place};
 
 mod browsing;
 mod clock;
+mod numbers;
 mod drafting;
 mod history;
 mod lookups;
@@ -878,6 +879,7 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
         return Err("A message cannot be empty.".into());
     }
     clock::refused(text, "posted")?;
+    numbers::refused(text, "posted")?;
     let to = arguments["to"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
     let place = target(state, to).await?;
@@ -1471,9 +1473,10 @@ fn placed(attachment: &polybius_protocol::Attachment, inbox: Option<&crate::inbo
     }
     let seconds = attachment.duration_ms.unwrap_or(0).max(0).div_euclid(1000);
     let length = format!("{}:{:02}", seconds / 60, seconds % 60);
+    let sound = crate::inbox::sound(inbox, attachment).map(|at| format!(", its sound at {at}")).unwrap_or_default();
     match attachment.transcript.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(said) => format!("[voice {length}: \"{said}\"]"),
-        None => format!("[voice {length}, no transcript yet]"),
+        Some(said) => format!("[voice {length}: \"{said}\"{sound}]"),
+        None => format!("[voice {length}, no transcript yet{sound}]"),
     }
 }
 
@@ -1487,8 +1490,14 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
         .attachments
         .iter()
         .map(|a| match (&a.kind, &a.transcript) {
-            (AttachmentKind::Voice, Some(t)) if !t.is_empty() => format!("voice message: {t}"),
-            (AttachmentKind::Voice, _) => "voice message, no transcript".to_owned(),
+            (AttachmentKind::Voice, Some(t)) if !t.is_empty() => match crate::inbox::sound(inbox, a) {
+                Some(at) => format!("voice message: {t} (its sound at {at})"),
+                None => format!("voice message: {t}"),
+            },
+            (AttachmentKind::Voice, _) => match crate::inbox::sound(inbox, a) {
+                Some(at) => format!("voice message, no transcript (its sound at {at})"),
+                None => "voice message, no transcript".to_owned(),
+            },
             _ => crate::inbox::given(inbox, a),
         })
         .collect();

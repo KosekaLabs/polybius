@@ -95,7 +95,8 @@ fn places_in(messages: &[Message]) -> HashMap<Id, Option<PathBuf>> {
     let mut total = 0;
     for message in messages.iter().rev() {
         let mut names = HashSet::new();
-        for attachment in message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice) {
+        // (A voice message's sound too: its transcript is told, its recording given, to listen to or hear again.)
+        for attachment in &message.attachments {
             // (Two files of one message with the same name each keep their own.)
             let mut name = safe_name(attachment);
             while !names.insert(name.clone()) {
@@ -126,6 +127,12 @@ pub fn given(inbox: Option<&Inbox>, attachment: &Attachment) -> String {
         Some(None) => format!("{}, too large to be given to you", attachment.name),
         None => attachment.name.clone(),
     }
+}
+
+/// Where the agent finds a voice message's recording in its inbox, if it was given (none: too large, or no inbox).
+pub fn sound(inbox: Option<&Inbox>, attachment: &Attachment) -> Option<String> {
+    let path = inbox?.places.get(&attachment.id)?.as_ref()?;
+    Some(inbox?.shown.join(path).display().to_string())
 }
 
 /// Copies a stored file into the inbox, as a new file (never through anything already there), up to the largest size.
@@ -262,7 +269,7 @@ mod tests {
         inbox.replan(&messages);
         assert_eq!(inbox.places[&12].as_deref(), Some(FsPath::new("3/a.png")));
         assert_eq!(inbox.places[&13].as_deref(), Some(FsPath::new("3/13-a.png")));
-        assert!(!inbox.places.contains_key(&14));
+        assert!(inbox.places[&14].is_some(), "a voice message's recording is given too");
         assert_eq!(inbox.places[&11], None);
         // The oldest file no longer fits once the newer ones are in.
         assert_eq!(inbox.places[&10], None);
