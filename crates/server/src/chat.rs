@@ -980,13 +980,92 @@ pub async fn post_message(
 ) -> ApiResult<(StatusCode, Json<Message>)> {
     // The device it is sent from, as the page names it.
     let key = headers.get(polybius_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+    // Its sending key, if the page gave one: the same message sent again is not posted twice.
+    let send_key = headers.get(polybius_protocol::SEND_KEY_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    if let Some(send_key) = &send_key
+        && !valid_send_key(send_key)
+    {
+        return Err(ApiError::BadRequest("This message's sending key is not one.".into()));
+    }
     to_completion(async move {
         let sent_from = crate::devices::sent_from(&state.accounts, me.id, &key).await;
-        let (message, channel) = post_as_from(&state, id, &me, form, sent_from).await?;
+        let Sent { message, channel, again } = post_keyed(&state, id, &me, form, sent_from, send_key).await?;
+        // (Sent already: the message it was, as it is now, told to no one again.)
+        if again {
+            return Ok((StatusCode::OK, Json(message)));
+        }
         crate::agents::consider(&state, &channel, &message, &me);
         Ok((StatusCode::CREATED, Json(message)))
     })
     .await
+}
+
+/// Held while a message with a sending key is checked, posted and its key kept.
+static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Whether a sending key is one (`SEND_KEY_HEADER`).
+fn valid_send_key(key: &str) -> bool {
+    (1..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The message `author` sent with the sending key `key`, if any.
+async fn sent_with(db: &Db, author: Id, key: &str) -> ApiResult<Option<Message>> {
+    let id: Option<Id> = {
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT id FROM messages WHERE author_id = ?1 AND send_key = ?2", (author, key)).await?;
+        match rows.next().await? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        }
+    };
+    match id {
+        Some(id) => message_by_id(db, id).await,
+        None => Ok(None),
+    }
+}
+
+/// A message posted with a sending key, or found already sent with it (`again`).
+struct Sent {
+    message: Message,
+    channel: Channel,
+    again: bool,
+}
+
+/// As `post_as_from`, keeping its sending key with it, so that it is never posted twice (`SEND_KEY_HEADER`): sent
+/// again with the same key, the message it was (as it is now) comes back, posted and told to no one again.
+async fn post_keyed(
+    state: &AppState,
+    id: Id,
+    me: &User,
+    form: NewMessage,
+    sent_from: Option<SentFrom>,
+    send_key: Option<String>,
+) -> ApiResult<Sent> {
+    // (One message with a sending key at a time, from its check to its key kept: the same one sent twice at once is
+    // posted once.)
+    let _keyed = match &send_key {
+        Some(_) => Some(SENDING.lock().await),
+        None => None,
+    };
+    if let Some(key) = &send_key
+        && let Some(message) = sent_with(&state.db, me.id, key).await?
+    {
+        let channel = accessible_channel(&state.db, message.channel_id, me).await?;
+        return Ok(Sent { message, channel, again: true });
+    }
+    let (message, channel) = post_as_from(state, id, me, form, sent_from).await?;
+    if let Some(key) = send_key {
+        let kept = state
+            .db
+            .conn()
+            .await
+            .execute("UPDATE messages SET send_key = ?1 WHERE id = ?2", (key.as_str(), message.id))
+            .await;
+        if let Err(e) = kept {
+            tracing::error!("Could not keep message {}'s sending key: {e}", message.id);
+        }
+    }
+    Ok(Sent { message, channel, again: false })
 }
 
 /// Posts a message as `me` (a person, or an agent) in the conversation `id`, and tells everyone concerned.
@@ -1981,6 +2060,31 @@ mod tests {
         // With words left, its last file may go.
         let edited = edit(ada, "# Groceries".into(), Vec::new(), vec![3]).await.unwrap().0;
         assert_eq!((edited.body.as_str(), edited.attachments.len()), ("# Groceries", 0));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_again_with_its_key_is_posted_once() {
+        let (state, data, users) = crate::deploy::tests::people("send-key").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let form = |body: &str| NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let first = post_keyed(&state, channel.id, ada, form("Lunch?"), None, Some("k-1".into())).await.unwrap();
+        assert!(!first.again);
+        // Its answer lost, the page sends it again: the same message comes back, not a second one.
+        let again = post_keyed(&state, channel.id, ada, form("Lunch?"), None, Some("k-1".into())).await.unwrap();
+        assert!(again.again);
+        assert_eq!(again.message.id, first.message.id);
+        // Another key, or another author with the same key, is another message.
+        let other = post_keyed(&state, channel.id, ada, form("Lunch?"), None, Some("k-2".into())).await.unwrap();
+        assert!(!other.again && other.message.id != first.message.id);
+        let bos = post_keyed(&state, channel.id, bo, form("Yes."), None, Some("k-1".into())).await.unwrap();
+        assert!(!bos.again && bos.message.id != first.message.id);
+        // Without a key, every send is a message.
+        let plain = post_keyed(&state, channel.id, ada, form("Lunch?"), None, None).await.unwrap();
+        assert!(!plain.again);
+        assert!(valid_send_key("a-Z_09") && !valid_send_key("") && !valid_send_key("a b") && !valid_send_key(&"x".repeat(65)));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

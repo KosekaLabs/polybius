@@ -17,6 +17,11 @@ pub struct ApiError {
 pub type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
+    /// Whether no answer came (the connection lost, or too slow): what was sent may have arrived.
+    pub fn unanswered(&self) -> bool {
+        self.status == 0
+    }
+
     fn offline() -> Self {
         Self { status: 0, message: tr("The server cannot be reached. Check the connection and try again.").into() }
     }
@@ -192,6 +197,17 @@ pub async fn post<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> Api
 pub async fn post_within<T: DeserializeOwned>(path: &str, body: &impl Serialize, ms: u32) -> ApiResult<T> {
     let controller = web_sys::AbortController::new().map_err(|_| ApiError::offline())?;
     let request = Request::post(&ws_path(path)).abort_signal(Some(&controller.signal()));
+    let _deadline = gloo_timers::callback::Timeout::new(ms, move || controller.abort());
+    send(request, Some(body)).await
+}
+
+/// As `post_within`, with a sending key (`SEND_KEY_HEADER`): sent again with the same key, the server posts nothing
+/// new and answers what it posted.
+pub async fn post_keyed_within<T: DeserializeOwned>(path: &str, body: &impl Serialize, ms: u32, key: &str) -> ApiResult<T> {
+    let controller = web_sys::AbortController::new().map_err(|_| ApiError::offline())?;
+    let request = Request::post(&ws_path(path))
+        .abort_signal(Some(&controller.signal()))
+        .header(polybius_protocol::SEND_KEY_HEADER, key);
     let _deadline = gloo_timers::callback::Timeout::new(ms, move || controller.abort());
     send(request, Some(body)).await
 }

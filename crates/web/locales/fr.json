@@ -2379,5 +2379,6 @@
 	"Copy the link": "Copier le lien",
 	"Link copied": "Lien copié",
 	"That message is gone, or in a conversation you are not in.": "Ce message n’existe plus, ou il est dans une conversation dont vous ne faites pas partie.",
-	"This message does not exist, or is not in a conversation of yours.": "Ce message n’existe pas, ou il n’est pas dans l’une de vos conversations."
+	"This message does not exist, or is not in a conversation of yours.": "Ce message n’existe pas, ou il n’est pas dans l’une de vos conversations.",
+	"This message's sending key is not one.": "La clé d’envoi de ce message n’en est pas une."
 }

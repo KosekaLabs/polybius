@@ -894,10 +894,40 @@ fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &J
 /// otherwise hold it for as long as the browser cares to.
 const POST_WAIT_MS: u32 = 30_000;
 
-/// Posts a message (text, attachments, or both) and shows it at once.
+/// How long a message whose answer was lost waits before it is sent again, once, with its sending key (milliseconds).
+const RESEND_AFTER_MS: u32 = 2_000;
+
+thread_local! {
+    /// The sending key of each message not known to have arrived, by what it is (its place, text and files): sent again
+    /// (by itself, or by its writer once it came back to the box), it keeps its key, and the server posts it once.
+    static SEND_KEYS: std::cell::RefCell<std::collections::HashMap<(DraftKey, String, Vec<Id>), String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A new sending key: unlikely ever to be another's.
+fn new_send_key() -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (now, random) = (js_sys::Date::now() as u64, (js_sys::Math::random() * 9_007_199_254_740_991.0) as u64);
+    format!("{now:x}-{random:x}")
+}
+
+/// Posts a message (text, attachments, or both) and shows it at once. With its sending key: an answer lost, it is
+/// sent again once; still lost, its key is kept for when it is sent again from the box.
 async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: String, attachments: Vec<Id>) -> api::ApiResult<()> {
+    let what = ((channel_id, thread_root), body.clone(), attachments.clone());
+    let key = SEND_KEYS.with_borrow_mut(|keys| keys.entry(what.clone()).or_insert_with(new_send_key).clone());
     let form = NewMessage { body, thread_root, attachments, anchor: None };
-    let message = api::post_within::<Message>(&format!("/api/channels/{channel_id}/messages"), &form, POST_WAIT_MS).await?;
+    let path = format!("/api/channels/{channel_id}/messages");
+    let mut sent = api::post_keyed_within::<Message>(&path, &form, POST_WAIT_MS, &key).await;
+    if sent.as_ref().is_err_and(api::ApiError::unanswered) {
+        gloo_timers::future::TimeoutFuture::new(RESEND_AFTER_MS).await;
+        sent = api::post_keyed_within::<Message>(&path, &form, POST_WAIT_MS, &key).await;
+    }
+    // (Answered, posted or refused: its key is done with.)
+    if !sent.as_ref().is_err_and(api::ApiError::unanswered) {
+        SEND_KEYS.with_borrow_mut(|keys| keys.remove(&what));
+    }
+    let message = sent?;
     // The live event brings it too; showing it now, in the pane of its place, covers a live connection that is down.
     for pane in store.showing(&message) {
         pane.messages.update(|list| {

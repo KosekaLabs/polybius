@@ -266,6 +266,11 @@ pub struct SentFrom {
 /// The header a page names its device in (its browser's id for it, see the server's `devices`), on every request.
 pub const DEVICE_HEADER: &str = "x-polybius-device";
 
+/// A message's sending key, made by the page that sends it (`POST /api/channels/{id}/messages`): sent again with the
+/// same key (its answer lost, say), the message is not posted twice; the server answers the one it posted. Up to 64
+/// letters, digits, `-` and `_`.
+pub const SEND_KEY_HEADER: &str = "x-polybius-send-key";
+
 /// A device a person is on, as their status tells it: its kind and its name (empty for a page that named none).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OnDevice {
