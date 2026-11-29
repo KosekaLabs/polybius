@@ -44,6 +44,9 @@ step "web build" bash -c 'cd crates/web && trunk build'
 # The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits.
 step "browser test" node crates/web/tests/e2e/app.test.mjs
 grep -hE "measured:" "$LOGS"/browser-test.log 2>/dev/null | sed 's/^/      /'
+# Speed against the live version: no more than 20 % slower (tools/speed-vs-live.sh).
+step "speed vs live" tools/speed-vs-live.sh
+grep -hE "measured:|^live:" "$LOGS"/speed-vs-live.log 2>/dev/null | sed 's/^/      /'
 
 RESULT=$([ ${#FAILED[@]} -eq 0 ] && echo passed || echo failed)
 [ -n "$DIRTY" ] && RESULT="$RESULT, uncommitted changes"

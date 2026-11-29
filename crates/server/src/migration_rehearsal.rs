@@ -141,6 +141,12 @@ pub async fn run(data: &Path, words: &[String]) -> mabe::Result<()> {
     let said = match copies {
         Some(folder) => check(&folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await,
         None => {
+            // (Run by hand from a binary that is not the installed one, the data folder may be `./data`, where there
+            // is nothing: say so, rather than fail on the copies' folder.)
+            if !data.join(crate::accounts::FILE).is_file() && !data.join("workspaces").is_dir() {
+                let shown = data.display();
+                mabe::bail!("The migration's rehearsal failed: there is no installation in {shown}: name its data folder with --data");
+            }
             remove_old(data);
             let mut outcome = Err(String::new());
             for attempt in 1..=2 {
@@ -193,6 +199,16 @@ mod tests {
         let accounts = data.join(crate::accounts::FILE);
         drop(Db::open_with(&accounts.to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await.unwrap());
         data
+    }
+
+    /// A folder that holds no installation is refused, saying which, and nothing is made in it.
+    #[tokio::test]
+    async fn a_folder_without_an_installation_is_refused_plainly() {
+        let empty = folder("empty");
+        let refused = run(&empty, &[]).await.unwrap_err().to_string();
+        assert!(refused.contains("there is no installation in") && refused.contains("--data"), "{refused}");
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// A copy of an older installation is migrated and read through, and the database it was copied from is left as
