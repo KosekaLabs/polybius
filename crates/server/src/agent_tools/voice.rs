@@ -1,10 +1,9 @@
-//! `transcribe`: speech written down by the server's model, for an agent, in a language it names if it does (`fr`),
-//! else in the one the model hears, saying which, and which model heard it.
+//! `transcribe`: speech written down by the server's model, for an agent, in the language spoken (the model finds it
+//! itself), saying which model heard it.
 //!
-//! - **A voice message's recordings**, heard again: one taken for another language than its own is translated or cut
-//!   short rather than written down ("for voice transcription." for eight seconds of French), and with this the agent
-//!   reads what was said, rather than ask its sender to say it again. What the message keeps is not changed: its sender
-//!   corrects their own transcript.
+//! - **A voice message's recordings**, heard again (one transcribed before by another model, or cut short), so that the
+//!   agent reads what was said rather than ask its sender to say it again. What the message keeps is not changed: its
+//!   sender corrects their own transcript.
 //! - **Any audio or video file** (MP3, M4A, MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's attachment, or a
 //!   file in the agent's own folders, an hour at most at a time (`from`, `to` for the rest), in parts of a few minutes,
 //!   so that voice messages are heard between two. Polybius keeps nothing of it: the text is the agent's, to write
@@ -28,11 +27,6 @@ const LARGEST: usize = 2 * 1024 * 1024 * 1024;
 /// `transcribe`: a message's voice recordings, or an audio or video file (a message's, or of the agent's own folders),
 /// transcribed by the server's model.
 pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
-    let language = match &arguments["language"] {
-        Value::Null => None,
-        Value::String(code) if !code.trim().is_empty() => Some(code.trim().to_ascii_lowercase()),
-        _ => return Err("`language` is a language's code, as Whisper names it (`en`, `fr`, `nl`…).".into()),
-    };
     let path = arguments["path"].as_str().map(str::trim).filter(|p| !p.is_empty());
     let file = arguments["file"].as_str().map(str::trim).filter(|f| !f.is_empty());
     let id = id_in(arguments, "message")?;
@@ -50,7 +44,7 @@ pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Va
         (Some(id), None) => {
             let (message, _, said) = lookups::message_for(state, caller, id).await?;
             match file {
-                None => voices(state, id, &message, &said, language.as_deref()).await,
+                None => voices(state, id, &message, &said).await,
                 Some(name) => {
                     let Some(attachment) = message.attachments.iter().find(|a| a.name == name) else {
                         let names: Vec<&str> = message.attachments.iter().map(|a| a.name.as_str()).collect();
@@ -62,7 +56,7 @@ pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Va
                     };
                     usable(state).await?;
                     let path = crate::files::file_path(&state.layout.files(), attachment.id);
-                    let mut answer = heard_in(state, &path, from, to, language.as_deref()).await?;
+                    let mut answer = heard_in(state, &path, from, to).await?;
                     answer["message"] = json!(id);
                     answer["in"] = json!(said);
                     answer["file"] = json!(attachment.name);
@@ -77,7 +71,7 @@ pub(super) async fn transcribe(state: &AppState, caller: &Caller, arguments: &Va
             let copy = tokio::task::spawn_blocking(move || copied(&folders, &owned))
                 .await
                 .map_err(|e| format!("The file could not be read ({e})."))??;
-            let heard = heard_in(state, copy.path(), from, to, language.as_deref()).await;
+            let heard = heard_in(state, copy.path(), from, to).await;
             drop(copy);
             let mut answer = heard?;
             answer["path"] = json!(given);
@@ -93,7 +87,6 @@ async fn voices(
     id: polybius_protocol::Id,
     message: &polybius_protocol::Message,
     said: &str,
-    language: Option<&str>,
 ) -> Result<Value, String> {
     let voices: Vec<_> = message.attachments.iter().filter(|a| a.kind == AttachmentKind::Voice).collect();
     if voices.is_empty() {
@@ -108,13 +101,12 @@ async fn voices(
     let mut heard = Vec::new();
     for voice in voices {
         let path = crate::files::file_path(&state.layout.files(), voice.id);
-        let again = crate::transcribe::transcript_in(state, &path, language).await?;
+        let again = crate::transcribe::transcript(state, &path).await?;
         heard.push(json!({
             "name": voice.name,
             "length": length(voice.duration_ms.map(|ms| ms as f64 / 1000.0)),
             "kept": voice.transcript.as_deref().unwrap_or_default(),
-            "heard": again.text,
-            "language": again.language,
+            "heard": again,
         }));
     }
     Ok(json!({
@@ -122,8 +114,8 @@ async fn voices(
         "in": said,
         "model": crate::transcribe::MODEL,
         "voice": heard,
-        "note": "`kept` is the transcript the message shows, `heard` this one, in `language`. The message is not \
-            changed: its sender corrects their own transcript.",
+        "note": "`kept` is the transcript the message shows, `heard` this one. The message is not changed: its sender \
+            corrects their own transcript.",
     }))
 }
 
@@ -142,7 +134,7 @@ async fn usable(state: &AppState) -> Result<(), String> {
 /// transcribed a part at a time: each part with where it starts, the file's length, and where to go on from if there is
 /// more.
 #[allow(clippy::cast_precision_loss)]
-async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>, language: Option<&str>) -> Result<Value, String> {
+async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> Result<Value, String> {
     let measured = path.to_owned();
     let total = tokio::task::spawn_blocking(move || crate::transcribe::measure(&measured))
         .await
@@ -154,14 +146,10 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>, lan
     }
     let end = to.unwrap_or(total).min(total).min(from + AT_ONCE);
     let mut parts = Vec::new();
-    let mut language_heard: Option<String> = None;
     let mut at = from;
     while at < end {
         let until = (at + PART).min(end);
-        let heard = crate::transcribe::transcript_of_part(state, path, at, Some(until), language).await?;
-        if language_heard.is_none() {
-            language_heard = heard.language.clone();
-        }
+        let heard = crate::transcribe::transcript_of_part(state, path, at, Some(until)).await?;
         let text = heard.text.trim();
         if !text.is_empty() {
             parts.push(json!({ "at": length(Some(at)), "text": text }));
@@ -173,7 +161,6 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>, lan
         "length": length(Some(total)),
         "from": length(Some(from)),
         "to": length(Some(end)),
-        "language": language.map(str::to_owned).or(language_heard),
         "parts": parts,
         "note": "Polybius keeps none of this: write it wherever the work needs it. A part where no speech was heard is \
             left out.",
@@ -276,7 +263,6 @@ mod tests {
         // Never where the agent may not look (a conversation between two others).
         assert!(again(json!({ "message": 3 })).await.is_err());
         assert!(again(json!({ "message": 1 })).await.unwrap_err().contains("holds no voice message"));
-        assert!(again(json!({ "message": 1, "language": 4 })).await.unwrap_err().contains("language's code"));
         state
             .db
             .conn()
@@ -290,7 +276,7 @@ mod tests {
             .unwrap();
         // With transcription off, it says so.
         crate::db::set_setting(&state.accounts, "transcription", Some("off")).await.unwrap();
-        let off = again(json!({ "message": 1, "language": "fr" })).await.unwrap_err();
+        let off = again(json!({ "message": 1 })).await.unwrap_err();
         assert!(off.contains("Transcription is off"), "{off}");
         let off = again(json!({ "message": 1, "file": "voice.webm" })).await.unwrap_err();
         assert!(off.contains("Transcription is off"), "{off}");

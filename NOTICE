@@ -60,8 +60,8 @@ This product includes the following third-party works, under their own licenses:
   Comic Shanns (Copyright (c) 2018 Shannon Miwa, 2023 Jesus Gonzalez, 2023
   Rodrigo Batista de Moraes, 2024 Fini Jastrow, 2024 Kyle Beechly), licensed
   under the MIT License.
-- Whisper (https://github.com/openai/whisper), Copyright (c) 2022 OpenAI,
-  licensed under the MIT License: its model weights are not in this product, but
-  the server downloads the size an admin chooses from its page on Hugging Face
-  (https://huggingface.co/openai) to transcribe voice messages. Its mel filters
-  are computed anew (crates/server/src/transcribe.rs), as librosa makes them.
+- Parakeet Redux (https://huggingface.co/moondream/parakeet-redux), by Moondream,
+  ternary weights of NVIDIA's Parakeet TDT 0.6B v3, licensed under CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/): its weights are not in this
+  product, but the server downloads them from that page to transcribe voice
+  messages, and runs them with its own code (crates/server/src/transcribe/).

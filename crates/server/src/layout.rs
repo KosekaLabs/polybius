@@ -334,7 +334,7 @@ impl Layout {
         name.into()
     }
 
-    /// Where the installation keeps the models it runs itself (the speech-to-text model's files, `whisper-base/`): in
+    /// Where the installation keeps the models it runs itself (the speech-to-text model's files, `parakeet-redux/`): in
     /// the program's folder.
     pub fn models(&self) -> PathBuf {
         self.home.join("models")

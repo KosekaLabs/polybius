@@ -548,8 +548,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          `session` how long your session has left and how many subagents run, `sessions` your other sessions under way \
          and their subagents (`tell` sends a message into one, waking it if idle), `unmerged` your work not on a main \
          branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
-         message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
-         looks cut short), `unpack` an archive's files (a ZIP or a TAR, a message's or yours) into your home, `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
+         message, and when, `transcribe` a voice message heard again (when its transcript looks wrong or cut \
+         short) or an audio or video file, `unpack` an archive's files (a ZIP or a TAR, a message's or yours) into your home, `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
          place), and `requests` your requests and what became of them (approved, denied or still \
          waiting).{terminal}\n\n\
          The workspace and each channel keep a log, which Polybius writes as things happen: one Markdown file a day \
@@ -2209,17 +2209,16 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "transcribe",
-            "description": "Speech written down by the server's model (the admins' choice, on its graphics card: \
-                nothing leaves the server), in the language you name (`fr`), else in the one it hears, saying which. \
-                Either a message's voice recordings heard again (`message` alone): one taken for another language is \
-                translated or cut short (a transcript far too short for its length), and this gives what was said; the \
-                message keeps its own transcript (its sender corrects theirs). Or any audio or video file (MP3, M4A, \
+            "description": "Speech written down by the server's model (Parakeet Redux, on its processor: nothing \
+                leaves the server), in the language spoken, which the model finds itself (some twenty-five European \
+                languages). Either a message's voice recordings heard again (`message` alone): one transcribed before \
+                by another model, or cut short, and this gives what was said; the message keeps its own transcript (its \
+                sender corrects theirs). Or any audio or video file (MP3, M4A, \
                 MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
                 shows it), or one in your own folders (`path`, as your container shows it). A file is heard an hour at \
                 most at a time, in parts each with where it starts (`from` and `to` for another stretch; the answer says \
                 where to go on from). Polybius keeps nothing of it: write the text wherever the work needs it, when the \
-                person you work for wants it kept. Only a message the person you work for can see too; a few seconds of \
-                the card per minute of sound.",
+                person you work for wants it kept. Only a message the person you work for can see too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2232,8 +2231,6 @@ fn workspace_listing() -> Value {
                         `m:ss` / `h:mm:ss` (`1:30`). Its start if not given." },
                     "to": { "type": ["number", "string"], "description": "Where to stop in a file, as `from`. Its end \
                         (an hour after `from` at most) if not given." },
-                    "language": { "type": "string", "description": "Its language, as Whisper names it (`en`, `fr`, \
-                        `nl`…), if you know it; else the model's guess." },
                 },
             },
         },

@@ -1,5 +1,5 @@
 //! How voice messages are transcribed, in the settings (the admins): one switch, and a line saying where it stands
-//! (downloading the model, loading it onto the graphics card, ready there and how much of it it holds, or why not).
+//! (downloading the model, loading it, ready and how much memory it holds, or why not).
 //! Saved at once; read again every two seconds while something is under way.
 
 use polybius_protocol::{Standing, Transcription};
@@ -20,31 +20,25 @@ fn standing(t: &Transcription) -> String {
         Standing::Command => {
             tr("A command of the server's transcribes voice messages (POLYBIUS_TRANSCRIBE).").to_owned()
         }
-        Standing::NotBuilt => {
-            tr("This server's Polybius was built without CUDA: it cannot run the model.").to_owned()
-        }
         Standing::Downloading { done, total } => {
             let percent = done.saturating_mul(100).checked_div(*total).unwrap_or(0).min(100);
             trf("Downloading the model… {percent} % of {size}.", &[("percent", &percent.to_string()), ("size", &size(*total))])
         }
-        Standing::NoCard => tr("No graphics card answered.").to_owned(),
-        Standing::Loading { card } => trf("Loading onto graphics card {card}…", &[("card", card)]),
-        Standing::Ready { card, held } => {
-            trf("Ready on graphics card {card}, holding {held} MiB of it.", &[("card", card), ("held", held)])
-        }
+        Standing::Loading => tr("Loading the model…").to_owned(),
+        Standing::Ready { held } => trf("Ready, holding {held} MiB of memory.", &[("held", held)]),
         Standing::Busy => trf(
-            "Waiting: while {path} is there, the model stays off the graphics card, and voice messages wait for it.",
+            "Waiting: while {path} is there, the model is not loaded, and voice messages wait for it.",
             &[("path", &t.busy_file)],
         ),
         Standing::Failed { problem } => {
-            trf("The graphics card failed ({problem}): tried again in a minute.", &[("problem", problem)])
+            trf("The model failed ({problem}): tried again in a minute.", &[("problem", problem)])
         }
     }
 }
 
 /// Whether the line may change by itself soon, and is read again.
 fn under_way(t: &Transcription) -> bool {
-    matches!(t.stands, Standing::Downloading { .. } | Standing::Loading { .. } | Standing::Failed { .. } | Standing::Busy)
+    matches!(t.stands, Standing::Downloading { .. } | Standing::Loading | Standing::Failed { .. } | Standing::Busy)
 }
 
 /// The card.
@@ -82,7 +76,7 @@ pub fn transcription_card(store: Store) -> View {
         spawn_local(async move {
             match api::put::<Transcription>("/api/transcription", &Transcription { on, ..Transcription::default() }).await {
                 Ok(_) if info.is_alive() => {
-                    // (The card follows in a moment.)
+                    // (The model follows in a moment.)
                     gloo_timers::future::TimeoutFuture::new(500).await;
                     read();
                 }
@@ -105,7 +99,7 @@ pub fn transcription_card(store: Store) -> View {
                         (tr("Voice messages get their transcript as they arrive. Agents transcribe audio and video files when asked, and Polybius keeps nothing of those: the text is theirs to write where it is needed."))
                     }
                     span(class="block text-xs text-faint") {
-                        (tr("Whisper large v3 turbo, on the server's graphics card: no recording leaves the server."))
+                        (tr("Parakeet Redux, on the server's processor: no recording leaves the server."))
                     }
                 }
                 (crate::ui::switch(move || info.with(|i| i.as_ref().is_some_and(|i| i.on)), set, tr("Transcribe speech")))
@@ -135,8 +129,8 @@ mod tests {
             standing(&t(Standing::Downloading { done: 809_000_000, total: 1_618_000_000 })),
             "Downloading the model… 50 % of 1.5 GB."
         );
-        assert_eq!(standing(&t(Standing::Ready { card: 0, held: 2400 })), "Ready on graphics card 0, holding 2400 MiB of it.");
+        assert_eq!(standing(&t(Standing::Ready { held: 900 })), "Ready, holding 900 MiB of memory.");
         assert!(standing(&t(Standing::Busy)).contains("/data/busy.marker"));
-        assert!(under_way(&t(Standing::Loading { card: 0 })) && !under_way(&t(Standing::Ready { card: 0, held: 1 })));
+        assert!(under_way(&t(Standing::Loading)) && !under_way(&t(Standing::Ready { held: 1 })));
     }
 }

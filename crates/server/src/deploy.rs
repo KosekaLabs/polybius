@@ -367,11 +367,6 @@ pub(crate) fn build_path() -> OsString {
         dirs.push(home.join(".cargo/bin"));
         dirs.push(home.join(".local/node/bin"));
     }
-    // (CUDA's compiler, where NVIDIA's packages put it, for the server built for the graphics card.)
-    let cuda = PathBuf::from("/usr/local/cuda/bin");
-    if cuda.is_dir() {
-        dirs.push(cuda);
-    }
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
@@ -769,49 +764,9 @@ async fn build(ready: &Ready, dir: &Path, args: &[&str], log: &Path) -> Result<(
     build_with(ready, dir, args, &[], log).await
 }
 
-/// The server, built to transcribe on the graphics card (`cuda`) when the server has CUDA's compiler and a card it
-/// can build for; else, or if that build fails, without.
+/// The server.
 async fn build_server(ready: &Ready, log: &Path) -> Result<(), String> {
-    const ARGS: [&str; 5] = ["cargo", "build", "--release", "-p", "polybius-server"];
-    if let Some(arch) = cuda_arch(&ready.path).await {
-        let args = [&ARGS[..], &["--features", "cuda"]].concat();
-        let cap = arch.to_string();
-        match build_with(ready, &ready.build, &args, &[("CUDA_COMPUTE_CAP", &cap)], log).await {
-            Ok(()) => return Ok(()),
-            Err(problem) => note(log, &format!("The build for the graphics card failed ({problem}): built without it.")),
-        }
-    }
-    build(ready, &ready.build, &ARGS, log).await
-}
-
-/// The architecture to build the card's kernels for (`89` for `sm_89`): `CUDA_COMPUTE_CAP` if set, else the card's own
-/// (`nvidia-smi`) if the CUDA compiler found on `path` (`nvcc`) knows it, else the newest it knows below it, whose code
-/// the card's driver compiles for the card as it loads it. None without a card or a compiler.
-async fn cuda_arch(path: &std::ffi::OsStr) -> Option<u32> {
-    let nvcc = std::env::split_paths(path).map(|d| d.join("nvcc")).find(|p| p.is_file())?;
-    if let Some(set) = std::env::var("CUDA_COMPUTE_CAP").ok().and_then(|c| c.trim().parse().ok()) {
-        return Some(set);
-    }
-    let run = |program: PathBuf, args: &'static [&'static str]| async move {
-        let mut command = Command::new(program);
-        command.args(args).kill_on_drop(true);
-        let out = tokio::time::timeout(Duration::from_secs(20), command.output()).await.ok()?.ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let card = run(PathBuf::from("nvidia-smi"), &["--query-gpu=compute_cap", "--format=csv,noheader", "-i", "0"]).await?;
-    let card: u32 = card.trim().replace('.', "").parse().ok()?;
-    let known = run(nvcc, &["--list-gpu-arch"]).await?;
-    let known: Vec<u32> = known.lines().filter_map(|l| l.trim().strip_prefix("compute_")?.parse().ok()).collect();
-    arch_for(card, &known)
-}
-
-/// `cuda_arch`'s choice, for a card of architecture `card` and a compiler knowing `known`. Below the card's own, never
-/// 90: candle builds Hopper's kernels for `sm_90a`, which runs on Hopper alone.
-fn arch_for(card: u32, known: &[u32]) -> Option<u32> {
-    if known.contains(&card) {
-        return Some(card);
-    }
-    known.iter().copied().filter(|a| *a < card && *a != 90).max()
+    build(ready, &ready.build, &["cargo", "build", "--release", "-p", "polybius-server"], log).await
 }
 
 async fn build_with(ready: &Ready, dir: &Path, args: &[&str], env: &[(&str, &str)], log: &Path) -> Result<(), String> {
@@ -1528,17 +1483,6 @@ pub(crate) mod tests {
         let previews = beside(&home.join("build"), "-previews");
         assert_eq!(usable_as_build(&layout, previews.clone()), Ok(previews));
         assert!(usable_as_build(&layout, home.join("keys")).is_err());
-    }
-
-    #[test]
-    fn the_card_s_kernels_are_built_for_what_its_driver_runs() {
-        let cuda_12_4 = [50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90];
-        // A Blackwell card (12.0) with CUDA 12.4: Ada's code (8.9), never Hopper's own (9.0a).
-        assert_eq!(arch_for(120, &cuda_12_4), Some(89));
-        assert_eq!(arch_for(86, &cuda_12_4), Some(86));
-        assert_eq!(arch_for(90, &cuda_12_4), Some(90));
-        assert_eq!(arch_for(120, &[89, 90, 100, 120]), Some(120));
-        assert_eq!(arch_for(30, &cuda_12_4), None);
     }
 
     #[test]
