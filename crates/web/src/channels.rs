@@ -151,7 +151,7 @@ fn versioning_field(chosen: impl Fn() -> Option<Versioning> + 'static, pick: imp
 fn new_channel(store: Store) -> View {
     let name = create_signal(String::new());
     let topic = create_signal(String::new());
-    let chosen_icon = create_signal(Some("linear/chat-round-dots".to_owned()));
+    let chosen_icon = create_signal(None::<String>); // a hash, until one is chosen
     let picking = create_signal(false);
     let invited = create_signal(Vec::<Id>::new());
     let versioning = create_signal(Versioning::default());

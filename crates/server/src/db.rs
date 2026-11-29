@@ -779,6 +779,9 @@ Expired: nobody answered in time.'
     ALTER TABLE messages ADD COLUMN via_asked_in INTEGER;
     ALTER TABLE messages ADD COLUMN via_asked_thread INTEGER;
     ",
+    // A channel with no icon of its own shows a hash: those given the speech bubble a new channel used to start with
+    // go back to it.
+    "UPDATE channels SET icon = NULL WHERE icon = 'linear/chat-round-dots';",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
