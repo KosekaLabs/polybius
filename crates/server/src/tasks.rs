@@ -60,7 +60,7 @@ static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[derive(Clone, Debug)]
 pub enum List {
     Workspace,
-    Channel(Channel),
+    Channel(Box<Channel>),
 }
 
 impl List {
@@ -75,7 +75,7 @@ impl List {
     pub fn channel(&self) -> Option<&Channel> {
         match self {
             List::Workspace => None,
-            List::Channel(channel) => Some(channel),
+            List::Channel(channel) => Some(channel.as_ref()),
         }
     }
 
@@ -94,7 +94,7 @@ impl List {
     fn book(&self) -> Book {
         match self {
             List::Workspace => Book::Workspace,
-            List::Channel(channel) => Book::Channel(channel.clone()),
+            List::Channel(channel) => Book::Channel(channel.as_ref().clone()),
         }
     }
 }
@@ -109,7 +109,7 @@ pub async fn list_of(db: &Db, key: Id) -> ApiResult<List> {
         .await?
         .filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none())
         .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into()))?;
-    Ok(List::Channel(channel))
+    Ok(List::Channel(Box::new(channel)))
 }
 
 /// Whether `user` sees `list`.
@@ -219,7 +219,7 @@ pub async fn lists_for(db: &Db, user: &User) -> ApiResult<Vec<List>> {
     let mut lists = vec![List::Workspace];
     let channels = crate::chat::all_channels(db).await?;
     let order = crate::order::order(db).await?;
-    let mut seen: Vec<List> = channels.into_iter().map(List::Channel).filter(|l| may_see(user, l)).collect();
+    let mut seen: Vec<List> = channels.into_iter().map(|c| List::Channel(Box::new(c))).filter(|l| may_see(user, l)).collect();
     seen.sort_by_key(|l| order.iter().position(|id| Some(*id) == l.channel_id()).unwrap_or(usize::MAX));
     lists.extend(seen);
     Ok(lists)
@@ -291,7 +291,9 @@ fn title_of(given: &str) -> ApiResult<String> {
         return Err(ApiError::BadRequest("Say what the task is, in a few words.".into()));
     }
     if title.chars().count() > TITLE_MAX {
-        return Err(ApiError::BadRequest(words("A task's title is {max} characters at most: say the rest in its text.").with("max", TITLE_MAX)));
+        return Err(ApiError::BadRequest(
+            words("A task's title is {max} characters at most: say the rest in its text.").with("max", TITLE_MAX),
+        ));
     }
     Ok(title)
 }
@@ -307,7 +309,9 @@ fn text_of(given: &str) -> ApiResult<String> {
 fn note_of(given: &str) -> ApiResult<String> {
     let note = given.trim();
     if note.chars().count() > NOTE_MAX {
-        return Err(ApiError::BadRequest(words("What is said on a task's end is {max} characters at most.").with("max", NOTE_MAX)));
+        return Err(ApiError::BadRequest(
+            words("What is said on a task's end is {max} characters at most.").with("max", NOTE_MAX),
+        ));
     }
     Ok(note.to_owned())
 }
@@ -482,7 +486,10 @@ pub async fn edit(
         .db
         .conn()
         .await
-        .execute("UPDATE tasks SET title = ?1, text = ?2, updated_at = ?3 WHERE id = ?4", (title.as_str(), text.as_str(), now(), task.id))
+        .execute(
+            "UPDATE tasks SET title = ?1, text = ?2, updated_at = ?3 WHERE id = ?4",
+            (title.as_str(), text.as_str(), now(), task.id),
+        )
         .await?;
     let edited = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
     let said = if title == task.title {
@@ -549,20 +556,25 @@ pub async fn set_state(
     Ok(now_is)
 }
 
-/// Takes `task` out of its list, done or dropped, with what is said on it (`note`: what landed, why it was dropped;
-/// for an agent closing it as done, `review` too: what its subagent's review found and ran), for `person`. Done: they
-/// may add to its list, and an agent closing it ran a subagent to its end since the task began; dropped: they asked
-/// for it, or may set the order.
+/// How a task leaves its list: done or dropped, with what is said on it (`note`: what landed, why it was dropped; for
+/// an agent closing it as done, `review` too: what its subagent's review found and ran).
+pub struct Closing<'a> {
+    pub outcome: TaskOutcome,
+    pub note: &'a str,
+    pub review: Option<&'a str>,
+}
+
+/// Takes `task` out of its list as `closing` says, for `person`. Done: they may add to its list, and an agent closing
+/// it ran a subagent to its end since the task began; dropped: they asked for it, or may set the order.
 pub async fn close(
     state: &AppState,
     person: &User,
     agent: Option<&User>,
     list: &List,
     task: &Task,
-    outcome: TaskOutcome,
-    note: &str,
-    review: Option<&str>,
+    closing: Closing<'_>,
 ) -> ApiResult<Task> {
+    let Closing { outcome, note, review } = closing;
     match outcome {
         TaskOutcome::Done if !may_add(person, list) => {
             return Err(ApiError::Forbidden("Only those who may have this channel changed can close its tasks.".into()));
@@ -685,7 +697,11 @@ pub async fn view(
 }
 
 /// `POST /api/tasks`: a person adds a task, which they ask for.
-pub async fn create(State(state): State<AppState>, CurrentUser(me): CurrentUser, Json(form): Json<NewTask>) -> ApiResult<Json<Task>> {
+pub async fn create(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<NewTask>,
+) -> ApiResult<Json<Task>> {
     person(&me)?;
     let list = seen_list(&state.db, &me, form.channel_id.unwrap_or(0)).await?;
     let adding = Adding { list: &list, title: &form.title, text: &form.text, rank: form.rank, message: None };
@@ -710,13 +726,18 @@ pub async fn change(
         now_is = move_to(&state, &me, None, &list, &now_is, rank).await?;
     }
     if let Some(outcome) = form.close {
-        now_is = close(&state, &me, None, &list, &now_is, outcome, form.note.as_deref().unwrap_or_default(), None).await?;
+        let closing = Closing { outcome, note: form.note.as_deref().unwrap_or_default(), review: None };
+        now_is = close(&state, &me, None, &list, &now_is, closing).await?;
     }
     Ok(Json(now_is))
 }
 
 /// `PUT /api/tasks/order`: a head (or a channel's lead) orders a list's open tasks.
-pub async fn order(State(state): State<AppState>, CurrentUser(me): CurrentUser, Json(form): Json<TaskOrder>) -> ApiResult<Json<Vec<Task>>> {
+pub async fn order(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<TaskOrder>,
+) -> ApiResult<Json<Vec<Task>>> {
     person(&me)?;
     let list = seen_list(&state.db, &me, form.channel_id.unwrap_or(0)).await?;
     Ok(Json(reorder(&state, &me, &list, &form.ids).await?))
@@ -736,7 +757,13 @@ mod tests {
     /// Ada heads the workspace; Bo leads #team (Bo, Cy and Claude in it); Cy is a member of #team and #design.
     async fn team(name: &str) -> (AppState, std::path::PathBuf, Vec<User>, List) {
         let (state, data, users) = workspace(name).await;
-        state.db.conn().await.execute("UPDATE members SET role = 'lead' WHERE channel_id = 3 AND user_id = 2", ()).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute("UPDATE members SET role = 'lead' WHERE channel_id = 3 AND user_id = 2", ())
+            .await
+            .unwrap();
         let team = list_of(&state.db, 3).await.unwrap();
         (state, data, users, team)
     }
@@ -759,7 +786,10 @@ mod tests {
         assert_eq!((first.rank, first.title.as_str(), first.asked_by), (1, "The header, redone", cy.id));
         add(&state, cy, None, adding(&team, "The footer", None)).await.unwrap();
         let third = add(&state, bo, None, adding(&team, "The search", None)).await.unwrap();
-        assert_eq!(titles(&open(&state.db, &team).await.unwrap()), [(1, "The header, redone"), (2, "The footer"), (3, "The search")]);
+        assert_eq!(
+            titles(&open(&state.db, &team).await.unwrap()),
+            [(1, "The header, redone"), (2, "The footer"), (3, "The search")]
+        );
         assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::TasksChanged { channel_id: Some(3) }));
         // Cy may not place one, nor move one; asking for the last place is no ranking.
         let refused = add(&state, cy, None, adding(&team, "First!", Some(1))).await.unwrap_err();
@@ -770,10 +800,7 @@ mod tests {
         move_to(&state, bo, None, &team, &third, 1).await.unwrap();
         add(&state, ada, None, adding(&team, "Urgent", Some(2))).await.unwrap();
         let now = open(&state.db, &team).await.unwrap();
-        assert_eq!(
-            titles(&now),
-            [(1, "The search"), (2, "Urgent"), (3, "The header, redone"), (4, "The footer"), (5, "Last")]
-        );
+        assert_eq!(titles(&now), [(1, "The search"), (2, "Urgent"), (3, "The header, redone"), (4, "The footer"), (5, "Last")]);
         // Ordered whole, by a lead: every open task, each once.
         let mut ids: Vec<Id> = now.iter().map(|t| t.id).rev().collect();
         let ordered = reorder(&state, bo, &team, &ids).await.unwrap();
@@ -806,7 +833,9 @@ mod tests {
         assert!(add(&state, bo, None, adding(&design, "Colours", None)).await.is_err());
         assert!(add(&state, claude, None, adding(&design, "Colours", None)).await.is_err());
         let task = add(&state, cy, None, adding(&design, "Colours", None)).await.unwrap();
-        assert!(add(&state, cy, None, adding(&design, "   ", None)).await.unwrap_err().to_string().contains("Say what the task is"));
+        assert!(
+            add(&state, cy, None, adding(&design, "   ", None)).await.unwrap_err().to_string().contains("Say what the task is")
+        );
         let long = "x".repeat(TITLE_MAX + 1);
         assert!(add(&state, cy, None, adding(&design, &long, None)).await.is_err());
         // Cy asked for it: edits it; so does Ada; a member who did not ask cannot (Bo, not even in it).
@@ -821,10 +850,23 @@ mod tests {
         assert_eq!((held.state, held.waiting_on.as_str()), (TaskState::Waiting, "Cy's mock-up"));
         // Dropped by its asker, with why; then it has left the list, and the list closes up.
         let other = add(&state, cy, None, adding(&design, "Fonts", None)).await.unwrap();
-        let dropped = close(&state, cy, None, &design, &held, TaskOutcome::Dropped, "Not needed after all.", None).await.unwrap();
+        let dropped = close(
+            &state,
+            cy,
+            None,
+            &design,
+            &held,
+            Closing { outcome: TaskOutcome::Dropped, note: "Not needed after all.", review: None },
+        )
+        .await
+        .unwrap();
         assert_eq!((dropped.outcome, dropped.rank, dropped.closed_by), (Some(TaskOutcome::Dropped), 0, Some(cy.id)));
         assert_eq!(titles(&open(&state.db, &design).await.unwrap()), [(1, "Fonts")]);
-        assert!(close(&state, cy, None, &design, &dropped, TaskOutcome::Done, "", None).await.is_err());
+        assert!(
+            close(&state, cy, None, &design, &dropped, Closing { outcome: TaskOutcome::Done, note: "", review: None })
+                .await
+                .is_err()
+        );
         assert_eq!(closed(&state.db, &design, 10).await.unwrap()[0].note, "Not needed after all.");
         let _ = other;
         drop(state);
@@ -838,9 +880,10 @@ mod tests {
         // Claude works for Bo.
         let task = async |arguments: Value| call(&state, &caller(&users, 1), &calls, "task", &arguments).await;
         let tasks = async |arguments: Value| call(&state, &caller(&users, 1), &calls, "tasks", &arguments).await;
-        let added = task(json!({ "action": "add", "list": "#team", "title": "The search", "text": "In the header.", "message": 2 }))
-            .await
-            .unwrap();
+        let added =
+            task(json!({ "action": "add", "list": "#team", "title": "The search", "text": "In the header.", "message": 2 }))
+                .await
+                .unwrap();
         assert_eq!(added["task"]["asked_by"], "@bo");
         assert_eq!(added["task"]["added_by"], "@claude");
         assert_eq!(added["first"]["title"], "The search");
@@ -879,7 +922,8 @@ mod tests {
         assert_eq!(latest["lists"][0]["tasks"][0]["note"], "In 1a2b3c4.");
         // One task, whole; one Bo cannot see is refused.
         assert_eq!(tasks(json!({ "task": id })).await.unwrap()["task"]["text"], "In the header.");
-        let design = add(&state, &users[2], None, adding(&list_of(&state.db, 2).await.unwrap(), "Colours", None)).await.unwrap();
+        let design =
+            add(&state, &users[2], None, adding(&list_of(&state.db, 2).await.unwrap(), "Colours", None)).await.unwrap();
         assert!(tasks(json!({ "task": design.id })).await.unwrap_err().contains("cannot see"));
         assert!(task(json!({ "action": "fly", "task": id })).await.unwrap_err().contains("There is no action fly"));
         drop(state);

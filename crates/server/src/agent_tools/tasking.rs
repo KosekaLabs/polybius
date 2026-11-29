@@ -188,16 +188,21 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
                 });
             }
             let review = text("review");
-            let closed = tasks::close(state, person, agent, &list, &task, outcome, &note, review.as_deref())
-                .await
-                .map_err(said)?;
+            let closed = tasks::close(
+                state,
+                person,
+                agent,
+                &list,
+                &task,
+                tasks::Closing { outcome, note: &note, review: review.as_deref() },
+            )
+            .await
+            .map_err(said)?;
             (closed, list)
         }
         "" => return Err("Say what to do (`action`): add, edit, move, start, wait, open, done or drop.".into()),
         other => {
-            return Err(format!(
-                "There is no action {other}: add, edit, move, start, wait, open, done or drop."
-            ));
+            return Err(format!("There is no action {other}: add, edit, move, start, wait, open, done or drop."));
         }
     };
     let (task, list) = changed;
