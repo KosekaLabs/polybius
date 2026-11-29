@@ -591,6 +591,39 @@ async function steps(page) {
 		)
 	})
 
+	// The person's other page (another tab, as another device would be) shows what this one writes, live, and empties
+	// as it is emptied here; it takes no old copy of its own over it once it comes back.
+	await test(page, "the message box follows on the person's other page", async () => {
+		const other = await Page.open(browserAt, false)
+		cleanups.unshift(() => other.socket.close())
+		try {
+			await other.send("Runtime.enable")
+			await other.send("Page.navigate", {url: site})
+			await other.until(`!!document.querySelector("aside, nav")`, "the other page, signed in", LOAD_MS)
+			const entry = `[...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)})`
+			await other.until(`!!${entry}`, "the channel on the other page")
+			await other.eval(`${entry}.click()`)
+			await other.until(`!!document.querySelector(".pbx-editor")`, "the other page's message box")
+			await page.click(".pbx-editor")
+			await page.send("Input.insertText", {text: "Written on the first page"})
+			await other.until(`document.querySelector(".pbx-editor").textContent.includes("Written on the first page")`, "the words on the other page")
+			// Emptied here, it empties there.
+			await page.click(".pbx-editor")
+			await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, commands: ["selectAll"]})
+			await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
+			await page.key("Backspace", "Backspace", 8)
+			await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied here")
+			await other.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied on the other page")
+			// The other page reconnects (as a phone waking up does) and says again what it holds: the box here stays empty.
+			await other.send("Page.reload")
+			await other.until(`!!document.querySelector(".pbx-editor")`, "the other page again", LOAD_MS)
+			await new Promise((done) => setTimeout(done, 1500))
+			assert.equal(await page.eval(`document.querySelector(".pbx-editor").textContent.trim()`), "", "the box here took an old copy back")
+		} finally {
+			await other.send("Target.closeTarget", {targetId: other.target}, undefined).catch(() => {})
+		}
+	})
+
 	// Past the box's edges, a text that scrolls goes on only as its blurred echo: the sharp text is cut at the edges, and
 	// nothing there is a backdrop blur of the text alone, whose layers each laid a blurred copy over the sharp text and
 	// piled up into a white glow on a dark theme. The echo holds the text and follows it as it scrolls.

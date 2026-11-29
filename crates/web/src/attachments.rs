@@ -1577,7 +1577,7 @@ impl Recorder {
         let elapsed_ms = (self.elapsed.get_untracked() * 1000.0).round() as i64;
         #[allow(clippy::cast_possible_truncation)]
         let now = js_sys::Date::now() as i64;
-        Some(polybius_protocol::RecordingShown { from: now - elapsed_ms, held_ms: paused.then_some(elapsed_ms), live })
+        Some(polybius_protocol::RecordingShown { from: now - elapsed_ms, held_ms: paused.then_some(elapsed_ms), live, page: None })
     }
 }
 

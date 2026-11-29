@@ -1382,6 +1382,9 @@ impl Store {
                     });
                 }
             }
+            Event::DraftStale { channel_id, thread_root, draft } => {
+                crate::drafts::take_stale(*self, (channel_id, thread_root), draft.as_ref());
+            }
             Event::DraftEnded { user_id, channel_id, thread_root, .. } => {
                 if user_id == self.me_id() {
                     crate::drafts::take_own_ended(*self, (channel_id, thread_root));
