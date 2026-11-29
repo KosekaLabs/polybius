@@ -378,6 +378,76 @@ async function blursFollowTheMethod(page, within) {
 	assert.deepEqual(problems, [], `the blur gradients stray from blur.js's method:\n  ${problems.join("\n  ")}`)
 }
 
+// What strays from the one see-through material: whatever floats over content (fixed, sticky or absolute, up to
+// what scrolls it) and lets it show through is the theme's glass (`--glass`) over the one blur (`--blur`, its radius
+// `--blur-radius`), whatever it is (a button, a pill, a header, a tooltip, a menu), and every backdrop blur outside
+// blur.js's fields is that blur over that glass. Nothing passes behind a card on a page that scrolls whole
+// (`.glass-page`), nor behind what sits on a pane of glass with its own blur: those need none. Each problem in words;
+// none: an empty list.
+const GLASS_PROBLEMS = `((within) => {
+	const problems = []
+	const probe = document.createElement("div")
+	probe.style.cssText = "position:fixed;left:-99px;top:0;width:1px;height:1px;background-color:var(--glass);backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur)"
+	document.body.append(probe)
+	const material = getComputedStyle(probe)
+	const glass = material.backgroundColor, blur = material.backdropFilter || material.webkitBackdropFilter
+	probe.remove()
+	if (!blur || blur === "none") problems.push("no --blur")
+	const alpha = (c) => {
+		if (!c || c === "transparent") return 0
+		const m = /\\/\\s*([\\d.]+)\\)$/.exec(c) || /^rgba\\([^,]+,[^,]+,[^,]+,\\s*([\\d.]+)\\)$/.exec(c)
+		return m ? parseFloat(m[1]) : 1
+	}
+	const name = (e) => (e.className && typeof e.className === "string" ? "." + e.className.trim().split(/\\s+/).slice(0, 4).join(".") : e.tagName.toLowerCase())
+	const backdrop = (s) => s.backdropFilter || s.webkitBackdropFilter || "none"
+	// Where nothing passes behind: blur.js's own fields, a dialog's scrim, the sidebar's veil, a page of cards that
+	// scrolls whole, and a pane of glass with its own blur (what is on it sees only it).
+	const apart = (e) => e.closest(".fog-field, .backdrop, .sidebar-veil")
+	const scrolls = (s) => /auto|scroll|overlay/.test(s.overflowY) || /auto|scroll|overlay/.test(s.overflowX)
+	const pane = (e, s) => e.classList.contains("glass") && !e.classList.contains("layered") && backdrop(s) !== "none"
+	// Whether content can pass behind \`e\`: it, or what holds it up to what scrolls it, floats (fixed, sticky, absolute).
+	const floats = (e) => {
+		for (let at = e; at && at !== document.body; at = at.parentElement) {
+			const s = getComputedStyle(at)
+			if (at !== e && (pane(at, s) || at.classList.contains("glass-page"))) return false
+			if (/fixed|sticky|absolute/.test(s.position)) return true
+			if (at !== e && scrolls(s)) return false
+		}
+		return false
+	}
+	const seen = new Set()
+	for (const e of (within || document).querySelectorAll("*")) {
+		if (!e.getClientRects().length || apart(e)) continue
+		const s = getComputedStyle(e)
+		if (s.visibility === "hidden" || parseFloat(s.opacity) === 0) continue
+		const parts = [[e, s, ""]]
+		if (e.classList.contains("layered")) parts.push([e, getComputedStyle(e, "::before"), "::before"])
+		for (const [el, st, pseudo] of parts) {
+			const what = name(el) + pseudo
+			const bf = backdrop(st)
+			const a = alpha(st.backgroundColor)
+			let problem = null
+			if (bf !== "none") {
+				if (bf !== blur) problem = "a blur of its own (" + bf + ", not " + blur + ")"
+				else if (st.backgroundColor !== glass) problem = "a tint of its own (" + st.backgroundColor + ", not " + glass + ")"
+			} else if (a > 0.02 && a < 0.98 && !pseudo && floats(el)) {
+				problem = st.backgroundColor === glass ? "over content, with no blur" : "see-through over content (" + st.backgroundColor + "), not the glass"
+			}
+			if (problem && !seen.has(what + problem)) {
+				seen.add(what + problem)
+				problems.push(what + ": " + problem)
+			}
+		}
+	}
+	return problems
+})`
+
+// Fails with every see-through element shown (in `within`, a selector, else the whole page) that is not the one material.
+async function glassIsOneMaterial(page, within) {
+	const problems = await page.eval(`${GLASS_PROBLEMS}(${within ? `document.querySelector(${JSON.stringify(within)})` : "null"})`)
+	assert.deepEqual(problems, [], `see-through elements stray from the one glass:\n  ${problems.join("\n  ")}`)
+}
+
 // ---- The run ----------------------------------------------------------------------------------------------------------
 
 async function main() {
@@ -894,9 +964,10 @@ async function steps(page) {
 	// unseen by any test.)
 	// (Later: no gradient inside the transcript menu; its header is a pill of glass, the menu's whole
 	// width, its length on the right.)
-	await test(page, "every blur gradient follows one method: the conversation's, and a voice message's transcript menu", async () => {
+	await test(page, "every blur gradient follows one method, and every see-through thing is one glass: the conversation's, and a voice message's transcript menu", async () => {
 		await page.until(`document.querySelectorAll(".menu-blur.fog-field").length >= 2`, "the conversation's blurs set up")
 		await blursFollowTheMethod(page)
+		await glassIsOneMaterial(page)
 		await page.click('[data-e2e="voice"] .voice-chip-text')
 		await page.until(`!!document.querySelector(".file-preview:not([hidden]) .voice-said-head")`, "the transcript menu")
 		await page.still(".file-preview:not([hidden]) .voice-said")
@@ -913,6 +984,7 @@ async function steps(page) {
 		assert.ok(pill.wide > 0.85, `the header pill spans the menu (${pill.wide})`)
 		assert.ok(pill.right < 24, `the length sits at the pill's right end (${pill.right} px from it)`)
 		await blursFollowTheMethod(page, ".file-preview:not([hidden])")
+		await glassIsOneMaterial(page, ".file-preview:not([hidden])")
 		await page.click('[data-e2e="voice"] .voice-chip-text')
 		await page.until(`!document.querySelector(".file-preview:not([hidden]) .voice-said")`, "the transcript menu closed")
 	})
@@ -1194,6 +1266,60 @@ async function steps(page) {
 		await page.click('[data-e2e="chat-report"]')
 		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 		await page.until(inside, "the document's page inside its miniature, shown again")
+	})
+
+	// The app stays quick in a conversation with many messages: a key typed in the box, the caret moved, the
+	// conversation scrolled, each shows on screen within a budget (from the key or the scroll to the frame that
+	// shows it, the median of many), and scrolling makes the page lay nothing out again. The budgets hold on this
+	// machine's software drawing, which is slower than a computer's graphics card: a blur laid where nothing passes
+	// under it, or a pane's blurs made to work out another's afresh, took each frame from about 25 ms to about 100. A
+	// slow moment of a busy machine is measured again (three times at most) before it fails.
+	await test(page, "the app stays quick: typing, moving the caret and scrolling a long conversation", async () => {
+		const bodies = ["A short line.", "A longer message with **bold** words and `code`, going on for a while so that it wraps over two lines at least on a wide screen.", "- a list\n- of things\n- three", "```rust\nfn main() {\n    println!(\"hi\");\n}\n```", "> a quote\n\nand an answer"]
+		for (let i = 0; i < 60; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `${i}: ${bodies[i % bodies.length]}`, thread_root: null})
+		await page.until(`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("59: "))`, "the messages shown")
+		await page.click(".pbx-editor")
+		const frame = `new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))`
+		const median = (times) => [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)]
+		const keys = async (key, code, keyCode, text) => {
+			const times = []
+			for (let k = 0; k < 15; k++) {
+				const t0 = Date.now()
+				await page.send("Input.dispatchKeyEvent", {type: "keyDown", key, code, windowsVirtualKeyCode: keyCode, ...(text ? {text} : {})})
+				await page.send("Input.dispatchKeyEvent", {type: "keyUp", key, code, windowsVirtualKeyCode: keyCode})
+				await page.eval(frame)
+				times.push(Date.now() - t0)
+			}
+			return median(times)
+		}
+		const scroller = `(() => { let e = [...document.querySelectorAll(".msg")].at(-1); while (e && !(e.scrollHeight > e.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(e).overflowY))) e = e.parentElement; return e })()`
+		const layouts = async () => (await page.send("Performance.getMetrics")).metrics.find((m) => m.name === "LayoutCount").value
+		await page.send("Performance.enable", {})
+		const scrolled = async () => {
+			await page.eval(`(${scroller}).scrollTop = (${scroller}).scrollHeight`)
+			await page.eval(frame)
+			const before = await layouts()
+			const times = []
+			for (let k = 0; k < 20; k++) {
+				const t0 = Date.now()
+				await page.eval(`(${scroller}).scrollTop -= 50`)
+				await page.eval(frame)
+				times.push(Date.now() - t0)
+			}
+			return {ms: median(times), layouts: (await layouts()) - before}
+		}
+		const BUDGET = {typing: 60, caret: 60, scroll: 80}
+		let said = ""
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			await page.click(".pbx-editor")
+			const typing = await keys("a", "KeyA", 65, "a")
+			const caret = await keys("ArrowLeft", "ArrowLeft", 37, null)
+			const scroll = await scrolled()
+			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
+			console.log(`  measured: ${said}`)
+			if (typing <= BUDGET.typing && caret <= BUDGET.caret && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) return
+		}
+		assert.fail(`the app is slow: ${said}`)
 	})
 
 	// Whether a heading of the page reads `words`.
