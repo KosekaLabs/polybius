@@ -1342,7 +1342,7 @@ async function steps(page) {
 
 	// A click on a document shows its preview, never downloads it (only its button does); the mouse goes into the
 	// preview, which stays, and its page scrolls (the whole document, once read).
-	await test("a click on a document shows its preview, which holds under the mouse and scrolls", async () => {
+	await test(page, "a click on a document shows its preview, which holds under the mouse and scrolls", async () => {
 		await page.eval(`window.__chipClicks = []; window.addEventListener("click", (e) => { if (e.target.closest?.(".file-chip")) window.__chipClicks.push(e.defaultPrevented) })`)
 		const chip = '.msg .file-chip[data-file]:not([data-image]):not([data-video])'
 		await page.until(`!!document.querySelector('${chip}')`, "the document's chip in the conversation")
