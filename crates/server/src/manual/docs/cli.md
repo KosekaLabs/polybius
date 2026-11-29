@@ -155,15 +155,15 @@ Sets where the archive is, a folder of Polybius's own (`none`: no archive, and a
 
 ### `polybius transcription`
 
-Says whether voice messages are transcribed (Whisper large v3 turbo, on a graphics card), where that stands, the server's cards and their free memory, and the busy file.
+Says whether voice messages are transcribed (Parakeet Redux, on the processor), where that stands, and the busy file.
 
 ### `polybius transcription on|off`
 
-Turns transcription on (the model downloaded if need be, and loaded onto the card with the most memory free) or off (it leaves the card).
+Turns transcription on (the model downloaded if need be, and loaded) or off (it is let go of).
 
 ### `polybius transcription busy-file PATH|none`
 
-While `PATH` exists (a training's marker, say), the model stays off the card, and voice messages wait for it. `none`: no busy file.
+While `PATH` exists (a training's marker, say), the model is not loaded, and voice messages wait for it. `none`: no busy file.
 
 ### `polybius builds`
 

@@ -2,14 +2,14 @@
 //! a whole recording's time after it: the browser sends each second of a recording as it comes (`PUT
 //! /api/voice/live/{key}/{seq}`), the server keeps them end to end (a recording cut short, which decodes as far as it
 //! goes), and once 14 seconds are there past what is transcribed, transcribes the next 8 to 12, cut at the quietest
-//! half second there (between two words, not in one), in the language heard in the first part: so the transcript
+//! half second there (between two words, not in one): so the transcript
 //! follows the voice a quarter of a minute behind at most, and what is left to transcribe once it is sent is short,
 //! however long the voice message (2026-11-22). What is heard so far is told to whoever asks
 //! (`GET /api/voice/live/{key}`: the transcript as it grows, for the voice message's transcript while it is recorded). When the voice message
 //! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined.
 //!
-//! Only while the model is on the graphics card now (`card`): a part is not kept waiting for it, while the whole
-//! voice message, once sent, is. A part that fails, a piece missing, or anything else amiss: the voice message is
+//! Only while the model is loaded (`worker`): the rest, once sent, is not kept waiting for it, while the whole voice
+//! message, transcribed whole, is. A part that fails, a piece missing, or anything else amiss: the voice message is
 //! transcribed whole.
 
 use std::{
@@ -26,7 +26,7 @@ use axum::{
 };
 use polybius_protocol::Id;
 
-use super::{Heard, card::Ask};
+use super::{Heard, worker::Ask};
 use crate::{
     AppState,
     auth::CurrentUser,
@@ -61,10 +61,9 @@ struct Live {
     /// The piece expected next, and those come before it.
     next: u32,
     early: BTreeMap<u32, Bytes>,
-    /// Up to where it is transcribed (seconds), what was heard so far, and in what language.
+    /// Up to where it is transcribed (seconds), and what was heard so far.
     done: f64,
     texts: Vec<String>,
-    language: Option<String>,
     /// A part being transcribed.
     working: bool,
     /// Something went amiss: transcribed whole once sent.
@@ -142,7 +141,6 @@ pub async fn piece(
             early: BTreeMap::new(),
             done: 0.0,
             texts: Vec::new(),
-            language: None,
             working: false,
             broken: false,
             touched: Instant::now(),
@@ -220,7 +218,7 @@ pub async fn heard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> axu
 /// Transcribes the next parts of the recording in `slot`, while there is enough past what is.
 async fn advance(state: AppState, slot: String) {
     loop {
-        let (file, done, language) = {
+        let (file, done) = {
             let mut live = live();
             let Some(entry) = live.get_mut(&slot) else {
                 return;
@@ -229,9 +227,9 @@ async fn advance(state: AppState, slot: String) {
                 return;
             }
             entry.working = true;
-            (entry.file.clone(), entry.done, entry.language.clone())
+            (entry.file.clone(), entry.done)
         };
-        let outcome = next_part(&state, &file, done, language).await;
+        let outcome = next_part(&state, &file, done).await;
         let mut live = live();
         let Some(entry) = live.get_mut(&slot) else {
             return;
@@ -244,7 +242,6 @@ async fn advance(state: AppState, slot: String) {
                 if !heard.text.is_empty() {
                     entry.texts.push(heard.text);
                 }
-                entry.language = entry.language.take().or(heard.language);
             }
             Ok(None) => return,
             Err(problem) => {
@@ -257,13 +254,8 @@ async fn advance(state: AppState, slot: String) {
 }
 
 /// The next part of the recording at `file` after `done` seconds, transcribed (where it ends, what was heard), if
-/// there is enough of it yet; none if not, or if the model is not on a graphics card now.
-async fn next_part(
-    state: &AppState,
-    file: &std::path::Path,
-    done: f64,
-    language: Option<String>,
-) -> Result<Option<(f64, Heard)>, String> {
+/// there is enough of it yet; none if not.
+async fn next_part(state: &AppState, file: &std::path::Path, done: f64) -> Result<Option<(f64, Heard)>, String> {
     let path = file.to_owned();
     let cut = tokio::task::spawn_blocking(move || -> Result<Option<f64>, String> {
         let source = std::fs::File::open(&path).map_err(|e| e.to_string())?;
@@ -275,7 +267,7 @@ async fn next_part(
     .map_err(|e| e.to_string())?;
     // (Not decodable yet, a recording's first seconds, is no fault.)
     let Ok(Some(cut)) = cut else { return Ok(None) };
-    let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut), language, ..Ask::default() };
+    let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut) };
     match super::part(state, ask, true).await? {
         Some(heard) => Ok(Some((cut, heard))),
         None => Ok(None),
@@ -337,13 +329,7 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
     if entry.broken || entry.working || (entry.texts.is_empty() && entry.done == 0.0) {
         return None;
     }
-    let ask = Ask {
-        audio: path.to_string_lossy().into_owned(),
-        from: entry.done,
-        to: None,
-        language: entry.language,
-        ..Ask::default()
-    };
+    let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None };
     Some(joined(entry.texts, super::part(state, ask, false).await))
 }
 
@@ -377,7 +363,6 @@ mod tests {
             early: BTreeMap::new(),
             done: 0.0,
             texts: Vec::new(),
-            language: None,
             working: false,
             broken: false,
             touched: Instant::now(),
@@ -399,12 +384,12 @@ mod tests {
     #[test]
     fn a_silent_rest_keeps_the_parts_heard_live() {
         let parts = || vec!["First part.".to_owned(), "Second part.".to_owned()];
-        let heard = |text: &str| Ok(Some(crate::transcribe::Heard { text: text.into(), language: None }));
+        let heard = |text: &str| Ok(Some(crate::transcribe::Heard { text: text.into() }));
         assert_eq!(joined(parts(), Ok(None)).unwrap(), "First part. Second part.");
         assert_eq!(joined(parts(), heard("")).unwrap(), "First part. Second part.");
         assert_eq!(joined(parts(), heard("The end.")).unwrap(), "First part. Second part. The end.");
         assert_eq!(joined(Vec::new(), heard("All of it.")).unwrap(), "All of it.");
-        assert!(joined(parts(), Err("the card failed".into())).is_err());
+        assert!(joined(parts(), Err("the model failed".into())).is_err());
     }
 
     #[test]

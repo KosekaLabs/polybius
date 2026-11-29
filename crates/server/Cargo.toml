@@ -13,21 +13,15 @@ publish.workspace = true
 name = "polybius"
 path = "src/main.rs"
 
-[features]
-# Voice messages transcribed on an NVIDIA graphics card (`transcribe/card.rs`): needs CUDA's toolkit (`nvcc`) to build.
-# An update builds with it when the server has `nvcc` (`deploy.rs`).
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
-
 [dependencies]
 aes-gcm = "0.10.3"
 async-trait = "0.1"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 base64 = "0.23.1"
-# Whisper, the speech-to-text model that transcribes voice messages, run in Rust on the processor (`transcribe.rs`).
+# Parakeet Redux, the speech-to-text model that transcribes voice messages, run on the processor (`transcribe.rs`).
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
-candle-transformers = "0.11.1"
 cookie = "0.18"
 futures-util = "0.3.34"
 getrandom = "0.4.3"

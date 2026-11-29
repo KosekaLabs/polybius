@@ -766,7 +766,7 @@ pub const DEFAULT_IDLE_ROLLOVER: u64 = 250_000;
 
 /// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
 /// only field a `PUT` takes), where that stands now, and the busy file the server's command line named (a path on the
-/// server, empty for none). One model only, Whisper large v3 turbo, on a graphics card only.
+/// server, empty for none). One model only, Parakeet Redux, on the processor.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transcription {
     pub on: bool,
@@ -785,19 +785,15 @@ pub enum Standing {
     Off,
     /// A command of the server's (`POLYBIUS_TRANSCRIBE`) transcribes instead.
     Command,
-    /// This Polybius was built without CUDA: it cannot run the model.
-    NotBuilt,
     /// The model's files are downloading (bytes so far, of how many).
     Downloading { done: u64, total: u64 },
-    /// No graphics card answered.
-    NoCard,
-    /// The model is loading onto a card (its number).
-    Loading { card: u32 },
-    /// The model is on a card (its number), holding this many MiB of its memory, ready.
-    Ready { card: u32, held: u64 },
-    /// The busy file is there: the model stays off the card, and voice messages wait.
+    /// The model is loading.
+    Loading,
+    /// The model is loaded, its process holding this many MiB of memory, ready.
+    Ready { held: u64 },
+    /// The busy file is there: the model is not loaded, and voice messages wait.
     Busy,
-    /// The card failed (what it said); it is tried again shortly.
+    /// The model failed (what it said); it is tried again shortly.
     Failed { problem: String },
 }
 
