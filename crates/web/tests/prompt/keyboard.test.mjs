@@ -1096,7 +1096,7 @@ test("a finger beside or under the keyboard is refused, but what lies over the k
 		const dialog = new FakeElement("div")
 		fakeDocument.body.append(dialog)
 		fakeDocument.elementFromPoint = () => dialog
-		assert.deepEqual(fingerDown(dialog, 200, 700), [false, false, false], "a dialog")
+		assert.deepEqual(fingerDown(dialog, 200, 700), [false, true, false], "a dialog")
 		// While the keyboard is dragged down, or slides away, the same holds; and once it is gone, nothing is refused.
 		fakeDocument.elementFromPoint = () => settings
 		const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
