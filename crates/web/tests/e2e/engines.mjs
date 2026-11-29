@@ -45,6 +45,9 @@ export class EnginePage {
 		const tab = await context.newPage()
 		const page = new EnginePage(tab, context)
 		await tab.goto(site)
+		// (Until the app has done loading, its workspace's data in and its address settled: a click while it starts,
+		// on a busy machine, was lost.)
+		await tab.waitForLoadState("networkidle").catch(() => {})
 		return page
 	}
 
