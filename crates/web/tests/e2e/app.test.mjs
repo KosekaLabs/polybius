@@ -1366,18 +1366,33 @@ async function steps(page) {
 			}
 			return {ms: median(times), layouts: (await layouts()) - before}
 		}
-		const BUDGET = {typing: 60, caret: 60, scroll: 80}
+		const BUDGET = {typing: 60, caret: 60, erasing: 60, scroll: 80}
+		// (`POLYBIUS_E2E_PROFILE`, a folder: where a CPU profile of the first round's keys goes, to see what each takes.)
+		const profile = process.env.POLYBIUS_E2E_PROFILE
 		let said = ""
 		for (let attempt = 1; attempt <= 3; attempt++) {
 			await page.click(".pbx-editor")
+			if (profile && attempt === 1) {
+				await page.send("Profiler.enable", {})
+				await page.send("Profiler.setSamplingInterval", {interval: 200})
+				await page.send("Profiler.start", {})
+			}
 			const typing = await keys("a", "KeyA", 65, "a")
 			const caret = await keys("ArrowLeft", "ArrowLeft", 37, null)
+			// (Back at the end, the letters typed are erased one by one, as Backspace held does.)
+			await page.key("End", "End", 35)
+			const erasing = await keys("Backspace", "Backspace", 8, null)
+			if (profile && attempt === 1) {
+				const {profile: taken} = await page.send("Profiler.stop", {})
+				mkdirSync(profile, {recursive: true})
+				writeFileSync(join(profile, "keys.cpuprofile"), JSON.stringify(taken))
+			}
 			const scroll = await scrolled()
-			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
+			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured: ${said}`)
 			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
-			console.log(`  speed: typing=${typing} caret=${caret} scroll=${scroll.ms}`)
-			if (typing <= BUDGET.typing && caret <= BUDGET.caret && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
+			console.log(`  speed: typing=${typing} caret=${caret} scroll=${scroll.ms} erasing=${erasing}`)
+			if (typing <= BUDGET.typing && caret <= BUDGET.caret && erasing <= BUDGET.erasing && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
 			if (attempt === 3) assert.fail(`the app is slow: ${said}`)
 		}
 		// The letters typed to measure go, so the next steps find the box empty (it keeps a draft through a reload).
