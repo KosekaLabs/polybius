@@ -379,8 +379,9 @@ const BLUR_PROBLEMS = `((within) => {
 		}
 	}
 	// No blur gradient made by hand: a backdrop filter under a mask, outside blur.js's classes. (The keyboard's pull is
-	// a glow, made see-through at each move: a field's layers under it would blur nothing.)
-	const allowed = /fog-|\\.pkb-pull/
+	// a glow, made see-through at each move: a field's layers under it would blur nothing. The whiteboard's own styles,
+	// Excalidraw's, loaded once a canvas opened, are its library's, not Polybius's.)
+	const allowed = /fog-|\\.pkb-pull|^\\.excalidraw\\b/
 	const walk = (rules) => {
 		for (const rule of rules) {
 			if (rule.cssRules) walk(rule.cssRules)
