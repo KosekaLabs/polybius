@@ -2374,5 +2374,10 @@
 	"Instructions for the agents, in Markdown…": "Les instructions des agents, en Markdown…",
 	"AGENTS.md is saved: the agents read it again.": "AGENTS.md est enregistré : les agents le relisent.",
 	"The instructions every agent here follows, before each channel's own. Only the heads see and change them; an agent proposes a change, for a head to approve.": "Les instructions que suit chaque agent d’ici, avant celles de chaque canal. Seuls les responsables les voient et les changent ; un agent propose un changement, qu’un responsable approuve.",
-	"The instructions agents follow for work in this channel, after the workspace's. Kept at its repository's root.": "Les instructions que suivent les agents pour le travail dans ce canal, après celles de l’espace. Gardées à la racine de son dépôt."
+	"The instructions agents follow for work in this channel, after the workspace's. Kept at its repository's root.": "Les instructions que suivent les agents pour le travail dans ce canal, après celles de l’espace. Gardées à la racine de son dépôt.",
+	"Back to the latest": "Revenir aux derniers messages",
+	"Copy the link": "Copier le lien",
+	"Link copied": "Lien copié",
+	"That message is gone, or in a conversation you are not in.": "Ce message n’existe plus, ou il est dans une conversation dont vous ne faites pas partie.",
+	"This message does not exist, or is not in a conversation of yours.": "Ce message n’existe pas, ou il n’est pas dans l’une de vos conversations."
 }

@@ -43,6 +43,10 @@ pub fn follow_link(e: web_sys::MouseEvent) {
     if crate::doc_links::follow(&href, &e) {
         return;
     }
+    // A message (a link to it, `/?m=<id>`) shows in its conversation, however far back.
+    if crate::doc_links::follow_message(&href, &e) {
+        return;
+    }
     if let Some(path) = href.strip_prefix("#note:") {
         let decoded = js_sys::decode_uri_component(path).map(String::from).unwrap_or_else(|_| path.to_owned());
         let init = web_sys::CustomEventInit::new();

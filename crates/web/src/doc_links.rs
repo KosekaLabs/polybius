@@ -24,6 +24,9 @@ use crate::{
 /// The event a followed link sends to open a document (its address, as the link has it).
 const OPEN_DOC_EVENT: &str = "polybius-open-doc";
 
+/// The event a followed link sends to go to a message (its id).
+const OPEN_MESSAGE_EVENT: &str = "polybius-open-message";
+
 /// A document of a channel, as a link names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocLink {
@@ -164,6 +167,74 @@ pub fn from_href(href: &str) -> Option<DocLink> {
     parse_address(href, origin().as_deref())
 }
 
+/// A message's address, as a link or the page's own address has it (`/?m=<id>`, `w` if it names the workspace), on
+/// this server (`origin`, when written out in full) or relative: the workspace it names, and the message.
+pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, polybius_protocol::Id)> {
+    let url = url.trim();
+    let rest = match origin.filter(|o| !o.is_empty()).and_then(|o| url.strip_prefix(o)) {
+        Some(rest) => rest,
+        None if url.starts_with('/') || url.starts_with('?') => url,
+        None => return None,
+    };
+    let query = rest.strip_prefix('/').unwrap_or(rest).strip_prefix('?')?;
+    let query = query.split_once('#').map_or(query, |(query, _)| query);
+    let (mut workspace, mut message) = (None, None);
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "w" => workspace = Some(decode(value)).filter(|v| !v.is_empty()),
+            "m" => message = value.parse::<polybius_protocol::Id>().ok().filter(|id| *id > 0),
+            _ => {}
+        }
+    }
+    Some((workspace, message?))
+}
+
+/// A message's address, relative to the server: `/?w=<workspace>&m=<id>` (the workspace the page shows).
+pub fn message_address(id: polybius_protocol::Id) -> String {
+    match crate::api::workspace() {
+        Some(workspace) => format!("/?w={}&m={id}", encode(&workspace)),
+        None => format!("/?m={id}"),
+    }
+}
+
+/// Follows a link to a message clicked anywhere (`notes::follow_link`): its conversation shows it here (in another
+/// workspace, the page goes there); with Ctrl or ⌘, in a new tab.
+pub fn follow_message(href: &str, e: &web_sys::MouseEvent) -> bool {
+    let Some((workspace, id)) = parse_message_address(href, origin().as_deref()) else { return false };
+    let Some(window) = web_sys::window() else { return true };
+    if e.ctrl_key() || e.meta_key() {
+        let _ = window.open_with_url_and_target_and_features(href, "_blank", "noopener");
+        return true;
+    }
+    if workspace.is_some() && workspace != crate::api::workspace() {
+        let _ = window.location().replace(href);
+        return true;
+    }
+    let init = web_sys::CustomEventInit::new();
+    init.set_detail(&JsValue::from_f64(id as f64));
+    if let Ok(event) = web_sys::CustomEvent::new_with_event_init_dict(OPEN_MESSAGE_EVENT, &init) {
+        let _ = window.dispatch_event(&event);
+    }
+    true
+}
+
+/// The message named in the page's address (`?m=…`), if any, taken out of it (the workspace stays named): shown once
+/// the workspace is in.
+pub fn message_in_address() -> Option<polybius_protocol::Id> {
+    let window = web_sys::window()?;
+    let (_, id) = parse_message_address(&window.location().search().ok()?, None)?;
+    if let Ok(href) = window.location().href()
+        && let Ok(url) = web_sys::Url::new(&href)
+    {
+        url.search_params().delete("m");
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&url.href()));
+        }
+    }
+    Some(id)
+}
+
 /// What a document is, by its name: its icon.
 fn icon_of(path: &str) -> &'static str {
     match path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
@@ -249,6 +320,13 @@ pub fn listen(store: Store) {
     });
     let _ = window.add_event_listener_with_callback(OPEN_DOC_EVENT, on_open.as_ref().unchecked_ref());
     on_open.forget(); // lives as long as the page
+    let on_message = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
+        #[allow(clippy::cast_possible_truncation)]
+        let Some(id) = e.detail().as_f64().map(|id| id as polybius_protocol::Id) else { return };
+        store.go_to_message(id);
+    });
+    let _ = window.add_event_listener_with_callback(OPEN_MESSAGE_EVENT, on_message.as_ref().unchecked_ref());
+    on_message.forget(); // lives as long as the page
 }
 
 /// A document's link followed: in another workspace, the page goes there (and opens it); here, it opens.
@@ -378,6 +456,18 @@ mod tests {
 
     fn link(channel: &str, path: &str, heading: Option<&str>) -> DocLink {
         DocLink { workspace: None, channel: channel.into(), path: path.into(), heading: heading.map(Into::into) }
+    }
+
+    #[test]
+    fn a_message_s_address_names_it_on_this_server_only() {
+        let origin = Some("https://polybius.example");
+        assert_eq!(parse_message_address("/?m=4942", None), Some((None, 4942)));
+        assert_eq!(parse_message_address("?w=team&m=12", None), Some((Some("team".into()), 12)));
+        assert_eq!(parse_message_address("https://polybius.example/?m=7", origin), Some((None, 7)));
+        assert_eq!(parse_message_address("https://elsewhere.example/?m=7", origin), None);
+        assert_eq!(parse_message_address("/?m=nope", None), None);
+        assert_eq!(parse_message_address("/?c=hq&file=Base.md", None), None);
+        assert_eq!(parse_message_address("/?m=0", None), None);
     }
 
     #[test]
