@@ -68,8 +68,9 @@
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
 	/* What stands between a file in a text (a pill, a picture, a voice message) and the words beside it: about a space,
 	   on each side, part of the file itself (never a space character of the text, to delete or leave behind). A file
-	   that leads its line keeps none on its left. */
-	--chip-gap: 0.28em;
+	   that leads its line keeps none on its left. Never less than the outline of a picked file needs (2px, 1px from
+	   it) and 2px clear of it, so a picked file's outline never touches or slips under the file beside it. */
+	--chip-gap: max(0.28em, 5px);
 
 	--blur-radius: 4px;
 	--blur-saturate: 1.25;

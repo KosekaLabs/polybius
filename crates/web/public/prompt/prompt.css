@@ -350,7 +350,7 @@
 	position: relative;
 	display: inline-block;
 	height: 1.36em;
-	margin: 0 var(--chip-gap, 0.28em);
+	margin: 0 var(--chip-gap, max(0.28em, 5px));
 	padding: 0 0.6em 0 0.18em;
 	overflow: hidden;
 	border-radius: 9999px;
@@ -390,8 +390,10 @@
 	opacity: 0.2;
 }
 
-/* Picked (clicked or tapped, or within a selection): its outline shows, and Delete or Backspace takes it away. */
+/* Picked (clicked or tapped, or within a selection): its outline shows, and Delete or Backspace takes it away. The
+   outline stays within the file's own margin (`--chip-gap`), and above whatever is beside it. */
 .pbx-chip[data-sel] {
+	z-index: 1;
 	outline: 2px solid var(--pbx-accent);
 	outline-offset: 1px;
 }
@@ -472,7 +474,7 @@
 .pbx-chip.pbx-shot {
 	max-width: 50%;
 	height: var(--pbx-shot);
-	margin: calc(var(--pbx-em) * 0.15) var(--chip-gap, 0.28em) calc(var(--pbx-em) * 0.3);
+	margin: calc(var(--pbx-em) * 0.15) var(--chip-gap, max(0.28em, 5px)) calc(var(--pbx-em) * 0.3);
 	padding: 0;
 	border-radius: 0.7em;
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
@@ -625,7 +627,7 @@
 .pbx-chip.pbx-tile {
 	width: var(--pbx-tile);
 	height: var(--pbx-tile);
-	margin: calc(var(--pbx-em) * 0.15) var(--chip-gap, 0.28em) calc(var(--pbx-em) * 0.3);
+	margin: calc(var(--pbx-em) * 0.15) var(--chip-gap, max(0.28em, 5px)) calc(var(--pbx-em) * 0.3);
 	padding: 0;
 	border-radius: 0.7em;
 	background-color: color-mix(in srgb, var(--pbx-muted) 14%, var(--pbx-glass));
@@ -688,7 +690,7 @@
 	width: 22em;
 	max-width: 100%;
 	height: 2.4em;
-	margin: calc((3em / 0.875 - 2.4em) / 2) var(--chip-gap, 0.28em);
+	margin: calc((3em / 0.875 - 2.4em) / 2) var(--chip-gap, max(0.28em, 5px));
 	padding: 0 0.7em 0 0.3em;
 	background-color: transparent;
 	background-image: none;
