@@ -423,8 +423,14 @@ pub fn take_own(store: Store, draft: &SharedDraft) {
 }
 
 /// What this page sent of a place's draft was taken, making the revision `revision`: its next change is made on it.
+/// (Only a newer one: word of another page's change may have come between the two.)
 pub fn taken(key: DraftKey, revision: u64) {
-    OUTBOX.with(|o| o.borrow_mut().heard(key, Some(revision)));
+    OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        if outbox.base(key).is_none_or(|base| revision > base) {
+            outbox.heard(key, Some(revision));
+        }
+    });
 }
 
 /// What this page sent of a place's draft was refused: it was away while another device of the person's wrote there
