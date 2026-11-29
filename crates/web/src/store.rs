@@ -58,9 +58,8 @@ pub enum Screen {
 pub enum Dialog {
     /// Creating a channel.
     NewChannel,
-    /// What the rail's menu will offer an admin ("barre-icones" preview, shown and doing nothing): making a channel.
-    RailNewChannel,
-    /// The same: moving, renaming and deleting the rail's channels.
+    /// What the rail's menu will offer an admin ("barre-icones" preview, shown and doing nothing): moving, renaming
+    /// and deleting the rail's channels.
     RailEdit,
     /// Starting a direct conversation (with oneself: notes to self).
     NewDirect,

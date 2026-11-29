@@ -242,6 +242,15 @@ class Page {
 		await this.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
 	}
 
+	// An entry of the rail (this design's channels and parties, at the right edge) opened as a person does: the rail
+	// sweeps from the conversation open wherever it is pressed, so the mouse is pressed on that one and drawn to the
+	// entry `selector` (pressed on the entry itself when no conversation of the rail is open).
+	async rail(selector) {
+		const to = await this.still(selector)
+		const from = (await this.eval(`!!document.querySelector(".rail-item.current")`)) ? await this.still(".rail-item.current") : to
+		await this.drag(from, to, 12)
+	}
+
 	// The mouse moved over the middle of the element `selector`, pressing nothing (a message shows its tools so).
 	async hover(selector) {
 		const box = await this.still(selector)
@@ -570,8 +579,11 @@ async function steps(page) {
 
 	const channel = "Testing room"
 	let channelId = null
-	await test(page, "a channel is made from the sidebar, and opens with its message box", async () => {
-		await page.click('button[aria-label="New channel"]')
+	await test(page, "a channel is made from the rail's menu, and opens with its message box", async () => {
+		// (In this design the channels live in the rail at the right edge: its menu makes one, with the real form.)
+		await page.click('button[aria-label="Manage the sidebar"]')
+		await page.until(`document.querySelector('[role=menu] [role=menuitem]')?.textContent.includes("New channel")`, "the rail's menu")
+		await page.click("[role=menu] [role=menuitem]")
 		await page.click('input[placeholder="Website redesign"]')
 		await page.send("Input.insertText", {text: channel})
 		// (The dialog's own button: the views kept hidden, the server's settings among them, have forms of their own.)
@@ -579,8 +591,8 @@ async function steps(page) {
 		await page.click('[role=dialog] form button[type="submit"]')
 		await page.until(`!!document.querySelector(".pbx-editor") && getComputedStyle(document.querySelector(".pbx")).opacity !== "0"`, "the message box")
 		await page.until(
-			`[...document.querySelectorAll("a, button, [role=button], li")].some((e) => e.textContent.trim() === ${JSON.stringify(channel)})`,
-			"the channel in the sidebar"
+			`[...document.querySelectorAll(".rail-item")].some((e) => e.getAttribute("aria-label") === ${JSON.stringify(channel)})`,
+			"the channel in the rail"
 		)
 		const {said} = await api(page, "GET", "/api/workspace")
 		channelId = said?.channels?.find((c) => c.display_name === channel)?.id
@@ -608,7 +620,7 @@ async function steps(page) {
 			await other.send("Runtime.enable")
 			await other.send("Page.navigate", {url: site})
 			await other.until(`!!document.querySelector("aside, nav")`, "the other page, signed in", LOAD_MS)
-			const entry = `[...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)})`
+			const entry = `[...document.querySelectorAll(".rail-item")].find((e) => e.getAttribute("aria-label") === ${JSON.stringify(channel)})`
 			await other.until(`!!${entry}`, "the channel on the other page")
 			await other.eval(`${entry}.click()`)
 			await other.until(`!!document.querySelector(".pbx-editor")`, "the other page's message box")
@@ -761,11 +773,11 @@ async function steps(page) {
 			assert.ok(added.status < 300, `Bo was not added to the conversation (${added.status})`)
 			// Bo opens the conversation.
 			await bo.until(
-				`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+				`(() => { const e = [...document.querySelectorAll(".rail-item")].find((e) => e.getAttribute("aria-label") === ${JSON.stringify(channel)});
 					if (!e) return null; e.setAttribute("data-e2e", "channel"); return true })()`,
 				"the conversation in Bo's sidebar"
 			)
-			await bo.click('[data-e2e="channel"]')
+			await bo.rail('[data-e2e="channel"]')
 			await bo.until(`!!document.querySelector(".pbx-editor")`, "the conversation, on Bo's page")
 			// Ada mentions Bo, chosen in the list an @ opens.
 			await page.click(".pbx-editor")
@@ -788,10 +800,11 @@ async function steps(page) {
 		}
 	})
 
-	// (The sidebar's row of the party named `name` on `on`, tagged `tag`.)
+	// (The rail's entry of the party named `name` on `on`, tagged `tag`: in this design, the rail at the right edge holds
+	// the channels and the parties.)
 	const partyRow = (on, name, tag) =>
 		on.until(
-			`(() => { const b = [...document.querySelectorAll("button.side-row")].find((b) => b.textContent.includes(${JSON.stringify(name)}));
+			`(() => { const b = [...document.querySelectorAll(".rail-item")].find((b) => (b.getAttribute("aria-label") || "").includes(${JSON.stringify(name)}));
 				if (!b) return null; b.setAttribute("data-e2e", ${JSON.stringify(tag)}); return true })()`,
 			`${name} in the sidebar`
 		)
@@ -801,8 +814,8 @@ async function steps(page) {
 	await test(page, "a direct conversation: unread until read, answered live", async () => {
 		try {
 			await partyRow(page, "Bo Builder", "bo")
-			await page.click('[data-e2e="bo"]')
-			await page.until(`!!document.querySelector('[data-e2e="bo"][aria-current="page"]') && !!document.querySelector(".pbx-editor")`, "the conversation with Bo")
+			await page.rail('[data-e2e="bo"]')
+			await page.until(`!!document.querySelector('[data-e2e="bo"].current') && !!document.querySelector(".pbx-editor")`, "the conversation with Bo")
 			await page.click(".pbx-editor")
 			await page.send("Input.insertText", {text: "A word in private"})
 			await page.key("Enter", "Enter", 13)
@@ -810,7 +823,7 @@ async function steps(page) {
 			// Bo, still in the channel, sees it unread in the sidebar; opened, it is read.
 			await partyRow(bo, "Ada Lovelace", "ada")
 			await bo.until(`document.querySelector('[data-e2e="ada"]').classList.contains("unread")`, "Ada's conversation marked unread on Bo's page")
-			await bo.click('[data-e2e="ada"]')
+			await bo.rail('[data-e2e="ada"]')
 			await bo.until(said("A word in private"), "the private message, on Bo's page")
 			await bo.until(`!document.querySelector('[data-e2e="ada"]').classList.contains("unread")`, "the conversation read")
 			// Bo answers, and Ada sees it come.
@@ -822,11 +835,11 @@ async function steps(page) {
 			// and once she has opened it, it stays read when she leaves it again (its thread's new reply shows as the
 			// dot on its reply count, not as the conversation's ring).
 			await page.until(
-				`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+				`(() => { const e = [...document.querySelectorAll(".rail-item")].find((e) => e.getAttribute("aria-label") === ${JSON.stringify(channel)});
 					if (!e) return null; e.setAttribute("data-e2e", "channel-back"); return true })()`,
 				"the channel in the sidebar"
 			)
-			await page.click('[data-e2e="channel-back"]')
+			await page.rail('[data-e2e="channel-back"]')
 			await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
 			await bo.until(
 				`(() => { const m = [...document.querySelectorAll(".msg")].filter((m) => !m.closest(".thread-pane"))
@@ -844,11 +857,11 @@ async function steps(page) {
 			await bo.key("Enter", "Enter", 13)
 			await partyRow(page, "Bo Builder", "bo")
 			await page.until(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`, "the thread's reply making Bo's conversation unread")
-			await page.click('[data-e2e="bo"]')
+			await page.rail('[data-e2e="bo"]')
 			await page.until(said("A word in private"), "the conversation with Bo again")
 			// (Told to the server a second after it shows.)
 			await sleep(2000)
-			await page.click('[data-e2e="channel-back"]')
+			await page.rail('[data-e2e="channel-back"]')
 			await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
 			await sleep(1500)
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread again once left")
@@ -881,8 +894,8 @@ async function steps(page) {
 				&& !!sound && sound.getAudioTracks().length > 0 && !a.paused })()`
 		try {
 			await partyRow(page, "Bo Builder", "bo")
-			await page.click('[data-e2e="bo"]')
-			await page.until(`!!document.querySelector('[data-e2e="bo"][aria-current="page"]')`, "the conversation with Bo")
+			await page.rail('[data-e2e="bo"]')
+			await page.until(`!!document.querySelector('[data-e2e="bo"].current')`, "the conversation with Bo")
 			await page.click('.main-head button[aria-label="Call"]')
 			await page.until(`!!document.querySelector(".call-panel") && !document.querySelector('[role="menu"]')`, "the call's panel at once, on Ada's page")
 			await page.until(`!!document.querySelector('.call-panel button[aria-label="Turn the camera on"]')`, "her camera off at first")
@@ -940,11 +953,11 @@ async function steps(page) {
 		}
 		// Back to the channel, for the steps after.
 		await page.until(
-			`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+			`(() => { const e = [...document.querySelectorAll(".rail-item")].find((e) => e.getAttribute("aria-label") === ${JSON.stringify(channel)});
 				if (!e) return null; e.setAttribute("data-e2e", "channel-back"); return true })()`,
 			"the channel in the sidebar"
 		)
-		await page.click('[data-e2e="channel-back"]')
+		await page.rail('[data-e2e="channel-back"]')
 		await page.until(`!!document.querySelector(".pbx-editor") && ${said("Look at this, @bo")}`, "the channel again")
 	})
 

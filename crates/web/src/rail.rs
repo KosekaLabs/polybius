@@ -19,7 +19,7 @@
 use std::{cell::RefCell, f64::consts::PI, rc::Rc};
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{AgentJob, Id};
+use polybius_protocol::{AgentJob, Id, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -375,10 +375,12 @@ pub fn Rail() -> View {
         (match more.get_clone() {
             None => view! {},
             Some(button) => untrack(|| {
-                let choices = vec![
-                    Choice::new(Dialog::RailNewChannel, tr("New channel")).with_icon("add-circle"),
-                    Choice::new(Dialog::RailEdit, tr("Edit the sidebar")).with_icon("pen"),
-                ];
+                // (Making a channel is the real form, for those who may; editing the sidebar only shows.)
+                let mut choices = Vec::new();
+                if store.may(Act::CreateChannel) {
+                    choices.push(Choice::new(Dialog::NewChannel, tr("New channel")).with_icon("add-circle"));
+                }
+                choices.push(Choice::new(Dialog::RailEdit, tr("Edit the sidebar")).with_icon("pen"));
                 let pick = move |dialog| store.dialog.set(Some(dialog));
                 crate::menu::anchored(button, tr("Manage the sidebar"), choices, 0, pick, move || more.set(None))
             }),
@@ -389,24 +391,6 @@ pub fn Rail() -> View {
 /// What says that a panel of the rail's menu only shows.
 fn preview_note() -> View {
     view! { p(class="text-sm text-muted") { (tr("A preview: only an admin will have this, and nothing here is saved.")) } }
-}
-
-/// How making a channel from the rail's menu would look: nothing in it acts.
-pub fn new_channel_preview() -> View {
-    view! {
-        (preview_note())
-        label(class="mt-2 block") {
-            span(class="label") { (tr("Name")) }
-            input(class="field", placeholder=tr("Website redesign"), disabled=true)
-        }
-        label(class="mt-1 block") {
-            span(class="label") { (tr("Topic")) }
-            input(class="field", placeholder=tr("What this channel is for…"), disabled=true)
-        }
-        div(class="flex justify-end pt-2") {
-            button(r#type="button", class="btn btn-primary", aria-disabled="true") { (tr("Create the channel")) }
-        }
-    }
 }
 
 /// How moving, renaming and deleting the channels from the rail's menu would look: nothing in it acts.
