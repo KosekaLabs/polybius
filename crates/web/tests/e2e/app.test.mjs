@@ -1666,7 +1666,25 @@ async function steps(page) {
 		await page.touchDrag(words, {x: words.x, y: words.y - 140}, 40)
 		await page.until(`!!document.querySelector(".quick-search:not(.leaving) .quick-search-input")`, "the search to open")
 		await page.until(`document.activeElement === document.querySelector(".quick-search-input")`, "its field to take the focus")
-		await page.key("Escape", "Escape", 27)
+		// A tap on the list beside its rows puts it away, as a finger does on a phone. (Not Escape: a key pressed while
+		// no keyboard shows on screen tells the page a keyboard is plugged in, and Polybius's then gives way to the
+		// system's for the steps that follow.)
+		const beside = await page.eval(`(() => {
+			const list = document.querySelector(".quick-search-results")
+			const box = list.getBoundingClientRect()
+			const x = box.left + box.width / 2
+			// (Halfway between its last row and the keyboard: a finger nearer the keyboard is the keyboard's.)
+			const rows = [...list.children].map((row) => row.getBoundingClientRect().bottom)
+			const from = Math.max(box.top, ...rows)
+			const keyboard = document.querySelector(".pkb")
+			const to = keyboard && keyboard.getClientRects().length ? Math.min(box.bottom, keyboard.getBoundingClientRect().top) : box.bottom
+			const y = (from + to) / 2
+			return document.elementFromPoint(x, y) === list ? {x, y} : null
+		})()`)
+		assert.ok(beside, "a spot of the list beside its rows")
+		await page.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [beside]})
+		await sleep(60)
+		await page.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
 		// It stays in the page as it goes, taking no touch, and its field moves away.
 		await page.until(
 			`(() => { const s = document.querySelector(".quick-search.leaving"); return !!s && getComputedStyle(s).pointerEvents === "none" &&
@@ -1679,6 +1697,7 @@ async function steps(page) {
 			"the header back"
 		)
 		assert.ok(await page.eval(`document.querySelector(".pbx-editor").textContent.includes("Ok")`), "the words are still in the box")
+		assert.equal(await page.eval(`document.documentElement.classList.contains("hard-keys")`), false, "the phone still types with Polybius's keyboard")
 	})
 
 	// (Tapped, a transcript brought up the system's keyboard; a terminal kept it on purpose.)
@@ -1704,6 +1723,9 @@ async function steps(page) {
 		)
 		// (Its scroller took a keyboard's height of room under it, a large empty space: the box rises on its own.)
 		assert.equal(await page.eval(`document.querySelector(".pbx-preview .voice-said-scroll").hasAttribute("data-keyboard-room")`), false, "no keyboard's room under the transcript")
+		// (Once the keyboard stands still, and the box risen with it: measured as it rose, a tap meant for a word lands on a key.)
+		await page.until(`!document.documentElement.classList.contains("own-keyboard-moving")`, "the keyboard to stand still")
+		await page.still(said)
 		// Two quick taps on its first word select that word, and only it (an iPhone selected all that followed).
 		const first = await page.eval(`(() => {
 			const field = document.querySelector(${JSON.stringify(said)})
