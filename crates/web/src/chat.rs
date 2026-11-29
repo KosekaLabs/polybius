@@ -162,12 +162,12 @@ pub(crate) fn hold_to_open(store: Store, held: Held) -> impl Fn(web_sys::Pointer
 
 /// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
 /// else its topic; a ring around the picture when something new was posted, and a stop over it while a voice message
-/// from the channel plays. For whoever manages it, a gear on hover at the pill's end opens its settings (a long press
-/// does on a touch screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
+/// from the channel plays. On hover, a button at the pill's end opens what is about it (its people, its instructions,
+/// and its settings for whoever manages it), as a party's entry opens its profile (a long press does on a touch
+/// screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
 /// which also opens its settings when a finger holds it and lifts without moving).
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
-    let manages = create_selector(move || store.may_in(Act::EditChannel, id));
     let held = hold_to_open(store, Held::Details(id));
     let line = create_selector(move || {
         let me = store.me_id();
@@ -193,7 +193,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
     // (The long press of whoever sets the order is the dragging's: see `reorder.js`.)
     let admin = move || store.may_untracked(Act::OrderChannels);
     view! {
-        div(class=move || if manages.get() { "side-entry manageable" } else { "side-entry" }, data-reorder-id=id.to_string()) {
+        div(class="side-entry with-action", data-reorder-id=id.to_string()) {
         (stop_voice)
         button(
             r#type="button",
@@ -201,11 +201,11 @@ fn sidebar_row(store: Store, id: Id) -> View {
             aria-current=move || if store.current.get() == Some(id) && store.screen.get() == Screen::Chat { "page" } else { "false" },
             data-reorder-handle="",
             on:click=move |_| store.open(id),
-            on:pointerdown=move |e: web_sys::PointerEvent| if manages.get_untracked() && !admin() { held(e) },
+            on:pointerdown=move |e: web_sys::PointerEvent| if !admin() { held(e) },
             on:pointermove=held,
             on:pointerup=held,
             on:pointercancel=held,
-            on:contextmenu=move |e: web_sys::MouseEvent| if manages.get_untracked() && HELD_PRESS.get() { e.prevent_default() },
+            on:contextmenu=move |e: web_sys::MouseEvent| if HELD_PRESS.get() { e.prevent_default() },
         ) {
             (match shown.get_clone() {
                 Some((title, picture, channel_icon)) => {
@@ -227,20 +227,15 @@ fn sidebar_row(store: Store, id: Id) -> View {
                 None => view! {},
             })
         }
-        (if manages.get() {
-            view! {
-                button(
-                    r#type="button",
-                    class="btn btn-icon side-action side-gear",
-                    aria-label=tr("The channel's settings"),
-                    title=tr("The channel's settings"),
-                    data-reorder-hold="",
-                    on:click=move |_| crate::channels::open_details(store, id),
-                ) { (icon("settings-minimalistic", "h-5 w-5")) }
-            }
-        } else {
-            view! {}
-        })
+        // What is about the channel, for everyone in it, as a party's entry has its profile.
+        button(
+            r#type="button",
+            class="btn btn-icon side-action side-gear",
+            aria-label=tr("About the channel"),
+            title=tr("About"),
+            data-reorder-hold="",
+            on:click=move |_| crate::channels::open_details(store, id),
+        ) { (icon(ABOUT_ICON, "h-5 w-5")) }
         }
     }
 }
@@ -1361,29 +1356,32 @@ fn hold_bottom(list: NodeRef) {
     });
 }
 
-/// A channel's repository, from one button at the header's end, where a direct conversation's profile button stands: its
-/// icon says what a press shows (the repository from the chat, the chat from the repository), and it alone shows in it.
-fn pane_switch(store: Store, has_code: bool) -> View {
-    if !has_code {
+/// What the stage shows, chosen at the header's end in one toggle of icons (the settings' segmented control, of glass
+/// over the conversation): a channel's chat, its repository (if it has one) and what is about it (its people, its
+/// instructions, its settings for those who change them); a direct conversation's chat and its other party's profile
+/// (one's own, in one's notes to self). Each icon is named for screen readers and in its tooltip.
+fn stage_toggle(store: Store, panes: Vec<(Pane, &'static str, String)>, label: &'static str) -> View {
+    if panes.len() < 2 {
         return view! {};
     }
-    let on_folder = create_selector(move || store.pane.get() == Pane::Folder);
-    let label = move || if on_folder.get() { tr("Chat") } else { tr("Repo") };
-    view! {
-        button(
-            r#type="button",
-            class="btn btn-icon btn-glass h-10 w-10 shrink-0",
-            aria-label=label,
-            title=label,
-            on:click=move |_| {
-                let to = if on_folder.get_untracked() { Pane::Chat } else { Pane::Folder };
-                crate::ui::cross_fade(move || store.pane.set(to));
-            },
-        ) {
-            (move || if on_folder.get() { icon("chat-round-line", "h-5 w-5") } else { icon("folder-with-files", "h-5 w-5") })
-        }
-    }
+    let segments = panes
+        .into_iter()
+        .map(|(pane, glyph, name)| {
+            crate::ui::Segment::new(pane, icon(glyph, "h-5 w-5")).named(name.clone()).with_tip(name)
+        })
+        .collect();
+    crate::ui::segmented(
+        segments,
+        move || Some(store.pane.get()),
+        move |to: Pane| crate::ui::cross_fade(move || store.pane.set(to)),
+        "segmented-glass segmented-icons shrink-0",
+        label,
+    )
 }
+
+/// The icon of what is about a channel (its people, its instructions, its settings): in its header's toggle, and on its
+/// entry in the sidebar, where a party's has its profile's.
+pub const ABOUT_ICON: &str = "info-circle";
 
 /// How many of a channel's people its header shows pictures of; their number says how many it has.
 const HEADER_FACES: usize = 3;
@@ -1452,33 +1450,30 @@ fn conversation_header(store: Store) -> View {
                                 }
                             }
                         };
-                        // Their profile (one's own, in one's notes to self), from a button at the header's end too, as
-                        // from their entry's.
-                        let profile_button = match profile_target {
-                            Some(user) => {
-                                let label = if Some(user) == profile_of {
+                        // The stage's toggle: a direct conversation's chat and its other party's profile (one's own,
+                        // in one's notes to self); a channel's chat, its repository and what is about it.
+                        let toggle = match (kind, profile_target) {
+                            (ChannelKind::Direct, Some(user)) => {
+                                let profile = if Some(user) == profile_of {
                                     trf("{name}'s profile", &[("name", &title)])
                                 } else {
                                     tr("Your profile").to_owned()
                                 };
-                                // (On the profile, it brings the conversation back.)
-                                let on_profile = create_selector(move || store.pane.get() == Pane::Profile);
-                                view! {
-                                    button(
-                                        r#type="button",
-                                        class="btn btn-icon btn-glass h-10 w-10",
-                                        aria-label=move || if on_profile.get() { tr("Back to the conversation").to_owned() } else { label.clone() },
-                                        title=move || if on_profile.get() { tr("Conversation") } else { tr("Profile") },
-                                        on:click=move |_| {
-                                            let to = if on_profile.get_untracked() { Pane::Chat } else { Pane::Profile };
-                                            crate::ui::cross_fade(move || store.pane.set(to));
-                                        },
-                                    ) {
-                                        (if on_profile.get() { icon("chat-round-line", "h-5 w-5") } else { icon("user-circle", "h-5 w-5") })
-                                    }
-                                }
+                                stage_toggle(
+                                    store,
+                                    vec![(Pane::Chat, "chat-round-line", tr("Chat").to_owned()), (Pane::Profile, "user-circle", profile)],
+                                    tr("What shows"),
+                                )
                             }
-                            None => view! {},
+                            (ChannelKind::Channel, _) => {
+                                let mut panes = vec![(Pane::Chat, "chat-round-line", tr("Chat").to_owned())];
+                                if has_code {
+                                    panes.push((Pane::Folder, "folder-with-files", tr("Repo").to_owned()));
+                                }
+                                panes.push((Pane::Details, ABOUT_ICON, tr("About").to_owned()));
+                                stage_toggle(store, panes, tr("What shows"))
+                            }
+                            _ => view! {},
                         };
                         let people = header_faces(&members, &leads);
                         // (Its number counts all of its people, those pictured included.)
@@ -1500,42 +1495,29 @@ fn conversation_header(store: Store) -> View {
                                     None => crate::channels::toggle_details(store, id),
                                 },
                             ) { (lines) }
-                            // From the header's end inwards: the stage's switch (a channel's repository, or a direct
-                            // conversation's profile), the call, then a channel's people.
-                            // The channel's people, which open its details and settings in the stage; there, the same
-                            // button brings the conversation back, as a direct conversation's profile button does.
+                            // From the header's end inwards: the stage's toggle, the call, then a channel's people,
+                            // their pictures and their number, which open what is about it.
                             (if kind == ChannelKind::Channel {
-                                let on_details = create_selector(move || store.pane.get() == Pane::Details);
-                                let people = people.clone();
-                                let inside = move || {
-                                    if on_details.get() {
-                                        return icon("chat-round-line", "h-5 w-5");
-                                    }
-                                    let faces: Vec<View> = people
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(index, user)| {
-                                            let user = *user;
-                                            let style = if index == 0 { "" } else { "margin-right: -0.875rem" };
-                                            view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
-                                        })
-                                        .collect();
-                                    // Read from the right: its first face at the pill's end, each next one to its left,
-                                    // over half of the one before.
-                                    view! {
-                                        span(class="pr-1/2 text-xs tabular-nums") { (count.to_string()) }
-                                        span(class="flex flex-row-reverse") { (faces) }
-                                    }
-                                };
+                                let faces: Vec<View> = people
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, user)| {
+                                        let user = *user;
+                                        let style = if index == 0 { "" } else { "margin-right: -0.875rem" };
+                                        view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]", style=style) { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
+                                    })
+                                    .collect();
                                 view! {
                                     button(
                                         r#type="button",
-                                        class=move || if on_details.get() { "btn btn-icon btn-glass h-10 w-10 shrink-0" } else { "btn btn-glass h-10 shrink-0 gap-1/3 rounded-full pl-1 pr-1/2" },
-                                        aria-label=move || if on_details.get() { tr("Back to the conversation") } else { tr("The channel's people and details") },
-                                        title=move || if on_details.get() { tr("Conversation") } else { "" },
-                                        on:click=move |_| crate::channels::toggle_details(store, id),
+                                        class="btn btn-glass h-10 shrink-0 gap-1/3 rounded-full pl-1 pr-1/2",
+                                        aria-label=tr("The channel's people"),
+                                        on:click=move |_| crate::channels::open_details(store, id),
                                     ) {
-                                        (inside)
+                                        // Read from the right: its first face at the pill's end, each next one to its left,
+                                        // over half of the one before.
+                                        span(class="pr-1/2 text-xs tabular-nums") { (count.to_string()) }
+                                        span(class="flex flex-row-reverse") { (faces) }
                                     }
                                 }
                             } else {
@@ -1547,8 +1529,7 @@ fn conversation_header(store: Store) -> View {
                             } else {
                                 view! {}
                             })
-                            (pane_switch(store, has_code))
-                            (profile_button)
+                            (toggle)
                         }
                     }
                     None => view! { div(class="flex-1") },
