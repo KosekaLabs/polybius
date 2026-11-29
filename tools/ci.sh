@@ -44,6 +44,16 @@ step "web build" bash -c 'cd crates/web && trunk build'
 # The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits.
 step "browser test" node crates/web/tests/e2e/app.test.mjs
 grep -hE "measured:" "$LOGS"/browser-test.log 2>/dev/null | sed 's/^/      /'
+# The same, the person's page in Gecko and in WebKit (tests/e2e/engines.mjs, through Playwright): Polybius works in all
+# three engines. Playwright is not the repository's: POLYBIUS_PLAYWRIGHT and PLAYWRIGHT_BROWSERS_PATH say where it is,
+# set by the file $POLYBIUS_CI_ENV (~/tmp/ci/env if not given) when there; without them, these steps fail.
+CI_ENV="${POLYBIUS_CI_ENV:-$HOME/tmp/ci/env}"
+# shellcheck disable=SC1090
+[ -f "$CI_ENV" ] && . "$CI_ENV"
+for engine in firefox webkit; do
+	step "browser test in $engine" env POLYBIUS_E2E_ENGINE=$engine node crates/web/tests/e2e/app.test.mjs
+	grep -hE "measured" "$LOGS/browser-test-in-$engine.log" 2>/dev/null | sed 's/^/      /'
+done
 # Speed against the live version: no more than 20 % slower (tools/speed-vs-live.sh).
 step "speed vs live" tools/speed-vs-live.sh
 grep -hE "measured:|^live:" "$LOGS"/speed-vs-live.log 2>/dev/null | sed 's/^/      /'
