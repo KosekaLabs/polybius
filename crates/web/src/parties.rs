@@ -578,7 +578,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let lines = party_lines(store, user_id, now, Lines::Entry);
     let held = crate::chat::hold_to_open(store, crate::chat::Held::Profile(user_id));
     view! {
-        div(class="side-entry with-profile") {
+        div(class="side-entry with-action") {
             (stop_voice)
             button(
                 r#type="button",
