@@ -288,7 +288,7 @@ async fn subscriptions_of(state: &AppState, user_ids: &[Id]) -> ApiResult<Vec<Pu
 fn preview(message: &Message, language: &impl Language) -> String {
     let text = message.notice.as_ref().map_or_else(|| message.body.clone(), |notice| notice.render(language));
     let body =
-        polybius_protocol::marks::replace(&text, |id| message.attachments.iter().find(|a| a.id == id).map(|a| a.name.clone()));
+        polybius_protocol::marks::replace(&text, |id| message.attachments.iter().find(|a| a.id == id).map(|a| format!(" {} ", a.name)));
     let parts: Vec<&str> = body.split_whitespace().collect();
     let text: String =
         parts.join(" ").chars().filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>' | '~' | '\u{FFFC}')).collect();
