@@ -33,6 +33,10 @@ Shows the address people open and its port; with `N` (1 to 65535), moves Polybiu
 
 Runs the agents' self-test: an agent's life through the code that runs it (a request, its turn, its tools, its commits coming in, a rollover…), with a stand-in for its harness, so no model is called. Every update runs it on the new version first, and refuses a version that fails it.
 
+### `polybius rehearse-migration`
+
+Starts this version on copies of the installation's databases (its accounts and every workspace's), never on the databases themselves: it migrates each copy, reads every row of it, says what it found, and removes the copies. Every update runs it on the new version first, with copies it makes while it holds each database, and refuses a version that fails it. Run by hand while the server runs, it copies the files as they are and tries a second copy before failing, as the server may have been writing one meanwhile. `--copies FOLDER` rehearses on copies already made (a folder marked as a rehearsal's: never the data folder).
+
 ### `polybius help`
 
 Shows the command line's help: every command in one line or a few.
