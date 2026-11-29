@@ -24,7 +24,12 @@ import {fileURLToPath} from "node:url"
 import net from "node:net"
 import http from "node:http"
 
+import {EnginePage, Unsupported, engineOf} from "./engines.mjs"
+
 const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
+// The engine the person's page runs in: Chromium (the default), or Gecko (`firefox`, through Playwright: engines.mjs).
+// The other people, and the sign-up's passkey, stay in Chromium.
+const ENGINE = process.env.POLYBIUS_E2E_ENGINE || "chromium"
 const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E_ONLY) : null
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
@@ -269,6 +274,11 @@ class Page {
 	}
 }
 
+// The page's own methods (waiting, clicking, typing) serve a page in another engine too: they speak through `send`.
+for (const name of Object.getOwnPropertyNames(Page.prototype)) {
+	if (!["constructor", "send"].includes(name) && !(name in EnginePage.prototype)) EnginePage.prototype[name] = Page.prototype[name]
+}
+
 // Once a step fails, the steps after it (which build on it) are not tried.
 let stopped = false
 
@@ -288,6 +298,10 @@ async function test(page, name, body) {
 		checks++
 		console.log(`ok ${name}`)
 	} catch (error) {
+		if (error instanceof Unsupported) {
+			console.log(`left out in ${ENGINE}: ${name} (${error.message})`)
+			return
+		}
 		failures++
 		console.error(`FAIL ${name}\n  ${(error.stack || error.message).split("\n").slice(0, 8).join("\n  ")}`)
 		if (page.console.length) console.error(`  console:\n    ${page.console.slice(-10).join("\n    ")}`)
@@ -571,6 +585,17 @@ function api(page, method, path, body) {
 
 async function steps(page) {
 	await test(page, "the first account is made with its passkey", () => signUp(page, "Ada Lovelace", "ada"))
+	// In another engine, the person goes on there, signed in with the session the passkey opened.
+	if (ENGINE !== "chromium" && !stopped) {
+		const {cookies} = await page.send("Network.getCookies", {urls: [site]})
+		// (A camera and a microphone made up by the browser, granted without asking, as Chromium's flags do there.)
+		const media = {"media.navigator.streams.fake": true, "media.navigator.permission.disabled": true}
+		const browser = await engineOf(ENGINE).launch(ENGINE === "firefox" ? {firefoxUserPrefs: media} : {})
+		cleanups.unshift(() => browser.close().catch(() => {}))
+		page = await EnginePage.open(browser, cookies, site)
+		await page.until(`!!document.querySelector("aside, nav")`, `the app in ${ENGINE}`, LOAD_MS)
+		console.log(`(the steps go on in ${ENGINE})`)
+	}
 
 	const channel = "Testing room"
 	let channelId = null
@@ -1373,7 +1398,8 @@ async function steps(page) {
 			return median(times)
 		}
 		const scroller = `(() => { let e = [...document.querySelectorAll(".msg")].at(-1); while (e && !(e.scrollHeight > e.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(e).overflowY))) e = e.parentElement; return e })()`
-		const layouts = async () => (await page.send("Performance.getMetrics")).metrics.find((m) => m.name === "LayoutCount").value
+		// (Chromium counts the page's layouts; another engine does not tell: none counted there.)
+		const layouts = async () => (page instanceof EnginePage ? 0 : (await page.send("Performance.getMetrics")).metrics.find((m) => m.name === "LayoutCount").value)
 		await page.send("Performance.enable", {})
 		const scrolled = async () => {
 			await page.eval(`(${scroller}).scrollTop = (${scroller}).scrollHeight`)
@@ -1422,7 +1448,7 @@ async function steps(page) {
 			}
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
-			console.log(`  measured: ${said}`)
+			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
 			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
 			console.log(`  speed: typing=${typing} caret=${caret} scroll=${scroll.ms} erasing=${erasing}`)
 			if (typing <= BUDGET.typing && caret <= BUDGET.caret && erasing <= BUDGET.erasing && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
