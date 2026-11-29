@@ -1,0 +1,131 @@
+/* The preview's guided tour (tour.js): a veil over the app with a hole round what a step lights, and a card of the
+   dialogs' glass beside it. The veil and the hole let every touch through (each change can be tried while its step
+   shows); only the card takes them. Over the dialogs (70) and Polybius's keyboard (72), under the notices of an
+   update (85). */
+
+.tour-veil,
+.tour-hole {
+	position: fixed;
+	z-index: 80;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity 0.3s var(--ease-out, ease);
+}
+
+/* No hole (a step that lights nothing, the offer): the whole app dimmed. */
+.tour-veil {
+	inset: 0;
+	background: rgb(0 0 0 / 0.42);
+}
+
+.tour-veil[data-shown] {
+	opacity: 1;
+}
+
+/* The hole: the app dimmed all round it by its shadow, its edge lit softly. It glides from one step's place to the
+   next. */
+.tour-hole {
+	border-radius: 18px;
+	box-shadow:
+		0 0 0 2px rgb(255 255 255 / 0.55),
+		0 0 0 200vmax rgb(0 0 0 / 0.42);
+	transition:
+		opacity 0.3s var(--ease-out, ease),
+		left 0.36s var(--ease-out, ease),
+		top 0.36s var(--ease-out, ease),
+		width 0.36s var(--ease-out, ease),
+		height 0.36s var(--ease-out, ease);
+}
+
+.tour-hole[data-shown] {
+	opacity: 1;
+}
+
+.tour-card {
+	position: fixed;
+	z-index: 81;
+	left: 0;
+	top: 0;
+	width: min(24rem, calc(100vw - 24px));
+	padding: var(--space, 10px) calc(var(--space, 10px) * 1.4);
+	border-radius: 22px;
+	color: rgb(var(--text));
+	transition:
+		left 0.36s var(--ease-out, ease),
+		top 0.36s var(--ease-out, ease),
+		opacity 0.2s ease;
+}
+
+.tour-card[data-moving] {
+	opacity: 0.6;
+	pointer-events: none;
+}
+
+.tour-offer {
+	width: min(26rem, calc(100vw - 24px));
+	padding: calc(var(--space, 10px) * 1.8);
+}
+
+.tour-count {
+	margin: 0;
+	color: rgb(var(--faint));
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+}
+
+.tour-offer .tour-count {
+	margin-top: var(--space, 10px);
+	text-align: center;
+}
+
+.tour-title {
+	margin: 0.15rem 0 0.35rem;
+	font-size: 1.0625rem;
+	font-weight: 700;
+	letter-spacing: -0.01em;
+}
+
+.tour-offer .tour-title {
+	font-size: 1.25rem;
+}
+
+.tour-text {
+	margin: 0;
+	color: rgb(var(--muted));
+	font-size: 0.9rem;
+	line-height: 1.5;
+}
+
+.tour-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space, 10px);
+	margin-top: var(--space, 10px);
+}
+
+.tour-offer .tour-bar {
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	margin-top: calc(var(--space, 10px) * 1.4);
+}
+
+.tour-moves {
+	display: flex;
+	gap: calc(var(--space, 10px) * 0.5);
+}
+
+.tour-quit {
+	padding-inline: 0;
+	background: transparent;
+	box-shadow: none;
+	color: rgb(var(--faint));
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.tour-veil,
+	.tour-hole,
+	.tour-card {
+		transition: none;
+	}
+}
