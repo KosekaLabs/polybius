@@ -1000,7 +1000,10 @@ mod tests {
         };
         take(&state, 1, 1, draft, general.clone()).await;
         let events = heard.drain();
-        let relayed: Vec<_> = events.iter().filter(|(_, e)| matches!(e, Event::Draft(_))).collect();
+        // (Her own other pages get it too, for their box to follow.)
+        let own = |who: &Option<Vec<Id>>| who.as_deref() == Some(&[1][..]);
+        assert!(events.iter().any(|(who, e)| own(who) && matches!(e, Event::Draft(_))), "to her other pages");
+        let relayed: Vec<_> = events.iter().filter(|(who, e)| !own(who) && matches!(e, Event::Draft(_))).collect();
         assert_eq!(relayed.len(), 1);
         assert_eq!(relayed[0].0.as_deref(), Some(&[4][..]), "to the agent alone, never to Bo");
         let Event::Draft(shown) = &relayed[0].1 else { panic!() };
