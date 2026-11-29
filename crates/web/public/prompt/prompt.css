@@ -680,7 +680,7 @@
 }
 
 /* A sound file (not a voice message), as its message shows it (Polybius's `.audio-chip`): an outlined pill, round
-   play on the accent, where it is and its length, a thin line to seek along with its knob, its speed and its type. As
+   play on the accent, where it is and its length, a thin line to seek along with its knob and its speed (no type). As
    tall as two of the text's lines with its margins, centred on its line (as a voice message). Its parts are played
    by `public/audio/files.js`. */
 .pbx-chip.pbx-audio {
@@ -806,17 +806,6 @@
 	font-variant-numeric: tabular-nums;
 	text-align: center;
 	cursor: pointer;
-}
-
-.pbx-audio-type {
-	flex: none;
-	padding: 0.3em 0.55em;
-	border-radius: 9999px;
-	background-color: var(--pbx-hover);
-	color: var(--pbx-muted);
-	font-size: 0.75em;
-	font-weight: 600;
-	letter-spacing: 0.02em;
 }
 
 /* A file being moved in the text (held, then dragged): the file itself stands where it would land, lifted from the

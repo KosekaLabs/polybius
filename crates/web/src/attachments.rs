@@ -365,7 +365,6 @@ pub fn audio_chip_html(attachment: &Attachment) -> String {
             r#"<span class="audio-chip-time"><span data-part="at">0:00</span> / <span data-part="total">{total}</span></span>"#,
             r#"<span class="audio-chip-track" data-part="track" role="slider" tabindex="0" aria-label="{position}" aria-valuemin="0" aria-valuemax="{max:.0}" aria-valuenow="0"><span class="audio-chip-line"></span></span>"#,
             r#"<button type="button" class="audio-chip-speed" data-part="speed" aria-label="{speed_label}" title="{speed_label}">1×</button>"#,
-            r#"<span class="audio-chip-type">{label}</span>"#,
             r#"<a class="audio-chip-download" data-part="download" href="{href}" download="{name}" aria-label="{download}" title="{download}"></a>"#,
             r#"</span>"#,
         ),
@@ -381,7 +380,6 @@ pub fn audio_chip_html(attachment: &Attachment) -> String {
         speed_label = speed_label,
         href = escape(&download_url(attachment)),
         download = download,
-        label = escape(&type_label(attachment)),
     )
 }
 

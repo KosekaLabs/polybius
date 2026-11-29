@@ -2,8 +2,8 @@
 // one at a time, wherever their element shows: in a message (`attachments::audio_chip_html`) and in the message box
 // (`prompt.js`, `drawAudio`). Their element is not a voice message's: no bars and no transcript (an agent transcribes
 // one with its own tool, if asked), no limit to its length. It has play (pause while it plays), where it is and its
-// length, a line to seek along (pressed or dragged, it goes there; with the keyboard, the arrows), its speed, its type
-// and, in a message, a download button.
+// length, a line to seek along (pressed or dragged, it goes there; with the keyboard, the arrows), its speed and,
+// in a message, a download button.
 //
 // An element says what it plays with `data-audio` (its address: the server's, or the box's own copy of a file still
 // uploading) and its length, when known, with `data-ms`; its parts are named by `data-part` (play, at, total, track,
