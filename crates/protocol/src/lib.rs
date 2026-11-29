@@ -2006,6 +2006,13 @@ pub enum Event {
         thread_root: Option<Id>,
         draft: Option<Draft>,
     },
+    /// A page's change to its writer's own draft was taken: the revision it made (sent to that page alone), which its
+    /// next change is made on (`DraftUpdate::base`).
+    DraftTaken {
+        channel_id: Id,
+        thread_root: Option<Id>,
+        revision: u64,
+    },
     /// A party read a place further (sent to the conversation's members).
     Read(ReadMark),
     /// A channel was archived, brought back or deleted, so the list of archived channels changed (sent to the heads).

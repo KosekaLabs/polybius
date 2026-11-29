@@ -27,13 +27,12 @@ step() { # step NAME COMMAND...: runs it, keeps its output, says how it went
 		FAILED+=("$name")
 	fi
 }
-# Clippy passes only with no warning at all.
-clippy_clean() { "$@" 2>&1 | tee /dev/stderr | { ! grep -qE '^(warning|error)'; }; }
 
 echo "== Polybius CI on $COMMIT${DIRTY:+ (uncommitted changes: this round does not count)}"
-step "server clippy" clippy_clean cargo clippy -p polybius-server -p polybius-protocol --all-targets
+# (Clippy passes only with no lint at all: `-D warnings`; cargo's own notes about the workspace do not count.)
+step "server clippy" cargo clippy -p polybius-server -p polybius-protocol --all-targets -- -D warnings
 step "server tests" cargo test -p polybius-server -p polybius-protocol
-step "web clippy" bash -c 'cd crates/web && cargo clippy --target wasm32-unknown-unknown 2>&1 | tee /dev/stderr | { ! grep -qE "^(warning|error)"; }'
+step "web clippy" bash -c 'cd crates/web && cargo clippy --target wasm32-unknown-unknown -- -D warnings'
 step "web tests" bash -c 'cd crates/web && cargo test'
 for t in crates/web/tests/prompt/*.test.mjs crates/web/tests/voice/*.test.mjs crates/web/tests/ui/*.test.mjs; do
 	step "js $(basename "$t" .test.mjs)" node "$t"

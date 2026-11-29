@@ -512,6 +512,14 @@ pub fn narrow() -> bool {
     web_sys::window().and_then(|w| w.match_media("(max-width: 767px)").ok().flatten()).is_some_and(|q| q.matches())
 }
 
+/// The latest page of a conversation in place of what showed further back, with what arrived live after it while it
+/// loaded (nothing of what showed before it: there is no hole).
+fn latest_with_newer(latest: Vec<Message>, shown: &mut Vec<Message>) -> Vec<Message> {
+    let last = latest.last().map_or(0, |m| m.id);
+    let newer: Vec<Message> = std::mem::take(shown).into_iter().filter(|m| m.id > last).collect();
+    merge(latest, newer)
+}
+
 /// Messages merged by id, oldest first: what was loaded, and what arrived live meanwhile.
 fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec<Message> {
     for message in more {
@@ -973,7 +981,7 @@ impl Store {
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     self.conversation.more_before.set(messages.len() == PAGE);
                     if further_back {
-                        self.conversation.messages.set(messages);
+                        self.conversation.messages.update(|shown| *shown = latest_with_newer(messages, shown));
                     } else {
                         // A message that arrived live while the page was loading is kept.
                         self.conversation.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
@@ -1054,13 +1062,14 @@ impl Store {
             return;
         }
         self.conversation.to_end.set(true);
+        // (From now on, what arrives live joins what shows, and is kept once the latest page is in.)
+        self.conversation.more_after.set(false);
         spawn_local(async move {
             match page((id, None), None).await {
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     self.conversation.more_before.set(messages.len() == PAGE);
-                    self.conversation.more_after.set(false);
                     self.conversation.target.set(None);
-                    self.conversation.messages.set(messages);
+                    self.conversation.messages.update(|shown| *shown = latest_with_newer(messages, shown));
                 }
                 Ok(_) => {}
                 Err(e) => self.fail(e),
@@ -1222,6 +1231,10 @@ impl Store {
             Event::MessagePosted { message, root } => {
                 // Its agent answering in a place takes the place's error bar away.
                 let place = (message.channel_id, message.thread_root);
+                // (One's own message seen arriving: the sending keys kept there are done with.)
+                if message.author_id == self.me_id() {
+                    crate::composer::forget_send_keys(place);
+                }
                 if !message.by_polybius
                     && self.faults.with_untracked(|f| {
                         f.iter().any(|f| (f.channel_id, f.thread_root) == place && f.agent_id == message.author_id)
@@ -1385,6 +1398,7 @@ impl Store {
             Event::DraftStale { channel_id, thread_root, draft } => {
                 crate::drafts::take_stale(*self, (channel_id, thread_root), draft.as_ref());
             }
+            Event::DraftTaken { channel_id, thread_root, revision } => crate::drafts::taken((channel_id, thread_root), revision),
             Event::DraftEnded { user_id, channel_id, thread_root, .. } => {
                 if user_id == self.me_id() {
                     crate::drafts::take_own_ended(*self, (channel_id, thread_root));

@@ -141,14 +141,25 @@ impl Drafts {
         self.last_revision
     }
 
-    /// Whether a change from `page`, made on the revision `base`, is stale: the draft was changed since by another
-    /// page (or ended). A change with no base (a draft begun on its page), or none from a page that names itself, never is.
+    /// Whether a change from `page`, made on the revision `base` (none: the page knew of no draft there), is stale: the
+    /// draft was changed since by another page, or ended. A change from no page (an agent's, an older client's) never
+    /// is, nor one on a draft read back after a restart, until its first change (no page made it: what was typed while
+    /// the server was away goes).
     fn stale(&self, key: Key, base: Option<u64>, page: Option<&str>) -> bool {
-        let (Some(base), Some(page)) = (base, page) else { return false };
-        match self.kept.get(&key) {
-            Some(kept) => kept.revision != base && kept.page.as_deref() != Some(page),
-            None => self.ended_at.get(&key).is_some_and(|ended| *ended > base),
+        let Some(page) = page else { return false };
+        match (self.kept.get(&key), base) {
+            (Some(kept), _) if kept.page.is_none() || kept.page.as_deref() == Some(page) => false,
+            (Some(kept), Some(base)) => kept.revision != base,
+            // (It knew of none, and another page wrote one since.)
+            (Some(_), None) => true,
+            (None, Some(base)) => self.ended_at.get(&key).is_some_and(|ended| *ended > base),
+            (None, None) => false,
         }
+    }
+
+    /// The revision of the draft `key`, if there is one.
+    pub fn revision(&self, key: Key) -> Option<u64> {
+        self.kept.get(&key).map(|kept| kept.revision)
     }
 
     fn shares(&self, user: Id) -> bool {
@@ -501,6 +512,12 @@ pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate
         state.live.send_to(connection, Event::DraftStale { channel_id: key.1, thread_root: key.2, draft });
         return;
     }
+    // The page is told the revision its change made, which its next one is made on.
+    if let Some(draft) = &is
+        && was.as_ref() != Some(&same_as(draft))
+    {
+        state.live.send_to(connection, Event::DraftTaken { channel_id: key.1, thread_root: key.2, revision: draft.revision });
+    }
     tell(state, outcome.told);
     // The writer's other pages follow it: their message box there shows what this one does.
     if is.as_ref().map(same_as) != was {
@@ -796,8 +813,19 @@ mod tests {
         assert!(drafts.draft(key).is_none());
         assert!(drafts.update(ADA, 2, from("desk", None, "Another"), Vec::new(), &members(), 7_000).stale.is_none());
         assert_eq!(drafts.draft(key).unwrap().body, "Another");
-        // A page that names no base or no page (an older client) is never refused.
+        // The phone, which knew of no draft there (it had sent its own), wakes and says its box is empty: refused, for
+        // the computer has begun one since.
+        let outcome = drafts.update(ADA, 3, from("phone", None, ""), Vec::new(), &members(), 7_500);
+        assert_eq!(outcome.stale.flatten().map(|d| d.body), Some("Another".to_owned()));
+        assert_eq!(drafts.draft(key).unwrap().body, "Another");
+        // A page that names no page (an agent, an older client) is never refused.
         assert!(drafts.update(ADA, 4, update("Plain"), Vec::new(), &members(), 8_000).stale.is_none());
+        // Read back after a restart, a draft takes its first change from any page: what was typed meanwhile goes.
+        let mut restarted = self::drafts();
+        restarted.restore(vec![(key, "Kept".into(), Vec::new(), 1, 1, members())], Vec::new());
+        let outcome = restarted.update(ADA, 5, from("phone", Some(1), "Kept, and typed while it was away"), Vec::new(), &members(), 9_000);
+        assert!(outcome.stale.is_none());
+        assert_eq!(restarted.draft(key).unwrap().body, "Kept, and typed while it was away");
     }
 
     #[test]

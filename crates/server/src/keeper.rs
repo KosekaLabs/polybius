@@ -788,9 +788,12 @@ mod tests {
         // Processes that look like keepers: of this folder (one held, one not), and of another.
         let keeper = |sockets: &Path| {
             let spec = sockets.join("session-1-0").join("keeper.json");
+            // (A shell that waits on its input, never written: it forks nothing, so no child of it ever shows this
+            // command line for a moment, as one forked to sleep did, and was counted twice.)
             std::process::Command::new("sh")
-                .args(["-c", "while :; do sleep 1; done", "session-keeper"])
+                .args(["-c", "read line", "session-keeper"])
                 .arg(&spec)
+                .stdin(std::process::Stdio::piped())
                 .spawn()
                 .unwrap()
         };

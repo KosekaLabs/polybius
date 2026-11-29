@@ -150,6 +150,15 @@ impl Outbox {
         self.0.get(&key).is_some_and(|p| p.waiting || p.current.recording || now - p.sent_at < QUIET_MS)
     }
 
+    /// A place's draft as this page holds it, to send again at once (its last update was refused).
+    fn resend(&mut self, key: DraftKey, now: f64) -> Option<DraftUpdate> {
+        let place = self.0.get_mut(&key)?;
+        place.waiting = false;
+        place.sent = Some(place.current.clone());
+        place.sent_at = now;
+        Some(place.current.clone())
+    }
+
     /// The revision of a place's draft as the server last told it here.
     fn base(&self, key: DraftKey) -> Option<u64> {
         self.0.get(&key).and_then(|p| p.base)
@@ -343,6 +352,12 @@ fn update_of(key: DraftKey, body: String, attachments: &[Attachment]) -> DraftUp
 /// start, this device's copies count too: one the server has the same of, or never got, comes back instead (with its
 /// files still uploading, which start again, and the recordings left behind, which become voice messages).
 pub fn adopt(store: Store, mine: Vec<SharedDraft>) {
+    // (A recording shown as going on elsewhere, whose draft is gone meanwhile, was sent or stopped while this page was
+    // away.)
+    let places: std::collections::HashSet<DraftKey> = mine.iter().map(|d| (d.channel_id, d.thread_root)).collect();
+    if store.recordings_elsewhere.with_untracked(|all| all.keys().any(|k| !places.contains(k))) {
+        store.recordings_elsewhere.update(|all| all.retain(|k, _| places.contains(k)));
+    }
     thread_local!(static STARTED: Cell<bool> = const { Cell::new(false) });
     let start = !STARTED.with(|s| s.replace(true));
     let mut kept: HashMap<DraftKey, keep::Backup> = if start { keep::backups().into_iter().collect() } else { HashMap::new() };
@@ -407,9 +422,27 @@ pub fn take_own(store: Store, draft: &SharedDraft) {
     OUTBOX.with(|o| o.borrow_mut().heard(key, Some(draft.revision)));
 }
 
+/// What this page sent of a place's draft was taken, making the revision `revision`: its next change is made on it.
+pub fn taken(key: DraftKey, revision: u64) {
+    OUTBOX.with(|o| o.borrow_mut().heard(key, Some(revision)));
+}
+
 /// What this page sent of a place's draft was refused: it was away while another device of the person's wrote there
 /// (or sent it), and what it held then is older. Its box shows the draft as it is now (`draft`; none: it ended).
 pub fn take_stale(store: Store, key: DraftKey, draft: Option<&SharedDraft>) {
+    // (While a file of it uploads or a voice message is recorded here, what this page holds stays: it goes again, on
+    // top of the draft as it is now.)
+    if OUTBOX.with(|o| o.borrow().records(key)) || store.draft(key).uploads().next().is_some() {
+        let again = OUTBOX.with(|o| {
+            let mut outbox = o.borrow_mut();
+            outbox.heard(key, draft.map(|d| d.revision));
+            outbox.resend(key, js_sys::Date::now())
+        });
+        if let Some(update) = again {
+            send(update, true);
+        }
+        return;
+    }
     let (update, taken) = match draft {
         Some(draft) => (
             update_of(key, draft.body.clone(), &draft.attachments),

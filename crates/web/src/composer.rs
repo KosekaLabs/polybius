@@ -908,6 +908,12 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// One's own message arrived in a place, live: the sending keys kept there are done with (a message whose answer was
+/// lost, and that was posted, arrived before it).
+pub fn forget_send_keys(place: DraftKey) {
+    SEND_KEYS.with_borrow_mut(|keys| keys.retain(|(at, _, _), _| *at != place));
+}
+
 /// A new sending key: unlikely ever to be another's.
 fn new_send_key() -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
