@@ -440,7 +440,7 @@ fn grid(
                 } else {
                     view! {}
                 })
-                div(class="notes-grid", role="list", aria-label=move || heading()) { (list) }
+                div(class="notes-grid", role="list", aria-label=heading) { (list) }
                 (if store.conversation.more_before.get() {
                     view! {
                         div(class="flex justify-center py-1") {
