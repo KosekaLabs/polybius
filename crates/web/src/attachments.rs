@@ -1051,7 +1051,8 @@ pub(crate) fn voice_player(attachment: Attachment, (channel, author): (Id, Id), 
     view! { (html()) }
 }
 
-/// The callbacks the recorder calls, kept alive as long as the recording.
+/// The callbacks the recorder calls, kept alive as long as the recording. (Its pieces come as a `BlobEvent`, or, from
+/// record.js where the browser has no such class, as an event with the same `data`: taken as it comes, never checked.)
 type RecorderCallbacks = (Closure<dyn FnMut(web_sys::BlobEvent)>, Closure<dyn FnMut()>);
 
 /// How long each piece of a recording is, in milliseconds.
@@ -1206,13 +1207,26 @@ fn close_stream(stream: &web_sys::MediaStream) {
     }
 }
 
-/// The type the browser records in, known once recording started (Chrome reports none before), else the recorded
-/// data's own, else WebM (what Chrome and Firefox record).
+/// The type the browser records in (WebM, MP4, or Ogg from record.js), known once recording started (Chrome reports
+/// none before), else the recorded data's own, else WebM (what Chrome and Firefox record).
 fn recorded_type(recorder: &web_sys::MediaRecorder, sample: Option<&web_sys::Blob>) -> String {
     Some(recorder.mime_type())
         .filter(|m| !m.is_empty())
         .or_else(|| sample.map(web_sys::Blob::type_).filter(|m| !m.is_empty()))
         .unwrap_or_else(|| "audio/webm".to_owned())
+}
+
+/// What a voice message is called, by the type it was recorded in: MP4 (Safari's), Ogg (record.js's, in a browser
+/// with no recorder of its own) or WebM (Chrome's, Firefox's).
+pub(crate) fn voice_name(mime: &str) -> &'static str {
+    let mime = mime.to_ascii_lowercase();
+    if mime.contains("mp4") {
+        "voice.m4a"
+    } else if mime.contains("ogg") {
+        "voice.ogg"
+    } else {
+        "voice.webm"
+    }
 }
 
 /// How long a recording has run, counting only the time it was not paused.
@@ -1653,7 +1667,8 @@ fn microphone_problem(problem: &JsValue) -> String {
         }
         "NotFoundError" | "OverconstrainedError" => "No microphone was found on this device.",
         "NotReadableError" | "AbortError" => "The microphone is busy elsewhere (a call, another app): free it and try again.",
-        // (A browser with no recorder at all, `MediaRecorder` missing, says so with a ReferenceError.)
+        // (A browser with no recorder at all, `MediaRecorder` missing and no Opus encoder for record.js to stand in
+        // with, says so with a ReferenceError.)
         "NotSupportedError" | "InvalidStateError" | "TypeError" | "ReferenceError" => "This browser cannot record sound here.",
         _ => "The microphone could not start. Try again.",
     };
@@ -1674,6 +1689,15 @@ mod tests {
             duration_ms: Some(76_000),
             transcript: transcript.map(Into::into),
         }
+    }
+
+    #[test]
+    fn a_voice_recording_is_named_by_its_type() {
+        assert_eq!(voice_name("audio/mp4"), "voice.m4a");
+        assert_eq!(voice_name("audio/webm;codecs=opus"), "voice.webm");
+        assert_eq!(voice_name("audio/ogg; codecs=opus"), "voice.ogg");
+        assert_eq!(voice_name("Audio/Ogg"), "voice.ogg");
+        assert_eq!(voice_name(""), "voice.webm");
     }
 
     #[test]

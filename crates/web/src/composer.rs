@@ -34,7 +34,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    attachments::Recorder,
+    attachments::{Recorder, voice_name},
     i18n::{tr, trf},
     store::{Draft, DraftFile, DraftKey, Store, Upload},
     ui::icon,
@@ -441,11 +441,6 @@ fn prompt_of(key: DraftKey) -> Option<JsValue> {
 fn keep_content(store: Store, key: DraftKey, content: &Content) {
     let draft = content.draft();
     store.update_draft(key, |d| *d = draft);
-}
-
-/// What a voice message is called, by the type it was recorded in.
-fn voice_name(mime: &str) -> &'static str {
-    if mime.contains("mp4") { "voice.m4a" } else { "voice.webm" }
 }
 
 /// Whether an upload is still wanted: it is still in its place's draft, or in a message on its way.
