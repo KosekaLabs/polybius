@@ -2036,6 +2036,9 @@ pub enum Event {
     /// The powers of the one told changed (sent to them alone): they were made an admin, or let update Polybius, or
     /// no longer.
     PowersChanged(Powers),
+    /// The one told turned their suggestions in the message box off, or on again (sent to them alone, so that every
+    /// device of theirs follows at once).
+    SuggestionsChanged(Suggestions),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
     /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
