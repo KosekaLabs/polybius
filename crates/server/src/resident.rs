@@ -117,6 +117,9 @@ pub enum Happening {
     Context { tokens: u64 },
     /// A turn's end said the window its model works in, in tokens (see `rollover`).
     Window { tokens: u64 },
+    /// Its harness compacted its context (see `HarnessEvent::Compacted`): by itself or asked (`trigger`), from about
+    /// `before_tokens` tokens. (As it begins, it shows as a step, `jobs::COMPACTING`.)
+    Compacted { trigger: String, before_tokens: u64 },
     /// A request to the model, its own or a subagent's, and what it took (see `usage`).
     Spent(crate::harness::Spent),
     /// Its limit is near and it is at work: it is to be told to round things up, its limit coming at `ends_at` (a time,
@@ -1072,6 +1075,7 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         Happening::Context { .. } => state.requested = now,
         Happening::Step(_)
         | Happening::Window { .. }
+        | Happening::Compacted { .. }
         | Happening::Spent(_)
         | Happening::Nearing { .. }
         | Happening::Reached
@@ -1177,6 +1181,8 @@ pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
             HarnessEvent::Background { running } => Happening::Background { running },
             HarnessEvent::Usage { context } => Happening::Context { tokens: context },
             HarnessEvent::Window { tokens } => Happening::Window { tokens },
+            HarnessEvent::Compacting => Happening::Step(crate::jobs::COMPACTING.to_owned()),
+            HarnessEvent::Compacted { trigger, before_tokens } => Happening::Compacted { trigger, before_tokens },
             HarnessEvent::Spent(spent) => Happening::Spent(spent),
             HarnessEvent::Result { text, is_error } => Happening::Result { text: text.trim().to_owned(), is_error },
             HarnessEvent::ToolDone { .. }
@@ -1507,6 +1513,11 @@ pub(crate) mod tests {
         let thinking =
             r#"{"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50, "estimated_tokens_delta": 50}"#;
         assert_eq!(parse(thinking), vec![Happening::Other]);
+        // Its context compacted: a step as it begins, then what it held before.
+        let compacting = r#"{"type": "system", "subtype": "status", "status": "compacting", "session_id": "s"}"#;
+        assert_eq!(parse(compacting), vec![Happening::Step(crate::jobs::COMPACTING.into())]);
+        let compacted = r#"{"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto", "pre_tokens": 900000}}"#;
+        assert_eq!(parse(compacted), vec![Happening::Compacted { trigger: "auto".into(), before_tokens: 900_000 }]);
         assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#), vec![Happening::Turn]);
         assert_eq!(parse("not an event"), Vec::new());
     }
