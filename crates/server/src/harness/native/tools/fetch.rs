@@ -1,9 +1,9 @@
-//! `WebFetch`: a page read straight from the agent's container (decided 2026-11-25), as a plain `GET` with a size
+//! `web_fetch`: a page read straight from the agent's container (decided 2026-11-25), as a plain `GET` with a size
 //! limit, its HTML turned into text (its headings, paragraphs, lists and links kept; its scripts and styles left out).
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Outcome, text_arg};
 
@@ -41,7 +41,7 @@ const BLOCKS: [&str; 24] = [
     "hr",
 ];
 
-/// `WebFetch`: the page at `url` (http or https), as text, from `start` (a character, 0 by default).
+/// `web_fetch`: the page at `url` (http or https), as text, from `start` (a character, 0 by default).
 pub async fn fetch(client: &reqwest::Client, input: &Value) -> Outcome {
     let url = match text_arg(input, "url") {
         Ok(url) => url,
@@ -83,7 +83,7 @@ pub async fn fetch(client: &reqwest::Client, input: &Value) -> Outcome {
     }
     let textual = kind.is_empty() || kind.starts_with("text/") || kind.contains("json") || kind.contains("xml");
     if !textual || body.iter().take(8000).any(|b| *b == 0) {
-        return Outcome::error(format!("{url} is not a page of text ({kind}): download it with curl in Bash."));
+        return Outcome::error(format!("{url} is not a page of text ({kind}): download it with curl (shell)."));
     }
     let raw = String::from_utf8_lossy(&body);
     let html = kind.contains("html") || (kind.is_empty() && raw.trim_start().starts_with('<'));
@@ -290,26 +290,10 @@ fn decode(text: &str) -> String {
     out
 }
 
-/// The tool's description and input.
-pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
-    vec![(
-        "WebFetch",
-        "Reads a page on the web (http or https) as text: its HTML turned into text, with its links as [text](address); \
-         up to 100 000 characters at once (`start` reads on). For a file to keep, download it with curl in Bash.",
-        json!({
-            "type": "object",
-            "properties": {
-                "url": { "type": "string" },
-                "start": { "type": "integer", "description": "The first character to give, for a long page." },
-            },
-            "required": ["url"],
-        }),
-    )]
-}
-
 #[cfg(test)]
 mod tests {
     use axum::{Router, routing::get};
+    use serde_json::json;
 
     use super::*;
 

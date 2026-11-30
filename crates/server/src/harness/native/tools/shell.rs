@@ -1,4 +1,4 @@
-//! The shell: `Bash` runs a command with bash in the agent's container, and `KillShell` stops one left running. No
+//! The shell: `shell` runs a command with bash in the agent's container, and `shell_stop` stops one left running. No
 //! command blocks the agent (see `bash_gate`): what is known to take long, or that the agent sends to the background,
 //! starts there; anything else runs in the foreground under the agent's ceiling (the heads' setting, asked of the
 //! server), and past it goes on in the background by itself. A command's output goes to a file of its own from its
@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Outcome, text_arg};
@@ -100,7 +100,7 @@ impl Shell {
         self.running.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// `Bash`, its command run under `ceiling_ms` in the foreground (as `bash_gate::judge` says, from what it asks).
+    /// `shell`, its command run under `ceiling_ms` in the foreground (as `bash_gate::judge` says, from what it asks).
     pub async fn bash(&mut self, input: &Value, ceiling_ms: u64) -> Outcome {
         let command = match text_arg(input, "command") {
             Ok(command) => command,
@@ -197,12 +197,12 @@ impl Shell {
         };
         Outcome::ok(format!(
             "{why}: task {id}. Its output is in {} as it comes. You are told when it ends: meanwhile, carry on and \
-             answer whoever writes to you (stop it with KillShell).",
+             answer whoever writes to you (stop it with shell_stop).",
             output.display()
         ))
     }
 
-    /// `KillShell`: stops a command running in the background, by its task's id (its whole process group).
+    /// `shell_stop`: stops a command running in the background, by its task's id (its whole process group).
     pub async fn kill(&self, input: &Value) -> Outcome {
         let id = match text_arg(input, "shell_id") {
             Ok(id) => id,
@@ -235,42 +235,10 @@ fn task_id() -> String {
     format!("b{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// The tools' descriptions and inputs.
-pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
-    vec![
-        (
-            "Bash",
-            "Runs a command with bash in your container. The working folder carries from one command to the next \
-             (/workspace at first). No command may block you: one known to take long (a build, tests, an install, a \
-             server, a wait) runs in the background by itself, and any other stops being waited for after a ceiling \
-             and goes on in the background. A command in the background has a task id and an output file; you are \
-             told when it ends. Set `run_in_background` for what you know will take long; `timeout` (milliseconds) \
-             to wait less. Quote paths with spaces. Prefer Read, Glob and Grep to cat, find and grep.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" },
-                    "description": { "type": "string", "description": "What it does, in a few words." },
-                    "timeout": { "type": "integer", "description": "The longest to wait for it, in milliseconds." },
-                    "run_in_background": { "type": "boolean" },
-                },
-                "required": ["command"],
-            }),
-        ),
-        (
-            "KillShell",
-            "Stops a command running in the background, by its task id.",
-            json!({
-                "type": "object",
-                "properties": { "shell_id": { "type": "string", "description": "The task's id (b…)." } },
-                "required": ["shell_id"],
-            }),
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[tokio::test]

@@ -461,6 +461,20 @@ pub fn server_with(reads_server: bool, offered: Offered) -> (&'static str, Value
 
 /// What tells the tools' MCP server to list the tools that read the server.
 const SERVER_FLAG: &str = "--server";
+/// What tells it the agent's permission mode (`--mode=<mode>`), by which it runs Polybius's own tools, and that what
+/// the mode does not allow can be asked through the approvals' relay (`--asks`).
+const MODE_FLAG: &str = "--mode=";
+const ASKS_FLAG: &str = "--asks";
+
+/// The flags that tell the relay how to run Polybius's own tools (see `relay`), for a harness that calls them through
+/// it: the agent's permission mode `mode`, and whether what it does not allow can be asked (`asks`).
+pub fn own_tools_flags(mode: &str, asks: bool) -> Vec<String> {
+    let mut flags = vec![format!("{MODE_FLAG}{mode}")];
+    if asks {
+        flags.push(ASKS_FLAG.to_owned());
+    }
+    flags
+}
 /// What tells it to list the memory tools too, or alone.
 const MEMORY_FLAG: &str = "--memory";
 const MEMORY_ONLY_FLAG: &str = "--memory-only";
@@ -1602,6 +1616,9 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
+        // Polybius's own tools for files, commands and the web first, run in the container (see `harness::native::tools`).
+        let own = crate::harness::native::tools::listing();
+        tools.splice(0..0, own);
         tools.push(crate::manual::listing());
         tools.extend(browsing::listing());
         if reads_server {
@@ -2362,9 +2379,10 @@ fn workspace_listing() -> Value {
 /// `SOCKET`, in a thread of its own, and its answer comes back as the tool's result.
 pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
     let Some(socket) = socket.cloned() else {
-        mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]")
+        mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only] [--mode=MODE] [--asks]")
     };
     let (reads_server, offered) = flagged(flags);
+    let own = Arc::new(OwnTools::new(&socket, flags));
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let say = |out: &Mutex<std::io::Stdout>, message: Value| {
         let mut out = held(out);
@@ -2383,10 +2401,20 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
             }),
             "tools/list" => listing(reads_server, offered),
             "tools/call" => {
-                let (out, socket, params) = (out.clone(), socket.clone(), message["params"].clone());
+                let (out, socket, params, own) = (out.clone(), socket.clone(), message["params"].clone(), own.clone());
                 std::thread::spawn(move || {
-                    let (ok, text) = call_through(&socket, &params);
-                    let result = json!({ "content": content(ok, text), "isError": !ok });
+                    let name = params["name"].as_str().unwrap_or_default().to_owned();
+                    // Polybius's own tools run here, in the container; the others on the server.
+                    let mut result = if crate::harness::native::tools::is_own(&name) && offered != Offered::MemoryOnly {
+                        own.call(&name, &params["arguments"])
+                    } else {
+                        let (ok, text) = call_through(&socket, &params);
+                        json!({ "content": content(ok, text), "isError": !ok })
+                    };
+                    // (A command of its own that ended in the background is told with the next call's answer.)
+                    if let (Some(told), Some(content)) = (own.news(), result["content"].as_array_mut()) {
+                        content.push(json!({ "type": "text", "text": told }));
+                    }
                     say(&out, json!({ "jsonrpc": "2.0", "id": id, "result": result }));
                 });
                 continue;
@@ -2402,7 +2430,67 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
     Ok(())
 }
 
-/// What the relay's flags (see `server_with`) say it offers: the tools that read the server, and which others.
+/// Polybius's own tools, as the relay runs them for a harness that calls them through it (Claude Code): the same code
+/// as Polybius's harness runs (`harness::native::tools::Tools`), on a runtime of the relay's own, in the agent's
+/// permission mode as the relay's flags say (`--mode`, `--asks`), what their commands left running told as they end.
+struct OwnTools {
+    runtime: tokio::runtime::Runtime,
+    tools: tokio::sync::Mutex<crate::harness::native::tools::Tools>,
+    told: Arc<Mutex<Vec<String>>>,
+}
+
+impl OwnTools {
+    fn new(socket: &str, flags: &[String]) -> OwnTools {
+        use crate::harness::native::tools::{Tools, shell::ShellNews, workspace::Workspace};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("the relay's runtime could not be made: {e}"));
+        let mode = flags.iter().find_map(|f| f.strip_prefix(MODE_FLAG)).unwrap_or(crate::agents::DEFAULT_PERMISSIONS);
+        let asks = flags.iter().any(|f| f == ASKS_FLAG);
+        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        let session = std::env::var("POLYBIUS_SESSION").unwrap_or_else(|_| "work".to_owned());
+        let workspace = Workspace { socket: socket.into(), flags: flags.to_vec() };
+        let approvals = asks.then(|| PathBuf::from(crate::approvals::SOCKET_IN_CONTAINER));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tools = runtime.block_on(async {
+            let (tools, mut heard) = Tools::new(&session, Path::new("/tmp"), home, mode, approvals, Some(workspace));
+            let told = told.clone();
+            tokio::spawn(async move {
+                while let Some(news) = heard.recv().await {
+                    if let ShellNews::Ended(said) = news {
+                        held(&told).push(said);
+                    }
+                }
+            });
+            tools
+        });
+        OwnTools { runtime, tools: tokio::sync::Mutex::new(tools), told }
+    }
+
+    /// Calls one of them: its answer, as MCP gives it (a picture as a picture), stamped with the server's time as
+    /// Claude Code's hook stamps its own tools' answers.
+    fn call(&self, name: &str, arguments: &Value) -> Value {
+        let outcome = self.runtime.block_on(async { self.tools.lock().await.run(name, arguments).await });
+        let mut content: Vec<Value> = outcome
+            .images
+            .iter()
+            .map(|image| json!({ "type": "image", "data": image.data, "mimeType": image.media_type }))
+            .collect();
+        content.push(json!({ "type": "text", "text": outcome.text }));
+        json!({ "content": content, "isError": outcome.is_error })
+    }
+
+    /// What ended in the background since last told, in words, if anything.
+    fn news(&self) -> Option<String> {
+        let ended = std::mem::take(&mut *held(&self.told));
+        (!ended.is_empty()).then(|| format!("<task-notification>\n{}\n</task-notification>", ended.join("\n\n")))
+    }
+}
+
+/// What the relay's flags (see `server_with`) say it offers: the tools that read the server, and which others (its
+/// flags for Polybius's own tools, `own_tools_flags`, change nothing of what it lists).
 fn flagged(flags: &[String]) -> (bool, Offered) {
     let reads_server = flags.iter().any(|f| f == SERVER_FLAG);
     let offered = if flags.iter().any(|f| f == MEMORY_ONLY_FLAG) {
@@ -2535,6 +2623,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn polybiuss_own_tools_run_in_the_relay_in_the_agents_mode() {
+        let folder = std::env::temp_dir().join(format!("polybius-relay-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.txt");
+        let write = json!({ "file_path": file.to_str().unwrap(), "content": "hello" });
+        // (No server on the socket: its own tools need none.)
+        let socket = folder.join("none.sock").display().to_string();
+        let planning = OwnTools::new(&socket, &own_tools_flags("plan", false));
+        let refused = planning.call("file_write", &write);
+        assert_eq!(refused["isError"], true);
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains("plan mode") && !file.exists());
+        let free = OwnTools::new(&socket, &own_tools_flags("bypass", false));
+        assert_eq!(free.call("file_write", &write)["isError"], false);
+        let read = free.call("file_read", &json!({ "file_path": file.to_str().unwrap() }));
+        assert_eq!(read["content"], json!([{ "type": "text", "text": "     1\thello\n" }]));
+        assert_eq!(free.news(), None);
+        // Listed with the workspace's, first; the flags for them change nothing of the listing.
+        let listed = listing_for(&own_tools_flags("auto", true));
+        assert_eq!(listed["tools"][0]["name"], "file_read");
+        assert_eq!(listed, listing_for(&[]));
+        assert_eq!(own_tools_flags("auto", true), ["--mode=auto", "--asks"]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn a_picture_answered_reaches_the_agent_as_an_image() {
         let answer = json!({ "tab": 2, "image": { "data": "AAAA", "mimeType": "image/jpeg" } }).to_string();
         assert_eq!(
@@ -2576,6 +2690,15 @@ pub(crate) mod tests {
         assert_eq!(
             names,
             [
+                "file_read",
+                "file_write",
+                "file_edit",
+                "file_glob",
+                "file_grep",
+                "shell",
+                "shell_stop",
+                "web_fetch",
+                "todo_write",
                 "parties",
                 "channels",
                 "read",
@@ -2639,12 +2762,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[55..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[64..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[58..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[67..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();

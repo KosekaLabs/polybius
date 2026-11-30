@@ -1,6 +1,6 @@
-//! Reading, writing and changing files: `Read` (by lines, numbered, or a picture), `Write` (a file whole) and `Edit`
-//! (one exact text replaced by another). A file that exists is changed only once it was read in the session, and only
-//! if it did not change since: the agent never writes over what it has not seen.
+//! Reading, writing and changing files: `file_read` (by lines, numbered, or a picture), `file_write` (a file whole) and
+//! `file_edit` (one exact text replaced by another). A file that exists is changed only once it was read in the
+//! session, and only if it did not change since: the agent never writes over what it has not seen.
 
 use std::{
     collections::HashMap,
@@ -8,7 +8,7 @@ use std::{
     time::SystemTime,
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Outcome, text_arg};
 use crate::harness::native::conversation::Image;
@@ -35,7 +35,7 @@ impl Seen {
             return Ok(());
         }
         match self.0.get(path) {
-            None => Err(format!("Read {} first: a file is changed only once you have read it.", path.display())),
+            None => Err(format!("Read {} first (file_read): a file is changed only once you have read it.", path.display())),
             Some(seen) if *seen != modified(path) => Err(format!(
                 "{} changed since you read it (another process, or a command): read it again before you change it.",
                 path.display()
@@ -69,7 +69,7 @@ fn picture_type(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// `Read`: a file's lines (`offset`, the first, counted from 1; `limit`, how many), numbered as `cat -n` does; a
+/// `file_read`: a file's lines (`offset`, the first, counted from 1; `limit`, how many), numbered as `cat -n` does; a
 /// picture as a picture.
 pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
     let path = match path_arg(input) {
@@ -81,7 +81,7 @@ pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
         Err(e) => return Outcome::error(format!("{} cannot be read: {e}.", path.display())),
     };
     if metadata.is_dir() {
-        return Outcome::error(format!("{} is a folder: list it with `ls` (Bash) or Glob.", path.display()));
+        return Outcome::error(format!("{} is a folder: list it with `ls` (shell) or file_glob.", path.display()));
     }
     if let Some(media_type) = picture_type(&path) {
         if metadata.len() > MAX_IMAGE {
@@ -107,7 +107,7 @@ pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
     if metadata.len() > MAX_TEXT && !ranged {
         return Outcome::error(format!(
             "{} holds {} bytes, more than is read at once: read it by parts, with `offset` and `limit`, or search it \
-             with Grep.",
+             with file_grep.",
             path.display(),
             metadata.len()
         ));
@@ -141,7 +141,7 @@ pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
     Outcome::ok(out)
 }
 
-/// `Write`: a file written whole (its folders made), over one read before if it exists.
+/// `file_write`: a file written whole (its folders made), over one read before if it exists.
 pub fn write(seen: &mut Seen, input: &Value) -> Outcome {
     let path = match path_arg(input) {
         Ok(path) => path,
@@ -171,7 +171,7 @@ pub fn write(seen: &mut Seen, input: &Value) -> Outcome {
     }
 }
 
-/// `Edit`: `old_string` replaced by `new_string` in a file read before: where it is found once (or everywhere, with
+/// `file_edit`: `old_string` replaced by `new_string` in a file read before: where it is found once (or everywhere, with
 /// `replace_all`).
 pub fn edit(seen: &mut Seen, input: &Value) -> Outcome {
     let path = match path_arg(input) {
@@ -185,7 +185,7 @@ pub fn edit(seen: &mut Seen, input: &Value) -> Outcome {
         return Outcome::error("`old_string` and `new_string` are the same: there is nothing to change.");
     }
     if !path.exists() {
-        return Outcome::error(format!("{} does not exist: make it with Write.", path.display()));
+        return Outcome::error(format!("{} does not exist: make it with file_write.", path.display()));
     }
     if let Err(e) = seen.unchanged(&path) {
         return Outcome::error(e);
@@ -195,7 +195,7 @@ pub fn edit(seen: &mut Seen, input: &Value) -> Outcome {
         Err(e) => return Outcome::error(format!("{} cannot be read as text: {e}.", path.display())),
     };
     if old.is_empty() {
-        return Outcome::error("`old_string` is empty: to write a whole file, use Write.");
+        return Outcome::error("`old_string` is empty: to write a whole file, use file_write.");
     }
     let found = text.matches(old).count();
     let all = input["replace_all"].as_bool() == Some(true);
@@ -227,58 +227,10 @@ pub fn edit(seen: &mut Seen, input: &Value) -> Outcome {
     }
 }
 
-/// The tools' descriptions and inputs, as the model is offered them.
-pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
-    vec![
-        (
-            "Read",
-            "Reads a file by its absolute path: its lines, numbered (as `cat -n`), up to 2000 at a time (`offset`: the \
-             first line, from 1; `limit`: how many). A picture (PNG, JPEG, GIF, WebP) is shown as a picture. Read a \
-             file before you change it with Edit or Write.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_path": { "type": "string", "description": "The file's absolute path." },
-                    "offset": { "type": "integer", "description": "The first line to read, counted from 1." },
-                    "limit": { "type": "integer", "description": "How many lines to read." },
-                },
-                "required": ["file_path"],
-            }),
-        ),
-        (
-            "Write",
-            "Writes a file whole, by its absolute path (its folders are made). A file that exists must have been read \
-             first. Prefer Edit to change part of a file.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_path": { "type": "string", "description": "The file's absolute path." },
-                    "content": { "type": "string", "description": "All it holds." },
-                },
-                "required": ["file_path", "content"],
-            }),
-        ),
-        (
-            "Edit",
-            "Replaces an exact text of a file by another: `old_string` must be found once in the file, exactly as it \
-             is (its indentation included; never the line numbers Read shows), unless `replace_all` is set. The file \
-             must have been read first.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_path": { "type": "string", "description": "The file's absolute path." },
-                    "old_string": { "type": "string", "description": "The text to replace." },
-                    "new_string": { "type": "string", "description": "What replaces it." },
-                    "replace_all": { "type": "boolean", "description": "Replace it everywhere it is found." },
-                },
-                "required": ["file_path", "old_string", "new_string"],
-            }),
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]

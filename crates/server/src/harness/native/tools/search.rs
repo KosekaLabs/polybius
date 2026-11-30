@@ -1,6 +1,6 @@
-//! Finding files: `Glob` (by name) and `Grep` (by what they hold, a regular expression). Both walk a folder without
-//! following links, and leave out what is never worth searching (`.git`, `node_modules`, `target`) unless they start
-//! in it.
+//! Finding files: `file_glob` (by name) and `file_grep` (by what they hold, a regular expression). Both walk a folder
+//! without following links, and leave out what is never worth searching (`.git`, `node_modules`, `target`) unless they
+//! start in it.
 
 use std::{
     path::{Path, PathBuf},
@@ -8,7 +8,7 @@ use std::{
 };
 
 use regex::{Regex, RegexBuilder};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Outcome, text_arg};
 
@@ -125,7 +125,7 @@ fn base_of(input: &Value, cwd: &Path) -> Result<PathBuf, String> {
     Ok(base)
 }
 
-/// `Glob`: the files matching a pattern, the latest changed first.
+/// `file_glob`: the files matching a pattern, the latest changed first.
 pub fn glob(input: &Value, cwd: &Path) -> Outcome {
     let pattern = match text_arg(input, "pattern") {
         Ok(p) => p,
@@ -156,7 +156,7 @@ pub fn glob(input: &Value, cwd: &Path) -> Outcome {
     Outcome::ok(out.join("\n"))
 }
 
-/// `Grep`: the files holding a regular expression (`files_with_matches`, the default), their lines (`content`, with
+/// `file_grep`: the files holding a regular expression (`files_with_matches`, the default), their lines (`content`, with
 /// their numbers and `-A`, `-B` or `-C` lines around), or how many (`count`); `glob` narrows the files, `-i` ignores
 /// case, `head_limit` caps what is given.
 pub fn grep(input: &Value, cwd: &Path) -> Outcome {
@@ -241,50 +241,10 @@ pub fn grep(input: &Value, cwd: &Path) -> Outcome {
     Outcome::ok(out.join("\n"))
 }
 
-/// The tools' descriptions and inputs.
-pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
-    vec![
-        (
-            "Glob",
-            "Finds files by name with a glob (`**/*.rs`, `src/**/mod.{rs,toml}`; a pattern without `/` matches a name \
-             at any depth), under `path` (absolute; the working folder by default), the latest changed first. \
-             `.git`, `node_modules` and `target` are left out.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string", "description": "The glob." },
-                    "path": { "type": "string", "description": "The folder to search, absolute." },
-                },
-                "required": ["pattern"],
-            }),
-        ),
-        (
-            "Grep",
-            "Searches files for a regular expression (Rust's syntax), under `path` (a folder or a file, absolute; the \
-             working folder by default). `output_mode`: `files_with_matches` (the default), `content` (the lines, \
-             numbered, with `-A`/`-B`/`-C` lines around), or `count`. `glob` narrows the files (`*.rs`), `-i` ignores \
-             case, `head_limit` caps what is given (250).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string" },
-                    "path": { "type": "string" },
-                    "glob": { "type": "string" },
-                    "output_mode": { "type": "string", "enum": ["files_with_matches", "content", "count"] },
-                    "-i": { "type": "boolean" },
-                    "-A": { "type": "integer" },
-                    "-B": { "type": "integer" },
-                    "-C": { "type": "integer" },
-                    "head_limit": { "type": "integer" },
-                },
-                "required": ["pattern"],
-            }),
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]

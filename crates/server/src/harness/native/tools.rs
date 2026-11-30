@@ -1,8 +1,13 @@
-//! The harness's tools, run in the agent's container by the agent's own process: those for code (`files`, `search`,
-//! `shell`, `fetch`, and the plan, `TodoWrite`), named as Claude Code names its own so a step reads the same whatever
-//! the harness (see `harness::claude_code::tool`), and the workspace tools (`workspace`). What its permission mode does
-//! not let through on its own is asked of the people in the conversation, through the same relay and the same cards as
-//! Claude Code's requests (see `permissions`).
+//! Polybius's own tools for files, commands and the web (`file_read`, `file_write`, `file_edit`, `file_glob`,
+//! `file_grep`, `shell`, `shell_stop`, `web_fetch`, `todo_write`: `files`, `search`, `shell`, `fetch`), run in the
+//! agent's container. They are workspace tools like the others, listed with them (`listing`, see
+//! `agent_tools::listing`) and so in the one manual every agent is given, whatever its harness; and the same code runs
+//! them wherever they are called: in Polybius's own harness, its loop (`run`), and for a harness of a subscription
+//! (Claude Code), in the workspace tools' relay that runs in its container (`agent_tools::relay`), beside the
+//! harness's own tools. The other workspace tools go to the server, over their socket (`workspace`). What the agent's
+//! permission mode does not let through on its own is asked of the people in the conversation, through the approvals'
+//! relay and on the same cards as Claude Code's requests (see `permissions`); in the relay, the mode is Polybius's,
+//! whatever the harness's own lets through.
 
 pub mod fetch;
 pub mod files;
@@ -10,15 +15,17 @@ pub mod search;
 pub mod shell;
 pub mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{
     conversation::Image,
     model::ToolSpec,
     permissions::{self, Decision},
 };
+use crate::harness::ToolKind;
 
 /// The key a tool use's input holds when the model wrote it ill (not a JSON object, or cut short): its text as written.
 pub const INVALID: &str = "_written";
@@ -49,10 +56,166 @@ pub fn text_arg(input: &Value, key: &str) -> Result<String, String> {
     }
 }
 
-/// The session's tools, and what they keep between uses.
+/// Polybius's own tools, by name.
+pub const NAMES: [&str; 9] =
+    ["file_read", "file_write", "file_edit", "file_glob", "file_grep", "shell", "shell_stop", "web_fetch", "todo_write"];
+
+/// Whether `name` is one of Polybius's own tools (run in the container), not a workspace tool of the server's.
+pub fn is_own(name: &str) -> bool {
+    NAMES.contains(&name)
+}
+
+/// The tool that puts a plan to the people, in plan mode: Polybius's harness's own, as Claude Code has its own.
+pub const PLAN: &str = "ExitPlanMode";
+
+/// Polybius's own tools, as the workspace tools' relay lists them (MCP's `tools/list`: a name, a description, an
+/// input's schema).
+pub fn listing() -> Vec<Value> {
+    let text = |description: &str| json!({ "type": "string", "description": description });
+    let number = |description: &str| json!({ "type": "integer", "description": description });
+    let flag = |description: &str| json!({ "type": "boolean", "description": description });
+    vec![
+        json!({
+            "name": "file_read",
+            "description": "Reads a file of your container by its absolute path: its lines, numbered (as `cat -n`), up \
+                to 2000 at a time; a picture (PNG, JPEG, GIF, WebP) as a picture. Read a file before you change it.",
+            "inputSchema": { "type": "object", "properties": {
+                "file_path": text("The file's absolute path."),
+                "offset": number("The first line to read, counted from 1."),
+                "limit": number("How many lines to read (2000 at most)."),
+            }, "required": ["file_path"] },
+        }),
+        json!({
+            "name": "file_write",
+            "description": "Writes a file whole, by its absolute path (its folders are made). A file that exists must \
+                have been read first, and not changed since. To change part of a file, use file_edit.",
+            "inputSchema": { "type": "object", "properties": {
+                "file_path": text("The file's absolute path."),
+                "content": text("All the file is to hold."),
+            }, "required": ["file_path", "content"] },
+        }),
+        json!({
+            "name": "file_edit",
+            "description": "Replaces an exact text of a file by another: `old_string` found once in the file, exactly \
+                as it is (its indentation included, never the line numbers file_read shows), unless `replace_all`. \
+                The file must have been read first, and not changed since.",
+            "inputSchema": { "type": "object", "properties": {
+                "file_path": text("The file's absolute path."),
+                "old_string": text("The exact text to replace."),
+                "new_string": text("What replaces it."),
+                "replace_all": flag("Replace it everywhere it is found."),
+            }, "required": ["file_path", "old_string", "new_string"] },
+        }),
+        json!({
+            "name": "file_glob",
+            "description": "Finds files by name with a glob (`**/*.rs`, `src/**/mod.{rs,toml}`; one without `/` \
+                matches a name at any depth), the latest changed first. `.git`, `node_modules` and `target` are left \
+                out.",
+            "inputSchema": { "type": "object", "properties": {
+                "pattern": text("The glob the files' paths match."),
+                "path": text("The folder to search, absolute (the working folder by default)."),
+            }, "required": ["pattern"] },
+        }),
+        json!({
+            "name": "file_grep",
+            "description": "Searches files for a regular expression (Rust's syntax): the files holding it, their \
+                lines with their numbers, or how many there are. `.git`, `node_modules` and `target` are left out.",
+            "inputSchema": { "type": "object", "properties": {
+                "pattern": text("The regular expression to find."),
+                "path": text("A folder or a file to search, absolute (the working folder by default)."),
+                "glob": text("Only the files whose names match this glob (`*.rs`)."),
+                "output_mode": {
+                    "type": "string",
+                    "enum": ["files_with_matches", "content", "count"],
+                    "description": "What to give: the files (the default), their lines, or how many in each.",
+                },
+                "-i": flag("Case aside."),
+                "-A": number("With `content`: how many lines after each match."),
+                "-B": number("With `content`: how many lines before each match."),
+                "-C": number("With `content`: how many lines around each match."),
+                "head_limit": number("The most lines (or files) given, 250 unless set."),
+            }, "required": ["pattern"] },
+        }),
+        json!({
+            "name": "shell",
+            "description": "Runs a command with bash in your container; the working folder carries from one command \
+                to the next. What takes long goes to the background, with a task id and an output file, and you are \
+                told when it ends; nothing blocks you.",
+            "inputSchema": { "type": "object", "properties": {
+                "command": text("The command, as bash reads it."),
+                "description": text("What it does, in a few words, as people see it."),
+                "timeout": number("The longest to wait for it in the foreground, in milliseconds."),
+                "run_in_background": flag("Start it in the background at once."),
+            }, "required": ["command"] },
+        }),
+        json!({
+            "name": "shell_stop",
+            "description": "Stops a command that `shell` runs in the background, by its task id (its whole process \
+                group: what it started stops with it).",
+            "inputSchema": { "type": "object", "properties": {
+                "shell_id": text("The task's id, as `shell` gave it (b…)."),
+            }, "required": ["shell_id"] },
+        }),
+        json!({
+            "name": "web_fetch",
+            "description": "Reads a page on the web (http or https) straight from your container, as text: its HTML \
+                turned into text, its links as [text](address); 100 000 characters at a time.",
+            "inputSchema": { "type": "object", "properties": {
+                "url": text("The page's address, http or https."),
+                "start": number("The first character to give, to read on in a long page."),
+            }, "required": ["url"] },
+        }),
+        json!({
+            "name": "todo_write",
+            "description": "Keeps your list of what to do in this work, given whole each time: each item with its \
+                state, one in progress at a time. For work of several steps; people see the step in progress.",
+            "inputSchema": { "type": "object", "properties": {
+                "todos": {
+                    "type": "array",
+                    "description": "The whole list, in order.",
+                    "items": { "type": "object", "properties": {
+                        "content": text("What the step is."),
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "completed"],
+                            "description": "Where the step is.",
+                        },
+                        "activeForm": text("What you are doing, as people see it (\"Running the tests\")."),
+                    }, "required": ["content", "status"] },
+                },
+            }, "required": ["todos"] },
+        }),
+    ]
+}
+
+/// What a use of one of Polybius's own tools is, for the steps people see (see `harness::ToolKind`).
+pub fn kind(tool: &str, input: &Value) -> Option<ToolKind> {
+    let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_owned();
+    Some(match tool {
+        "file_read" => ToolKind::Read { path: text("file_path") },
+        "file_write" => ToolKind::Write { path: text("file_path") },
+        "file_edit" => ToolKind::Edit { path: text("file_path") },
+        "file_glob" => ToolKind::Find { pattern: text("pattern") },
+        "file_grep" => ToolKind::Search { pattern: text("pattern") },
+        "shell" => ToolKind::Shell { command: text("command") },
+        "shell_stop" => ToolKind::StopCommand,
+        "web_fetch" => ToolKind::Fetch { url: text("url") },
+        "todo_write" => ToolKind::Plan {
+            doing: input["todos"]
+                .as_array()
+                .and_then(|todos| todos.iter().find(|t| t["status"] == "in_progress"))
+                .and_then(|todo| todo["activeForm"].as_str().or_else(|| todo["content"].as_str()))
+                .map(str::to_owned),
+        },
+        _ => return None,
+    })
+}
+
+/// The tools of a session, and what they keep between uses.
 pub struct Tools {
     pub seen: files::Seen,
     pub shell: shell::Shell,
+    /// The workspace tools' socket: the server's tools, and what the server says (the agent's ceiling, its model).
     pub workspace: Option<workspace::Workspace>,
     /// The approvals' socket, when what the mode does not allow can be asked about.
     pub approvals: Option<PathBuf>,
@@ -61,23 +224,54 @@ pub struct Tools {
     /// The agent's home, where it may change files as its own.
     pub home: PathBuf,
     pub client: reqwest::Client,
+    /// The agent's list, as `todo_write` last set it.
+    pub todos: Value,
 }
 
-/// The plan's tool: the agent's list of what it does, as Claude Code's.
-const TODO: &str = "TodoWrite";
-/// The tool that puts a plan to the people, in plan mode.
-pub const PLAN: &str = "ExitPlanMode";
-
 impl Tools {
-    /// The tools, as the model is offered them (in plan mode, with the tool to put the plan to the people).
+    /// The tools of the session `session` (its background commands' outputs under `tmp`), for an agent whose home is
+    /// `home`, in the permission mode `mode`; and the news of its shell (a background command that ended).
+    pub fn new(
+        session: &str,
+        tmp: &Path,
+        home: PathBuf,
+        mode: &str,
+        approvals: Option<PathBuf>,
+        workspace: Option<workspace::Workspace>,
+    ) -> (Tools, UnboundedReceiver<shell::ShellNews>) {
+        let (news, heard) = tokio::sync::mpsc::unbounded_channel();
+        let tools = Tools {
+            seen: files::Seen::default(),
+            shell: shell::Shell::new(session, tmp, crate::work::view::WORKSPACE.into(), news),
+            workspace,
+            approvals,
+            mode: mode.to_owned(),
+            home,
+            client: reqwest::Client::new(),
+            todos: Value::Array(Vec::new()),
+        };
+        (tools, heard)
+    }
+
+    /// Every tool, as Polybius's harness offers them to its model: the workspace tools (Polybius's own among them, see
+    /// `listing`) by the name Claude Code gives them (`mcp__polybius-workspace__<tool>`), and in plan mode the tool to
+    /// put the plan to the people.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let mut specs: Vec<ToolSpec> = files::specs()
+        let listed = match &self.workspace {
+            Some(workspace) => workspace.listing(),
+            None => listing(),
+        };
+        let prefix = workspace::prefix();
+        let mut specs: Vec<ToolSpec> = listed
             .into_iter()
-            .chain(search::specs())
-            .chain(shell::specs())
-            .chain(fetch::specs())
-            .chain([todo_spec()])
-            .map(|(name, description, schema)| ToolSpec { name: name.into(), description: description.into(), schema })
+            .filter_map(|tool| {
+                let name = tool["name"].as_str()?;
+                Some(ToolSpec {
+                    name: format!("{prefix}{name}"),
+                    description: tool["description"].as_str().unwrap_or_default().to_owned(),
+                    schema: tool.get("inputSchema").cloned().unwrap_or_else(|| json!({ "type": "object" })),
+                })
+            })
             .collect();
         if self.mode == "plan" {
             specs.push(ToolSpec {
@@ -92,18 +286,12 @@ impl Tools {
                 }),
             });
         }
-        if let Some(workspace) = &self.workspace {
-            specs.extend(workspace.specs().into_iter().map(|(name, description, schema)| ToolSpec {
-                name,
-                description,
-                schema,
-            }));
-        }
         specs
     }
 
-    /// Uses the tool `name` with `input`, as its permission mode lets it (asked of the people where it must be): what
-    /// it gave back. The plan's tool is the loop's (see `todo`).
+    /// Uses the tool `name` (a workspace tool by its own name, or the plan's tool) with `input`, as the permission
+    /// mode lets it (asked of the people where it must be): what it gave back. Polybius's own tools run here, in the
+    /// container; the others go to the server.
     pub async fn run(&mut self, name: &str, input: &Value) -> Outcome {
         if let Some(written) = input.get(INVALID).and_then(Value::as_str) {
             let shown: String = written.chars().take(300).collect();
@@ -111,7 +299,7 @@ impl Tools {
                 "Your call to {name} was not a whole JSON object (cut short, or ill-formed), so it did not run: {shown}"
             ));
         }
-        if !self.specs().iter().any(|spec| spec.name == name) {
+        if !self.offers(name) {
             return Outcome::error(format!("There is no tool {name}: use one of those you are given."));
         }
         match permissions::decide(&self.mode, name, input, &self.home) {
@@ -130,32 +318,40 @@ impl Tools {
                 }
             }
         }
-        let prefix = workspace::prefix();
         match name {
-            "Read" => files::read(&mut self.seen, input),
-            "Write" => files::write(&mut self.seen, input),
-            "Edit" => files::edit(&mut self.seen, input),
-            "Glob" => search::glob(input, &self.cwd()),
-            "Grep" => search::grep(input, &self.cwd()),
-            "Bash" => {
+            "file_read" => files::read(&mut self.seen, input),
+            "file_write" => files::write(&mut self.seen, input),
+            "file_edit" => files::edit(&mut self.seen, input),
+            "file_glob" => search::glob(input, &self.shell.cwd()),
+            "file_grep" => search::grep(input, &self.shell.cwd()),
+            "shell" => {
                 let ceiling = match &self.workspace {
                     Some(workspace) => workspace.ceiling_ms().await,
                     None => crate::bash_gate::CEILING_MS,
                 };
                 self.shell.bash(input, ceiling).await
             }
-            "KillShell" => self.shell.kill(input).await,
-            "WebFetch" => fetch::fetch(&self.client, input).await,
-            other => match (other.strip_prefix(&prefix), &self.workspace) {
-                (Some(tool), Some(workspace)) => workspace.call(tool, input).await,
-                _ => Outcome::error(format!("There is no tool {other}: use one of those you are given.")),
+            "shell_stop" => self.shell.kill(input).await,
+            "web_fetch" => fetch::fetch(&self.client, input).await,
+            "todo_write" => {
+                let (outcome, todos) = todo(input);
+                if let Some(todos) = todos {
+                    self.todos = todos;
+                }
+                outcome
+            }
+            other => match &self.workspace {
+                Some(workspace) => workspace.call(other, input).await,
+                None => Outcome::error(format!("There is no tool {other}: use one of those you are given.")),
             },
         }
     }
 
-    /// The folder commands run in now, where a search starts by default.
-    fn cwd(&self) -> PathBuf {
-        self.shell.cwd()
+    /// Whether the tool `name` (a workspace tool by its own name, or the plan's tool) is one the agent is offered now
+    /// (see `specs`): a workspace tool its flags do not list, or the plan's tool outside plan mode, is not.
+    fn offers(&self, name: &str) -> bool {
+        let prefixed = format!("{}{name}", workspace::prefix());
+        self.specs().iter().any(|spec| spec.name == prefixed || (name == PLAN && spec.name == PLAN))
     }
 
     /// Asks the people whether `name` may be used with `input` (through the approvals' relay): allowed, or why not.
@@ -167,13 +363,14 @@ impl Tools {
                 self.mode
             ));
         };
-        let (name, input) = (name.to_owned(), input.clone());
-        let asked = tokio::task::spawn_blocking(move || crate::approvals::ask_over(&socket, &name, &input)).await;
-        asked.unwrap_or_else(|e| Err(format!("Polybius could not ask the team ({e}), so it is not allowed.")))
+        // (Asked as Claude Code would ask it, so its card reads the same: see `approvals::describe`.)
+        let (asked, input) = (permissions::asked_as(name).to_owned(), input.clone());
+        let decided = tokio::task::spawn_blocking(move || crate::approvals::ask_over(&socket, &asked, &input)).await;
+        decided.unwrap_or_else(|e| Err(format!("Polybius could not ask the team ({e}), so it is not allowed.")))
     }
 }
 
-/// `TodoWrite`: the agent's plan as a list, each item with its state; what it answers, and the list to keep.
+/// `todo_write`: the agent's list, each item with its state; what it answers, and the list to keep.
 pub fn todo(input: &Value) -> (Outcome, Option<Value>) {
     let Some(todos) = input["todos"].as_array() else { return (Outcome::error("`todos` is missing (a list)."), None) };
     let mut lines = Vec::new();
@@ -190,36 +387,8 @@ pub fn todo(input: &Value) -> (Outcome, Option<Value>) {
         }
         lines.push(format!("{mark} {content}"));
     }
-    let said =
-        if lines.is_empty() { "The list is empty now.".to_owned() } else { format!("The list now:\n{}", lines.join("\n")) };
+    let said = if lines.is_empty() { "The list is empty now.".to_owned() } else { format!("The list now:\n{}", lines.join("\n")) };
     (Outcome::ok(said), Some(Value::Array(todos.clone())))
-}
-
-fn todo_spec() -> (&'static str, &'static str, Value) {
-    (
-        TODO,
-        "Keeps your list of what to do in this work, whole each time: each item with its `content`, its `status` \
-         (pending, in_progress, completed; one in progress at a time) and its `activeForm` (what you are doing, as \
-         people see it: \"Running the tests\"). Use it for work of several steps, and keep it current as you go.",
-        json!({
-            "type": "object",
-            "properties": {
-                "todos": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "content": { "type": "string" },
-                            "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
-                            "activeForm": { "type": "string" },
-                        },
-                        "required": ["content", "status"],
-                    },
-                },
-            },
-            "required": ["todos"],
-        }),
-    )
 }
 
 #[cfg(test)]
@@ -238,5 +407,45 @@ mod tests {
         assert_eq!(kept.unwrap()[1]["activeForm"], "Fixing");
         assert!(todo(&json!({ "todos": [{ "content": "x", "status": "done" }] })).0.is_error);
         assert!(todo(&json!({})).0.is_error);
+        assert_eq!(kind("todo_write", &todos), Some(ToolKind::Plan { doing: Some("Fixing".into()) }));
+    }
+
+    #[test]
+    fn every_own_tool_is_listed_and_read_as_a_step() {
+        let listed: Vec<String> = listing().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(listed, NAMES);
+        for name in NAMES {
+            assert!(kind(name, &json!({})).is_some(), "{name}");
+        }
+        assert_eq!(kind("shell", &json!({ "command": " ls " })), Some(ToolKind::Shell { command: "ls".into() }));
+        assert_eq!(kind("read", &json!({})), None, "a workspace tool of the server's");
+    }
+
+    #[tokio::test]
+    async fn a_tool_runs_as_its_mode_lets_it() {
+        let folder = std::env::temp_dir().join(format!("polybius-native-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut tools, _news) = Tools::new("t1", &folder, folder.clone(), "plan", None, None);
+        let file = folder.join("a.txt");
+        let path = file.to_str().unwrap();
+        // In plan mode, nothing is written; reading goes.
+        let refused = tools.run("file_write", &json!({ "file_path": path, "content": "x" })).await;
+        assert!(refused.is_error && refused.text.contains("plan mode") && !file.exists());
+        std::fs::write(&file, "hello\n").unwrap();
+        assert_eq!(tools.run("file_read", &json!({ "file_path": path })).await.text, "     1\thello\n");
+        // Its plan put to the people: nobody to ask here, so it stays in plan mode.
+        assert!(tools.run(PLAN, &json!({ "plan": "Do it." })).await.is_error);
+        assert_eq!(tools.mode, "plan");
+        // In bypass, it writes; a tool it does not have says so; its list is kept.
+        tools.mode = "bypass".into();
+        assert!(!tools.run("file_edit", &json!({ "file_path": path, "old_string": "hello", "new_string": "bye" })).await.is_error);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bye\n");
+        assert!(tools.run("parties", &json!({})).await.is_error, "no workspace socket here");
+        tools.run("todo_write", &json!({ "todos": [{ "content": "A", "status": "pending" }] })).await;
+        assert_eq!(tools.todos[0]["content"], "A");
+        let ill = tools.run("shell", &json!({ INVALID: "{\"comm" })).await;
+        assert!(ill.is_error && ill.text.contains("not a whole JSON object"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

@@ -23,6 +23,11 @@ use super::{
 };
 use crate::harness::{Harness, HarnessEvent, SessionSpec, ToolKind};
 
+/// One of Polybius's own tools, by the name its model calls it.
+fn own(tool: &str) -> String {
+    format!("{}{tool}", super::tools::workspace::prefix())
+}
+
 /// A writer the tests read back.
 #[derive(Clone, Default)]
 struct Written(Arc<Mutex<Vec<u8>>>);
@@ -109,8 +114,8 @@ async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
         Ok(openai_events(
             "I write it, then look.",
             &[
-                ("call_1", "Write", json!({ "file_path": path, "content": "hello\n" })),
-                ("call_2", "Bash", json!({ "command": format!("cat {path}") })),
+                ("call_1", own("file_write").as_str(), json!({ "file_path": path, "content": "hello\n" })),
+                ("call_2", own("shell").as_str(), json!({ "command": format!("cat {path}") })),
             ],
         )),
         Ok(openai_events("Done: notes.md holds hello.", &[])),
@@ -142,8 +147,8 @@ async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
     assert!(system.starts_with("# How you work") && system.contains("Be useful."), "{system}");
     let names: Vec<&str> =
         asked[0].1["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    for name in ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "KillShell", "WebFetch", "TodoWrite"] {
-        assert!(names.contains(&name), "{name} in {names:?}");
+    for name in super::tools::NAMES {
+        assert!(names.contains(&own(name).as_str()), "{name} in {names:?}");
     }
     let second = asked[1].1["messages"].as_array().unwrap().clone();
     assert_eq!(second[1]["content"], "Write notes.");
@@ -205,7 +210,7 @@ async fn what_the_mode_does_not_allow_is_asked_or_refused() {
     let answers = vec![
         Ok(openai_events(
             "",
-            &[("c1", "Bash", json!({ "command": "cargo build" })), ("c2", "Bash", json!({ "command": "ls" }))],
+            &[("c1", own("shell").as_str(), json!({ "command": "cargo build" })), ("c2", own("shell").as_str(), json!({ "command": "ls" }))],
         )),
         Ok(openai_events("I could not build.", &[])),
     ];
@@ -220,7 +225,7 @@ async fn what_the_mode_does_not_allow_is_asked_or_refused() {
     assert!(!results[4]["content"].as_str().unwrap().starts_with("Error"), "{:?}", results[4]);
     // In plan mode, nothing is changed: a write is refused without asking, the plan's tool is offered.
     let (url, seen) = fake_model(vec![
-        Ok(openai_events("", &[("c1", "Write", json!({ "file_path": folder.join("x").to_str().unwrap(), "content": "x" }))])),
+        Ok(openai_events("", &[("c1", own("file_write").as_str(), json!({ "file_path": folder.join("x").to_str().unwrap(), "content": "x" }))])),
         Ok(openai_events("Planned.", &[])),
     ])
     .await;
@@ -295,7 +300,7 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
     let (state, data, users) = crate::agent_tools::tests::workspace("native-resident").await;
     let folder = folder("resident");
     let answers = vec![
-        Ok(openai_events("", &[("c1", "Read", json!({ "file_path": folder.join("system-prompt.md").to_str().unwrap() }))])),
+        Ok(openai_events("", &[("c1", own("file_read").as_str(), json!({ "file_path": folder.join("system-prompt.md").to_str().unwrap() }))])),
         Ok(openai_events("It says to be useful.", &[])),
     ];
     let (url, _) = fake_model(answers).await;
