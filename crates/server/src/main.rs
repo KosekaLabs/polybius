@@ -368,8 +368,6 @@ fn api() -> Router<AppState> {
         .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/previews", get(previews::view))
         .route("/previews/{name}", post(previews::build_now).delete(previews::remove))
-        .route("/providers", get(providers::list).post(providers::create))
-        .route("/providers/{id}", put(providers::edit).delete(providers::remove))
         .route("/providers/{id}/models", get(providers::models))
         .route("/suggestions", get(suggest::view).put(suggest::edit))
         .route("/agent/jobs", get(jobs::list))

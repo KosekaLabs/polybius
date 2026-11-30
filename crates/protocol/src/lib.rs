@@ -3032,7 +3032,7 @@ pub struct Choice {
     pub label: String,
 }
 
-/// A kind of model provider (see `Providers`): what is stored, what people read, the address it has unless another is
+/// A kind of model provider (see `AgentSetup`): what is stored, what people read, the address it has unless another is
 /// given (none: one must be), and whether it needs an API key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderKind {
@@ -3040,22 +3040,6 @@ pub struct ProviderKind {
     pub label: String,
     pub url: Option<String>,
     pub needs_key: bool,
-}
-
-/// A model provider, which agents working through an API reach through Polybius's gateway: its kind, name and address, a
-/// hint of its API key (its last four characters; the key itself is never sent back), whether every workspace of the
-/// installation shares it (an admin's) or it is this workspace's own (a head's), and the handles of the agents set to
-/// it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Provider {
-    pub id: Id,
-    pub name: String,
-    pub kind: String,
-    pub url: String,
-    pub key_hint: Option<String>,
-    pub shared: bool,
-    #[serde(default)]
-    pub used_by: Vec<String>,
 }
 
 /// What an agent's requests to its models took in the last days (`GET /api/agents/{id}/usage`, a head; and its own,
@@ -3119,19 +3103,6 @@ pub struct UsageLimit {
     pub resets: Option<i64>,
 }
 
-/// What one agent asked of one provider through the gateway in the last 30 days.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderUsage {
-    pub agent: String,
-    pub provider: Id,
-    pub requests: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    /// What the suggestions in the message box asked for this person (`agent` is then their handle), not an agent.
-    #[serde(default)]
-    pub suggestions: bool,
-}
-
 /// The suggestions in the message box (`GET /api/suggestions`): whether a head turned them on for the workspace, with
 /// which provider and model, whether the person asking turned them off for themselves, and, for a head, the providers
 /// to choose from and why the provider cannot be used, if it cannot.
@@ -3183,44 +3154,8 @@ pub struct Suggestion {
     pub text: String,
 }
 
-/// What `GET /api/providers` answers (heads and admins): the providers, the kinds, whether the asker may add or change
-/// the workspace's (a head) and the shared ones (an admin), and what the agents used through the gateway.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Providers {
-    pub providers: Vec<Provider>,
-    pub kinds: Vec<ProviderKind>,
-    pub manage: bool,
-    pub share: bool,
-    #[serde(default)]
-    pub usage: Vec<ProviderUsage>,
-}
-
-/// What `POST /api/providers` takes: the kind, a name, the address (none: the kind's), the API key, and whether every
-/// workspace shares it (admins only).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct NewProvider {
-    pub kind: String,
-    pub name: String,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub key: Option<String>,
-    #[serde(default)]
-    pub shared: bool,
-}
-
-/// What `PUT /api/providers/{id}` takes, each only if given: the name, the address, the API key (empty: none any more).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EditProvider {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub key: Option<String>,
-}
-
-/// What `GET /api/providers/{id}/models` answers: the models the provider lists, or why it could not be asked.
+/// What `GET /api/providers/{id}/models` (the suggestions' provider) and `GET /api/agents/{id}/models` (an agent's own)
+/// answer: the models the provider lists, or why it could not be asked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModels {
     pub models: Vec<Choice>,
