@@ -7,7 +7,7 @@ How Polybius keeps each agent's memory: facts, episodes and skills, their audien
 Polybius keeps each agent's memory in its database, the same in every conversation and shared out by audience, whatever harness runs the agent. A memory is:
 
 - a **fact**: what is true now, under a key (`release.day`). Written again under its key, it replaces the text, which is kept as a revision.
-- an **episode**: what happened (who, when, where), with the conversation it came from. Never changed: a correction is a new one. Under the key `handoff`, it is the agent's handoff for a place, given to its fresh session after a rollover.
+- an **episode**: what happened (who, when, where), with the conversation it came from. Never changed: a correction is a new one.
 - a **skill**: how something is done here, under a slug, with a line saying what it is for.
 
 Nothing is drawn from what the agent thinks: it remembers only what it chooses to, with its tools.
