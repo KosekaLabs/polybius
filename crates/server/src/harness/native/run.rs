@@ -10,8 +10,9 @@
 //!   model as an `assistant` message (its text, its tool uses, its usage); each tool's result as a `user` message; the
 //!   commands left running in the background as `background_tasks_changed`; and a `result` as each turn ends (its last
 //!   text, or what went wrong, with the turn's usage and the model's window).
-//! - **Its loop:** the model is asked (`model`), its tool uses run one after the other (`tools`), their results given
-//!   back, until it answers without one. A command that ends in the background is told to it: in the turn under way,
+//! - **Its loop:** the model is asked (`model`), its tool uses run one after the other (`tools`: Polybius's own here,
+//!   in the container, and the server's workspace tools over their socket), their results given back, until it answers
+//!   without one. A command that ends in the background is told to it: in the turn under way,
 //!   else in a turn of its own (as Claude Code does).
 //! - **Its conversation** is kept in the place's folder as it goes (`conversation`), and a resumed session loads it.
 //! - **Its model** is reached through Polybius's gateway: before each request, the server says where and with which
@@ -100,7 +101,13 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
     };
     super::conversation::prune(&config.conversations, &path, KEPT);
     let (send, inbox) = mpsc::unbounded_channel();
-    let (news, mut heard) = mpsc::unbounded_channel();
+    let told = std::fs::read_to_string(&config.system).unwrap_or_default();
+    let system = prompt::system(&config.permissions, &told, config.memory.as_deref(), &config.instructions);
+    let tmp = config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
+    let workspace = config.workspace.clone().map(|w| tools::workspace::Workspace { socket: w.socket, flags: w.flags });
+    let (mut tools, mut heard) =
+        Tools::new(&config.session, &tmp, config.home.clone(), &config.permissions, config.approvals.clone(), workspace);
+    tools.todos = conversation.todos.clone();
     {
         let send = send.clone();
         tokio::spawn(async move {
@@ -112,18 +119,6 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
         });
     }
     tokio::spawn(read_input(input, config.resident, send));
-    let told = std::fs::read_to_string(&config.system).unwrap_or_default();
-    let system = prompt::system(&config.permissions, &told, config.memory.as_deref(), &config.instructions);
-    let tmp = config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
-    let tools = Tools {
-        seen: tools::files::Seen::default(),
-        shell: tools::shell::Shell::new(&config.session, &tmp, crate::work::view::WORKSPACE.into(), news),
-        workspace: config.workspace.clone().map(|w| tools::workspace::Workspace { socket: w.socket, flags: w.flags }),
-        approvals: config.approvals.clone(),
-        mode: config.permissions.clone(),
-        home: config.home.clone(),
-        client: model::client(),
-    };
     let mut agent =
         Agent { config, conversation, tools, system, out, inbox, closed: false, client: model::client(), model: String::new() };
     agent.serve().await;
@@ -290,15 +285,16 @@ impl Agent {
             }
             let mut results = Vec::new();
             for (id, name, input) in uses {
-                let outcome = if name == "TodoWrite" {
-                    let (outcome, todos) = tools::todo(&input);
-                    if let Some(todos) = todos {
-                        self.conversation.set_todos(todos);
-                    }
-                    outcome
-                } else {
-                    self.tools.run(&name, &input).await
+                // (A workspace tool by the name Claude Code gives it; the plan's tool by its own.)
+                let prefix = tools::workspace::prefix();
+                let outcome = match name.strip_prefix(&prefix) {
+                    Some(tool) => self.tools.run(tool, &input).await,
+                    None if name == tools::PLAN => self.tools.run(&name, &input).await,
+                    None => Outcome::error(format!("There is no tool {name}: use one of those you are given.")),
                 };
+                if name.strip_prefix(&prefix) == Some("todo_write") && !outcome.is_error {
+                    self.conversation.set_todos(self.tools.todos.clone());
+                }
                 let outcome = self.stamped(outcome);
                 self.out.emit(&json!({
                     "type": "user",

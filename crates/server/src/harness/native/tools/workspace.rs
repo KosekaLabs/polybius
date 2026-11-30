@@ -1,8 +1,9 @@
-//! The workspace tools (see `agent_tools`), offered as tools of the harness's own: listed as the relay lists them to
-//! Claude Code (`agent_tools::listing`, by the same flags), named as Claude Code names them
-//! (`mcp__polybius-workspace__<tool>`, so the manual's words and the steps read the same), and called over the same
-//! socket. The socket answers the harness's own questions too: the agent's ceiling for a command (`bash_gate`), and
-//! where its model is reached (`harness::native::gate`).
+//! The workspace tools of the server's (see `agent_tools`), reached from the container: listed as the relay lists them
+//! to Claude Code (`agent_tools::listing`, by the same flags: Polybius's own tools among them, run in the container),
+//! offered by Polybius's harness as Claude Code names them (`mcp__polybius-workspace__<tool>`, so the manual's words
+//! and the steps read the same), and called over the same socket. The socket answers the tools' own questions too: the
+//! agent's ceiling for a command (`bash_gate`), and where Polybius's harness reaches its model
+//! (`harness::native::gate`).
 
 use std::{
     io::{BufRead, Write},
@@ -28,20 +29,10 @@ pub fn prefix() -> String {
 }
 
 impl Workspace {
-    /// The tools, as the model is offered them: each by its prefixed name, its description and its input.
-    pub fn specs(&self) -> Vec<(String, String, Value)> {
-        let listing = crate::agent_tools::listing_for(&self.flags);
-        listing["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|tool| {
-                let name = tool["name"].as_str()?;
-                let description = tool["description"].as_str().unwrap_or_default().to_owned();
-                let schema = tool.get("inputSchema").cloned().unwrap_or_else(|| json!({ "type": "object" }));
-                Some((format!("{}{name}", prefix()), description, schema))
-            })
-            .collect()
+    /// The workspace tools the relay would list with these flags (Polybius's own among them), as MCP lists them.
+    pub fn listing(&self) -> Vec<Value> {
+        let listed = crate::agent_tools::listing_for(&self.flags);
+        listed["tools"].as_array().cloned().unwrap_or_default()
     }
 
     /// Asks the server one line over the socket, and reads its answer (in a thread of its own: a call may wait long,

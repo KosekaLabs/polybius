@@ -1,0 +1,5 @@
+Use it to read a file of your container: a source file, a note, a log, a picture someone sent. Give its absolute path (`/workspace/polybius/crates/server/src/main.rs`, never a path from the working folder); it answers the file's lines, each numbered as `cat -n` numbers them, up to 2000 at a time, a line longer than 2000 characters cut. A longer file is read by parts: `offset` (the first line, from 1) and `limit` (how many). A file over 256 KiB is read only by parts, or searched with `file_grep`. A picture (PNG, JPEG, GIF, WebP, up to 5 MB) comes as a picture, which a model that sees pictures sees; any other file that is not text is refused. A folder is refused too: list it with `ls` in `shell`, or `file_glob`.
+
+Reading a file is what lets you change it: `file_edit` and `file_write` change only a file you read in this session, and only if it did not change since you read it (a command, another process). Read it again then.
+
+Example: `{"file_path": "/workspace/polybius/Cargo.toml"}`; the next part of a long log, `{"file_path": "/home/claude/tmp/build.log", "offset": 2001}`.

@@ -377,6 +377,10 @@ mod tests {
         for tool in crate::agent_tools::BROWSER_TOOLS {
             assert_eq!(workspace(tool), ToolUse::Browsing, "{tool}");
         }
+        // Polybius's own tools, by their kind, whichever harness calls them.
+        assert_eq!((workspace("file_read"), workspace("file_edit")), (ToolUse::Reading, ToolUse::Editing));
+        assert_eq!((workspace("file_grep"), workspace("web_fetch")), (ToolUse::Searching, ToolUse::Browsing));
+        assert_eq!((workspace("todo_write"), workspace("shell_stop")), (ToolUse::Planning, ToolUse::Executing));
         // Anything else works.
         assert_eq!(used("mcp__other__read"), ToolUse::Working);
         assert_eq!(used("LSP"), ToolUse::Working);

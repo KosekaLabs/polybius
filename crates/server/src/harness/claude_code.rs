@@ -156,7 +156,7 @@ fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
     // What the mode would ask about is asked in the conversation, or refused when nobody can be asked.
     add(&["--permission-mode", mode(spec.permissions)]);
     args.extend(approval_arguments(spec.desk));
-    args.extend(mcp_arguments(spec.desk, spec.tools));
+    args.extend(mcp_arguments(spec.desk, spec.tools, spec.permissions));
     args.extend(["--strict-mcp-config", "--append-system-prompt-file", SYSTEM_SHOWN].map(str::to_owned));
     if let Some(model) = spec.model {
         args.extend(["--model".to_owned(), model.to_owned()]);
@@ -199,9 +199,14 @@ pub fn approval_arguments(desk: Option<&crate::approvals::Desk>) -> Vec<String> 
     arguments.into_iter().map(str::to_owned).collect()
 }
 
-/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode), and the
+/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode: Polybius's
+/// own tools among them, which the relay runs in Polybius's mode `permissions`, asking through the desk if any), and the
 /// approvals relay with a desk.
-pub fn mcp_arguments(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools::Tools>) -> Vec<String> {
+pub fn mcp_arguments(
+    desk: Option<&crate::approvals::Desk>,
+    tools: Option<&crate::agent_tools::Tools>,
+    permissions: &str,
+) -> Vec<String> {
     let mut servers = serde_json::Map::new();
     let mut arguments = Vec::new();
     if desk.is_some() {
@@ -209,7 +214,11 @@ pub fn mcp_arguments(desk: Option<&crate::approvals::Desk>, tools: Option<&crate
         servers.insert(name.to_owned(), server);
     }
     if let Some(tools) = tools {
-        let (name, server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
+        let (name, mut server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
+        if let Some(args) = server["args"].as_array_mut() {
+            let flags = crate::agent_tools::own_tools_flags(permissions, desk.is_some());
+            args.extend(flags.into_iter().map(Value::String));
+        }
         servers.insert(name.to_owned(), server);
         arguments.extend(["--allowedTools".to_owned(), allowed_tools()]);
     }
@@ -387,6 +396,10 @@ pub fn tool(name: &str, input: &Value) -> ToolKind {
         "Skill" => ToolKind::Skill { name: text("skill") },
         "ToolSearch" => ToolKind::ToolSearch,
         other => match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+            // (Polybius's own tools for files and commands read as their kind, whichever harness calls them.)
+            Some((server, tool)) if server == crate::agent_tools::SERVER && super::native::tools::is_own(tool) => {
+                super::native::tools::kind(tool, input).unwrap_or(ToolKind::Other { name: other.to_owned() })
+            }
             Some((server, tool)) => ToolKind::Mcp { server: server.to_owned(), tool: tool.to_owned() },
             None => ToolKind::Other { name: other.to_owned() },
         },
