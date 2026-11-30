@@ -913,8 +913,8 @@ impl Agent {
 
     /// The review the model asked for with its reviewer's tool (`tools::REVIEW`), as the tool's result: its findings.
     /// Polybius is asked first, as Claude Code's hook asks it before a subagent (`{"gate":"subagent"}`), so it counts
-    /// against the agent's limit and, once its result is told, as a subagent that ran to its end: the review a task
-    /// needs before it is closed (see `tasks`).
+    /// against the agent's limit and, once its findings are told, as a subagent that ran to its end: the review a task
+    /// needs before it is closed (see `tasks`). A review refused or not done is the tool's error, and counts as none.
     async fn review(&mut self, id: &str, input: &Value) -> Outcome {
         let Ok(prompt) = tools::text_arg(input, "prompt") else {
             return Outcome::error("`prompt` is missing: say what the task asked, what you changed and what to check.");

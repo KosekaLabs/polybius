@@ -8,10 +8,11 @@
 //! subagent tool's uses and results, and its background tasks' starts and ends): each the gate let in, or that runs in the
 //! background, until it ends. A limit lowered stops none of those already running; it only refuses new ones.
 //!
-//! It keeps too, for each agent, its latest subagents that ran to their end, where and when each began: the review a
-//! task needs before it is closed (`review_for`, see `tasks`), kept through a restart with the subagents of the sessions
-//! carried on (`snapshot`, `restore`). Polybius's own harness, which has no subagents yet, runs its reviewer through the
-//! same gate and tells it as a subagent (see `harness::native`), so it counts the same.
+//! It keeps too, for each agent, its latest subagents that ran to their end (their tool's result, or their task's end,
+//! no error's: one that failed or was stopped is none), where and when each began: the review a task needs before it is
+//! closed (`review_for`, see `tasks`), kept through a restart with the subagents of the sessions carried on (`snapshot`,
+//! `restore`). Polybius's own harness, which has no subagents yet, runs its reviewer through the same gate and tells it
+//! as a subagent (see `harness::native`), so it counts the same.
 
 use std::{
     collections::HashMap,
@@ -139,10 +140,11 @@ impl Ledger {
                     self.descriptions.insert(id.clone(), description.clone());
                 }
             }
-            // Its tool answered: a subagent in the foreground ended (or was refused); one in the background goes on.
-            HarnessEvent::ToolDone { id: Some(id) } => {
+            // Its tool answered: a subagent in the foreground ended (ran to its end only when its result is no
+            // error's: one refused or failed is no review); one in the background goes on.
+            HarnessEvent::ToolDone { id: Some(id), is_error } => {
                 if self.uses.get(id).is_some_and(|(_, stage)| *stage != Stage::Background) {
-                    self.end(id, true);
+                    self.end(id, !is_error);
                 }
             }
             HarnessEvent::Subagent(SubagentEvent::Started { id, task, background }) => {
@@ -156,10 +158,10 @@ impl Ledger {
                     self.tasks.insert(task.clone(), id.clone());
                 }
             }
-            HarnessEvent::Subagent(SubagentEvent::Ended { id, task }) => {
+            HarnessEvent::Subagent(SubagentEvent::Ended { id, task, failed }) => {
                 let by_task = task.as_ref().and_then(|t| self.tasks.get(t).cloned());
                 if let Some(id) = id.clone().or(by_task) {
-                    self.end(&id, true);
+                    self.end(&id, !failed);
                 }
             }
             _ => {}
@@ -586,6 +588,41 @@ mod tests {
         ledger.uses.insert("g".into(), (there, Stage::Running));
         assert_eq!((ledger.at_work(None, Some(7)), ledger.at_work(None, Some(8))), (1, 1));
         assert_eq!(ledger.at_work(None, None), 2);
+    }
+
+    #[test]
+    fn only_a_subagent_that_ran_to_its_end_without_error_is_kept_finished() {
+        let mut ledger = Ledger::default();
+        let here = Seat::new((9_904, None), 7);
+        let failed = |id: &str| {
+            json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [
+                { "type": "tool_result", "tool_use_id": id, "content": "API Error", "is_error": true }
+            ] } })
+        };
+        let started = |task: &str, id: &str| {
+            line(&format!(
+                r#"{{"type":"system","subtype":"task_started","task_id":"{task}","tool_use_id":"{id}","task_type":"local_agent","is_backgrounded":true}}"#
+            ))
+        };
+        let kept = |ledger: &Ledger| ledger.finished.get(&7).map_or(0, std::collections::VecDeque::len);
+        // In the foreground: its tool's error ends it, unfinished; its result ends it, finished.
+        ledger.saw(here, &uses(&["a", "b"]));
+        ledger.uses.insert("a".into(), (here, Stage::Running));
+        ledger.uses.insert("b".into(), (here, Stage::Running));
+        ledger.saw(here, &failed("a"));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (1, 0));
+        ledger.saw(here, &result("b"));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (0, 1));
+        // In the background: a task that failed, or was stopped, ends it unfinished; one completed, finished.
+        ledger.saw(here, &uses(&["c", "d", "e"]));
+        ledger.saw(here, &started("t1", "c"));
+        ledger.saw(here, &started("t2", "d"));
+        ledger.saw(here, &started("t3", "e"));
+        ledger.saw(here, &line(r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"c","status":"failed"}"#));
+        ledger.saw(here, &line(r#"{"type":"system","subtype":"task_updated","task_id":"t2","patch":{"status":"killed"}}"#));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (1, 1));
+        ledger.saw(here, &line(r#"{"type":"system","subtype":"task_notification","task_id":"t3","tool_use_id":"e","status":"completed"}"#));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (0, 2));
     }
 
     #[test]
