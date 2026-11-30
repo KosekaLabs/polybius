@@ -155,8 +155,15 @@ pub struct AppState {
     pub accounts: Db,
     /// Which workspace this is (see `workspaces`).
     pub workspace: std::sync::Arc<workspaces::Here>,
+    /// The installation, with every workspace it serves (see `install`).
+    pub link: workspaces::InstallLink,
+}
+
+impl AppState {
     /// The installation, with every workspace it serves.
-    pub install: std::sync::Arc<workspaces::Installation>,
+    pub fn install(&self) -> std::sync::Arc<workspaces::Installation> {
+        self.link.get()
+    }
 }
 
 /// The origin (`scheme://host[:port]`) of a URL.
@@ -571,7 +578,7 @@ pub async fn open_in(
         writes: std::sync::Arc::default(),
         accounts,
         workspace: std::sync::Arc::new(workspaces::Here::of(row)),
-        install: install.clone(),
+        link: workspaces::InstallLink::new(install),
     };
     // What always holds of roles and powers: a head, a lead in each channel.
     access::settle(&state).await.context("Could not settle the workspace's roles.")?;
@@ -598,7 +605,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     deploy::recover(&layout);
     // The installation's first workspace (the one its accounts adopted), then every other it has.
     let state = open_workspace(layout.clone()).await?;
-    let install = state.install.clone();
+    let install = state.install();
     workspaces::open_others(&install, &state.layout).await;
     // (A change of a workspace's instructions the server stopped in the middle of is finished first.)
     for workspace in install.all() {

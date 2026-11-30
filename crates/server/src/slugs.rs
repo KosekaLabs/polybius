@@ -139,7 +139,7 @@ pub async fn follow(state: &AppState, before: &Channel, name: &str, who: &User) 
 /// message's people told of it): answers how many.
 async fn relink_messages(state: &AppState, rename: &Rename<'_>) -> usize {
     let mut count = 0;
-    for other in state.install.all() {
+    for other in state.install().all() {
         let here = other.workspace.id == state.workspace.id;
         match relink_messages_in(&other, rename, here).await {
             Ok(n) => count += n,

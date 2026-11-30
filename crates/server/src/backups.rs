@@ -424,7 +424,7 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
         }
     }
     let mut workspaces = vec![state.clone()];
-    workspaces.extend(state.install.all().into_iter().filter(|w| w.workspace.id != state.workspace.id));
+    workspaces.extend(state.install().all().into_iter().filter(|w| w.workspace.id != state.workspace.id));
     for (n, workspace) in workspaces.iter().enumerate() {
         let part = copy_parts(workspace, &target, last.clone(), n == 0).await?;
         copied.size += part.size;

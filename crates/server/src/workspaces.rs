@@ -74,6 +74,49 @@ struct Served {
     router: Router,
 }
 
+/// How a workspace's state reaches its installation: held from the states handed out (to the server, a request, a
+/// test), only known from the installation's own list of the workspaces it serves and their routers. So the two never
+/// hold each other: once nothing else holds a workspace's state, the installation goes, and the workspace with it (its
+/// databases and files closed).
+#[derive(Clone)]
+pub struct InstallLink(Link);
+
+#[derive(Clone)]
+enum Link {
+    Held(Arc<Installation>),
+    Known(std::sync::Weak<Installation>),
+}
+
+impl InstallLink {
+    pub fn new(install: &Arc<Installation>) -> Self {
+        InstallLink(Link::Held(install.clone()))
+    }
+
+    /// The installation (which outlives every request it serves: the server holds it).
+    pub fn get(&self) -> Arc<Installation> {
+        match &self.0 {
+            Link::Held(install) => install.clone(),
+            Link::Known(install) => install.upgrade().expect("the installation outlives the workspaces it serves"),
+        }
+    }
+
+    /// The same link, only known (for the installation's own list).
+    fn known(&self) -> Self {
+        match &self.0 {
+            Link::Held(install) => InstallLink(Link::Known(Arc::downgrade(install))),
+            Link::Known(_) => self.clone(),
+        }
+    }
+
+    /// The same link, held again (for a state handed out from the list), if the installation is still there.
+    fn held(&self) -> Option<Self> {
+        match &self.0 {
+            Link::Held(_) => Some(self.clone()),
+            Link::Known(install) => install.upgrade().map(|i| InstallLink(Link::Held(i))),
+        }
+    }
+}
+
 /// The installation: its accounts, and the workspaces it serves (the first first).
 pub struct Installation {
     pub accounts: Db,
@@ -86,7 +129,9 @@ impl Installation {
     }
 
     /// Serves a workspace (its router made from the API), or serves it anew.
-    pub fn register(&self, state: AppState) {
+    pub fn register(&self, mut state: AppState) {
+        // (Kept knowing the installation, never holding it: see `InstallLink`.)
+        state.link = state.link.known();
         // (Its routes as the API has them, below `/api`: the installation's router strips that, and the workspace's path.)
         let router = crate::api().with_state(state.clone());
         let mut served = self.served.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -99,24 +144,32 @@ impl Installation {
         self.served.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// A workspace's state from the list, handed out holding the installation.
+    fn handed(mut state: AppState) -> AppState {
+        if let Some(held) = state.link.held() {
+            state.link = held;
+        }
+        state
+    }
+
     /// Every workspace served, the first first.
     pub fn all(&self) -> Vec<AppState> {
-        self.served().into_iter().map(|s| s.state).collect()
+        self.served().into_iter().map(|s| Self::handed(s.state)).collect()
     }
 
     /// The installation's first workspace (the one adopted, or made first).
     pub fn first(&self) -> Option<AppState> {
-        self.served().into_iter().next().map(|s| s.state)
+        self.served().into_iter().next().map(|s| Self::handed(s.state))
     }
 
     /// A workspace served, by its number.
     pub fn by_id(&self, id: Id) -> Option<AppState> {
-        self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| s.state)
+        self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| Self::handed(s.state))
     }
 
     /// A workspace served, by its slug.
     pub fn by_slug(&self, slug: &str) -> Option<AppState> {
-        self.served().into_iter().find(|s| s.state.workspace.slug() == slug).map(|s| s.state)
+        self.served().into_iter().find(|s| s.state.workspace.slug() == slug).map(|s| Self::handed(s.state))
     }
 
     fn router_of(&self, slug: &str) -> Option<Router> {
@@ -408,7 +461,7 @@ fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>) -> ApiResult
 /// message boxes and agents' memories (`?w=<slug>&…`); its people's apps are told, and go by the new one. Answers its
 /// new slug, if it changed.
 pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<String>> {
-    let install = &state.install;
+    let install = &state.install();
     let rows = accounts::workspaces(&install.accounts).await?;
     let from = state.workspace.slug();
     let to = free_slug(&rows, name, Some(state.workspace.id))?;
@@ -467,7 +520,7 @@ pub async fn join(state: &AppState, user: Id, role: polybius_protocol::Role) -> 
     let joined = crate::auth::user_by_id(&state.db, user).await?.ok_or(ApiError::Internal)?;
     state.live.send_all(Event::UserJoined(joined.clone()));
     crate::agents::open_direct_with(state, user).await;
-    tell_workspaces(&state.install, user).await;
+    tell_workspaces(&state.install(), user).await;
     Ok(joined)
 }
 
@@ -504,7 +557,7 @@ pub async fn list(
     State(state): State<AppState>,
     crate::auth::CurrentUser(me): crate::auth::CurrentUser,
 ) -> ApiResult<Json<Vec<polybius_protocol::WorkspaceEntry>>> {
-    Ok(Json(entries_for(&state.install, me.id).await?))
+    Ok(Json(entries_for(&state.install(), me.id).await?))
 }
 
 /// `POST /api/workspaces`: an admin makes a workspace, as its first head. Answers it as their switcher shows it.
@@ -515,8 +568,8 @@ pub async fn make(
 ) -> ApiResult<(StatusCode, Json<polybius_protocol::WorkspaceEntry>)> {
     access.require(polybius_protocol::access::Act::CreateWorkspace)?;
     crate::error::to_completion(async move {
-        let made = create(&state.install, Some(&access.me), &form.name).await?;
-        let entries = entries_for(&state.install, access.me.id).await?;
+        let made = create(&state.install(), Some(&access.me), &form.name).await?;
+        let entries = entries_for(&state.install(), access.me.id).await?;
         let entry = entries.into_iter().find(|e| e.id == made.workspace.id).ok_or(ApiError::Internal)?;
         Ok((StatusCode::CREATED, Json(entry)))
     })
@@ -538,7 +591,7 @@ pub async fn invite_info(
         }
     };
     let workspace = workspace.ok_or_else(|| ApiError::NotFound("This invite is not valid.".into()))?;
-    let target = state.install.by_id(workspace).ok_or_else(|| ApiError::NotFound("This invite is not valid.".into()))?;
+    let target = state.install().by_id(workspace).ok_or_else(|| ApiError::NotFound("This invite is not valid.".into()))?;
     let space = crate::space::space(&target.db).await?;
     let valid = accounts::open_invite(&state.accounts, &hash).await?.is_some();
     Ok(Json(polybius_protocol::InviteInfo { slug: target.workspace.slug(), name: space.name, icon: space.icon, valid }))
@@ -558,7 +611,7 @@ pub async fn accept_invite(
         let hash = crate::auth::token_hash(form.invite.trim());
         let invalid = || ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into());
         let workspace = accounts::open_invite(&state.accounts, &hash).await?.ok_or_else(invalid)?;
-        let target = state.install.by_id(workspace).ok_or_else(invalid)?;
+        let target = state.install().by_id(workspace).ok_or_else(invalid)?;
         if accounts::memberships(&state.accounts, me.id).await?.iter().any(|(w, _)| w.id == workspace) {
             return Err(ApiError::BadRequest("You are in this workspace already.".into()));
         }
@@ -580,7 +633,7 @@ pub async fn accept_invite(
         join(&target, me.id, role).await?;
         // (Its agent is told at their first connection there, to welcome them.)
         crate::joined::joined(&target, me.id).await;
-        let entries = entries_for(&state.install, me.id).await?;
+        let entries = entries_for(&state.install(), me.id).await?;
         let entry = entries.into_iter().find(|e| e.id == workspace).ok_or(ApiError::Internal)?;
         Ok(Json(entry))
     })
@@ -623,7 +676,7 @@ pub(crate) mod tests {
         crate::db::set_setting(&db, "space_name", Some("First")).await.unwrap();
         drop(db);
         let first = crate::open_workspace(layout).await.unwrap();
-        let install = first.install.clone();
+        let install = first.install();
         first
             .db
             .conn()

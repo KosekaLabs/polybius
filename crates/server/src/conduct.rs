@@ -140,20 +140,20 @@ mod tests {
         std::fs::write(state.layout.instructions(), "# Our rules\n").unwrap();
         crate::db::set_setting(&state.db, MODE, Some("edited")).await.unwrap();
         crate::db::set_setting(&state.db, TEXT, Some("Sing your answers.")).await.unwrap();
-        into_instructions(&state.install).await.unwrap();
+        into_instructions(&state.install()).await.unwrap();
         assert_eq!(read().as_deref(), Some("Sing your answers.\n\n# Our rules\n"));
         assert_eq!(crate::db::setting(&state.db, TEXT).await.unwrap(), None);
         // Once: a later start changes nothing (not even the default, though the settings say nothing now).
-        into_instructions(&state.install).await.unwrap();
+        into_instructions(&state.install()).await.unwrap();
         assert_eq!(read().as_deref(), Some("Sing your answers.\n\n# Our rules\n"));
         // Off: nothing moved.
         crate::db::set_setting(&state.db, crate::conduct::MOVED, None).await.unwrap();
         crate::db::set_setting(&state.db, MODE, Some("off")).await.unwrap();
-        into_instructions(&state.install).await.unwrap();
+        into_instructions(&state.install()).await.unwrap();
         assert_eq!(read().as_deref(), Some("Sing your answers.\n\n# Our rules\n"));
         // The default, never set: the default rules, at the head.
         crate::db::set_setting(&state.db, crate::conduct::MOVED, None).await.unwrap();
-        into_instructions(&state.install).await.unwrap();
+        into_instructions(&state.install()).await.unwrap();
         assert!(read().unwrap().starts_with("# How you work here"), "{:?}", read());
         assert!(read().unwrap().ends_with("Sing your answers.\n\n# Our rules\n"));
         drop(state);

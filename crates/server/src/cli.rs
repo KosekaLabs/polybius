@@ -366,10 +366,10 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
     let _lock = crate::lock_workspace(layout)?;
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
-    crate::workspaces::open_others(&state.install, &state.layout).await;
+    crate::workspaces::open_others(&state.install(), &state.layout).await;
     // (As the server does as it starts: the agents' conduct, once kept apart, is at the head of each workspace's
     // instructions.)
-    crate::conduct::into_instructions(&state.install)
+    crate::conduct::into_instructions(&state.install())
         .await
         .context("Could not move the agents' conduct into the workspaces' instructions.")?;
     Ok(match execute_as(&state, words, false, root).await {
@@ -557,18 +557,18 @@ fn workspace_for(state: &AppState, words: &[String]) -> std::result::Result<(App
         Some(slug) => {
             let slug = slug.trim().trim_start_matches('@').to_lowercase();
             let found = state
-                .install
+                .install()
                 .by_slug(&slug)
                 .ok_or_else(|| format!("No workspace here is called {slug} (see `polybius workspaces`)."))?;
             Ok((found, kept))
         }
         None if !creates
-            && state.install.all().len() > 1
+            && state.install().all().len() > 1
             && kept.first().is_some_and(|command| IN_A_WORKSPACE.contains(&command.as_str())) =>
         {
             Err("This server has several workspaces: say which with --workspace SLUG (see `polybius workspaces`).".into())
         }
-        None => Ok((state.install.first().unwrap_or_else(|| state.clone()), kept)),
+        None => Ok((state.install().first().unwrap_or_else(|| state.clone()), kept)),
     }
 }
 
@@ -608,7 +608,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
         ("workspaces", []) => {
             let mut lines = Vec::new();
             for row in crate::accounts::workspaces(&state.accounts).await.map_err(said)? {
-                let Some(workspace) = state.install.by_id(row.id) else {
+                let Some(workspace) = state.install().by_id(row.id) else {
                     lines.push(format!("{}  {}  (not served)", row.slug, row.name));
                     continue;
                 };
@@ -623,7 +623,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
         }
         ("workspace", ["create", name @ ..]) if !name.is_empty() => {
             let name = name.join(" ");
-            let made = crate::workspaces::create(&state.install, None, &name).await.map_err(said)?;
+            let made = crate::workspaces::create(&state.install(), None, &name).await.map_err(said)?;
             Ok(format!(
                 "Made the workspace {} ({name}). Invite its first person, its head, with `polybius invite --workspace {}`.",
                 made.workspace.slug(),

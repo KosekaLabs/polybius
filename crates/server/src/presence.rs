@@ -705,7 +705,7 @@ pub(crate) fn at_work_among(
 /// so that no one learns here of anyone who is not.
 async fn elsewhere(state: &AppState) -> Changes {
     let others: HashSet<Id> = state
-        .install
+        .install()
         .all()
         .iter()
         .filter(|other| other.workspace.id != state.workspace.id)

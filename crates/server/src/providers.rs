@@ -516,13 +516,13 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        let forgotten = forget_unused(&state.install).await.unwrap();
+        let forgotten = forget_unused(&state.install()).await.unwrap();
         assert_eq!(forgotten, 2);
         let left: Vec<Id> = all(&state).await.unwrap().into_iter().map(|p| p.id).collect();
         assert_eq!(left, [own]);
         assert!(get(&state, before).await.unwrap().is_none() && get(&state, shared).await.unwrap().is_none());
         // (Again: nothing more.)
-        assert_eq!(forget_unused(&state.install).await.unwrap(), 0);
+        assert_eq!(forget_unused(&state.install()).await.unwrap(), 0);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

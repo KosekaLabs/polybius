@@ -1010,7 +1010,7 @@ async fn rehearse_migration(state: &AppState, binary: &Path) -> Result<String, S
             checkpoint(&conn, "the accounts").await;
             copy_database(&state.layout.accounts(), &folder.join(ACCOUNTS)).await.map_err(|e| e.to_string())?;
         }
-        for workspace in state.install.all() {
+        for workspace in state.install().all() {
             let conn = workspace.db.conn().await;
             checkpoint(&conn, workspace.layout.workspace()).await;
             let to = folder.join(WORKSPACES).join(format!("{}.db", workspace.layout.workspace()));
@@ -1272,7 +1272,7 @@ async fn wait_for_calls(state: &AppState) {
 
 /// Whether a call is under way, in any workspace.
 pub(crate) fn calls_under_way(state: &AppState) -> bool {
-    state.install.all().iter().any(|workspace| workspace.live.calls(|calls| calls.any()))
+    state.install().all().iter().any(|workspace| workspace.live.calls(|calls| calls.any()))
 }
 
 /// Replaces this process with the server's binary (as it is now), run with the same arguments and environment.
