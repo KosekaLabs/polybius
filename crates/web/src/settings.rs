@@ -1198,6 +1198,12 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                 let offered = move || {
                     listed.get_clone().into_iter().map(|m| view! { option(value=m.id) { (m.label) } }).collect::<Vec<_>>()
                 };
+                // (Why some of its provider's models are not offered: the APIs Polybius's harness does not speak yet.)
+                let spoken = if through_api {
+                    view! { p(class="hint") { (tr("Only the models that speak OpenAI's chat completions or Anthropic's messages are offered: those that speak only OpenAI's Responses API or Google's Gemini API come with a later phase of Polybius's harness.")) } }
+                } else {
+                    view! {}
+                };
                 let problem = move || match listing_problem.get_clone() {
                     Some(problem) if through_api => {
                         // (The problem is the server's, in its words.)
@@ -1218,6 +1224,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                         button(r#type="submit", class="btn btn-primary h-11") { (tr("Use this model")) }
                     }
                     (problem)
+                    (spoken)
                 }
             } else {
                 let list = chips(
