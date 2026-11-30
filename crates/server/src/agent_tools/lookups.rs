@@ -581,6 +581,35 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         }
     };
     let mut answer = json!({ "kind": kind, "limit": crate::session_limit::in_words(limit) });
+    // Its one session's requests open, whatever place (each with its message, which a call names as `for`), and the
+    // one it works on now.
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+    let mut open = Vec::new();
+    for pending in crate::pending::of_agent(&state.db, agent).await {
+        let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await.ok().flatten();
+        let name = match &channel {
+            Some(channel) => super::place_name(state, channel, agent).await,
+            None => None,
+        };
+        let mut shown = json!({
+            "message": pending.message,
+            "place": name.unwrap_or_else(|| format!("#{}", pending.place.0)),
+            "asker": named(pending.asker),
+            "since": time(pending.at, false),
+        });
+        if let Some(thread) = pending.place.1 {
+            shown["thread"] = json!(thread);
+        }
+        open.push(shown);
+    }
+    answer["requests_open"] = json!(open);
+    if let Some(focus) = crate::resident::focus(agent) {
+        answer["working_on"] = match focus.request {
+            Some(message) => json!({ "message": message, "asker": named(focus.asker) }),
+            None => json!({ "asker": named(focus.asker), "note": "Polybius's own words (a wake-up, a job's end)" }),
+        };
+    }
     if let Some(started) = started {
         answer["started"] = json!(time(started, false));
         if let Some(limit) = limit {

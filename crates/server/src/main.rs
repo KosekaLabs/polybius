@@ -404,6 +404,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
         .route("/agents/{id}/context-window", get(context::view).put(context::edit))
         .route("/agents/{id}/idle-rollover", get(context::view_idle).put(context::edit_idle))
+        .route("/agents/{id}/session/new", post(context::new_session))
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))

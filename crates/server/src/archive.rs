@@ -8,9 +8,7 @@
 //!
 //! The heads may let an agent read archived channels (`agent_archived_{agent}`: none, the default; all; or only those
 //! listed): their repositories, read only in its container (never a copy, never a commit), and their messages, through
-//! its `read` tool. People never do. When the agent reads only the channels of the person asking
-//! (`space::agent_reads_own`), only the heads' requests get them, an archived channel having no one in it; else every
-//! request does.
+//! its `read` tool, whoever asks. People never do.
 
 use polybius_protocol::words::words;
 use std::time::Duration;
