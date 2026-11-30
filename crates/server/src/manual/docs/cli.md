@@ -31,7 +31,7 @@ Shows the address people open and its port; with `N` (1 to 65535), moves Polybiu
 
 ### `polybius self-test`
 
-Runs the agents' self-test: an agent's life through the code that runs it (a request, its turn, its tools, its commits coming in, a rollover…), with a stand-in for its harness, so no model is called. Every update runs it on the new version first, and refuses a version that fails it.
+Runs the agents' self-test: an agent's life through the code that runs it (a request, its turn, its tools, its commits coming in, a restart…), with a stand-in for its harness, so no model is called. Every update runs it on the new version first, and refuses a version that fails it.
 
 ### `polybius rehearse-migration`
 
