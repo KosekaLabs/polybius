@@ -1,15 +1,15 @@
 //! How large an agent's context window is, in its row of the Agents card (the heads only): always a number, any number
 //! of thousands of tokens from 100K to 1M, typed, or 50K less or more a press away (said shortly, `i18n::compact`);
 //! never "automatic" (2026-11-22). An agent whose window was left automatic shows what that meant (what Claude
-//! Code says for its model, else the largest), and it is saved so, chosen. Saved at once. The server rolls the
-//! agent's sessions over before the window is full, and applies a change at once.
+//! Code says for its model, else the largest), and it is saved so, chosen. Saved at once. The agent's harness
+//! compacts its sessions before the window is full, and the server applies a change at once.
 //!
-//! Beside it, where its sessions roll over once idle (`idle_stepper`): any number of thousands of tokens from 100K to
-//! 1M (250K until a head sets it), typed, or 50K less or more a press away.
+//! Beside it, past how much context its sessions are compacted (`idle_stepper`): any number of thousands of tokens from
+//! 100K to 1M (250K until a head sets it), typed, or 50K less or more a press away.
 
 use polybius_protocol::{
-    CONTEXT_WINDOW_STEP, ContextWindow, Id, IdleRollover, MAX_CONTEXT_WINDOW, MAX_IDLE_ROLLOVER, MIN_CONTEXT_WINDOW,
-    MIN_IDLE_ROLLOVER,
+    CONTEXT_WINDOW_STEP, ContextWindow, Id, IdleCompact, MAX_CONTEXT_WINDOW, MAX_IDLE_COMPACT, MIN_CONTEXT_WINDOW,
+    MIN_IDLE_COMPACT,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -150,15 +150,16 @@ pub fn window_menu(store: Store, agent: Id) -> View {
     }
 }
 
-/// Where the agent `agent`'s sessions roll over once idle, in thousands of tokens: a field between 50K less and more.
+/// Past how much context the agent `agent`'s sessions are compacted, in thousands of tokens: a field between 50K less
+/// and more.
 pub fn idle_stepper(store: Store, agent: Id) -> View {
     let mark = create_signal(None::<u64>);
     // What the field shows: the mark, or what is being typed until it is saved.
     let typed = create_signal(String::new());
-    let path = move || format!("/api/agents/{agent}/idle-rollover");
-    let within = |tokens: u64| tokens.clamp(MIN_IDLE_ROLLOVER, MAX_IDLE_ROLLOVER);
+    let path = move || format!("/api/agents/{agent}/idle-compact");
+    let within = |tokens: u64| tokens.clamp(MIN_IDLE_COMPACT, MAX_IDLE_COMPACT);
     spawn_local(async move {
-        match api::get::<IdleRollover>(&path()).await {
+        match api::get::<IdleCompact>(&path()).await {
             Ok(got) if mark.is_alive() => {
                 mark.set(Some(got.tokens));
                 typed.set(in_thousands(got.tokens));
@@ -176,7 +177,7 @@ pub fn idle_stepper(store: Store, agent: Id) -> View {
         }
         mark.set(Some(tokens));
         spawn_local(async move {
-            match api::put::<IdleRollover>(&path(), &IdleRollover { tokens }).await {
+            match api::put::<IdleCompact>(&path(), &IdleCompact { tokens }).await {
                 Ok(saved) if mark.is_alive() => {
                     mark.set(Some(saved.tokens));
                     typed.set(in_thousands(saved.tokens));
@@ -202,16 +203,16 @@ pub fn idle_stepper(store: Store, agent: Id) -> View {
         Some(tokens) => set(within(tokens)),
         None => typed.set(mark.get_untracked().map(in_thousands).unwrap_or_default()),
     };
-    let label = tr("Rolls over once idle, or compacts, in thousands of tokens");
+    let label = tr("Compacted past, in thousands of tokens");
     view! {
         (crate::ui::stepper(
             label.into(),
-            Some(trf("From {min} to {max}", &[("min", &compact(MIN_IDLE_ROLLOVER)), ("max", &compact(MAX_IDLE_ROLLOVER))])),
+            Some(trf("From {min} to {max}", &[("min", &compact(MIN_IDLE_COMPACT)), ("max", &compact(MAX_IDLE_COMPACT))])),
             Some(tr("K").into()),
             (tr("50K more").into(), tr("50K less").into()),
             typed,
             move || mark.get().is_none(),
-            move |up| mark.get().is_some_and(|t| if up { t < MAX_IDLE_ROLLOVER } else { t > MIN_IDLE_ROLLOVER }),
+            move |up| mark.get().is_some_and(|t| if up { t < MAX_IDLE_COMPACT } else { t > MIN_IDLE_COMPACT }),
             step,
             move || typed_in(()),
         ))

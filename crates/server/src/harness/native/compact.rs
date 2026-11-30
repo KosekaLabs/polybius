@@ -472,35 +472,9 @@ pub fn shorter(asked: &str, tokens: u64) -> String {
     )
 }
 
-/// The requests open for the agent, as the server lists them (`{"gate":"requests"}`: each with its message, its place,
-/// who asked and since when), written for the summary's message.
-pub fn open_requests(listed: &[Value]) -> String {
-    if listed.is_empty() {
-        return "None: Polybius lists no request open for you.".to_owned();
-    }
-    let text = |value: &Value| match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "?".to_owned(),
-        other => other.to_string(),
-    };
-    listed
-        .iter()
-        .map(|r| {
-            format!(
-                "- message {} in {}, from {}, open since {}",
-                text(&r["message"]),
-                text(&r["place"]),
-                text(&r["asker"]),
-                text(&r["since"])
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// The message the compacted conversation begins with: the summary of the `replaced` messages before its tail, when
 /// it was made (`at`, the server's time in words), the agent's plan as its todo tool last set it (`todos`), and the
-/// requests open for it as Polybius lists them (`open_requests`, see the function of that name), when it could.
+/// requests open for it as Polybius lists them (`context::open_requests`), when it could.
 pub fn summary_message(summary: &str, replaced: usize, at: &str, todos: &Value, open_requests: Option<&str>) -> Message {
     let mut text = format!("<summary>\n{}\n</summary>\n\n", summary.trim());
     if todos.as_array().is_some_and(|t| !t.is_empty()) {
@@ -737,9 +711,9 @@ mod tests {
     fn the_summary_message_holds_the_plan_and_the_requests() {
         let todos = json!([{ "content": "Fix the build", "status": "in_progress" }]);
         let listed = [json!({ "message": 7, "place": "#general, thread 5", "asker": "@ada", "since": "2026-11-30 09:00 (Monday), UTC" })];
-        let requests = open_requests(&listed);
+        let requests = crate::context::open_requests(&listed);
         assert_eq!(requests, "- message 7 in #general, thread 5, from @ada, open since 2026-11-30 09:00 (Monday), UTC");
-        assert!(open_requests(&[]).starts_with("None"));
+        assert!(crate::context::open_requests(&[]).starts_with("None"));
         let message = summary_message(" Ada asked for the build. ", 42, "Monday 09:00 UTC", &todos, Some(&requests));
         let text = message.text();
         assert!(text.starts_with("<summary>\nAda asked for the build.\n</summary>"), "{text}");

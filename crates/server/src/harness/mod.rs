@@ -59,12 +59,21 @@ impl Kind {
     }
 
     /// Whether it compacts its sessions' context itself as it fills, so that Polybius never rolls them over but when a
-    /// request does not fit all the same (see `rollover`): Polybius's own harness does (`native::compact`); Claude
-    /// Code's compaction is turned off (`DISABLE_AUTO_COMPACT`), so Polybius rolls its sessions over.
+    /// request does not fit all the same (see `rollover`): both do, Claude Code by itself, Polybius's own harness with
+    /// `native::compact` (see `context`).
     pub fn compacts(self) -> bool {
         match self {
-            Kind::ClaudeCode => false,
-            Kind::Polybius => true,
+            Kind::ClaudeCode | Kind::Polybius => true,
+        }
+    }
+
+    /// The message that asks one of its sessions to compact its context now, its summary keeping `focus` (see
+    /// `context::idle_compaction`): Claude Code's `/compact`, which it takes headless too; none for Polybius's own
+    /// harness, which compacts at the head's mark by itself (`SessionSpec::compact_at`).
+    pub fn compact_command(self, focus: &str) -> Option<String> {
+        match self {
+            Kind::ClaudeCode => Some(format!("/compact {focus}")),
+            Kind::Polybius => None,
         }
     }
 }
@@ -115,8 +124,8 @@ pub struct SessionSpec<'a> {
     pub desk: Option<&'a crate::approvals::Desk>,
     /// The workspace tools, when the piece of work has them.
     pub tools: Option<&'a crate::agent_tools::Tools>,
-    /// The context, in tokens, past which a harness that compacts its context itself compacts it, when Polybius wants
-    /// it earlier than the model's window asks: its head's mark for the agent (`rollover::idle_setting`).
+    /// The context, in tokens, past which the harness compacts its context, when Polybius wants it earlier than the
+    /// model's window asks: its head's mark for the agent (`context::mark`).
     pub compact_at: Option<u64>,
 }
 

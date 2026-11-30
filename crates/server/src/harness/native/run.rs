@@ -666,13 +666,13 @@ impl Agent {
     }
 
     /// The requests open for the agent, as the server lists them (`{"gate":"requests"}` over the workspace tools'
-    /// socket), written for the summary's message (`compact::open_requests`): none when they could not be asked.
+    /// socket), written for the summary's message (`context::open_requests`): none when they could not be asked.
     async fn open_requests(&self) -> Option<String> {
         let workspace = self.tools.workspace.as_ref()?;
         let answer = workspace.ask(json!({ "gate": "requests" }), Some(std::time::Duration::from_secs(10))).await;
         match answer {
             Ok(answer) if answer["ok"] == true => {
-                Some(compact::open_requests(answer["requests"].as_array().map(Vec::as_slice).unwrap_or_default()))
+                Some(crate::context::open_requests(answer["requests"].as_array().map(Vec::as_slice).unwrap_or_default()))
             }
             Ok(answer) => {
                 eprintln!("Polybius did not list the requests open for the summary: {}", answer["text"]);
