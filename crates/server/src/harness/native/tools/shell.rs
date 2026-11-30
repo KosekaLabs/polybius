@@ -128,7 +128,12 @@ impl Shell {
     }
 
     /// `shell`, its command run under `ceiling_ms` in the foreground (as `bash_gate::judge` says, from what it asks).
-    pub async fn bash(&mut self, input: &Value, ceiling_ms: u64) -> Outcome {
+    /// Runs a command (`input`'s), in the foreground up to `ceiling_ms`. `unasked` says it runs only because it was
+    /// judged to read and change nothing (in a mode that asks for the rest): git then reads no configuration from a
+    /// bare repository it was not pointed at (`safe.bareRepository=explicit`), as one the agent wrote where it may
+    /// write (in `/tmp`, say) could otherwise make a reading command run a program of its choosing (`core.fsmonitor`,
+    /// a pager, a diff driver). A channel's own bare repository is still read with `--git-dir`.
+    pub async fn bash(&mut self, input: &Value, ceiling_ms: u64, unasked: bool) -> Outcome {
         let command = match text_arg(input, "command") {
             Ok(command) => command,
             Err(e) => return Outcome::error(e),
@@ -158,6 +163,7 @@ impl Shell {
             .arg("-c")
             .arg(script)
             .env("POLYBIUS_CWD_FILE", &cwd_file)
+            .envs(unasked.then(|| ("GIT_CONFIG_PARAMETERS", guarded_git_config())))
             .stdin(Stdio::null())
             .stdout(Stdio::from(file))
             .stderr(Stdio::from(errors))
@@ -271,11 +277,40 @@ pub fn task_id() -> String {
     format!("b{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+/// The git configuration a command run unasked is given (see `Shell::bash`), on top of any its environment holds.
+fn guarded_git_config() -> String {
+    let guard = "'safe.bareRepository'='explicit'";
+    match std::env::var("GIT_CONFIG_PARAMETERS") {
+        Ok(given) if !given.trim().is_empty() => format!("{given} {guard}"),
+        _ => guard.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A command run only because it was judged to read alone finds no bare repository it was not pointed at, so a
+    /// configuration planted in one (a program for git to run) is never read; one the agent was allowed or asked for
+    /// runs as it is.
+    #[tokio::test]
+    async fn a_command_run_unasked_reads_no_planted_bare_repository() {
+        let tmp = std::env::temp_dir().join(format!("polybius-native-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("work")).unwrap();
+        let made = std::process::Command::new("git").args(["init", "--quiet", "--bare"]).arg(tmp.join("work/planted")).status();
+        assert!(made.unwrap().success());
+        let (news, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let mut shell = Shell::new("s2", &tmp, tmp.join("work/planted"), news);
+        let found = json!({ "command": "git rev-parse --is-bare-repository" });
+        let unasked = shell.bash(&found, 10_000, true).await;
+        assert!(unasked.is_error || !unasked.text.contains("true"), "{}", unasked.text);
+        let asked = shell.bash(&found, 10_000, false).await;
+        assert!(asked.text.contains("true"), "{}", asked.text);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[tokio::test]
     async fn commands_run_in_the_foreground_carry_their_folder_and_go_to_the_background_past_the_ceiling() {
@@ -284,14 +319,14 @@ mod tests {
         std::fs::create_dir_all(tmp.join("work/sub")).unwrap();
         let (news, mut heard) = tokio::sync::mpsc::unbounded_channel();
         let mut shell = Shell::new("s1", &tmp, tmp.join("work"), news);
-        let ran = shell.bash(&json!({ "command": "echo hi; cd sub" }), 10_000).await;
+        let ran = shell.bash(&json!({ "command": "echo hi; cd sub" }), 10_000, false).await;
         assert_eq!((ran.text.as_str(), ran.is_error), ("hi", false));
-        let here = shell.bash(&json!({ "command": "pwd" }), 10_000).await;
+        let here = shell.bash(&json!({ "command": "pwd" }), 10_000, false).await;
         assert_eq!(here.text, tmp.join("work/sub").display().to_string(), "the folder carries");
-        let failed = shell.bash(&json!({ "command": "echo no >&2; exit 3" }), 10_000).await;
+        let failed = shell.bash(&json!({ "command": "echo no >&2; exit 3" }), 10_000, false).await;
         assert!(failed.is_error && failed.text == "no\n\nIt ended with exit code 3.", "{}", failed.text);
         // Past the ceiling: in the background, told when it ends.
-        let long = shell.bash(&json!({ "command": "sleep 0.3 && echo done", "timeout": 50 }), 10_000).await;
+        let long = shell.bash(&json!({ "command": "sleep 0.3 && echo done", "timeout": 50 }), 10_000, false).await;
         assert!(long.text.contains("goes on in the background: task b"), "{}", long.text);
         assert_eq!(heard.recv().await, Some(ShellNews::Changed));
         assert_eq!(shell.running().len(), 1);
@@ -300,7 +335,7 @@ mod tests {
         assert_eq!(heard.recv().await, Some(ShellNews::Changed));
         assert!(shell.running().is_empty());
         // Asked to the background, then stopped.
-        let asked = shell.bash(&json!({ "command": "sleep 30", "run_in_background": true }), 10_000).await;
+        let asked = shell.bash(&json!({ "command": "sleep 30", "run_in_background": true }), 10_000, false).await;
         assert!(asked.text.contains("as you asked"), "{}", asked.text);
         let id = shell.running()[0].id.clone();
         let output = shell.running()[0].output.clone();

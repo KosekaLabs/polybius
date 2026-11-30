@@ -362,7 +362,11 @@ impl Tools {
         if !self.offers(name) {
             return Outcome::error(format!("There is no tool {name}: use one of those you are given."));
         }
-        match permissions::decide(&self.mode, name, input, &self.home, self.caller) {
+        let decided = permissions::decide(&self.mode, name, input, &self.home, self.caller);
+        // (Allowed without asking in a mode that asks for the rest: only because it was judged to read alone.)
+        let unasked = matches!(decided, Decision::Allow)
+            && !(self.mode == "bypass" || (self.mode == "auto" && self.caller == permissions::Caller::Native));
+        match decided {
             Decision::Allow => {}
             Decision::Deny(why) => return Outcome::error(why),
             Decision::Ask => {
@@ -389,7 +393,7 @@ impl Tools {
                     Some(workspace) => workspace.ceiling_ms().await,
                     None => crate::bash_gate::CEILING_MS,
                 };
-                self.shell.bash(input, ceiling).await
+                self.shell.bash(input, ceiling, unasked).await
             }
             "shell_stop" => self.shell.kill(input).await,
             "web_fetch" => fetch::fetch(input).await,
