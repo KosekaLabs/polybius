@@ -76,10 +76,8 @@ pub const CONTINUING: &str = "Each place where you are asked (a channel's thread
      of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
      you read with `read`, your own answers included as they were posted (when someone stopped your work, it failed, or it \
      was cut short, Polybius says so in a notice of its own, never in your name, as it says where your changes went); \
-     without your workspace tools, it brings what was said since instead. Carry on from where you left off. With Claude \
-     Code, Polybius manages your context: when it nears full you are told to save what matters and write a handoff, \
-     then to call `rollover` (it rolls over by itself just before full). Polybius's own harness compacts your context \
-     itself instead, and your session goes on. `session` shows how full it is.";
+     without your workspace tools, it brings what was said since instead. Carry on from where you left off. Your harness \
+     compacts your context as it fills, and your session goes on: `session` shows how full it is.";
 
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;
@@ -154,7 +152,7 @@ pub async fn ended(db: &crate::db::Db, place: Place, agent: Id, failed: bool) {
 }
 
 /// Forgets the agent `agent`'s session in a place: its next piece of work there starts a fresh one (after three
-/// failures in a row, or a rollover, see `rollover`).
+/// failures in a row).
 pub async fn forget(db: &crate::db::Db, place: Place, agent: Id) {
     let conn = db.conn().await;
     let forgotten = conn
@@ -557,11 +555,6 @@ impl Run {
         }
     }
 
-    /// Whether it failed for want of room, as its harness said (see `rollover::overflowed`).
-    pub fn overflowed(&self) -> bool {
-        matches!((&self.ended, &self.result), (Ended::Exited, Some((said, true))) if crate::rollover::overflowed(said))
-    }
-
     /// Who stopped it, if someone did.
     pub fn stopped_by(&self) -> Option<&str> {
         match &self.ended {
@@ -644,7 +637,7 @@ pub async fn follow(
                     }
                     HarnessEvent::Compacted { ref trigger, before_tokens } => {
                         job.tools(&event);
-                        crate::rollover::compacted(job.seat());
+                        crate::context::compacted(job.agent);
                         tracing::info!(
                             "An agent's work in channel {} compacted its context ({trigger}, about {before_tokens} tokens \
                              before)",
@@ -663,14 +656,9 @@ pub async fn follow(
                             );
                         }
                     }
-                    // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
-                    // own); the safety net rolls it over once it ends.
-                    HarnessEvent::Usage { context } => {
-                        if let crate::rollover::Due::Notice(words) = crate::rollover::measured(job.seat(), context) {
-                            crate::rollover::queue_note(job.seat(), &words);
-                        }
-                    }
-                    HarnessEvent::Window { tokens } => crate::rollover::reported(job.seat(), tokens),
+                    // Its context, measured (see `context`).
+                    HarnessEvent::Usage { context } => crate::context::measured(job.agent, context),
+                    HarnessEvent::Window { tokens } => crate::context::reported(job.agent, tokens),
                     HarnessEvent::Spent(spent) => job.spent(&spent).await,
                     // The result is the last event: what comes after it (a command it left running that holds the
                     // output open, say) is not waited for.

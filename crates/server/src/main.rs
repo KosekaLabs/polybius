@@ -29,6 +29,7 @@ mod cli;
 mod comments;
 mod conduct;
 mod conflicts;
+mod context;
 mod contributions;
 mod db;
 mod deploy;
@@ -82,7 +83,6 @@ mod push;
 mod reads;
 mod repos;
 mod resident;
-mod rollover;
 mod running;
 mod screentime;
 mod search;
@@ -402,8 +402,8 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
         .route("/agents/{id}/bash-ceiling", get(bash_gate::view).put(bash_gate::edit))
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
-        .route("/agents/{id}/context-window", get(rollover::view).put(rollover::edit))
-        .route("/agents/{id}/idle-rollover", get(rollover::view_idle).put(rollover::edit_idle))
+        .route("/agents/{id}/context-window", get(context::view).put(context::edit))
+        .route("/agents/{id}/idle-rollover", get(context::view_idle).put(context::edit_idle))
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
@@ -785,8 +785,7 @@ fn main() -> Result<()> {
         Some("tool-time") => return whereabouts::tool_time(),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
         Some("session-keeper") => return keeper::main(args.get(1)),
-        // What runs a resident session's harness in its container, and keeps its background commands going through a
-        // rollover (see `drain`).
+        // What runs a resident session's harness in its container (see `drain`).
         Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
         // Polybius's own harness, in the agent's container (see `harness::native`).
         Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),

@@ -1,8 +1,8 @@
 //! The agent's own tools in the workspace: who is in it (`parties`), its channels (`channels`), reading its
 //! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
-//! tell someone what needs them. It also checks what a party may see and change (`may`), reaches its other sessions
-//! (`sessions`, `tell`), runs long commands apart from its session and waits for paths to change without polling
+//! tell someone what needs them. It also checks what a party may see and change (`may`), runs long commands apart from
+//! its session and waits for paths to change without polling
 //! (`job`, `jobs`, `watch`, `watches`, see `agent_jobs`), updates Polybius (`update`), and
 //! asks to read one of the server's terminals (`terminal`), and browses the web in tabs of its own (`browser_open` and
 //! the rest, see `browsing`). It looks up for itself whatever Polybius tells it on its
@@ -61,7 +61,7 @@ mod drafting;
 mod history;
 mod lookups;
 mod own;
-mod sessions;
+mod wake;
 mod tasking;
 mod terminal_read;
 mod unpack;
@@ -70,8 +70,7 @@ mod voice;
 #[cfg(test)]
 pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
-pub(crate) use sessions::{wake, wake_kept};
-pub use sessions::{Told, told_back};
+pub(crate) use wake::{wake, wake_kept};
 pub use terminal_read::LONGEST_WAIT;
 
 /// The tools' MCP server, as Claude Code names it: its tools are `mcp__polybius-workspace__parties` and so on.
@@ -545,9 +544,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          on its own, you can also look up: `seen` says who has read up to a message, \
          `downloads` who viewed or downloaded a file you sent, `presence` whether a party is online, idle or offline, \
          `profile` what anyone's profile shows (their role, bio, devices, commits, time connected, channels), \
-         `session` how long your session has left and how many subagents run, `sessions` your other sessions under way \
-         and their subagents (`tell` sends a message into one, waking it if idle), `unmerged` your work not on a main \
-         branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
+         `session` how long your session has left, how full its context is and how many subagents run, `unmerged` your \
+         work not on a main branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
          message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
          looks cut short), `unpack` an archive's files (a ZIP or a TAR, a message's or yours) into your home, `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
          place), and `requests` your requests and what became of them (approved, denied or still \
@@ -555,7 +553,7 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          The workspace and each channel keep a log, which Polybius writes as things happen: one Markdown file a day \
          (UTC), each entry under its moment, never in git (the workspace's in its own folder, a channel's in its data \
          folder's `logs/`). In it: agents' work beginning and ending (for whom, how it went), what Polybius said, \
-         commits coming in, cards decided, updates and restarts, rollovers, wake-ups, transcriptions, people joining, \
+         commits coming in, cards decided, updates and restarts, compactions, wake-ups, transcriptions, people joining, \
          settings changed and every error (the workspace's error log); and what agents and people wrote there, a \
          project's history included. Read a log only with `logs`, by time (a place, from when, until when, a kind), \
          never as files by line; write a channel's with `log` when something that matters there is decided or done \
@@ -710,10 +708,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "presence" => lookups::presence(state, caller, arguments).await,
         "profile" => lookups::profile(state, arguments).await,
         "may" => lookups::may(state, caller, arguments).await,
-        "sessions" => sessions::sessions(state, caller).await,
-        "tell" => sessions::tell(state, caller, arguments).await,
         "session" => lookups::session(state, caller).await,
-        "rollover" => crate::rollover::tool(state, caller, arguments).await,
         "unmerged" => lookups::unmerged(state, caller).await,
         "commits" => lookups::commits(state, arguments).await,
         "notices" => lookups::notices(state, caller, arguments).await,
@@ -1092,7 +1087,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         return Ok(json!({
             "updating": "once this turn ends",
             "next": "Once this turn ends, your commits of it come in and the update starts from them; then Polybius \
-                     restarts into it. Say that it is coming, keep your handoff current, and end your turn now. If it \
+                     restarts into it. Say that it is coming, keep your memory current, and end your turn now. If it \
                      cannot start, your next input here says why; once Polybius is back, it wakes you to carry on.",
         }));
     }
@@ -1106,7 +1101,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
     Ok(json!({
         "updating_to": commit.chars().take(7).collect::<String>(),
         "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
-                 handoff current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
+                 memory current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
                  that it is live and carry on your work.",
     }))
 }
@@ -1700,10 +1695,6 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
         }
         if offered == Offered::WithMemory {
             tools.extend(crate::memory::tools::listing());
-        } else if let Some(rollover) = tools.iter_mut().find(|t| t["name"] == "rollover") {
-            // Its memory is its own file: no memory tools to save with, and its handoff goes in `rollover` itself.
-            rollover["description"] = json!(ROLLOVER_OWN_FILE);
-            rollover["inputSchema"]["properties"]["handoff"]["description"] = json!(HANDOFF_OWN_FILE);
         }
     }
     listed
@@ -1714,19 +1705,6 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
 pub fn every_tool() -> Value {
     listing(true, Offered::WithMemory)
 }
-
-/// `rollover`, for an agent whose memory is its own file.
-const ROLLOVER_OWN_FILE: &str = "Ends this session once your turn ends, and starts a fresh one here: on the next \
-    input, or at once when work is in progress (`go_on`). The fresh session reads your memory file, gets the handoff \
-    you give here, and reads the last messages if it needs them. With Claude Code (its compaction is off), Polybius \
-    tells you when your context nears full, and rolls over by itself just before; Polybius's own harness compacts your \
-    context itself instead, and rolls over only when a request does not fit even compacted. Save what matters in your \
-    memory file first, and give your handoff here. Subagents of this session still running have ten \
-    minutes after the turn ends to finish, then stop.";
-
-/// `rollover`'s handoff, for an agent whose memory is its own file.
-const HANDOFF_OWN_FILE: &str = "Your handoff for the fresh session, plainly: where the work stands, what is next, \
-    what to read first (Polybius keeps it for this place). Not given: the latest one given here before, if any.";
 
 /// The workspace tools, as the MCP server lists them.
 fn workspace_listing() -> Value {
@@ -1932,7 +1910,7 @@ fn workspace_listing() -> Value {
                 moment, outside git: the workspace's in the workspace's folder, a channel's in its data folder's \
                 `logs/`. Polybius writes in them what happened: `work` (an agent's work beginning and ending, for whom, \
                 how it went), `notice` (what Polybius said in a conversation), `commits` (commits coming in), `card` \
-                (cards decided), `server` (updates, starts), `session` (rollovers), `wake-up`, `voice` (transcriptions), \
+                (cards decided), `server` (updates, starts), `session` (compactions), `wake-up`, `voice` (transcriptions), \
                 `people` (joining, channels made), `settings`, `task` (tasks added, moved, done, dropped) and `error` \
                 (what went wrong: the workspace's error log); and `note`, what agents and people wrote (`log`), the project's history included. Gives the entries \
                 from `from` to `to`, oldest first, each with its moment, kind, who and where (the newest `last` if \
@@ -2096,61 +2074,10 @@ fn workspace_listing() -> Value {
             "description": "Where your session stands: whether it stays between messages or is a piece of work run \
                 once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
                 twenty minutes before to round things up), your subagents running (in all, and the most you may \
-                run), your background tasks, how full your context is (its tokens, its window, where you are noticed \
-                and where Polybius rolls over by itself, and whether a rollover is due), when you next wake up on your \
-                own (your scheduled wake-ups), and an update or restart under way.",
+                run), your background tasks, how full your context is (its tokens, its window, where your harness \
+                compacts it, and how often it did), when you next wake up on your own (your scheduled wake-ups), and \
+                an update or restart under way.",
             "inputSchema": { "type": "object", "properties": {} },
-        },
-        {
-            "name": "sessions",
-            "description": "Your sessions under way, this one first: each place where a session of yours lives between \
-                messages, or a piece of work of yours runs once; for each, whom it last worked for, whether it is at \
-                work (and its step) or idle, its subagents (what each was started for, and whether it runs in the \
-                background) and its commands running in the background (what each is for, since when). Reach one with \
-                `tell`, and through it the subagents it holds.",
-            "inputSchema": { "type": "object", "properties": {} },
-        },
-        {
-            "name": "tell",
-            "description": "Sends a message into another session of yours (the one in a place: a conversation, or a \
-                thread in it): into its turn under way, or waking it if it is idle; where none lives, a session starts \
-                there for it. For your sessions to work together: to ask one to save its subagents' state before an \
-                update, to pass something on to the subagents it holds, to hand work over. It reads it as Polybius's \
-                notice, saying which session sent it, and answers with `tell` if it needs to. You are told when the \
-                turn that takes your message ends (and whether that session is idle then), or if it closes before. \
-                With `wake` false, it goes quietly: into its turn under way, else with its next input, starting no \
-                turn (for what needs no answer now).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "to": { "type": "string", "description": format!("Where the session is: {place}.") },
-                    "thread": thread,
-                    "text": { "type": "string", "description": "The message, plainly." },
-                    "wake": { "type": "boolean", "description": "false: start no turn for it (it waits for that \
-                        session's next input, or goes into its turn under way). true if not given." },
-                },
-                "required": ["to", "text"],
-            },
-        },
-        {
-            "name": "rollover",
-            "description": "Ends this session once your turn ends, and starts a fresh one here: on the next input, or \
-                at once when work is in progress (`go_on`). The fresh session gets your memory's core, your latest \
-                handoff for this place, and reads the last messages if it needs them. With Claude Code (its compaction is \
-                off), Polybius tells you when your context nears full, and rolls over by itself just before; \
-                Polybius's own harness compacts your context itself instead, and rolls over only when a request does \
-                not fit even compacted. Save what matters with your memory tools first. Subagents of this session still \
-                running have ten minutes after the turn ends to finish, then stop.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "handoff": { "type": "string", "description": "Your handoff for the fresh session, plainly: where \
-                        the work stands, what is next, what to read first (kept as an episode for this place, as \
-                        `remember` with the key `handoff` does). Not given: the latest you wrote." },
-                    "go_on": { "type": "boolean", "description": "true: work is in progress, named in the handoff: the \
-                        fresh session starts at once and carries it on. Not given: it starts with the next input here." },
-                },
-            },
         },
         {
             "name": "unmerged",
@@ -2351,7 +2278,7 @@ fn workspace_listing() -> Value {
                 title, text (cut short past 600 characters: `task` for one whole), who asked and when, the message it \
                 came from, its state (open, under way, waiting and on what) and the agent on it; with `closed`, the \
                 latest done or dropped instead, with how each ended. Each list says whether that person may set its \
-                order (`may_rank`). Look at it before you start work, and after a rollover: the first open task is next.",
+                order (`may_rank`). Look at it before you start work, and after a compaction: the first open task is next.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2519,7 +2446,7 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
 /// - **Commands left running:** as one ends, the server is told at once (`{"gate":"ended"}`), which tells the session
 ///   (in its turn under way, or in a turn of its own, as Claude Code's own background commands are told), even if the
 ///   agent calls nothing more; and the list of those running goes to the server as it changes (`{"gate":"background"}`),
-///   so the session counts as at work in the background, and a rollover or a retirement waits for them. Only when the
+///   so the session counts as at work in the background, and a retirement waits for them. Only when the
 ///   server cannot tell the session (a piece of work run once) is the end told with the next call's answer.
 struct OwnTools {
     runtime: tokio::runtime::Runtime,
@@ -2884,9 +2811,6 @@ pub(crate) mod tests {
                 "profile",
                 "may",
                 "session",
-                "sessions",
-                "tell",
-                "rollover",
                 "unmerged",
                 "commits",
                 "notices",
@@ -2926,21 +2850,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[64..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[61..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[67..], ["remember", "recall", "forget", "memory_core"]);
-        // `rollover` speaks of the memory tools only to an agent that has them.
-        let rollover = |listed: Value| -> String {
-            let tools = listed["tools"].as_array().unwrap().clone();
-            let found = tools.into_iter().find(|t| t["name"] == "rollover").unwrap();
-            format!("{} {}", found["description"], found["inputSchema"]["properties"]["handoff"]["description"])
-        };
-        let (theirs, own) = (rollover(listing(false, Offered::WithMemory)), rollover(listing(false, Offered::Workspace)));
-        assert!(theirs.contains("memory tools") && theirs.contains("`remember`"), "{theirs}");
-        assert!(!own.contains("memory tools") && !own.contains("`remember`") && own.contains("memory file"), "{own}");
+        assert_eq!(named(listing(true, Offered::WithMemory))[64..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],

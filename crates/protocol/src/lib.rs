@@ -401,8 +401,7 @@ pub enum WritingTo {
 /// The kind of tool use of its own an agent has under way, in one word beside its name (`Reading…`), whatever harness
 /// it works through: reading (a file, or a workspace tool that looks something up), editing a file, executing a command,
 /// searching (files, or its tools), browsing the web, delegating to a subagent, planning, remembering (its memory
-/// tools), writing a message (its tools that write one), regrouping (rolling over: its session ending, its context nearly full,
-/// a fresh one to follow), compacting (its harness replacing its context's older part by a summary, to go on in less
+/// tools), writing a message (its tools that write one), compacting (its harness replacing its context's older part by a summary, to go on in less
 /// room), or anything else, working. Between its turns, a job of its running in the background shows
 /// too: building (a build, a check or a test suite) or running (any other command). A kind an older client does not
 /// know reads as working.
@@ -419,7 +418,6 @@ pub enum ToolUse {
     Remembering,
     Memorizing,
     Writing,
-    Rolling,
     Compacting,
     Building,
     Running,
@@ -442,7 +440,6 @@ impl ToolUse {
             ToolUse::Remembering => "remembering",
             ToolUse::Memorizing => "memorizing",
             ToolUse::Writing => "writing",
-            ToolUse::Rolling => "rolling",
             ToolUse::Compacting => "compacting",
             ToolUse::Building => "building",
             ToolUse::Running => "running",

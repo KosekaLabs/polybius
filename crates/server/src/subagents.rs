@@ -63,7 +63,7 @@ struct Ledger {
     uses: HashMap<String, (Id, Stage)>,
     /// The background tasks of subagents, by task id, with their tool use's id (their ends may name only the task).
     tasks: HashMap<String, String>,
-    /// What each was started for, as its tool use said (shown by the agent's `sessions` tool).
+    /// What each was started for, as its tool use said (shown by the agent's `session` tool).
     descriptions: HashMap<String, String>,
     /// When each was first seen (ms).
     seen_at: HashMap<String, i64>,

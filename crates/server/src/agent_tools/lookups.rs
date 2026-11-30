@@ -600,10 +600,18 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         "at_most": crate::subagents::limit(state, agent).await,
     });
     answer["background_tasks"] = json!(seat.is_some_and(|seat| crate::resident::in_background(seat.agent)));
-    // How full its context is, against which window, and where it is noticed and rolled over (see `rollover`).
-    if let Some(context) = seat.and_then(crate::rollover::status) {
-        answer["context"] = context;
+    // (Held by its keeper, it lives on through Polybius's restarts, its subagents and background tasks too. One its
+    // keeper did not take runs as the server's child, and ends with it: why, as the last keeper said.)
+    if crate::resident::is_kept(agent) {
+        answer["lives_through_restarts"] = json!(true);
+    } else if crate::resident::is_live(agent) && crate::keeper::enabled() {
+        answer["lives_through_restarts"] = json!(false);
+        if let Some(problem) = crate::keeper::last_problem() {
+            answer["no_keeper"] = json!(problem);
+        }
     }
+    // How full its context is, against which window, and where its harness compacts it (see `context`).
+    answer["context"] = crate::context::status(state, &caller.agent).await;
     // When it next wakes up on its own (see `wakeups`), if its wake-ups are on.
     answer["next_wake_up"] = match crate::wakeups::next(state, agent).await {
         Some((at, minutes)) => json!(format!("{}, {}", time(at, false), crate::wakeups::every(minutes))),
@@ -638,7 +646,7 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
             "places": places,
             "note": "What your requests to your models took, yours and your subagents', by day (UTC) and where. Each \
                      turn reads your whole context again (mostly from the cache): a long session costs more on every \
-                     turn, so roll over when a handoff would do, and keep wake-ups short.",
+                     turn, and your harness compacts it as it fills: keep wake-ups short.",
         });
     }
     if let polybius_protocol::UpdateState::Running { step, .. } = crate::deploy::phase() {

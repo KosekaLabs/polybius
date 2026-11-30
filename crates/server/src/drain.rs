@@ -1,4 +1,7 @@
-//! What keeps a resident session's background commands going through its rollover. The session's container runs its
+//! What kept a resident session's background commands going through its rollover, when sessions rolled over (they no
+//! longer do: an agent's one session goes on, its harness compacting it). Drains begun before then are still followed
+//! and shown until they end (`still_running`, `under_way`), and the supervisor still runs each harness. The session's
+//! container runs its
 //! harness under `polybius session-run -- HARNESS…` (see `work::contained`), a small supervisor that passes the
 //! server's input on to the harness, line by line, and becomes the reaper of everything the harness starts (Linux's
 //! child subreaper: what the harness leaves behind becomes its own child, rather than the container's first process's).
@@ -69,7 +72,9 @@ pub struct Noted {
     pub since: i64,
 }
 
-/// Notes a drain in its folder on the server.
+/// Notes a drain in its folder on the server. (The server no longer drains a session, its sessions never rolling over:
+/// only the drains begun before are followed; this stays for the supervisor's tests.)
+#[cfg(test)]
 pub fn note(folder: &Path, noted: &Noted) {
     let written = std::fs::create_dir_all(folder)
         .and_then(|()| std::fs::write(folder.join(NOTED), serde_json::to_vec(noted).unwrap_or_default()));
@@ -120,7 +125,9 @@ pub fn still_running(folders: &Path, now: i64) -> Vec<(Noted, String, String)> {
     found
 }
 
-/// The drain line, as the harness's input carries it: the folder as the container shows it.
+/// The drain line, as the harness's input carries it: the folder as the container shows it. (For the supervisor's
+/// tests: the server sends it no more, see `note`.)
+#[cfg(test)]
 pub fn line(folder: &Path, tasks: &[String], hours: f64) -> String {
     let drain = Drain { kind: DRAIN.to_owned(), folder: folder.to_owned(), tasks: tasks.to_vec(), hours, tmp: None };
     format!("{}\n", serde_json::to_string(&drain).unwrap_or_default())

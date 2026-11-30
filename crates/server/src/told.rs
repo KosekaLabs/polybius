@@ -299,7 +299,7 @@ async fn retry_once(state: &AppState) {
         let said =
             format!("(No session of yours could start to be told this at first: Polybius tells you again now.)\n{words}");
         let kind = kind_named(&kind);
-        let given = crate::agent_tools::wake_kept(state, &agent, &asker, &channel, thread_root, said, kind, None, Some(id));
+        let given = crate::agent_tools::wake_kept(state, &agent, &asker, &channel, thread_root, said, kind, Some(id));
         if let Err(problem) = given.await {
             tracing::info!("{}'s undelivered notice {id} waits on: {problem}", agent.username);
             retried(state, id, false).await;

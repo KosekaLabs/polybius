@@ -73,7 +73,7 @@ async fn wake(state: &AppState, agent: &polybius_protocol::User, memory: &Memory
         return;
     };
     let said = words(memory);
-    match crate::agent_tools::wake(state, agent, &asker, &channel, memory.source_thread, said, "note", None).await {
+    match crate::agent_tools::wake(state, agent, &asker, &channel, memory.source_thread, said, "note").await {
         Ok(how) => tracing::info!("{} is told its memory {} came due: {how}", agent.username, memory.id),
         Err(why) => tracing::warn!("{} could not be told its memory {} came due: {why}", agent.username, memory.id),
     }
