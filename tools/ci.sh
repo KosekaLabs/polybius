@@ -41,6 +41,8 @@ for t in crates/web/tests/prompt/*.test.mjs crates/web/tests/voice/*.test.mjs cr
 done
 step "server build" cargo build -p polybius-server
 step "web build" bash -c 'cd crates/web && trunk build'
+# (The server just built, wherever cargo put it: the browser test and the speed check run that one.)
+export POLYBIUS_SERVER="${POLYBIUS_SERVER:-${CARGO_TARGET_DIR:-$PWD/target}/debug/polybius}"
 # The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits.
 step "browser test" node crates/web/tests/e2e/app.test.mjs
 grep -hE "measured:" "$LOGS"/browser-test.log 2>/dev/null | sed 's/^/      /'
