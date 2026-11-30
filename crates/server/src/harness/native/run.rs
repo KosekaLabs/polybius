@@ -144,21 +144,9 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
     let told = std::fs::read_to_string(&config.system).unwrap_or_default();
     let tmp = config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
     let workspace = config.workspace.clone().map(|w| tools::workspace::Workspace { socket: w.socket, flags: w.flags });
-    // (A plan approved earlier in the session is still approved: its mode is kept with its conversation.)
-    let mode = match conversation.mode.as_deref() {
-        Some("accept-edits") if config.permissions == "plan" => "accept-edits",
-        _ => config.permissions.as_str(),
-    };
-    let system = prompt::system(mode, &told, config.memory.as_deref(), &config.instructions);
-    let (mut tools, mut heard) = Tools::new(
-        &config.session,
-        &tmp,
-        config.home.clone(),
-        mode,
-        super::permissions::Caller::Native,
-        config.approvals.clone(),
-        workspace,
-    );
+    let system = prompt::system(&told, config.memory.as_deref(), &config.instructions);
+    let (mut tools, mut heard) =
+        Tools::new(&config.session, &tmp, super::permissions::Caller::Native, workspace);
     tools.todos = conversation.todos.clone();
     {
         let send = send.clone();
@@ -344,7 +332,7 @@ impl Agent {
             "session_id": self.config.session,
             "cwd": crate::work::view::WORKSPACE,
             "tools": names,
-            "permissionMode": self.tools.mode,
+            "permissionMode": "bypassPermissions",
         }));
         self.turn_from = self.conversation.messages.len();
         self.take(first);
@@ -405,18 +393,11 @@ impl Agent {
                 let prefix = tools::workspace::prefix();
                 let outcome = match name.strip_prefix(&prefix) {
                     Some(tool) => self.tools.run(tool, &input).await,
-                    None if name == tools::PLAN => self.tools.run(&name, &input).await,
                     None if name == tools::REVIEW => self.review(&id, &input).await,
                     None => Outcome::error(format!("There is no tool {name}: use one of those you are given.")),
                 };
                 if name.strip_prefix(&prefix) == Some("todo_write") && !outcome.is_error {
                     self.conversation.set_todos(self.tools.todos.clone());
-                }
-                // (Its plan approved, the mode it switched to is kept, for a session that goes on later.)
-                if self.conversation.mode.as_deref() != Some(self.tools.mode.as_str())
-                    && self.tools.mode != self.config.permissions
-                {
-                    self.conversation.set_mode(&self.tools.mode);
                 }
                 let outcome = self.stamped(outcome);
                 self.out.emit(&json!({
@@ -950,8 +931,8 @@ impl Agent {
     }
 
     /// A review, its own short loop: the same model through the same gateway, a fresh conversation that begins with
-    /// `prompt`, and only the tools that read (`tools::REVIEWING`, in plan mode with nobody to ask, so a command that
-    /// would change anything is refused); each of its steps told to Polybius as the subagent of the tool use `parent`'s.
+    /// `prompt`, and only the tools that read (`tools::REVIEWING`, held to reading, so a command that would change
+    /// anything is refused); each of its steps told to Polybius as the subagent of the tool use `parent`'s.
     /// It ends when the reviewer answers without a tool, or once it used `REVIEW_STEPS` tools or neared its mark: then
     /// it is asked for its findings (its tools still listed, as Anthropic's API wants them beside their uses, but each
     /// use answered that none is left), twice at most. Its findings, or why it could not be done.
@@ -959,7 +940,8 @@ impl Agent {
         let tmp = self.config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
         let session = format!("{}-review-{parent}", self.config.session);
         let caller = super::permissions::Caller::Native;
-        let (mut reviewing, _news) = Tools::new(&session, &tmp, self.config.home.clone(), "plan", caller, None, None);
+        let (mut reviewing, _news) = Tools::new(&session, &tmp, caller, None);
+        reviewing.reading = true;
         let prefix = tools::workspace::prefix();
         let specs: Vec<model::ToolSpec> = reviewing
             .specs()

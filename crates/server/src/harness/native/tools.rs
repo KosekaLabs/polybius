@@ -4,10 +4,9 @@
 //! `agent_tools::listing`) and so in the one manual every agent is given, whatever its harness; and the same code runs
 //! them wherever they are called: in Polybius's own harness, its loop (`run`), and for a harness of a subscription
 //! (Claude Code), in the workspace tools' relay that runs in its container (`agent_tools::relay`), beside the
-//! harness's own tools. The other workspace tools go to the server, over their socket (`workspace`). What the agent's
-//! permission mode does not let through on its own is asked of the people in the conversation, through the approvals'
-//! relay and on the same cards as Claude Code's requests (see `permissions`); in the relay, the mode is Polybius's,
-//! whatever the harness's own lets through.
+//! harness's own tools. The other workspace tools go to the server, over their socket (`workspace`). They run
+//! unrestricted (the agent's container is the limit, and nothing is asked as it works); only a reviewer's only read (see
+//! `permissions`).
 
 pub mod fetch;
 pub mod files;
@@ -66,15 +65,13 @@ pub fn is_own(name: &str) -> bool {
     NAMES.contains(&name)
 }
 
-/// The tool that puts a plan to the people, in plan mode: Polybius's harness's own, as Claude Code has its own.
-pub const PLAN: &str = "ExitPlanMode";
-
 /// The tool that starts a reviewer (see `run`): Polybius's harness's own, by the name Claude Code gives its subagents'
 /// tool, so Polybius counts it as one of the agent's subagents (its limit, and the review a task needs before it is
 /// closed, see `tasks`).
 pub const REVIEW: &str = "Agent";
 
-/// The tools a reviewer is given: those that only read (its commands too: its mode is plan, and nobody is asked).
+/// The tools a reviewer is given: those that only read (its commands too: only those proven to read, see
+/// `permissions`).
 pub const REVIEWING: [&str; 4] = ["file_read", "file_glob", "file_grep", "shell"];
 
 /// The reviewer's tool, as the model is offered it.
@@ -247,14 +244,10 @@ pub struct Tools {
     pub shell: shell::Shell,
     /// The workspace tools' socket: the server's tools, and what the server says (the agent's ceiling, its model).
     pub workspace: Option<workspace::Workspace>,
-    /// The approvals' socket, when what the mode does not allow can be asked about.
-    pub approvals: Option<PathBuf>,
-    /// The permission mode (see `agents::PERMISSIONS`): plan becomes accept edits once its plan is approved.
-    pub mode: String,
+    /// Whether they only read (a reviewer's, see `permissions`).
+    pub reading: bool,
     /// Who calls them: Polybius's own harness, or a harness of a subscription through the relay (see `permissions`).
     pub caller: permissions::Caller,
-    /// The agent's home, where it may change files as its own.
-    pub home: PathBuf,
     /// The agent's list, as `todo_write` last set it.
     pub todos: Value,
     /// Where an answer too long to give whole is kept (see `MOST_ANSWER`).
@@ -266,16 +259,12 @@ pub struct Tools {
 pub const MOST_ANSWER: usize = 100_000;
 
 impl Tools {
-    /// The tools of the session `session` (its background commands' outputs under `tmp`), for an agent whose home is
-    /// `home`, in the permission mode `mode`, called by `caller`; and the news of its shell (a background command that
-    /// ended).
+    /// The tools of the session `session` (its background commands' outputs under `tmp`), called by `caller`; and the news of its shell (a background command that ended). They do anything
+    /// (`reading` is set for a reviewer's).
     pub fn new(
         session: &str,
         tmp: &Path,
-        home: PathBuf,
-        mode: &str,
         caller: permissions::Caller,
-        approvals: Option<PathBuf>,
         workspace: Option<workspace::Workspace>,
     ) -> (Tools, UnboundedReceiver<shell::ShellNews>) {
         let (news, heard) = tokio::sync::mpsc::unbounded_channel();
@@ -283,10 +272,8 @@ impl Tools {
             seen: files::Seen::default(),
             shell: shell::Shell::new(session, tmp, crate::work::view::WORKSPACE.into(), news),
             workspace,
-            approvals,
-            mode: mode.to_owned(),
+            reading: false,
             caller,
-            home,
             todos: Value::Array(Vec::new()),
             spill: tmp.join("polybius-agent").join(session).join("results"),
         };
@@ -294,8 +281,7 @@ impl Tools {
     }
 
     /// Every tool, as Polybius's harness offers them to its model: the workspace tools (Polybius's own among them, see
-    /// `listing`) by the name Claude Code gives them (`mcp__polybius-workspace__<tool>`), the reviewer's (`REVIEW`), and
-    /// in plan mode the tool to put the plan to the people.
+    /// `listing`) by the name Claude Code gives them (`mcp__polybius-workspace__<tool>`), and the reviewer's (`REVIEW`).
     pub fn specs(&self) -> Vec<ToolSpec> {
         let listed = match &self.workspace {
             Some(workspace) => workspace.listing(),
@@ -316,24 +302,11 @@ impl Tools {
         if self.caller == permissions::Caller::Native {
             specs.push(review_spec());
         }
-        if self.mode == "plan" {
-            specs.push(ToolSpec {
-                name: PLAN.into(),
-                description: "Puts your plan to the people (you are in plan mode: you look and plan, but change \
-                              nothing yet). Once they approve it, you may change files to carry it out."
-                    .into(),
-                schema: json!({
-                    "type": "object",
-                    "properties": { "plan": { "type": "string", "description": "The plan, in Markdown." } },
-                    "required": ["plan"],
-                }),
-            });
-        }
         specs
     }
 
-    /// Uses the tool `name` (a workspace tool by its own name, or the plan's tool) with `input`, as the permission
-    /// mode lets it (asked of the people where it must be): what it gave back, bounded (its text to `MOST_ANSWER`, the
+    /// Uses the tool `name` (a workspace tool by its own name) with `input` (a reviewer's only if it reads, see
+    /// `permissions`): what it gave back, bounded (its text to `MOST_ANSWER`, the
     /// rest kept in a file; its pictures made to fit, see `images`). Polybius's own tools run here, in the container;
     /// the others go to the server.
     pub async fn run(&mut self, name: &str, input: &Value) -> Outcome {
@@ -394,26 +367,11 @@ impl Tools {
         if !self.offers(name) {
             return Outcome::error(format!("There is no tool {name}: use one of those you are given."));
         }
-        let decided = permissions::decide(&self.mode, name, input, &self.home, self.caller);
-        // (Allowed without asking in a mode that asks for the rest: only because it was judged to read alone.)
-        let unasked = matches!(decided, Decision::Allow)
-            && !(self.mode == "bypass" || (self.mode == "auto" && self.caller == permissions::Caller::Native));
-        match decided {
-            Decision::Allow => {}
-            Decision::Deny(why) => return Outcome::error(why),
-            Decision::Ask => {
-                if let Err(why) = self.ask(name, input).await {
-                    return Outcome::error(why);
-                }
-                if name == PLAN {
-                    self.mode = "accept-edits".into();
-                    return Outcome::ok(
-                        "Your plan is approved: carry it out now. You may change files on your own; anything else your \
-                         mode does not allow is still asked.",
-                    );
-                }
-            }
+        if let Decision::Deny(why) = permissions::decide(self.reading, name, input) {
+            return Outcome::error(why);
         }
+        // (A reviewer's command runs only because it was judged to read alone.)
+        let unasked = self.reading;
         match name {
             "file_read" => files::read(&mut self.seen, input),
             "file_write" => files::write(&mut self.seen, input),
@@ -443,26 +401,11 @@ impl Tools {
         }
     }
 
-    /// Whether the tool `name` (a workspace tool by its own name, or the plan's tool) is one the agent is offered now
-    /// (see `specs`): a workspace tool its flags do not list, or the plan's tool outside plan mode, is not.
+    /// Whether the tool `name` (a workspace tool by its own name) is one the agent is offered now (see `specs`): one
+    /// its flags do not list is not.
     fn offers(&self, name: &str) -> bool {
         let prefixed = format!("{}{name}", workspace::prefix());
-        self.specs().iter().any(|spec| spec.name == prefixed || (name == PLAN && spec.name == PLAN))
-    }
-
-    /// Asks the people whether `name` may be used with `input` (through the approvals' relay): allowed, or why not.
-    async fn ask(&self, name: &str, input: &Value) -> Result<(), String> {
-        let Some(socket) = self.approvals.clone() else {
-            return Err(format!(
-                "Your permission mode ({}) does not let you do this on your own, and nobody can be asked here, so it is \
-                 not allowed: go on without it, or say what you need.",
-                self.mode
-            ));
-        };
-        // (Asked as Claude Code would ask it, so its card reads the same: see `approvals::describe`.)
-        let (asked, input) = (permissions::asked_as(name).to_owned(), input.clone());
-        let decided = tokio::task::spawn_blocking(move || crate::approvals::ask_over(&socket, &asked, &input)).await;
-        decided.unwrap_or_else(|e| Err(format!("Polybius could not ask the team ({e}), so it is not allowed.")))
+        self.specs().iter().any(|spec| spec.name == prefixed)
     }
 }
 
@@ -518,23 +461,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tool_runs_as_its_mode_lets_it() {
+    async fn a_tool_runs_unrestricted_and_a_reviewers_only_reads() {
         let folder = std::env::temp_dir().join(format!("polybius-native-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let (mut tools, _news) = Tools::new("t1", &folder, folder.clone(), "plan", permissions::Caller::Native, None, None);
+        let (mut tools, _news) = Tools::new("t1", &folder, permissions::Caller::Native, None);
         let file = folder.join("a.txt");
         let path = file.to_str().unwrap();
-        // In plan mode, nothing is written; reading goes.
+        // A reviewer's: nothing is written; reading goes.
+        tools.reading = true;
         let refused = tools.run("file_write", &json!({ "file_path": path, "content": "x" })).await;
-        assert!(refused.is_error && refused.text.contains("plan mode") && !file.exists());
+        assert!(refused.is_error && refused.text.contains("as a reviewer") && !file.exists());
         std::fs::write(&file, "hello\n").unwrap();
         assert_eq!(tools.run("file_read", &json!({ "file_path": path })).await.text, "     1\thello\n");
-        // Its plan put to the people: nobody to ask here, so it stays in plan mode.
-        assert!(tools.run(PLAN, &json!({ "plan": "Do it." })).await.is_error);
-        assert_eq!(tools.mode, "plan");
-        // In bypass, it writes; a tool it does not have says so; its list is kept.
-        tools.mode = "bypass".into();
+        // An agent's: it writes; a tool it does not have says so; its list is kept.
+        tools.reading = false;
         assert!(!tools.run("file_edit", &json!({ "file_path": path, "old_string": "hello", "new_string": "bye" })).await.is_error);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "bye\n");
         assert!(tools.run("parties", &json!({})).await.is_error, "no workspace socket here");

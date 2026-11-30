@@ -71,7 +71,9 @@ pub(in crate::work) struct Record {
     pub notices: bool,
     /// What its workspace tools were made with (none: it had none).
     pub tools: Option<KeptTools>,
-    /// It had an approvals desk.
+    /// It had an approvals desk, from before agents worked unrestricted: always false now, written so that a Polybius
+    /// rolled back to then takes the record back.
+    #[serde(default)]
     pub desk: bool,
     /// Its work was under way (see `under_way`).
     pub under_way: bool,
@@ -94,9 +96,6 @@ pub(in crate::work) struct KeptTools {
     pub memory: bool,
     /// What runs its jobs (see `agent_jobs`), if anything does.
     pub jail: Option<crate::agent_jobs::Jail>,
-    /// The permission mode its session was in (see `approvals::SessionMode`), its plan approved or not.
-    #[serde(default)]
-    pub mode: Option<String>,
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session in `place`.

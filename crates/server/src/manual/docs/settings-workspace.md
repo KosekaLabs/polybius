@@ -52,8 +52,7 @@ Only the heads see them and change them, at the end of the agent's profile:
   - **Sign in to Claude**: Open Claude's page, sign in with the account this agent is to use, paste the code it gives, Finish. Sign out takes it back.
   - **Model**: the model's name (Use this model), or the default; through Polybius, one of those its provider lists (offered as one types), with what the provider says of it (its API, its window).
   - **Intelligence**: how hard it thinks before it answers or acts (Claude Code: low, medium, high, extra, max; through Polybius, the efforts the model offers): more is slower, and better at hard problems.
-  - **Permissions**: plan (it reads and proposes a plan, and carries it out once the plan is approved in the conversation), accept edits (it changes files, which Polybius commits; its commands are approved in the conversation first), auto (it works on its own; what is hard to undo is approved in the conversation first), or bypass (it does whatever the work needs, unchecked: its container on the server is the only limit). Through Polybius, accept edits lets it change files in its working folder, its home and `/tmp`, and run commands that only read; plan lets it read and run such commands until its plan (ExitPlanMode) is approved.
-  - **Approvals**: what it asks to do appears in the conversation, for anyone there (or a head) to approve; or only a head can approve it.
+  - There is no permission setting: every agent works unrestricted in its container (`approvals`).
 - **Remove the agent** (not the first one): its messages stay; Erase its memory too, or keep it.
 
 ### A person's settings

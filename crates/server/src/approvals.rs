@@ -1,72 +1,44 @@
-//! What the agent asks to be allowed to do as it works, approved in the conversation. Outside bypass, what Claude Code
-//! would ask about as it works (a command its permission mode does not allow, carrying out its plan, one of the few
-//! actions that are hard to undo) comes to Polybius instead of being refused: the request appears as a card where the
-//! agent answers, and the people who may decide approve or deny it there. Who may decide is the heads' choice
-//! (`agent_approvals`): the conversation's members (and the heads), or the heads only.
+//! The few things an agent asks people for, decided on cards in the conversations. Every agent works unrestricted in its
+//! container (no permission modes, nothing asked as it works), so what is put on a card is:
 //!
-//! The way in is Claude Code's permission prompt tool: an MCP server, which is this very program (`polybius
-//! mcp-approve SOCKET`, bound read only into the container), relays each request over a socket the server opens for
-//! that piece of work only, outside the agent's folder, and answers what was decided. The container can only ask:
-//! decisions come from people signed in to Polybius (never the agent), one per request (the first wins). Claude Code
-//! then reads only the server's own settings (none a project folder holds, where the agent could write rules allowing
-//! more), with what it always asks about added (`ASK`); a plan approved lets it change files on its own (accept edits)
-//! as it carries it out.
+//! - **A new version of the workspace's instructions** (`AGENTS.md`) the agent proposes (see `instructions`): every
+//!   head decides it. Its card sits in each head's direct conversation with the agent, every copy one request: the
+//!   first head to decide decides for all. Approved after the file changed, the proposal is merged into the file as it
+//!   is now, if the two do not clash (else it no longer applies, and the agent is told).
+//! - **A new version of a channel's own `AGENTS.md`** (at its repository's root), proposed the same way: the channel's
+//!   leads and the workspace's heads decide it, on its card in the channel. Approved, Polybius commits it on the
+//!   channel's main branch, by whoever approved it, merged with what changed since as the workspace's is.
+//! - **Commits held for their authorship**, which are not the agent's to ask: commits it made that are attributed to
+//!   someone else than whom it worked for (or itself), which Polybius holds on a branch of their own as it brings the
+//!   work in (see `work::authorship`). Their card is Polybius's (shown with its mark, in its words), names the commits
+//!   (short hash, subject, author) and who asked, and is posted where the work was asked, with a copy in each head's
+//!   own conversation with the agent when no head is in that conversation. Only a head decides it, and it waits until
+//!   one does: approved, the commits come in as they would have; denied, they stay on their branch.
 //!
-//! No request expires: a card waits until someone who may decide does, across the end of the work and restarts, and
-//! can be decided whenever, with effect at once. The agent's call waits a few minutes (`QUICK`) for a quick answer,
-//! which it is given as it comes; past that, it is answered that the request stays open and that the agent will be
-//! told when someone decides, and the card goes on waiting. Decided after its call stopped waiting (see `late`), an
-//! approval gives the agent a one-time grant of exactly that request (the tool, and a hash of its input as the relay
-//! got it), in that conversation, and Polybius tells it so there, for it alone: when it asks the same again there, it is
-//! allowed at once, with no new card, and the grant is used up. A denial is told too.
+//! A card's copies are one request: deciding one decides them all, and each says who decided. No request expires: a
+//! card waits until someone who may decide does, across restarts, and every person who may decide it finds it in their
+//! "Waiting for you". Each request keeps which agent made it, for whom and where, so the agent looks its requests up
+//! again with its `requests` tool (see `agent_tools`).
 //!
-//! The agent's proposals for the workspace's instructions come as cards too (see `instructions`), of their own kind:
-//! only a head decides them, whatever the setting or the permission mode, and they wait until one does. Approved after
-//! the file changed, the proposal is merged into the file as it is now, if the two do not clash (else it no longer
-//! applies, and the agent is told). So do its requests to read one of the server's terminals (its `terminal` tool, see
-//! `agent_tools`), of a third kind: only an admin decides them, whatever the setting or the mode; each card names the
-//! terminal and how many of its last lines, says why the agent asks and for whom it works, and warns that a terminal
-//! may show secrets. It is put to the person who asked if they are an admin, else to the first admin, where the agent
-//! works if that admin is in that conversation, else in their own conversation with the agent. Approved while the call
-//! still waits, the agent is given one read-only snapshot of those lines, for that request alone; approved later, the
-//! snapshot is taken then, and given to the agent in a notice where it asked.
-//!
-//! A fourth kind is not the agent's to ask: commits it made that are attributed to someone else than whom it worked
-//! for (or itself), which Polybius holds on a branch of their own as it brings the work in (see `work::authorship`).
-//! Their card is Polybius's (shown with its mark, in its words), names the commits (short hash, subject, author) and
-//! who asked, and is posted where the work was asked, with a copy in each head's own conversation with the agent when
-//! no head is in that conversation. Only a head decides it, whatever the setting or the mode, and it waits until one
-//! does: approved, the commits come in as they would have; denied, they stay on their branch.
-//!
-//! Each request keeps which agent made it, for whom and where, so the agent looks its requests up again with its
-//! `requests` tool (see `agent_tools`): how each was decided, and a terminal's snapshot approved.
+//! Cards of kinds no longer made (what the agent asked to do as it works under a permission mode, a read of a
+//! terminal) are kept as they were decided; those still waiting are retired at the server's start (see `retire`).
 
 use polybius_protocol::words::words;
-use std::{
-    collections::HashMap,
-    io::{BufRead, Write},
-    path::PathBuf,
-    sync::{Arc, LazyLock, Mutex},
-    time::Duration,
-};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use axum::{
     Json,
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Choice, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User,
+    Channel, ChannelKind, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User,
     access::{self, Act},
 };
-use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::oneshot,
-};
+use serde_json::Value;
 
 use crate::{
     AppState,
-    agent_tools::Following,
     auth::CurrentUser,
     db::{Db, now},
     error::{ApiError, ApiResult, to_completion},
@@ -74,124 +46,10 @@ use crate::{
 
 pub(crate) mod late;
 
-pub(crate) use late::{keep_result, of_agent};
+pub(crate) use late::of_agent;
 
-/// Who approves what the agent asks, as people read it.
-pub const APPROVALS: [(&str, &str); 2] =
-    [("members", polybius_protocol::words::phrase("Members")), ("heads", polybius_protocol::words::phrase("Heads only"))];
-
-/// Who approves when nobody chose: the conversation's members (and the heads).
-pub const DEFAULT_APPROVALS: &str = "members";
-
-/// Where the container finds this program (for each MCP server it runs as), and the socket of its piece of work.
+/// Where the container finds this program (for each MCP server and hook it runs as).
 pub const RELAY_IN_CONTAINER: &str = "/opt/polybius/polybius";
-pub(crate) const SOCKET_IN_CONTAINER: &str = "/run/polybius/approve.sock";
-
-/// How long a request's call waits for a quick answer, before the agent is told the request stays open (it is told
-/// again when someone decides). The card waits on, for as long as it takes.
-const QUICK: Duration = Duration::from_secs(3 * 60);
-
-/// The most a request may hold, in bytes (the relay shortens long inputs, a whole file to write say, before it asks).
-const MAX_REQUEST: u64 = 64 * 1024;
-
-/// How many of a piece of work's requests may wait at once, and how many it may make in all: more are denied, so
-/// nothing floods the conversation.
-const MAX_WAITING: usize = 4;
-const MAX_ASKED: usize = 40;
-
-/// How long a text of a request's input stays when the relay passes it on, and how long a summary is.
-const MAX_TEXT: usize = 4000;
-
-/// What the harness always asks about outside bypass, whatever its mode lets through: what is hard to undo in the
-/// copies (deleting folders, discarding work, rewriting history) or sends code away, as Claude Code's rules name them
-/// (each driver says them its own way, see `harness`). (In auto mode, Claude Code's own check lets through what a
-/// request plainly asks for: these still come to the team.)
-pub(crate) const ASK: &[&str] = &[
-    "Bash(rm -r:*)",
-    "Bash(rm -rf:*)",
-    "Bash(rm -fr:*)",
-    "Bash(rm -R:*)",
-    "Bash(git push:*)",
-    "Bash(git reset --hard:*)",
-    "Bash(git clean:*)",
-    "Bash(git rebase:*)",
-    "Bash(git branch -D:*)",
-];
-
-/// A decision on a request, as the relay passes it on: allowed, or denied with what Claude Code is told.
-enum Decision {
-    Allow,
-    Deny(String),
-}
-
-/// The requests waiting for an answer, by id, each with the way its answer goes back.
-static WAITING: LazyLock<Mutex<HashMap<Id, oneshot::Sender<Decision>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn waiting() -> std::sync::MutexGuard<'static, HashMap<Id, oneshot::Sender<Decision>>> {
-    WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// How long a request's call waits for a quick answer. (A debug build takes `POLYBIUS_APPROVAL_SECONDS` instead, so a
-/// try need not wait minutes for the call to stop waiting.)
-fn quick() -> Duration {
-    #[cfg(debug_assertions)]
-    if let Some(seconds) = std::env::var("POLYBIUS_APPROVAL_SECONDS").ok().and_then(|s| s.trim().parse().ok()) {
-        return Duration::from_secs(seconds);
-    }
-    QUICK
-}
-
-/// Who approves, as people read it: the choices for the settings.
-pub fn choices() -> Vec<Choice> {
-    APPROVALS.iter().map(|(id, label)| Choice { id: (*id).into(), label: (*label).into() }).collect()
-}
-
-/// Who approves the agent's requests, as a head chose it in the settings (`agent_approvals`: `admins` before heads
-/// were, read as `heads`), or the default.
-pub async fn approvals_in(db: &Db) -> &'static str {
-    let chosen = crate::db::setting(db, "agent_approvals").await.ok().flatten().unwrap_or_default();
-    let chosen = if chosen == "admins" { "heads".to_owned() } else { chosen };
-    APPROVALS.iter().map(|(id, _)| *id).find(|id| *id == chosen).unwrap_or(DEFAULT_APPROVALS)
-}
-
-/// Sets who approves the agent's requests (`members`, `heads`; empty: back to the default). Only Claude Code, which
-/// works in the workspace, asks.
-pub async fn choose(state: &AppState, typed: &str) -> ApiResult<()> {
-    let agent = crate::agents::configured()
-        .ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
-    let typed = typed.trim().to_lowercase();
-    let chosen = match typed.as_str() {
-        "" => Some(""),
-        "members" | "member" => Some("members"),
-        "heads" | "head" | "heads-only" | "admins" | "admin" | "admins-only" | "admin-only" => Some("heads"),
-        _ => None,
-    };
-    let Some(chosen) = chosen.filter(|_| matches!(agent.backend, crate::agents::Backend::ClaudeCode { .. })) else {
-        return Err(ApiError::BadRequest(
-            "The agent's requests are approved by members or the heads only (and only Claude Code asks).".into(),
-        ));
-    };
-    crate::db::set_setting(&state.db, "agent_approvals", (!chosen.is_empty()).then_some(chosen)).await
-}
-
-/// Who may approve, in words, for the command line and the instructions.
-pub fn deciders_in_words(approvals: &str) -> &'static str {
-    if approvals == "heads" { "the workspace's heads" } else { "anyone in the conversation, or a head" }
-}
-
-/// What the agent is told about asking, when what it would ask about comes to the conversation (`approvals`: who
-/// decides).
-pub fn told(approvals: &str) -> String {
-    format!(
-        "What Claude Code would ask permission for is asked of the team in the conversation instead: a card shows what \
-         you want to do, for {} to approve or deny, and your tool call waits a few minutes for the answer. If none comes \
-         by then, the call is refused for now but the card stays open, and Polybius tells you when someone decides: \
-         approved, it is allowed once, so do it again then, exactly as you asked it, and it goes through at once. Do not \
-         ask again meanwhile: carry on with other work, or end your turn. Ask only for what the request needs. When \
-         something is denied, do not try to do it another way: go on without it, or stop, and say so in your answer.",
-        deciders_in_words(approvals)
-    )
-}
 
 /// Where the agent answers, and so where it asks: the conversation, the thread if any, who asked, and the agent.
 #[derive(Clone)]
@@ -200,47 +58,6 @@ pub struct Place {
     pub thread_root: Option<Id>,
     pub asker: User,
     pub agent: User,
-}
-
-/// The permission mode a piece of work is in now, as the server knows it: the one it started in (its agent's, see
-/// `agents::permissions_of`), which becomes accept edits once a person approves its plan on its desk (`ExitPlanMode`,
-/// as Claude Code switches itself). Shared by its desk, which sees the plan approved, and its workspace tools, whose
-/// relay asks it before each of Polybius's own tools runs (`{"gate":"mode"}`, see `agent_tools::relay`), so the relay
-/// follows the session's mode as it is, not as it was when the session began. Only the server changes it: nothing the
-/// agent sends can.
-#[derive(Clone, Debug, Default)]
-pub struct SessionMode(Arc<Mutex<String>>);
-
-impl SessionMode {
-    pub fn new(mode: &str) -> SessionMode {
-        SessionMode(Arc::new(Mutex::new(mode.to_owned())))
-    }
-
-    /// The mode now.
-    pub fn get(&self) -> String {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
-    /// A plan approved: plan becomes accept edits (any other mode stays as it is).
-    fn plan_approved(&self) {
-        let mut mode = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *mode == "plan" {
-            *mode = "accept-edits".to_owned();
-        }
-    }
-}
-
-/// The requests of one piece of work: the socket the container asks through (the server's own, in a private folder
-/// outside the agent's), and the requests made through it.
-pub struct Desk {
-    socket: PathBuf,
-    /// Its socket is in a resident session's own folder of sockets (see `listen_in`).
-    in_folder: bool,
-    program: PathBuf,
-    listening: tokio::task::JoinHandle<()>,
-    asked: Arc<Mutex<Vec<Id>>>,
-    /// Whom the work is for now (the place's `asker` as it is at each request).
-    asker: Following,
 }
 
 /// This program, for the container to run as an MCP server, if it is still where it started from. (Replaced since, by
@@ -319,294 +136,34 @@ pub fn ours(stream: &tokio::net::UnixStream) -> bool {
     stream.peer_cred().map(|c| c.uid()).ok() == Some(me)
 }
 
-impl Desk {
-    /// Opens the socket for a piece of work in `place`, in a resident session's own folder of sockets if given (see
-    /// `listen_in`), the work in the mode `mode` (which a plan approved here switches, see `SessionMode`).
-    pub fn open_in(
-        state: &AppState,
-        place: Place,
-        folder: Option<&std::path::Path>,
-        mode: SessionMode,
-    ) -> Result<Desk, String> {
-        let program = own_program()?;
-        let (listener, socket) = match folder {
-            Some(folder) => listen_in(folder, "approve.sock")?,
-            None => listen(state, "work")?,
-        };
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let asker = Following::new(&place.asker);
-        let listening = tokio::spawn({
-            let (state, asked, asker) = (state.clone(), asked.clone(), asker.clone());
-            async move {
-                loop {
-                    let Ok((stream, _)) = listener.accept().await else {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        continue;
-                    };
-                    if !ours(&stream) {
-                        continue;
-                    }
-                    // (Each request is for whom the work is for at that moment.)
-                    let place = Place { asker: asker.now(), ..place.clone() };
-                    let (state, asked, mode) = (state.clone(), asked.clone(), mode.clone());
-                    tokio::spawn(async move { serve(&state, &place, &asked, &mode, stream).await });
-                }
-            }
-        });
-        Ok(Desk { socket, in_folder: folder.is_some(), program, listening, asked, asker })
-    }
-
-    /// Whom its requests are for, to change it (see `Following`).
-    pub fn following(&self) -> Following {
-        self.asker.clone()
-    }
-
-    /// This program, which the container runs as the relay.
-    pub fn program(&self) -> &std::path::Path {
-        &self.program
-    }
-
-    /// Adds to the container's command what asking takes (besides this program, bound read only at
-    /// `RELAY_IN_CONTAINER`): the socket, the way out. (How long the harness lets a call of its wait is the driver's:
-    /// `longest_wait`.) Comes before the program in bubblewrap's arguments.
-    pub fn bind(&self, command: &mut tokio::process::Command) {
-        bind_socket(command, &self.socket, self.in_folder, SOCKET_IN_CONTAINER);
-    }
-
-    /// Closes the socket when the work ends: the calls still waiting are answered that their requests stay open, and
-    /// their cards wait on (decided later, the agent is told then: see `late`).
-    pub fn close(self) {
-        self.listening.abort();
-        let _ = std::fs::remove_file(&self.socket);
-        let asked = std::mem::take(&mut *self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        for id in asked {
-            if let Some(answer) = waiting().remove(&id) {
-                let _ = answer.send(Decision::Deny(stays_open()));
-            }
-        }
-    }
-}
-
-impl Drop for Desk {
-    /// (However the work ends, nothing listens on its socket afterwards.)
-    fn drop(&mut self) {
-        self.listening.abort();
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
-
-/// The relay's MCP server, as the harness runs it (named `polybius`: Claude Code's prompt tool is its `approve`).
-pub fn server() -> (&'static str, Value) {
-    ("polybius", json!({ "type": "stdio", "command": RELAY_IN_CONTAINER, "args": ["mcp-approve", SOCKET_IN_CONTAINER] }))
-}
-
-/// How long a request through the desk may wait for its answer, a workspace tool's call too (which may wait for the
-/// admin): the longer of the two. The harness lets a tool's call wait as long, and a little more.
-pub fn longest_wait() -> Duration {
-    quick().max(crate::agent_tools::LONGEST_WAIT)
-}
-
-/// One request from the container: read (within the size cap), asked in the conversation, answered (a plan approved
-/// switching the work's mode, see `SessionMode`).
-async fn serve(state: &AppState, place: &Place, asked: &Mutex<Vec<Id>>, mode: &SessionMode, stream: tokio::net::UnixStream) {
-    let (reader, mut writer) = stream.into_split();
-    let mut line = String::new();
-    let read = BufReader::new(reader.take(MAX_REQUEST + 1)).read_line(&mut line).await;
-    let request = match read {
-        Ok(n) if n as u64 <= MAX_REQUEST => serde_json::from_str::<Value>(&line).ok(),
-        _ => None,
-    };
-    let decision = match request {
-        Some(request) => {
-            let tool = request["tool_name"].as_str().unwrap_or_default().chars().take(200).collect::<String>();
-            let decision = ask(state, place, asked, &tool, &request["input"]).await;
-            if tool == crate::harness::native::tools::PLAN && matches!(decision, Decision::Allow) {
-                mode.plan_approved();
-            }
-            decision
-        }
-        None => Decision::Deny("The request was too large or could not be read.".into()),
-    };
-    let answer = match decision {
-        Decision::Allow => json!({ "allow": true }),
-        Decision::Deny(message) => json!({ "allow": false, "message": message }),
-    };
-    let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
-}
-
-/// Asks the conversation about one action and waits a few minutes for the answer (see `QUICK`).
-async fn ask(state: &AppState, place: &Place, asked: &Mutex<Vec<Id>>, tool: &str, input: &Value) -> Decision {
-    ask_within(state, place, asked, tool, input, quick()).await
-}
-
-/// `ask`, waiting `wait` at most for the answer: approved once its call had stopped waiting, the same request is
-/// allowed at once, with no card, once (see `late`); else past `wait` the agent is told the request stays open.
-async fn ask_within(
-    state: &AppState,
-    place: &Place,
-    asked: &Mutex<Vec<Id>>,
-    tool: &str,
-    input: &Value,
-    wait: Duration,
-) -> Decision {
-    let hash = late::input_hash(tool, input);
-    let spot = (place.channel.id, place.thread_root);
-    match late::use_grant(&state.db, place.agent.id, spot, tool, &hash).await {
-        Ok(Some(request)) => {
-            tracing::info!("The agent's request {request}, approved after its call stopped waiting, is used ({tool})");
-            return Decision::Allow;
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("The agent's grants could not be read: {e}"),
-    }
-    let (made, still_waiting) = {
-        let mine = asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let open = waiting();
-        (mine.len(), mine.iter().filter(|id| open.contains_key(id)).count())
-    };
-    if still_waiting >= MAX_WAITING {
-        return Decision::Deny("Too many of your requests are waiting for an answer already: wait for those.".into());
-    }
-    if made >= MAX_ASKED {
-        return Decision::Deny("You asked the team too many times in this piece of work: go on without it.".into());
-    }
-    let (action, summary) = describe(tool, input);
-    let deciders = approvals_in(&state.db).await;
-    // (What the agent wants to do is its own text: no mention in it reaches anyone.)
-    let short = cut(&summary, 600).replace('@', "\u{FF20}");
-    let shown = if short.is_empty() {
-        String::new()
-    } else {
-        let fence = fence(&short);
-        format!("\n{fence}\n{short}\n{fence}\n")
-    };
-    let card = Card {
-        kind: PERMISSION,
-        tool,
-        action: &action,
-        summary: &summary,
-        deciders,
-        shown,
-        proposal: None,
-        by_polybius: false,
-        hash: Some(&hash),
-    };
-    let id = match post(state, place, &card).await {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::error!("The agent's request could not be posted: {e}");
-            return Decision::Deny("The request could not be posted in the conversation, so it is not allowed.".into());
-        }
-    };
-    let (answer, mut answered) = oneshot::channel();
-    waiting().insert(id, answer);
-    asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(id);
-    // (Answered before it was listening: the answer is in the database.)
-    if let Ok(Some((state_now, by))) = recorded(&state.db, id).await
-        && state_now != "pending"
-    {
-        waiting().remove(&id);
-        return decision_from(&state_now, by.as_deref());
-    }
-    tokio::select! {
-        decided = &mut answered => decided.unwrap_or_else(|_| Decision::Deny(stays_open())),
-        () = tokio::time::sleep(wait) => {
-            if waiting().remove(&id).is_some() {
-                tracing::info!("The agent's request {id} stays open: nobody answered within its call's wait");
-                return Decision::Deny(stays_open());
-            }
-            // (Decided at that very moment: its answer is on its way.)
-            answered.await.unwrap_or_else(|_| Decision::Deny(stays_open()))
-        }
-    }
-}
-
-/// What Claude Code is told when nobody answered a request while its call waited (or its work ended first).
-fn stays_open() -> String {
-    "Nobody has answered yet. The request stays open in the conversation, and Polybius tells you when someone decides: \
-     approved, it is allowed once, so do it again then, exactly as you asked it. Do not ask again now: carry on with \
-     other work, or end your turn."
-        .to_owned()
-}
-
-/// The decision a request's recorded state stands for.
-fn decision_from(state: &str, by: Option<&str>) -> Decision {
-    match state {
-        "allowed" => Decision::Allow,
-        "denied" => Decision::Deny(denied_by(by.unwrap_or("Someone"))),
-        // (A card from before requests waited: it expired.)
-        _ => Decision::Deny("Nobody answered in the conversation in time, so it is not allowed.".into()),
-    }
-}
-
-/// What Claude Code is told when someone denies a request.
-fn denied_by(name: &str) -> String {
-    format!(
-        "{name} denied this in the conversation. Do not try to do it another way: go on without it, or stop, and say so \
-         in your answer."
-    )
-}
-
-/// What an action is, in words, and exactly what it would do (the command, the file, the plan…), short.
-fn describe(tool: &str, input: &Value) -> (String, String) {
-    let field = |name: &str| input[name].as_str().unwrap_or_default().to_owned();
-    let (action, summary) = match tool {
-        "Bash" => ("Run this command", field("command")),
-        "Edit" | "MultiEdit" => ("Edit this file", field("file_path")),
-        "Write" => ("Write this file", field("file_path")),
-        "NotebookEdit" => ("Edit this notebook", field("notebook_path")),
-        "Read" => ("Read this file", field("file_path")),
-        "ExitPlanMode" => ("Carry out this plan", field("plan")),
-        "WebFetch" => ("Fetch this page", field("url")),
-        "WebSearch" => ("Search the web for this", field("query")),
-        "Glob" | "Grep" => ("Search the files for this", field("pattern")),
-        "Task" | "Agent" => ("Start this subagent", field("description")),
-        _ => ("Use a tool", String::new()),
-    };
-    let summary = if summary.trim().is_empty() {
-        let text = input.to_string();
-        if text == "null" { String::new() } else { text }
-    } else {
-        summary
-    };
-    let action = if action == "Use a tool" { format!("Use {tool}") } else { action.to_owned() };
-    (action, cut(summary.trim(), MAX_TEXT))
-}
-
-/// A text cut to `max` characters, saying so.
-fn cut(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
-    format!("{kept}…")
-}
-
-/// A text with its first letter in lower case (`Run this command`: `run this command`).
+/// A text with its first letter in lower case (`Change the workspace's AGENTS.md`: `change the workspace's AGENTS.md`).
 fn lowercase_first(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
 }
 
-/// A Markdown fence longer than any run of backticks in `text`.
-fn fence(text: &str) -> String {
-    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    "`".repeat(longest.max(2) + 1)
-}
-
-/// What a request is: something the agent asks to do as it works, a proposal for the workspace's instructions, or a
-/// read of one of the admin's terminals.
+/// What a request is: a proposal for the workspace's instructions or for a channel's, or commits held for their
+/// authorship; and kinds no longer made, kept as they were decided: what the agent asked to do as it works (under a
+/// permission mode), a proposal for the agents' conduct (see `conduct`), and a read of one of the admin's terminals.
 const PERMISSION: &str = "permission";
 const PROPOSAL: &str = "instructions";
+const CHANNEL_PROPOSAL: &str = "channel-instructions";
 const CONDUCT: &str = "conduct";
 const TERMINAL: &str = "terminal";
 const AUTHORSHIP: &str = "authorship";
 
-/// Who decides a card, as it says, beside the conversation's members: the workspace's heads (a proposal, held commits,
-/// and every request when the heads chose so); an admin, for a terminal's read. (Cards from before heads say `admin`
-/// for both: their kind tells them apart.)
+/// Who decides a card, as it says: the workspace's heads (the workspace's instructions, held commits), or the channel's
+/// leads and the heads (a channel's instructions). (Cards from before heads say `admin`: their kind tells them apart.)
 const THE_HEADS: &str = "heads";
-const THE_ADMINS: &str = "admin";
+const THE_LEADS: &str = "leads";
+
+/// What one must be allowed to do to decide a card of the kind `kind` (in its channel, for a channel's instructions).
+fn power_for(kind: &str) -> Act {
+    match kind {
+        CHANNEL_PROPOSAL => Act::DecideChannelInstructions,
+        _ => Act::DecideForHeads,
+    }
+}
 
 /// One decision at a time on the proposals, from the check of the file to the record of what was done.
 static PROPOSALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -616,8 +173,7 @@ static HELD_COMMITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A request's card as it is posted: its kind, the tool, the action in words, exactly what (the summary), who decides,
 /// what the card's text shows of it, for a proposal the file it replaces (none if there is none) and the whole new
-/// version, kept as shown, whether it is Polybius's own (held commits), not the agent's, and for what the agent asks
-/// to do as it works, the hash of its input (what a late approval grants: see `late`).
+/// version, kept as shown, and whether it is Polybius's own (held commits), not the agent's.
 struct Card<'a> {
     kind: &'a str,
     tool: &'a str,
@@ -627,62 +183,18 @@ struct Card<'a> {
     shown: String,
     proposal: Option<(Option<&'a str>, &'a str)>,
     by_polybius: bool,
-    hash: Option<&'a str>,
 }
 
-/// Posts a request's card where the agent answers (and, when only the heads decide and none is in that conversation,
-/// in each head's direct conversation with the agent too), and tells everyone concerned. Answers the request's id (its
-/// first card's).
-async fn post(state: &AppState, place: &Place, card: &Card<'_>) -> ApiResult<Id> {
-    let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
-    let heads = crate::access::heads(&state.db).await?;
-    let heads_here: Vec<&User> = heads.iter().filter(|a| channel.members.contains(&a.id)).collect();
-    let heads_only = card.deciders != "members";
-    let (wanted, shown) = (lowercase_first(card.action), &card.shown);
-    let body = if heads_only {
-        let who = if heads_here.is_empty() {
-            "The workspace's heads".to_owned()
-        } else {
-            heads_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ")
-        };
-        format!("{who}: may I {wanted}?{shown}\nOnly a head can approve or deny it, in Polybius.")
-    } else {
-        format!(
-            "@{}: may I {wanted}?{shown}\nApprove or deny it in Polybius: anyone in this conversation, or a head, can.",
-            place.asker.username
-        )
-    };
-    let id = record(state, &channel, place.thread_root, place, &body, None, card).await?;
-    // Only the heads decide, and none can see the conversation: each is asked in their own conversation with the agent.
-    if heads_only && heads_here.is_empty() {
-        let from = match channel.kind {
-            ChannelKind::Channel => format!("in #{}", channel.name),
-            ChannelKind::Direct => "in a direct conversation".to_owned(),
-        };
-        let body = format!(
-            "{} asked me something {from}, and I need a head's approval to {wanted}.{shown}\nApprove or deny it here.",
-            place.asker.display_name
-        );
-        for head in &heads {
-            let direct = {
-                let _gate = state.writes.lock().await;
-                crate::chat::direct_between(state, head.id, place.agent.id).await
-            };
-            match direct {
-                Ok((direct, _)) => {
-                    if let Err(e) = record(state, &direct, None, place, &body, Some(id), card).await {
-                        tracing::error!("Could not ask head {} about the agent's request: {e}", head.id);
-                    }
-                }
-                Err(e) => tracing::error!("Could not open head {}'s conversation with the agent: {e}", head.id),
-            }
-        }
-    }
-    Ok(id)
+/// How many lines a proposal adds and removes, as its card says it.
+fn lines_changed(diff: &crate::instructions::Diff) -> String {
+    let lines = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
+    format!("\n({} added, {} removed: the card shows them.)\n", lines(diff.added), lines(diff.removed))
 }
 
 /// Posts a card proposing a new version of the workspace's instructions (`base`: the file as it is, none if there is
-/// none; `content`: the whole new version, kept as the card shows it), for a head to decide, whenever one does.
+/// none; `content`: the whole new version, kept as the card shows it), for every head to decide, whenever one does: in
+/// each head's direct conversation with the agent, every copy one request. (`place`: where the work was asked, where
+/// the agent is told what became of it.) Answers the request's id (its first card's).
 pub async fn propose(
     state: &AppState,
     place: &Place,
@@ -690,8 +202,6 @@ pub async fn propose(
     base: Option<&str>,
     content: &str,
 ) -> ApiResult<Id> {
-    let lines = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
-    let shown = format!("\n({} added, {} removed: the card shows them.)\n", lines(diff.added), lines(diff.removed));
     let action = format!("Change the workspace's {}", crate::work::INSTRUCTIONS);
     let card = Card {
         kind: PROPOSAL,
@@ -699,183 +209,73 @@ pub async fn propose(
         action: &action,
         summary: &diff.text,
         deciders: THE_HEADS,
-        shown,
+        shown: lines_changed(diff),
         proposal: Some((base, content)),
         by_polybius: false,
-        hash: None,
     };
-    post(state, place, &card).await
-}
-
-/// A request to read one of the admin's terminals: which one (its id, and its name as the card shows it), whether it
-/// had ended (what it showed last, kept until an admin deletes it), how many of its last lines, and why the agent asks.
-pub struct TerminalAsk {
-    pub id: Id,
-    pub name: String,
-    pub ended: bool,
-    pub lines: usize,
-    pub reason: String,
-}
-
-/// What became of a request to read a terminal while its call waited: approved or denied by an admin (by name), still
-/// waiting for the admin asked (by name: the card stays open, and the agent is told when one decides), the agent's
-/// work ended first (the card stays open too), or its card could not be posted.
-#[derive(Debug, PartialEq, Eq)]
-pub enum TerminalAnswer {
-    Approved { request: Id, by: String },
-    Denied { request: Id, by: String },
-    Waiting { request: Id, admin: String },
-    Ended { request: Id },
-    Unposted,
-}
-
-/// How a terminal's read is put on its card: `last 200 lines`, `last 2,000 lines`.
-pub(crate) fn last_lines(lines: usize) -> String {
-    if lines == 1 {
-        return "last line".to_owned();
-    }
-    let digits = lines.to_string();
-    let mut grouped = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            grouped.push(',');
+    let heads = crate::access::heads(&state.db).await?;
+    let from = match place.channel.kind {
+        ChannelKind::Channel => format!(" (asked by {} in #{})", place.asker.display_name, place.channel.name),
+        ChannelKind::Direct => format!(" (asked by {})", place.asker.display_name),
+    };
+    let body = format!(
+        "May I {}?{from}{}\nEvery head is asked, each here: whoever decides first decides for all.",
+        lowercase_first(&action),
+        card.shown
+    );
+    let mut first = None;
+    for head in &heads {
+        let direct = {
+            let _gate = state.writes.lock().await;
+            crate::chat::direct_between(state, head.id, place.agent.id).await
+        };
+        match direct {
+            Ok((direct, _)) => match record(state, &direct, None, place, &body, first, &card).await {
+                Ok(id) => first = first.or(Some(id)),
+                Err(e) => tracing::error!("Could not ask head {} about the agent's proposal: {e}", head.id),
+            },
+            Err(e) => tracing::error!("Could not open head {}'s conversation with the agent: {e}", head.id),
         }
-        grouped.push(digit);
     }
-    format!("last {grouped} lines")
+    first.ok_or(ApiError::Internal)
 }
 
-/// Asks the admin, on a card, whether the agent may read the terminal `ask` names, for whom it works in `place`, and
-/// waits for the answer: `wait` at most, and no longer than its work lasts (`ended`); the card waits on after that, for
-/// an admin to decide whenever (see `late`). Only an admin decides it, whatever the approvals setting or the permission
-/// mode. The card is posted where the agent works if the admin is in that conversation, else in the admin's own
-/// conversation with the agent; it says for whom the agent works when that is someone else, since what it reads may
-/// reach them in its answer.
-pub async fn ask_terminal(
+/// Posts a card proposing a new version of the channel `channel`'s own instructions (its repository's `AGENTS.md`;
+/// `base`: the file as it is on its main branch, none if there is none; `content`: the whole new version), in that
+/// channel, for its leads and the workspace's heads to decide, whenever one does. (`place`: where the work was asked,
+/// where the agent is told what became of it.) Answers the request's id.
+pub async fn propose_for_channel(
     state: &AppState,
     place: &Place,
-    ask: &TerminalAsk,
-    wait: Duration,
-    ended: impl std::future::Future<Output = ()>,
-) -> TerminalAnswer {
-    let mut summary = json!({ "reason": ask.reason, "session": ask.name, "id": ask.id, "lines": ask.lines });
-    if ask.ended {
-        summary["ended"] = json!(true);
-    }
-    let summary = summary.to_string();
+    channel: &Channel,
+    diff: &crate::instructions::Diff,
+    base: Option<&str>,
+    content: &str,
+) -> ApiResult<Id> {
+    let action = format!("Change this channel's {}", crate::work::INSTRUCTIONS);
     let card = Card {
-        kind: TERMINAL,
-        tool: "terminal",
-        action: "Read a terminal on the server",
-        summary: &summary,
-        deciders: THE_ADMINS,
-        shown: String::new(),
-        proposal: None,
+        kind: CHANNEL_PROPOSAL,
+        tool: crate::work::INSTRUCTIONS,
+        action: &action,
+        summary: &diff.text,
+        deciders: THE_LEADS,
+        shown: lines_changed(diff),
+        proposal: Some((base, content)),
         by_polybius: false,
-        hash: None,
     };
-    let (id, admin) = match post_terminal(state, place, ask, &card).await {
-        Ok(posted) => posted,
-        Err(e) => {
-            tracing::error!("The agent's request to read a terminal could not be posted: {e}");
-            return TerminalAnswer::Unposted;
-        }
-    };
-    tracing::info!(
-        "The agent asks to read {} (terminal {}, {}), for {} (request {id})",
-        ask.name,
-        ask.id,
-        last_lines(ask.lines),
-        place.asker.username
-    );
-    let (answer, mut answered) = oneshot::channel();
-    waiting().insert(id, answer);
-    let settled = || async {
-        match recorded(&state.db, id).await {
-            Ok(Some((now, by))) if now == "allowed" => TerminalAnswer::Approved { request: id, by: by.unwrap_or_default() },
-            Ok(Some((now, by))) if now == "denied" => TerminalAnswer::Denied { request: id, by: by.unwrap_or_default() },
-            _ => TerminalAnswer::Waiting { request: id, admin: admin.clone() },
-        }
-    };
-    // (Answered before it was listening: the answer is in the database.)
-    if let Ok(Some((now, _))) = recorded(&state.db, id).await
-        && now != "pending"
-    {
-        waiting().remove(&id);
-        return settled().await;
-    }
-    // Whether the work ended first (else the answer came, or the wait ran out).
-    let work_ended = tokio::select! {
-        decided = &mut answered => {
-            if decided.is_ok() {
-                return settled().await;
-            }
-            false
-        }
-        () = tokio::time::sleep(wait) => false,
-        () = ended => true,
-    };
-    if waiting().remove(&id).is_some() {
-        tracing::info!("The agent's request {id} to read a terminal stays open: no admin answered within its call's wait");
-        return if work_ended { TerminalAnswer::Ended { request: id } } else { TerminalAnswer::Waiting { request: id, admin } };
-    }
-    // (Decided at that very moment: its answer is on its way.)
-    let _ = answered.await;
-    settled().await
-}
-
-/// The admin a terminal's read is put to: whoever asked the agent's work, if they are an admin, else the first admin
-/// (the terminals are the server's, shared by its admins, any of whom may decide).
-pub(crate) async fn admin_to_ask(state: &AppState, asker: &User) -> ApiResult<Option<User>> {
-    let admins = crate::access::admins(&state.db).await?;
-    Ok(admins.iter().find(|a| a.id == asker.id).or(admins.first()).cloned())
-}
-
-/// Posts a terminal read's card: where the agent works if the admin is in that conversation (mentioning them), else in
-/// the admin's own conversation with the agent. Answers its id, and the admin's name.
-async fn post_terminal(state: &AppState, place: &Place, ask: &TerminalAsk, card: &Card<'_>) -> ApiResult<(Id, String)> {
-    let admin = admin_to_ask(state, &place.asker)
+    let leads: Vec<String> = crate::auth::all_users(&state.db)
         .await?
-        .ok_or_else(|| ApiError::NotFound("This server has no admin to ask.".into()))?;
-    let admin = &admin;
-    let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
-    let (agent, asker) = (&place.agent, &place.asker);
-    // (The reason is the agent's own text: no mention in it reaches anyone.)
-    let reason = cut(&ask.reason, 500).replace('@', "\u{FF20}");
-    let what = format!(
-        "{} asks to read a terminal on the server (session \"{}\", {}{})",
-        agent.display_name,
-        ask.name.replace('@', "\u{FF20}"),
-        if ask.ended { "ended, " } else { "" },
-        last_lines(ask.lines)
+        .iter()
+        .filter(|u| access::leads(channel, u.id))
+        .map(|u| format!("@{}", u.username))
+        .collect();
+    let who = if leads.is_empty() { "The channel's leads".to_owned() } else { leads.join(", ") };
+    let body = format!(
+        "{who}: may I {}?{}\nOnly the channel's leads and the workspace's heads can approve or deny it, in Polybius.",
+        lowercase_first(&action),
+        card.shown
     );
-    let warning = "Terminal output may hold secrets (passwords, tokens, keys).";
-    let reach = if asker.id == admin.id {
-        String::new()
-    } else {
-        format!(" What it reads may reach {} in its answer.", asker.display_name)
-    };
-    if channel.members.contains(&admin.id) {
-        let whom = if asker.id == admin.id { String::new() } else { format!(", for {}", asker.display_name) };
-        let body = format!(
-            "@{}: {what}{whom}: {reason}\n{warning}{reach} Only an admin can approve or deny it, in Polybius.",
-            admin.username
-        );
-        let id = record(state, &channel, place.thread_root, place, &body, None, card).await?;
-        return Ok((id, admin.display_name.clone()));
-    }
-    let whom = if asker.id == admin.id { "you".to_owned() } else { asker.display_name.clone() };
-    let from = match channel.kind {
-        ChannelKind::Channel => format!("in #{}", channel.name),
-        ChannelKind::Direct => "in a direct conversation".to_owned(),
-    };
-    let body = format!("{what}, for {whom} {from}: {reason}\n{warning}{reach} Approve or deny it here.");
-    let direct = {
-        let _gate = state.writes.lock().await;
-        crate::chat::direct_between(state, admin.id, agent.id).await?.0
-    };
-    let id = record(state, &direct, None, place, &body, None, card).await?;
-    Ok((id, admin.display_name.clone()))
+    record(state, channel, None, place, &body, None, &card).await
 }
 
 /// Posts the card of commits held for their authorship (see `work::authorship`; `action`: its title, `summary`: what
@@ -895,7 +295,6 @@ pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary
         shown: String::new(),
         proposal: None,
         by_polybius: true,
-        hash: None,
     };
     let body = if heads_here.is_empty() {
         format!("{text}\nOnly a head can approve or deny it, in Polybius.")
@@ -976,8 +375,8 @@ async fn record(
         let request_id = of.unwrap_or(message_id);
         conn.execute(
             "INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
-                                         agent_id, asked_by, asked_in, asked_thread, input_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12, ?13)",
+                                         agent_id, asked_by, asked_in, asked_thread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12)",
             (
                 message_id,
                 request_id,
@@ -991,7 +390,6 @@ async fn record(
                 asked.asker.id,
                 asked.channel.id,
                 asked.thread_root,
-                card.hash,
             ),
         )
         .await?;
@@ -1022,12 +420,7 @@ async fn record(
 
 /// Records a request's outcome (`allowed`, `denied`, or `outdated` for a proposal or held commits), by `by` if someone
 /// decided, unless it has one already, and says it at the end of each of its cards' texts (what transcripts and
-/// notifications read). Answers whether this was it: the first decision wins.
-async fn settle(db: &Db, id: Id, outcome: &str, by: Option<&User>) -> ApiResult<bool> {
-    settle_saying(db, id, outcome, by, None).await
-}
-
-/// `settle`, with what the cards' texts say of it (`said`), if not the usual words.
+/// notifications read): `said`, else the usual words. Answers whether this was it: the first decision wins.
 async fn settle_saying(db: &Db, id: Id, outcome: &str, by: Option<&User>, said: Option<String>) -> ApiResult<bool> {
     let conn = db.conn().await;
     let changed = conn
@@ -1151,99 +544,96 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     Ok(())
 }
 
-/// `POST /api/agent/requests/{id}`: someone who may decide approves or denies what the agent asked, whenever: no
-/// request expires. In members mode, the conversation's members (in a direct conversation, its person) and the heads
-/// may; in heads mode, and for a proposal for the workspace's instructions or held commits always, only a head; for a
-/// terminal's read, only an admin. A request whose call still waits is answered there; one whose call stopped waiting
-/// takes effect at once all the same, and the agent is told (see `late`).
+/// `POST /api/agent/requests/{id}`: someone who may decide it approves or denies what the agent proposed, or commits
+/// held for their authorship, whenever: no request expires. Deciding one of a request's cards decides them all. A card
+/// of a kind no longer made (see `retire`) is decided by no one.
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
     Json(form): Json<Decide>,
 ) -> ApiResult<Json<PermissionRequest>> {
-    to_completion(async move { decide_with(&state, &me, id, form.allow, &crate::terminal::shared()).await }).await
+    to_completion(async move { decide_with(&state, &me, id, form.allow).await }).await
 }
 
-/// `decide`, by `me`, with the server's `terminals` (where a terminal's read approved late is taken from).
-pub(crate) async fn decide_with(
-    state: &AppState,
-    me: &User,
-    id: Id,
-    allow: bool,
-    terminals: &Arc<crate::terminal::Terminals>,
-) -> ApiResult<Json<PermissionRequest>> {
+/// `decide`, by `me`.
+pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool) -> ApiResult<Json<PermissionRequest>> {
     let not_found = || ApiError::NotFound("This request does not exist.".into());
-    let (channel_id, deciders, kind) = {
+    let (channel_id, kind) = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT m.channel_id, r.deciders, r.kind FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                "SELECT m.channel_id, r.kind FROM agent_requests r JOIN messages m ON m.id = r.message_id
                  WHERE r.message_id = ?1 AND r.request_id = ?1",
                 [id],
             )
             .await?;
         let Some(row) = rows.next().await? else { return Err(not_found()) };
-        (row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<String>(2)?)
+        (row.get::<Id>(0)?, row.get::<String>(1)?)
     };
-    let member = crate::chat::channel_by_id(&state.db, channel_id).await?.is_some_and(|c| c.members.contains(&me.id));
+    let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
+    let member = channel.as_ref().is_some_and(|c| c.members.contains(&me.id));
     if me.is_agent {
         return Err(ApiError::Forbidden("An agent never decides what an agent may do.".into()));
     }
     let standing = crate::access::standing(&state.db, me).await?;
-    if !reaches(&standing, member, &kind) {
+    if !reaches(&standing, member) {
         return Err(not_found());
     }
-    if let Some(act) = power_for(&kind, &deciders) {
-        crate::access::require(&standing, act)?;
+    if retired(&kind) {
+        return Err(ApiError::Conflict("Agents no longer ask for this: the card was retired, and nothing was done.".into()));
+    }
+    if !access::may(&standing, power_for(&kind), channel.as_ref()) {
+        return Err(ApiError::Forbidden(access::refusal(power_for(&kind))));
     }
     // The log says who decided which card (whatever comes of it after).
-    if let Some(channel) = crate::chat::channel_by_id(&state.db, channel_id).await? {
+    if let Some(channel) = &channel {
         let decided = if allow { "approved" } else { "denied" };
         let text = format!("{} {decided} card {id} ({kind}).", me.display_name);
-        crate::logbook::write_in(state, &channel, None, crate::logbook::Entry::new(crate::logbook::kind::CARD, &me.display_name, text))
+        crate::logbook::write_in(state, channel, None, crate::logbook::Entry::new(crate::logbook::kind::CARD, &me.display_name, text))
             .await;
     }
-    if kind == PROPOSAL {
-        return decide_proposal(state, id, me, allow).await;
+    match kind.as_str() {
+        PROPOSAL => decide_proposal(state, id, me, allow).await,
+        CHANNEL_PROPOSAL => decide_channel_proposal(state, id, me, allow).await,
+        CONDUCT => decide_conduct(state, id, me).await,
+        AUTHORSHIP => decide_held_commits(state, id, me, allow).await,
+        _ => Err(not_found()),
     }
-    if kind == CONDUCT {
-        return decide_conduct(state, id, me).await;
-    }
-    if kind == AUTHORSHIP {
-        return decide_held_commits(state, id, me, allow).await;
-    }
-    let outcome = if allow { "allowed" } else { "denied" };
-    if !settle(&state.db, id, outcome, Some(me)).await? {
-        return Err(decided_already(&state.db, id).await);
-    }
-    // Its call still waiting is answered; else the decision takes effect all the same, and the agent is told.
-    let decision = if allow { Decision::Allow } else { Decision::Deny(denied_by(&me.display_name)) };
-    let answered = waiting().remove(&id).is_some_and(|answer| answer.send(decision).is_ok());
-    let when = if answered { "" } else { " after its call stopped waiting" };
-    tracing::info!("{} {outcome} the agent's request {id}{when}", me.username);
-    retell(state, id).await;
-    if !answered {
-        late::decided(state, id, me, allow, terminals).await;
-    }
-    let card = crate::chat::message_by_id(&state.db, id).await?;
-    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
 
-/// Whether someone of `standing` reaches a card of `kind` (`member`: they are in its conversation).
-fn reaches(standing: &access::Standing, member: bool, kind: &str) -> bool {
-    member || access::may(standing, Act::ReachEveryChannel, None) || (kind == TERMINAL && standing.powers.admin)
+/// Whether a card is of a kind no longer made: what the agent asked to do as it works, a read of a terminal.
+fn retired(kind: &str) -> bool {
+    kind == PERMISSION || kind == TERMINAL
 }
 
-/// What deciding a card of `kind`, decided by `deciders`, takes, when it takes a power at all (`None`: being in its
-/// conversation is enough).
-fn power_for(kind: &str, deciders: &str) -> Option<Act> {
-    if kind == TERMINAL {
-        Some(Act::UseTerminal)
-    } else if deciders != "members" || kind != PERMISSION {
-        Some(Act::DecideForHeads)
-    } else {
-        None
+/// Whether someone of `standing` reaches a card (`member`: they are in its conversation).
+fn reaches(standing: &access::Standing, member: bool) -> bool {
+    member || access::may(standing, Act::ReachEveryChannel, None)
+}
+
+/// Retires the cards of kinds no longer made (see `retired`) still waiting, once, at the server's start: nobody can
+/// decide them any more, and each says so.
+pub async fn retire(state: &AppState) {
+    let said = "\n\nRetired: agents no longer ask for this, so nothing was done.";
+    let retired = async {
+        let conn = state.db.conn().await;
+        let ids = "SELECT request_id FROM agent_requests WHERE kind IN (?1, ?2) AND state = 'pending'";
+        conn.execute(
+            &format!("UPDATE messages SET body = body || ?3 WHERE id IN (SELECT message_id FROM agent_requests WHERE request_id IN ({ids}))"),
+            (PERMISSION, TERMINAL, said),
+        )
+        .await?;
+        conn.execute(
+            "UPDATE agent_requests SET state = 'outdated', decided_at = ?3 WHERE kind IN (?1, ?2) AND state = 'pending'",
+            (PERMISSION, TERMINAL, now()),
+        )
+        .await
+    };
+    match retired.await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("{n} card(s) of what agents no longer ask for were retired"),
+        Err(e) => tracing::warn!("The cards of what agents no longer ask for could not be retired: {e}"),
     }
 }
 
@@ -1260,12 +650,12 @@ pub(crate) async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Me
         return Ok(Vec::new());
     }
     let standing = crate::access::standing(&state.db, me).await?;
-    // Each open request's cards: (request, card, its conversation, kind, deciders), oldest request first.
-    let cards: Vec<(Id, Id, Id, String, String)> = {
+    // Each open request's cards: (request, card, its conversation, kind), oldest request first.
+    let cards: Vec<(Id, Id, Id, String)> = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT r.request_id, r.message_id, m.channel_id, r.kind, r.deciders FROM agent_requests r
+                "SELECT r.request_id, r.message_id, m.channel_id, r.kind FROM agent_requests r
                  JOIN messages m ON m.id = r.message_id WHERE r.state = 'pending'
                  ORDER BY r.request_id, r.message_id",
                 (),
@@ -1273,26 +663,23 @@ pub(crate) async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Me
             .await?;
         let mut cards = Vec::new();
         while let Some(row) = rows.next().await? {
-            cards.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
+            cards.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
         }
         cards
     };
     // (request, card shown, whether they are in its conversation)
     let mut chosen: Vec<(Id, Id, bool)> = Vec::new();
-    let mut members: HashMap<Id, bool> = HashMap::new();
-    for (request, card, channel, kind, deciders) in cards {
-        if power_for(&kind, &deciders).is_some_and(|act| !access::may(&standing, act, None)) {
+    let mut channels: HashMap<Id, Option<Channel>> = HashMap::new();
+    for (request, card, channel, kind) in cards {
+        if retired(&kind) {
             continue;
         }
-        let member = match members.get(&channel) {
-            Some(member) => *member,
-            None => {
-                let member = crate::chat::channel_by_id(&state.db, channel).await?.is_some_and(|c| c.members.contains(&me.id));
-                members.insert(channel, member);
-                member
-            }
-        };
-        if !reaches(&standing, member, &kind) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = channels.entry(channel) {
+            entry.insert(crate::chat::channel_by_id(&state.db, channel).await?);
+        }
+        let channel = channels.get(&channel).and_then(Option::as_ref);
+        let member = channel.is_some_and(|c| c.members.contains(&me.id));
+        if !access::may(&standing, power_for(&kind), channel) || !reaches(&standing, member) {
             continue;
         }
         match chosen.last_mut() {
@@ -1335,7 +722,7 @@ async fn decided_already(db: &Db, id: Id) -> ApiError {
 /// A head (`me`, checked already) decides a proposal for the workspace's instructions, whenever. Approved, the version
 /// kept with its card is written; if the file changed since it was proposed, the proposal is merged into the file as
 /// it is now (see `instructions::merge`), and if the two clash it no longer applies (outdated), and the agent is told.
-/// The conversation hears what was written. Denied, nothing changes.
+/// The conversation the work was asked in hears what was written. Denied, nothing changes.
 async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
     use crate::instructions::{Applied, Unwritten};
     let _one = PROPOSALS.lock().await;
@@ -1343,7 +730,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT p.base, p.content, r.state, m.channel_id, m.thread_root, m.author_id
+                "SELECT p.base, p.content, r.state, COALESCE(r.asked_in, m.channel_id), r.asked_thread, m.author_id
                  FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
                  JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
                 [id],
@@ -1442,6 +829,108 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
 
+/// Someone who may (`me`: one of the channel's leads or a head, checked already) decides a proposal for a channel's own
+/// instructions, its card in that channel, whenever. Approved, the version kept with its card is committed on the
+/// channel's main branch by `me`; if the file changed since it was proposed, the proposal is merged into it as it is
+/// now (see `instructions::resolve`), and if the two clash it no longer applies (outdated), and the agent is told. The
+/// channel hears what was written. Denied, nothing changes.
+async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+    use crate::instructions::{Applied, Unwritten};
+    let _one = PROPOSALS.lock().await;
+    let (base, content, state_now, channel_id, agent_id) = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT p.base, p.content, r.state, m.channel_id, m.author_id
+                 FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
+                 JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
+                [id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
+        let base: Option<String> = row.get(0)?;
+        let content: String = row.get(1)?;
+        (base, content, row.get::<String>(2)?, row.get::<Id>(3)?, row.get::<Id>(4)?)
+    };
+    if state_now != "pending" {
+        return Err(decided_already(&state.db, id).await);
+    }
+    let channel = crate::chat::channel_by_id(&state.db, channel_id).await?.ok_or(ApiError::Internal)?;
+    let agent = crate::auth::user_by_id(&state.db, agent_id).await?.ok_or(ApiError::Internal)?;
+    let file = crate::work::INSTRUCTIONS;
+    let (outcome, applied) = if allow {
+        let message = format!("Update {file}\n\nProposed by {}, approved by {}.", agent.display_name, me.display_name);
+        let identity = crate::repos::Identity::of(me, &state.public_origin);
+        let written = crate::folders::rewrite_text(state, channel_id, file, &message, &identity, |now| {
+            crate::instructions::resolve(now, base.as_deref(), &content)
+        })
+        .await?;
+        match written {
+            Ok((applied, _)) => ("allowed", Some(applied)),
+            Err(Unwritten::Changed) => ("outdated", None),
+            Err(Unwritten::Failed(problem)) => {
+                tracing::error!("#{}'s {file} could not be written: {problem}", channel.name);
+                return Err(ApiError::Internal);
+            }
+        }
+    } else {
+        ("denied", None)
+    };
+    let by = (outcome != "outdated").then_some(me);
+    let said = match (outcome, applied) {
+        (_, Some(Applied::Merged)) => Some(format!(
+            "Approved by {}. {file} had changed since it was proposed: the proposal was merged into it.",
+            me.display_name
+        )),
+        ("outdated", _) => {
+            Some(format!("Outdated: {file} changed since, and the proposal clashes with the change, so nothing was written."))
+        }
+        _ => None,
+    };
+    if !settle_saying(&state.db, id, outcome, by, said).await? {
+        return Err(decided_already(&state.db, id).await);
+    }
+    tracing::info!("{} {outcome} the agent's proposal {id} for #{}'s {file}", me.username, channel.name);
+    retell(state, id).await;
+    let told = match (outcome, applied) {
+        ("outdated", _) => format!(
+            "{} approved your proposal for #{}'s {file} (request {id}), but {file} changed on its main branch since you \
+             proposed it, and the two clash, so nothing was written. Read it again, and propose a new version if your \
+             change still matters.",
+            me.display_name, channel.name
+        ),
+        ("denied", _) => {
+            format!("{} denied your proposal for #{}'s {file} (request {id}): nothing was written.", me.display_name, channel.name)
+        }
+        (_, Some(Applied::Merged)) => format!(
+            "{} approved your proposal for #{}'s {file} (request {id}): it was merged with the changes made since, and \
+             committed on its main branch, which your copy follows from your next piece of work there.",
+            me.display_name, channel.name
+        ),
+        _ => format!(
+            "{} approved your proposal for #{}'s {file} (request {id}): it is committed on its main branch, which your \
+             copy follows from your next piece of work there.",
+            me.display_name, channel.name
+        ),
+    };
+    late::note(state, id, me, &told).await;
+    if outcome == "outdated" {
+        return Err(decided_already(&state.db, id).await);
+    }
+    if outcome == "allowed" {
+        // (Polybius's word, as a notice of its own, not the agent's.)
+        let body = match applied {
+            Some(Applied::Merged) => words("{file} updated, approved by {name} and merged with the changes made since.")
+                .with("file", file)
+                .with("name", &me.display_name),
+            _ => words("{file} updated, approved by {name}.").with("file", file).with("name", &me.display_name),
+        };
+        crate::ended::notice(state, &channel, &agent, None, &body.into()).await;
+    }
+    let card = crate::chat::message_by_id(&state.db, id).await?;
+    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
+}
+
 /// A head (`me`, checked already) decides a proposal for the agents' conduct, from before the conduct went into each
 /// workspace's `AGENTS.md` (see `conduct`): there is no conduct to change any more, so it no longer applies, whatever
 /// the decision, and the card says so.
@@ -1533,128 +1022,14 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
 
-/// `polybius mcp-approve SOCKET`, run by Claude Code in the container: the MCP server (over its standard input and
-/// output) with one tool, `approve`, Claude Code's permission prompt tool. Each request goes to Polybius through
-/// `SOCKET`, and what was decided comes back as Claude Code expects it: `{"behavior":"allow","updatedInput":…}` (the
-/// input as Claude Code gave it) or `{"behavior":"deny","message":…}`. Each request is answered when it is decided, in
-/// a thread of its own, so everything else is still answered meanwhile.
-pub fn relay(socket: Option<&String>) -> mabe::Result<()> {
-    let Some(socket) = socket.cloned() else { mabe::bail!("Usage: polybius mcp-approve SOCKET") };
-    let out = Arc::new(Mutex::new(std::io::stdout()));
-    let say = |out: &Mutex<std::io::Stdout>, message: Value| {
-        let mut out = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = writeln!(out, "{message}").and_then(|()| out.flush());
-    };
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-        // (A notification, `notifications/initialized` say, is answered by nothing.)
-        let Some(id) = message.get("id").cloned() else { continue };
-        let result = match message["method"].as_str().unwrap_or_default() {
-            "initialize" => json!({
-                "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "polybius", "version": env!("CARGO_PKG_VERSION") },
-            }),
-            "tools/list" => json!({ "tools": [{
-                "name": "approve",
-                "description": "Asks the team in the conversation whether the agent may use a tool.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "tool_name": { "type": "string" },
-                        "input": { "type": "object" },
-                        "tool_use_id": { "type": "string" },
-                    },
-                    "required": ["tool_name", "input"],
-                },
-            }] }),
-            "tools/call" => {
-                let (out, socket, arguments) = (out.clone(), socket.clone(), message["params"]["arguments"].clone());
-                std::thread::spawn(move || {
-                    let decided = ask_through(&socket, &arguments);
-                    let result = json!({ "content": [{ "type": "text", "text": decided.to_string() }] });
-                    say(&out, json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-                });
-                continue;
-            }
-            "ping" => json!({}),
-            _ => {
-                say(&out, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "No such method." } }));
-                continue;
-            }
-        };
-        say(&out, json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-    }
-    Ok(())
-}
-
-/// Asks Polybius through the socket about one tool use, and answers as Claude Code expects. Long texts in the input
-/// are shortened for the asking; the input allowed is Claude Code's own, whole. A plan approved is carried out with
-/// changes to files allowed (accept edits), as Claude Code itself offers it; anything else still asks.
-fn ask_through(socket: &str, arguments: &Value) -> Value {
-    let input = arguments.get("input").cloned().unwrap_or_else(|| json!({}));
-    let tool = arguments["tool_name"].as_str().unwrap_or_default();
-    match ask_over(std::path::Path::new(socket), tool, &input) {
-        Ok(()) if tool == "ExitPlanMode" => json!({
-            "behavior": "allow",
-            "updatedInput": input,
-            "updatedPermissions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }],
-        }),
-        Ok(()) => json!({ "behavior": "allow", "updatedInput": input }),
-        Err(message) => json!({ "behavior": "deny", "message": message }),
-    }
-}
-
-/// Asks Polybius through the work's socket (in the container) whether the tool `tool` may be used with `input`, and
-/// waits for the answer: allowed, or why not. Long texts in the input are shortened for the asking; a command is shown
-/// whole or not asked about. The way both Claude Code's prompt tool (`ask_through`) and Polybius's own harness ask
-/// (see `harness::native::tools`).
-pub fn ask_over(socket: &std::path::Path, tool: &str, input: &Value) -> Result<(), String> {
-    // A command is shown whole or not asked about: what is approved is what runs, never a longer one cut on its card.
-    if let Some(command) = input["command"].as_str()
-        && command.chars().count() > MAX_TEXT
-    {
-        return Err("The command is too long to show the team whole: write it to a script file, then ask to run that.".into());
-    }
-    let request = json!({ "tool_name": tool, "input": shortened(input) });
-    let asked = (|| -> std::io::Result<Value> {
-        let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
-        writeln!(stream, "{request}")?;
-        let mut line = String::new();
-        std::io::BufReader::new(stream).read_line(&mut line)?;
-        serde_json::from_str(&line).map_err(std::io::Error::other)
-    })();
-    match asked {
-        Ok(answer) if answer["allow"] == true => Ok(()),
-        Ok(answer) => Err(answer["message"].as_str().unwrap_or("It was not allowed.").to_owned()),
-        Err(e) => Err(format!("Polybius could not ask the team ({e}), so it is not allowed.")),
-    }
-}
-
-/// A tool's input with every long text cut, to fit in a request.
-fn shortened(value: &Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(cut(text, MAX_TEXT)),
-        Value::Array(items) => Value::Array(items.iter().take(50).map(shortened).collect()),
-        Value::Object(fields) => Value::Object(fields.iter().take(50).map(|(k, v)| (k.clone(), shortened(v))).collect()),
-        other => other.clone(),
-    }
-}
-
-/// Held by the tests that wait for an answer on a card: the requests waiting are known by their card's id, server-wide,
-/// and two test workspaces number their messages alike.
+/// Held by the tests that post cards: what the agent is told of them is kept server-wide (see `late::told_in_tests`), and
+/// two test workspaces number their messages alike.
 #[cfg(test)]
 pub(crate) static CARDS_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Claude Code's arguments for what its permission mode would ask about (see `harness::claude_code`).
-    fn arguments(desk: Option<&Desk>) -> Vec<String> {
-        crate::harness::claude_code::approval_arguments(desk)
-    }
 
     /// A workspace in `data` (made anew, or opened again: `fresh`) with Ada (a head and an admin), Bo (a member) and
     /// the agent Claude, all three in #general.
@@ -1683,141 +1058,6 @@ mod tests {
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         (state, users[0].clone(), users[1].clone(), users[2].clone(), channel)
-    }
-
-    /// How many requests there are.
-    async fn requests_in(state: &AppState) -> i64 {
-        let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM agent_requests", ()).await.unwrap();
-        rows.next().await.unwrap().unwrap().get(0).unwrap()
-    }
-
-    /// What the agent was told of the request `id` decided late, if it was.
-    fn told_of(id: Id) -> Option<late::ToldInTests> {
-        late::told_in_tests().iter().find(|(_, _, said)| said.contains(&format!(" request {id} "))).cloned()
-    }
-
-    #[tokio::test]
-    async fn a_request_decided_after_its_call_stopped_waiting_takes_effect_once() {
-        let _cards = CARDS_IN_TESTS.lock().await;
-        late::told_in_tests().clear();
-        let data = std::env::temp_dir().join(format!("polybius-late-{}", std::process::id()));
-        let (state, ada, bo, claude, channel) = people(&data, true).await;
-        let place = Place { channel: channel.clone(), thread_root: None, asker: bo.clone(), agent: claude.clone() };
-        let asked = Mutex::new(Vec::new());
-        let terminals = crate::terminal::Terminals::for_tests(false);
-        let short = Duration::from_millis(100);
-        let run = json!({ "command": "cargo test", "description": "Run the tests" });
-        let deny_message = |decision: Decision| match decision {
-            Decision::Allow => panic!("allowed"),
-            Decision::Deny(message) => message,
-        };
-
-        // Nobody answers while the call waits: it is told the request stays open, and the card waits on.
-        let said = deny_message(ask_within(&state, &place, &asked, "Bash", &run, short).await);
-        assert!(said.starts_with("Nobody has answered yet. The request stays open"), "{said}");
-        let id = *asked.lock().unwrap().last().unwrap();
-        assert_eq!(recorded(&state.db, id).await.unwrap().unwrap().0, "pending");
-        // More of them than may wait at once: those no call waits for any more do not count.
-        for _ in 0..MAX_WAITING {
-            let said = deny_message(ask_within(&state, &place, &asked, "Bash", &json!({ "command": "ls" }), short).await);
-            assert!(said.contains("stays open"), "{said}");
-        }
-        // Approved later: it takes effect at once, a grant of exactly that request, and the agent is told where it asked.
-        let card = decide_with(&state, &ada, id, true, &terminals).await.unwrap().0;
-        assert_eq!((card.state.as_str(), card.decided_by.as_deref()), ("allowed", Some("Ada")));
-        let (agent, at, said) = told_of(id).expect("the agent is told");
-        assert_eq!((agent, at), (claude.id, (1, None)));
-        assert!(
-            said.starts_with(&format!("Ada approved your request {id} to run this command `cargo test`, after your call"))
-                && said.contains("It is allowed once"),
-            "{said}"
-        );
-        // Asked again there, exactly so (its keys in any order), it goes through at once, with no new card, once.
-        let cards = requests_in(&state).await;
-        let again = json!({ "description": "Run the tests", "command": "cargo test" });
-        assert!(matches!(ask_within(&state, &place, &asked, "Bash", &again, short).await, Decision::Allow));
-        assert_eq!(requests_in(&state).await, cards);
-        let said = deny_message(ask_within(&state, &place, &asked, "Bash", &again, short).await);
-        assert!(said.contains("stays open") && requests_in(&state).await == cards + 1, "{said}");
-        // Not elsewhere, nor something else.
-        let thread = Place { thread_root: Some(id), ..place.clone() };
-        let later = *asked.lock().unwrap().last().unwrap();
-        assert_eq!(decide_with(&state, &ada, later, true, &terminals).await.unwrap().0.state, "allowed");
-        assert!(matches!(ask_within(&state, &thread, &asked, "Bash", &run, short).await, Decision::Deny(_)));
-        let other = json!({ "command": "cargo test --release" });
-        assert!(matches!(ask_within(&state, &place, &asked, "Bash", &other, short).await, Decision::Deny(_)));
-        assert!(matches!(ask_within(&state, &place, &asked, "Bash", &run, short).await, Decision::Allow));
-
-        // Denied later: told so, and nothing is granted.
-        let denied = asked.lock().unwrap()[1];
-        assert_eq!(decide_with(&state, &bo, denied, false, &terminals).await.unwrap().0.state, "denied");
-        let (_, _, said) = told_of(denied).expect("the agent is told");
-        assert!(said.starts_with(&format!("Bo denied your request {denied} to run this command `ls`.")), "{said}");
-        assert!(matches!(
-            ask_within(&state, &place, &asked, "Bash", &json!({ "command": "ls" }), short).await,
-            Decision::Deny(_)
-        ));
-        // Decided while its call waits: answered there, and no notice.
-        let quick = {
-            let (state, place) = (state.clone(), place.clone());
-            tokio::spawn(async move {
-                let asked = Mutex::new(Vec::new());
-                let decided =
-                    ask_within(&state, &place, &asked, "Bash", &json!({ "command": "pwd" }), Duration::from_secs(30)).await;
-                (decided, asked.lock().unwrap()[0])
-            })
-        };
-        let waiting_id = loop {
-            let found: Vec<Id> = waiting().keys().copied().collect();
-            if let Some(id) = found.first() {
-                break *id;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        assert_eq!(decide_with(&state, &ada, waiting_id, true, &terminals).await.unwrap().0.state, "allowed");
-        let (decided, quick_id) = quick.await.unwrap();
-        assert!(matches!(decided, Decision::Allow) && quick_id == waiting_id);
-        assert!(told_of(waiting_id).is_none());
-
-        // A card still waiting when the server restarts waits on, and is decided after it.
-        let left = asked.lock().unwrap()[2];
-        drop(state);
-        let (state, ada, ..) = people(&data, false).await;
-        assert_eq!(recorded(&state.db, left).await.unwrap().unwrap().0, "pending");
-        assert_eq!(decide_with(&state, &ada, left, true, &terminals).await.unwrap().0.state, "allowed");
-        assert!(told_of(left).is_some());
-        let mut rows =
-            state.db.conn().await.query("SELECT COUNT(*) FROM agent_grants WHERE request_id = ?1", [left]).await.unwrap();
-        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
-        drop(rows);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn long_commands_are_never_asked() {
-        let long = "x".repeat(MAX_TEXT + 1);
-        let answer = ask_through("/nonexistent", &json!({ "tool_name": "Bash", "input": { "command": long } }));
-        assert_eq!(answer["behavior"], "deny");
-        assert!(answer["message"].as_str().unwrap().contains("script file"));
-    }
-
-    #[test]
-    fn requests_in_words() {
-        let (action, summary) = describe("Bash", &json!({ "command": "cargo test", "description": "Run the tests" }));
-        assert_eq!((action.as_str(), summary.as_str()), ("Run this command", "cargo test"));
-        let (action, summary) = describe("Write", &json!({ "file_path": "/w/a.txt", "content": "x" }));
-        assert_eq!((action.as_str(), summary.as_str()), ("Write this file", "/w/a.txt"));
-        let (action, summary) = describe("mcp__x__y", &json!({ "a": 1 }));
-        assert_eq!((action.as_str(), summary.as_str()), ("Use mcp__x__y", "{\"a\":1}"));
-        let long = "x".repeat(MAX_TEXT + 10);
-        assert_eq!(describe("Bash", &json!({ "command": long })).1.chars().count(), MAX_TEXT);
-        assert_eq!(fence("a ```` b"), "`````");
-        let short = shortened(&json!({ "content": "y".repeat(MAX_TEXT * 2), "n": 3 }));
-        assert_eq!(short["content"].as_str().map(|s| s.chars().count()), Some(MAX_TEXT));
-        assert_eq!(short["n"], 3);
-        assert_eq!(lowercase_first("Run this command"), "run this command");
-        assert_eq!(lowercase_first(""), "");
     }
 
     #[tokio::test]
@@ -1864,7 +1104,7 @@ mod tests {
         assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::WaitingChanged));
 
         // Decided, it waits no more, and every person is told so.
-        assert!(settle(&state.db, held, "denied", Some(&ada)).await.unwrap());
+        assert!(settle_saying(&state.db, held, "denied", Some(&ada), None).await.unwrap());
         retell(&state, held).await;
         assert!(waiting_ids(&ada).await.is_empty());
         assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::WaitingChanged));
@@ -1872,7 +1112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_admin_decides_a_proposal() {
+    async fn only_a_head_decides_a_proposal() {
         let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -1914,12 +1154,13 @@ mod tests {
         };
         let read = || std::fs::read_to_string(&file).unwrap();
 
-        // Neither a member (even the one who asked) nor the agent decides it, whatever the approvals setting.
+        // Neither a member (even the one who asked: its card is in the heads' conversations, which he does not see)
+        // nor the agent decides it.
         let id = proposed("Be kind.\n", "Be kind.\nBe brief.\n").await;
-        assert!(matches!(decide_as(&bo, id, true).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(decide_as(&bo, id, true).await, Err(ApiError::NotFound(_))));
         assert!(matches!(decide_as(&claude, id, true).await, Err(ApiError::Forbidden(_))));
         assert_eq!((state_of(id).await.as_str(), read().as_str()), ("pending", "Be kind.\n"));
-        // The admin's approval writes exactly what the card was made with, and keeps the version before.
+        // A head's approval writes exactly what the card was made with, and keeps the version before.
         let card = decide_as(&ada, id, true).await.unwrap().0;
         assert_eq!(
             (card.state.as_str(), card.decided_by.as_deref(), card.deciders.as_str()),
@@ -1983,10 +1224,222 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    #[test]
-    fn asked_or_refused() {
-        assert_eq!(arguments(None), ["--permission-prompts", "none"]);
-        assert_eq!(deciders_in_words("heads"), "the workspace's heads");
-        assert_eq!(deciders_in_words("members"), "anyone in the conversation, or a head");
+
+    /// The cards of the request `id`: each card's id, its conversation and its text, in order.
+    async fn copies(state: &AppState, id: Id) -> Vec<(Id, Id, String)> {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT m.id, m.channel_id, m.body FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                 WHERE r.request_id = ?1 ORDER BY m.id",
+                [id],
+            )
+            .await
+            .unwrap();
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            found.push((row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap()));
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_proposal_for_the_workspaces_instructions_goes_to_every_head_and_one_decides_for_all() {
+        let _cards = CARDS_IN_TESTS.lock().await;
+        let data = std::env::temp_dir().join(format!("polybius-proposal-heads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let layout = crate::layout::Layout::within(&data);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        std::fs::write(layout.instructions(), "Be kind.\n").unwrap();
+        let state = crate::open_workspace(layout).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0),
+                        ('cy', 'Cy', 'head', 0, 0);
+                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
+            )
+            .await
+            .unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let place = Place { channel: general, thread_root: None, asker: bo.clone(), agent: claude.clone() };
+        let diff = crate::instructions::diff("Be kind.\n", "Be kind.\nBe brief.\n");
+        let id = propose(&state, &place, &diff, Some("Be kind.\n"), "Be kind.\nBe brief.\n").await.unwrap();
+
+        // One card in each head's own conversation with the agent, none where the work was asked, all one request.
+        let cards = copies(&state, id).await;
+        let direct = |head: &User| {
+            let (state, head, claude) = (state.clone(), head.clone(), claude.clone());
+            async move { crate::chat::direct_of(&state.db, claude.id, head.id).await.unwrap().unwrap().id }
+        };
+        let (adas, cys) = (direct(&ada).await, direct(&cy).await);
+        assert_eq!(cards.iter().map(|(_, channel, _)| *channel).collect::<Vec<_>>(), [adas, cys]);
+        assert_eq!(cards[0].0, id);
+        assert!(cards.iter().all(|(_, _, body)| body.starts_with("May I change the workspace's AGENTS.md? (asked by Bo in #general)")));
+        assert!(cards[0].2.contains("Every head is asked, each here: whoever decides first decides for all."), "{}", cards[0].2);
+        // Each head finds it waiting for them, as its copy in their own conversation; no one else does.
+        let waiting = |who: &User| {
+            let (state, who) = (state.clone(), who.clone());
+            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| (m.id, m.channel_id)).collect::<Vec<_>>() }
+        };
+        assert_eq!(waiting(&ada).await, [(cards[0].0, adas)]);
+        assert_eq!(waiting(&cy).await, [(cards[1].0, cys)]);
+        assert!(waiting(&bo).await.is_empty() && waiting(&claude).await.is_empty());
+        // Cy decides, from the copy in their conversation: it is decided for all, every copy saying who did.
+        let card = decide_with(&state, &cy, id, true).await.unwrap().0;
+        assert_eq!((card.state.as_str(), card.decided_by.as_deref()), ("allowed", Some("Cy")));
+        assert!(copies(&state, id).await.iter().all(|(_, _, body)| body.ends_with("Approved by Cy.")));
+        assert!(waiting(&ada).await.is_empty() && waiting(&cy).await.is_empty());
+        assert_eq!(std::fs::read_to_string(state.layout.instructions()).unwrap(), "Be kind.\nBe brief.\n");
+        assert!(matches!(decide_with(&state, &ada, id, false).await, Err(ApiError::Conflict(_))));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_proposal_for_a_channels_instructions_goes_to_its_leads_and_the_heads() {
+        let _cards = CARDS_IN_TESTS.lock().await;
+        let data = std::env::temp_dir().join(format!("polybius-proposal-channel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
+        // Ada, a head, is not in #engine; Bo leads it; Cy is a member of it.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0),
+                        ('cy', 'Cy', 'member', 0, 0);
+                 INSERT INTO channels (kind, name, created_by, created_at)
+                 VALUES ('channel', 'general', 1, 0), ('channel', 'engine', 2, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role)
+                 VALUES (1, 1, 0, 'lead'), (1, 4, 0, 'member'), (1, 3, 0, 'member'),
+                        (2, 2, 0, 'lead'), (2, 4, 0, 'member'), (2, 3, 0, 'member');",
+            )
+            .await
+            .unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let engine = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
+        crate::repos::establish(&state, engine.id).await.unwrap();
+        assert_eq!(crate::folders::committed_text(&state, engine.id, "AGENTS.md").await.unwrap(), None);
+        // Asked by Cy in #general, for #engine's AGENTS.md.
+        let place = Place { channel: general, thread_root: None, asker: cy.clone(), agent: claude.clone() };
+        let proposed = |base: Option<&'static str>, content: &'static str| {
+            let (state, place, engine) = (state.clone(), place.clone(), engine.clone());
+            async move {
+                let diff = crate::instructions::diff(base.unwrap_or_default(), content);
+                propose_for_channel(&state, &place, &engine, &diff, base, content).await.unwrap()
+            }
+        };
+        let id = proposed(None, "Test with cargo.\n").await;
+
+        // Its card is in the channel, mentioning its leads.
+        let cards = copies(&state, id).await;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].1, engine.id);
+        assert!(cards[0].2.starts_with("@bo: may I change this channel's AGENTS.md?"), "{}", cards[0].2);
+        let card = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap().permission.unwrap();
+        assert_eq!((card.deciders.as_str(), card.state.as_str()), ("leads", "pending"));
+        // Waiting for its lead and the head, not for a member of it, nor the agent.
+        let waiting = |who: &User| {
+            let (state, who) = (state.clone(), who.clone());
+            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
+        };
+        assert_eq!(waiting(&bo).await, [id]);
+        assert_eq!(waiting(&ada).await, [id]);
+        assert!(waiting(&cy).await.is_empty() && waiting(&claude).await.is_empty());
+        // Neither a member (even the one who asked) nor the agent decides it.
+        assert!(matches!(decide_with(&state, &cy, id, true).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(decide_with(&state, &claude, id, true).await, Err(ApiError::Forbidden(_))));
+        // Its lead approves: it is committed on the channel's main branch, by the lead, and the channel hears it.
+        let decided = decide_with(&state, &bo, id, true).await.unwrap().0;
+        assert_eq!((decided.state.as_str(), decided.decided_by.as_deref()), ("allowed", Some("Bo")));
+        assert_eq!(
+            crate::folders::committed_text(&state, engine.id, "AGENTS.md").await.unwrap().as_deref(),
+            Some("Test with cargo.\n")
+        );
+        let repo = state.git.path_of(engine.id);
+        let log = state.git.run(&repo, &["log", "-1", "--format=%an%n%B", "HEAD"], None, 4096).await.unwrap().text();
+        assert!(log.starts_with("Bo\nUpdate AGENTS.md\n\nProposed by Claude, approved by Bo."), "{log}");
+        let said = crate::chat::message_by_id(&state.db, id + 1).await.unwrap().unwrap();
+        assert_eq!((said.channel_id, said.body.as_str()), (engine.id, "AGENTS.md updated, approved by Bo."));
+        // The agent is told where it was asked, for whom.
+        let request = format!("(request {id})");
+        let logged = crate::told::logged(&state, claude.id, None, None, 50).await;
+        let told = logged.into_iter().find(|n| n.words.contains(&request)).unwrap();
+        assert_eq!((told.place, told.asker), ((1, None), cy.id));
+        assert!(told.words.starts_with("Bo approved your proposal for #engine's AGENTS.md"), "{}", told.words);
+
+        // The head, who is not in the channel, decides one too: merged with what changed since.
+        let apart = proposed(Some("Test with cargo.\n"), "Hello.\nTest with cargo.\n").await;
+        let edited = proposed(Some("Test with cargo.\n"), "Test with cargo.\nLint with clippy.\n").await;
+        assert_eq!(decide_with(&state, &ada, edited, true).await.unwrap().0.state, "allowed");
+        let merged = decide_with(&state, &ada, apart, true).await.unwrap().0;
+        assert_eq!(merged.state, "allowed");
+        assert_eq!(
+            crate::folders::committed_text(&state, engine.id, "AGENTS.md").await.unwrap().as_deref(),
+            Some("Hello.\nTest with cargo.\nLint with clippy.\n")
+        );
+        // One that clashes with what changed since no longer applies; one denied changes nothing.
+        let clash = proposed(Some("Test with cargo.\n"), "Test with make.\n").await;
+        assert!(matches!(decide_with(&state, &bo, clash, true).await, Err(ApiError::Conflict(_))));
+        assert_eq!(recorded(&state.db, clash).await.unwrap().unwrap().0, "outdated");
+        let denied = proposed(Some("Hello.\nTest with cargo.\nLint with clippy.\n"), "Nothing.\n").await;
+        assert_eq!(decide_with(&state, &bo, denied, false).await.unwrap().0.state, "denied");
+        assert_eq!(
+            crate::folders::committed_text(&state, engine.id, "AGENTS.md").await.unwrap().as_deref(),
+            Some("Hello.\nTest with cargo.\nLint with clippy.\n")
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn cards_of_what_agents_no_longer_ask_are_retired() {
+        let _cards = CARDS_IN_TESTS.lock().await;
+        let data = std::env::temp_dir().join(format!("polybius-retired-cards-{}", std::process::id()));
+        let (state, ada, bo, claude, _) = people(&data, true).await;
+        // A command asked about under a permission mode, and a read of a terminal, both still waiting, and one decided.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES
+                     (10, 1, 3, 'may I run this command?', 0), (11, 1, 3, 'may I read a terminal?', 0),
+                     (12, 1, 3, 'may I edit this file?', 0);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at)
+                 VALUES (10, 10, 'permission', 'Bash', 'Run this command', 'ls', 'members', 'pending', 0),
+                        (11, 11, 'terminal', 'terminal', 'Read a terminal on the server', '{}', 'admin', 'pending', 0),
+                        (12, 12, 'permission', 'Edit', 'Edit this file', 'a.rs', 'members', 'allowed', 0);",
+            )
+            .await
+            .unwrap();
+        retire(&state).await;
+        for id in [10, 11] {
+            assert_eq!(recorded(&state.db, id).await.unwrap().unwrap().0, "outdated");
+            let card = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
+            assert!(card.body.ends_with("Retired: agents no longer ask for this, so nothing was done."), "{}", card.body);
+            assert!(matches!(decide_with(&state, &ada, id, true).await, Err(ApiError::Conflict(_))));
+        }
+        // What was decided stays as it was decided.
+        assert_eq!(recorded(&state.db, 12).await.unwrap().unwrap().0, "allowed");
+        assert!(crate::chat::message_by_id(&state.db, 12).await.unwrap().unwrap().body.ends_with("edit this file?"));
+        // Nobody waits for them, and nobody decides them, a member or the agent least of all.
+        assert!(waiting_for(&state, &ada).await.unwrap().is_empty());
+        assert!(matches!(decide_with(&state, &bo, 10, true).await, Err(ApiError::Conflict(_))));
+        assert!(matches!(decide_with(&state, &claude, 10, true).await, Err(ApiError::Forbidden(_))));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

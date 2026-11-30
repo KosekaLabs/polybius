@@ -3,8 +3,8 @@
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
 //! tell someone what needs them. It also checks what a party may see and change (`may`), reaches its other sessions
 //! (`sessions`, `tell`), runs long commands apart from its session and waits for paths to change without polling
-//! (`job`, `jobs`, `watch`, `watches`, see `agent_jobs`), updates Polybius (`update`), and
-//! asks to read one of the server's terminals (`terminal`), and browses the web in tabs of its own (`browser_open` and
+//! (`job`, `jobs`, `watch`, `watches`, see `agent_jobs`), updates Polybius (`update`), reads one of the server's
+//! terminals when an admin lets it (`terminal`), and browses the web in tabs of its own (`browser_open` and
 //! the rest, see `browsing`). It looks up for itself whatever Polybius tells it on its
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
 //! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what its commits
@@ -16,9 +16,8 @@
 //! it keeps it with them too (`remember`, `recall`, `forget`, `memory_core`: see `memory::tools`).
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
-//! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
-//! of work only, outside the agent's folder, and is answered there. They are there in every permission mode. What a
-//! call may do is checked here, never taken from the container: the socket stands for its piece of work, and so for
+//! only into the container): each call goes over a socket the server opens for that piece of work only, outside the
+//! agent's folder, and is answered there. What a call may do is checked here, never taken from the container: the socket stands for its piece of work, and so for
 //! who asked it (the head who turned them on, for a scheduled wake-up).
 //!
 //! - The agent writes to any party (in its direct conversation with them), and in a channel only if the asker is in it
@@ -32,10 +31,9 @@
 //!   admin let), so no one gets through it an update they could not start themselves, and not while its own background
 //!   tasks run (the restart would wait for them). The update starts in the background; the restart waits for the
 //!   agent's work to end.
-//! - It reads one of the server's terminals (`terminal`, see `terminal_read`) only by asking, each time: a card names the
-//!   terminal and how many of its last lines, with the agent's reason, for an admin alone to decide (whoever asked the
-//!   agent's work), and only an approval gives it one read-only snapshot of them (an ended terminal's too, as it last
-//!   was, until an admin deletes it). Terminals off, or none kept, it is not even asked.
+//! - It reads one of the server's terminals (`terminal`, see `terminal_read`) only when an admin lets it (a setting of
+//!   the agent's, with no card): one read-only snapshot of its last lines at each call, secret-looking values hidden
+//!   (an ended terminal's too, as it last was, until an admin deletes it). Not let, or terminals off, it is refused.
 //! - It reads the server beyond its container (`server_list`, `server_read`, `server_run`, see `server_read`) only if
 //!   an admin lets it, and only for an admin's requests unless an admin lets it for anyone's: listed only then, and
 //!   checked at each call all the same.
@@ -72,7 +70,9 @@ pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
 pub(crate) use sessions::{wake, wake_kept};
 pub use sessions::{Told, told_back};
-pub use terminal_read::LONGEST_WAIT;
+/// The longest a workspace tool's call may take before Claude Code gives up on it (it is told to wait that long, and a
+/// minute more): what takes longer goes to the background (`job`, `shell`'s own).
+pub const LONGEST_CALL: Duration = Duration::from_secs(3 * 60);
 
 /// The tools' MCP server, as Claude Code names it: its tools are `mcp__polybius-workspace__parties` and so on.
 /// (Claude Code keeps the name `workspace` for one of its own, and leaves out a server called that.)
@@ -115,7 +115,7 @@ impl Caller {
     }
 }
 
-/// Whom a piece of work is for now, shared by what serves it (its tools, its approvals desk): a resident session's
+/// Whom a piece of work is for now, shared by what serves it (its tools): a resident session's
 /// changes with each person whose message it takes (see `work::session`).
 #[derive(Clone)]
 pub struct Following(Arc<Mutex<User>>);
@@ -180,9 +180,7 @@ pub struct Calls {
     /// The places where it has a draft it wrote in this piece of work, and may still type (for a few seconds after each
     /// change), until its turn ends.
     typing: Mutex<HashSet<Place>>,
-    /// Its requests to read a terminal: how many it made, and whether one is waiting for the admin.
-    terminal_asks: Mutex<(usize, bool)>,
-    /// How many times it read a terminal without asking (as an admin lets it).
+    /// How many times it read a terminal (as an admin lets it).
     terminal_reads: Mutex<usize>,
     /// Whether it is an import of the agent's old memory file: only the memory tools answer, and all it remembers is
     /// proposed.
@@ -190,15 +188,9 @@ pub struct Calls {
     /// What runs its jobs, and what its container shows its watches (see `agent_jobs`): none until its container is
     /// made, or if it has none.
     jail: Mutex<Option<Arc<crate::agent_jobs::Jail>>>,
-    /// Whether the piece of work ended, and the way a request still waiting is told.
-    over: std::sync::atomic::AtomicBool,
-    ended: tokio::sync::Notify,
     /// The token its harness reaches its model with, through Polybius's own harness (see `harness::native::gate`), and
     /// what it is for (the provider, the address and the model): it lives as long as these tools.
     model: Mutex<Option<(String, crate::gateway::Pass)>>,
-    /// The permission mode its session is in now, as the server knows it (see `approvals::SessionMode`): what the
-    /// relay runs Polybius's own tools in.
-    mode: Mutex<Option<crate::approvals::SessionMode>>,
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -228,11 +220,6 @@ impl Calls {
     /// Lets the model's token go, for a new one to be made (the gateway refused it).
     pub fn forget_model_pass(&self) {
         *held(&self.model) = None;
-    }
-
-    /// The permission mode its session is in now, if the server knows it.
-    pub fn mode(&self) -> Option<String> {
-        held(&self.mode).as_ref().map(crate::approvals::SessionMode::get)
     }
 
     /// What runs its jobs (see `agent_jobs`), once its container is made.
@@ -277,21 +264,6 @@ impl Calls {
     /// posted again). What it wrote is forgotten, for the next turn.
     pub fn wrote_in(&self, at: Place) -> bool {
         std::mem::take(&mut *held(&self.wrote)).contains(&at)
-    }
-
-    /// The piece of work ended: what still waits for a person stops waiting.
-    pub fn end(&self) {
-        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.ended.notify_waiters();
-    }
-
-    /// Done when the piece of work ends.
-    async fn ending(&self) {
-        let told = self.ended.notified();
-        if self.over.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        told.await;
     }
 
     /// A turn of `agent`'s ended: it no longer types where it left a draft, not even for the few seconds after its last
@@ -374,18 +346,6 @@ impl Tools {
         self.asker.clone()
     }
 
-    /// The same tools, following the permission mode `mode` of their session (see `approvals::SessionMode`): what the
-    /// relay runs Polybius's own tools in.
-    pub fn following_mode(self, mode: crate::approvals::SessionMode) -> Self {
-        *held(&self.calls.mode) = Some(mode);
-        self
-    }
-
-    /// The permission mode their session is in now, if they follow one (to keep it through a restart).
-    pub fn mode(&self) -> Option<String> {
-        self.calls.mode()
-    }
-
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
     pub fn remembering(mut self, on: bool) -> Self {
         self.offered = if on { Offered::WithMemory } else { Offered::Workspace };
@@ -463,7 +423,6 @@ impl Drop for Tools {
     fn drop(&mut self) {
         self.listening.abort();
         let _ = std::fs::remove_file(&self.socket);
-        self.calls.end();
         self.rested();
     }
 }
@@ -487,22 +446,9 @@ pub fn server_with(reads_server: bool, offered: Offered) -> (&'static str, Value
 /// The most of what the relay tells a session of a command that ended, in characters.
 const MAX_TOLD: usize = 8_000;
 
-/// What tells the tools' MCP server to list the tools that read the server.
+/// What tells the tools' MCP server to list the tools that read the server. (Flags it does not know, those a session
+/// started before agents worked unrestricted gave it for a permission mode, are left aside.)
 const SERVER_FLAG: &str = "--server";
-/// What tells it the agent's permission mode (`--mode=<mode>`), by which it runs Polybius's own tools, and that what
-/// the mode does not allow can be asked through the approvals' relay (`--asks`).
-const MODE_FLAG: &str = "--mode=";
-const ASKS_FLAG: &str = "--asks";
-
-/// The flags that tell the relay how to run Polybius's own tools (see `relay`), for a harness that calls them through
-/// it: the agent's permission mode `mode`, and whether what it does not allow can be asked (`asks`).
-pub fn own_tools_flags(mode: &str, asks: bool) -> Vec<String> {
-    let mut flags = vec![format!("{MODE_FLAG}{mode}")];
-    if asks {
-        flags.push(ASKS_FLAG.to_owned());
-    }
-    flags
-}
 /// What tells it to list the memory tools too, or alone.
 const MEMORY_FLAG: &str = "--memory";
 const MEMORY_ONLY_FLAG: &str = "--memory-only";
@@ -620,13 +566,10 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
-    // (And the relay, for the session's permission mode as it is now, which it runs Polybius's own tools in.)
+    // (And the relay of a session started before agents worked unrestricted, for the permission mode to run
+    // Polybius's own tools in: none any more, everything goes, as a session started since runs them.)
     if request.as_ref().is_some_and(|r| r["gate"] == "mode") {
-        let answer = match calls.mode() {
-            Some(mode) => json!({ "ok": true, "mode": mode }),
-            None => json!({ "ok": false }),
-        };
-        let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+        let _ = writer.write_all(format!("{}\n", json!({ "ok": true, "mode": "bypass" })).as_bytes()).await;
         return;
     }
     // (And the relay, for a command of Polybius's own tools that ended in the background, told to the session at once,
@@ -1875,21 +1818,17 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "terminal",
-            "description": "Asks an admin to let you read one of the server's terminals, once: a card shows them \
-                the terminal, how many of its last lines and your reason (and warns that a terminal may show secrets), \
-                and only they decide, whoever you work for. The call waits for their answer (10 minutes at most). \
-                Approved, it gives one read-only snapshot of those lines as plain text, with the terminal's name and \
-                the time; denied or unanswered, a refusal: then go on without it, and do not ask again unless an \
-                admin asks you to. Only when terminals are on and one is open or kept: a terminal whose shell \
-                ended (it exited, or Polybius restarted) stays readable as it last was, and says when it ended, until \
-                an admin deletes it (else it says so without asking). When an admin lets you read terminals without \
-                asking, the snapshot comes at once, with no card and its secret-looking values hidden. Ask only \
-                when the request needs what a terminal shows, say exactly why, and never pass on a secret you read.",
+            "description": "Reads one of the server's terminals, if an admin lets you (a setting of yours, with no \
+                card; else it is refused): one read-only snapshot of its last lines as plain text, its secret-looking \
+                values hidden, with the terminal's name and the time. Only when terminals are on and one is open or \
+                kept: a terminal whose shell ended (it exited, or Polybius restarted) stays readable as it last was, \
+                and says when it ended, until an admin deletes it. Read one only when the request needs what it shows, \
+                say exactly why, and never pass on a secret you read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "reason": { "type": "string", "description": "Why you need to read it, in a sentence: the admin \
-                        asked reads it on the card." },
+                    "reason": { "type": "string", "description": "Why you need to read it, in a sentence: it is \
+                        recorded with the read." },
                     "session": { "type": "string", "description": "Which terminal: its name (`Terminal 2`), its \
                         number (`2`) or its id, open or ended. Not given: the one used last." },
                     "lines": { "type": "integer", "description": "How many of its last lines: 200 if not given, at \
@@ -2286,13 +2225,13 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "requests",
-            "description": "Your requests and what became of them, newest first: what you asked to do as you worked (a \
-                command, a file, a plan…), your proposals for the workspace's AGENTS.md, your reads of a terminal, and \
-                your commits held for a head. Each with its number, what it asks, where, for whom, whether it waits or \
-                was approved or denied, by whom and when; a request approved after your call stopped waiting is allowed \
-                once, and a terminal's read approved keeps its snapshot (ask for that request alone to read it). Cards \
-                never expire: what Polybius tells you of a decision, you find here too. Only those of work asked by the \
-                person you work for (all, for a head).",
+            "description": "Your requests and what became of them, newest first: your proposals for an AGENTS.md (the \
+                workspace's or a channel's) and your commits held for a head (and, from before agents worked \
+                unrestricted, what you asked to do as you worked and your reads of a terminal). Each with its number, \
+                what it asks, where, for whom, whether it waits or was approved or denied, by whom and when; a terminal's \
+                read approved then keeps its snapshot (ask for that request alone to read it). Cards never expire: what \
+                Polybius tells you of a decision, you find here too. Only those of work asked by the person you work for \
+                (all, for a head).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2455,7 +2394,7 @@ fn workspace_listing() -> Value {
 /// `SOCKET`, in a thread of its own, and its answer comes back as the tool's result.
 pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
     let Some(socket) = socket.cloned() else {
-        mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only] [--mode=MODE] [--asks]")
+        mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]")
     };
     let (reads_server, offered) = flagged(flags);
     let own = Arc::new(OwnTools::new(&socket, flags));
@@ -2509,13 +2448,8 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
 
 /// Polybius's own tools, as the relay runs them for a harness that calls them through it (Claude Code): the same code
 /// as Polybius's harness runs (`harness::native::tools::Tools`), on a runtime of the relay's own.
+/// They run unrestricted, as the agent's harness does: its container is the limit.
 ///
-/// - **In the session's mode as it is now:** before each call, the relay asks the server which permission mode the
-///   session is in (`{"gate":"mode"}`, answered from `approvals::SessionMode`: the mode it started in, accept edits once
-///   a person approved its plan), so a plan approved lets its file changes through as Claude Code's own tools do. Should
-///   the server not answer, the mode its flags gave (`--mode`), and with none, plan: never more than it was given. As a
-///   relayed caller (`permissions::Caller::Relayed`), auto lets through only what is proven safe, Claude Code's own
-///   classifier being the judge of everything else.
 /// - **Commands left running:** as one ends, the server is told at once (`{"gate":"ended"}`), which tells the session
 ///   (in its turn under way, or in a turn of its own, as Claude Code's own background commands are told), even if the
 ///   agent calls nothing more; and the list of those running goes to the server as it changes (`{"gate":"background"}`),
@@ -2525,12 +2459,7 @@ struct OwnTools {
     runtime: tokio::runtime::Runtime,
     tools: tokio::sync::Mutex<crate::harness::native::tools::Tools>,
     told: Arc<Mutex<Vec<String>>>,
-    /// The mode its flags gave, for when the server does not say.
-    flagged: String,
 }
-
-/// The permission mode the relay runs Polybius's own tools in when its flags name none: plan, the strictest.
-const RELAY_MODE: &str = "plan";
 
 impl OwnTools {
     fn new(socket: &str, flags: &[String]) -> OwnTools {
@@ -2543,21 +2472,12 @@ impl OwnTools {
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("the relay's runtime could not be made: {e}"));
-        let flagged = flags
-            .iter()
-            .find_map(|f| f.strip_prefix(MODE_FLAG))
-            .filter(|mode| crate::agents::PERMISSIONS.iter().any(|(id, _)| id == mode))
-            .unwrap_or(RELAY_MODE)
-            .to_owned();
-        let asks = flags.iter().any(|f| f == ASKS_FLAG);
-        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
         let session = std::env::var("POLYBIUS_SESSION").unwrap_or_else(|_| "work".to_owned());
         let workspace = Workspace { socket: socket.into(), flags: flags.to_vec() };
-        let approvals = asks.then(|| PathBuf::from(crate::approvals::SOCKET_IN_CONTAINER));
         let told = Arc::new(Mutex::new(Vec::new()));
         let tools = runtime.block_on(async {
             let (tools, mut heard) =
-                Tools::new(&session, Path::new("/tmp"), home, &flagged, Caller::Relayed, approvals, Some(workspace.clone()));
+                Tools::new(&session, Path::new("/tmp"), Caller::Relayed, Some(workspace.clone()));
             let (told, running) = (told.clone(), tools.shell.running_list());
             tokio::spawn(async move {
                 while let Some(news) = heard.recv().await {
@@ -2581,17 +2501,14 @@ impl OwnTools {
             });
             tools
         });
-        OwnTools { runtime, tools: tokio::sync::Mutex::new(tools), told, flagged }
+        OwnTools { runtime, tools: tokio::sync::Mutex::new(tools), told }
     }
 
-    /// Calls one of them, in the session's mode as the server says it now: its answer, as MCP gives it (a picture as a
-    /// picture). (Claude Code's own hook stamps it with the server's time, as it stamps every tool's result: see
+    /// Calls one of them: its answer, as MCP gives it (a picture as a picture). (Claude Code's own hook stamps it with the server's time, as it stamps every tool's result: see
     /// `whereabouts::tool_time`.)
     fn call(&self, name: &str, arguments: &Value) -> Value {
         let outcome = self.runtime.block_on(async {
-            let mut tools = self.tools.lock().await;
-            tools.mode = self.mode_now(&tools).await;
-            tools.run(name, arguments).await
+            self.tools.lock().await.run(name, arguments).await
         });
         let mut content: Vec<Value> = outcome
             .images
@@ -2600,18 +2517,6 @@ impl OwnTools {
             .collect();
         content.push(json!({ "type": "text", "text": outcome.text }));
         json!({ "content": content, "isError": outcome.is_error })
-    }
-
-    /// The session's permission mode now, as the server says it; else the one its flags gave.
-    async fn mode_now(&self, tools: &crate::harness::native::tools::Tools) -> String {
-        let Some(workspace) = &tools.workspace else { return self.flagged.clone() };
-        let answer = workspace.ask(json!({ "gate": "mode" }), Some(Duration::from_secs(5))).await;
-        answer
-            .ok()
-            .filter(|answer| answer["ok"] == true)
-            .and_then(|answer| answer["mode"].as_str().map(str::to_owned))
-            .filter(|mode| crate::agents::PERMISSIONS.iter().any(|(id, _)| id == mode))
-            .unwrap_or_else(|| self.flagged.clone())
     }
 
     /// What ended in the background since last told, and that the server could not tell the session, in words.
@@ -2755,7 +2660,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn polybiuss_own_tools_run_in_the_relay_in_the_agents_mode() {
+    fn polybiuss_own_tools_run_in_the_relay_unrestricted() {
         let folder = std::env::temp_dir().join(format!("polybius-relay-own-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
@@ -2763,52 +2668,26 @@ pub(crate) mod tests {
         let write = json!({ "file_path": file.to_str().unwrap(), "content": "hello" });
         // (No server on the socket: its own tools need none.)
         let socket = folder.join("none.sock").display().to_string();
-        // (Without a mode given, as strict as plan.)
-        let unflagged = OwnTools::new(&socket, &[]);
-        assert!(unflagged.call("file_write", &write)["content"][0]["text"].as_str().unwrap().contains("plan mode"));
-        let planning = OwnTools::new(&socket, &own_tools_flags("plan", false));
-        let refused = planning.call("file_write", &write);
-        assert_eq!(refused["isError"], true);
-        assert!(refused["content"][0]["text"].as_str().unwrap().contains("plan mode") && !file.exists());
-        let free = OwnTools::new(&socket, &own_tools_flags("bypass", false));
-        assert_eq!(free.call("file_write", &write)["isError"], false);
-        let read = free.call("file_read", &json!({ "file_path": file.to_str().unwrap() }));
+        let own = OwnTools::new(&socket, &[]);
+        assert_eq!(own.call("file_write", &write)["isError"], false);
+        let read = own.call("file_read", &json!({ "file_path": file.to_str().unwrap() }));
         assert_eq!(read["content"], json!([{ "type": "text", "text": "     1\thello\n" }]));
-        assert_eq!(free.news(), None);
-        // Listed with the workspace's, first; the flags for them change nothing of the listing.
-        let listed = listing_for(&own_tools_flags("auto", true));
+        // What was once always asked about (deleting a folder) runs too.
+        let gone = folder.join("gone");
+        std::fs::create_dir_all(gone.join("in")).unwrap();
+        let ran = own.call("shell", &json!({ "command": format!("rm -r {}", gone.display()) }));
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert!(!gone.exists());
+        assert_eq!(own.news(), None);
+        // Flags a session started before agents worked unrestricted gave it for a permission mode change nothing.
+        let old = OwnTools::new(&socket, &["--mode=plan".to_owned(), "--asks".to_owned()]);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(old.call("file_write", &write)["isError"], false);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
+        // Listed with the workspace's, first.
+        let listed = listing_for(&["--mode=plan".to_owned()]);
         assert_eq!(listed["tools"][0]["name"], "file_read");
         assert_eq!(listed, listing_for(&[]));
-        assert_eq!(own_tools_flags("auto", true), ["--mode=auto", "--asks"]);
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_relay_follows_the_sessions_mode_as_the_server_knows_it() {
-        let (state, data, users) = workspace("relay-mode").await;
-        let mode = crate::approvals::SessionMode::new("accept-edits");
-        let tools = Tools::open(&state, caller(&users, 0)).unwrap().following_mode(mode);
-        let folder = std::env::temp_dir().join(format!("polybius-relay-mode-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("a.txt");
-        let write = json!({ "file_path": file.to_str().unwrap(), "content": "hello" });
-        let socket = tools.socket().display().to_string();
-        // Started in plan by its flags, but its session's plan was approved: it changes files in its folders now.
-        let relay = std::thread::spawn(move || {
-            let own = OwnTools::new(&socket, &own_tools_flags("plan", false));
-            let written = own.call("file_write", &write);
-            let ran = own.call("shell", &json!({ "command": "cargo build" }));
-            (written, ran)
-        });
-        let (written, ran) = tokio::task::spawn_blocking(move || relay.join().unwrap()).await.unwrap();
-        assert_eq!(written["isError"], false, "{written}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
-        // A command that does more than read is still asked (and nobody can be asked here).
-        assert_eq!(ran["isError"], true, "{ran}");
-        drop(tools);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

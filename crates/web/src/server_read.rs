@@ -90,7 +90,7 @@ impl ServerRead {
         self.switch(|s| s.on, |s, on| s.on = on, |name| trf("{name} may read the server", &[("name", &name)]))
     }
 
-    /// The "Read terminals without asking" switch.
+    /// The "Read terminals" switch.
     pub fn terminals_switch(self) -> View {
         self.switch(
             |s| s.terminals,

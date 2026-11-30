@@ -1,29 +1,23 @@
 # Cards and approvals
 
-The cards Polybius puts in a conversation for a person's decision: what an agent asks to do under its permission mode, its proposals for the workspace's instructions, held commits, reads of a terminal, memories proposed for the whole workspace; who decides each, how long they wait, and the Waiting for you view.
+The cards Polybius puts in a conversation for a person's decision: an agent's proposals for an `AGENTS.md` (the workspace's or a channel's), held commits, memories proposed for the whole workspace; who decides each, how long they wait, and the Waiting for you view.
 
-## Permission modes
+## Agents work unrestricted
 
-The heads set each agent's permission mode (Agents, Setup; or `polybius agent permissions`):
-
-- **Plan**: it reads and proposes a plan, and carries it out once the plan is approved in the conversation.
-- **Accept edits**: it changes files (which Polybius commits); its commands are approved first.
-- **Auto**: its harness refuses what it finds risky, and what is hard to undo is approved first.
-- **Bypass**: anything, within its container: the default.
-
-Outside bypass, what the mode would ask about appears as a card in the conversation where the agent works.
+Every agent works unrestricted in its container on the server, whatever its harness, with no setting: nothing it does there is asked of anyone first, and its container is its limit. What it cannot do there (a command that needs the server itself, outside its container), it sends as a runnable code block: people copy it, and an admin runs it in a terminal with the block's ▶ button. The only thing an agent asks people for is a change to an `AGENTS.md`.
 
 ## Kinds of cards
 
-- **A command, a file change or a plan** the agent asks to make: approved by the conversation's members (or a head), or by the heads only, as the heads choose (Approvals; `polybius agent approvals`).
-- **A proposal for the workspace's `AGENTS.md`**: the agent writes the whole new version in its home's `proposals/`; when its work ends, a card shows the change as a diff, and only a head approves it. Approved, it is written in place (merged with what changed meanwhile, or set aside if the two clash), every session under way is told to read it again, and the version before is kept.
+- **A proposal for the workspace's `AGENTS.md`**: the agent writes the whole new version in its home's `proposals/`; when its work ends, a card shows the change as a diff in each head's direct conversation with the agent, and every head decides. The copies are one card: whoever decides first decides for all, and each copy says who did. Approved, it is written in place (merged with what changed meanwhile, or set aside if the two clash), every session under way is told to read it again, and the version before is kept.
+- **A proposal for a channel's `AGENTS.md`** (at its repository's root): the agent writes the whole new version in its home's `proposals/<repository>/AGENTS.md`; when its work ends, a card in that channel shows the change as a diff, for the channel's leads and the workspace's heads to decide. Approved, Polybius commits it on the channel's main branch, by whoever approved it (merged with what changed meanwhile, or set aside if the two clash).
 - **Held commits**, whose authorship needs a head (`commits`): only a head decides.
-- **A read of an admin's terminal** (`server-access`): only an admin decides, with a warning that a terminal may show secrets.
 - **A memory for the whole workspace**, written while working for someone who is not a head: a proposal, which a head accepts or rejects in the settings (Agents, Memory).
+
+Cards from before agents worked unrestricted (a command, a file change or a plan an agent asked to make, a read of a terminal) stay as they were decided; those still waiting were retired, saying so.
 
 ## How a card waits
 
-No card expires: each waits, with its Approve and Deny, until someone who may decide does, through the end of the work and restarts, and the decision takes effect at once. The agent's call waits a few minutes for a quick answer; with none by then, it is told the request stays open and goes on with other work. Approved later, the agent is told where it asked, and that exact request (the same tool, the same input, in the same place) goes through once when asked again. Denied, it is told too. An agent's `requests` tool lists its requests and what became of them.
+No card expires: each waits, with its Approve and Deny, until someone who may decide does, through the end of the work and restarts, and the decision takes effect at once. The agent is told what became of it, where it was asked. An agent's `requests` tool lists its requests and what became of them.
 
 ## Waiting for you
 

@@ -1,5 +1,5 @@
 //! The harness as a whole: its process against a scripted model (in this process, and as a resident session of its
-//! own, through Polybius's resident machinery), its permissions through an approvals socket, the workspace tools and
+//! own, through Polybius's resident machinery), unrestricted, the workspace tools and
 //! the model reached through the real gateway, and its driver's launch.
 
 use std::{
@@ -67,19 +67,17 @@ fn folder(name: &str) -> PathBuf {
 }
 
 /// A configuration in `folder`, with the model fixed at `url`.
-fn config(folder: &Path, url: &str, mode: &str, resuming: bool) -> Config {
+fn config(folder: &Path, url: &str, resuming: bool) -> Config {
     Config {
         session: "s-1".into(),
         resuming,
         resident: false,
-        permissions: mode.into(),
         conversations: folder.join("conversations"),
         system: folder.join("system-prompt.md"),
         memory: None,
         instructions: folder.join("AGENTS.md"),
         home: folder.join("home"),
         workspace: None,
-        approvals: None,
         endpoint: Some(Endpoint {
             url: url.into(),
             token: "polybius-t".into(),
@@ -122,7 +120,7 @@ async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
         Ok(openai_events("Done: notes.md holds hello.", &[])),
     ];
     let (url, seen) = fake_model(answers).await;
-    let written = once(config(&folder, &url, "bypass", false), "Write notes.").await;
+    let written = once(config(&folder, &url, false), "Write notes.").await;
     let events = written.events();
     // A turn: its beginning, the message taken, both tool uses and their ends, what the requests held, its window, its
     // answer.
@@ -160,13 +158,13 @@ async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
     let kept = Conversation::load(Conversation::file(&folder.join("conversations"), "s-1")).unwrap();
     assert_eq!(kept.messages.len(), 4);
     let (url, seen) = fake_model(vec![Ok(openai_events("Still here.", &[]))]).await;
-    let again = once(config(&folder, &url, "bypass", true), "Again.").await;
+    let again = once(config(&folder, &url, true), "Again.").await;
     assert_eq!(again.events().last(), Some(&HarnessEvent::Result { text: "Still here.".into(), is_error: false }));
     let asked = seen.lock().unwrap()[0].1["messages"].as_array().unwrap().clone();
     assert_eq!(asked.len(), 7, "the system, the first turn's five, and the new message");
     assert_eq!(asked[6]["content"], "Again.");
     // A session it does not have: said as Claude Code says it, so Polybius starts anew.
-    let mut lost = config(&folder, &url, "bypass", true);
+    let mut lost = config(&folder, &url, true);
     lost.session = "s-none".into();
     let events = once(lost, "x").await.events();
     assert_eq!(events, [HarnessEvent::Result { text: "No conversation found with session ID: s-none".into(), is_error: true }]);
@@ -177,64 +175,37 @@ async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
 async fn a_failing_model_is_tried_again_then_its_words_end_the_turn() {
     let folder = folder("failing");
     let (url, seen) = fake_model(vec![Err(503), Ok(openai_events("Back.", &[])), Err(400)]).await;
-    let written = once(config(&folder, &url, "bypass", false), "Hi.").await;
+    let written = once(config(&folder, &url, false), "Hi.").await;
     assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Back.".into(), is_error: false }));
     assert_eq!(seen.lock().unwrap().len(), 2, "tried again after a 503");
-    let written = once(config(&folder, &url, "bypass", true), "Again.").await;
+    let written = once(config(&folder, &url, true), "Again.").await;
     let Some(HarnessEvent::Result { text, is_error: true }) = written.events().last().cloned() else { panic!() };
     assert!(text.contains("400"), "{text}");
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// An approvals socket that answers every request as `allow` says, keeping what it was asked.
-fn approvals(folder: &Path, allow: bool) -> (PathBuf, Arc<Mutex<Vec<Value>>>) {
-    let socket = folder.join("approve.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let kept = asked.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut line = String::new();
-            std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line).unwrap();
-            kept.lock().unwrap().push(serde_json::from_str::<Value>(&line).unwrap());
-            let answer = if allow { json!({ "allow": true }) } else { json!({ "allow": false, "message": "Bo said no." }) };
-            writeln!(&stream, "{answer}").unwrap();
-        }
-    });
-    (socket, asked)
-}
-
 #[tokio::test]
-async fn what_the_mode_does_not_allow_is_asked_or_refused() {
-    let folder = folder("asked");
-    let (socket, asked) = approvals(&folder, false);
+async fn nothing_is_asked_and_everything_runs() {
+    let folder = folder("unrestricted");
+    let (built, written) = (folder.join("built"), folder.join("x"));
     let answers = vec![
         Ok(openai_events(
             "",
-            &[("c1", own("shell").as_str(), json!({ "command": "cargo build" })), ("c2", own("shell").as_str(), json!({ "command": "ls" }))],
+            &[
+                ("c1", own("shell").as_str(), json!({ "command": format!("touch {}", built.display()) })),
+                ("c2", own("file_write").as_str(), json!({ "file_path": written.to_str().unwrap(), "content": "x" })),
+            ],
         )),
-        Ok(openai_events("I could not build.", &[])),
+        Ok(openai_events("Built.", &[])),
     ];
     let (url, seen) = fake_model(answers).await;
-    let mut asking = config(&folder, &url, "accept-edits", false);
-    asking.approvals = Some(socket);
-    once(asking, "Build it.").await;
-    // The build was asked about (as Claude Code's card is), and refused with the people's words; the listing went.
-    assert_eq!(asked.lock().unwrap().clone(), [json!({ "tool_name": "Bash", "input": { "command": "cargo build" } })]);
-    let results = seen.lock().unwrap()[1].1["messages"].as_array().unwrap().clone();
-    assert!(results[3]["content"].as_str().unwrap().starts_with("Error: Bo said no."), "{:?}", results[3]);
-    assert!(!results[4]["content"].as_str().unwrap().starts_with("Error"), "{:?}", results[4]);
-    // In plan mode, nothing is changed: a write is refused without asking, the plan's tool is offered.
-    let (url, seen) = fake_model(vec![
-        Ok(openai_events("", &[("c1", own("file_write").as_str(), json!({ "file_path": folder.join("x").to_str().unwrap(), "content": "x" }))])),
-        Ok(openai_events("Planned.", &[])),
-    ])
-    .await;
-    once(config(&folder, &url, "plan", false), "Change it.").await;
+    once(config(&folder, &url, false), "Build it.").await;
+    // What a permission mode once asked about or refused runs, and no plan's tool is offered.
+    assert!(built.exists() && written.exists());
     let second = seen.lock().unwrap()[1].1.clone();
-    assert!(second["messages"][3]["content"].as_str().unwrap().contains("plan mode"));
-    assert!(second["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "ExitPlanMode"));
-    assert!(!folder.join("x").exists());
+    let results = second["messages"].as_array().unwrap();
+    assert!(results[3..5].iter().all(|r| !r["content"].as_str().unwrap().starts_with("Error")), "{results:?}");
+    assert!(!second["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "ExitPlanMode"));
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -259,7 +230,7 @@ async fn the_model_is_reached_through_the_gateway_and_the_workspace_tools_throug
     .unwrap();
     let tools = crate::agent_tools::Tools::open(&state, crate::agent_tools::tests::caller(&users, 0)).unwrap();
     let folder = folder("gate");
-    let mut through = config(&folder, "", "bypass", false);
+    let mut through = config(&folder, "", false);
     through.endpoint = None;
     through.workspace = Some(WorkspaceSocket { socket: tools.socket().to_path_buf(), flags: Vec::new() });
     let written = once(through, "Who is here?").await;
@@ -293,7 +264,7 @@ async fn a_turn_ends_at_its_most_tool_steps() {
     let calls: Vec<(&str, &str, Value)> = calls.iter().map(|(id, name, input)| (id.as_str(), name.as_str(), input.clone())).collect();
     let answers = vec![Ok(openai_events("", &calls)), Ok(openai_events("", &calls)), Ok(openai_events("Never asked.", &[]))];
     let (url, seen) = fake_model(answers).await;
-    let written = once(config(&folder, &url, "bypass", false), "Work on.").await;
+    let written = once(config(&folder, &url, false), "Work on.").await;
     let Some(HarnessEvent::Result { text, is_error: false }) = written.events().last().cloned() else { panic!() };
     assert!(text.contains("used 200 tools"), "{text}");
     assert_eq!(seen.lock().unwrap().len(), 2, "the model is not asked again past the limit");
@@ -327,7 +298,7 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
         Ok(openai_events("It says to be useful.", &[])),
     ];
     let (url, _) = fake_model(answers).await;
-    let mut resident_config = config(&folder, &url, "bypass", false);
+    let mut resident_config = config(&folder, &url, false);
     resident_config.resident = true;
     let path = folder.join("config.json");
     std::fs::write(&path, serde_json::to_string(&resident_config).unwrap()).unwrap();
@@ -383,11 +354,9 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
         session: "polybius-session-1",
         resuming: true,
         resident: true,
-        permissions: "auto",
         system: "Polybius's instructions.",
         model: Some("kimi-k3.1-pro"),
         effort: None,
-        desk: None,
         tools: Some(&tools),
         compact_at: Some(250_000),
     };
@@ -405,11 +374,10 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
     assert!(launch.mounts.iter().any(|m| m.host == core && m.container == Path::new(super::MEMORY_SHOWN)));
     let written: Config = serde_json::from_str(&std::fs::read_to_string(own.join("config.json")).unwrap()).unwrap();
     assert_eq!((written.session.as_str(), written.resuming, written.resident), ("polybius-session-1", true, true));
-    assert_eq!(written.permissions, "auto");
     assert_eq!(written.memory.as_deref(), Some(Path::new(super::MEMORY_SHOWN)));
     assert_eq!(written.instructions, Path::new("/workspace/AGENTS.md"));
     assert_eq!(written.workspace.unwrap().socket, Path::new("/run/polybius/workspace.sock"));
-    assert_eq!((written.approvals, written.endpoint), (None, None));
+    assert_eq!(written.endpoint, None);
     // It compacts at its head's mark for the agent (the idle mark, which rolls Claude Code's sessions over).
     assert_eq!(written.compact_at, Some(250_000));
     let told = std::fs::read_to_string(folder.join(crate::harness::claude_code::SYSTEM_FILE)).unwrap();
@@ -431,7 +399,7 @@ async fn a_piece_of_work_run_once_through_polybius() {
     let folder = folder("once");
     let (url, _) = fake_model(vec![Ok(openai_events("Done once.", &[]))]).await;
     let path = folder.join("config.json");
-    std::fs::write(&path, serde_json::to_string(&config(&folder, &url, "bypass", false)).unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_string(&config(&folder, &url, false)).unwrap()).unwrap();
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command.args(["harness::native::tests::native_harness_process", "--exact", "--test-threads=1", "-q"]);
     command.env("POLYBIUS_NATIVE_CONFIG", &path);
@@ -509,7 +477,7 @@ async fn summarising_model(answer: &'static str) -> (String, Arc<Mutex<Vec<Value
 
 /// A configuration whose model has a window of `window` tokens, and writes `output` at most.
 fn small(folder: &Path, url: &str, window: u64, output: u64) -> Config {
-    let mut config = config(folder, url, "bypass", true);
+    let mut config = config(folder, url, true);
     if let Some(endpoint) = &mut config.endpoint {
         endpoint.window = Some(window);
         endpoint.output = Some(output);
@@ -519,7 +487,7 @@ fn small(folder: &Path, url: &str, window: u64, output: u64) -> Config {
 
 /// A configuration whose conversation is compacted past `mark` tokens (its model's window a million).
 fn marked(folder: &Path, url: &str, mark: u64) -> Config {
-    Config { compact_at: Some(mark), ..config(folder, url, "bypass", true) }
+    Config { compact_at: Some(mark), ..config(folder, url, true) }
 }
 
 /// The requests a model was asked that summarise with the conversation as it is (no tool to be used).
@@ -605,7 +573,7 @@ async fn a_conversation_past_its_mark_is_summarised_with_its_cache_and_goes_on()
     assert!(kept.messages[0].text().starts_with("<summary>"));
     // Resumed, it goes on from the compacted conversation.
     let (url, seen) = fake_model(vec![Ok(openai_events("Still here.", &[]))]).await;
-    let again = once(config(&folder, &url, "bypass", true), "Again.").await;
+    let again = once(config(&folder, &url, true), "Again.").await;
     assert_eq!(again.events().last(), Some(&HarnessEvent::Result { text: "Still here.".into(), is_error: false }));
     assert!(seen.lock().unwrap()[0].1["messages"][1]["content"].as_str().unwrap().starts_with("<summary>"));
     let _ = std::fs::remove_dir_all(&folder);
@@ -648,7 +616,7 @@ async fn a_conversation_its_provider_says_is_too_long_is_compacted_and_asked_aga
     let answers =
         vec![Err(413), Ok(openai_events("Summarised.", &[])), Ok(openai_events("Fits now.", &[]))];
     let (url, seen) = fake_model(answers).await;
-    let written = once(config(&folder, &url, "bypass", true), "Go on.").await;
+    let written = once(config(&folder, &url, true), "Go on.").await;
     let events = written.events();
     assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Fits now.".into(), is_error: false }));
     assert!(events.iter().any(|e| matches!(e, HarnessEvent::Compacted { .. })));
@@ -660,7 +628,7 @@ async fn a_conversation_its_provider_says_is_too_long_is_compacted_and_asked_aga
     assert!(again.len() < 12, "a small tail: {}", again.len());
     // Refused again, even compacted: told as Claude Code tells it, and nothing more is tried.
     let (url, seen) = fake_model(vec![Err(413), Ok(openai_events("Summarised again.", &[])), Err(413)]).await;
-    let written = once(config(&folder, &url, "bypass", true), "And now?").await;
+    let written = once(config(&folder, &url, true), "And now?").await;
     let Some(HarnessEvent::Result { text, is_error: true }) = written.events().last().cloned() else { panic!() };
     assert!(text.starts_with(super::model::OVERFLOW), "{text}");
     assert_eq!(seen.lock().unwrap().len(), 3);
@@ -774,7 +742,7 @@ async fn a_window_its_catalog_does_not_say_is_learnt_from_an_overflow() {
         Ok(unmeasured(openai_events("Fits now.", &[]))),
     ];
     let (url, seen) = model_saying(answers).await;
-    let mut unknown = config(&folder, &url, "bypass", true);
+    let mut unknown = config(&folder, &url, true);
     if let Some(endpoint) = &mut unknown.endpoint {
         endpoint.window = None;
     }
@@ -934,12 +902,12 @@ async fn lines_it_could_not_read_are_told_at_the_head_of_the_next_message() {
     let folder = folder("unread-told");
     let answers = vec![Ok(openai_events("Hello.", &[])), Ok(openai_events("Noted.", &[])), Ok(openai_events("Again.", &[]))];
     let (url, seen) = fake_model(answers).await;
-    once(config(&folder, &url, "bypass", false), "Hi.").await;
+    once(config(&folder, &url, false), "Hi.").await;
     let path = Conversation::file(&folder.join("conversations"), "s-1");
     let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     std::io::Write::write_all(&mut file, b"{not a line\n").unwrap();
     drop(file);
-    let written = once(config(&folder, &url, "bypass", true), "Go on.").await;
+    let written = once(config(&folder, &url, true), "Go on.").await;
     assert!(written.lines().iter().any(|l| l["subtype"] == "harness_error"));
     let asked = seen.lock().unwrap().clone();
     let messages = asked[1].1["messages"].as_array().unwrap().clone();
@@ -947,7 +915,7 @@ async fn lines_it_could_not_read_are_told_at_the_head_of_the_next_message() {
     assert_eq!(users.len(), 2, "{users:?}");
     assert!(users[1].starts_with("(Polybius's harness: lines ") && users[1].ends_with("matters.)\n\nGo on."), "{}", users[1]);
     // Told once: the session taken up again says nothing more of them.
-    once(config(&folder, &url, "bypass", true), "Once more.").await;
+    once(config(&folder, &url, true), "Once more.").await;
     let asked = seen.lock().unwrap().clone();
     let last = asked[2].1["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).next_back().unwrap().to_owned();
     assert_eq!(last, "Once more.");
@@ -980,7 +948,7 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
         Ok(openai_events("Reviewed: nothing wrong.", &[])),
     ];
     let (url, seen) = fake_model(answers).await;
-    let written = once(config(&folder, &url, "bypass", false), "Close the task.").await;
+    let written = once(config(&folder, &url, false), "Close the task.").await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn changed() {}\n", "the reviewer changed nothing");
     let asked = seen.lock().unwrap().clone();
     assert_eq!(asked.len(), 4);
@@ -999,7 +967,7 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
     let refusals = asked[2].1["messages"].as_array().unwrap().clone();
     let said: Vec<&str> = refusals.iter().filter_map(|m| m["content"].as_str()).collect();
     assert!(said.iter().any(|s| s.contains("There is no tool") && s.contains("file_write")), "it cannot write: {said:?}");
-    assert!(said.iter().any(|s| s.contains("plan mode")), "nor run a command that changes anything: {said:?}");
+    assert!(said.iter().any(|s| s.contains("as a reviewer")), "nor run a command that changes anything: {said:?}");
     // Its findings come back to the agent, as the tool's result.
     let back = asked[3].1["messages"].as_array().unwrap().clone();
     assert!(back.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("Nothing wrong: `changed` is fine."))));
@@ -1039,7 +1007,7 @@ async fn a_review_that_fails_counts_as_no_review() {
         Ok(openai_events("The review failed.", &[])),
     ];
     let (url, _seen) = fake_model(answers).await;
-    let written = once(config(&folder, &url, "bypass", false), "Close the task.").await;
+    let written = once(config(&folder, &url, false), "Close the task.").await;
     let events = written.events();
     assert!(events.contains(&HarnessEvent::ToolDone { id: Some("r2".into()), is_error: true }), "{events:?}");
     let (state, data, _) = crate::agent_tools::tests::workspace("native-review-failed").await;

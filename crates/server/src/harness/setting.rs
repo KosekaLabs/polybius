@@ -1,7 +1,7 @@
 //! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through (Claude Code, with a
 //! subscription, signed in with its own Claude account; or Polybius's own, with a model of an API through the agent's
-//! own provider, see `native` and `providers::own`), the model and what is known of it, the effort, and what it may do
-//! on its own (its permission mode). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as JSON);
+//! own provider, see `native` and `providers::own`), the model and what is known of it, and the effort (no permission
+//! mode: every agent works unrestricted in its container; one kept from before is left aside). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as JSON);
 //! until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
 //! reads as the default.
 
@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::Kind;
 
 /// An agent's harness and how it runs, as kept. Each field empty or missing means the default: Claude Code, the model
-/// and effort the server's configuration names (else the harness's own), and the default permission mode
-/// (`agents::DEFAULT_PERMISSIONS`).
+/// and effort the server's configuration names (else the harness's own).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -21,8 +20,6 @@ pub struct Choice {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permissions: Option<String>,
     /// What is known of the model, through Polybius's harness (as its provider listed it when it was chosen).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<ModelFacts>,
@@ -71,19 +68,18 @@ impl Choice {
     }
 
     /// Itself, each field trimmed and empty ones left out (the default). One kept for a harness Polybius no longer has
-    /// (OpenCode) is the default but for its permission mode (and the provider it named before, until settled): its
-    /// model and effort were that harness's.
+    /// (OpenCode) is the default but for the provider it named before (until settled): its model and effort were that
+    /// harness's.
     fn tidy(self) -> Self {
         let tidy = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let provider_before = tidy(self.provider_before);
         if tidy(self.harness.clone()).is_some_and(|h| Kind::of(&h).is_none()) {
-            return Choice { permissions: tidy(self.permissions), provider_before, ..Choice::default() };
+            return Choice { provider_before, ..Choice::default() };
         }
         Choice {
             harness: tidy(self.harness),
             model: tidy(self.model),
             effort: tidy(self.effort),
-            permissions: tidy(self.permissions),
             facts: self.facts,
             provider_before,
         }
@@ -197,7 +193,6 @@ mod tests {
         let chosen = Choice {
             model: Some("claude-fable-5-2".into()),
             effort: Some(" high ".into()),
-            permissions: Some("auto".into()),
             ..Choice::default()
         };
         keep(db, claude.id, chosen.clone()).await.unwrap();
@@ -208,7 +203,11 @@ mod tests {
         let own = of(db, Some(claude.id)).await;
         assert_eq!(own, Choice { model: Some("claude-opus-5-5".into()), ..kept.clone() });
         let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
-        assert_eq!(kept, r#"{"model":"claude-opus-5-5","effort":"high","permissions":"auto"}"#);
+        assert_eq!(kept, r#"{"model":"claude-opus-5-5","effort":"high"}"#);
+        // A permission mode kept from before agents worked unrestricted is left aside, and dropped at the next change.
+        let before = r#"{"model":"claude-opus-5-5","effort":"high","permissions":"plan"}"#;
+        crate::db::set_setting(db, &key(claude.id), Some(before)).await.unwrap();
+        assert_eq!(of(db, Some(claude.id)).await, own);
         // Back to a default: empty.
         change(db, "claude", |choice| choice.effort = Some(" ".into())).await.unwrap();
         assert_eq!(of(db, Some(claude.id)).await.effort, None);
@@ -216,21 +215,21 @@ mod tests {
         assert!(change(db, "ada", |_| {}).await.is_err());
         let odd = Choice { harness: Some("codex".into()), ..Choice::default() };
         assert_eq!(odd.kind(), Kind::ClaudeCode);
-        // One kept for OpenCode is the default as it is read, and kept so as the server starts, its mode kept.
+        // One kept for OpenCode is the default as it is read, and kept so as the server starts.
         let opencode = r#"{"harness":"opencode","provider":"4","model":"qwen3:8b","permissions":"plan"}"#;
         crate::db::set_setting(db, &key(claude.id), Some(opencode)).await.unwrap();
         let read = of(db, Some(claude.id)).await;
-        assert_eq!(read, Choice { permissions: Some("plan".into()), provider_before: Some("4".into()), ..Choice::default() });
+        assert_eq!(read, Choice { provider_before: Some("4".into()), ..Choice::default() });
         migrate(db).await;
         let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
-        assert_eq!(kept, r#"{"permissions":"plan","provider":"4"}"#, "the provider it named stays until settled");
+        assert_eq!(kept, r#"{"provider":"4"}"#, "the provider it named stays until settled");
         // A change keeps it too; once settled, it is named no more.
         change(db, "claude", |choice| choice.effort = Some("low".into())).await.unwrap();
         assert_eq!(provider_named_before(db, claude.id).await.unwrap(), Some(4));
         settled(db, claude.id).await.unwrap();
         assert_eq!(provider_named_before(db, claude.id).await.unwrap(), None);
         let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
-        assert_eq!(kept, r#"{"effort":"low","permissions":"plan"}"#);
+        assert_eq!(kept, r#"{"effort":"low"}"#);
         // Polybius's own, with what is known of its model.
         let api = Choice {
             harness: Some("polybius".into()),

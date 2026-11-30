@@ -383,6 +383,65 @@ async fn commit_draft(
     Ok(Some(commit).filter(|c| !c.is_empty()))
 }
 
+/// The text of the file `path` on the channel `id`'s main branch, as committed: none if it is not there (or the
+/// repository is empty, or does not exist yet), or is not a file of text.
+pub(crate) async fn committed_text(state: &AppState, id: Id, path: &str) -> ApiResult<Option<String>> {
+    let repo = state.git.path_of(id);
+    if !repo.exists() {
+        return Ok(None);
+    }
+    let (_, tip) = main_branch(&state.git, &repo).await?;
+    text_at(&state.git, &repo, tip.as_deref(), path).await
+}
+
+/// The text of the file `path` at `commit`, if it is a file of text there.
+async fn text_at(git: &Git, repo: &FsPath, commit: Option<&str>, path: &str) -> ApiResult<Option<String>> {
+    let Some(found) = item(git, repo, commit, path).await? else { return Ok(None) };
+    if found.kind != "blob" || !matches!(found.mode.as_str(), "100644" | "100755") {
+        return Ok(None);
+    }
+    let read = git.run(repo, &["cat-file", "blob", &found.object], None, 1 << 20).await?;
+    if !read.ok || read.truncated {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(read.stdout).ok())
+}
+
+/// Writes the file `path` on the channel `id`'s main branch as `make` makes it from its text there now (none: no such
+/// file), in one commit by `identity` with `message`, under the repository's lock and after what is being written in
+/// its Files pane is committed. `make` answers the text to write (none: nothing to write), or why it is not written.
+/// Answers what `make` answered, with the commit when one was made.
+pub(crate) async fn rewrite_text<T, E>(
+    state: &AppState,
+    id: Id,
+    path: &str,
+    message: &str,
+    identity: &Identity,
+    make: impl FnOnce(Option<&str>) -> Result<(T, Option<String>), E>,
+) -> ApiResult<Result<(T, Option<String>), E>> {
+    let _lock = locked(state, id).await?;
+    let repo = state.git.path_of(id);
+    if !repo.exists() {
+        crate::repos::establish(state, id).await?;
+    }
+    flush_drafts(state, id, &repo).await?;
+    let (branch, tip) = main_branch(&state.git, &repo).await?;
+    let now = text_at(&state.git, &repo, tip.as_deref(), path).await?;
+    let (made, text) = match make(now.as_deref()) {
+        Ok(made) => made,
+        Err(why) => return Ok(Err(why)),
+    };
+    let Some(text) = text else { return Ok(Ok((made, None))) };
+    let blob = state.git.write_blob(&repo, text.into_bytes()).await?;
+    let path = path.to_owned();
+    let added = [("100644".to_owned(), blob, &path)];
+    let commit = commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, message, identity).await?;
+    if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, id).await {
+        changed(state, &channel, &path, true);
+    }
+    Ok(Ok((made, Some(commit))))
+}
+
 /// Commits every draft of a conversation's repository, each by its author: before anything else is committed there
 /// (the caller holds the repository's lock), so nothing written is lost or overwritten.
 pub async fn flush_drafts(state: &AppState, id: Id, repo: &FsPath) -> ApiResult<()> {

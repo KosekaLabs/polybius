@@ -847,11 +847,11 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
     Ok(json!({ "notices": listed, "note": note }))
 }
 
-/// `requests`: the agent's requests (what it asked to do as it works, its proposals for the workspace's instructions,
-/// its reads of a terminal, and its commits held for their authorship), newest first, the newest `limit` (only those
-/// still waiting, with `open`; or one, `request`): what each asks, where, for whom, how it stands, who decided it and
-/// when, and for a terminal's read approved, its snapshot (its secret-looking values hidden: in full for one asked
-/// for). Every one, where the agent may still look, each saying for whom its work was.
+/// `requests`: the agent's requests (its proposals for an `AGENTS.md` and its commits held for their authorship; from
+/// before agents worked unrestricted, what it asked to do as it works and its reads of a terminal too), newest first,
+/// the newest `limit` (only those still waiting, with `open`; or one, `request`): what each asks, where, for whom, how
+/// it stands, who decided it and when, and for a terminal's read approved, its snapshot (its secret-looking values
+/// hidden: in full for one asked for). Every one, where the agent may still look, each saying for whom its work was.
 pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let limit = arguments["limit"].as_i64().unwrap_or(REQUESTS_DEFAULT).clamp(1, REQUESTS_MAX);
     let one = id_in(arguments, "request")?;
@@ -899,13 +899,6 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
         }
         if let Some(at) = request.decided_at.filter(|_| request.state != "pending") {
             shown["decided"] = json!(time(at, false));
-        }
-        if let Some(unused) = request.grant_unused {
-            shown["allowed_once"] = json!(if unused {
-                "Approved after your call stopped waiting: do it again, exactly as you asked it, and it goes through once."
-            } else {
-                "Approved after your call stopped waiting, and used since."
-            });
         }
         if let Some(result) = &request.result {
             if one.is_some() {

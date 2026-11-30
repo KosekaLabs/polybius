@@ -20,7 +20,7 @@ Off until an admin turns it on. The agent gets three tools, served by Polybius a
 
 ## Terminals
 
-The admins' terminals on the server (in the Server view) are never an agent's: its `terminal` tool asks, each time, naming a terminal, how many of its last lines and why, on a card only an admin can approve or deny, warning that a terminal may show secrets. Approved, it gets one read-only snapshot. With **Read terminals without asking**, an admin lets it read them at once, with no card, secret-looking values hidden.
+The admins' terminals on the server (in the Server view) are never an agent's to type in. Whether it may read them is one setting, an admin's: with **Read terminals**, its `terminal` tool gives it one read-only snapshot of a terminal's last lines at each call, secret-looking values hidden, with no card; without it, the tool is refused.
 
 ## Who it may tell
 
