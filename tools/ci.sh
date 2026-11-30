@@ -62,10 +62,12 @@ for engine in firefox webkit; do
 	step "browser test in $engine" env POLYBIUS_E2E_ENGINE=$engine node crates/web/tests/e2e/app.test.mjs
 	grep -hE "measured" "$LOGS/browser-test-in-$engine.log" 2>/dev/null | sed 's/^/      /'
 done
-# Speed against the live version: no more than 20 % slower (tools/speed-vs-live.sh).
-alone_wait
-step "speed vs live" tools/speed-vs-live.sh
-grep -hE "measured:|^live:" "$LOGS"/speed-vs-live.log 2>/dev/null | sed 's/^/      /'
+# Speed against the live version, in each engine: no more than 20 % slower (tools/speed-vs-live.sh).
+for engine in chromium firefox webkit; do
+	alone_wait
+	step "speed vs live in $engine" env POLYBIUS_E2E_ENGINE=$engine tools/speed-vs-live.sh
+	grep -hE "measured:|^live:" "$LOGS/speed-vs-live-in-$engine.log" 2>/dev/null | sed 's/^/      /'
+done
 
 RESULT=$([ ${#FAILED[@]} -eq 0 ] && echo passed || echo failed)
 [ -n "$DIRTY" ] && RESULT="$RESULT, uncommitted changes"
