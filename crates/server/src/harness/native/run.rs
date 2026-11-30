@@ -112,7 +112,7 @@ pub fn main(config: Option<&String>) -> mabe::Result<()> {
 /// one turn does.
 pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static, out: Out) {
     let path = Conversation::file(&config.conversations, &config.session);
-    let mut conversation = if config.resuming {
+    let conversation = if config.resuming {
         match Conversation::load(path.clone()) {
             Some(conversation) => conversation,
             None => {
@@ -125,8 +125,9 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
     } else {
         Conversation::new(path.clone())
     };
-    // (Lines of its file it could not read are said to Polybius, for its log, and to the model, at the head of what it
-    // reads next: what they held is missing.)
+    // (Lines of its file it could not read are said to Polybius, for its log, and to the model, at the head of the
+    // next message it takes in: what they held is missing.)
+    let mut note = None;
     if !conversation.unread.is_empty() {
         let lines = conversation.unread.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
         let why = format!(
@@ -136,8 +137,7 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
         );
         eprintln!("Polybius's harness: {why}.");
         out.emit(&json!({ "type": "system", "subtype": "harness_error", "error": why, "session_id": config.session }));
-        conversation.push(Message::user(format!("(Polybius's harness: {why}. Ask about what is missing if it matters.)")));
-        conversation.told_unread();
+        note = Some(format!("(Polybius's harness: {why}. Ask about what is missing if it matters.)"));
     }
     super::conversation::prune(&config.conversations, &path, KEPT);
     let (send, inbox) = mpsc::unbounded_channel();
@@ -187,6 +187,7 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
         compacted_at: None,
         seen: HashMap::new(),
         unlimited: false,
+        note,
     };
     agent.serve().await;
 }
@@ -249,6 +250,9 @@ struct Agent {
     /// Whether the provider refused the most a request asked its model to write (see `model::output_refused`): its
     /// requests ask for none from then on, as far as their API lets them (OpenAI's).
     unlimited: bool,
+    /// What the harness itself has to tell the model (lines of its conversation's file it could not read), put at the
+    /// head of the next message it takes in, never a turn of its own.
+    note: Option<String>,
 }
 
 impl Agent {
@@ -282,6 +286,7 @@ impl Agent {
                     "session_id": self.config.session,
                     "isReplay": true,
                 }));
+                let text = self.noted(text);
                 self.conversation.push(Message::user(text));
             }
             Incoming::Shell(ShellNews::Ended(said)) => {
@@ -294,11 +299,20 @@ impl Agent {
                     "isReplay": true,
                     "origin": { "kind": "task-notification" },
                 }));
+                let text = self.noted(text);
                 self.conversation.push(Message::user(text));
             }
             Incoming::Shell(ShellNews::Changed) => self.tasks(),
             Incoming::Closed => self.closed = true,
         }
+    }
+
+    /// `text`, with the harness's note at its head, if it has one (then told: see `note`, and the conversation's lines
+    /// it could not read, not told again once it is kept).
+    fn noted(&mut self, text: String) -> String {
+        let Some(note) = self.note.take() else { return text };
+        self.conversation.told_unread();
+        format!("{note}\n\n{text}")
     }
 
     /// Takes in all that came meanwhile.
@@ -913,8 +927,8 @@ impl Agent {
 
     /// The review the model asked for with its reviewer's tool (`tools::REVIEW`), as the tool's result: its findings.
     /// Polybius is asked first, as Claude Code's hook asks it before a subagent (`{"gate":"subagent"}`), so it counts
-    /// against the agent's limit and, once its result is told, as a subagent that ran to its end: the review a task
-    /// needs before it is closed (see `tasks`).
+    /// against the agent's limit and, once its findings are told, as a subagent that ran to its end: the review a task
+    /// needs before it is closed (see `tasks`). A review refused or not done is the tool's error, and counts as none.
     async fn review(&mut self, id: &str, input: &Value) -> Outcome {
         let Ok(prompt) = tools::text_arg(input, "prompt") else {
             return Outcome::error("`prompt` is missing: say what the task asked, what you changed and what to check.");

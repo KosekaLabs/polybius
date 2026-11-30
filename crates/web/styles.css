@@ -421,20 +421,25 @@
 	}
 
 	/* The sidebar docked on a computer: nothing passes behind it, only the window's wash lies there (the stage's blurs
-	   stop at its edge, their tint painted past it: .menu-blur), so its glass paints the wash as its blur would show it (themes.css, `--wash-seen`:
-	   the same glows, fixed to the window as the window's own are, saturated as the blur saturates them) under the
-	   glass, rather than blurring it. The look is the same, and the browser no longer works out a large blur behind
-	   the sidebar whenever something changes in front of it or inside it: in Firefox that blur alone made each key
-	   typed in the message box take 140 to 200 ms to show, on a machine drawing in software. Where the sidebar slides
-	   over the conversation (a phone, a narrow window) or follows a finger, the blur stays. So it does where a browser
-	   does not work out colours (relative colours) or does not fix a background to the window (iOS, which takes a fixed
-	   background as one that scrolls with its element, and alone knows -webkit-touch-callout). */
+	   stop at its edge, their tint painted past it: .menu-blur), so its glass paints the wash as its blur would show it
+	   (themes.css, `--wash-seen`: the same glows, fixed to the window as the window's own are, saturated as the blur
+	   saturates them) under the glass, rather than blurring it. The look is the same, and the browser no longer works
+	   out a large blur behind the sidebar whenever something changes in front of it or inside it: in Firefox that blur
+	   alone made each key typed in the message box take 140 to 200 ms to show, on a machine drawing in software. Where
+	   the sidebar slides over the conversation (a phone, a narrow window) or follows a finger, the blur stays. So it
+	   does where a browser does not work out colours (relative colours) or does not fix a background to the window
+	   (iOS, which takes a fixed background as one that scrolls with its element, and alone knows
+	   -webkit-touch-callout). */
 	@media (min-width: 768px) {
 		@supports (color: rgb(from red r g b)) and (not (-webkit-touch-callout: none)) {
 			.sidebar-pane.layered:not([data-dragging])::before {
 				background-color: var(--bg-seen);
 				/* (The glass's sheen and colour over it, as over the blur; then the wash's four glows, fixed.) */
 				background-image: var(--glass-sheen), linear-gradient(var(--glass), var(--glass)), var(--wash-seen);
+				/* (Fixed to the window only while nothing holding the sidebar, it included, is transformed: under a
+				   transform a fixed background scrolls with its element, and the wash painted here would no longer meet
+				   the window's own. Docked, nothing is; the browser test checks it. A drag, which moves the sidebar,
+				   takes the live blur back: data-dragging.) */
 				background-attachment: scroll, scroll, fixed, fixed, fixed, fixed;
 				-webkit-backdrop-filter: none;
 				backdrop-filter: none;

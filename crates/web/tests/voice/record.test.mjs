@@ -220,16 +220,31 @@ await test("a page never holds more than 255 segments, and a long packet goes on
 	assert.equal(pages.at(-1).granule, 300 * 120 + 960)
 })
 
-await test("the end with nothing waiting is an empty last page", () => {
+await test("a flush before the end holds the last packet back, so the last page can still trim", () => {
 	const writer = new OggOpusWriter({serial: 3})
 	const parts = [writer.headers()]
 	for (let i = 0; i < 10; i++) parts.push(writer.packet(frame()))
-	parts.push(writer.flush())
-	parts.push(writer.flush(9600))
-	const {pages} = readOpus(concat(...parts))
+	// (A piece handed over: every packet but the last.)
+	const piece = writer.flush()
+	parts.push(piece)
+	assert.equal(readOgg(concat(parts[0], piece)).packets.length - 2, 9)
+	assert.equal(writer.flush().length, 0, "the one held back stays held")
+	// Nothing more came: the last page holds the one held back, and trims it to the end of the sound.
+	parts.push(writer.flush(9000))
+	const {pages, packets} = readOpus(concat(...parts))
+	assert.equal(packets.length - 2, 10)
+	assert.equal(pages.at(-1).packetsEnded, 1)
+	assert.equal(pages.at(-1).flags & 4, 4)
+	assert.equal(pages.at(-1).granule, 312 + 9000, "the encoder's padding cut")
+})
+
+await test("the end of a stream with no sound is an empty last page", () => {
+	const writer = new OggOpusWriter({serial: 4})
+	const {pages} = readOpus(concat(writer.headers(), writer.flush(true)))
+	assert.equal(pages.length, 3)
 	assert.equal(pages.at(-1).lacing.length, 0)
 	assert.equal(pages.at(-1).flags & 4, 4)
-	assert.equal(pages.at(-1).granule, 9600, "an end past the pages already written takes nothing back")
+	assert.equal(pages.at(-1).granule, 0)
 })
 
 // ---- The recorder, over a made-up browser ----------------------------------------------------------------------------
@@ -238,8 +253,8 @@ await test("the end with nothing waiting is an empty last page", () => {
 // feeds, and an encoder that makes a 20 ms "packet" of every 960 samples it is given (its first byte the Opus TOC,
 // then its number), 312 samples late as libopus is (its look-ahead), giving its OpusHead with that pre-skip with the
 // first; flushed, it pads what it holds into whole packets.
-function browser({workletFails = false, contextRuns = true} = {}) {
-	const made = {nodes: [], encoders: [], contexts: []}
+function browser({workletFails = false, contextRuns = true, contextStarts = false} = {}) {
+	const made = {nodes: [], encoders: [], contexts: [], said: []}
 	class Track extends EventTarget {
 		readyState = "live"
 		stop() {
@@ -252,9 +267,16 @@ function browser({workletFails = false, contextRuns = true} = {}) {
 	class AudioContext {
 		constructor({sampleRate = 48000} = {}) {
 			this.sampleRate = sampleRate
-			this.state = contextRuns ? "running" : "suspended"
+			this.state = contextRuns && !contextStarts ? "running" : "suspended"
 			this.destination = {}
-			this.audioWorklet = {addModule: async (url) => (workletFails ? Promise.reject(new Error(url)) : undefined)}
+			this.audioWorklet = {
+				addModule: async (url) => {
+					made.said.push("loading")
+					await new Promise((done) => setTimeout(done, 5))
+					made.said.push("loaded")
+					if (workletFails) throw new Error(url)
+				},
+			}
 			made.contexts.push(this)
 		}
 		createMediaStreamSource() {
@@ -265,7 +287,10 @@ function browser({workletFails = false, contextRuns = true} = {}) {
 			made.nodes.push(node)
 			return node
 		}
-		async resume() {}
+		async resume() {
+			made.said.push("resume")
+			if (contextStarts) this.state = "running"
+		}
 		async close() {
 			this.state = "closed"
 		}
@@ -406,9 +431,10 @@ await test("each piece is whole pages: the pieces so far, end to end, are a file
 		recorder.requestData()
 		await tick(10)
 	}
-	// (Before it ends, as a reload would find them: no last page yet, every page whole.)
+	// (Before it ends, as a reload would find them: no last page yet, every page whole, every packet but the last,
+	// held back for the end.)
 	const sofar = readOpus(await fileOf(pieces))
-	assert.equal(sofar.packets.length - 2, 60)
+	assert.equal(sofar.packets.length - 2, 59)
 	assert.ok(sofar.pages.every((p) => !(p.flags & 4)))
 	for (const piece of pieces.slice(1)) {
 		assert.equal(ascii(new Uint8Array(await piece.slice(0, 4).arrayBuffer())), "OggS", "a piece starts with a page")
@@ -449,6 +475,37 @@ await test("without a worklet, a script processor takes the sound", async () => 
 	const {pages, packets} = readOpus(await fileOf(pieces))
 	assert.equal(packets.length - 2, 14)
 	assert.equal(pages.at(-1).granule, 312 + 12288)
+})
+
+await test("its audio is set running as it starts, while its worklet loads, and start comes once both are", async () => {
+	const b = browser({contextStarts: true})
+	const recorder = new b.OggRecorder(b.stream)
+	const {events} = listen(recorder)
+	recorder.start(1000)
+	assert.deepEqual(b.made.said, ["resume", "loading"], "set running at once, beside the worklet")
+	assert.deepEqual(events, [], "not started yet")
+	await tick(20)
+	assert.deepEqual(b.made.said, ["resume", "loading", "loaded"])
+	assert.deepEqual(events, ["start"])
+	recorder.stop()
+	await tick(20)
+})
+
+await test("whatever fails as it ends is said, and stop comes all the same", async () => {
+	const b = browser()
+	const recorder = new b.OggRecorder(b.stream)
+	const {events} = listen(recorder)
+	recorder.start(1000)
+	await tick(10)
+	for (let i = 0; i < 10; i++) b.made.nodes[0].port.onmessage({data: block(960)})
+	recorder.writer.flush = () => {
+		throw new Error("broken")
+	}
+	recorder.stop()
+	await tick(20)
+	assert.deepEqual(events, ["start", "error", "stop"])
+	assert.equal(b.made.encoders[0].state, "closed", "freed all the same")
+	assert.equal(b.made.contexts[0].state, "closed")
 })
 
 await test("an audio context that never runs is an error, then stop", async () => {

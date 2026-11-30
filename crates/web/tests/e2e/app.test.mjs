@@ -498,6 +498,19 @@ async function glassIsOneMaterial(page, within) {
 async function paintsItsBlur(page, pane) {
 	const glass = `getComputedStyle(document.querySelector(${JSON.stringify(pane)}), "::before")`
 	assert.equal(await page.eval(`${glass}.backdropFilter || ${glass}.webkitBackdropFilter || "none"`), "none", `a blur behind ${pane}`)
+	// (Its wash is a background fixed to the window, which holds only while nothing holding it, the pane included, is
+	// transformed: under a transform it would scroll with the pane, and no longer meet the window's.)
+	const transformed = await page.eval(`(() => {
+		const moved = []
+		for (let e = document.querySelector(${JSON.stringify(pane)}); e; e = e.parentElement) {
+			const s = getComputedStyle(e)
+			const set = (v) => !!v && v !== "none"
+			if (set(s.transform) || set(s.translate) || set(s.scale) || set(s.rotate) || set(s.perspective) || /transform|translate|scale|rotate|perspective/.test(s.willChange))
+				moved.push(e.tagName.toLowerCase() + (typeof e.className === "string" && e.className.trim() ? "." + e.className.trim().split(/\\s+/).join(".") : ""))
+		}
+		return moved
+	})()`)
+	assert.deepEqual(transformed, [], `the painted glass of ${pane} is held by a transformed element`)
 	const live = `${pane}.layered::before { background-color: var(--glass) !important; background-image: var(--glass-sheen) !important; background-attachment: scroll !important; backdrop-filter: var(--blur) !important; -webkit-backdrop-filter: var(--blur) !important }`
 	const shot = async () => "data:image/png;base64," + (await page.send("Page.captureScreenshot", {format: "png"})).data
 	// (Each picture's pixels inside the pane, its rounded corners and edge left out, compared in the page: the largest
@@ -1235,6 +1248,24 @@ async function steps(page) {
 			await page.click(".pbx-editor")
 			await page.key("Enter", "Enter", 13)
 			await page.until(`${sent(cut)}.length === 1`, "it sent when asked", 30_000)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+			// Failing once it has started (its encoder, say), it says why, never that the recording was interrupted; what
+			// it recorded stays in the box.
+			await page.eval(`(() => { const start = MediaRecorder.prototype.start
+				MediaRecorder.prototype.start = function (...given) { window.e2eRecorder = this; return start.apply(this, given) } })()`)
+			await page.click(".pbx-record")
+			await page.until(`!!window.e2eRecorder && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+			await sleep(1500)
+			await page.eval(`window.e2eRecorder.fail(new DOMException("The encoder failed", "EncodingError"))`)
+			await page.until(`document.querySelector(".toast")?.textContent.includes("cannot record sound here")`, "the person told why")
+			assert.ok(!(await page.eval(`document.querySelector(".toast").textContent.includes("interrupted")`)), "not said as interrupted")
+			await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "what it recorded in the box", 30_000)
+			const failed = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+			await page.click(".toast-close")
+			await page.until(`!document.querySelector(".toast")`, "the notice closed")
+			await page.click(".pbx-editor")
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${sent(failed)}.length === 1`, "it sent when asked", 30_000)
 			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
 			// Recorded, stopped: the voice message in the box is an Ogg file, which the server reads (its length, measured
 			// from its sound, even where the browser says another) and transcribes.

@@ -8,10 +8,11 @@
 //! subagent tool's uses and results, and its background tasks' starts and ends): each the gate let in, or that runs in the
 //! background, until it ends. A limit lowered stops none of those already running; it only refuses new ones.
 //!
-//! It keeps too, for each agent, its latest subagents that ran to their end, where and when each began: the review a
-//! task needs before it is closed (`review_for`, see `tasks`), kept through a restart with the subagents of the sessions
-//! carried on (`snapshot`, `restore`). Polybius's own harness, which has no subagents yet, runs its reviewer through the
-//! same gate and tells it as a subagent (see `harness::native`), so it counts the same.
+//! It keeps too, for each agent, its latest subagents that ran to their end (their tool's result, or their task's end,
+//! no error's: one that failed or was stopped is none), where and when each began: the review a task needs before it is
+//! closed (`review_for`, see `tasks`), kept through a restart with the subagents of the sessions carried on (`snapshot`,
+//! `restore`). Polybius's own harness, which has no subagents yet, runs its reviewer through the same gate and tells it
+//! as a subagent (see `harness::native`), so it counts the same.
 
 use std::{
     collections::HashMap,
@@ -66,8 +67,8 @@ struct Ledger {
     descriptions: HashMap<String, String>,
     /// When each was first seen (ms).
     seen_at: HashMap<String, i64>,
-    /// Each agent's subagents that ran to their end, the latest last (at most `FINISHED_KEPT`): where each ran, when
-    /// it began, what it was started for, and the task it was counted for as its review, if it was. A task is closed
+    /// Each agent's subagents that ran to their end, by when each began, the latest last (at most `FINISHED_KEPT`):
+    /// where each ran, when it began, what it was started for, and the task it was counted for as its review, if it was. A task is closed
     /// only once one ran since it began, in the place it is closed from, counted for no other (see `review_for`).
     finished: HashMap<Id, std::collections::VecDeque<Finished>>,
 }
@@ -116,12 +117,15 @@ impl Ledger {
         }
     }
 
-    /// Keeps a subagent that ran to its end, among its agent's latest (at most `FINISHED_KEPT`).
+    /// Keeps a subagent that ran to its end, among its agent's latest (at most `FINISHED_KEPT`), in its place by when
+    /// it began (one that began earlier may end later, and several sessions' come back from a restart one after the
+    /// other): the earliest begun goes first.
     fn keep_finished(&mut self, finished: Finished) {
         let kept = self.finished.entry(finished.seat.agent).or_default();
         let same = |f: &Finished| f.seat == finished.seat && f.began == finished.began && f.description == finished.description;
         if !kept.iter().any(same) {
-            kept.push_back(finished);
+            let at = kept.partition_point(|f| f.began <= finished.began);
+            kept.insert(at, finished);
             while kept.len() > FINISHED_KEPT {
                 kept.pop_front();
             }
@@ -139,10 +143,11 @@ impl Ledger {
                     self.descriptions.insert(id.clone(), description.clone());
                 }
             }
-            // Its tool answered: a subagent in the foreground ended (or was refused); one in the background goes on.
-            HarnessEvent::ToolDone { id: Some(id) } => {
+            // Its tool answered: a subagent in the foreground ended (ran to its end only when its result is no
+            // error's: one refused or failed is no review); one in the background goes on.
+            HarnessEvent::ToolDone { id: Some(id), is_error } => {
                 if self.uses.get(id).is_some_and(|(_, stage)| *stage != Stage::Background) {
-                    self.end(id, true);
+                    self.end(id, !is_error);
                 }
             }
             HarnessEvent::Subagent(SubagentEvent::Started { id, task, background }) => {
@@ -156,10 +161,10 @@ impl Ledger {
                     self.tasks.insert(task.clone(), id.clone());
                 }
             }
-            HarnessEvent::Subagent(SubagentEvent::Ended { id, task }) => {
+            HarnessEvent::Subagent(SubagentEvent::Ended { id, task, failed }) => {
                 let by_task = task.as_ref().and_then(|t| self.tasks.get(t).cloned());
                 if let Some(id) = id.clone().or(by_task) {
-                    self.end(&id, true);
+                    self.end(&id, !failed);
                 }
             }
             _ => {}
@@ -291,9 +296,11 @@ pub fn ended(seat: Seat) {
     }
 }
 
-/// The review the task `task` needs before it is closed from `seat` (see `tasks`): the latest of the agent's subagents
-/// that ran there to its end, began at `since` or later (when the task began), and was counted for no other task;
-/// counted for this one from now on (see `unreview` should the task not close after all). None if there is none.
+/// The review the task `task` needs before it is closed from `seat` (see `tasks`): the latest begun of the agent's
+/// subagents that ran there to its end, began at `since` or later (when the task began), and was counted for no other
+/// task; counted for this one from now on (see `unreview` should the task not close after all), which the caller writes
+/// into the session's kept record at once (`work::reviews_kept`), so a crash never makes it count again. None if there
+/// is none.
 pub fn review_for(seat: Seat, since: i64, task: Id) -> Option<Finished> {
     let mut ledger = ledger();
     let found = ledger
@@ -589,6 +596,41 @@ mod tests {
     }
 
     #[test]
+    fn only_a_subagent_that_ran_to_its_end_without_error_is_kept_finished() {
+        let mut ledger = Ledger::default();
+        let here = Seat::new((9_904, None), 7);
+        let failed = |id: &str| {
+            json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [
+                { "type": "tool_result", "tool_use_id": id, "content": "API Error", "is_error": true }
+            ] } })
+        };
+        let started = |task: &str, id: &str| {
+            line(&format!(
+                r#"{{"type":"system","subtype":"task_started","task_id":"{task}","tool_use_id":"{id}","task_type":"local_agent","is_backgrounded":true}}"#
+            ))
+        };
+        let kept = |ledger: &Ledger| ledger.finished.get(&7).map_or(0, std::collections::VecDeque::len);
+        // In the foreground: its tool's error ends it, unfinished; its result ends it, finished.
+        ledger.saw(here, &uses(&["a", "b"]));
+        ledger.uses.insert("a".into(), (here, Stage::Running));
+        ledger.uses.insert("b".into(), (here, Stage::Running));
+        ledger.saw(here, &failed("a"));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (1, 0));
+        ledger.saw(here, &result("b"));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (0, 1));
+        // In the background: a task that failed, or was stopped, ends it unfinished; one completed, finished.
+        ledger.saw(here, &uses(&["c", "d", "e"]));
+        ledger.saw(here, &started("t1", "c"));
+        ledger.saw(here, &started("t2", "d"));
+        ledger.saw(here, &started("t3", "e"));
+        ledger.saw(here, &line(r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"c","status":"failed"}"#));
+        ledger.saw(here, &line(r#"{"type":"system","subtype":"task_updated","task_id":"t2","patch":{"status":"killed"}}"#));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (1, 1));
+        ledger.saw(here, &line(r#"{"type":"system","subtype":"task_notification","task_id":"t3","tool_use_id":"e","status":"completed"}"#));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (0, 2));
+    }
+
+    #[test]
     fn the_sidebar_counts_subagents_only() {
         let place = Seat::new((9_903, None), 7);
         let other = Seat::new((9_903, Some(1)), 7);
@@ -682,6 +724,22 @@ mod tests {
         restore(seat, &kept);
         assert_eq!(review_for(seat, 0, 2).map(|f| f.reviewed), Some(Some(2)));
         assert!(review_for(seat, 0, 3).is_none());
+        // Several sessions' come back one after the other: they are kept by when each began, the latest begun counted
+        // first, the earliest dropped first.
+        let other = Seat::new((9_902, None), claude.id);
+        let earlier = json!({ "finished": [{ "began": 10, "description": "earlier" }] });
+        let later = json!({ "finished": [{ "began": 30, "description": "later" }, { "began": 20, "description": "between" }] });
+        ledger().finished.remove(&claude.id);
+        restore(other, &later);
+        restore(seat, &earlier);
+        let began: Vec<i64> = ledger().finished[&claude.id].iter().map(|f| f.began).collect();
+        assert_eq!(began, [10, 20, 30]);
+        assert_eq!(review_for(other, 0, 4).map(|f| f.description), Some("later".into()));
+        for n in 0..FINISHED_KEPT {
+            finished(other, 100 + i64::try_from(n).unwrap(), "more");
+        }
+        assert!(review_for(seat, 0, 5).is_none(), "the earliest begun dropped first");
+        ledger().finished.remove(&claude.id);
         // (A snapshot from before: those at work alone.)
         restore(seat, &json!([{ "id": "old1", "stage": "running", "began": 5 }]));
         assert_eq!(at_work_in(seat), 1);
