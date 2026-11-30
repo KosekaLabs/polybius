@@ -28,7 +28,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    attachments::Recorder,
+    attachments::{Recorder, voice_name},
     i18n::{tr, trf},
     menu::Choice,
     store::{DraftKey, Store},
@@ -642,11 +642,6 @@ impl Doc {
             }
         }
     }
-}
-
-/// What a voice recording is called, by the type it was recorded in.
-fn voice_name(mime: &str) -> &'static str {
-    if mime.contains("mp4") { "voice.m4a" } else { "voice.webm" }
 }
 
 /// Makes a text area as tall as its text, so the pane scrolls, not the area.
@@ -1284,11 +1279,5 @@ mod tests {
         let kept =
             Backup { id: Some(4), title: String::new(), text: "y".into(), files: vec![7], removed: vec![3], base: Some(99) };
         assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);
-    }
-
-    #[test]
-    fn a_voice_recording_is_named_by_its_type() {
-        assert_eq!(voice_name("audio/mp4"), "voice.m4a");
-        assert_eq!(voice_name("audio/webm;codecs=opus"), "voice.webm");
     }
 }

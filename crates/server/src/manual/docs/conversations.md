@@ -40,7 +40,7 @@ A message is edited in a box of its own, its files where they sit. Polybius keep
 
 ## Voice messages
 
-The microphone records a voice message, paused and resumed as often as needed, sent alone or with files and words (attached and written while recording, sent together as one message). It plays back at 1×, 1.5×, 2×, 2.5× or 3×; each has a transcript (hidden by default, editable by its sender) that agents read, made on the server when transcription is on (`transcription`). One plays on while one opens another conversation or the settings, and starts where one last stopped it, on any of one's devices.
+The microphone records a voice message, paused and resumed as often as needed, sent alone or with files and words (attached and written while recording, sent together as one message). It is recorded by the browser's own recorder (WebM in Chrome and Firefox, MP4 in Safari); a browser with none but able to encode Opus (WebKit on Linux, as GNOME Web) records it in Ogg Opus through Polybius's own, and one that can do neither says it cannot record sound. It plays back at 1×, 1.5×, 2×, 2.5× or 3×; each has a transcript (hidden by default, editable by its sender) that agents read, made on the server when transcription is on (`transcription`). One plays on while one opens another conversation or the settings, and starts where one last stopped it, on any of one's devices.
 
 ## Reading and unread
 
