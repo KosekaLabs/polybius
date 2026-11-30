@@ -820,6 +820,14 @@ Expired: nobody answered in time.'
     );
     CREATE INDEX tasks_by_list ON tasks(channel_id, outcome, rank);
     ",
+    // The suggestions in the message box are no model's any more: each person's are learned from their own words (see
+    // `suggest`). The workspace's choice of a model goes (whether a head had them on, the provider and the model); each
+    // person's own choice to have none stays. A person's messages are found by their author, as the suggestions learn
+    // from them.
+    "
+    DELETE FROM settings WHERE key IN ('suggestions_on', 'suggestions_provider', 'suggestions_model');
+    CREATE INDEX messages_by_author ON messages(author_id, id);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

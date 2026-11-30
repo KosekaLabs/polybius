@@ -3238,6 +3238,7 @@ dependencies = [
  "tracing-subscriber",
  "turn",
  "turso",
+ "unicode-normalization",
  "webrtc-util",
  "zip",
 ]

@@ -254,6 +254,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX retired_handles_by_handle ON retired_handles(handle);
     ",
+    // 8: the suggestions in the message box are no model's any more (see `suggest`): what they asked of the providers
+    // (migration 6) goes.
+    "
+    DROP TABLE suggestion_usage;
+    ",
 ];
 
 /// The powers over the server, kept here.

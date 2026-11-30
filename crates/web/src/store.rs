@@ -1464,6 +1464,7 @@ impl Store {
                 self.faults.update(|f| f.retain(|o| (o.channel_id, o.thread_root) != (channel_id, thread_root)));
             }
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
+            Event::SuggestionsChanged(suggestions) => self.suggestions_off.set(suggestions.off_for_me),
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();
