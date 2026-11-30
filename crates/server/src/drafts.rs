@@ -188,6 +188,18 @@ impl Drafts {
         self.kept.get(&key).map(|kept| kept.body.clone())
     }
 
+    /// The words of each draft `writer` has, with where it is (those with words only).
+    pub fn written_by(&self, writer: Id) -> Vec<(Key, String)> {
+        let mut found: Vec<(Key, String)> = self
+            .kept
+            .iter()
+            .filter(|(key, kept)| key.0 == writer && !words(&kept.body).trim().is_empty())
+            .map(|(key, kept)| (*key, kept.body.clone()))
+            .collect();
+        found.sort_by_key(|(key, _)| *key);
+        found
+    }
+
     /// Who sees a draft of `writer`'s among `others`, the place's other members: all of them for an agent's draft, only
     /// the agents for a person's.
     fn seers(&self, writer: Id, others: &[Id]) -> Arc<[Id]> {

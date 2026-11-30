@@ -1255,11 +1255,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             // The box asks how the message goes on (suggestions on): the server's words, given back for that text.
             let on_suggest = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
                 let Some(text) = value.as_string() else { return };
-                let form = polybius_protocol::SuggestFor {
-                    thread_root,
-                    text: text.clone(),
-                    language: Some(crate::i18n::locale()),
-                };
+                let form = polybius_protocol::SuggestFor { thread_root, text: text.clone() };
                 spawn_local(async move {
                     let path = format!("/api/channels/{channel_id}/suggest");
                     let Ok(suggestion) = api::post::<polybius_protocol::Suggestion>(&path, &form).await else { return };
@@ -1337,9 +1333,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         call(&prompt, "setContent", &[to_js(&content_of(&draft))]);
     });
 
-    // Suggestions as one writes, while a head has them on and the person has not turned them off.
+    // Suggestions as one writes, unless the person turned them off.
     create_effect(move || {
-        let on = store.space.with(|s| s.suggestions) && !store.suggestions_off.get();
+        let on = !store.suggestions_off.get();
         if let Some(prompt) = handle.get_clone() {
             call(&prompt, "setSuggesting", &[JsValue::from_bool(on)]);
         }

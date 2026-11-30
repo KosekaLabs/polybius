@@ -1,113 +1,68 @@
-//! Suggestions in the message box: as someone writes, grey words after the caret say how their message might go on,
-//! taken with Tab (or →), or a tap on them. A head turns them on for the workspace (Settings, Workspace, Suggestions),
-//! choosing the model that writes them from the providers (`providers`): a model with no thinking, quick and small
-//! (a server's own, through Ollama or llama.cpp, keeps every word on the server). Each person may turn them off for
-//! themselves. The model is no party: it shows nowhere, posts nothing and reads only what is given to it here.
+//! Suggestions in the message box: as someone writes, grey words after the caret say what their next word may be, or
+//! the rest of the word under way, taken with Tab (or →), or a tap on them. No model writes them: they are counted from
+//! the person's own words, on the server, and the same words always give the same suggestion. They are on for everyone;
+//! each person may turn them off for themselves (their settings, Suggestions). An agent has none.
 //!
-//! - **What it is given:** the place's latest messages (a thread's, with its first message), the person's own latest
-//!   messages elsewhere, for their style and language, their name and bio, and what they wrote so far (up to the
-//!   caret, at its end).
-//! - **What it answers:** at most the end of the sentence being written, or, after a finished sentence or in an empty
-//!   box, the next sentence. Asked for the sentence whole (from its start), so that its words join the typed ones
-//!   exactly; what follows the typed part is the suggestion.
-//! - **Counted:** what it used of the provider is counted for the person it suggested to (`suggestion_usage` in
-//!   `accounts.db`), shown with the providers' usage.
-//! - **Kept a moment:** the same text in the same place, with no new message there, gets the same suggestion again
-//!   without asking the provider (`CACHE`).
+//! - **What they learn from:** what the person wrote themselves: their messages, with their voice messages'
+//!   transcripts, never an agent's, nor one an agent wrote in their name, nor a card (a push, a pull request, a notice
+//!   of Polybius's); their drafts not sent yet, in every place; and what the box holds. Of a text, its words: code,
+//!   links and quoted lines are not, and a number is counted as one (it is never suggested).
+//! - **How:** the person's words are counted in runs of one, two and three (n-grams), in each place (a conversation,
+//!   its threads with it) and everywhere. The next word is the one that most often followed the last two written,
+//!   else the last one; a word under way is finished as the words it begins most often went on, then as the most
+//!   frequent of them. At each length the place comes first, then everywhere the person wrote; equal counts go to the
+//!   first in alphabetical order. A word written whole (it is the likeliest) is followed by the next one, after a
+//!   space. A word shows as the person writes it most: its capitals, at a sentence's start and elsewhere.
+//! - **Kept:** in memory (`Learned`, which `Live` holds), each person's counts learned from the database when first
+//!   needed (their newest messages, `LEARN_TOKENS` words at most), then kept current from every message posted, edited
+//!   or deleted that `Live` sends (`Learned::heard`); the drafts and the box are read as they are at each request. The
+//!   counts held for all stay under `HELD_GRAMS`: those used least lately are let go, and learned again when needed.
 
 use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex, PoisonError},
-    time::Duration,
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Bound,
 };
 
 use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{
-    ChannelKind, EditSuggestions, Id, Message, SuggestFor, Suggestion, Suggestions, User, access::Act, words::words,
-};
-use serde_json::{Value, json};
+use polybius_protocol::{EditSuggestions, Event, Id, Message, SuggestFor, Suggestion, Suggestions, words::words};
 
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now, set_setting, setting},
+    db::{Db, set_setting, setting},
     error::{ApiError, ApiResult},
-    providers::{ANTHROPIC_VERSION, Stored, Style},
 };
-
-const ON: &str = "suggestions_on";
-const PROVIDER: &str = "suggestions_provider";
-const MODEL: &str = "suggestions_model";
 
 /// The setting that says someone turned them off for themselves.
 fn off_key(user: Id) -> String {
     format!("suggestions_off:{user}")
 }
 
-/// How long a provider may take to answer: past it, no suggestion.
-const ANSWERING: Duration = Duration::from_secs(15);
-/// The most the model may write.
-const MAX_TOKENS: u32 = 80;
-/// The longest suggestion shown, in characters.
-const MAX_CHARS: usize = 240;
 /// The longest text taken from the box, in characters (its end).
 const MAX_TEXT: usize = 4000;
-/// How many of the place's latest messages it reads, and how much of them at most (characters, the newest kept).
-const PLACE_MESSAGES: i64 = 30;
-const PLACE_CHARS: usize = 9000;
-/// How many of the person's own latest messages elsewhere it reads, and how much of each.
-const OWN_MESSAGES: i64 = 12;
-const OWN_CHARS: usize = 300;
-/// How much of one message of the place it reads.
-const MESSAGE_CHARS: usize = 800;
-
-/// The workspace's choice: on or off, the provider (its id, as text) and the model.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Choice {
-    pub on: bool,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-}
-
-/// The workspace's choice, as kept.
-pub async fn choice(db: &Db) -> Choice {
-    let read = |key| async move { setting(db, key).await.ok().flatten().filter(|v| !v.trim().is_empty()) };
-    Choice { on: read(ON).await.as_deref() == Some("1"), provider: read(PROVIDER).await, model: read(MODEL).await }
-}
+/// How much of each draft is read, in characters (its end).
+const MAX_DRAFT: usize = 4000;
+/// How many of a person's words are learned from their messages at most: the newest.
+const LEARN_TOKENS: usize = 200_000;
+/// How many counts the people's suggestions hold in memory together, at most (each a few tens of bytes).
+const HELD_GRAMS: usize = 1_500_000;
+/// How many messages are read at a time while learning.
+const BATCH: i64 = 2_000;
 
 /// Whether the person `user` turned them off for themselves.
 async fn off_for(db: &Db, user: Id) -> bool {
     setting(db, &off_key(user)).await.ok().flatten().as_deref() == Some("1")
 }
 
-/// Whether the workspace of `state` writes its suggestions with the provider `id` (it may not be removed meanwhile).
-pub async fn uses(state: &AppState, id: Id) -> bool {
-    let choice = choice(&state.db).await;
-    choice.provider.as_deref().and_then(|p| p.trim().parse::<Id>().ok()) == Some(id)
-}
-
-/// `GET /api/suggestions`: whether they are on, and for the person asking; a head sees the choice and the providers.
+/// `GET /api/suggestions`: whether the person asking turned them off.
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Suggestions>> {
-    Ok(Json(shown(&state, &me).await?))
+    Ok(Json(Suggestions { off_for_me: off_for(&state.db, me.id).await }))
 }
 
-async fn shown(state: &AppState, me: &User) -> ApiResult<Suggestions> {
-    let choice = choice(&state.db).await;
-    let standing = crate::access::standing(&state.db, me).await?;
-    let manage = polybius_protocol::access::may(&standing, Act::SetSuggestions, None);
-    let (provider, model, providers) = if manage {
-        (choice.provider.clone(), choice.model.clone(), crate::providers::choices(state).await)
-    } else {
-        (None, None, Vec::new())
-    };
-    Ok(Suggestions { on: choice.on, off_for_me: off_for(&state.db, me.id).await, provider, model, manage, providers })
-}
-
-/// `PUT /api/suggestions`: a head turns them on or off for the workspace and chooses their provider and model; anyone
-/// turns them off or on again for themselves.
+/// `PUT /api/suggestions`: the person turns them off for themselves, or on again.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -116,47 +71,17 @@ pub async fn edit(
     if me.is_agent {
         return Err(ApiError::Forbidden(words("An agent has no suggestions.")));
     }
-    let before = choice(&state.db).await;
-    if form.on.is_some() || form.provider.is_some() || form.model.is_some() {
-        crate::access::require_of(&state.db, &me, Act::SetSuggestions).await?;
-    }
-    if let Some(provider) = form.provider.as_deref().map(str::trim) {
-        if provider.is_empty() {
-            set_setting(&state.db, PROVIDER, None).await?;
-        } else {
-            let id = provider.parse::<Id>().map_err(|_| ApiError::BadRequest("There is no such provider.".into()))?;
-            crate::providers::get(&state, id).await?.ok_or_else(|| ApiError::BadRequest("There is no such provider.".into()))?;
-            set_setting(&state.db, PROVIDER, Some(&id.to_string())).await?;
-        }
-    }
-    if let Some(model) = form.model.as_deref().map(str::trim) {
-        if model.chars().count() > 200 || model.chars().any(char::is_control) {
-            return Err(ApiError::BadRequest("A model's name is at most 200 characters.".into()));
-        }
-        set_setting(&state.db, MODEL, (!model.is_empty()).then_some(model)).await?;
-    }
-    let now_chosen = choice(&state.db).await;
-    match form.on {
-        Some(true) if now_chosen.provider.is_none() || now_chosen.model.is_none() => {
-            return Err(ApiError::BadRequest(words("Choose the provider and the model first.")));
-        }
-        Some(on) => set_setting(&state.db, ON, Some(if on { "1" } else { "0" })).await?,
-        None if now_chosen.provider.is_none() || now_chosen.model.is_none() => set_setting(&state.db, ON, Some("0")).await?,
-        None => {}
-    }
-    if choice(&state.db).await.on != before.on {
-        // (Everyone's message boxes start or stop asking.)
-        let space = crate::space::shown(&state).await?;
-        state.live.send_all(polybius_protocol::Event::SpaceUpdated(space));
-    }
     if let Some(off) = form.off_for_me {
         set_setting(&state.db, &off_key(me.id), off.then_some("1")).await?;
+        if off {
+            // (Nothing more is asked for them: their counts need not be held.)
+            state.live.words(|w| w.let_go(me.id));
+        }
     }
-    clear_cache();
-    Ok(Json(shown(&state, &me).await?))
+    Ok(Json(Suggestions { off_for_me: off_for(&state.db, me.id).await }))
 }
 
-/// `POST /api/channels/{id}/suggest`: how what the person is writing there might go on (empty: nothing to suggest).
+/// `POST /api/channels/{id}/suggest`: how what the person is writing there may go on (empty: nothing to suggest).
 pub async fn suggest(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -168,90 +93,51 @@ pub async fn suggest(
         return nothing();
     }
     let channel = crate::chat::accessible_channel(&state.db, id, &me).await?;
-    let choice = choice(&state.db).await;
-    let (true, Some(model)) = (choice.on, choice.model.as_deref()) else { return nothing() };
     if off_for(&state.db, me.id).await {
         return nothing();
     }
-    let Some(provider) = crate::providers::named(&state, choice.provider.as_deref()).await else { return nothing() };
-    let thread = match form.thread_root {
-        Some(root) => match crate::chat::message_by_id(&state.db, root).await? {
-            Some(message) if message.channel_id == channel.id => Some(message),
-            _ => return Err(ApiError::NotFound("This thread does not exist.".into())),
-        },
-        None => None,
-    };
-    let text = tail(&form.text.replace('\u{FFFC}', "[file]"), MAX_TEXT);
-    let mut messages = crate::chat::messages_in(&state.db, channel.id, form.thread_root, Some(PLACE_MESSAGES)).await?;
-    // (A long thread's first message, past the newest read, is read too.)
-    if let Some(root) = thread.filter(|root| messages.first().is_none_or(|m| m.id != root.id)) {
-        messages.insert(0, root);
-    }
-    let last = messages.last().map_or(0, |m| m.id);
-    let cached = format!("{}:{}:{}:{:?}:{last}:{text}", state.workspace.id, me.id, channel.id, form.thread_root);
-    if let Some(known) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(&cached).cloned() {
-        return Ok(Json(Suggestion { text: known }));
-    }
-    let users = crate::auth::all_users(&state.db).await?;
-    let name_of = |id: Id| {
-        users.iter().find(|u| u.id == id).map_or_else(|| "someone".to_owned(), |u| format!("{} (@{})", u.display_name, u.username))
-    };
-    let place = match channel.kind {
-        ChannelKind::Direct => {
-            let others = channel.members.iter().filter(|m| **m != me.id).map(|m| name_of(*m)).collect::<Vec<_>>();
-            if others.is_empty() {
-                "their own notes, a conversation with themselves".to_owned()
-            } else {
-                format!("a direct conversation with {}", others.join(", "))
-            }
+    ready(&state, me.id).await?;
+    // The drafts: those of this conversation (its other threads) count as the place's, the others as elsewhere; the
+    // one being written here is the box.
+    let mut here = Vec::new();
+    let mut elsewhere = Vec::new();
+    for ((_, channel_id, thread_root), body) in state.live.drafts(|d| d.written_by(me.id)) {
+        if channel_id == channel.id && thread_root == form.thread_root {
+            continue;
         }
-        ChannelKind::Channel if channel.topic.trim().is_empty() => format!("the channel #{}", channel.display_name),
-        ChannelKind::Channel => format!("the channel #{} ({})", channel.display_name, channel.topic.trim()),
-    };
-    let place = if form.thread_root.is_some() { format!("a thread in {place}") } else { place };
-    let lines = latest_lines(&messages, &name_of);
-    let own = own_lines(&state.db, me.id, channel.id).await?;
-    let space = crate::space::space(&state.db).await.map(|s| s.name).unwrap_or_default();
-    let partial = unfinished(&text);
-    let prompt = prompt(&Context {
-        workspace: &space,
-        place: &place,
-        me: &me,
-        language: form.language.as_deref(),
-        lines: &lines,
-        own: &own,
-        text: &text,
-        partial,
-    });
-    let key = match provider.key(&state.layout) {
-        Ok(key) => key,
-        Err(e) => {
-            tracing::error!("Provider {}'s key could not be opened: {e}", provider.id);
-            return nothing();
-        }
-    };
-    let answer = match ask(&provider, key.as_deref(), model, SYSTEM, &prompt).await {
-        Ok(answer) => answer,
-        Err(problem) => {
-            tracing::warn!("A suggestion could not be had from provider {}: {problem}", provider.id);
-            return nothing();
-        }
-    };
-    record(&state.accounts, state.workspace.id, me.id, provider.id, answer.input, answer.output).await;
-    let suggestion = continuation(&text, partial, &answer.text);
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.len() >= 500 {
-        cache.clear();
+        let body = tail(&body, MAX_DRAFT);
+        if channel_id == channel.id { here.push(body) } else { elsewhere.push(body) }
     }
-    cache.insert(cached, suggestion.clone());
-    Ok(Json(Suggestion { text: suggestion }))
+    let text = tail(&form.text, MAX_TEXT);
+    let text = state.live.words(|w| w.suggest(me.id, channel.id, &text, &here, &elsewhere));
+    Ok(Json(Suggestion { text }))
 }
 
-/// What was suggested lately, by who, where, after which message, for which text.
-static CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn clear_cache() {
-    CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+/// Makes sure the person's counts are held, learning them if they are not (unless another request is learning them
+/// meanwhile: nothing is suggested until they are).
+async fn ready(state: &AppState, user: Id) -> ApiResult<()> {
+    let Some(ticket) = state.live.words(|w| w.ticket(user)) else { return Ok(()) };
+    let state = state.clone();
+    // (In a task of its own: a request given up meanwhile leaves no one learning them for ever.)
+    let learned = tokio::spawn(async move {
+        let learned = match learn(&state.db, user).await {
+            Ok((written, newest)) => {
+                tokio::task::spawn_blocking(move || Model::of(written, newest)).await.map_err(|_| ApiError::Internal)
+            }
+            Err(e) => Err(e),
+        };
+        state.live.words(|w| match learned {
+            Ok(model) => {
+                w.hold(user, model, ticket);
+                Ok(())
+            }
+            Err(e) => {
+                w.given_up(user);
+                Err(e)
+            }
+        })
+    });
+    learned.await.unwrap_or(Err(ApiError::Internal))
 }
 
 /// The end of `text`, `max` characters at most.
@@ -260,465 +146,789 @@ fn tail(text: &str, max: usize) -> String {
     text.chars().skip(count.saturating_sub(max)).collect()
 }
 
-/// The start of `text`, `max` characters at most (an ellipsis where it was cut).
-fn head(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut cut: String = text.chars().take(max).collect();
-    cut.push('…');
-    cut
+// ---------------------------------------------------------------------------------------------------------------------
+// What is learned from.
+
+/// A message the person wrote, as learned: its id, its place, its thread, and its words.
+pub struct Written {
+    id: Id,
+    channel_id: Id,
+    thread_root: Option<Id>,
+    text: String,
 }
 
-/// A message as the model reads it: its words (a file's place said), and its voice messages' transcripts.
-fn said(message: &Message, max: usize) -> String {
-    let body = polybius_protocol::marks::replace(&message.body, |_| Some("[file]".to_owned()));
-    let mut out = body.trim().to_owned();
-    for attachment in &message.attachments {
-        if let Some(transcript) = attachment.transcript.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(&format!("[voice message: \"{transcript}\"]"));
-        }
-    }
-    head(&out.replace('\n', " ⏎ "), max)
+/// Whether a message is its author's own words: not one an agent wrote in their name, nor a card or a notice.
+fn own_words(message: &Message) -> bool {
+    message.via.is_none()
+        && message.push.is_none()
+        && message.pull.is_none()
+        && message.permission.is_none()
+        && !message.by_polybius
+        && message.notice.is_none()
 }
 
-/// The place's latest messages, one a line, as many of the newest as fit, oldest first.
-fn latest_lines(messages: &[Message], name_of: &impl Fn(Id) -> String) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut used = 0;
-    for message in messages.iter().rev() {
-        let words = said(message, MESSAGE_CHARS);
-        if words.is_empty() {
-            continue;
-        }
-        let line = format!("{}: {words}", name_of(message.author_id));
-        used += line.chars().count();
-        if used > PLACE_CHARS {
-            break;
-        }
-        lines.push(line);
-    }
-    lines.reverse();
-    lines
-}
-
-/// The person's own latest messages elsewhere than `here`, oldest first.
-async fn own_lines(db: &Db, me: Id, here: Id) -> ApiResult<Vec<String>> {
-    let ids = {
-        let conn = db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT id FROM messages WHERE author_id = ?1 AND channel_id != ?2 ORDER BY id DESC LIMIT ?3",
-                (me, here, OWN_MESSAGES),
-            )
-            .await?;
-        let mut ids = Vec::new();
-        while let Some(row) = rows.next().await? {
-            ids.push(row.get::<Id>(0)?);
-        }
-        ids
-    };
-    let mut messages = crate::chat::messages_by_ids(db, &ids).await?;
-    messages.sort_by_key(|m| m.id);
-    Ok(messages.iter().map(|m| said(m, OWN_CHARS)).filter(|s| !s.is_empty()).collect())
-}
-
-/// The sentence still being written at the end of `text` (empty after a finished sentence, a line's end, or nothing).
-fn unfinished(text: &str) -> &str {
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        let ends = match c {
-            '\n' => true,
-            '.' | '!' | '?' | '…' | '。' | '！' | '？' => chars.peek().is_some_and(|(_, next)| next.is_whitespace()),
-            _ => false,
-        };
-        if ends {
-            start = at + c.len_utf8();
-        }
-    }
-    let rest = text[start..].trim_start();
-    // (A sentence just ended, without its space yet: none under way.)
-    if rest.ends_with(['.', '!', '?', '…']) && rest.chars().count() > 1 { "" } else { rest }
-}
-
-/// What the model is told every time.
-const SYSTEM: &str = "You suggest how a person's chat message goes on while they write it, in their team's chat. \
-You write as that person, in their voice, their language and their style, never as an assistant, and never to the \
-reader. Answer with the suggested words only: no quotes, no explanation, no notes, no markup around them. Keep it \
-short: at most the rest of the sentence being written, or, when nothing of a sentence is written yet, one sentence \
-that would plausibly come next. Never more than one sentence. When you have no good guess, answer with nothing at all.";
-
-struct Context<'a> {
-    workspace: &'a str,
-    place: &'a str,
-    me: &'a User,
-    language: Option<&'a str>,
-    lines: &'a [String],
-    own: &'a [String],
-    text: &'a str,
-    partial: &'a str,
-}
-
-/// What the model is asked, with all it is given.
-fn prompt(c: &Context) -> String {
-    let who = format!("{} (@{})", c.me.display_name, c.me.username);
-    let mut out = format!("Workspace: {}\nWhere they write: {}\nThe person writing: {who}\n", c.workspace, c.place);
-    if !c.me.bio.trim().is_empty() {
-        out.push_str(&format!("Their bio: {}\n", head(c.me.bio.trim(), 400)));
-    }
-    if let Some(language) = c.language.filter(|l| !l.trim().is_empty()) {
-        out.push_str(&format!("Their app is shown in the language: {language}\n"));
-    }
-    out.push_str("\nThe latest messages here, oldest first:\n");
-    if c.lines.is_empty() {
-        out.push_str("(none yet)\n");
-    }
-    for line in c.lines {
-        out.push_str(line);
+/// What of a message is learned: its text, then each voice message's transcript (each a text of its own: the order
+/// changes nothing).
+fn said<'a>(body: &str, transcripts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = body.to_owned();
+    for transcript in transcripts {
         out.push('\n');
-    }
-    if !c.own.is_empty() {
-        out.push_str(&format!("\nSome of {who}'s own latest messages elsewhere, for their style:\n"));
-        for line in c.own {
-            out.push_str("- ");
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if c.text.trim().is_empty() {
-        out.push_str(&format!(
-            "\n{who} has written nothing yet. Answer with the first sentence they would most likely write here, or with \
-             nothing if no message from them is likely now."
-        ));
-    } else if c.partial.is_empty() {
-        out.push_str(&format!(
-            "\nWhat {who} has written so far:\n<<<\n{}\n>>>\nAnswer with the one sentence they would most likely write next.",
-            c.text
-        ));
-    } else {
-        out.push_str(&format!(
-            "\nWhat {who} has written so far:\n<<<\n{}\n>>>\nThe sentence they are writing starts \"{}\". Answer with that \
-             sentence whole, from its first word to its end, exactly as typed where it is typed.",
-            c.text, c.partial
-        ));
+        out.push_str(transcript);
     }
     out
 }
 
-/// A provider's answer: its words and what it used.
-struct Answer {
-    text: String,
-    input: u64,
-    output: u64,
-}
-
-/// Asks the provider for the words, in its API's way, with no thinking.
-async fn ask(provider: &Stored, key: Option<&str>, model: &str, system: &str, prompt: &str) -> Result<Answer, String> {
-    let client = reqwest::Client::builder().timeout(ANSWERING).build().map_err(|e| e.to_string())?;
-    let style = provider.kind().style;
-    let (path, body) = match style {
-        Style::Anthropic => (
-            "messages",
-            json!({
-                "model": model,
-                "max_tokens": MAX_TOKENS,
-                "system": system,
-                "messages": [{ "role": "user", "content": prompt }],
-            }),
-        ),
-        Style::OpenAi => {
-            let mut body = json!({
-                "model": model,
-                "messages": [{ "role": "system", "content": system }, { "role": "user", "content": prompt }],
-            });
-            match provider.kind().id {
-                // (OpenAI's newer models take only this, and refuse a temperature other than theirs.)
-                "openai" => body["max_completion_tokens"] = json!(MAX_TOKENS),
-                kind => {
-                    body["max_tokens"] = json!(MAX_TOKENS);
-                    body["temperature"] = json!(0.3);
-                    match kind {
-                        "openrouter" => body["reasoning"] = json!({ "enabled": false }),
-                        "ollama" => {
-                            body["reasoning_effort"] = json!("none");
-                            body["think"] = json!(false);
-                        }
-                        _ => body["chat_template_kwargs"] = json!({ "enable_thinking": false }),
-                    }
-                }
+/// The person's own messages, newest first, up to `LEARN_TOKENS` words, as `Live` would tell them (mentions shown).
+/// Answers whether they are the newest only (the person wrote more).
+async fn learn(db: &Db, user: Id) -> ApiResult<(Vec<Written>, bool)> {
+    let handles = crate::mentions::handles(db).await;
+    let mut written = Vec::new();
+    let mut words = 0;
+    let mut before = Id::MAX;
+    loop {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT m.id, m.channel_id, m.thread_root, m.body FROM messages m
+                 WHERE m.author_id = ?1 AND m.id < ?2 AND m.push IS NULL AND m.via_agent IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.message_id = m.id)
+                 ORDER BY m.id DESC LIMIT ?3",
+                (user, before, BATCH),
+            )
+            .await?;
+        let mut batch = Vec::new();
+        while let Some(row) = rows.next().await? {
+            batch.push(Written { id: row.get(0)?, channel_id: row.get(1)?, thread_root: row.get(2)?, text: row.get(3)? });
+        }
+        drop(rows);
+        let Some(last) = batch.last().map(|w| w.id) else { break };
+        let mut transcripts: HashMap<Id, Vec<String>> = HashMap::new();
+        let mut rows = conn
+            .query(
+                "SELECT a.message_id, a.transcript FROM attachments a JOIN messages m ON m.id = a.message_id
+                 WHERE m.author_id = ?1 AND m.id < ?2 AND m.id >= ?3 AND a.transcript IS NOT NULL",
+                (user, before, last),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            transcripts.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        drop(rows);
+        drop(conn);
+        let full = batch.len() == usize::try_from(BATCH).unwrap_or(usize::MAX);
+        for mut message in batch {
+            if message.text.contains("<@") {
+                message.text = crate::mentions::shown(&message.text, &handles);
             }
-            ("chat/completions", body)
+            let heard = transcripts.remove(&message.id).unwrap_or_default();
+            message.text = said(&message.text, heard.iter().map(String::as_str));
+            words += message.text.split_whitespace().count();
+            written.push(message);
+            if words >= LEARN_TOKENS {
+                return Ok((written, true));
+            }
         }
-    };
-    let mut request = client.post(format!("{}/{path}", provider.url)).json(&body);
-    if let Some(key) = key {
-        for (name, value) in crate::providers::authorization(style, key) {
-            request = request.header(name, value);
-        }
-    }
-    if style == Style::Anthropic {
-        request = request.header("anthropic-version", ANTHROPIC_VERSION);
-    }
-    let answer = request.send().await.map_err(|e| e.without_url().to_string())?;
-    let status = answer.status();
-    if !status.is_success() {
-        let said = answer.text().await.unwrap_or_default();
-        return Err(format!("it answered {status}: {}", head(&said, 300)));
-    }
-    let body: Value = answer.json().await.map_err(|_| "its answer was not JSON".to_owned())?;
-    let count = |v: &Value| v.as_u64().unwrap_or(0);
-    Ok(match style {
-        Style::Anthropic => Answer {
-            text: body["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| b["text"].as_str())
-                .collect::<String>(),
-            input: count(&body["usage"]["input_tokens"]),
-            output: count(&body["usage"]["output_tokens"]),
-        },
-        Style::OpenAi => Answer {
-            text: body["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_owned(),
-            input: count(&body["usage"]["prompt_tokens"]),
-            output: count(&body["usage"]["completion_tokens"]),
-        },
-    })
-}
-
-/// What to show after `text` from the model's `answer`: the rest of the sentence `partial` (the end of `text`) when
-/// the answer starts with it, else the answer as what comes next, a space before it where words would run together.
-fn continuation(text: &str, partial: &str, answer: &str) -> String {
-    let mut answer = answer.to_owned();
-    // (A model that thinks aloud anyway: its thoughts are not the answer.)
-    while let (Some(start), Some(end)) = (answer.find("<think>"), answer.find("</think>")) {
-        if end < start {
+        if !full {
             break;
         }
-        answer.replace_range(start..end + "</think>".len(), "");
+        before = last;
     }
-    let answer = answer.trim().trim_start_matches("<<<").trim_end_matches(">>>").trim();
-    let answer = answer.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
-    let answer = strip_quotes(answer);
-    if answer.is_empty() {
-        return String::new();
-    }
-    let rest = match after_prefix(answer, partial) {
-        Some(rest) => rest.to_owned(),
-        None => {
-            let joins = text.chars().last().is_some_and(|c| !c.is_whitespace())
-                && answer.chars().next().is_some_and(char::is_alphanumeric);
-            if joins { format!(" {answer}") } else { answer.to_owned() }
+    Ok((written, false))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Words.
+
+/// What a text is made of, as counted: a sentence's start, a number, or a word (as written).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Start,
+    Number,
+    Word(&'a str),
+}
+
+/// What joins two parts of a word when it stands between letters or digits (`don't`, `e-mail`, `v1.2`).
+const JOINERS: [char; 5] = ['\'', '’', '-', '_', '.'];
+/// What ends a sentence.
+const ENDS: [char; 7] = ['.', '!', '?', '…', '。', '！', '？'];
+/// What a word may follow with no space before it.
+const OPENERS: [char; 10] = ['(', '[', '{', '"', '\'', '«', '“', '‘', '¿', '¡'];
+
+/// A text's words, each sentence begun by a start (a text begins with one). A line's end ends a sentence; code
+/// (between backticks), links and quoted lines (`>`) are not words, and break the sentence where they stand.
+fn tokens(text: &str) -> Vec<Token<'_>> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let at = |i: usize| chars.get(i).map_or(text.len(), |(at, _)| *at);
+    let alnum = |i: usize| chars.get(i).is_some_and(|(_, c)| c.is_alphanumeric());
+    let mut out = vec![Token::Start];
+    let start = |out: &mut Vec<Token<'_>>| {
+        if out.last() != Some(&Token::Start) {
+            out.push(Token::Start);
         }
     };
-    let rest = if text.ends_with(char::is_whitespace) { rest.trim_start().to_owned() } else { rest };
-    let cut = head(&rest, MAX_CHARS);
-    if cut.trim().is_empty() { String::new() } else { cut }
-}
-
-/// The answer without quotes around it all.
-fn strip_quotes(answer: &str) -> &str {
-    for (open, close) in [('"', '"'), ('“', '”'), ('«', '»')] {
-        let quotes =
-            if open == close { answer.matches(open).count() } else { answer.matches(open).count() + answer.matches(close).count() };
-        if answer.chars().count() > 2 && answer.starts_with(open) && answer.ends_with(close) && quotes == 2 {
-            return answer[open.len_utf8()..answer.len() - close.len_utf8()].trim();
+    let mut line_start = true;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i].1;
+        if c == '\n' {
+            start(&mut out);
+            line_start = true;
+            i += 1;
+            continue;
         }
-    }
-    answer
-}
-
-/// What follows `prefix` at the start of `answer`, letters' case and runs of spaces aside (none if it does not start
-/// with it; an empty prefix gives nothing either, the answer being a new sentence).
-fn after_prefix<'a>(answer: &'a str, prefix: &str) -> Option<&'a str> {
-    if prefix.trim().is_empty() {
-        return None;
-    }
-    let mut rest = answer.char_indices().peekable();
-    let mut wanted = prefix.chars().peekable();
-    while let Some(want) = wanted.next() {
-        if want.is_whitespace() {
-            while wanted.peek().is_some_and(|c| c.is_whitespace()) {
-                wanted.next();
-            }
-            if !rest.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-                // (A space typed last, which the answer may hold or not.)
-                if wanted.peek().is_none() {
-                    break;
-                }
-                return None;
-            }
-            while rest.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-                rest.next();
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let rest = &text[at(i)..];
+        if line_start && c == '>' {
+            // (A quote: someone else's words, to the line's end.)
+            while i < chars.len() && chars[i].1 != '\n' {
+                i += 1;
             }
             continue;
         }
-        let (_, got) = rest.next()?;
-        if !got.to_lowercase().eq(want.to_lowercase()) {
-            return None;
+        line_start = false;
+        if c == '`' {
+            // Code: a block to its closing fence, a span to its closing backtick on its line.
+            let fence = rest.starts_with("```");
+            let open = if fence { 3 } else { 1 };
+            let closing = if fence { rest[3..].find("```") } else { rest[1..].find(['`', '\n']).filter(|e| rest[1 + e..].starts_with('`')) };
+            // (A backtick left open is passed over.)
+            if closing.is_none() && !fence {
+                i += 1;
+                continue;
+            }
+            let end = at(i) + closing.map_or(rest.len(), |e| open + e + open);
+            while i < chars.len() && at(i) < end {
+                i += 1;
+            }
+            start(&mut out);
+            continue;
         }
+        if c.is_alphanumeric() || (c == '@' && alnum(i + 1)) {
+            let lower = rest.get(..8).unwrap_or(rest).to_lowercase();
+            let link = lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.");
+            let mut j = i + 1;
+            while j < chars.len() {
+                let d = chars[j].1;
+                if d.is_alphanumeric() {
+                    j += 1;
+                } else if JOINERS.contains(&d) && alnum(j + 1) {
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            if link || text[at(j)..].starts_with("://") {
+                while i < chars.len() && !chars[i].1.is_whitespace() {
+                    i += 1;
+                }
+                start(&mut out);
+                continue;
+            }
+            let word = &text[at(i)..at(j)];
+            out.push(if word.chars().any(char::is_alphabetic) { Token::Word(word) } else { Token::Number });
+            i = j;
+            continue;
+        }
+        if ENDS.contains(&c) {
+            start(&mut out);
+        }
+        i += 1;
     }
-    let at = rest.peek().map_or(answer.len(), |(at, _)| *at);
-    Some(&answer[at..])
+    out
 }
 
-/// Counts what a suggestion used of a provider, for the person it was for, in the workspace (by day).
-async fn record(accounts: &Db, workspace: Id, user: Id, provider: Id, input: u64, output: u64) {
-    let day = now() / 86_400_000;
-    let (input, output) = (i64::try_from(input).unwrap_or(i64::MAX), i64::try_from(output).unwrap_or(i64::MAX));
-    let conn = accounts.conn().await;
-    let counted = conn
-        .execute(
-            "INSERT INTO suggestion_usage (workspace_id, user_id, provider_id, day, requests, input_tokens, output_tokens)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
-             ON CONFLICT (workspace_id, user_id, provider_id, day) DO UPDATE SET requests = requests + 1,
-                 input_tokens = input_tokens + excluded.input_tokens, output_tokens = output_tokens + excluded.output_tokens",
-            (workspace, user, provider, day, input, output),
-        )
-        .await;
-    if let Err(e) = counted {
-        tracing::warn!("What a suggestion used of provider {provider} could not be counted: {e}");
+/// A word's key: in lowercase, with one apostrophe.
+fn key_of(word: &str) -> String {
+    word.to_lowercase().replace('’', "'")
+}
+
+/// The keys of a sentence's start and of a number (no word has `<` in it).
+const START_KEY: &str = "<s>";
+const NUMBER_KEY: &str = "<n>";
+
+fn token_key(token: Token<'_>) -> String {
+    match token {
+        Token::Start => START_KEY.to_owned(),
+        Token::Number => NUMBER_KEY.to_owned(),
+        Token::Word(word) => key_of(word),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// One person's counts.
+
+/// A word's number in a person's counts.
+type Key = u32;
+const START: Key = 0;
+const NUMBER: Key = 1;
+/// No word: a shorter run.
+const NONE: Key = u32::MAX;
+/// A count's place (0: everywhere; else a conversation's number in the counts), the two words before (`NONE` for a
+/// shorter run), and the word.
+type Gram = (u32, Key, Key, Key);
+
+/// One way a word is written, and how often, at a sentence's start and elsewhere.
+#[derive(Clone, Debug, Default)]
+struct Form {
+    text: Box<str>,
+    at_start: u32,
+    elsewhere: u32,
+}
+
+/// What was learned of one message: its place, its thread, and its words (each a word and the form it had).
+struct Learnt {
+    place: u32,
+    thread: Option<Id>,
+    words: Box<[(Key, u16)]>,
+}
+
+/// One person's counts.
+pub struct Model {
+    /// Each word's number, by its key, in order (for the words a beginning starts).
+    keys: BTreeMap<Box<str>, Key>,
+    /// The same, to look one up quickly.
+    ids: HashMap<Box<str>, Key>,
+    /// Each word's key, and the forms it was written in, by its number.
+    names: Vec<Box<str>>,
+    forms: Vec<Vec<Form>>,
+    grams: BTreeMap<Gram, u32>,
+    /// While it is first learned: the runs counted, gathered before they go into `grams` all at once.
+    gathered: Option<Vec<Gram>>,
+    /// Each conversation's number in `grams`.
+    places: HashMap<Id, u32>,
+    learned: HashMap<Id, Learnt>,
+    /// How many words were learned.
+    tokens: usize,
+    /// The oldest message learned, when the newest only were (0: all were).
+    oldest: Id,
+    /// How the person begins a sentence: with a capital, or not.
+    starts: (u32, u32),
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        let mut model = Self {
+            keys: BTreeMap::new(),
+            ids: HashMap::new(),
+            names: Vec::new(),
+            forms: Vec::new(),
+            grams: BTreeMap::new(),
+            gathered: None,
+            places: HashMap::new(),
+            learned: HashMap::new(),
+            tokens: 0,
+            oldest: 0,
+            starts: (0, 0),
+        };
+        for special in [START_KEY, NUMBER_KEY] {
+            model.intern(special, special);
+        }
+        model
+    }
+}
+
+impl Model {
+    /// The counts of the messages `written` (each once, newest first, as `learn` reads them), the newest only if
+    /// `newest` (the person wrote more).
+    fn of(written: Vec<Written>, newest: bool) -> Self {
+        let mut model = Self { gathered: Some(Vec::new()), ..Self::default() };
+        let mut last = None;
+        for message in written {
+            model.learn(message.id, message.channel_id, message.thread_root, &message.text);
+            last = Some(message.id);
+        }
+        // (Sorted, then counted in one pass: much quicker than one by one into the tree.)
+        let mut gathered = model.gathered.take().unwrap_or_default();
+        gathered.sort_unstable();
+        let mut runs: Vec<(Gram, u32)> = Vec::new();
+        for gram in gathered {
+            match runs.last_mut() {
+                Some((last, n)) if *last == gram => *n += 1,
+                _ => runs.push((gram, 1)),
+            }
+        }
+        model.grams = runs.into_iter().collect();
+        if newest {
+            model.oldest = last.unwrap_or(0);
+        }
+        model
+    }
+
+    /// How much it holds, in counts (its words learned weigh a quarter of one each).
+    fn size(&self) -> usize {
+        self.grams.len() + self.tokens / 4
+    }
+
+    /// A word's number and its form's, made if new.
+    fn intern(&mut self, key: &str, form: &str) -> (Key, u16) {
+        let id = match self.ids.get(key) {
+            Some(id) => *id,
+            None => {
+                let id = Key::try_from(self.names.len()).unwrap_or(NONE - 1);
+                self.keys.insert(key.into(), id);
+                self.ids.insert(key.into(), id);
+                self.names.push(key.into());
+                self.forms.push(Vec::new());
+                id
+            }
+        };
+        let forms = &mut self.forms[id as usize];
+        let index = match forms.iter().position(|f| &*f.text == form) {
+            Some(index) => index,
+            None if forms.len() < usize::from(u16::MAX) => {
+                forms.push(Form { text: form.into(), ..Form::default() });
+                forms.len() - 1
+            }
+            None => 0,
+        };
+        (id, u16::try_from(index).unwrap_or(0))
+    }
+
+    fn place(&mut self, channel_id: Id) -> u32 {
+        let next = u32::try_from(self.places.len() + 1).unwrap_or(u32::MAX);
+        *self.places.entry(channel_id).or_insert(next)
+    }
+
+    /// Counts the message `id` (or counts it anew, as it is now).
+    fn learn(&mut self, id: Id, channel_id: Id, thread: Option<Id>, text: &str) {
+        if self.oldest != 0 && id < self.oldest {
+            return;
+        }
+        self.unlearn(id);
+        let place = self.place(channel_id);
+        let words: Box<[(Key, u16)]> = tokens(text)
+            .into_iter()
+            .map(|t| match t {
+                Token::Start => (START, 0),
+                Token::Number => (NUMBER, 0),
+                Token::Word(word) => self.intern(&key_of(word), word),
+            })
+            .collect();
+        self.count(place, &words, true);
+        self.tokens += words.len();
+        self.learned.insert(id, Learnt { place, thread, words });
+    }
+
+    /// Takes the message `id` out of the counts, and its thread's replies with it (a thread goes with its first
+    /// message).
+    fn forget(&mut self, id: Id) {
+        let replies: Vec<Id> = self.learned.iter().filter(|(_, l)| l.thread == Some(id)).map(|(id, _)| *id).collect();
+        for gone in std::iter::once(id).chain(replies) {
+            self.unlearn(gone);
+        }
+    }
+
+    /// Takes the message `id` alone out of the counts.
+    fn unlearn(&mut self, id: Id) {
+        if let Some(learnt) = self.learned.remove(&id) {
+            self.count(learnt.place, &learnt.words, false);
+            self.tokens -= learnt.words.len();
+        }
+    }
+
+    /// Takes every message of the conversation `channel_id` out of the counts.
+    fn forget_place(&mut self, channel_id: Id) {
+        let Some(place) = self.places.get(&channel_id).copied() else { return };
+        let gone: Vec<Id> = self.learned.iter().filter(|(_, l)| l.place == place).map(|(id, _)| *id).collect();
+        for id in gone {
+            self.forget(id);
+        }
+    }
+
+    /// Adds (or takes out) the runs of `words`, learned in `place`.
+    fn count(&mut self, place: u32, words: &[(Key, u16)], add: bool) {
+        let change = |grams: &mut BTreeMap<Gram, u32>, gathered: &mut Option<Vec<Gram>>, gram: Gram| {
+            if let Some(gathered) = gathered {
+                // (Each message is learned once then: nothing is taken out.)
+                if add {
+                    gathered.push(gram);
+                }
+            } else if add {
+                *grams.entry(gram).or_insert(0) += 1;
+            } else if let Some(n) = grams.get_mut(&gram) {
+                *n -= 1;
+                if *n == 0 {
+                    grams.remove(&gram);
+                }
+            }
+        };
+        let step = |n: &mut u32| if add { *n += 1 } else { *n = n.saturating_sub(1) };
+        for i in 1..words.len() {
+            let (word, form) = words[i];
+            if word == START {
+                continue;
+            }
+            let before = words[i - 1].0;
+            let further = if i >= 2 && before != START { words[i - 2].0 } else { NONE };
+            for at in [0, place] {
+                change(&mut self.grams, &mut self.gathered, (at, NONE, NONE, word));
+                change(&mut self.grams, &mut self.gathered, (at, NONE, before, word));
+                if further != NONE {
+                    change(&mut self.grams, &mut self.gathered, (at, further, before, word));
+                }
+            }
+            if word == NUMBER {
+                continue;
+            }
+            let Some(form) = self.forms[word as usize].get_mut(usize::from(form)) else { continue };
+            if before == START {
+                step(&mut form.at_start);
+                match form.text.chars().next() {
+                    Some(c) if c.is_uppercase() => step(&mut self.starts.0),
+                    Some(c) if c.is_lowercase() => step(&mut self.starts.1),
+                    _ => {}
+                }
+            } else {
+                step(&mut form.elsewhere);
+            }
+        }
+    }
+
+    /// The words that followed `before` (the two words before, `NONE` for a shorter run) in `place`, starting with
+    /// `beginning`, with their counts.
+    fn followers(&self, place: u32, before: (Key, Key), beginning: &str, found: &mut HashMap<String, u32>) {
+        let mut take = |word: Key, n: u32| {
+            if word != START && word != NUMBER {
+                *found.entry(self.names[word as usize].to_string()).or_insert(0) += n;
+            }
+        };
+        if before == (NONE, NONE) {
+            // (Every word: those the beginning starts, found in order.)
+            let from = Bound::Included(beginning);
+            for (key, word) in self.keys.range::<str, _>((from, Bound::Unbounded)) {
+                if !key.starts_with(beginning) {
+                    break;
+                }
+                if let Some(n) = self.grams.get(&(place, NONE, NONE, *word)) {
+                    take(*word, *n);
+                }
+            }
+            return;
+        }
+        let range = (place, before.0, before.1, 0)..=(place, before.0, before.1, NONE);
+        for ((_, _, _, word), n) in self.grams.range(range) {
+            if self.names[*word as usize].starts_with(beginning) {
+                take(*word, *n);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The next word.
+
+/// What is read at a request besides the counts, as words: what the box holds (without the word under way), the
+/// person's other drafts in the place, and their drafts elsewhere.
+struct Around<'a> {
+    written: &'a [Token<'a>],
+    here: &'a [Vec<Token<'a>>],
+    elsewhere: &'a [Vec<Token<'a>>],
+}
+
+impl<'a> Around<'a> {
+    /// The texts counted at `level`: the box and the place's drafts, and everywhere the others too.
+    fn texts(&self, level: Level) -> impl Iterator<Item = &'a [Token<'a>]> + use<'a> {
+        let others = if level == Level::Everywhere { self.elsewhere } else { &[] };
+        std::iter::once(self.written).chain(self.here.iter().map(Vec::as_slice)).chain(others.iter().map(Vec::as_slice))
+    }
+}
+
+/// Where a word is looked for: in the place, or everywhere.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Here,
+    Everywhere,
+}
+
+/// The two words before, as keys (none for a shorter run).
+type Before<'a> = (Option<&'a str>, Option<&'a str>);
+
+/// What is suggested after `text`, written in the conversation `channel_id`, from `model`, and the person's drafts in
+/// the place (`here`) and elsewhere.
+fn next_words(model: &Model, channel_id: Id, text: &str, here: &[Vec<Token<'_>>], elsewhere: &[Vec<Token<'_>>]) -> String {
+    let place = model.places.get(&channel_id).copied();
+    let all = tokens(text);
+    // The word under way: the last, when the text ends in it (or in what joins it to more, or an `@` begun).
+    let last_end = match all.last() {
+        Some(Token::Word(w)) => Some((w.as_ptr() as usize - text.as_ptr() as usize + w.len(), *w)),
+        _ => None,
+    };
+    let (written, beginning): (&[Token<'_>], String) = match (last_end, text.chars().last()) {
+        (Some((end, word)), _) if end == text.len() => (&all[..all.len() - 1], word.to_owned()),
+        (Some((end, word)), Some(c)) if end + c.len_utf8() == text.len() && JOINERS[..4].contains(&c) => {
+            (&all[..all.len() - 1], format!("{word}{c}"))
+        }
+        (_, Some('@')) if text[..text.len() - 1].chars().last().is_none_or(|c| !c.is_alphanumeric()) => (&all[..], "@".to_owned()),
+        // (A number under way: nothing.)
+        (_, Some(c)) if c.is_alphanumeric() => return String::new(),
+        _ => (&all[..], String::new()),
+    };
+    let around = &Around { written, here, elsewhere };
+    let keys: Vec<String> = written.iter().rev().take(2).map(|t| token_key(*t)).collect();
+    let before = keys.first().map(String::as_str).unwrap_or(START_KEY);
+    let further = keys.get(1).map(String::as_str).filter(|_| before != START_KEY);
+    let typed = key_of(&beginning);
+    let Some(word) = best(model, place, around, (further, Some(before)), &typed) else { return String::new() };
+    if !typed.is_empty() && word == typed {
+        // The word is written whole: the next one, after a space.
+        let further = Some(before).filter(|b| *b != START_KEY);
+        let Some(next) = best(model, place, around, (further, Some(&word)), "") else { return String::new() };
+        return format!(" {}", form_of(model, around, &next, false));
+    }
+    let form = form_of(model, around, &word, before == START_KEY);
+    if typed.is_empty() {
+        let space = text.chars().last().is_some_and(|c| !c.is_whitespace() && !OPENERS.contains(&c));
+        return if space { format!(" {form}") } else { form };
+    }
+    // (The rest of the word, after what is typed as typed.)
+    let typed_chars = beginning.chars().count();
+    if form.chars().count() <= typed_chars {
+        return String::new();
+    }
+    form.chars().skip(typed_chars).collect()
+}
+
+/// The likeliest word after `before` starting with `beginning` (lowercase): the longest run first, the place before
+/// everywhere at each length, a word alone only when something of it is typed.
+fn best(model: &Model, place: Option<u32>, around: &Around<'_>, before: Before<'_>, beginning: &str) -> Option<String> {
+    let runs: [Option<Before<'_>>; 3] = [
+        before.0.is_some().then_some(before),
+        Some((None, before.1)),
+        (!beginning.is_empty()).then_some((None, None)),
+    ];
+    for run in runs.into_iter().flatten() {
+        for level in [Level::Here, Level::Everywhere] {
+            let mut found = HashMap::new();
+            let at = match level {
+                Level::Here => place,
+                Level::Everywhere => Some(0),
+            };
+            if let Some(at) = at
+                && let Some(ids) = ids_of(model, run)
+            {
+                model.followers(at, ids, beginning, &mut found);
+            }
+            for words in around.texts(level) {
+                followers_in(words, run, beginning, &mut found);
+            }
+            // (The most counted; of equal counts, the first in alphabetical order.)
+            if let Some((word, _)) = found.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))) {
+                return Some(word);
+            }
+        }
+    }
+    None
+}
+
+/// The numbers of the words before, as the counts know them (none if one of them is unknown there).
+fn ids_of(model: &Model, before: Before<'_>) -> Option<(Key, Key)> {
+    let id = |word: Option<&str>| match word {
+        None => Some(NONE),
+        Some(word) => model.ids.get(word).copied(),
+    };
+    Some((id(before.0)?, id(before.1)?))
+}
+
+/// Counts, in `words`, the words that followed `before` starting with `beginning`.
+fn followers_in(words: &[Token<'_>], before: Before<'_>, beginning: &str, found: &mut HashMap<String, u32>) {
+    for i in 1..words.len() {
+        let Token::Word(word) = words[i] else { continue };
+        let previous = token_key(words[i - 1]);
+        let matches = match before {
+            (None, None) => true,
+            (None, Some(b)) => previous == b,
+            (Some(f), Some(b)) => previous == b && b != START_KEY && i >= 2 && token_key(words[i - 2]) == f,
+            (Some(_), None) => false,
+        };
+        let key = key_of(word);
+        if matches && key.starts_with(beginning) {
+            *found.entry(key).or_insert(0) += 1;
+        }
+    }
+}
+
+/// How the word `key` is written, at a sentence's start or elsewhere: its form written there most (of equal counts,
+/// the first in alphabetical order); one never written there takes the capital a start has, or loses the one it had
+/// only there.
+fn form_of(model: &Model, around: &Around<'_>, key: &str, at_start: bool) -> String {
+    let mut forms: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut starts = model.starts;
+    if let Some(id) = model.ids.get(key) {
+        for form in &model.forms[*id as usize] {
+            let counted = forms.entry(form.text.to_string()).or_default();
+            counted.0 += form.at_start;
+            counted.1 += form.elsewhere;
+        }
+    }
+    for words in around.texts(Level::Everywhere) {
+        for i in 1..words.len() {
+            let Token::Word(word) = words[i] else { continue };
+            let first = words[i - 1] == Token::Start;
+            if first {
+                match word.chars().next() {
+                    Some(c) if c.is_uppercase() => starts.0 += 1,
+                    Some(c) if c.is_lowercase() => starts.1 += 1,
+                    _ => {}
+                }
+            }
+            if key_of(word) == key {
+                let counted = forms.entry(word.to_owned()).or_default();
+                if first { counted.0 += 1 } else { counted.1 += 1 }
+            }
+        }
+    }
+    let pick = |there: fn(&(u32, u32)) -> u32| {
+        forms.iter().filter(|(_, n)| there(n) > 0).max_by(|a, b| there(a.1).cmp(&there(b.1)).then_with(|| b.0.cmp(a.0)))
+    };
+    let (here, other): (fn(&(u32, u32)) -> u32, fn(&(u32, u32)) -> u32) =
+        if at_start { (|n| n.0, |n| n.1) } else { (|n| n.1, |n| n.0) };
+    if let Some((form, _)) = pick(here) {
+        return form.clone();
+    }
+    let Some((form, _)) = pick(other) else { return key.to_owned() };
+    let mut chars = form.chars();
+    let Some(first) = chars.next() else { return form.clone() };
+    let rest = chars.as_str();
+    if at_start && first.is_lowercase() && starts.0 > starts.1 {
+        format!("{}{rest}", first.to_uppercase())
+    } else if !at_start && first.is_uppercase() && !rest.chars().any(char::is_uppercase) {
+        format!("{}{rest}", first.to_lowercase())
+    } else {
+        form.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Everyone's counts, in memory.
+
+/// What a person's counts were learned after: the changes to their messages, and the deletions, heard by then (a
+/// change heard while they were learned may be missing from them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    changes: u64,
+    deletions: u64,
+}
+
+struct Held {
+    model: Model,
+    /// When it was last used (`Learned::clock`).
+    used: u64,
+    /// A change was heard while it was learned: it is learned again at the next request.
+    stale: bool,
+}
+
+/// The people's counts held in memory (see the module), with what keeps them current.
+pub struct Learned {
+    held: HashMap<Id, Held>,
+    /// How many counts it holds at most (`HELD_GRAMS`).
+    budget: usize,
+    /// The changes heard to each person's messages, and the deletions heard (whose author a deletion does not say).
+    changes: HashMap<Id, u64>,
+    deletions: u64,
+    /// The people whose counts are being learned.
+    learning: HashSet<Id>,
+    clock: u64,
+}
+
+impl Default for Learned {
+    fn default() -> Self {
+        Self {
+            held: HashMap::new(),
+            budget: HELD_GRAMS,
+            changes: HashMap::new(),
+            deletions: 0,
+            learning: HashSet::new(),
+            clock: 0,
+        }
+    }
+}
+
+impl Learned {
+    /// What a request needs before `user`'s counts can be used: none if they are held and current; else, if no other
+    /// request is learning them, the ticket to learn them with (`hold`). One learning them meanwhile: they are not
+    /// ready yet, and nothing is suggested.
+    pub fn ticket(&mut self, user: Id) -> Option<Ticket> {
+        if self.held.get(&user).is_some_and(|h| !h.stale) || !self.learning.insert(user) {
+            return None;
+        }
+        Some(Ticket { changes: self.changes.get(&user).copied().unwrap_or(0), deletions: self.deletions })
+    }
+
+    /// Holds `user`'s counts, just learned with `ticket`, letting go of those used least lately past its budget.
+    pub fn hold(&mut self, user: Id, model: Model, ticket: Ticket) {
+        self.learning.remove(&user);
+        let stale = ticket != Ticket { changes: self.changes.get(&user).copied().unwrap_or(0), deletions: self.deletions };
+        self.clock += 1;
+        self.held.insert(user, Held { model, used: self.clock, stale });
+        let mut total: usize = self.held.values().map(|h| h.model.size()).sum();
+        while total > self.budget {
+            let Some((&oldest, _)) = self.held.iter().filter(|(id, _)| **id != user).min_by_key(|(_, h)| h.used) else { break };
+            if let Some(gone) = self.held.remove(&oldest) {
+                total -= gone.model.size();
+            }
+        }
+    }
+
+    /// Learning `user`'s counts failed: another request will try again.
+    pub fn given_up(&mut self, user: Id) {
+        self.learning.remove(&user);
+    }
+
+    /// Lets go of `user`'s counts.
+    pub fn let_go(&mut self, user: Id) {
+        self.held.remove(&user);
+    }
+
+    /// Takes in a change `Live` sends: a message posted, edited or deleted.
+    pub fn heard(&mut self, event: &Event) {
+        match event {
+            Event::MessagePosted { message, .. } | Event::MessageEdited(message) => {
+                *self.changes.entry(message.author_id).or_insert(0) += 1;
+                let Some(held) = self.held.get_mut(&message.author_id) else { return };
+                if own_words(message) {
+                    let text = said(&message.body, message.attachments.iter().filter_map(|a| a.transcript.as_deref()));
+                    held.model.learn(message.id, message.channel_id, message.thread_root, &text);
+                    // (Grown well past what is learned at most: learned again, the newest words only.)
+                    if held.model.tokens > LEARN_TOKENS + LEARN_TOKENS / 4 {
+                        held.stale = true;
+                    }
+                } else {
+                    held.model.unlearn(message.id);
+                }
+            }
+            Event::MessageDeleted { id, .. } => {
+                self.deletions += 1;
+                for held in self.held.values_mut() {
+                    held.model.forget(*id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The conversation `channel_id` was deleted, with its messages.
+    pub fn forget_place(&mut self, channel_id: Id) {
+        self.deletions += 1;
+        for held in self.held.values_mut() {
+            held.model.forget_place(channel_id);
+        }
+    }
+
+    /// What is suggested to `user` after `text` in the conversation `channel_id`, with their drafts there (`here`, its
+    /// other threads') and elsewhere (empty: nothing).
+    pub fn suggest(&mut self, user: Id, channel_id: Id, text: &str, here: &[String], elsewhere: &[String]) -> String {
+        self.clock += 1;
+        let clock = self.clock;
+        let Some(held) = self.held.get_mut(&user) else { return String::new() };
+        held.used = clock;
+        let here: Vec<_> = here.iter().map(|d| tokens(d)).collect();
+        let elsewhere: Vec<_> = elsewhere.iter().map(|d| tokens(d)).collect();
+        next_words(&held.model, channel_id, text, &here, &elsewhere)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use axum::{Router, routing};
-    use polybius_protocol::NewProvider;
-
-    use super::*;
-
-    /// A stand-in for a provider's API on the loopback, answering `/v1/chat/completions` with `answer`, and keeping
-    /// the requests it got.
-    async fn fake_chat(answer: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let kept = seen.clone();
-        let chat = move |Json(body): Json<Value>| {
-            let kept = kept.clone();
-            async move {
-                kept.lock().unwrap().push(body);
-                Json(json!({
-                    "choices": [{ "message": { "role": "assistant", "content": answer } }],
-                    "usage": { "prompt_tokens": 120, "completion_tokens": 9 },
-                }))
-            }
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/chat/completions", routing::post(chat))).await });
-        (format!("http://{at}/v1"), seen)
-    }
-
-    async fn put(state: &AppState, me: &User, form: EditSuggestions) -> ApiResult<Suggestions> {
-        edit(State(state.clone()), CurrentUser(me.clone()), Json(form)).await.map(|Json(s)| s)
-    }
-
-    async fn ask_as(state: &AppState, me: &User, channel: Id, text: &str) -> ApiResult<String> {
-        let form = SuggestFor { thread_root: None, text: text.into(), language: Some("en-GB".into()) };
-        suggest(State(state.clone()), CurrentUser(me.clone()), Path(channel), Json(form)).await.map(|Json(s)| s.text)
-    }
-
-    #[tokio::test]
-    async fn a_head_turns_suggestions_on_and_they_finish_the_sentence() {
-        let (state, data, users) = crate::agent_tools::tests::workspace("suggestions").await;
-        let (ada, bo) = (&users[0], &users[1]);
-        let (url, seen) = fake_chat("I think we should ship it today.").await;
-        let form = NewProvider {
-            kind: "llama-cpp".into(),
-            name: "Local".into(),
-            url: Some(url),
-            key: None,
-            shared: false,
-        };
-        let added = crate::providers::tests::add(&state, ada, form).await.unwrap();
-        let provider = added.providers[0].id;
-        let team = crate::chat::all_channels(&state.db).await.unwrap().into_iter().find(|c| c.name == "team").unwrap();
-        // Off: nothing, and nothing asked.
-        assert_eq!(ask_as(&state, bo, team.id, "I thin").await.unwrap(), "");
-        // A member may not turn them on; a head may not without a provider and a model.
-        let on = EditSuggestions { on: Some(true), ..EditSuggestions::default() };
-        assert!(matches!(put(&state, bo, on.clone()).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(put(&state, ada, on.clone()).await, Err(ApiError::BadRequest(_))));
-        let choose = EditSuggestions {
-            provider: Some(provider.to_string()),
-            model: Some("small".into()),
-            on: Some(true),
-            ..EditSuggestions::default()
-        };
-        let shown = put(&state, ada, choose).await.unwrap();
-        assert!(shown.on && shown.manage);
-        assert!(crate::space::space(&state.db).await.unwrap().suggestions);
-        // The rest of the sentence, from the place's messages and the person's own.
-        assert_eq!(ask_as(&state, bo, team.id, "I thin").await.unwrap(), "k we should ship it today.");
-        {
-            let seen = seen.lock().unwrap();
-            let [asked] = &seen[..] else { panic!("{seen:?}") };
-            assert_eq!(asked["model"], "small");
-            assert_eq!(asked["chat_template_kwargs"]["enable_thinking"], false);
-            let prompt = asked["messages"][1]["content"].as_str().unwrap();
-            assert!(prompt.contains("Bo (@bo): Lunch?"), "{prompt}");
-            assert!(prompt.contains("starts \"I thin\""), "{prompt}");
-        }
-        // The same again: kept, not asked twice. Counted for Bo.
-        assert_eq!(ask_as(&state, bo, team.id, "I thin").await.unwrap(), "k we should ship it today.");
-        assert_eq!(seen.lock().unwrap().len(), 1);
-        let Json(listed) = crate::providers::list(State(state.clone()), CurrentUser(ada.clone())).await.unwrap();
-        let [used] = &listed.usage[..] else { panic!("{:?}", listed.usage) };
-        assert_eq!((used.agent.as_str(), used.requests, used.input_tokens, used.suggestions), ("bo", 1, 120, true));
-        // The provider cannot be removed while they use it.
-        let removed = crate::providers::remove(State(state.clone()), CurrentUser(ada.clone()), Path(provider)).await;
-        assert!(matches!(removed, Err(ApiError::Conflict(_))));
-        // Bo turns them off for himself: nothing for him.
-        let off = EditSuggestions { off_for_me: Some(true), ..EditSuggestions::default() };
-        let mine = put(&state, bo, off).await.unwrap();
-        assert!(mine.off_for_me && !mine.manage && mine.providers.is_empty());
-        assert_eq!(ask_as(&state, bo, team.id, "I thin").await.unwrap(), "");
-        // Never in a place one is not in, nor for an agent.
-        let general = crate::chat::all_channels(&state.db).await.unwrap().into_iter().find(|c| c.name == "general").unwrap();
-        assert!(ask_as(&state, &users[2], general.id, "Hi").await.is_err());
-        assert_eq!(ask_as(&state, &users[3], team.id, "Hi").await.unwrap(), "");
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn the_sentence_under_way_is_found() {
-        assert_eq!(unfinished(""), "");
-        assert_eq!(unfinished("I think we sh"), "I think we sh");
-        assert_eq!(unfinished("Done. Then we"), "Then we");
-        assert_eq!(unfinished("Done.\nThen  "), "Then  ");
-        assert_eq!(unfinished("Done. "), "");
-        assert_eq!(unfinished("Done."), "");
-        assert_eq!(unfinished("Version 1.2 is"), "Version 1.2 is");
-    }
-
-    #[test]
-    fn the_answer_joins_what_is_typed() {
-        // The sentence whole: the rest of it.
-        assert_eq!(continuation("I thin", "I thin", "I think we should ship it."), "k we should ship it.");
-        assert_eq!(continuation("Ok. i think ", "i think ", "I think  so."), "so.");
-        // Not starting with it: what comes next, a space where words would run together.
-        assert_eq!(continuation("Hello", "Hello", "there, how are you?"), " there, how are you?");
-        assert_eq!(continuation("Hello ", "Hello ", "there"), "there");
-        // A new sentence after a finished one.
-        assert_eq!(continuation("Done.", "", "Shall we test it?"), " Shall we test it?");
-        assert_eq!(continuation("", "", "\"Good morning!\""), "Good morning!");
-        // Thoughts, more lines, nothing.
-        assert_eq!(continuation("", "", "<think>hm</think>\nSure.\nAnd more."), "Sure.");
-        assert_eq!(continuation("Hi", "Hi", "   "), "");
-        assert_eq!(continuation("I think", "I think", "I think"), "");
-    }
-
-    #[test]
-    fn a_long_answer_is_cut() {
-        let long = "word ".repeat(100);
-        assert!(continuation("", "", &long).chars().count() <= MAX_CHARS + 1);
-    }
-}
+mod tests;

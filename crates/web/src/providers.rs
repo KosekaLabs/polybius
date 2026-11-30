@@ -252,11 +252,7 @@ pub fn providers_card(store: Store) -> View {
                         ("input", &input),
                         ("output", &output),
                     ];
-                    let line = if u.suggestions {
-                        trf("Suggestions for @{agent} with {provider}: {requests}, {input} tokens in, {output} out", &values)
-                    } else {
-                        trf("@{agent} with {provider}: {requests}, {input} tokens in, {output} out", &values)
-                    };
+                    let line = trf("@{agent} with {provider}: {requests}, {input} tokens in, {output} out", &values);
                     view! { li(class="text-sm text-muted") { (line) } }
                 })
                 .collect::<Vec<_>>();

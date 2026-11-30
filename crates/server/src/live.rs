@@ -42,6 +42,7 @@ use crate::{
     drafts::Drafts,
     presence::{Audience, Changes, OpenOn, Status, Tracker},
     screentime::Screens,
+    suggest::Learned,
 };
 
 /// What goes out: an event, the same for all who receive it, or a party's status, which each sees in their own terms.
@@ -112,6 +113,8 @@ pub struct Live {
     tx: broadcast::Sender<Envelope>,
     tracker: Arc<Mutex<Tracker>>,
     drafts: Arc<Mutex<Drafts>>,
+    /// The people's words, counted for their suggestions (see `suggest`), kept current from what is sent here.
+    words: Arc<Mutex<Learned>>,
     screens: Arc<Mutex<Screens>>,
     calls: Arc<Mutex<Calls>>,
     next_connection: Arc<AtomicU64>,
@@ -126,6 +129,7 @@ impl Live {
             tx: broadcast::channel(1024).0,
             tracker: Arc::default(),
             drafts: Arc::default(),
+            words: Arc::default(),
             screens: Arc::default(),
             calls: Arc::default(),
             next_connection: Arc::default(),
@@ -147,6 +151,12 @@ impl Live {
     pub fn drafts<T>(&self, change: impl FnOnce(&mut Drafts) -> T) -> T {
         let mut drafts = self.drafts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         change(&mut drafts)
+    }
+
+    /// Reads or changes the people's words counted for their suggestions.
+    pub fn words<T>(&self, change: impl FnOnce(&mut Learned) -> T) -> T {
+        let mut words = self.words.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut words)
     }
 
     /// Reads or changes the pages open, for time connected.
@@ -185,8 +195,12 @@ impl Live {
         }
     }
 
-    /// Sends `event` to the people in `audience` (`None`: everyone).
+    /// Sends `event` to the people in `audience` (`None`: everyone). A message posted, edited or deleted is learned
+    /// for its author's suggestions first.
     pub fn send(&self, audience: Option<Vec<Id>>, event: Event) {
+        if matches!(event, Event::MessagePosted { .. } | Event::MessageEdited(_) | Event::MessageDeleted { .. }) {
+            self.words(|words| words.heard(&event));
+        }
         // No client listening is not an error.
         let _ = self.tx.send(Envelope {
             audience: audience.map(Into::into),
