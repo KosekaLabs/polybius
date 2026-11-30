@@ -198,7 +198,7 @@ async fn shared_workspaces(state: &AppState, me: &User, party: Id) -> ApiResult<
     let mut shared = Vec::new();
     for (row, role) in crate::accounts::memberships(&state.accounts, party).await? {
         let Some((_, my_role)) = mine.iter().find(|(w, _)| w.id == row.id) else { continue };
-        let Some(workspace) = state.install.by_id(row.id) else { continue };
+        let Some(workspace) = state.install().by_id(row.id) else { continue };
         let name = crate::space::space(&workspace.db).await?.name;
         let head = *my_role == polybius_protocol::Role::Head;
         let leads = crate::chat::all_channels(&workspace.db)

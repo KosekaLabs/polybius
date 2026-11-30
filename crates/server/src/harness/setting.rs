@@ -1,30 +1,68 @@
-//! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through, its model's provider
-//! (none: the harness's own sign-in, the Claude account Claude Code is signed in with), the model, the effort, and what
-//! it may do on its own (its permission mode). Kept for each agent in the workspace's settings (`agent_harness_<id>`,
-//! as JSON); until a head chooses, the defaults. Only Claude Code can be chosen yet; OpenCode is coming (see
-//! `opencode`).
+//! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through (Claude Code, with a
+//! subscription, signed in with its own Claude account; or Polybius's own, with a model of an API through the agent's
+//! own provider, see `native` and `providers::own`), the model and what is known of it, the effort, and what it may do
+//! on its own (its permission mode). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as JSON);
+//! until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
+//! reads as the default.
 
 use polybius_protocol::Id;
 use serde::{Deserialize, Serialize};
 
 use super::Kind;
 
-/// An agent's harness and how it runs, as kept. Each field empty or missing means the default: Claude Code, its own
-/// sign-in, the model and effort the server's configuration names (else the harness's own), and the default permission
-/// mode (`agents::DEFAULT_PERMISSIONS`).
+/// An agent's harness and how it runs, as kept. Each field empty or missing means the default: Claude Code, the model
+/// and effort the server's configuration names (else the harness's own), and the default permission mode
+/// (`agents::DEFAULT_PERMISSIONS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<String>,
+    /// What is known of the model, through Polybius's harness (as its provider listed it when it was chosen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<ModelFacts>,
+    /// The provider it named before each provider was one agent's own (its id, as `provider`): kept through every
+    /// change until `providers::settle` gives the agent its own from it, then cleared (see `settled`). Nothing else
+    /// reads it.
+    #[serde(default, rename = "provider", skip_serializing_if = "Option::is_none")]
+    pub provider_before: Option<String>,
 }
+
+/// What is known of a model of an API, as its provider lists it: the API it speaks (`openai`, `anthropic`; none: its
+/// provider's), where (a provider whose models are at several addresses, OpenCode Zen's), its window and the most it
+/// writes at once (in tokens), whether it reads pictures, the efforts it offers, how it thinks (an Anthropic model:
+/// `adaptive`, `budget`), the field its thoughts are given back in (an OpenAI-compatible model's, `reasoning_content`),
+/// and which reading of the catalogs this is (`read`: facts kept by an older one are read again, see `FACTS`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub images: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+    #[serde(default)]
+    pub read: u32,
+}
+
+/// Which reading of the providers' catalogs the facts kept now come from: raised when Polybius reads more of them, so
+/// the facts of a model chosen before are read again before its agent's next request (see `harness::native::target`).
+pub const FACTS: u32 = 1;
 
 impl Choice {
     /// The harness it names: Claude Code unless it names another Polybius knows.
@@ -32,15 +70,22 @@ impl Choice {
         self.harness.as_deref().and_then(Kind::of).unwrap_or(Kind::ClaudeCode)
     }
 
-    /// Itself, each field trimmed and empty ones left out (the default).
+    /// Itself, each field trimmed and empty ones left out (the default). One kept for a harness Polybius no longer has
+    /// (OpenCode) is the default but for its permission mode (and the provider it named before, until settled): its
+    /// model and effort were that harness's.
     fn tidy(self) -> Self {
         let tidy = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let provider_before = tidy(self.provider_before);
+        if tidy(self.harness.clone()).is_some_and(|h| Kind::of(&h).is_none()) {
+            return Choice { permissions: tidy(self.permissions), provider_before, ..Choice::default() };
+        }
         Choice {
             harness: tidy(self.harness),
-            provider: tidy(self.provider),
             model: tidy(self.model),
             effort: tidy(self.effort),
             permissions: tidy(self.permissions),
+            facts: self.facts,
+            provider_before,
         }
     }
 }
@@ -49,13 +94,59 @@ fn key(agent: Id) -> String {
     format!("agent_harness_{agent}")
 }
 
-/// The agent `agent`'s harness and how it runs (the defaults, until its own are kept, or if it has no account yet).
+/// The agent `agent`'s harness and how it runs (the defaults, until its own are kept, or if it has no account yet). One
+/// that cannot be read is said in the server's log, and reads as the defaults (see `read` for its error).
 pub async fn of(db: &crate::db::Db, agent: Option<Id>) -> Choice {
-    let kept = match agent {
-        Some(agent) => crate::db::setting(db, &key(agent)).await.ok().flatten(),
-        None => None,
-    };
-    kept.and_then(|json| serde_json::from_str::<Choice>(&json).ok()).map(Choice::tidy).unwrap_or_default()
+    let Some(agent) = agent else { return Choice::default() };
+    read(db, agent).await.unwrap_or_else(|e| {
+        tracing::error!("Agent {agent}'s harness setting could not be read, so it has the defaults: {e:?}");
+        Choice::default()
+    })
+}
+
+/// The agent `agent`'s harness and how it runs (the defaults, until its own are kept), or why it could not be read.
+pub async fn read(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<Choice> {
+    let Some(json) = crate::db::setting(db, &key(agent)).await? else { return Ok(Choice::default()) };
+    let kept = serde_json::from_str::<Choice>(&json).map_err(|e| {
+        tracing::error!("Agent {agent}'s harness setting is not one Polybius can read ({e})");
+        crate::error::ApiError::Internal
+    })?;
+    Ok(kept.tidy())
+}
+
+/// The provider the agent `agent`'s setting named, before each provider was one agent's own (see `providers::settle`):
+/// its id, whatever harness it named (one Polybius no longer has, OpenCode, too: the provider, its key with it, stays the
+/// agent's, for when it works through an API again), until it is settled. Its error if it could not be read.
+pub async fn provider_named_before(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<Option<Id>> {
+    Ok(read(db, agent).await?.provider_before.and_then(|p| p.parse::<Id>().ok()))
+}
+
+/// The agent `agent` was given its own provider from the one its setting named before (or none could be): its setting
+/// names it no more.
+pub async fn settled(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<()> {
+    let mut choice = read(db, agent).await?;
+    if choice.provider_before.take().is_some() {
+        keep(db, agent, choice).await?;
+    }
+    Ok(())
+}
+
+/// As the server starts: each agent's setting kept for a harness Polybius no longer has (OpenCode), kept anew as the
+/// default (see `Choice::tidy`: the provider it named before stays, for `providers::settle`, whether or not it ran).
+pub async fn migrate(db: &crate::db::Db) {
+    let agents = crate::auth::all_users(db).await.unwrap_or_default();
+    for agent in agents.iter().filter(|u| u.is_agent) {
+        let Ok(Some(json)) = crate::db::setting(db, &key(agent.id)).await else { continue };
+        let Ok(kept) = serde_json::from_str::<Choice>(&json) else { continue };
+        let gone = kept.harness.as_deref().map(str::trim).is_some_and(|h| !h.is_empty() && Kind::of(h).is_none());
+        if gone {
+            let was = kept.harness.clone().unwrap_or_default();
+            tracing::info!("{}'s harness ({was}) is no more: it is set to the default", agent.username);
+            if let Err(e) = keep(db, agent.id, kept.tidy()).await {
+                tracing::warn!("{}'s harness could not be set to the default: {e:?}", agent.username);
+            }
+        }
+    }
 }
 
 /// The account of the agent with the handle `username`, if it has joined the workspace.
@@ -81,7 +172,7 @@ pub async fn change(db: &crate::db::Db, username: &str, change: impl FnOnce(&mut
     let Some(agent) = agent_id(db, username).await else {
         return Err(crate::error::ApiError::NotFound("The agent has not joined the workspace yet.".into()));
     };
-    let mut choice = of(db, Some(agent)).await;
+    let mut choice = read(db, agent).await?;
     change(&mut choice);
     keep(db, agent, choice).await
 }
@@ -125,6 +216,31 @@ mod tests {
         assert!(change(db, "ada", |_| {}).await.is_err());
         let odd = Choice { harness: Some("codex".into()), ..Choice::default() };
         assert_eq!(odd.kind(), Kind::ClaudeCode);
+        // One kept for OpenCode is the default as it is read, and kept so as the server starts, its mode kept.
+        let opencode = r#"{"harness":"opencode","provider":"4","model":"qwen3:8b","permissions":"plan"}"#;
+        crate::db::set_setting(db, &key(claude.id), Some(opencode)).await.unwrap();
+        let read = of(db, Some(claude.id)).await;
+        assert_eq!(read, Choice { permissions: Some("plan".into()), provider_before: Some("4".into()), ..Choice::default() });
+        migrate(db).await;
+        let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
+        assert_eq!(kept, r#"{"permissions":"plan","provider":"4"}"#, "the provider it named stays until settled");
+        // A change keeps it too; once settled, it is named no more.
+        change(db, "claude", |choice| choice.effort = Some("low".into())).await.unwrap();
+        assert_eq!(provider_named_before(db, claude.id).await.unwrap(), Some(4));
+        settled(db, claude.id).await.unwrap();
+        assert_eq!(provider_named_before(db, claude.id).await.unwrap(), None);
+        let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
+        assert_eq!(kept, r#"{"effort":"low","permissions":"plan"}"#);
+        // Polybius's own, with what is known of its model.
+        let api = Choice {
+            harness: Some("polybius".into()),
+            model: Some("kimi-k3.1-pro".into()),
+            facts: Some(ModelFacts { api: Some("openai".into()), window: Some(1_048_576), ..ModelFacts::default() }),
+            ..Choice::default()
+        };
+        keep(db, claude.id, api.clone()).await.unwrap();
+        assert_eq!(of(db, Some(claude.id)).await, api);
+        assert_eq!(api.kind(), Kind::Polybius);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

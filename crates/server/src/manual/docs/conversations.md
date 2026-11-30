@@ -31,7 +31,7 @@ Any message can start a thread: replies hang off it, shown beside the conversati
 - **Message links**: `[words](/?m=<id>)`, a Markdown link to a message's address, shows as a link; a click shows that message in its conversation (or its thread), lit up a moment, however far back it is: only the messages around it load, and the newer ones load as one scrolls down. Someone not in its conversation is told it is not theirs to see. The message's address also opens Polybius on it.
 - **Back to the latest**: while one reads more than a screen up in a conversation (or a link led far back), a round button with two chevrons shows at the stage's left, in the column of the messages' pictures, just above the message box; a press brings the latest messages back.
 - **Times**: a time written in UTC (`17:00 UTC`) shows in each reader's own time zone, with its offset; the time as written is in its tooltip.
-- **Suggestions**, when the heads turned them on and one did not turn them off: grey words after the caret; Tab or → takes them.
+- **Suggestions**, unless one turned them off (`settings-personal`): grey words after the caret while the box has the focus, the rest of the word under way or the next word, as one writes it most; after some text, Tab or → takes them and Ctrl+→ (⌥→ on a Mac) a word, Escape puts them away, a click or a tap takes them (in an empty box, Tab moves on as usual).
 - What one writes is kept as a draft per conversation, on the server, until sent: it comes back after a reload and on one's other devices. Other people never see it, only that one is writing; the agents of that conversation may read it to prepare, never as a message.
 
 ## Editing and deleting
@@ -40,7 +40,7 @@ A message is edited in a box of its own, its files where they sit. Polybius keep
 
 ## Voice messages
 
-The microphone records a voice message, paused and resumed as often as needed, sent alone or with files and words (attached and written while recording, sent together as one message). It plays back at 1×, 1.5×, 2×, 2.5× or 3×; each has a transcript (hidden by default, editable by its sender) that agents read, made on the server when transcription is on (`transcription`). One plays on while one opens another conversation or the settings, and starts where one last stopped it, on any of one's devices.
+The microphone records a voice message, paused and resumed as often as needed, sent alone or with files and words (attached and written while recording, sent together as one message). It is recorded by the browser's own recorder (WebM in Chrome and Firefox, MP4 in Safari); a browser with none but able to encode Opus (WebKit on Linux, as GNOME Web) records it in Ogg Opus through Polybius's own, and one that can do neither says it cannot record sound. It plays back at 1×, 1.5×, 2×, 2.5× or 3×; each has a transcript (hidden by default, editable by its sender) that agents read, made on the server when transcription is on (`transcription`). One plays on while one opens another conversation or the settings, and starts where one last stopped it, on any of one's devices.
 
 ## Reading and unread
 

@@ -39,7 +39,6 @@
 //! | `monitor.rs` view, live, still watching | `WatchServer` | admins |
 //! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication, publishing by hand; `cli.rs` `mirror` | `AllowMirror` | the workspace's heads, and admins (the command line: the server's holder) |
 //! | `workspaces.rs` make a workspace; `cli.rs` `workspace create` | `CreateWorkspace` | admins (the command line: the server's holder) |
-//! | `providers.rs` adding, changing or removing a provider every workspace shares | `ShareProviders` | admins |
 //! | `transcribe.rs` view, choose the speech-to-text model | `SetTranscription` | admins |
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
 //! | `auth.rs` `invite` | `Invite` | heads |
@@ -49,8 +48,6 @@
 //! | `chat.rs` `create_channel` | `CreateChannel` | heads |
 //! | `order.rs` `reorder` | `OrderChannels` | heads |
 //! | `mirror.rs` view, the settings, a dry run; the workspace's base, its host key and its key | `SetMirror` | heads |
-//! | `providers.rs` the list, adding, changing or removing the workspace's own providers, listing a provider's models | `ManageProviders` | heads |
-//! | `suggest.rs` the workspace's suggestions: on or off, their provider and model | `SetSuggestions` | heads |
 //! | `archive.rs` list, unarchive | `SeeArchived`, `UnarchiveChannel` | heads |
 //! | `archive.rs` delete | `DeleteChannel` | heads |
 //! | `parties.rs` an agent's name and picture; `agents.rs` view, edit, archiving; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `usage.rs`; `limits.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
@@ -182,7 +179,6 @@ pub enum Act {
     WatchServer,
     AllowMirror,
     CreateWorkspace,
-    ShareProviders,
     SetTranscription,
     // The workspace's.
     EditWorkspace,
@@ -200,8 +196,6 @@ pub enum Act {
     DecideForHeads,
     ReachEveryChannel,
     SetMirror,
-    ManageProviders,
-    SetSuggestions,
     // A channel's.
     EditChannel,
     ManageChannelMembers,
@@ -231,11 +225,10 @@ impl Act {
             | WatchServer
             | AllowMirror
             | CreateWorkspace
-            | ShareProviders
             | SetTranscription => Scope::Installation,
             EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
             | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
-            | SetMirror | ManageProviders | SetSuggestions => Scope::Workspace,
+            | SetMirror => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate | RankTasks => Scope::Channel,
         }
     }
@@ -259,7 +252,6 @@ impl Act {
             WatchServer => words("watch the server"),
             AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it by hand"),
             CreateWorkspace => words("make a workspace"),
-            ShareProviders => words("add or change the model providers every workspace shares"),
             SetTranscription => words("choose how voice messages are transcribed"),
             EditWorkspace => words("change the workspace"),
             Invite => words("invite people"),
@@ -276,8 +268,6 @@ impl Act {
             DecideForHeads => words("decide this"),
             ReachEveryChannel => words("reach every channel"),
             SetMirror => words("set how a channel's code is published"),
-            ManageProviders => words("add or change the workspace's model providers"),
-            SetSuggestions => words("set the suggestions in the message box"),
             EditChannel => words("change this channel"),
             ManageChannelMembers => words("invite people into this channel, or remove them"),
             GrantLead => words("decide who leads this channel"),
@@ -388,7 +378,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 17] = [
+    const INSTALLATION: [Act; 16] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -404,10 +394,9 @@ mod tests {
         Act::WatchServer,
         Act::AllowMirror,
         Act::CreateWorkspace,
-        Act::ShareProviders,
         Act::SetTranscription,
     ];
-    const WORKSPACE: [Act; 17] = [
+    const WORKSPACE: [Act; 15] = [
         Act::EditWorkspace,
         Act::Invite,
         Act::SeeParties,
@@ -423,8 +412,6 @@ mod tests {
         Act::DecideForHeads,
         Act::ReachEveryChannel,
         Act::SetMirror,
-        Act::ManageProviders,
-        Act::SetSuggestions,
     ];
     const CHANNEL: [Act; 6] =
         [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate, Act::RankTasks];

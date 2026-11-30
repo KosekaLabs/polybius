@@ -17,12 +17,11 @@
 
 import assert from "node:assert/strict"
 import {spawn, execFileSync} from "node:child_process"
-import {existsSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
 import {tmpdir, networkInterfaces} from "node:os"
 import {join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
 import net from "node:net"
-import http from "node:http"
 
 import {EnginePage, Unsupported, engineOf} from "./engines.mjs"
 
@@ -283,6 +282,81 @@ for (const name of Object.getOwnPropertyNames(Page.prototype)) {
 // Once a step fails, the steps after it (which build on it) are not tried.
 let stopped = false
 
+// What the server has said so far (set once it runs). A panic of the server's, in a step, fails it: the browser may say
+// nothing of a request cut short by one (Chromium and Gecko keep quiet; WebKit says it "cannot load … due to access
+// control checks").
+let serverSaid = () => ""
+// (How much of it was looked at for panics: what the server said between two steps counts for the next.)
+let serverHeard = 0
+
+// The lines of what the server said that tell of a panic (each with its message, the line after it).
+function panicsIn(said) {
+	const lines = said.split("\n")
+	return lines.flatMap((line, i) => (/ panicked at /.test(line) ? [`${line.trim()} ${(lines[i + 1] || "").trim()}`] : []))
+}
+
+// How busy the machine's processors are with other work than this test's, all of them together, over `ms` (0 to 1;
+// null where it cannot be read). This test and what it started (the server, the browser and its processes) do not
+// count: a page that keeps drawing would otherwise never let the machine look quiet.
+async function busy(ms) {
+	const machine = () => {
+		// (user, nice, system, idle, iowait, irq, softirq, steal: the guests are counted in user already.)
+		const n = readFileSync("/proc/stat", "utf8").split("\n")[0].trim().split(/\s+/).slice(1, 9).map(Number)
+		return {total: n.reduce((a, b) => a + b, 0), idle: n[3] + n[4]}
+	}
+	// The processor time of this test's processes and all they started, in the same ticks.
+	const ours = () => {
+		const parent = new Map()
+		const used = new Map()
+		for (const name of readdirSync("/proc")) {
+			if (!/^\d+$/.test(name)) continue
+			try {
+				const stat = readFileSync(`/proc/${name}/stat`, "utf8")
+				const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+				parent.set(Number(name), Number(fields[1]))
+				used.set(Number(name), Number(fields[11]) + Number(fields[12]))
+			} catch {
+				// (Gone meanwhile.)
+			}
+		}
+		const mine = (pid) => {
+			for (let p = pid, hops = 0; p > 1 && hops < 64; p = parent.get(p) ?? 0, hops++) if (p === process.pid) return true
+			return false
+		}
+		return [...used].reduce((sum, [pid, ticks]) => (mine(pid) ? sum + ticks : sum), 0)
+	}
+	try {
+		const before = {...machine(), ours: ours()}
+		await sleep(ms)
+		const after = {...machine(), ours: ours()}
+		const total = after.total - before.total
+		if (total <= 0) return null
+		const others = total - (after.idle - before.idle) - Math.max(0, after.ours - before.ours)
+		return Math.max(0, others) / total
+	} catch {
+		return null
+	}
+}
+
+// Waits until the machine is quiet: under a quarter of its processors busy with other work (a build, a training's
+// checks), twice running over three seconds; it says when it waits and how long it did.
+async function quiet() {
+	const started = Date.now()
+	let calm = 0
+	let told = false
+	while (calm < 2) {
+		const now = await busy(3000)
+		if (now === null) return
+		if (now < 0.25) calm++
+		else {
+			calm = 0
+			if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy with other work)`)
+			told = true
+		}
+	}
+	if (told) console.log(`  quiet after ${Math.round((Date.now() - started) / 1000)} s`)
+}
+
 async function test(page, name, body) {
 	// (`POLYBIUS_E2E_ONLY`, a regular expression: only the steps whose name it matches, as the speed comparison with
 	// the live version runs them; the others are left out without a word.)
@@ -291,9 +365,14 @@ async function test(page, name, body) {
 		console.log(`skipped ${name}`)
 		return
 	}
+	const heard = serverHeard
 	try {
 		await body()
 		await sleep(300)
+		const said = serverSaid()
+		serverHeard = said.length
+		const panics = panicsIn(said.slice(heard))
+		if (panics.length) throw new Error(`the server panicked:\n${panics.join("\n")}`)
 		page.healthy()
 		assert.equal(await page.eval(`!!document.querySelector(".crash")`), false, "the crash notice shows")
 		checks++
@@ -306,6 +385,8 @@ async function test(page, name, body) {
 		failures++
 		console.error(`FAIL ${name}\n  ${(error.stack || error.message).split("\n").slice(0, 8).join("\n  ")}`)
 		if (page.console.length) console.error(`  console:\n    ${page.console.slice(-10).join("\n    ")}`)
+		const warned = serverSaid().slice(heard).split("\n").filter((l) => / (WARN|ERROR) | panicked at /.test(l))
+		if (warned.length) console.error(`  the server said:\n    ${warned.slice(-10).join("\n    ")}`)
 		stopped = true
 		// What the page showed: its words here, its picture beside the browser.
 		const words = await page.eval(`document.body.innerText`).catch(() => "")
@@ -321,30 +402,42 @@ async function test(page, name, body) {
 
 // ---- The blur gradients -----------------------------------------------------------------------------------------------
 
-// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (the
-// same everywhere, never a tint alone, never a blur that starts too low to be seen): each field shown grows from no
-// blur at its near edge to the full blur (`--blur-radius`, the same in every field) at its ramp's end (`--blur-ramp`,
-// else the whole field), and stays full from there to its far edge, its tint full from the ramp's end too; a ramp is
-// at least 16 px (or the whole field). And no rule of the app's styles makes a blur gradient of its own (a backdrop
-// filter under a mask) outside blur.js's classes. Each problem in words; none: an empty list.
+// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (the same everywhere,
+// never a tint alone, never a blur that starts too low to be seen): each field shown is drawn in one pass, one layer
+// that is the glass's full blur (`--blur`, the same in every field) under the tint (`--tint`), or that blur alone where a
+// field has no tint, over the field's whole length from its near edge to its far edge, masked to fade in from clear at
+// its near edge to opaque at its ramp's end (`--blur-ramp` stretched to `--blur-fade` ramps, else the whole field), and
+// opaque from there to its far edge; a ramp is at least 16 px (or the whole field). And no rule of the app's styles makes
+// a blur gradient of its own (a backdrop filter under a mask) outside blur.js's classes. Each problem in words; none: an
+// empty list.
 const BLUR_PROBLEMS = `((within) => {
 	const problems = []
 	const px = (value) => parseFloat(value)
 	const root = getComputedStyle(document.documentElement)
 	const cap = px(root.getPropertyValue("--blur-radius"))
 	if (!(cap > 0)) problems.push("no --blur-radius")
+	// (The glass's blur and the tint as the browser gives them back, and the blur alone.)
+	const probe = document.createElement("div")
+	probe.style.cssText = "position:fixed;left:-99px;top:0;width:1px;height:1px;background-color:var(--tint);backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur)"
+	document.body.append(probe)
+	const tint = getComputedStyle(probe).backgroundColor
+	const full = getComputedStyle(probe).backdropFilter || getComputedStyle(probe).webkitBackdropFilter
+	probe.style.backdropFilter = probe.style.webkitBackdropFilter = "blur(var(--blur-radius))"
+	const plain = getComputedStyle(probe).backdropFilter || getComputedStyle(probe).webkitBackdropFilter
+	probe.remove()
+	if (!full || full === "none" || !full.includes("saturate")) problems.push("no --blur with its saturation: " + full)
+	const clear = (c) => !c || c === "transparent" || /^rgba\\([^)]*,\\s*0\\)$/.test(c) || /\\/\\s*0\\)$/.test(c)
 	const name = (e) => e.className && typeof e.className === "string" ? "." + e.className.trim().split(/\\s+/).join(".") : e.tagName
 	const fields = [...(within || document).querySelectorAll("[data-blur]")].filter((f) => f.getClientRects().length && getComputedStyle(f).display !== "none" && getComputedStyle(f).visibility !== "hidden")
 	for (const field of fields) {
 		const style = getComputedStyle(field)
-		const vertical = /top|bottom/.test(field.dataset.blur)
+		const direction = field.dataset.blur.trim()
+		const vertical = /top|bottom/.test(direction)
 		const size = vertical ? field.clientHeight : field.clientWidth
 		if (!size) continue
-		// (Its ramp as blur.js lays it: --blur-ramp, stretched to where ¼ d², --blur-gain times the curve, is full.)
-		const gain = px(style.getPropertyValue("--blur-gain")) || 1
-		const power = px(style.getPropertyValue("--blur-curve")) || 1
-		const stretch = gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(power, 1)) : 1
-		const ramp = Math.min((px(style.getPropertyValue("--blur-ramp")) > 0 ? px(style.getPropertyValue("--blur-ramp")) : size) * stretch, size)
+		// (Its ramp as blur.js lays it: --blur-ramp, stretched to --blur-fade ramps, within the field.)
+		const fade = px(style.getPropertyValue("--blur-fade")) || 1
+		const ramp = Math.min(px(style.getPropertyValue("--blur-ramp")) > 0 ? px(style.getPropertyValue("--blur-ramp")) * fade : size, size)
 		const what = name(field) + " (" + size + " px, ramp " + ramp + " px)"
 		if (!field.classList.contains("fog-field")) { problems.push(what + ": not set up by blur.js"); continue }
 		if (px(style.getPropertyValue("--blur-radius")) !== cap) problems.push(what + ": a full blur of its own")
@@ -353,31 +446,31 @@ const BLUR_PROBLEMS = `((within) => {
 			if (style[own] && style[own] !== "none") problems.push(what + ": the field itself has a " + own)
 		}
 		if (px(style.opacity) < 1) problems.push(what + ": the field itself is see-through")
-		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer") && !l.classList.contains("fog-tint") && l.style.display !== "none")
-		// (A layer's box may start past the near edge, where it begins to show: its mask's stops count from there.)
-		const near = {"to top": "bottom", "to bottom": "top", "to left": "right", "to right": "left"}[field.dataset.blur.trim()] || "bottom"
-		const parts = layers.map((l) => {
-			const radius = px(/blur\\(([\\d.]+)px\\)/.exec(l.style.backdropFilter || l.style.webkitBackdropFilter || "")?.[1])
-			const stops = /transparent ([\\d.]+)px, (?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(l.style.maskImage || l.style.webkitMaskImage || "")
-			const offset = px(getComputedStyle(l)[near]) || 0
-			return {radius, from: stops ? offset + px(stops[1]) : NaN, to: stops ? offset + px(stops[2]) : NaN}
-		})
-		if (parts.some((p) => !(p.radius > 0) || !(p.to > p.from))) { problems.push(what + ": a layer that is not a step of the ramp"); continue }
-		// The blur at a distance from the near edge: the layers' radii added as blurs add up, each by how far in it is.
-		const at = (d) => Math.sqrt(parts.reduce((sum, p) => sum + (p.radius * Math.min(1, Math.max(0, (d - p.from) / (p.to - p.from)))) ** 2, 0))
-		const start = at(0), end = at(ramp), far = at(size), half = at(ramp / 2)
-		if (start > 0.05) problems.push(what + ": blurred at its near edge already (" + start.toFixed(2) + " px)")
-		if (end < cap * 0.97) problems.push(what + ": only " + end.toFixed(2) + " px of blur at its ramp's end, not " + cap)
-		if (far < cap * 0.97) problems.push(what + ": only " + far.toFixed(2) + " px of blur at its far edge, not " + cap)
-		// (Halfway up a ramp, the blur its curve gives there: half the full blur on an even ramp, a quarter on a square.)
-		const curve = px(style.getPropertyValue("--blur-curve")) || 1
-		const expected = cap * Math.pow(0.5, curve)
-		if (Math.abs(half - expected) > cap * 0.15) problems.push(what + ": " + half.toFixed(2) + " px halfway up its ramp, not " + expected.toFixed(2) + " as its curve says")
-		const tint = [...field.children].find((l) => l.classList.contains("fog-tint"))
-		if (tint && getComputedStyle(tint).display !== "none") {
-			const full = /(?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(tint.style.maskImage || tint.style.webkitMaskImage || "")
-			if (!full || Math.abs(px(full[1]) - ramp) > 1) problems.push(what + ": its tint does not come in with its blur")
-		}
+		// One pass: one layer, shown.
+		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer"))
+		if (layers.length !== 1) { problems.push(what + ": drawn in " + layers.length + " layers, not in one pass"); continue }
+		const layer = layers[0]
+		const ls = getComputedStyle(layer)
+		if (ls.display === "none" || ls.visibility === "hidden") { problems.push(what + ": its layer is not shown"); continue }
+		if (px(ls.opacity) < 1) problems.push(what + ": its layer is see-through")
+		if (ls.filter && ls.filter !== "none") problems.push(what + ": its layer has a filter")
+		// The glass's full blur under the tint, or that blur alone.
+		const bf = ls.backdropFilter || ls.webkitBackdropFilter || "none"
+		const tinted = bf === full && ls.backgroundColor === tint
+		const untinted = bf === plain && clear(ls.backgroundColor)
+		if (!tinted && !untinted) problems.push(what + ": its layer is " + bf + " over " + ls.backgroundColor + ", not the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")")
+		// From the field's near edge to its far edge.
+		const f = field.getBoundingClientRect(), l = layer.getBoundingClientRect()
+		const ends = vertical ? [[l.top, f.top], [l.bottom, f.bottom]] : [[l.left, f.left], [l.right, f.right]]
+		if (ends.some(([a, b]) => Math.abs(a - b) > 0.5)) problems.push(what + ": its layer does not reach from the field's near edge to its far edge")
+		// Faded in along the ramp, in the field's direction: clear at the near edge, opaque from the ramp's end.
+		const mask = layer.style.maskImage || layer.style.webkitMaskImage || ""
+		// (A browser may leave out the default direction, to bottom, and write the colours its own way.)
+		const stops = /^linear-gradient\\((?:(to (?:top|bottom|left|right)), )?(?:transparent|rgba\\(0, 0, 0, 0\\)) 0px, (?:#000|black|rgb\\(0, 0, 0\\)) ([\\d.]+)px\\)$/.exec(mask)
+		const shown = ls.maskImage || ls.webkitMaskImage || "none"
+		if (!stops || shown === "none") problems.push(what + ": its layer does not fade in along a ramp (" + mask + ")")
+		else if ((stops[1] || "to bottom") !== direction) problems.push(what + ": its layer fades in " + (stops[1] || "to bottom") + ", not " + direction)
+		else if (Math.abs(px(stops[2]) - ramp) > 1) problems.push(what + ": its layer is opaque at " + stops[2] + " px, not at its ramp's end")
 	}
 	// No blur gradient made by hand: a backdrop filter under a mask, outside blur.js's classes. (The keyboard's pull is
 	// a glow, made see-through at each move: a field's layers under it would blur nothing. The whiteboard's own styles,
@@ -478,6 +571,78 @@ async function glassIsOneMaterial(page, within) {
 	assert.deepEqual(problems, [], `see-through elements stray from the one glass:\n  ${problems.join("\n  ")}`)
 }
 
+// A docked pane with nothing behind it but the window's wash (the sidebar, a thread beside the conversation) has no
+// blur behind it (nothing passes there, and that blur made every key in the message box slow to show in Firefox): its
+// glass paints the wash as the blur shows it. It looks the same: the pane (`pane`, a selector) as drawn, against the
+// same pane with its blur forced back, in a light theme, a dark one and two of colour, differs only by the levels a blur
+// of a soft wash moves (8 at most, more than 4 almost nowhere). (Gecko leaves backdrop filters out of its pictures:
+// there, this compares the painted wash with the wash as it is.)
+async function paintsItsBlur(page, pane) {
+	const glass = `getComputedStyle(document.querySelector(${JSON.stringify(pane)}), "::before")`
+	assert.equal(await page.eval(`${glass}.backdropFilter || ${glass}.webkitBackdropFilter || "none"`), "none", `a blur behind ${pane}`)
+	// (Its wash is a background fixed to the window, which holds only while nothing holding it, the pane included, is
+	// transformed: under a transform it would scroll with the pane, and no longer meet the window's.)
+	const transformed = await page.eval(`(() => {
+		const moved = []
+		for (let e = document.querySelector(${JSON.stringify(pane)}); e; e = e.parentElement) {
+			const s = getComputedStyle(e)
+			const set = (v) => !!v && v !== "none"
+			if (set(s.transform) || set(s.translate) || set(s.scale) || set(s.rotate) || set(s.perspective) || /transform|translate|scale|rotate|perspective/.test(s.willChange))
+				moved.push(e.tagName.toLowerCase() + (typeof e.className === "string" && e.className.trim() ? "." + e.className.trim().split(/\\s+/).join(".") : ""))
+		}
+		return moved
+	})()`)
+	assert.deepEqual(transformed, [], `the painted glass of ${pane} is held by a transformed element`)
+	const live = `${pane}.layered::before { background-color: var(--glass) !important; background-image: var(--glass-sheen) !important; background-attachment: scroll !important; backdrop-filter: var(--blur) !important; -webkit-backdrop-filter: var(--blur) !important }`
+	const shot = async () => "data:image/png;base64," + (await page.send("Page.captureScreenshot", {format: "png"})).data
+	// (Each picture's pixels inside the pane, its rounded corners and edge left out, compared in the page: the largest
+	// difference of a channel, and the share of pixels more than 4 levels apart.)
+	const compare = `(async ([a, b]) => {
+		const load = (src) => new Promise((done, fail) => { const i = new Image(); i.onload = () => done(i); i.onerror = fail; i.src = src })
+		const [ia, ib] = await Promise.all([load(a), load(b)])
+		const scale = ia.width / innerWidth
+		const r = document.querySelector(${JSON.stringify(pane)}).getBoundingClientRect()
+		const inset = 30
+		const [x, y, w, h] = [r.left + inset, r.top + inset, r.width - 2 * inset, r.height - 2 * inset].map((v) => Math.round(v * scale))
+		const canvas = document.createElement("canvas")
+		canvas.width = w
+		canvas.height = h
+		const c = canvas.getContext("2d", {willReadFrequently: true})
+		c.drawImage(ia, -x, -y)
+		const pa = c.getImageData(0, 0, w, h).data
+		c.clearRect(0, 0, w, h)
+		c.drawImage(ib, -x, -y)
+		const pb = c.getImageData(0, 0, w, h).data
+		let max = 0, apart = 0
+		for (let i = 0; i < pa.length; i += 4) {
+			const d = Math.max(Math.abs(pa[i] - pb[i]), Math.abs(pa[i + 1] - pb[i + 1]), Math.abs(pa[i + 2] - pb[i + 2]))
+			if (d > max) max = d
+			if (d > 4) apart++
+		}
+		return {max, apart: apart / (w * h)}
+	})`
+	const root = `document.documentElement`
+	const was = await page.eval(`[${root}.getAttribute("data-theme"), ${root}.getAttribute("data-mode")]`)
+	const wrong = []
+	try {
+		await page.eval(`document.activeElement?.blur()`)
+		for (const [theme, mode] of [["mono", "light"], ["mono", "dark"], ["clay", "light"], ["tide", "dark"]]) {
+			await page.eval(`(() => { ${root}.dataset.theme = ${JSON.stringify(theme)}; ${root}.dataset.mode = ${JSON.stringify(mode)}; document.getElementById("e2e-live-glass")?.remove() })()`)
+			await sleep(800)
+			const painted = await shot()
+			await page.eval(`(() => { const s = document.createElement("style"); s.id = "e2e-live-glass"; s.textContent = ${JSON.stringify(live)}; document.head.append(s) })()`)
+			await sleep(800)
+			const blurred = await shot()
+			const {max, apart} = await page.eval(`${compare}(${JSON.stringify([painted, blurred])})`)
+			if (max > 8 || apart > 0.005) wrong.push(`${theme} ${mode}: ${max} levels apart at most, ${(apart * 100).toFixed(2)} % of its pixels more than 4`)
+		}
+	} finally {
+		await page.eval(`(() => { document.getElementById("e2e-live-glass")?.remove(); const [t, m] = ${JSON.stringify(was)};
+			t === null ? ${root}.removeAttribute("data-theme") : ${root}.setAttribute("data-theme", t); m === null ? ${root}.removeAttribute("data-mode") : ${root}.setAttribute("data-mode", m) })()`)
+	}
+	assert.deepEqual(wrong, [], `${pane}'s painted glass strays from its blur`)
+}
+
 // ---- The run ----------------------------------------------------------------------------------------------------------
 
 async function main() {
@@ -510,6 +675,7 @@ async function main() {
 		"the server"
 	)
 	const invite = server.found[1]
+	serverSaid = server.output
 	await run(
 		await browserProgram(),
 		[
@@ -594,7 +760,12 @@ async function steps(page) {
 		// by its preferences; WebKit has its own made-up ones ("Mock audio device", "Mock video device") under Playwright,
 		// but refuses them to a page not granted them.)
 		const media = {"media.navigator.streams.fake": true, "media.navigator.permission.disabled": true}
-		const browser = await engineOf(ENGINE).launch(ENGINE === "firefox" ? {firefoxUserPrefs: media} : {})
+		// (Never on the graphics card, as Chromium is not (`--disable-gpu`): the card is the trainings', and a browser
+		// drawing on it slows them. Mesa's own renderer on the processor, chosen over NVIDIA's for EGL; Gecko's software
+		// WebRender.)
+		const software = {...process.env, LIBGL_ALWAYS_SOFTWARE: "1", __EGL_VENDOR_LIBRARY_FILENAMES: "/usr/share/glvnd/egl_vendor.d/50_mesa.json"}
+		const prefs = {...media, "gfx.webrender.software": true, "layers.acceleration.disabled": true}
+		const browser = await engineOf(ENGINE).launch(ENGINE === "firefox" ? {firefoxUserPrefs: prefs, env: software} : {env: software})
 		cleanups.unshift(() => browser.close().catch(() => {}))
 		page = await EnginePage.open(browser, cookies, site, ENGINE === "webkit" ? {permissions: ["camera", "microphone"]} : {})
 		await page.until(`!!document.querySelector("aside, nav")`, `the app in ${ENGINE}`, LOAD_MS)
@@ -604,6 +775,15 @@ async function steps(page) {
 	const channel = "Testing room"
 	let channelId = null
 	await test(page, "a channel is made from the sidebar, and opens with its message box", async () => {
+		// The sidebar's + is never made again while the page settles (one's profile and powers refreshed): made again
+		// under the mouse, between its press and its release, it loses the click. (Not when only measuring, as the
+		// speed comparison does: the live version measured may still have that fault.)
+		const watched = !ONLY
+		if (watched) {
+			await page.eval(`(() => { window.remadeButtons = 0; window.e2eRemade = new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
+			if (n.nodeType === 1 && c.target.closest?.(".side-heading, nav") && (n.matches('button[aria-label="New channel"]') || n.querySelector('.side-heading button[aria-label="New channel"]'))) window.remadeButtons++ })
+			window.e2eRemade.observe(document.body, {childList: true, subtree: true}); return true })()`)
+		}
 		await page.click('button[aria-label="New channel"]')
 		await page.click('input[placeholder="Website redesign"]')
 		await page.send("Input.insertText", {text: channel})
@@ -618,6 +798,9 @@ async function steps(page) {
 		const {said} = await api(page, "GET", "/api/workspace")
 		channelId = said?.channels?.find((c) => c.display_name === channel)?.id
 		assert.ok(channelId, "the server has no such channel")
+		if (watched) {
+			assert.equal(await page.eval("(window.e2eRemade.disconnect(), window.remadeButtons)"), 0, "the sidebar's New channel button was made again while the page settled")
+		}
 	})
 
 	await test(page, "a message is written and sent", async () => {
@@ -630,6 +813,12 @@ async function steps(page) {
 				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hello from the browser test")`,
 			"the message in the conversation"
 		)
+	})
+
+	// The sidebar docked on a computer has no blur behind it: its glass paints the window's wash as the blur shows it,
+	// and looks as the blur would (`paintsItsBlur`).
+	await test(page, "the docked sidebar's glass looks as its blur would, with no blur behind it", async () => {
+		await paintsItsBlur(page, ".sidebar-pane")
 	})
 
 	// The person's other page (another tab, as another device would be) shows what this one writes, live, and empties
@@ -755,6 +944,9 @@ async function steps(page) {
 		)
 		// The conversation counts it under its message, and the thread closes.
 		await page.until(`/1 reply/.test(document.querySelector('[data-e2e="root"] .thread-count')?.textContent || "")`, "\"1 reply\" under the message")
+		// Docked beside the conversation (the window is wider than 1100 px) and settled, the thread has nothing behind
+		// it but the window's wash, as the sidebar: its glass paints it as its blur would show it.
+		await paintsItsBlur(page, ".thread-pane")
 		await page.click('.thread-pane button[aria-label="Close the thread"]')
 		await page.until(`!document.querySelector(".thread-pane")`, "the thread closed")
 	})
@@ -1080,14 +1272,19 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".file-preview:not([hidden]) .voice-said")`, "the transcript menu closed")
 	})
 
+	// The microphone the page opens next, kept as `window.e2eMicrophone`, to take it back as a device would. (On the
+	// prototype: WebKit may let the page's MediaDevices object go and make another, losing what was set on it.)
+	const tapMicrophone = `(() => {
+		const devices = MediaDevices.prototype
+		if (devices.e2eOpen) return
+		devices.e2eOpen = devices.getUserMedia
+		devices.getUserMedia = async function (asked) { return (window.e2eMicrophone = await devices.e2eOpen.call(this, asked)) }
+	})()`
+
 	// (A phone can take the microphone back in the middle of a recording: what was recorded went out by itself, and its
 	// pill stood frozen in the box for a few seconds.)
 	await test(page, "a recording the device cuts off stays in the box, unsent", async () => {
-		await page.eval(`(() => {
-			const devices = navigator.mediaDevices
-			const open = devices.getUserMedia.bind(devices)
-			devices.getUserMedia = async (asked) => (window.e2eMicrophone = await open(asked))
-		})()`)
+		await page.eval(tapMicrophone)
 		await page.click(".pbx-record")
 		await page.until(`!!window.e2eMicrophone && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
 		await sleep(1500)
@@ -1104,6 +1301,122 @@ async function steps(page) {
 		await page.key("Enter", "Enter", 13)
 		await page.until(`${shown(".voice-chip[data-voice]")}.length === 2`, "it sent when asked", 30_000)
 		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+	})
+
+	// (A browser with no recorder of its own but WebCodecs, as WebKit on Linux: record.js stands in, recording Ogg
+	// Opus. Chromium and Gecko are made to lack theirs for it, from the page's start, so every engine with WebCodecs
+	// runs it; WebKit has none anyway.)
+	await test(page, "a voice message records in Ogg Opus where the browser has no recorder of its own", async () => {
+		const ours = `typeof MediaRecorder === "function" && !/\\[native code\\]/.test(String(MediaRecorder))`
+		const fallback = `typeof AudioEncoder === "function" && typeof AudioData === "function"`
+		if (!(await page.eval(fallback))) throw new Unsupported("no WebCodecs audio encoder")
+		// (Gecko headless, here, has no sound out: its audio context never runs, so nothing could be taken.)
+		const runs = await page.eval(`(async () => { const c = new AudioContext(); await Promise.race([c.resume(), new Promise((d) => setTimeout(d, 1000))]);
+			const state = c.state; await c.close(); return state === "running" })()`)
+		if (!runs) throw new Unsupported("Web Audio does not run in this browser here")
+		// (Chromium runs a script on each new page only with its Page domain on.)
+		await page.send("Page.enable")
+		await page.send("Page.addScriptToEvaluateOnNewDocument", {source: `if (sessionStorage.getItem("e2e-no-recorder")) delete window.MediaRecorder`})
+		await page.eval(`sessionStorage.setItem("e2e-no-recorder", "1")`)
+		// (The voice message recorded and sent, to play.)
+		let id = null
+		// (A reload is waited for until the page is a new one: Chromium's answers as soon as it starts.)
+		const reload = async () => {
+			await page.eval(`window.e2eOld = true`)
+			await page.send("Page.reload")
+			await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", 30_000)
+		}
+		try {
+			await reload()
+			assert.equal(await page.eval(ours), true, "record.js stands in as MediaRecorder")
+			assert.equal(await page.eval(`MediaRecorder.isTypeSupported("audio/ogg; codecs=opus")`), true)
+			const chip = ".pbx-editor .pbx-chip[data-voice]"
+			const sent = (voice) => shown(`.voice-chip[data-voice="${voice}"]`)
+			// The device taking the microphone back: what was recorded stays in the box, as with the browser's own.
+			await page.eval(tapMicrophone)
+			await page.click(".pbx-record")
+			await page.until(`!!window.e2eMicrophone && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+			await sleep(1500)
+			await page.eval(`window.e2eMicrophone.getTracks().forEach((track) => track.stop())`)
+			await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "what it recorded in the box", 30_000)
+			await page.until(`document.querySelector(".toast")?.textContent.includes("interrupted")`, "the person told")
+			const cut = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+			const cutKept = await page.eval(`fetch("/api/attachments/${cut}", {headers: {"x-polybius": "1"}}).then((r) => r.json())`)
+			assert.equal(cutKept.name, "voice.ogg", "what was cut off is an Ogg file too")
+			await page.click(".toast-close")
+			await page.until(`!document.querySelector(".toast")`, "the notice closed")
+			await page.click(".pbx-editor")
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${sent(cut)}.length === 1`, "it sent when asked", 30_000)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+			// Failing once it has started (its encoder, say), it says why, never that the recording was interrupted; what
+			// it recorded stays in the box.
+			await page.eval(`(() => { const start = MediaRecorder.prototype.start
+				MediaRecorder.prototype.start = function (...given) { window.e2eRecorder = this; return start.apply(this, given) } })()`)
+			await page.click(".pbx-record")
+			await page.until(`!!window.e2eRecorder && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+			await sleep(1500)
+			await page.eval(`window.e2eRecorder.fail(new DOMException("The encoder failed", "EncodingError"))`)
+			await page.until(`document.querySelector(".toast")?.textContent.includes("cannot record sound here")`, "the person told why")
+			assert.ok(!(await page.eval(`document.querySelector(".toast").textContent.includes("interrupted")`)), "not said as interrupted")
+			await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "what it recorded in the box", 30_000)
+			const failed = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+			await page.click(".toast-close")
+			await page.until(`!document.querySelector(".toast")`, "the notice closed")
+			await page.click(".pbx-editor")
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${sent(failed)}.length === 1`, "it sent when asked", 30_000)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+			// Recorded, stopped: the voice message in the box is an Ogg file, which the server reads (its length, measured
+			// from its sound, even where the browser says another) and transcribes.
+			await page.click(".pbx-record")
+			await page.until(`!!document.querySelector(".pbx-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+			await sleep(2500)
+			await page.click(".pbx-rec:not([hidden]), .pbx-record")
+			await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "the voice message in the box", 30_000)
+			id = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+			const kept = await page.eval(`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json())`)
+			assert.equal(kept.name, "voice.ogg")
+			assert.match(kept.mime, /^audio\/ogg/)
+			const measured = await page.eval(`(async () => {
+				const file = await fetch("/api/files/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.arrayBuffer())
+				const head = String.fromCharCode(...new Uint8Array(file, 0, 4))
+				const again = await fetch("/api/uploads?name=again.ogg&kind=voice&duration_ms=60000", {method: "POST", body: file,
+					headers: {"content-type": "audio/ogg", "x-polybius": "1"}}).then((r) => r.json())
+				return {head, ms: again.duration_ms}
+			})()`)
+			assert.equal(measured.head, "OggS", "the file is Ogg")
+			assert.ok(measured.ms > 1000 && measured.ms < 4000, `its length measured from its sound (${measured.ms} ms)`)
+			await page.click(".pbx-editor")
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${sent(id)}.length === 1`, "the voice message in the conversation", 30_000)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+			await page.until(
+				`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json()).then((a) => a.transcript === ${JSON.stringify(HEARD)})`,
+				"its transcript",
+				30_000
+			)
+			// It plays, and the page is loaded again while it does: the place it had reached is kept all the same (sent
+			// as the page hides and goes, in requests that outlive it; one cut off is no error of the app's).
+			await page.eval(`${sent(id)}[0].setAttribute("data-e2e", "ogg")`)
+			await page.click('[data-e2e="ogg"] .voice-chip-play')
+			await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play")
+			await page.until(`parseFloat(document.querySelector('[data-e2e="ogg"]').style.getPropertyValue("--played")) > 0.1`, "it to have played a little")
+		} finally {
+			// (The browser's own recorder again, for the steps after.)
+			await page.eval(`sessionStorage.removeItem("e2e-no-recorder")`)
+			await reload()
+		}
+		const sent = shown(`.voice-chip[data-voice="${id}"]`)
+		await page.until(`${sent}.length === 1`, "the voice message, the page loaded again", 30_000)
+		const kept = await page.eval(`fetch("/api/channels/${channelId}/voice-positions", {headers: {"x-polybius": "1"}}).then((r) => r.json())`)
+		assert.ok(kept.some((p) => String(p.attachment_id) === String(id) && p.position_ms > 0), `its place kept through the reload: ${JSON.stringify(kept)}`)
+		// And it plays on.
+		await page.eval(`${sent}[0].setAttribute("data-e2e", "ogg")`)
+		await page.click('[data-e2e="ogg"] .voice-chip-play')
+		await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play")
+		await page.click('[data-e2e="ogg"] .voice-chip-play')
+		await page.until(`!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to pause")
 	})
 
 	// (On a computer, a voice message started with the record key, from anywhere on the page, is picked in the box
@@ -1131,39 +1444,76 @@ async function steps(page) {
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
 	})
 
-	// (A head turns on the suggestions with a provider on the loopback; its words show grey in the box left empty, are
-	// typed over and taken with Tab.)
+	// Marks the element `selector` shown whose words (or label) are `words` as `data-e2e="name"`, to click it.
+	const mark = (selector, words, name) =>
+		page.until(
+			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
+				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
+				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
+			`"${words}" to show`
+		)
+
+	// Whether a heading of the page reads `words`.
+	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
+
+	// (What the person wrote comes back grey as they write it again: the rest of the word under way, then the next word,
+	// followed as typed and taken with Tab; none once they turn them off in their settings, and back once on again.)
 	await test(page, "suggestions show in the box, followed as typed and taken with Tab", async () => {
-		const provider = http.createServer((request, response) => {
-			request.resume()
-			request.on("end", () => {
-				response.setHeader("content-type", "application/json")
-				response.end(JSON.stringify({choices: [{message: {role: "assistant", content: "Shall we meet at noon?"}}], usage: {prompt_tokens: 10, completion_tokens: 5}}))
-			})
-		})
-		await new Promise((done) => provider.listen(0, "127.0.0.1", done))
-		const url = `http://127.0.0.1:${provider.address().port}/v1`
-		try {
-			const call = (method, path, body) =>
-				page.eval(`fetch(${JSON.stringify(path)}, {method: ${JSON.stringify(method)}, headers: {"content-type": "application/json", "x-polybius": "1"}, body: ${JSON.stringify(JSON.stringify(body))}}).then((r) => r.ok ? r.json() : r.text().then((t) => { throw new Error(t) }))`)
-			const added = await call("POST", "/api/providers", {kind: "llama-cpp", name: "Loopback", url, shared: false})
-			const id = String(added.providers.find((p) => p.name === "Loopback").id)
-			await call("PUT", "/api/suggestions", {provider: id, model: "small", on: true})
-			await page.until(`document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent === "Shall we meet at noon?"`, "the suggestion in the empty box")
-			// (The box may still hold the space a voice message left: the words follow it, and are typed after it.)
-			await page.click(".pbx-editor")
-			await page.key("End", "End", 35)
-			await page.send("Input.insertText", {text: "Sha"})
-			await page.until(`document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent === "ll we meet at noon?"`, "the rest of it, as typed")
-			await page.key("Tab", "Tab", 9)
-			await page.until(`document.querySelector(".pbx-editor").textContent.trim() === "Shall we meet at noon?"`, "the suggestion taken")
-			await call("PUT", "/api/suggestions", {on: false})
-			await page.until(`!document.querySelector(".pbx-ghost:not([hidden])")`, "no suggestion once off")
-			for (let i = 0; i < 30 && (await page.eval(`document.querySelector(".pbx-editor").textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
-			await page.until(`document.querySelector(".pbx-editor").textContent === ""`, "the box emptied")
-		} finally {
-			provider.close()
+		for (let i = 0; i < 2; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "Shall we meet at noon tomorrow?", thread_root: null})
+		const ghost = `document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent`
+		const editor = `document.querySelector(".pbx-editor")`
+		const empty = async () => {
+			for (let i = 0; i < 60 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
+			await page.until(`${editor}.textContent === ""`, "the box emptied")
 		}
+		// Turns them on or off with the switch in one's settings, and comes back to the conversation.
+		const switchTo = async (on) => {
+			// (One's own settings, the gear of one's pill: the workspace's pill has a gear too.)
+			await mark("button", "Settings", "settings")
+			await page.click('[data-e2e="settings"]')
+			await page.until(heading("Settings"), "the settings")
+			await mark(".settings-page [role=switch]", "Suggestions", "suggestions")
+			if ((await page.eval(`document.querySelector('[data-e2e="suggestions"]').getAttribute("aria-checked")`)) !== String(on)) {
+				await page.click('[data-e2e="suggestions"]')
+			}
+			await page.until(`document.querySelector('[data-e2e="suggestions"]')?.getAttribute("aria-checked") === "${on}"`, `the switch ${on ? "on" : "off"}`)
+			await page.click(".settings-page header button")
+			await page.until(`!!${editor} && !${editor}.closest(".view-layer.away, [inert]") && !document.querySelector(".settings-page")?.closest(".view-layer:not(.away)")`, "the conversation again")
+		}
+		// (The box may still hold the space a voice message left: the words follow it, and are typed after it.)
+		await page.click(".pbx-editor")
+		await page.key("End", "End", 35)
+		await page.send("Input.insertText", {text: "Shall we me"})
+		await page.until(`${ghost} === "et"`, "the rest of the word under way")
+		await page.key("Tab", "Tab", 9)
+		await page.until(`${editor}.textContent.trim() === "Shall we meet"`, "the word taken")
+		await page.until(`${ghost} === " at"`, "the next word, after a space")
+		await page.send("Input.insertText", {text: " a"})
+		await page.until(`${ghost} === "t"`, "the rest of it, as typed")
+		await page.key("Tab", "Tab", 9)
+		await page.until(`${editor}.textContent.trim() === "Shall we meet at"`, "the suggestion taken")
+		await empty()
+		// Turned off in the settings: no words show, and none are asked of the server.
+		await switchTo(false)
+		try {
+			await page.eval(`performance.clearResourceTimings()`)
+			await page.click(".pbx-editor")
+			await page.send("Input.insertText", {text: "Shall we me"})
+			const typed = await page.eval(`performance.now()`)
+			const asked = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/suggest")).length`
+			// (The box asks once typing pauses: with twice that pause gone by, it would have.)
+			await page.until(`${asked} > 0 || !!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${typed} > 1000`, "the box's pause gone by")
+			assert.equal(await page.eval(asked), 0, "a suggestion asked of the server once off")
+			assert.ok(await page.eval(`!document.querySelector(".pbx-ghost:not([hidden])")`), "a suggestion shown once off")
+			await empty()
+		} finally {
+			// On again: the words come back.
+			await switchTo(true)
+		}
+		await page.click(".pbx-editor")
+		await page.send("Input.insertText", {text: "Shall we me"})
+		await page.until(`${ghost} === "et"`, "the words back once on again")
+		await empty()
 	})
 
 	await test(page, "a picture is attached, and sent with words", async () => {
@@ -1264,14 +1614,6 @@ async function steps(page) {
 
 	// The element shown (not in a view kept hidden) whose words are `words` (else whose name is), the first among those
 	// `selector` finds, marked `data-e2e="<name>"` to be clicked.
-	const mark = (selector, words, name) =>
-		page.until(
-			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
-				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
-				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
-			`"${words}" to show`
-		)
-
 	await test(page, "a note is made, written and kept", async () => {
 		await mark("button, [role=tab], [role=radio]", "Repo", "files")
 		await page.click('[data-e2e="files"]')
@@ -1427,7 +1769,11 @@ async function steps(page) {
 	// that shows it, the median of many), and scrolling makes the page lay nothing out again. The budgets hold on this
 	// machine's software drawing, which is slower than a computer's graphics card: a blur laid where nothing passes
 	// under it, or a pane's blurs made to work out another's afresh, took each frame from about 25 ms to about 100. A
-	// slow moment of a busy machine is measured again (three times at most) before it fails.
+	// slow moment of a busy machine is measured again (three times at most) before it fails. WebKit's drawing on the
+	// processor (a GL emulator, as the browsers under test keep off the trainings' card) is slower than Chromium's
+	// and Gecko's: its budgets are its own, about one and a half times its best on a quiet machine.
+	// What guards each engine against slowing down is the comparison with the live version, made in all
+	// three (`tools/speed-vs-live.sh`).
 	await test(page, "the app stays quick: typing, moving the caret and scrolling a long conversation", async () => {
 		const bodies = ["A short line.", "A longer message with **bold** words and `code`, going on for a while so that it wraps over two lines at least on a wide screen.", "- a list\n- of things\n- three", "```rust\nfn main() {\n    println!(\"hi\");\n}\n```", "> a quote\n\nand an answer"]
 		for (let i = 0; i < 60; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `${i}: ${bodies[i % bodies.length]}`, thread_root: null})
@@ -1463,7 +1809,7 @@ async function steps(page) {
 			}
 			return {ms: median(times), layouts: (await layouts()) - before}
 		}
-		const BUDGET = {typing: 60, caret: 60, erasing: 60, scroll: 80}
+		const BUDGET = ENGINE === "webkit" ? {typing: 100, caret: 100, erasing: 100, scroll: 200} : {typing: 60, caret: 60, erasing: 60, scroll: 80}
 		// The profile mode, to find what makes a key slow: with `POLYBIUS_E2E_PROFILE` naming a folder, the first
 		// attempt's keys (typed, the caret moved, erased) are recorded there, in Chromium only (another engine has no
 		// profiler: it refuses the step), as three files:
@@ -1477,6 +1823,8 @@ async function steps(page) {
 		const profile = process.env.POLYBIUS_E2E_PROFILE
 		let said = ""
 		for (let attempt = 1; attempt <= 3; attempt++) {
+			// (WebKit's measure, drawn on the processor here, swings with what else uses it: it waits for a quiet machine.)
+			if (ENGINE === "webkit") await quiet()
 			await page.click(".pbx-editor")
 			if (profile && attempt === 1) {
 				await page.send("Profiler.enable", {})
@@ -1504,6 +1852,11 @@ async function steps(page) {
 				const reads = await page.eval(`[...window.__reads].sort((a, b) => b[1] - a[1]).slice(0, 40)`)
 				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
+			// (The box, emptied and focused, asks after a pause for the words a message might start with, and shows them
+			// in its placeholder's place: a change of the box's own, which lays it out once, whatever the conversation
+			// does. Its answer came in the middle of the scroll. The scroll is measured once they show, or could have.)
+			const erased = await page.eval(`performance.now()`)
+			await page.until(`!!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
@@ -1560,9 +1913,6 @@ async function steps(page) {
 		await page.until(`(() => { const e = ${scroller}; return e.scrollHeight - e.scrollTop - e.clientHeight < 4 })()`, "the conversation at its end")
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
-
-	// Whether a heading of the page reads `words`.
-	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
 
 	await test(page, "the settings change the mode and the language", async () => {
 		// The stage's two blurs keep the conversation's heights in the settings, and the settings draw none of their own.
@@ -1777,6 +2127,12 @@ try {
 	if (!checks && !stopped && !error.message.startsWith("the server ")) unready = true
 	console.error(`FAIL ${error.stack || error.message}`)
 } finally {
+	// (What the server said after the last step looked: a panic then fails the run too.)
+	const panics = panicsIn(serverSaid().slice(serverHeard))
+	if (panics.length) {
+		failures++
+		console.error(`FAIL the server panicked after the steps:\n  ${panics.join("\n  ")}`)
+	}
 	for (const cleanup of cleanups.reverse()) {
 		try {
 			cleanup()

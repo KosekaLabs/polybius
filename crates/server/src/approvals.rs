@@ -85,7 +85,7 @@ pub const DEFAULT_APPROVALS: &str = "members";
 
 /// Where the container finds this program (for each MCP server it runs as), and the socket of its piece of work.
 pub const RELAY_IN_CONTAINER: &str = "/opt/polybius/polybius";
-const SOCKET_IN_CONTAINER: &str = "/run/polybius/approve.sock";
+pub(crate) const SOCKET_IN_CONTAINER: &str = "/run/polybius/approve.sock";
 
 /// How long a request's call waits for a quick answer, before the agent is told the request stays open (it is told
 /// again when someone decides). The card waits on, for as long as it takes.
@@ -202,6 +202,34 @@ pub struct Place {
     pub agent: User,
 }
 
+/// The permission mode a piece of work is in now, as the server knows it: the one it started in (its agent's, see
+/// `agents::permissions_of`), which becomes accept edits once a person approves its plan on its desk (`ExitPlanMode`,
+/// as Claude Code switches itself). Shared by its desk, which sees the plan approved, and its workspace tools, whose
+/// relay asks it before each of Polybius's own tools runs (`{"gate":"mode"}`, see `agent_tools::relay`), so the relay
+/// follows the session's mode as it is, not as it was when the session began. Only the server changes it: nothing the
+/// agent sends can.
+#[derive(Clone, Debug, Default)]
+pub struct SessionMode(Arc<Mutex<String>>);
+
+impl SessionMode {
+    pub fn new(mode: &str) -> SessionMode {
+        SessionMode(Arc::new(Mutex::new(mode.to_owned())))
+    }
+
+    /// The mode now.
+    pub fn get(&self) -> String {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// A plan approved: plan becomes accept edits (any other mode stays as it is).
+    fn plan_approved(&self) {
+        let mut mode = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *mode == "plan" {
+            *mode = "accept-edits".to_owned();
+        }
+    }
+}
+
 /// The requests of one piece of work: the socket the container asks through (the server's own, in a private folder
 /// outside the agent's), and the requests made through it.
 pub struct Desk {
@@ -211,31 +239,8 @@ pub struct Desk {
     program: PathBuf,
     listening: tokio::task::JoinHandle<()>,
     asked: Arc<Mutex<Vec<Id>>>,
-    asking: Asking,
-}
-
-/// How a piece of work asks the conversation directly, beside its socket: for a harness that asks over its own
-/// protocol (ACP's permission requests, see `harness::acp`), whose requests reach the server without the relay. The
-/// same cards, limits, waits and grants as the relay's.
-#[derive(Clone)]
-pub struct Asking {
-    state: AppState,
-    place: Place,
-    asked: Arc<Mutex<Vec<Id>>>,
     /// Whom the work is for now (the place's `asker` as it is at each request).
     asker: Following,
-}
-
-impl Asking {
-    /// Asks the conversation about one action (`tool` and its `input`, in Claude Code's terms, see `describe`) and waits
-    /// for the answer: allowed, or why not.
-    pub async fn ask(&self, tool: &str, input: &Value) -> Result<(), String> {
-        let place = Place { asker: self.asker.now(), ..self.place.clone() };
-        match ask(&self.state, &place, &self.asked, tool, input).await {
-            Decision::Allow => Ok(()),
-            Decision::Deny(why) => Err(why),
-        }
-    }
 }
 
 /// This program, for the container to run as an MCP server, if it is still where it started from. (Replaced since, by
@@ -316,8 +321,13 @@ pub fn ours(stream: &tokio::net::UnixStream) -> bool {
 
 impl Desk {
     /// Opens the socket for a piece of work in `place`, in a resident session's own folder of sockets if given (see
-    /// `listen_in`).
-    pub fn open_in(state: &AppState, place: Place, folder: Option<&std::path::Path>) -> Result<Desk, String> {
+    /// `listen_in`), the work in the mode `mode` (which a plan approved here switches, see `SessionMode`).
+    pub fn open_in(
+        state: &AppState,
+        place: Place,
+        folder: Option<&std::path::Path>,
+        mode: SessionMode,
+    ) -> Result<Desk, String> {
         let program = own_program()?;
         let (listener, socket) = match folder {
             Some(folder) => listen_in(folder, "approve.sock")?,
@@ -325,7 +335,6 @@ impl Desk {
         };
         let asked = Arc::new(Mutex::new(Vec::new()));
         let asker = Following::new(&place.asker);
-        let asking = Asking { state: state.clone(), place: place.clone(), asked: asked.clone(), asker: asker.clone() };
         let listening = tokio::spawn({
             let (state, asked, asker) = (state.clone(), asked.clone(), asker.clone());
             async move {
@@ -339,22 +348,17 @@ impl Desk {
                     }
                     // (Each request is for whom the work is for at that moment.)
                     let place = Place { asker: asker.now(), ..place.clone() };
-                    let (state, asked) = (state.clone(), asked.clone());
-                    tokio::spawn(async move { serve(&state, &place, &asked, stream).await });
+                    let (state, asked, mode) = (state.clone(), asked.clone(), mode.clone());
+                    tokio::spawn(async move { serve(&state, &place, &asked, &mode, stream).await });
                 }
             }
         });
-        Ok(Desk { socket, in_folder: folder.is_some(), program, listening, asked, asking })
-    }
-
-    /// How the piece of work asks directly, beside the socket (see `Asking`).
-    pub fn asking(&self) -> Asking {
-        self.asking.clone()
+        Ok(Desk { socket, in_folder: folder.is_some(), program, listening, asked, asker })
     }
 
     /// Whom its requests are for, to change it (see `Following`).
     pub fn following(&self) -> Following {
-        self.asking.asker.clone()
+        self.asker.clone()
     }
 
     /// This program, which the container runs as the relay.
@@ -402,8 +406,9 @@ pub fn longest_wait() -> Duration {
     quick().max(crate::agent_tools::LONGEST_WAIT)
 }
 
-/// One request from the container: read (within the size cap), asked in the conversation, answered.
-async fn serve(state: &AppState, place: &Place, asked: &Mutex<Vec<Id>>, stream: tokio::net::UnixStream) {
+/// One request from the container: read (within the size cap), asked in the conversation, answered (a plan approved
+/// switching the work's mode, see `SessionMode`).
+async fn serve(state: &AppState, place: &Place, asked: &Mutex<Vec<Id>>, mode: &SessionMode, stream: tokio::net::UnixStream) {
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
     let read = BufReader::new(reader.take(MAX_REQUEST + 1)).read_line(&mut line).await;
@@ -414,7 +419,11 @@ async fn serve(state: &AppState, place: &Place, asked: &Mutex<Vec<Id>>, stream: 
     let decision = match request {
         Some(request) => {
             let tool = request["tool_name"].as_str().unwrap_or_default().chars().take(200).collect::<String>();
-            ask(state, place, asked, &tool, &request["input"]).await
+            let decision = ask(state, place, asked, &tool, &request["input"]).await;
+            if tool == crate::harness::native::tools::PLAN && matches!(decision, Decision::Allow) {
+                mode.plan_approved();
+            }
+            decision
         }
         None => Decision::Deny("The request was too large or could not be read.".into()),
     };
@@ -1585,16 +1594,30 @@ pub fn relay(socket: Option<&String>) -> mabe::Result<()> {
 /// changes to files allowed (accept edits), as Claude Code itself offers it; anything else still asks.
 fn ask_through(socket: &str, arguments: &Value) -> Value {
     let input = arguments.get("input").cloned().unwrap_or_else(|| json!({}));
+    let tool = arguments["tool_name"].as_str().unwrap_or_default();
+    match ask_over(std::path::Path::new(socket), tool, &input) {
+        Ok(()) if tool == "ExitPlanMode" => json!({
+            "behavior": "allow",
+            "updatedInput": input,
+            "updatedPermissions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }],
+        }),
+        Ok(()) => json!({ "behavior": "allow", "updatedInput": input }),
+        Err(message) => json!({ "behavior": "deny", "message": message }),
+    }
+}
+
+/// Asks Polybius through the work's socket (in the container) whether the tool `tool` may be used with `input`, and
+/// waits for the answer: allowed, or why not. Long texts in the input are shortened for the asking; a command is shown
+/// whole or not asked about. The way both Claude Code's prompt tool (`ask_through`) and Polybius's own harness ask
+/// (see `harness::native::tools`).
+pub fn ask_over(socket: &std::path::Path, tool: &str, input: &Value) -> Result<(), String> {
     // A command is shown whole or not asked about: what is approved is what runs, never a longer one cut on its card.
     if let Some(command) = input["command"].as_str()
         && command.chars().count() > MAX_TEXT
     {
-        return json!({
-            "behavior": "deny",
-            "message": "The command is too long to show the team whole: write it to a script file, then ask to run that.",
-        });
+        return Err("The command is too long to show the team whole: write it to a script file, then ask to run that.".into());
     }
-    let request = json!({ "tool_name": arguments["tool_name"], "input": shortened(&input) });
+    let request = json!({ "tool_name": tool, "input": shortened(input) });
     let asked = (|| -> std::io::Result<Value> {
         let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
         writeln!(stream, "{request}")?;
@@ -1603,19 +1626,9 @@ fn ask_through(socket: &str, arguments: &Value) -> Value {
         serde_json::from_str(&line).map_err(std::io::Error::other)
     })();
     match asked {
-        Ok(answer) if answer["allow"] == true && arguments["tool_name"] == "ExitPlanMode" => json!({
-            "behavior": "allow",
-            "updatedInput": input,
-            "updatedPermissions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }],
-        }),
-        Ok(answer) if answer["allow"] == true => json!({ "behavior": "allow", "updatedInput": input }),
-        Ok(answer) => json!({
-            "behavior": "deny",
-            "message": answer["message"].as_str().unwrap_or("It was not allowed."),
-        }),
-        Err(e) => {
-            json!({ "behavior": "deny", "message": format!("Polybius could not ask the team ({e}), so it is not allowed.") })
-        }
+        Ok(answer) if answer["allow"] == true => Ok(()),
+        Ok(answer) => Err(answer["message"].as_str().unwrap_or("It was not allowed.").to_owned()),
+        Err(e) => Err(format!("Polybius could not ask the team ({e}), so it is not allowed.")),
     }
 }
 

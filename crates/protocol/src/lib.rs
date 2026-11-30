@@ -402,7 +402,8 @@ pub enum WritingTo {
 /// it works through: reading (a file, or a workspace tool that looks something up), editing a file, executing a command,
 /// searching (files, or its tools), browsing the web, delegating to a subagent, planning, remembering (its memory
 /// tools), writing a message (its tools that write one), regrouping (rolling over: its session ending, its context nearly full,
-/// a fresh one to follow), or anything else, working. Between its turns, a job of its running in the background shows
+/// a fresh one to follow), compacting (its harness replacing its context's older part by a summary, to go on in less
+/// room), or anything else, working. Between its turns, a job of its running in the background shows
 /// too: building (a build, a check or a test suite) or running (any other command). A kind an older client does not
 /// know reads as working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -419,6 +420,7 @@ pub enum ToolUse {
     Memorizing,
     Writing,
     Rolling,
+    Compacting,
     Building,
     Running,
     #[default]
@@ -441,6 +443,7 @@ impl ToolUse {
             ToolUse::Memorizing => "memorizing",
             ToolUse::Writing => "writing",
             ToolUse::Rolling => "rolling",
+            ToolUse::Compacting => "compacting",
             ToolUse::Building => "building",
             ToolUse::Running => "running",
             ToolUse::Working => "working",
@@ -1060,9 +1063,6 @@ pub struct Space {
     /// folders.
     #[serde(default)]
     pub archive: bool,
-    /// Whether a head turned on the suggestions in the message box (each person may still turn them off for themselves).
-    #[serde(default)]
-    pub suggestions: bool,
 }
 
 fn dev_branch() -> String {
@@ -2038,6 +2038,9 @@ pub enum Event {
     /// The powers of the one told changed (sent to them alone): they were made an admin, or let update Polybius, or
     /// no longer.
     PowersChanged(Powers),
+    /// The one told turned their suggestions in the message box off, or on again (sent to them alone, so that every
+    /// device of theirs follows at once).
+    SuggestionsChanged(Suggestions),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
     /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
@@ -3032,7 +3035,7 @@ pub struct Choice {
     pub label: String,
 }
 
-/// A kind of model provider (see `Providers`): what is stored, what people read, the address it has unless another is
+/// A kind of model provider (see `AgentSetup`): what is stored, what people read, the address it has unless another is
 /// given (none: one must be), and whether it needs an API key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderKind {
@@ -3040,22 +3043,6 @@ pub struct ProviderKind {
     pub label: String,
     pub url: Option<String>,
     pub needs_key: bool,
-}
-
-/// A model provider, which agents working through OpenCode reach through Polybius's gateway: its kind, name and address,
-/// a hint of its API key (its last four characters; the key itself is never sent back), whether every workspace of the
-/// installation shares it (an admin's) or it is this workspace's own (a head's), and the handles of the agents set to
-/// it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Provider {
-    pub id: Id,
-    pub name: String,
-    pub kind: String,
-    pub url: String,
-    pub key_hint: Option<String>,
-    pub shared: bool,
-    #[serde(default)]
-    pub used_by: Vec<String>,
 }
 
 /// What an agent's requests to its models took in the last days (`GET /api/agents/{id}/usage`, a head; and its own,
@@ -3119,62 +3106,27 @@ pub struct UsageLimit {
     pub resets: Option<i64>,
 }
 
-/// What one agent asked of one provider through the gateway in the last 30 days.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderUsage {
-    pub agent: String,
-    pub provider: Id,
-    pub requests: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    /// What the suggestions in the message box asked for this person (`agent` is then their handle), not an agent.
-    #[serde(default)]
-    pub suggestions: bool,
-}
-
-/// The suggestions in the message box (`GET /api/suggestions`): whether a head turned them on for the workspace, with
-/// which provider and model, whether the person asking turned them off for themselves, and, for a head, the providers
-/// to choose from and why the provider cannot be used, if it cannot.
+/// One's suggestions in the message box (`GET /api/suggestions`): whether the person asking turned them off for
+/// themselves (they are on for everyone otherwise).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestions {
-    /// On for the workspace (a provider and a model chosen).
-    pub on: bool,
-    /// Turned off by the person asking, for themselves.
     pub off_for_me: bool,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    /// Whether the person asking may change the workspace's choice (a head), and then the providers.
-    #[serde(default)]
-    pub manage: bool,
-    #[serde(default)]
-    pub providers: Vec<Choice>,
 }
 
-/// What `PUT /api/suggestions` changes, each if given: the workspace's (a head: on or off, the provider, the model) or
-/// one's own (off for oneself).
+/// What `PUT /api/suggestions` changes, if given: whether the person asking turns them off for themselves.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditSuggestions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_for_me: Option<bool>,
 }
 
-/// What `POST /api/channels/{id}/suggest` takes: the place (a thread's first message, else the conversation), what is
-/// written so far (up to the caret, which is at its end), and the language the person's Polybius is shown in.
+/// What `POST /api/channels/{id}/suggest` takes: the place (a thread's first message, else the conversation) and what
+/// is written so far (up to the caret, which is at its end).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuggestFor {
     #[serde(default)]
     pub thread_root: Option<Id>,
     pub text: String,
-    #[serde(default)]
-    pub language: Option<String>,
 }
 
 /// What comes next, as suggested: the words to add after the text as they are (empty: nothing to suggest).
@@ -3183,57 +3135,18 @@ pub struct Suggestion {
     pub text: String,
 }
 
-/// What `GET /api/providers` answers (heads and admins): the providers, the kinds, whether the asker may add or change
-/// the workspace's (a head) and the shared ones (an admin), and what the agents used through the gateway.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Providers {
-    pub providers: Vec<Provider>,
-    pub kinds: Vec<ProviderKind>,
-    pub manage: bool,
-    pub share: bool,
-    #[serde(default)]
-    pub usage: Vec<ProviderUsage>,
-}
-
-/// What `POST /api/providers` takes: the kind, a name, the address (none: the kind's), the API key, and whether every
-/// workspace shares it (admins only).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct NewProvider {
-    pub kind: String,
-    pub name: String,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub key: Option<String>,
-    #[serde(default)]
-    pub shared: bool,
-}
-
-/// What `PUT /api/providers/{id}` takes, each only if given: the name, the address, the API key (empty: none any more).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EditProvider {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub key: Option<String>,
-}
-
-/// What `GET /api/providers/{id}/models` answers: the models the provider lists, or why it could not be asked.
+/// What `GET /api/agents/{id}/models` answers: the models an agent's own provider lists, or why it could not be asked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModels {
     pub models: Vec<Choice>,
     pub problem: Option<String>,
 }
 
-/// A harness an agent can work through (see `AgentSetup`): what is stored, what people read, and whether it can be
-/// chosen yet (one that cannot is shown as coming).
+/// A harness an agent can work through (see `AgentSetup`): what is stored, and what people read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessChoice {
     pub id: String,
     pub label: String,
-    pub ready: bool,
 }
 
 /// What `GET /api/agents/{id}/setup` answers (heads only): the agent, what it answers through, the harness it works
@@ -3251,12 +3164,16 @@ pub struct AgentSetup {
     pub harness: String,
     #[serde(default)]
     pub harnesses: Vec<HarnessChoice>,
-    /// Its model's provider (a provider's id, as text), when it works through OpenCode, and the providers it may be set
-    /// to.
+    /// Through Polybius's own harness, its own provider: its kind (one of `provider_kinds`), its address (shown for a
+    /// kind that has none of its own), and a hint of its key (its last four characters; the key is never sent back).
     #[serde(default)]
-    pub provider: Option<String>,
+    pub provider_kind: Option<String>,
     #[serde(default)]
-    pub providers: Vec<Choice>,
+    pub provider_kinds: Vec<ProviderKind>,
+    #[serde(default)]
+    pub provider_url: Option<String>,
+    #[serde(default)]
+    pub key_hint: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub models: Vec<Choice>,
@@ -3529,8 +3446,14 @@ pub struct StoppedWork {
 pub struct EditAgent {
     #[serde(default)]
     pub harness: Option<String>,
+    /// Through Polybius's own harness: its provider's kind, its address (empty: the kind's own), and its API key (empty:
+    /// none any more), each only if given.
     #[serde(default)]
-    pub provider: Option<String>,
+    pub provider_kind: Option<String>,
+    #[serde(default)]
+    pub provider_url: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

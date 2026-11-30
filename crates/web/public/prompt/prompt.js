@@ -46,10 +46,10 @@
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
 // which takes its place as it comes (`insertFile`), the caret after it (`caretAfter`).
 //
-// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end, or in an empty box, the box
-// asks the host how the message goes on (`onSuggest(text)`); the host answers with the words to add
-// (`offerSuggestion(text, rest)`), which show grey after the caret until taken (Tab, →, a click or a tap on them),
-// typed over or put away (Escape).
+// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end (an empty box too, while it
+// has the focus), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with the words to
+// add (`offerSuggestion(text, rest)`), which show grey after the caret until taken (after some text, Tab or →; a click
+// or a tap on them), typed over or put away (Escape).
 //
 // Parties are [{username, name, role, picture, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else a person on gradient
@@ -3019,9 +3019,11 @@ function mount(host, options) {
 	// ---- Suggestions -----------------------------------------------------------------------------------------------
 
 	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, rest)`),
-	// grey words show after the caret while it is at the text's end: Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their
-	// first word, Escape puts them away, a click or a tap on them takes them. In an empty box they show in the
-	// placeholder's place, focused or not. Typing what they say keeps the rest; anything else asks again, after a pause.
+	// grey words show after the caret while the box has the focus and the caret is at the text's end: after some text,
+	// Tab or → takes them and Ctrl+→ (⌥→ on a Mac) their first word; Escape puts them away; a click or a tap on them
+	// takes them. In an empty box they show in the placeholder's place while it has the focus (without it, the
+	// placeholder shows), and Tab and → are left alone there: Tab moves the focus on, as anywhere. Typing what they say
+	// keeps the rest; anything else asks again, after a pause.
 	let suggesting = false // the host suggests (`setSuggesting`)
 	let suggestion = null // {text: the text it follows, rest: the words it adds}
 	let suggestTimer = 0
@@ -3030,11 +3032,16 @@ function mount(host, options) {
 	// How long a pause in typing is before asking.
 	const SUGGEST_PAUSE = 450
 
-	// The caret, collapsed at the text's end (or, the box without focus, an empty box). A box holding only spaces (the
-	// one left after a voice message, say) is empty: the words show after them, wherever the caret stands.
+	// Whether the box is empty for its suggestions: a box holding only spaces (the one left after a voice message, say)
+	// is, and its words show after them, wherever the caret stands.
+	function emptyForSuggestions() {
+		return model.text.trim() === "" && !model.files.length
+	}
+
+	// The box focused, its caret collapsed at the text's end (or the box empty).
 	function caretAtEnd() {
-		if (model.text.trim() === "" && !model.files.length) return true
 		if (!focused()) return false
+		if (emptyForSuggestions()) return true
 		const range = readSelection()
 		return !!range && range.start === range.end && range.end === model.text.length
 	}
@@ -3180,7 +3187,7 @@ function mount(host, options) {
 			taken = match ? match[0] : taken
 		}
 		const rest = suggestion.rest.slice(taken.length)
-		if (!focused()) takeFocusAt(atEnd())
+		// (They show only while the box has the focus: they are typed where it is.)
 		const end = atEnd()
 		edit(end.start, end.end, taken, [], "type", collapsed(end.start + taken.length))
 		suggestion = rest.trim() ? {text: model.text, rest} : null
@@ -3288,11 +3295,12 @@ function mount(host, options) {
 				return
 			}
 		}
-		// The suggestion's words: Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their first word, Escape puts them away.
+		// The suggestion's words: after some text, Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their first word (in an
+		// empty box, the keys do what they always do); Escape puts them away.
 		if (ghostShown()) {
 			const bare = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
 			const byWord = key === "ArrowRight" && !event.shiftKey && !event.metaKey && (APPLE ? event.altKey && !event.ctrlKey : event.ctrlKey && !event.altKey)
-			if (((key === "Tab" || key === "ArrowRight") && bare) || byWord) {
+			if ((((key === "Tab" || key === "ArrowRight") && bare) || byWord) && !emptyForSuggestions()) {
 				event.preventDefault()
 				takeSuggestion(byWord)
 				return

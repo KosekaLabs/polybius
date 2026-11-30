@@ -43,22 +43,32 @@ step "server build" cargo build -p polybius-server
 step "web build" bash -c 'cd crates/web && trunk build'
 # (The server just built, wherever cargo put it: the browser test and the speed check run that one.)
 export POLYBIUS_SERVER="${POLYBIUS_SERVER:-${CARGO_TARGET_DIR:-$PWD/target}/debug/polybius}"
-# The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits.
-step "browser test" node crates/web/tests/e2e/app.test.mjs
-grep -hE "measured:" "$LOGS"/browser-test.log 2>/dev/null | sed 's/^/      /'
-# The same, the person's page in Gecko and in WebKit (tests/e2e/engines.mjs, through Playwright): Polybius works in all
-# three engines. Playwright is not the repository's: POLYBIUS_PLAYWRIGHT and PLAYWRIGHT_BROWSERS_PATH say where it is,
-# set by the file $POLYBIUS_CI_ENV (~/tmp/ci/env if not given) when there; without them, these steps fail.
+# The machine's own settings for the browser steps are in the file $POLYBIUS_CI_ENV (~/tmp/ci/env if not given),
+# outside the repository, read when there: where Playwright is (POLYBIUS_PLAYWRIGHT, PLAYWRIGHT_BROWSERS_PATH; without
+# them, the Gecko and WebKit steps fail), how the browsers draw, and a marker to wait for.
 CI_ENV="${POLYBIUS_CI_ENV:-$HOME/tmp/ci/env}"
 # shellcheck disable=SC1090
 [ -f "$CI_ENV" ] && . "$CI_ENV"
+# (While the file POLYBIUS_ALONE_MARKER names exists, another program on this machine is timing itself alone: no
+# browser starts, the steps wait for it to go, so neither disturbs the other's timings. Not given: nothing to wait for.)
+alone_wait() { [ -n "${POLYBIUS_ALONE_MARKER:-}" ] || return 0; while [ -e "$POLYBIUS_ALONE_MARKER" ]; do sleep 20; done; }
+# The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits.
+alone_wait
+step "browser test" node crates/web/tests/e2e/app.test.mjs
+grep -hE "measured:" "$LOGS"/browser-test.log 2>/dev/null | sed 's/^/      /'
+# The same, the person's page in Gecko and in WebKit (tests/e2e/engines.mjs, through Playwright): Polybius works in all
+# three engines.
 for engine in firefox webkit; do
+	alone_wait
 	step "browser test in $engine" env POLYBIUS_E2E_ENGINE=$engine node crates/web/tests/e2e/app.test.mjs
 	grep -hE "measured" "$LOGS/browser-test-in-$engine.log" 2>/dev/null | sed 's/^/      /'
 done
-# Speed against the live version: no more than 20 % slower (tools/speed-vs-live.sh).
-step "speed vs live" tools/speed-vs-live.sh
-grep -hE "measured:|^live:" "$LOGS"/speed-vs-live.log 2>/dev/null | sed 's/^/      /'
+# Speed against the live version, in each engine: no more than 20 % slower (tools/speed-vs-live.sh).
+for engine in chromium firefox webkit; do
+	alone_wait
+	step "speed vs live in $engine" env POLYBIUS_E2E_ENGINE=$engine tools/speed-vs-live.sh
+	grep -hE "measured:|^live:" "$LOGS/speed-vs-live-in-$engine.log" 2>/dev/null | sed 's/^/      /'
+done
 
 RESULT=$([ ${#FAILED[@]} -eq 0 ] && echo passed || echo failed)
 [ -n "$DIRTY" ] && RESULT="$RESULT, uncommitted changes"

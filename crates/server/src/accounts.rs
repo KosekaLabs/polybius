@@ -152,7 +152,7 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     ",
-    // 2: the model providers the agents working through OpenCode reach through the gateway (see `providers`): a
+    // 2: the model providers the agents working through an API reach through the gateway (see `providers`): a
     // workspace's own, or shared by every workspace (no workspace), with its kind, name and address, its API key sealed
     // (`secrets`) and its last four characters; and what each agent asked of each provider, by day (requests, tokens in
     // and out).
@@ -253,6 +253,26 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         until INTEGER NOT NULL
     );
     CREATE INDEX retired_handles_by_handle ON retired_handles(handle);
+    ",
+    // 8: the suggestions in the message box are no model's any more (see `suggest`): what they asked of the providers
+    // (migration 6) goes.
+    "
+    DROP TABLE suggestion_usage;
+    ",
+    // 9: each model provider is one agent's own (see `providers::own`): the agent it is for. Those of before, which the
+    // agents' settings named (several agents sometimes one), are given to them as the server starts (`providers::settle`).
+    "
+    ALTER TABLE providers ADD COLUMN agent_id INTEGER;
+    CREATE INDEX providers_by_agent ON providers(agent_id);
+    ",
+    // 10: at most one provider for each agent, whoever sets it up at once: the one it used (its first) stays, any other
+    // goes, and a unique index (only over the agents' rows: those of before have none until settled) replaces the
+    // plain one.
+    "
+    DELETE FROM providers WHERE agent_id IS NOT NULL AND id > (SELECT MIN(p.id) FROM providers p
+        WHERE p.workspace_id = providers.workspace_id AND p.agent_id = providers.agent_id);
+    DROP INDEX providers_by_agent;
+    CREATE UNIQUE INDEX providers_one_per_agent ON providers(workspace_id, agent_id) WHERE agent_id IS NOT NULL;
     ",
 ];
 
@@ -938,6 +958,46 @@ mod tests {
         assert!(add_person(&conn, "cy", "Cy", 1, Role::Member, 5).await.is_err());
         drop(conn);
         assert!(add_agent(&accounts, 1, "claude", "Claude").await.unwrap() > cy);
+        drop(accounts);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn an_agent_has_at_most_one_provider() {
+        let folder = std::env::temp_dir().join(format!("polybius-one-provider-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(FILE).to_string_lossy().into_owned();
+        // Before migration 10: an agent given two (two heads at once), another one, and two of before (no agent).
+        let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 10).await.unwrap();
+        let row = |id: Id, workspace: Id, agent: &str| {
+            format!(
+                "INSERT INTO providers (id, workspace_id, agent_id, name, kind, url, created_by, created_at, updated_at)
+                 VALUES ({id}, {workspace}, {agent}, 'P', 'ollama', 'http://127.0.0.1:11434/v1', 1, 0, 0);"
+            )
+        };
+        let rows = [row(1, 1, "7"), row(2, 1, "7"), row(3, 1, "8"), row(4, 2, "7"), row(5, 1, "NULL"), row(6, 1, "NULL")];
+        older.conn().await.execute_batch(&rows.concat()).await.unwrap();
+        drop(older);
+        let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        let ids = async || {
+            let conn = accounts.conn().await;
+            let mut rows = conn.query("SELECT id FROM providers ORDER BY id", ()).await.unwrap();
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                ids.push(row.get::<Id>(0).unwrap());
+            }
+            ids
+        };
+        assert_eq!(ids().await, [1, 3, 4, 5, 6], "its first stays");
+        // A second for the same agent is refused; one of before (no agent) is not.
+        let conn = accounts.conn().await;
+        assert!(conn.execute_batch(&row(7, 1, "8")).await.is_err());
+        conn.execute_batch(&row(8, 1, "NULL")).await.unwrap();
+        conn.execute_batch(&row(9, 2, "8")).await.unwrap();
+        assert!(conn.execute("UPDATE providers SET agent_id = 7 WHERE id = 8", ()).await.is_err());
+        drop(conn);
+        assert_eq!(ids().await, [1, 3, 4, 5, 6, 8, 9]);
         drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }

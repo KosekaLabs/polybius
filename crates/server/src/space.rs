@@ -44,8 +44,7 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
     let default_branch = crate::repos::default_branch(db).await;
     let agent_reads_own_channels = agent_reads_own(db).await;
-    let suggestions = crate::suggest::choice(db).await.on;
-    Ok(Space { name, icon, default_branch, agent_reads_own_channels, archive: false, suggestions })
+    Ok(Space { name, icon, default_branch, agent_reads_own_channels, archive: false })
 }
 
 /// The workspace as its people are shown it: with whether the server has an archive.

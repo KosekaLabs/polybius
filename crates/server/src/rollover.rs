@@ -1,6 +1,14 @@
-//! An agent's context window, and how Polybius rolls a session over before it is full. The harness's own compaction is
-//! turned off (for Claude Code, `DISABLE_AUTO_COMPACT`, which also turns off its compaction when a request is too long
-//! and while idle): Polybius is the one mechanism, built on the agent's memory (see `memory`).
+//! An agent's context window, and how Polybius rolls a session over before it is full. This governs the harnesses that
+//! do not compact their context themselves (`harness::Kind::compacts`): Claude Code, whose own compaction is turned
+//! off (`DISABLE_AUTO_COMPACT`, which also turns off its compaction when a request is too long and while idle), so
+//! Polybius is the one mechanism there, built on the agent's memory (see `memory`).
+//!
+//! A harness that compacts (Polybius's own, `harness::native::compact`) is never told the notice, never rolled over by
+//! the safety net nor once idle: its session goes on for as long as its agent works, and the head's idle mark for the
+//! agent is the mark it compacts at instead (`SessionSpec::compact_at`). Only the fallback holds for it: a turn whose
+//! request did not fit even compacted (`overflowed`) rolls the session over (`force`), as for any harness. Its context
+//! is measured all the same (its status, its usage), and each compaction it reports (`compacted`) sets what it was told
+//! back, as a fresh session's.
 //!
 //! - **Measured.** Each request of a session's own (never its subagents') reports its usage in the harness's stream
 //!   (`HarnessEvent::Usage`; for Claude Code, its input, cache read and cache creation tokens). The latest is kept for
@@ -360,6 +368,8 @@ struct Tracker {
     reported: Option<u64>,
     /// The agent's memory is Polybius's.
     polybius_memory: bool,
+    /// Its harness compacts its context itself (`harness::Kind::compacts`): only an overflow rolls it over.
+    compacts: bool,
     /// The latest context, and when it was measured.
     tokens: Option<u64>,
     measured_at: Option<i64>,
@@ -403,9 +413,9 @@ fn notes() -> MutexGuard<'static, HashMap<Seat, String>> {
 }
 
 /// What a session starting or resuming in `seat` is measured against: the session `session` of its agent, with its
-/// heads' setting, its model, and whether its memory is Polybius's. The same session resumed goes on with what was
-/// measured and told; another starts anew.
-pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&str>) {
+/// heads' setting, its model, whether its memory is Polybius's, and whether its harness compacts its context itself
+/// (`compacts`). The same session resumed goes on with what was measured and told; another starts anew.
+pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&str>, compacts: bool) {
     let agent = seat.agent;
     let setting = setting(state, agent).await;
     let idle = idle_setting(state, agent).await;
@@ -418,6 +428,7 @@ pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&s
             kept.idle = idle;
             kept.model = model.map(str::to_owned);
             kept.polybius_memory = polybius_memory;
+            kept.compacts = compacts;
         }
         _ => {
             all.insert(
@@ -430,6 +441,7 @@ pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&s
                     model: model.map(str::to_owned),
                     reported: None,
                     polybius_memory,
+                    compacts,
                     tokens: None,
                     measured_at: None,
                     began_at: crate::db::now(),
@@ -460,6 +472,10 @@ pub fn measured(seat: Seat, tokens: u64) -> Due {
     let Some(tracker) = all.get_mut(&seat) else { return Due::Nothing };
     tracker.tokens = Some(tokens);
     tracker.measured_at = Some(crate::db::now());
+    // (A harness that compacts is told nothing and never rolled over for its size: it compacts.)
+    if tracker.compacts {
+        return Due::Nothing;
+    }
     let (window, _) = tracker.window();
     if tokens >= safety_at(window) && !tracker.urgent {
         tracker.urgent = true;
@@ -484,6 +500,9 @@ pub fn measured(seat: Seat, tokens: u64) -> Due {
 pub fn idle(seat: Seat) -> bool {
     let mut all = trackers();
     let Some(tracker) = all.get_mut(&seat) else { return false };
+    if tracker.compacts {
+        return false;
+    }
     let past = tracker.idle_noticed && tracker.tokens.is_some_and(|tokens| tokens >= idle_at(tracker.window().0, tracker.idle));
     if !past {
         return false;
@@ -494,14 +513,31 @@ pub fn idle(seat: Seat) -> bool {
 
 /// Whether `seat`'s session was last measured at its notice or past it (its context near full). Claude Code's own
 /// compaction is off, so a turn that then fails may have failed for want of room, and would fail again in it: the
-/// session rolls over (see `work::session`).
+/// session rolls over (see `work::session`). Never for a harness that compacts: it says so itself when a request did
+/// not fit even compacted (`overflowed`).
 pub fn near_full(seat: Seat) -> bool {
-    trackers().get(&seat).is_some_and(|tracker| tracker.tokens.is_some_and(|tokens| tokens >= notice_at(tracker.window().0)))
+    trackers().get(&seat).is_some_and(|tracker| {
+        !tracker.compacts && tracker.tokens.is_some_and(|tokens| tokens >= notice_at(tracker.window().0))
+    })
+}
+
+/// `seat`'s harness compacted its session's context: what the session was told of its size, and the safety net, are as
+/// a fresh session's (its next measure says where it stands).
+pub fn compacted(seat: Seat) {
+    if let Some(tracker) = trackers().get_mut(&seat) {
+        tracker.noticed = false;
+        tracker.idle_noticed = false;
+        tracker.urgent = false;
+        tracker.tokens = None;
+        tracker.measured_at = None;
+    }
 }
 
 /// Whether a failed turn's words (`said`) say its prompt did not fit the model's window: Claude Code's "Prompt is too
-/// long", or the models' own words for it. Claude Code's compaction is off, so every next turn of that session would
-/// fail the same way.
+/// long" (which Polybius's own harness says too, for a conversation that did not fit even compacted), or the models'
+/// own words for it. Every next turn of that session would fail the same way. Nothing else is: a provider's other
+/// refusal (Polybius's own harness's `model::UNREADABLE`, a request refused even mended) fails the turn, and the
+/// session goes on as it is.
 pub fn overflowed(said: &str) -> bool {
     const FULL: [&str; 5] = [
         "prompt is too long",
@@ -633,6 +669,18 @@ pub fn status(seat: Seat) -> Option<Value> {
     let all = trackers();
     let tracker = all.get(&seat)?;
     let (window, source) = tracker.window();
+    if tracker.compacts {
+        let mut shown = json!({
+            "window": window,
+            "window_from": source.id(),
+            // (The mark its harness compacts at, as it reckons it: see `compact::Marks`.)
+            "compacts_at": crate::harness::native::compact::Marks::new(window, Some(tracker.idle)).mark,
+            "compaction": "Polybius's harness compacts your conversation itself as it fills (at the mark above): no \
+                           rollover is due, unless a request does not fit even compacted.",
+        });
+        shown["tokens"] = tracker.tokens.map_or_else(|| json!("not measured since the session began or was compacted"), |t| json!(t));
+        return Some(shown);
+    }
     let mut shown = json!({
         "window": window,
         "window_from": source.id(),
@@ -834,7 +882,7 @@ mod tests {
         // (An agent of its own: the trackers are the process's, and another test reads what its agent's sessions report.)
         let agent = 77_004;
         let place = Seat::new((77_001, None), agent);
-        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        begin(&state, place, "s1", Some("claude-opus-5-5"), false).await;
         assert_eq!(measured(place, 100_000), Due::Nothing);
         assert!(!near_full(place), "a turn failing now is no matter of room");
         let Due::Notice(words) = measured(place, 873_400) else { panic!("the notice") };
@@ -852,23 +900,62 @@ mod tests {
         assert!(ask(place, true));
         assert_eq!(rolling(place), Some(Rolling::Asked { go_on: true }));
         // The same session resumed keeps what it was told; another starts anew, measured against its own window.
-        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        begin(&state, place, "s1", Some("claude-opus-5-5"), false).await;
         assert_eq!(measured(place, 996_000), Due::Nothing);
         // Another agent's session in the same place is measured apart.
         let other = Seat::new(place.place, agent + 1);
-        begin(&state, other, "o1", Some("claude-opus-5-5")).await;
+        begin(&state, other, "o1", Some("claude-opus-5-5"), false).await;
         assert_eq!((rolling(other), status(other).unwrap()["notice"].clone()), (None, json!("not yet")));
         assert_eq!(rolling(place), Some(Rolling::Asked { go_on: true }));
-        begin(&state, place, "s2", Some("claude-haiku-4-5")).await;
+        begin(&state, place, "s2", Some("claude-haiku-4-5"), false).await;
         assert_eq!(rolling(place), None);
         assert!(matches!(measured(place, 170_000), Due::Notice(words) if words.contains("of 200,000 tokens")));
         // What the harness says beats the name; the heads' setting beats both.
         reported(place, 400_000);
         assert_eq!(status(place).unwrap()["rolls_over_at"], 384_000);
         crate::db::set_setting(&state.db, &key(agent), Some("300000")).await.unwrap();
-        begin(&state, place, "s2", None).await;
+        begin(&state, place, "s2", None, false).await;
         assert_eq!(status(place).unwrap()["window"], 300_000);
         assert_eq!(status(place).unwrap()["notice"], "given");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A harness that compacts its context itself is never told the notice nor rolled over for its size, never by
+    /// the safety net nor once idle: only a request that did not fit even compacted rolls it over.
+    #[tokio::test]
+    async fn a_harness_that_compacts_is_rolled_over_only_when_a_request_does_not_fit() {
+        let (state, data, _users) = crate::agent_tools::tests::workspace("rollover-compacts").await;
+        let agent = 77_044;
+        let place = Seat::new((77_041, None), agent);
+        begin(&state, place, "n1", Some("kimi-k3.1-pro"), true).await;
+        reported(place, 262_144);
+        for tokens in [100_000, 240_000, 255_000, 262_000] {
+            assert_eq!(measured(place, tokens), Due::Nothing, "{tokens}");
+        }
+        assert!(!near_full(place), "a turn failing is no matter of room unless its harness says so");
+        assert!(!idle(place));
+        assert_eq!(rolling(place), None);
+        // (The mark its harness compacts at: the idle mark, or the window less the room it keeps when that is lower.)
+        const { assert!(DEFAULT_IDLE_ROLLOVER > 262_144 - 36_000) };
+        assert_eq!(status(place).unwrap()["compacts_at"], 262_144 - 36_000);
+        let large = Seat::new((77_043, None), agent);
+        begin(&state, large, "n2", Some("kimi-k3.1-pro"), true).await;
+        reported(large, 1_000_000);
+        assert_eq!(status(large).unwrap()["compacts_at"], DEFAULT_IDLE_ROLLOVER);
+        // Its harness says a request did not fit even compacted: the fallback holds.
+        assert!(overflowed("Prompt is too long: API Error: 413 (and it could not be compacted: the model wrote no summary)"));
+        assert!(force(place));
+        assert_eq!(rolling(place), Some(Rolling::Forced));
+        // Claude Code's session, told the notice, is told it again after a compaction (once its compaction is on).
+        let other = Seat::new((77_042, None), agent);
+        begin(&state, other, "c1", Some("claude-opus-5-5"), false).await;
+        assert!(matches!(measured(other, 873_400), Due::Notice(_)));
+        assert_eq!(measured(other, 880_000), Due::Nothing);
+        compacted(other);
+        assert_eq!(status(other).unwrap()["notice"], "not yet");
+        assert_eq!(measured(other, 200_000), Due::Nothing);
+        assert!(matches!(measured(other, 873_400), Due::Notice(_)));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -878,7 +965,7 @@ mod tests {
         let (state, data, _users) = crate::agent_tools::tests::workspace("rollover-idle").await;
         let agent = 77_014;
         let place = Seat::new((77_011, None), agent);
-        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        begin(&state, place, "s1", Some("claude-opus-5-5"), false).await;
         assert_eq!(idle_at(1_000_000, IDLE_AT), IDLE_AT);
         // Below its mark: nothing said, and idle it goes on.
         assert_eq!(measured(place, 150_000), Due::Nothing);
@@ -894,7 +981,7 @@ mod tests {
         assert_eq!(rolling(place), Some(Rolling::Asked { go_on: true }));
         // A small window: its mark is its notice, said once as the notice.
         let small = Seat::new((77_012, None), agent);
-        begin(&state, small, "h1", Some("claude-haiku-4-5")).await;
+        begin(&state, small, "h1", Some("claude-haiku-4-5"), false).await;
         assert_eq!(idle_at(200_000, IDLE_AT), 160_000);
         assert!(matches!(measured(small, 170_000), Due::Notice(words) if words.contains("of 200,000 tokens")));
         assert_eq!(measured(small, 175_000), Due::Nothing);
@@ -912,7 +999,7 @@ mod tests {
         // None kept: nothing to start afresh.
         assert!(!fresh(&state, seat).await);
         crate::jobs::keep(&state.db, seat.place, seat.agent, "w1", 0, 0).await;
-        begin(&state, seat, "w1", None).await;
+        begin(&state, seat, "w1", None, false).await;
         assert!(fresh(&state, seat).await);
         assert!(crate::jobs::session(&state.db, seat.place, seat.agent).await.is_none(), "not resumed");
         assert!(status(seat).is_none() && take_seed(seat), "measured anew, given the handoff");
@@ -931,7 +1018,8 @@ mod tests {
         ] {
             assert!(overflowed(full), "{full}");
         }
-        for other in ["it broke", "API Error: 529 Overloaded", "Claude Code took too long", ""] {
+        let unreadable = format!("{}: 400 Bad Request: unknown parameter", crate::harness::native::model::UNREADABLE);
+        for other in ["it broke", "API Error: 529 Overloaded", "Claude Code took too long", "", unreadable.as_str()] {
             assert!(!overflowed(other), "{other}");
         }
         // Forced only where a session is measured.
@@ -1001,7 +1089,7 @@ mod tests {
         }
         // A session running takes it at once.
         let place = Seat::new((77_031, None), agent.id);
-        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        begin(&state, place, "s1", Some("claude-opus-5-5"), false).await;
         assert_eq!(set(head, 123_000).await.unwrap().0.tokens, 123_000);
         assert_eq!(idle_setting(&state, agent.id).await, 123_000);
         assert!(matches!(measured(place, 124_000), Due::Notice(_)));

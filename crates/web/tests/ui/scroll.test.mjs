@@ -130,8 +130,13 @@ try {
 	})
 	socket.close()
 } finally {
-	browser.kill()
-	rmSync(data, {recursive: true, force: true})
+	// Its profile is removed only once it has gone: a browser still exiting writes in it.
+	if (browser.exitCode === null && browser.signalCode === null) {
+		const gone = new Promise((done) => browser.once("exit", done))
+		browser.kill()
+		await Promise.race([gone, new Promise((done) => setTimeout(done, 10_000))])
+	}
+	rmSync(data, {recursive: true, force: true, maxRetries: 5, retryDelay: 200})
 }
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)

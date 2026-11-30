@@ -9,21 +9,21 @@
 //                                                    a menu's text, which never stops at a hard edge as it scrolls
 //   data-size-var="--name [--other]"                 the element's height, in px, kept in --name (and each other) on its parent
 //
-// The method, the same everywhere: a
-// field is its ramp, `--blur-ramp` (styles.css, a registered length), where the blur grows from nothing, along its curve
-// (`--blur-curve` and `--blur-gain`, themes.css: as a quarter of the square of the distance), to the
-// full blur (`--blur-radius`) and the tint comes in with it, then, past the ramp, full blur and full tint to the field's
-// far edge: what a bar floats over is always fully blurred, whatever its size, and the ramp says only how far before
-// the bar the blur begins. A field without a ramp of its own is all ramp. Only the ramp's length differs from place to
-// place: the cap, the tint, the slope's shape and the steps are the same.
+// The method, the same everywhere: a field is its ramp, `--blur-ramp` (styles.css, a registered length), stretched to
+// `--blur-fade` ramps (themes.css), over which what passes under it goes from sharp to the glass's full blur
+// (`--blur-radius`) and saturation, its tint coming in with it; then, past the ramp, full blur and full tint to the
+// field's far edge: what a bar floats over is always fully blurred, whatever its size, and the ramp says only how far
+// before the bar the blur begins. A field without a ramp of its own is all ramp. Only the ramp's length differs from
+// place to place: the blur, the tint and the fade are the same.
 //
-// A backdrop filter blurs its whole element evenly, so a blur that varies is a stack of layers, each masked to fade in
-// over its own stretch: blurs laid over one another add up as the square root of the sum of their squares, so each
-// layer's radius brings the total to what the slope asks for where that layer turns opaque, and never past the cap. The
-// layers are siblings in the field, which itself carries no mask, filter or opacity: a backdrop filter only sees what
-// lies behind its nearest ancestor that has one. Every colour is a theme token, so a change of theme needs no repaint.
+// A field is drawn in one pass: one layer, the full blur over its whole box (`--blur`, the glass's own) under the
+// tint, masked to fade in along the ramp, so the sharp content shows through where the mask is clear and the fully
+// blurred where it is opaque. A field without a tint (a band at a scroller's edge, a few others: styles.css) blurs
+// only. The layer is a child of the field, which itself carries no mask, filter or opacity: a backdrop filter only sees
+// what lies behind its nearest ancestor that has one. Every colour is a theme token, so a change of theme needs no
+// repaint.
 //
-// The classes put on the layers (fog-field, fog-layer, fog-tint, fog-band, fog-fade) are styled in styles.css. The
+// The classes put on the elements (fog-field, fog-layer, fog-band, fog-fade, fog-soft) are styled in styles.css. The
 // browser test (tests/e2e/app.test.mjs, "every blur gradient…") measures the fields in the app against this method.
 
 const DIRECTIONS = new Set(["to top", "to bottom", "to left", "to right"])
@@ -63,38 +63,12 @@ function token(style, name, fallback) {
 	return Number.isFinite(value) ? value : fallback
 }
 
-// The layers of a ramp `ramp` px long, in a field `reach` px long, whose blur grows from nothing to `cap` as the
-// distance's power `curve` (1: evenly; 2: as its square, slowly at first, so that the eye sees it come in evenly, as it
-// notices the first pixel of blur far more than the last): each layer's radius and the stretch over which it turns from
-// transparent to opaque. Evenly, the blur goes up in steps of `step`; on a curve, in steps that double from `step`, so
-// that its first steps are too small to see. Past the ramp, the blur stays full.
-function layersFor(reach, ramp, curve, step, cap) {
-	const layers = []
-	if (!(reach > 0) || !(ramp > 0) || !(step > 0) || !(cap > 0) || !(curve >= 1)) return layers
-	const at = (blur) => ramp * Math.pow(blur / cap, 1 / curve)
-	let reached = 0
-	let next = step
-	while (reached < cap) {
-		const from = at(reached)
-		// (A hair's tolerance: the steps' sums are not exact in floating point.)
-		if (from >= reach - 0.01 || cap - reached < 0.001) break
-		const target = Math.min(next, cap)
-		layers.push({radius: Math.sqrt(target * target - reached * reached), from, to: at(target)})
-		reached = target
-		next = curve > 1 ? target * 2 : target + step
-	}
-	return layers
-}
-
-// A field's ramp: `--blur-ramp` where it has one (a registered length, so read in px), within the field; else the
-// whole field. The blur grows along it as `--blur-gain` times the distance's power `curve` (with the gain 0.25 and the
-// curve 2, a quarter of the square: the blur at a distance d, in ramps, is ¼ d² of the full one), so it is full past
-// `--blur-ramp`, where that reaches 1 (at 2 ramps).
-function rampOf(style, reach, curve) {
+// A field's ramp: `--blur-ramp` where it has one (a registered length, so read in px), stretched to `--blur-fade` ramps,
+// within the field; else the whole field.
+function rampOf(style, reach) {
 	const ramp = token(style, "--blur-ramp", 0)
-	const gain = token(style, "--blur-gain", 1)
-	const stretched = (ramp > 0 ? ramp : reach) * (gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(curve, 1)) : 1)
-	return Math.min(stretched, reach)
+	const fade = token(style, "--blur-fade", 1)
+	return Math.min(ramp > 0 ? ramp * (fade > 0 ? fade : 1) : reach, reach)
 }
 
 function setMask(element, gradient) {
@@ -102,23 +76,15 @@ function setMask(element, gradient) {
 	element.style.setProperty("mask-image", gradient)
 }
 
-function setBackdrop(element, filter) {
-	element.style.setProperty("-webkit-backdrop-filter", filter)
-	element.style.setProperty("backdrop-filter", filter)
-}
-
-// A field of stacked blur layers and a tint, growing in `direction` over its ramp (`--blur-ramp`, else the whole field).
+// A field's one layer, fading in along `direction` over its ramp (`--blur-ramp`, else the whole field).
 class Ramp {
 	constructor(field, direction) {
 		this.field = field
 		this.direction = direction
-		// The field's edge the blur grows from: where its layers start.
-		this.nearSide = {"to top": "bottom", "to bottom": "top", "to left": "right", "to right": "left"}[direction] || "bottom"
-		this.layers = []
-		this.tint = document.createElement("div")
-		this.tint.className = "fog-layer fog-tint"
-		this.tint.setAttribute("aria-hidden", "true")
-		field.append(this.tint)
+		this.layer = document.createElement("div")
+		this.layer.className = "fog-layer"
+		this.layer.setAttribute("aria-hidden", "true")
+		field.append(this.layer)
 		this.reach = -1
 	}
 
@@ -126,38 +92,12 @@ class Ramp {
 		reach = Math.max(0, Math.round(reach))
 		if (reach === this.reach) return
 		this.reach = reach
-		const style = getComputedStyle(this.field)
-		const cap = token(style, "--blur-radius", 8)
-		const curve = token(style, "--blur-curve", 1)
-		const ramp = rampOf(style, reach, curve)
-		const step = curve > 1 ? token(style, "--blur-first", 0.25) : token(style, "--blur-step", 1.6)
-		const plan = layersFor(reach, ramp, curve, step, cap)
-
-		while (this.layers.length < plan.length) {
-			const layer = document.createElement("div")
-			layer.className = "fog-layer"
-			layer.setAttribute("aria-hidden", "true")
-			this.field.insertBefore(layer, this.tint)
-			this.layers.push(layer)
-		}
-		this.layers.forEach((layer, index) => {
-			const part = plan[index]
-			if (!part) {
-				layer.style.display = "none"
-				return
-			}
-			layer.style.display = ""
-			// A layer starts where it begins to show, `from` past the near edge, rather than at the edge under a mask
-			// still clear there: a backdrop filter is drawn over its whole box, at every frame of a scroll, so a box
-			// cut to where it shows spares the browser most of the work (the last, widest blur covers least).
-			layer.style.setProperty(this.nearSide, `${part.from.toFixed(2)}px`)
-			setBackdrop(layer, `blur(${part.radius.toFixed(3)}px)`)
-			setMask(layer, `linear-gradient(${this.direction}, transparent 0px, #000 ${(part.to - part.from).toFixed(2)}px)`)
-		})
-
-		// The tint comes in along the same slope: full where the blur reaches its cap, at the ramp's end.
-		this.tint.style.display = reach > 0 ? "" : "none"
-		setMask(this.tint, `linear-gradient(${this.direction}, transparent 0px, #000 ${ramp.toFixed(2)}px)`)
+		const ramp = rampOf(getComputedStyle(this.field), reach)
+		this.layer.style.display = reach > 0 ? "" : "none"
+		// (Its mask is kept on the field too, for a tint's colour carried past the layer: styles.css, `.menu-blur`.)
+		const mask = `linear-gradient(${this.direction}, transparent 0px, #000 ${ramp.toFixed(2)}px)`
+		setMask(this.layer, mask)
+		this.field.style.setProperty("--fog-mask", mask)
 	}
 }
 
@@ -173,8 +113,8 @@ function edgeBlur(element, direction) {
 	repaint()
 	return () => {
 		unwatch()
-		ramp.layers.forEach((layer) => layer.remove())
-		ramp.tint.remove()
+		ramp.layer.remove()
+		element.style.removeProperty("--fog-mask")
 		element.classList.remove("fog-field")
 	}
 }

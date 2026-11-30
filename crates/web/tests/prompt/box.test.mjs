@@ -1343,14 +1343,33 @@ await test("a suggestion is asked in a pause, shown at the end, followed as type
 	const ghost = host.querySelector(".pbx-ghost")
 	const shown = () => (ghost.hidden ? null : ghost.querySelector(".pbx-ghost-text")?.textContent)
 	try {
-		// An empty box, not even focused: asked after the pause.
+		const key = (name, keyCode) => editor.dispatch("keydown", {key: name, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode})
+		// An empty box without the focus: nothing asked, nothing shown (its placeholder shows).
 		box.setSuggesting(true)
+		await new Promise((done) => setTimeout(done, 520))
+		assert.deepEqual(asked, [])
+		assert.equal(shown(), null)
+		// Focused: asked after the pause, and shown in the placeholder's place; Tab and → are left alone there (Tab
+		// moves the focus on), Escape puts the words away.
+		box.focus()
+		editor.dispatch("focus")
 		await new Promise((done) => setTimeout(done, 520))
 		assert.deepEqual(asked, [""])
 		box.offerSuggestion("", "Shall we meet?")
 		assert.equal(shown(), "Shall we meet?")
-		// Typed as it says: the rest stays; Tab takes it.
+		assert.ok(!key("Tab", 9).defaultPrevented)
+		assert.ok(!key("ArrowRight", 39).defaultPrevented)
+		assert.equal(box.getContent().text, "")
+		assert.equal(shown(), "Shall we meet?")
+		// (Blurred, it goes; focused again, it is asked again.)
+		editor.blur()
+		editor.dispatch("blur")
+		assert.equal(shown(), null)
 		box.focus()
+		editor.dispatch("focus")
+		box.offerSuggestion("", "Shall we meet?")
+		assert.equal(shown(), "Shall we meet?")
+		// Typed as it says: the rest stays; Tab takes it.
 		const typedIn = (data) => {
 			const event = editor.dispatch("beforeinput", {inputType: "insertText", data, isComposing: false, getTargetRanges: () => []})
 			if (!event.defaultPrevented) {
@@ -1370,8 +1389,7 @@ await test("a suggestion is asked in a pause, shown at the end, followed as type
 		}
 		typedIn("Sh")
 		assert.equal(shown(), "all we meet?")
-		const tab = editor.dispatch("keydown", {key: "Tab", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 9})
-		assert.ok(tab.defaultPrevented)
+		assert.ok(key("Tab", 9).defaultPrevented)
 		assert.equal(box.getContent().text, "Shall we meet?")
 		assert.equal(shown(), null)
 		// Something else typed: the words go, and are asked again after the pause.
@@ -1386,9 +1404,10 @@ await test("a suggestion is asked in a pause, shown at the end, followed as type
 		assert.equal(shown(), null)
 		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
 		assert.equal(shown(), " Tomorrow?")
-		const escape = editor.dispatch("keydown", {key: "Escape", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 27})
-		assert.ok(escape.defaultPrevented)
+		assert.ok(key("Escape", 27).defaultPrevented)
 		assert.equal(shown(), null)
+		// With no words shown, Escape is left alone.
+		assert.ok(!key("Escape", 27).defaultPrevented)
 		// Off: nothing shows.
 		box.setSuggesting(false)
 		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
@@ -1405,6 +1424,8 @@ await test("a box holding only spaces is asked for a suggestion as an empty one"
 	const ghost = host.querySelector(".pbx-ghost")
 	try {
 		box.setSuggesting(true)
+		box.focus()
+		host.querySelector(".pbx-editor").dispatch("focus")
 		await new Promise((done) => setTimeout(done, 520))
 		assert.deepEqual(asked, [" "])
 		box.offerSuggestion(" ", "Good morning!")

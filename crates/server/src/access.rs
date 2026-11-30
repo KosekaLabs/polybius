@@ -202,7 +202,7 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
         }
     }
     if server {
-        state.install.mirror_grants().await?;
+        state.install().mirror_grants().await?;
     }
     Ok(())
 }
@@ -210,11 +210,11 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
 /// Tells each party of every workspace whose powers may have changed what they hold now (`Event::PowersChanged`, to them
 /// alone): the powers over the server reach every workspace.
 pub async fn tell_powers(state: &AppState) {
-    for workspace in state.install.all() {
+    for workspace in state.install().all() {
         tell_powers_in(&workspace).await;
     }
     // (A state the installation does not serve: a test's, or the command line's.)
-    if state.install.by_id(state.workspace.id).is_none() {
+    if state.install().by_id(state.workspace.id).is_none() {
         tell_powers_in(state).await;
     }
 }

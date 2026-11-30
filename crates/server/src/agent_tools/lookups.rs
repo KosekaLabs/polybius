@@ -331,7 +331,7 @@ struct CallsSeen {
 
 async fn calls_seen(state: &AppState, caller: &Caller) -> CallsSeen {
     let (calls, here) = state.live.calls(|c| (c.of(caller.asker.id), c.count()));
-    let on_server: usize = state.install.all().iter().map(|w| w.live.calls(|c| c.count())).sum::<usize>().max(here);
+    let on_server: usize = state.install().all().iter().map(|w| w.live.calls(|c| c.count())).sum::<usize>().max(here);
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
     let handle = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("#{id}"), |u| format!("@{}", u.username));
     let mut seen = Vec::new();

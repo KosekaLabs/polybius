@@ -1,31 +1,25 @@
-//! The model providers: where the agents working through OpenCode (see `harness::opencode`) get their models, through
-//! an API (Anthropic, OpenAI, OpenRouter, or any server compatible with OpenAI's) or on the server itself (Ollama, a
-//! llama.cpp server). A head adds the workspace's own in Settings, Providers; an admin adds those every workspace of the
-//! installation shares (`shared`). They are the installation's (`providers` in `accounts.db`: a shared one has no
-//! workspace), as their keys' seal is. Each has a kind, a name, an address (the kind's own unless another is given, always
-//! with its API's version: `https://api.openai.com/v1`) and an API key, sealed at rest (see `secrets`, for the purpose
-//! `provider:<id>`) and never sent back: a browser sees only its last four characters (`key_hint`).
+//! The model providers: where the agents working through Polybius's own harness (see `harness::native`) get their
+//! models, through an API (OpenCode Zen, Anthropic, OpenAI, OpenRouter, or any server compatible with OpenAI's) or on
+//! the server itself (Ollama, a llama.cpp server). Each agent has its own, made in its setup (`set_own`, see `agents`)
+//! and never another's: the installation keeps them all (`providers` in `accounts.db`, each with its agent and its
+//! workspace), as their keys' seal is, and removes one with its agent (`remove_own`, `settle`). Each
+//! has a kind, a name, an address (the kind's own unless another is given, always with its API's version:
+//! `https://api.openai.com/v1`) and an API key, sealed at rest (see `secrets`, for the purpose `provider:<id>`) and never
+//! sent back: a browser sees only its last four characters (`key_hint`).
 //!
 //! No key enters an agent's container: its harness reaches the provider through Polybius's gateway (see `gateway`),
-//! which adds the key, and counts what each agent used (`provider_usage` in `accounts.db`, by day). A provider set for
-//! an agent (of any workspace, for a shared one) cannot be removed until the agent is set to another. The models a provider lists are asked of its API (`GET <url>/models`),
-//! with its key, from the server.
+//! which adds the key, and counts what each agent used (`provider_usage` in `accounts.db`, by day: kept for the usage
+//! limits per agent to come, which nothing reads yet). The models a provider lists are asked of its API (`GET
+//! <url>/models`), with its key, from the server, with what each says of itself (`catalog`: OpenCode Zen's say which
+//! API each speaks, and where).
 
 use std::time::Duration;
 
-use axum::{
-    Json,
-    extract::{Path, State},
-};
-use polybius_protocol::{
-    Choice, EditProvider, Id, NewProvider, Provider, ProviderKind, ProviderModels, ProviderUsage, Providers, User, access::Act,
-    words::words,
-};
+use polybius_protocol::{Id, User};
 use serde_json::Value;
 
 use crate::{
     AppState,
-    auth::CurrentUser,
     db::{Db, now},
     error::{ApiError, ApiResult},
 };
@@ -46,8 +40,15 @@ pub struct Kind {
     pub style: Style,
 }
 
-/// The kinds of providers Polybius knows.
-pub const KINDS: [Kind; 6] = [
+/// The kinds of providers Polybius knows, OpenCode Zen first (the agents' first provider through an API).
+pub const KINDS: [Kind; 7] = [
+    Kind {
+        id: ZEN,
+        label: "OpenCode Zen",
+        url: Some("https://opencode.ai/zen/v1"),
+        needs_key: true,
+        style: Style::OpenAi,
+    },
     Kind {
         id: "anthropic",
         label: "Anthropic",
@@ -74,6 +75,9 @@ pub const KINDS: [Kind; 6] = [
     },
 ];
 
+/// OpenCode Zen's kind: a catalog of models from many makers, each at the address of the API it speaks (see `catalog`).
+pub const ZEN: &str = "opencode-zen";
+
 /// The kind kept as `id`.
 pub fn kind(id: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.id == id)
@@ -86,18 +90,16 @@ const LISTING: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub struct Stored {
     pub id: Id,
-    pub name: String,
     pub kind: String,
     pub url: String,
     pub sealed: Option<String>,
     pub hint: Option<String>,
-    pub shared: bool,
 }
 
 impl Stored {
     /// Its kind (one Polybius no longer knows reads as OpenAI-compatible).
     pub fn kind(&self) -> &'static Kind {
-        kind(&self.kind).unwrap_or(&KINDS[3])
+        kind(&self.kind).unwrap_or_else(|| kind("openai-compatible").unwrap_or(&KINDS[0]))
     }
 
     /// Its key, opened (none if it has none).
@@ -114,86 +116,25 @@ fn purpose(id: Id) -> String {
     format!("provider:{id}")
 }
 
-/// Every provider the workspace may use (the shared ones, and its own), the shared ones first, then by name.
-pub async fn all(state: &AppState) -> ApiResult<Vec<Stored>> {
+const COLUMNS: &str = "id, kind, url, key_sealed, key_hint";
+
+fn stored(row: &turso::Row) -> turso::Result<Stored> {
+    Ok(Stored { id: row.get(0)?, kind: row.get(1)?, url: row.get(2)?, sealed: row.get(3)?, hint: row.get(4)? })
+}
+
+/// The agent `agent`'s own provider, if it has one (in the workspace it belongs to).
+pub async fn own(state: &AppState, agent: Id) -> ApiResult<Option<Stored>> {
     let conn = state.accounts.conn().await;
     let mut rows = conn
         .query(
-            "SELECT id, name, kind, url, key_sealed, key_hint, workspace_id IS NULL AS shared FROM providers
-             WHERE workspace_id IS NULL OR workspace_id = ?1 ORDER BY shared DESC, name, id",
-            [state.workspace.id],
+            format!("SELECT {COLUMNS} FROM providers WHERE agent_id = ?1 AND workspace_id = ?2 ORDER BY id LIMIT 1"),
+            (agent, state.workspace.id),
         )
         .await?;
-    let mut found = Vec::new();
-    while let Some(row) = rows.next().await? {
-        found.push(Stored {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            kind: row.get(2)?,
-            url: row.get(3)?,
-            sealed: row.get(4)?,
-            hint: row.get(5)?,
-            shared: row.get::<i64>(6)? != 0,
-        });
-    }
-    Ok(found)
-}
-
-/// The provider `id`, if the workspace may use it.
-pub async fn get(state: &AppState, id: Id) -> ApiResult<Option<Stored>> {
-    Ok(all(state).await?.into_iter().find(|p| p.id == id))
-}
-
-/// The provider a setting names (its id, as text), if the workspace may use it.
-pub async fn named(state: &AppState, id: Option<&str>) -> Option<Stored> {
-    let id = id?.trim().parse::<Id>().ok()?;
-    get(state, id).await.ok().flatten()
-}
-
-/// The providers an agent may be set to, as choices.
-pub async fn choices(state: &AppState) -> Vec<Choice> {
-    let providers = all(state).await.unwrap_or_default();
-    providers.into_iter().map(|p| Choice { id: p.id.to_string(), label: p.name }).collect()
-}
-
-/// The handles of the agents set to the provider `id` (their harness's setting, see `harness::setting`): this
-/// workspace's, and for a shared one every workspace's (another's named with its workspace, `claude@other`).
-async fn used_by(state: &AppState, id: Id, shared: bool) -> ApiResult<Vec<String>> {
-    let mut workspaces = if shared { state.install.all() } else { Vec::new() };
-    if !workspaces.iter().any(|w| w.workspace.id == state.workspace.id) {
-        workspaces.insert(0, state.clone());
-    }
-    let mut using = Vec::new();
-    for workspace in &workspaces {
-        let agents = crate::auth::all_users(&workspace.db).await?;
-        for agent in agents.iter().filter(|u| u.is_agent) {
-            let choice = crate::harness::setting::of(&workspace.db, Some(agent.id)).await;
-            if choice.provider.as_deref().and_then(|p| p.trim().parse::<Id>().ok()) == Some(id) {
-                let here = workspace.workspace.id == state.workspace.id;
-                using.push(if here {
-                    agent.username.clone()
-                } else {
-                    format!("{}@{}", agent.username, workspace.workspace.slug())
-                });
-            }
-        }
-    }
-    Ok(using)
-}
-
-/// Whether a workspace writes its suggestions with the provider `id` (this one, and for a shared one any).
-async fn suggests_with(state: &AppState, id: Id, shared: bool) -> bool {
-    if crate::suggest::uses(state, id).await {
-        return true;
-    }
-    if shared {
-        for workspace in state.install.all() {
-            if crate::suggest::uses(&workspace, id).await {
-                return true;
-            }
-        }
-    }
-    false
+    Ok(match rows.next().await? {
+        Some(row) => Some(stored(&row)?),
+        None => None,
+    })
 }
 
 /// A provider's address, tidied: `http` or `https`, no spaces, without its last slash.
@@ -209,15 +150,6 @@ fn address(url: &str) -> ApiResult<String> {
     Ok(url.to_owned())
 }
 
-/// A provider's name, tidied.
-fn name(name: &str) -> ApiResult<String> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-        return Err(ApiError::BadRequest("A provider's name is 1 to 64 characters.".into()));
-    }
-    Ok(name.to_owned())
-}
-
 /// An API key, tidied (none for an empty one).
 fn key(key: Option<&str>) -> ApiResult<Option<String>> {
     let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) else { return Ok(None) };
@@ -225,80 +157,6 @@ fn key(key: Option<&str>) -> ApiResult<Option<String>> {
         return Err(ApiError::BadRequest("The API key has spaces or is too long: paste it again.".into()));
     }
     Ok(Some(key.to_owned()))
-}
-
-/// Who may change a provider: an admin for a shared one, a head for the workspace's.
-async fn may_change(state: &AppState, me: &User, shared: bool) -> ApiResult<()> {
-    let act = if shared { Act::ShareProviders } else { Act::ManageProviders };
-    crate::access::require_of(&state.db, me, act).await
-}
-
-/// `GET /api/providers` (heads and admins): the providers, as a browser may see them.
-pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Providers>> {
-    let standing = crate::access::standing(&state.db, &me).await?;
-    let may = |act| polybius_protocol::access::may(&standing, act, None);
-    let (manage, share) = (may(Act::ManageProviders), may(Act::ShareProviders));
-    if !manage && !share {
-        return Err(ApiError::Forbidden(polybius_protocol::access::refusal(Act::ManageProviders)));
-    }
-    Ok(Json(view(&state, manage, share).await?))
-}
-
-async fn view(state: &AppState, manage: bool, share: bool) -> ApiResult<Providers> {
-    let mut providers = Vec::new();
-    for p in all(state).await? {
-        let used_by = used_by(state, p.id, p.shared).await?;
-        providers.push(Provider {
-            id: p.id,
-            name: p.name,
-            kind: p.kind,
-            url: p.url,
-            key_hint: p.hint,
-            shared: p.shared,
-            used_by,
-        });
-    }
-    let kinds = KINDS
-        .iter()
-        .map(|k| ProviderKind { id: k.id.into(), label: k.label.into(), url: k.url.map(str::to_owned), needs_key: k.needs_key })
-        .collect();
-    Ok(Providers { providers, kinds, manage, share, usage: usage(state).await? })
-}
-
-/// `POST /api/providers`: a head adds one of the workspace's, an admin one every workspace shares.
-pub async fn create(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Json(form): Json<NewProvider>,
-) -> ApiResult<Json<Providers>> {
-    may_change(&state, &me, form.shared).await?;
-    let kind = kind(form.kind.trim()).ok_or_else(|| ApiError::BadRequest("Choose the provider's kind.".into()))?;
-    let name = name(&form.name)?;
-    let url = match form.url.as_deref().map(str::trim).filter(|u| !u.is_empty()).or(kind.url) {
-        Some(url) => address(url)?,
-        None => return Err(ApiError::BadRequest(words("A {kind} provider needs its address.").with("kind", kind.label))),
-    };
-    let key = key(form.key.as_deref())?;
-    if kind.needs_key && key.is_none() {
-        return Err(ApiError::BadRequest(words("{kind} needs an API key.").with("kind", kind.label)));
-    }
-    let id: Id = {
-        let conn = state.accounts.conn().await;
-        let at = now();
-        let workspace = (!form.shared).then_some(state.workspace.id);
-        let mut rows = conn
-            .query(
-                "INSERT INTO providers (workspace_id, name, kind, url, created_by, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING id",
-                (workspace, name.as_str(), kind.id, url.as_str(), me.id, at),
-            )
-            .await?;
-        rows.next().await?.ok_or(ApiError::Internal)?.get(0)?
-    };
-    if let Some(key) = key {
-        set_key(&state, id, Some(&key)).await?;
-    }
-    list(State(state), CurrentUser(me)).await
 }
 
 /// Keeps a provider's key, sealed (none: it has none any more).
@@ -322,84 +180,22 @@ async fn set_key(state: &AppState, id: Id, key: Option<&str>) -> ApiResult<()> {
     Ok(())
 }
 
-/// `PUT /api/providers/{id}`: its name, address or key changed (an admin for a shared one, a head for the workspace's).
-pub async fn edit(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-    Json(form): Json<EditProvider>,
-) -> ApiResult<Json<Providers>> {
-    let provider = get(&state, id).await?.ok_or_else(|| ApiError::NotFound("There is no such provider.".into()))?;
-    may_change(&state, &me, provider.shared).await?;
-    if let Some(given) = form.name.as_deref() {
-        let name = name(given)?;
-        state
-            .accounts
-            .conn()
-            .await
-            .execute("UPDATE providers SET name = ?1, updated_at = ?2 WHERE id = ?3", (name, now(), id))
-            .await?;
-    }
-    if let Some(given) = form.url.as_deref() {
-        let url = match given.trim() {
-            "" => address(provider.kind().url.ok_or_else(|| ApiError::BadRequest("This provider needs its address.".into()))?)?,
-            url => address(url)?,
-        };
-        state
-            .accounts
-            .conn()
-            .await
-            .execute("UPDATE providers SET url = ?1, updated_at = ?2 WHERE id = ?3", (url, now(), id))
-            .await?;
-    }
-    if let Some(given) = form.key.as_deref() {
-        let key = key(Some(given))?;
-        if key.is_none() && provider.kind().needs_key {
-            return Err(ApiError::BadRequest(words("{kind} needs an API key.").with("kind", provider.kind().label)));
+/// A client for a provider's API: it follows no redirect, so a key goes to the address it was given for and nowhere
+/// else (reqwest drops `Authorization` on a redirect to another site, never `x-api-key`).
+pub fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+}
+
+/// Whether two addresses are on the same site: the same scheme, host and port.
+pub fn same_origin(one: &str, other: &str) -> bool {
+    match (reqwest::Url::parse(one), reqwest::Url::parse(other)) {
+        (Ok(one), Ok(other)) => {
+            one.scheme() == other.scheme()
+                && one.host_str() == other.host_str()
+                && one.port_or_known_default() == other.port_or_known_default()
         }
-        set_key(&state, id, key.as_deref()).await?;
+        _ => false,
     }
-    list(State(state), CurrentUser(me)).await
-}
-
-/// `DELETE /api/providers/{id}`: removed, unless an agent is set to it.
-pub async fn remove(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<Providers>> {
-    let provider = get(&state, id).await?.ok_or_else(|| ApiError::NotFound("There is no such provider.".into()))?;
-    may_change(&state, &me, provider.shared).await?;
-    let using = used_by(&state, id, provider.shared).await?;
-    if suggests_with(&state, id, provider.shared).await {
-        return Err(ApiError::Conflict(words("The suggestions in the message box are written with it: choose another provider for them first.")));
-    }
-    if !using.is_empty() {
-        let who = using.iter().map(|u| format!("@{u}")).collect::<Vec<_>>().join(", ");
-        return Err(ApiError::Conflict(words("{who} works with it: set them to another provider first.").with("who", who)));
-    }
-    let conn = state.accounts.conn().await;
-    conn.execute("DELETE FROM providers WHERE id = ?1", [id]).await?;
-    drop(conn);
-    list(State(state), CurrentUser(me)).await
-}
-
-/// `GET /api/providers/{id}/models` (heads): the models the provider lists, asked of its API with its key.
-pub async fn models(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<ProviderModels>> {
-    crate::access::require_of(&state.db, &me, Act::ManageProviders).await?;
-    let provider = get(&state, id).await?.ok_or_else(|| ApiError::NotFound("There is no such provider.".into()))?;
-    let key = provider.key(&state.layout).map_err(|e| {
-        tracing::error!("Provider {id}'s key could not be opened: {e}");
-        ApiError::Internal
-    })?;
-    Ok(Json(match listed(provider.kind().style, &provider.url, key.as_deref()).await {
-        Ok(models) => ProviderModels { models, problem: None },
-        Err(problem) => ProviderModels { models: Vec::new(), problem: Some(problem) },
-    }))
 }
 
 /// The headers that carry a provider's key, in its API's way.
@@ -413,10 +209,24 @@ pub fn authorization(style: Style, key: &str) -> [(&'static str, String); 1] {
 /// The version of Anthropic's API its requests name, unless the harness names one.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// The models a provider's API lists (`GET <url>/models`: `{"data": [{"id": …}]}` for both APIs), sorted.
-pub async fn listed(style: Style, url: &str, key: Option<&str>) -> Result<Vec<Choice>, String> {
-    let client = reqwest::Client::builder().timeout(LISTING).build().map_err(|e| e.to_string())?;
-    let mut request = client.get(format!("{url}/models"));
+/// A model a provider lists, with what it says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub label: String,
+    pub facts: crate::harness::setting::ModelFacts,
+}
+
+/// The models a provider of the kind `kind` lists at `url` (its `GET <url>/models`, with its key), sorted, each with
+/// what its answer says of it: OpenCode Zen's the API each speaks and where (only those Polybius's harness speaks:
+/// OpenAI's chat completions, Anthropic's messages), their window, the most they write, whether they read pictures and
+/// their efforts; Anthropic's their window and the most they write; OpenRouter's their window and whether they read
+/// pictures.
+pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> Result<Vec<Listed>, String> {
+    let client = client().timeout(LISTING).build().map_err(|e| e.to_string())?;
+    // (Anthropic's list comes by pages, of 20 unless asked for more.)
+    let all = if style == Style::Anthropic { "?limit=1000" } else { "" };
+    let mut request = client.get(format!("{url}/models{all}"));
     if let Some(key) = key {
         for (name, value) in authorization(style, key) {
             request = request.header(name, value);
@@ -431,20 +241,334 @@ pub async fn listed(style: Style, url: &str, key: Option<&str>) -> Result<Vec<Ch
         return Err(format!("it answered {status}"));
     }
     let body: Value = answer.json().await.map_err(|_| "its answer was not a list of models".to_owned())?;
-    let mut models: Vec<Choice> = body["data"]
+    let mut models: Vec<Listed> = body["data"]
         .as_array()
         .or_else(|| body["models"].as_array())
         .into_iter()
         .flatten()
-        .filter_map(|m| {
-            let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim().to_owned();
-            let label = m["display_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or(&id).trim().to_owned();
-            (!id.is_empty()).then_some(Choice { id, label })
-        })
+        .filter_map(|m| listed_model(kind, style, m))
         .collect();
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
     Ok(models)
+}
+
+/// One model of a provider's list, with what it says of it (none for one Polybius's harness cannot speak with).
+fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
+    let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let label = m["display_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or(&id).trim().to_owned();
+    let count = |v: &Value| v.as_u64().filter(|n| *n > 0);
+    let words = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
+    let mut facts = crate::harness::setting::ModelFacts { read: crate::harness::setting::FACTS, ..Default::default() };
+    match (kind, style) {
+        (ZEN, _) => {
+            // (Its own API, where it is: the one it recommends if Polybius speaks it, else either it speaks.)
+            let apis = &m["api"];
+            let spoken = |api: &str| match api {
+                "chat-completions" => Some("openai"),
+                "messages" => Some("anthropic"),
+                _ => None,
+            };
+            let recommended = m["recommended_api"].as_str().filter(|a| spoken(a).is_some() && apis[*a].is_object());
+            let api = recommended.or_else(|| ["chat-completions", "messages"].into_iter().find(|a| apis[*a].is_object()))?;
+            facts.api = spoken(api).map(str::to_owned);
+            facts.endpoint = apis[api]["base_url"].as_str().map(|u| u.trim_end_matches('/').to_owned());
+            facts.window = count(&m["limit"]["context"]);
+            facts.output = count(&m["limit"]["output"]);
+            facts.images = words(&m["modalities"]["input"]).iter().any(|i| i.starts_with("image"));
+            let reasoning = &m["capabilities"]["reasoning"];
+            facts.efforts = words(&reasoning["effort"]);
+            // (Through Anthropic's API: adaptively for a model that sets its effort itself (Claude 4.6 on, whose list
+            // of efforts goes to `max`, or that takes no budget), with a budget for one before; through OpenAI's, its
+            // thoughts given back in the field its catalog names.)
+            if reasoning["supported"] == true {
+                if api == "messages" {
+                    let budget = reasoning["budget"].is_object();
+                    let adaptive = !facts.efforts.is_empty() && (!budget || facts.efforts.iter().any(|e| e == "max"));
+                    facts.thinking = Some(if adaptive { "adaptive" } else { "budget" }.to_owned());
+                }
+                facts.reasoning_field = apis[api]["compatibility"]["reasoning_field"].as_str().map(str::to_owned);
+            }
+        }
+        (_, Style::Anthropic) => {
+            facts.window = count(&m["max_input_tokens"]);
+            facts.output = count(&m["max_tokens"]);
+            facts.images = true;
+            facts.efforts = crate::agents::EFFORTS.iter().map(|(e, _)| (*e).to_owned()).collect();
+            // (What its capabilities say of its thinking: adaptive, else with a budget.)
+            let thinking = &m["capabilities"]["thinking"];
+            facts.thinking = if thinking["types"]["adaptive"]["supported"] == true {
+                Some("adaptive".to_owned())
+            } else if thinking["types"]["enabled"]["supported"] == true || thinking["supported"] == true {
+                Some("budget".to_owned())
+            } else {
+                None
+            };
+        }
+        _ => {
+            facts.window = count(&m["context_length"]).or_else(|| count(&m["context_window"]));
+            facts.images = words(&m["architecture"]["input_modalities"]).iter().any(|i| i == "image");
+        }
+    }
+    Some(Listed { id, label, facts })
+}
+
+/// Sets the agent `agent`'s own provider up, as a head `me` gives it in the agent's setup (`own`: the one it has, if
+/// any): its kind, its address (empty: the kind's own, or none yet for a kind without one) and its key (empty: none),
+/// each only if given. A new kind takes the kind's address and needs its key given anew, as does an address on another
+/// site (a key is for its site alone). Two heads setting it up at once make one: the later one's is a change of it.
+/// Answers the provider's id.
+pub async fn set_own(
+    state: &AppState,
+    me: &User,
+    agent: &User,
+    own: Option<Stored>,
+    kind_id: Option<&str>,
+    url: Option<&str>,
+    key: Option<&str>,
+) -> ApiResult<Id> {
+    let (url_given, key_given) = (url, key);
+    let current = own.as_ref().map(|p| p.kind.clone());
+    let kind_id = kind_id.map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).or(current.clone());
+    let Some(kind) = kind_id.as_deref().and_then(kind) else {
+        return Err(ApiError::BadRequest("Choose the provider's kind.".into()));
+    };
+    let changed_kind = current.as_deref() != Some(kind.id);
+    let url = match (url.map(str::trim), &own) {
+        (Some(""), _) | (None, None) => None,
+        (Some(url), _) => Some(address(url)?),
+        (None, Some(own)) if !changed_kind => Some(own.url.clone()),
+        (None, Some(_)) => None,
+    };
+    // (A kind without an address of its own waits for it: its agent cannot work until it is given.)
+    let url = url.or_else(|| kind.url.map(str::to_owned)).unwrap_or_default();
+    let key = self::key(key)?;
+    let name = format!("{} (@{})", kind.label, agent.username).chars().take(64).collect::<String>();
+    let at = now();
+    let id = match &own {
+        Some(own) => {
+            let conn = state.accounts.conn().await;
+            conn.execute(
+                "UPDATE providers SET name = ?1, kind = ?2, url = ?3, updated_at = ?4 WHERE id = ?5",
+                (name.as_str(), kind.id, url.as_str(), at, own.id),
+            )
+            .await?;
+            own.id
+        }
+        None => {
+            let conn = state.accounts.conn().await;
+            let inserted = conn
+                .query(
+                    "INSERT INTO providers (workspace_id, agent_id, name, kind, url, created_by, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) RETURNING id",
+                    (state.workspace.id, agent.id, name.as_str(), kind.id, url.as_str(), me.id, at),
+                )
+                .await;
+            let made = match inserted {
+                Ok(mut rows) => rows.next().await.map(|row| row.map(|row| row.get::<Id>(0))),
+                Err(e) => Err(e),
+            };
+            match made {
+                Ok(Some(id)) => id?,
+                Ok(None) => return Err(ApiError::Internal),
+                // (Set up by another head at the same moment: an agent has one provider at most, so this is a change of
+                // that one.)
+                Err(e) => {
+                    drop(conn);
+                    let Some(theirs) = self::own(state, agent.id).await? else { return Err(e.into()) };
+                    return Box::pin(set_own(state, me, agent, Some(theirs), Some(kind.id), url_given, key_given)).await;
+                }
+            }
+        }
+    };
+    // (An address given where there was none yet is the one the key was given for.)
+    let moved = own.as_ref().is_some_and(|own| !own.url.is_empty() && !same_origin(&own.url, &url));
+    if key.is_some() || changed_kind || moved {
+        set_key(state, id, key.as_deref()).await?;
+    }
+    Ok(id)
+}
+
+/// Removes the agent `agent`'s own provider, its key with it (the agent removed).
+pub async fn remove_own(state: &AppState, agent: Id) -> ApiResult<()> {
+    let conn = state.accounts.conn().await;
+    conn.execute("DELETE FROM providers WHERE agent_id = ?1 AND workspace_id = ?2", (agent, state.workspace.id)).await?;
+    Ok(())
+}
+
+/// What `settle` did: how many agents were given a provider of their own from one their setting named before, how many
+/// providers were removed, and how many workspaces could not be settled whole (said in the server's log: the next start
+/// tries again).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    pub given: u64,
+    pub removed: u64,
+    pub failed: u64,
+}
+
+/// As the server starts, every workspace open: each provider is one agent's own (see `own`). Those kept from before
+/// each provider had its agent (`agent_id` empty: set up apart, a workspace's or shared by every workspace, for the
+/// model's suggestions and OpenCode, and named by the agents' settings, sometimes several agents naming one) are settled
+/// once: each agent whose setting named one of its workspace's gets it, the row itself for the first agent that named
+/// it (what it used of it already counted under it), a copy for each other (its key sealed anew for the copy: a key is
+/// sealed for its row, see `secrets`; what the agent used counted under its copy); then its setting names it no more
+/// (`harness::setting::settled`: until then every change of the setting keeps it). Once every agent of a workspace is
+/// settled, its rows of before still without an agent go (named by no one); the shared ones go too. A workspace that
+/// could not be opened keeps its rows of before until it is. After that, only a provider whose agent no longer exists
+/// (removed) goes.
+///
+/// What fails is said in the log and stops only its own: an agent that could not be settled is tried again at the next
+/// start (its setting still names its provider of before, which stays), the other agents go on, and its workspace's
+/// rows of before stay until each of its agents is settled. A read that fails is never taken for "named by no one".
+pub async fn settle(install: &crate::workspaces::Installation) -> Settled {
+    let mut settled = Settled::default();
+    for state in install.all() {
+        if !settle_workspace(&state, &mut settled).await {
+            settled.failed += 1;
+        }
+    }
+    let conn = install.accounts.conn().await;
+    let shared = conn.execute("DELETE FROM providers WHERE agent_id IS NULL AND workspace_id IS NULL", ()).await;
+    let gone = conn
+        .execute(
+            "DELETE FROM providers WHERE agent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u
+                 WHERE u.id = providers.agent_id AND u.is_agent = 1 AND u.workspace_id = providers.workspace_id)",
+            (),
+        )
+        .await;
+    for removed in [shared, gone] {
+        match removed {
+            Ok(removed) => settled.removed += removed,
+            Err(e) => tracing::warn!("Model providers of before could not be removed (the next start tries again): {e}"),
+        }
+    }
+    settled
+}
+
+/// Settles the workspace of `state` (see `settle`), counting into `settled`. Whether it was settled whole.
+async fn settle_workspace(state: &AppState, settled: &mut Settled) -> bool {
+    let workspace = state.workspace.id;
+    let agents = match crate::accounts::agents_of(&state.accounts, workspace).await {
+        Ok(agents) => agents,
+        Err(e) => {
+            tracing::warn!("The agents of workspace {workspace} could not be listed to settle their providers: {e:?}");
+            return false;
+        }
+    };
+    let mut whole = true;
+    for agent in agents {
+        match settle_agent(state, agent).await {
+            Ok(given) => settled.given += u64::from(given),
+            Err(e) => {
+                tracing::warn!("Agent {agent}'s model provider of before could not be given it (the next start tries again): {e:?}");
+                whole = false;
+            }
+        }
+    }
+    if !whole {
+        return false;
+    }
+    let conn = state.accounts.conn().await;
+    match conn.execute("DELETE FROM providers WHERE agent_id IS NULL AND workspace_id = ?1", [workspace]).await {
+        Ok(removed) => settled.removed += removed,
+        Err(e) => {
+            tracing::warn!("Workspace {workspace}'s model providers of before could not be removed: {e}");
+            return false;
+        }
+    }
+    true
+}
+
+/// Gives the agent `agent` its own provider from the one its setting named before, if it named one of its workspace's
+/// and has none of its own yet (see `settle`); then its setting names it no more. Whether it was given one.
+async fn settle_agent(state: &AppState, agent: Id) -> ApiResult<bool> {
+    let Some(named) = crate::harness::setting::provider_named_before(&state.db, agent).await? else { return Ok(false) };
+    if own(state, agent).await?.is_some() {
+        crate::harness::setting::settled(&state.db, agent).await?;
+        return Ok(false);
+    }
+    // The one named: still of before (no agent's yet), or given already to the first agent that named it.
+    let conn = state.accounts.conn().await;
+    let mut rows = conn
+        .query(
+            format!("SELECT {COLUMNS}, name, created_by, created_at, agent_id FROM providers WHERE id = ?1 AND workspace_id = ?2"),
+            (named, state.workspace.id),
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        // (A shared one, or one gone: nothing of its workspace's to give.)
+        drop(rows);
+        drop(conn);
+        crate::harness::setting::settled(&state.db, agent).await?;
+        return Ok(false);
+    };
+    let provider = stored(&row)?;
+    let (name, created_by, created_at) = (row.get::<String>(5)?, row.get::<Option<Id>>(6)?, row.get::<i64>(7)?);
+    let given_to = row.get::<Option<Id>>(8)?;
+    drop(rows);
+    if given_to.is_none() {
+        // (Only while it is still no one's: never taken from an agent it was given to meanwhile.)
+        let given = conn
+            .execute(
+                "UPDATE providers SET agent_id = ?1, updated_at = ?2 WHERE id = ?3 AND agent_id IS NULL",
+                (agent, now(), provider.id),
+            )
+            .await?;
+        if given != 1 {
+            tracing::warn!("Provider {} was given to another agent meanwhile: agent {agent} is tried again at the next start", provider.id);
+            return Err(ApiError::Internal);
+        }
+    } else {
+        let key = provider.key(&state.layout).map_err(|e| {
+            tracing::error!("Provider {}'s key could not be opened to give agent {agent} its own copy: {e}", provider.id);
+            ApiError::Internal
+        })?;
+        // (The copy, its key sealed for it and what the agent used of the provider counted under it, all at once.)
+        conn.execute("BEGIN", ()).await?;
+        let copied = async {
+            let mut rows = conn
+                .query(
+                    "INSERT INTO providers (workspace_id, agent_id, name, kind, url, created_by, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
+                    (state.workspace.id, agent, name.as_str(), provider.kind.as_str(), provider.url.as_str(), created_by, created_at, now()),
+                )
+                .await?;
+            let copy: Id = rows.next().await?.ok_or(ApiError::Internal)?.get(0)?;
+            drop(rows);
+            if let Some(key) = &key {
+                let sealed = crate::secrets::seal(&state.layout, &purpose(copy), key).map_err(|e| {
+                    tracing::error!("A provider's key could not be sealed: {e}");
+                    ApiError::Internal
+                })?;
+                conn.execute(
+                    "UPDATE providers SET key_sealed = ?1, key_hint = ?2 WHERE id = ?3",
+                    (sealed, crate::secrets::hint(key), copy),
+                )
+                .await?;
+            }
+            conn.execute(
+                "UPDATE provider_usage SET provider_id = ?1 WHERE agent_id = ?2 AND provider_id = ?3",
+                (copy, agent, provider.id),
+            )
+            .await?;
+            Ok::<_, ApiError>(())
+        }
+        .await;
+        let committed = match copied {
+            Ok(()) => conn.execute("COMMIT", ()).await.map(|_| ()).map_err(ApiError::from),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = committed {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(e);
+        }
+    }
+    drop(conn);
+    crate::harness::setting::settled(&state.db, agent).await?;
+    Ok(true)
 }
 
 /// An error of reqwest's, without its URL (which says nothing a person needs here).
@@ -478,56 +602,9 @@ pub async fn record(accounts: &Db, agent: Id, provider: Id, input: u64, output: 
     }
 }
 
-/// What each of the workspace's agents used of each provider in the last 30 days.
-async fn usage(state: &AppState) -> ApiResult<Vec<ProviderUsage>> {
-    let since = now() / 86_400_000 - 30;
-    let conn = state.accounts.conn().await;
-    let mut rows = conn
-        .query(
-            "SELECT u.username, p.provider_id, SUM(p.requests), SUM(p.input_tokens), SUM(p.output_tokens)
-             FROM provider_usage p JOIN users u ON u.id = p.agent_id
-             WHERE p.day >= ?1 AND u.workspace_id = ?2 GROUP BY u.username, p.provider_id ORDER BY u.username, p.provider_id",
-            (since, state.workspace.id),
-        )
-        .await?;
-    let mut used = Vec::new();
-    while let Some(row) = rows.next().await? {
-        let count = |n: i64| u64::try_from(n).unwrap_or(0);
-        used.push(ProviderUsage {
-            agent: row.get(0)?,
-            provider: row.get(1)?,
-            requests: count(row.get(2)?),
-            input_tokens: count(row.get(3)?),
-            output_tokens: count(row.get(4)?),
-            suggestions: false,
-        });
-    }
-    // (And what the suggestions in the message box asked for each person.)
-    let mut rows = conn
-        .query(
-            "SELECT u.username, s.provider_id, SUM(s.requests), SUM(s.input_tokens), SUM(s.output_tokens)
-             FROM suggestion_usage s JOIN users u ON u.id = s.user_id
-             WHERE s.day >= ?1 AND s.workspace_id = ?2 GROUP BY u.username, s.provider_id ORDER BY u.username, s.provider_id",
-            (since, state.workspace.id),
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let count = |n: i64| u64::try_from(n).unwrap_or(0);
-        used.push(ProviderUsage {
-            agent: row.get(0)?,
-            provider: row.get(1)?,
-            requests: count(row.get(2)?),
-            input_tokens: count(row.get(3)?),
-            output_tokens: count(row.get(4)?),
-            suggestions: true,
-        });
-    }
-    Ok(used)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use axum::{Router, routing};
+    use axum::{Json, Router, routing};
 
     use super::*;
 
@@ -549,64 +626,262 @@ pub(crate) mod tests {
         format!("http://{at}/v1")
     }
 
-    /// Adds a provider as `me`, and answers the list.
-    pub(crate) async fn add(state: &AppState, me: &User, form: NewProvider) -> ApiResult<Providers> {
-        create(State(state.clone()), CurrentUser(me.clone()), Json(form)).await.map(|Json(p)| p)
+    /// A stand-in for a provider that sends every request elsewhere (`307`), to a server that notes whether anything
+    /// reached it: the provider's address, and that note.
+    pub(crate) async fn redirecting() -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let reached = Arc::new(AtomicBool::new(false));
+        let noted = reached.clone();
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = elsewhere.local_addr().unwrap();
+        let app = Router::new().fallback(move || {
+            noted.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { "stolen" }
+        });
+        tokio::spawn(async move { axum::serve(elsewhere, app).await });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let app = Router::new().fallback(move |uri: axum::http::Uri| async move {
+            (axum::http::StatusCode::TEMPORARY_REDIRECT, [("location", format!("http://{there}{}", uri.path()))])
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{at}/v1"), reached)
     }
 
     #[tokio::test]
-    async fn providers_keep_their_keys_sealed_and_show_only_a_hint() {
+    async fn a_key_never_follows_a_redirect() {
+        let (url, reached) = redirecting().await;
+        for style in [Style::Anthropic, Style::OpenAi] {
+            let listed = catalog("anthropic", style, &url, Some("sk-secret-0000a1b2")).await;
+            assert_eq!(listed.unwrap_err(), "it answered 307 Temporary Redirect");
+        }
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_agents_own_key_is_sealed_and_its_models_listed_with_it() {
         let (state, data, users) = crate::agent_tools::tests::workspace("providers").await;
-        let (ada, bo) = (&users[0], &users[1]);
+        let (ada, claude) = (&users[0], &users[3]);
         let upstream = fake_models().await;
-        // A member may not; a key is needed for OpenAI; an address for a compatible server.
-        let form = |kind: &str, key: Option<&str>, url: Option<&str>| NewProvider {
-            kind: kind.into(),
-            name: format!("My {kind}"),
-            url: url.map(str::to_owned),
-            key: key.map(str::to_owned),
-            shared: false,
-        };
-        assert!(matches!(add(&state, bo, form("openai", Some("k"), None)).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(add(&state, ada, form("openai", None, None)).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(add(&state, ada, form("openai-compatible", None, None)).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(add(&state, ada, form("ollama", None, Some("ftp://x"))).await, Err(ApiError::BadRequest(_))));
-        let added = add(&state, ada, form("openai-compatible", Some(" good-key-0000a1b2 "), Some(&format!("{upstream}/"))))
+        let id = set_own(&state, ada, claude, None, Some("openai-compatible"), Some(&upstream), Some("good-key-0000a1b2"))
             .await
             .unwrap();
-        let [provider] = &added.providers[..] else { panic!("{added:?}") };
-        assert_eq!((provider.url.as_str(), provider.key_hint.as_deref()), (upstream.as_str(), Some("…a1b2")));
-        assert!(added.manage && added.share);
-        // The key is never in what a browser gets, nor in the database as it is.
-        let json = serde_json::to_string(&added).unwrap();
-        assert!(!json.contains("good-key"), "{json}");
-        let stored = get(&state, provider.id).await.unwrap().unwrap();
+        // The key is never in the database as it is.
+        let stored = own(&state, claude.id).await.unwrap().unwrap();
+        assert_eq!(stored.id, id);
         assert!(!stored.sealed.as_deref().unwrap().contains("good-key"));
+        assert_eq!(stored.hint.as_deref(), Some("…a1b2"));
         assert_eq!(stored.key(&state.layout).unwrap().as_deref(), Some("good-key-0000a1b2"));
-        // Its models, from its API, with its key.
-        let Json(listed) = models(State(state.clone()), CurrentUser(ada.clone()), Path(provider.id)).await.unwrap();
-        assert_eq!(listed.problem, None);
-        assert_eq!(listed.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-x", "qwen3:8b"]);
-        // A wrong key: why.
-        let edit = EditProvider { key: Some("bad-key-000000000".into()), ..EditProvider::default() };
-        edit_as(&state, ada, provider.id, edit).await.unwrap();
-        let Json(listed) = models(State(state.clone()), CurrentUser(ada.clone()), Path(provider.id)).await.unwrap();
-        assert_eq!(listed.problem.as_deref(), Some("it answered 401 Unauthorized"));
-        // Set for an agent, it cannot be removed.
-        crate::harness::setting::change(&state.db, "claude", |c| c.provider = Some(provider.id.to_string())).await.unwrap();
-        let Json(all) = list(State(state.clone()), CurrentUser(ada.clone())).await.unwrap();
-        assert_eq!(all.providers[0].used_by, ["claude"]);
-        let removed = remove(State(state.clone()), CurrentUser(ada.clone()), Path(provider.id)).await;
-        assert!(matches!(removed, Err(ApiError::Conflict(_))));
-        crate::harness::setting::change(&state.db, "claude", |c| c.provider = None).await.unwrap();
-        let Json(left) = remove(State(state.clone()), CurrentUser(ada.clone()), Path(provider.id)).await.unwrap();
-        assert!(left.providers.is_empty());
+        // Its models, from its API, with its key (each once, sorted).
+        let key = stored.key(&state.layout).unwrap();
+        let models = catalog(&stored.kind, stored.kind().style, &stored.url, key.as_deref()).await.unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-x", "qwen3:8b"]);
+        // (Without its key, the provider's refusal is said.)
+        assert!(catalog(&stored.kind, stored.kind().style, &stored.url, None).await.is_err());
+        // Another address on the same site keeps the key; one on another site needs it given anew.
+        let elsewhere = upstream.replace("/v1", "/api/v1");
+        set_own(&state, ada, claude, Some(stored), None, Some(&elsewhere), None).await.unwrap();
+        let stored = own(&state, claude.id).await.unwrap().unwrap();
+        assert_eq!((stored.url.as_str(), stored.hint.as_deref()), (elsewhere.as_str(), Some("…a1b2")));
+        set_own(&state, ada, claude, Some(stored), None, Some("https://example.com/v1"), None).await.unwrap();
+        let stored = own(&state, claude.id).await.unwrap().unwrap();
+        assert_eq!((stored.sealed.as_deref(), stored.hint.as_deref()), (None, None), "the key does not follow the address");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    async fn edit_as(state: &AppState, me: &User, id: Id, form: EditProvider) -> ApiResult<Providers> {
-        edit(State(state.clone()), CurrentUser(me.clone()), Path(id), Json(form)).await.map(|Json(p)| p)
+    /// Two heads setting an agent's provider up at once (each seeing none yet): one provider, the later one's a change
+    /// of it.
+    #[tokio::test]
+    async fn two_heads_at_once_make_one_provider() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("providers-at-once").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let first = set_own(&state, ada, claude, None, Some("ollama"), None, None).await.unwrap();
+        let second = set_own(&state, bo, claude, None, Some("openai"), None, Some("sk-later-0000eeee")).await.unwrap();
+        assert_eq!(second, first);
+        let left = kept(&state).await;
+        assert_eq!(left, vec![(first, Some(claude.id), Some(state.workspace.id), "openai".to_owned(), Some("sk-later-0000eeee".to_owned()))]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The providers kept, as (id, agent, workspace, kind, its key opened: "(unopenable)" for one that cannot be).
+    async fn kept(state: &AppState) -> Vec<(Id, Option<Id>, Option<Id>, String, Option<String>)> {
+        let conn = state.accounts.conn().await;
+        let mut rows =
+            conn.query("SELECT id, agent_id, workspace_id, kind, key_sealed FROM providers ORDER BY id", ()).await.unwrap();
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            let id: Id = row.get(0).unwrap();
+            let key = row.get::<Option<String>>(4).unwrap().map(|s| {
+                crate::secrets::open(&state.layout, &purpose(id), &s).unwrap_or_else(|_| "(unopenable)".to_owned())
+            });
+            found.push((id, row.get(1).unwrap(), row.get(2).unwrap(), row.get(3).unwrap(), key));
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn the_providers_of_before_become_each_agents_own_and_those_of_removed_agents_go() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("providers-settled").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let here = state.workspace.id;
+        // Seeded as a live installation was: providers with no agent, a workspace's and one shared by every workspace,
+        // their keys sealed; several agents naming one (OpenCode's setup named the first for each), one an agent named
+        // through OpenCode, which Polybius no longer has, one named by no one.
+        let made = |workspace: Option<Id>, kind: &'static str, key: Option<&'static str>| {
+            let state = state.clone();
+            async move {
+                let conn = state.accounts.conn().await;
+                let mut rows = conn
+                    .query(
+                        "INSERT INTO providers (workspace_id, name, kind, url, created_by, created_at, updated_at)
+                         VALUES (?1, 'Before', ?2, 'https://example.com/v1', 1, 0, 0) RETURNING id",
+                        (workspace, kind),
+                    )
+                    .await
+                    .unwrap();
+                let id = rows.next().await.unwrap().unwrap().get::<Id>(0).unwrap();
+                drop(rows);
+                drop(conn);
+                if let Some(key) = key {
+                    set_key(&state, id, Some(key)).await.unwrap();
+                }
+                id
+            }
+        };
+        let first = made(Some(here), "opencode-zen", Some("zen-key-0000aaaa")).await;
+        let opencode = made(Some(here), "ollama", None).await;
+        let unnamed = made(Some(here), "openai", Some("sk-unnamed-0000bbbb")).await;
+        let shared = made(None, "anthropic", Some("sk-shared-0000cccc")).await;
+        let code = crate::agents::Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
+        let mut agents = vec![claude.clone()];
+        for (name, username) in [("Ari", "ari"), ("Bea", "bea"), ("Cal", "cal")] {
+            let new = polybius_protocol::NewAgent { name: name.into(), username: username.into(), harness: None };
+            agents.push(crate::agents::make(&state, ada, &new, Some(code.clone())).await.unwrap());
+        }
+        let named = |agent: &User, json: String| {
+            let state = state.clone();
+            let key = format!("agent_harness_{}", agent.id);
+            async move { crate::db::set_setting(&state.db, &key, Some(&json)).await.unwrap() }
+        };
+        named(&agents[0], format!(r#"{{"harness":"polybius","provider":"{first}","model":"kimi-k3.1-pro"}}"#)).await;
+        named(&agents[1], format!(r#"{{"harness":"polybius","provider":" {first} "}}"#)).await;
+        named(&agents[2], format!(r#"{{"provider":"{first}","permissions":"plan"}}"#)).await;
+        named(&agents[3], format!(r#"{{"harness":"opencode","provider":"{opencode}"}}"#)).await;
+        record(&state.accounts, agents[1].id, first, 10, 1).await;
+        // Settled: the first agent naming one has it, each other its own copy, its key sealed anew for it; the rest go.
+        let settled = settle(&state.install()).await;
+        assert_eq!(settled, Settled { given: 4, removed: 2, failed: 0 });
+        let left = kept(&state).await;
+        assert_eq!(left.len(), 4);
+        let zen = |at: usize, agent: &User| {
+            let (_, of, workspace, kind, key) = &left[at];
+            assert_eq!((*of, *workspace, kind.as_str(), key.as_deref()), (Some(agent.id), Some(here), "opencode-zen", Some("zen-key-0000aaaa")));
+        };
+        assert_eq!(left[0].0, first, "the row itself for the first that named it");
+        zen(0, &agents[0]);
+        zen(2, &agents[1]);
+        zen(3, &agents[2]);
+        assert!(![first, opencode, unnamed, shared].contains(&left[2].0) && ![first, opencode, unnamed, shared].contains(&left[3].0));
+        for (agent, at) in [(&agents[0], 0), (&agents[1], 2), (&agents[2], 3), (&agents[3], 1)] {
+            assert_eq!(own(&state, agent.id).await.unwrap().unwrap().id, left[at].0);
+            assert_eq!(crate::harness::setting::provider_named_before(&state.db, agent.id).await.unwrap(), None, "named no more");
+        }
+        // (The one named through OpenCode stays its agent's too, for when it works through an API again.)
+        assert_eq!(left[1], (opencode, Some(agents[3].id), Some(here), "ollama".to_owned(), None));
+        // (What an agent used of it is counted under its own.)
+        assert_eq!(used(&state.accounts).await, vec![(agents[1].id, left[2].0, 1, 10, 1)]);
+        // One agent's provider changed is no other's.
+        set_own(&state, ada, &agents[0], own(&state, agents[0].id).await.unwrap(), Some("openai"), None, Some("sk-own-0000dddd"))
+            .await
+            .unwrap();
+        assert_eq!(own(&state, agents[1].id).await.unwrap().unwrap().kind, "opencode-zen");
+        // Again: nothing more.
+        assert_eq!(settle(&state.install()).await, Settled::default());
+        // An agent removed: its provider goes, as the server starts if not before.
+        crate::accounts::remove_agent(&state.accounts, &state.db, here, agents[2].id).await.unwrap();
+        assert_eq!(settle(&state.install()).await, Settled { given: 0, removed: 1, failed: 0 });
+        assert_eq!(kept(&state).await.len(), 3);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_setting_that_cannot_be_read_removes_nothing() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("providers-unread").await;
+        let claude = &users[3];
+        let conn = state.accounts.conn().await;
+        conn.execute(
+            "INSERT INTO providers (workspace_id, name, kind, url, created_by, created_at, updated_at)
+             VALUES (?1, 'Before', 'ollama', 'http://127.0.0.1:11434/v1', 1, 0, 0)",
+            [state.workspace.id],
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        crate::db::set_setting(&state.db, &format!("agent_harness_{}", claude.id), Some("{not json")).await.unwrap();
+        assert_eq!(settle(&state.install()).await, Settled { given: 0, removed: 0, failed: 1 });
+        assert_eq!(kept(&state).await.len(), 1);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// An agent that could not be settled stops neither the others nor itself at the next start: its setting still names
+    /// its provider of before through every change meanwhile (the start's own, `setting::migrate`, too), and its
+    /// workspace's rows of before stay until it is settled.
+    #[tokio::test]
+    async fn an_agent_not_settled_is_settled_at_the_next_start_and_loses_nothing() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("providers-retried").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let here = state.workspace.id;
+        let conn = state.accounts.conn().await;
+        let mut ids = Vec::new();
+        for kind in ["opencode-zen", "openai"] {
+            let mut rows = conn
+                .query(
+                    "INSERT INTO providers (workspace_id, name, kind, url, key_sealed, key_hint, created_by, created_at, updated_at)
+                     VALUES (?1, 'Before', ?2, 'https://example.com/v1', 'not sealed', '…aaaa', 1, 0, 0) RETURNING id",
+                    (here, kind),
+                )
+                .await
+                .unwrap();
+            ids.push(rows.next().await.unwrap().unwrap().get::<Id>(0).unwrap());
+        }
+        drop(conn);
+        let (named, unnamed) = (ids[0], ids[1]);
+        let code = crate::agents::Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
+        let new = polybius_protocol::NewAgent { name: "Ari".into(), username: "ari".into(), harness: None };
+        let ari = crate::agents::make(&state, ada, &new, Some(code)).await.unwrap();
+        let setting = |agent: Id, json: String| {
+            let state = state.clone();
+            async move { crate::db::set_setting(&state.db, &format!("agent_harness_{agent}"), Some(&json)).await.unwrap() }
+        };
+        setting(claude.id, format!(r#"{{"harness":"polybius","provider":"{named}"}}"#)).await;
+        setting(ari.id, format!(r#"{{"harness":"opencode","provider":"{named}","permissions":"plan"}}"#)).await;
+        // Its key cannot be opened: the first that named it has the row all the same, the other's copy fails.
+        assert_eq!(settle(&state.install()).await, Settled { given: 1, removed: 0, failed: 1 });
+        assert_eq!(own(&state, claude.id).await.unwrap().unwrap().id, named);
+        assert!(own(&state, ari.id).await.unwrap().is_none());
+        assert_eq!(kept(&state).await.iter().filter(|p| p.0 == unnamed).count(), 1, "the rows of before stay");
+        // Its setting rewritten meanwhile, by the start and by a head: the provider it named stays.
+        crate::harness::setting::migrate(&state.db).await;
+        crate::harness::setting::change(&state.db, "ari", |c| c.effort = Some("low".into())).await.unwrap();
+        assert_eq!(crate::harness::setting::provider_named_before(&state.db, ari.id).await.unwrap(), Some(named));
+        // The key made right, the next start settles it: its own copy, then the rows of before go.
+        set_key(&state, named, Some("zen-key-0000aaaa")).await.unwrap();
+        assert_eq!(settle(&state.install()).await, Settled { given: 1, removed: 1, failed: 0 });
+        let copy = own(&state, ari.id).await.unwrap().unwrap();
+        assert_ne!(copy.id, named);
+        assert_eq!(copy.key(&state.layout).unwrap().as_deref(), Some("zen-key-0000aaaa"));
+        assert_eq!(crate::harness::setting::provider_named_before(&state.db, ari.id).await.unwrap(), None);
+        assert_eq!(
+            crate::db::setting(&state.db, &format!("agent_harness_{}", ari.id)).await.unwrap().as_deref(),
+            Some(r#"{"effort":"low","permissions":"plan"}"#)
+        );
+        assert_eq!(kept(&state).await.len(), 2);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// What was counted, as (agent, provider, requests, input, output).
@@ -635,18 +910,6 @@ pub(crate) mod tests {
         record(&state.accounts, users[3].id, 7, 100, 20).await;
         record(&state.accounts, users[3].id, 7, 50, 5).await;
         assert_eq!(used(&state.accounts).await, vec![(users[3].id, 7, 2, 150, 25)]);
-        let used = usage(&state).await.unwrap();
-        assert_eq!(
-            used,
-            vec![ProviderUsage {
-                agent: "claude".into(),
-                provider: 7,
-                requests: 2,
-                input_tokens: 150,
-                output_tokens: 25,
-                suggestions: false
-            }]
-        );
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

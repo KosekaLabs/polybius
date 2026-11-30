@@ -52,7 +52,6 @@ mod pictures;
 mod player;
 mod previews;
 mod profile;
-mod providers;
 mod pulls;
 mod reads;
 mod record_key;

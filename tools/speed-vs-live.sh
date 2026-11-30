@@ -3,7 +3,8 @@
 # scrolled, a letter erased) run on this commit's build and on the live version's, in turns, on the same machine at
 # the same time, so a busy machine weighs on both alike. Fails when this commit is noticeably slower: a median more
 # than SLOWER percent (20 if not given) above the live one's, and by more than SLACK ms (5), on any of the four (a
-# letter erased only when the live version measures it too: older ones do not).
+# letter erased only when the live version measures it too: older ones do not). In the engine POLYBIUS_E2E_ENGINE names
+# (Chromium if not given): tools/ci.sh runs it in all three.
 # tools/speed-vs-live.sh: run from anywhere, after this commit's server and web builds (as tools/ci.sh makes them).
 # The live version is POLYBIUS_LIVE_COMMIT, else the commit the live program says it runs (`$POLYBIUS_LIVE --version`:
 # the installed program by default), built once in a worktree of its own under $CI_LOGS/live (kept for the next

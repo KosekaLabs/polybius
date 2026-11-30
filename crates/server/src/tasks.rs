@@ -10,8 +10,11 @@
 //! list, marked patched, until the final solution is done; an agent patches only once someone who may decide on the
 //! task (whoever asked for it, a head, the channel's lead) agreed to it, in a message of their own (`patch`). An agent
 //! closes a task as done only once a subagent of its own reviewed the work since the task began (its code read, every
-//! test an agent can run run: the browser tests, the rehearsal): Polybius checks that one ran to its end since then
-//! (`subagents::finished_since`), and the review's findings go into the log with the task's end.
+//! test an agent can run run: the browser tests, the rehearsal): Polybius checks that one ran to its end since then, in
+//! the place the agent closes it from, and was counted for no other task (`subagents::review_for`), and the review's
+//! findings go into the log with the task's end. Through Polybius's own harness, which has no subagents yet, that
+//! review is the harness's own (its `Agent` tool: a reviewer with a fresh context and tools that only read, see
+//! `harness::native`), counted alike.
 //!
 //! Who may do what, by Polybius's rules (each workspace's instructions may say more):
 //! - see a list: a channel's, those who may see the channel (its members, the heads); the workspace's, everyone;
@@ -56,8 +59,21 @@ pub const NOTE_MAX: usize = 8_000;
 /// How many closed tasks a list shows at most (the latest).
 pub const CLOSED_SHOWN: usize = 50;
 
-/// Held while a list's ranks change, so two changes at once never leave a gap or a rank twice.
-static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Each list's lock, by its workspace and its key (see `changing`).
+static CHANGING: std::sync::LazyLock<std::sync::Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
+
+type Locks = std::collections::HashMap<(Id, Id), std::sync::Arc<tokio::sync::Mutex<()>>>;
+
+/// Holds `list` while its ranks change, so two changes of it at once never leave a gap or a rank twice; other lists,
+/// those of other workspaces too, change meanwhile.
+async fn changing(state: &AppState, list: &List) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut all = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        all.entry((state.workspace.id, list.key())).or_default().clone()
+    };
+    lock.lock_owned().await
+}
 
 /// Runs `statements` (each with its parameters) as one: all of them, or none if one fails, so a list's ranks never
 /// keep a gap or a rank twice. Answers how many rows each changed.
@@ -417,7 +433,7 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
         }
     }
     let id = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         let length = u32::try_from(open(&state.db, list).await?.len()).unwrap_or(u32::MAX);
         let rank = match adding.rank {
             Some(rank) if rank != length + 1 && !may_rank(person, list) => return Err(refused_rank()),
@@ -484,7 +500,7 @@ pub async fn move_to(
         return Err(ApiError::Conflict("This task has left its list already.".into()));
     }
     let (from, to) = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         let ids: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
         let Some(from) = ids.iter().position(|id| *id == task.id) else {
             return Err(ApiError::Conflict("This task has left its list already.".into()));
@@ -529,7 +545,7 @@ pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[Id]) -
         return Err(refused_rank());
     }
     let moved = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         let before: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
         let mut given = ids.to_vec();
         given.sort_unstable();
@@ -580,7 +596,7 @@ pub async fn edit(
         return Ok(task.clone());
     }
     let changed_rows = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         state
             .db
             .conn()
@@ -639,7 +655,7 @@ pub async fn set_state(
         _ => task.started_at,
     };
     let changed_rows = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         state
             .db
             .conn()
@@ -749,7 +765,7 @@ pub async fn patch(
         }
     }
     let changed_rows = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         state
             .db
             .conn()
@@ -781,15 +797,18 @@ pub async fn patch(
 }
 
 /// How a task leaves its list: done or dropped, with what is said on it (`note`: what landed, why it was dropped; for
-/// an agent closing it as done, `review` too: what its subagent's review found and ran).
+/// an agent closing it as done, `review` too: what its subagent's review found and ran, and `place`, where it closes
+/// it from, where that review ran).
 pub struct Closing<'a> {
     pub outcome: TaskOutcome,
     pub note: &'a str,
     pub review: Option<&'a str>,
+    pub place: Option<crate::jobs::Place>,
 }
 
 /// Takes `task` out of its list as `closing` says, for `person`. Done: they may add to its list, and an agent closing
-/// it ran a subagent to its end since the task began; dropped: they asked for it, or may set the order.
+/// it ran a subagent to its end since the task began, where it closes it from (that review counted for this task
+/// alone); dropped: they asked for it, or may set the order.
 pub async fn close(
     state: &AppState,
     person: &User,
@@ -798,7 +817,7 @@ pub async fn close(
     task: &Task,
     closing: Closing<'_>,
 ) -> ApiResult<Task> {
-    let Closing { outcome, note, review } = closing;
+    let Closing { outcome, note, review, place } = closing;
     match outcome {
         TaskOutcome::Done if !may_add(person, list) => {
             return Err(ApiError::Forbidden("Only those who may have this channel changed can close its tasks.".into()));
@@ -815,26 +834,53 @@ pub async fn close(
     }
     let note = note_of(note)?;
     let review = review.map(note_of).transpose()?;
-    // An agent's task done: its review ran first.
+    // An agent's task done: its review ran first, where it closes it from, for this task.
     let reviewed = match (outcome, agent) {
         (TaskOutcome::Done, Some(agent)) => {
-            let Some(finished) = crate::subagents::finished_since(agent.id, task.started_at.unwrap_or(task.created_at)) else {
-                return Err(ApiError::Conflict(
-                    "No subagent of yours has reviewed this task's work since it began: before closing it, run one \
-                     that reviews the work and runs every test an agent can run (the browser tests, the rehearsal), \
-                     fix what it finds, then close it with what it found."
-                        .into(),
-                ));
-            };
             let Some(review) = review.filter(|r| !r.is_empty()) else {
                 return Err(ApiError::BadRequest("Say what the review found and what it ran (`review`).".into()));
             };
-            Some((finished, review))
+            let since = task.started_at.unwrap_or(task.created_at);
+            let seat = place.map(|place| crate::jobs::Seat::new(place, agent.id));
+            let Some((seat, finished)) = seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat, since, task.id)?)))
+            else {
+                return Err(ApiError::Conflict(
+                    "No subagent of yours has reviewed this task's work since it began, here, for this task alone: \
+                     before closing it, run one that reviews the work and runs every test an agent can run (the \
+                     browser tests, the rehearsal), fix what it finds, then close it with what it found."
+                        .into(),
+                ));
+            };
+            crate::work::reviews_kept(state, seat).await;
+            Some((agent.id, seat, finished, review))
         }
         _ => None,
     };
+    let taken = take_out(state, person, list, task, outcome, &note).await;
+    if let (Err(_), Some((agent, seat, ..))) = (&taken, &reviewed) {
+        crate::subagents::unreview(*agent, task.id);
+        crate::work::reviews_kept(state, *seat).await;
+    }
+    let closed = taken?;
+    let mut said = match outcome {
+        TaskOutcome::Done => format!("Task {} done: {}", task.id, task.title),
+        TaskOutcome::Dropped => format!("Task {} dropped: {}", task.id, task.title),
+    };
+    if !note.is_empty() {
+        said.push_str(&format!("\n\n{note}"));
+    }
+    if let Some((_, _, finished, review)) = reviewed {
+        let ran = if finished.description.is_empty() { String::new() } else { format!(" ({})", finished.description) };
+        said.push_str(&format!("\n\nReviewed by a subagent{ran}: {review}"));
+    }
+    changed(state, list, &who(person, agent), said).await;
+    Ok(closed)
+}
+
+/// Takes `task` out of `list` as `outcome` says, for `person`, with `note`: its rank given up, those after it moved up.
+async fn take_out(state: &AppState, person: &User, list: &List, task: &Task, outcome: TaskOutcome, note: &str) -> ApiResult<Task> {
     {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         // (Its rank as it is now: the list may have moved since it was read.)
         let current = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
         if current.outcome.is_some() {
@@ -854,7 +900,7 @@ pub async fn close(
                         V::Text(kept_outcome(outcome).to_owned()),
                         V::Integer(person.id),
                         V::Integer(at),
-                        V::Text(note.clone()),
+                        V::Text(note.to_owned()),
                         V::Integer(task.id),
                     ],
                 ),
@@ -866,20 +912,7 @@ pub async fn close(
         )
         .await?;
     }
-    let closed = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
-    let mut said = match outcome {
-        TaskOutcome::Done => format!("Task {} done: {}", task.id, task.title),
-        TaskOutcome::Dropped => format!("Task {} dropped: {}", task.id, task.title),
-    };
-    if !note.is_empty() {
-        said.push_str(&format!("\n\n{note}"));
-    }
-    if let Some((finished, review)) = reviewed {
-        let ran = if finished.description.is_empty() { String::new() } else { format!(" ({})", finished.description) };
-        said.push_str(&format!("\n\nReviewed by a subagent{ran}: {review}"));
-    }
-    changed(state, list, &who(person, agent), said).await;
-    Ok(closed)
+    self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)
 }
 
 // What the app asks.
@@ -962,7 +995,7 @@ pub async fn change(
         now_is = move_to(&state, &me, None, &list, &now_is, rank).await?;
     }
     if let Some(outcome) = form.close {
-        let closing = Closing { outcome, note: form.note.as_deref().unwrap_or_default(), review: None };
+        let closing = Closing { outcome, note: form.note.as_deref().unwrap_or_default(), review: None, place: None };
         now_is = close(&state, &me, None, &list, &now_is, closing).await?;
     }
     Ok(Json(now_is))
@@ -1010,6 +1043,23 @@ mod tests {
 
     fn adding<'a>(list: &'a List, title: &'a str, rank: Option<u32>) -> Adding<'a> {
         Adding { list, title, text: "", rank, message: None }
+    }
+
+    #[tokio::test]
+    async fn a_list_changing_holds_only_itself() {
+        let (state, data, _users, team) = team("tasks-locks").await;
+        let soon = std::time::Duration::from_millis(200);
+        let held = changing(&state, &team).await;
+        // Another list changes meanwhile: the workspace's, another channel's.
+        let design = list_of(&state.db, 2).await.unwrap();
+        assert!(tokio::time::timeout(soon, changing(&state, &List::Workspace)).await.is_ok());
+        assert!(tokio::time::timeout(soon, changing(&state, &design)).await.is_ok());
+        // The same list waits for it.
+        assert!(tokio::time::timeout(soon, changing(&state, &team)).await.is_err());
+        drop(held);
+        assert!(tokio::time::timeout(soon, changing(&state, &team)).await.is_ok());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
@@ -1096,14 +1146,14 @@ mod tests {
             None,
             &design,
             &held,
-            Closing { outcome: TaskOutcome::Dropped, note: "Not needed after all.", review: None },
+            Closing { outcome: TaskOutcome::Dropped, note: "Not needed after all.", review: None, place: None },
         )
         .await
         .unwrap();
         assert_eq!((dropped.outcome, dropped.rank, dropped.closed_by), (Some(TaskOutcome::Dropped), 0, Some(cy.id)));
         assert_eq!(titles(&open(&state.db, &design).await.unwrap()), [(1, "Fonts")]);
         assert!(
-            close(&state, cy, None, &design, &dropped, Closing { outcome: TaskOutcome::Done, note: "", review: None })
+            close(&state, cy, None, &design, &dropped, Closing { outcome: TaskOutcome::Done, note: "", review: None, place: None })
                 .await
                 .is_err()
         );
@@ -1120,9 +1170,10 @@ mod tests {
     async fn an_agent_closes_a_task_as_done_only_after_a_subagent_reviewed_it() {
         let (state, data, users, team) = team("tasks-review").await;
         let calls = Calls::default();
-        // Claude works for Bo.
-        let task = async |arguments: Value| call(&state, &caller(&users, 1), &calls, "task", &arguments).await;
-        let tasks = async |arguments: Value| call(&state, &caller(&users, 1), &calls, "tasks", &arguments).await;
+        // Claude works for Bo, in #team.
+        let in_team = crate::agent_tools::Caller { place: Some((3, None)), ..caller(&users, 1) };
+        let task = async |arguments: Value| call(&state, &in_team, &calls, "task", &arguments).await;
+        let tasks = async |arguments: Value| call(&state, &in_team, &calls, "tasks", &arguments).await;
         let added =
             task(json!({ "action": "add", "list": "#team", "title": "The search", "text": "In the header.", "message": 2 }))
                 .await
@@ -1175,9 +1226,13 @@ mod tests {
         assert!(task(json!({ "action": "done", "task": id })).await.unwrap_err().contains("Say what landed"));
         assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
         // (A review from before the task began does not count.)
-        crate::subagents::finished_now(users[3].id, 0, "an old review");
+        let here = crate::jobs::Seat::new((3, None), users[3].id);
+        crate::subagents::finished(here, 0, "an old review");
         assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
-        crate::subagents::finished_now(users[3].id, crate::db::now(), "review the search");
+        // (Nor one that ran elsewhere.)
+        crate::subagents::finished(crate::jobs::Seat::new((2, None), users[3].id), crate::db::now(), "review elsewhere");
+        assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
+        crate::subagents::finished(here, crate::db::now(), "review the search");
         assert!(task(json!({ "action": "done", "task": id, "note": "In 1a2b3c4." })).await.unwrap_err().contains("`review`"));
         let closed = task(done).await.unwrap();
         assert_eq!(closed["task"]["outcome"], "done");
