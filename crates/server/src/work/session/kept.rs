@@ -94,6 +94,9 @@ pub(in crate::work) struct KeptTools {
     pub memory: bool,
     /// What runs its jobs (see `agent_jobs`), if anything does.
     pub jail: Option<crate::agent_jobs::Jail>,
+    /// The permission mode its session was in (see `approvals::SessionMode`), its plan approved or not.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session in `place`.

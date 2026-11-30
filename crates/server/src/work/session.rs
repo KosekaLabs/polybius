@@ -920,7 +920,7 @@ async fn start_with(
         following,
     });
     // (Its limit is the admin's setting for the agent.)
-    let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
+    let limits = resident::Limits::of(harness.kind(), crate::session_limit::limit(state, me.id).await);
     // (A new session begins with the workspace's instructions and the conduct as they are: what waited to tell the one
     // before of their change is said to no one.)
     take_waiting(at);
@@ -1385,6 +1385,12 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
     }
     // Its tools and its approvals, opened again where its container reaches them: beside its keeper's socket.
     let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at), Path::to_path_buf);
+    // (In the mode it was in, its plan approved or not; else its agent's.)
+    let kept_mode = record.tools.as_ref().and_then(|kept| kept.mode.clone());
+    let mode = match kept_mode {
+        Some(mode) => crate::approvals::SessionMode::new(&mode),
+        None => crate::approvals::SessionMode::new(crate::agents::permissions_of(&state.db, me.id).await),
+    };
     let tools = match &record.tools {
         Some(kept) => {
             let caller = crate::agent_tools::Caller {
@@ -1395,7 +1401,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
             };
             let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))?;
             tools.set_jail(kept.jail.clone());
-            Some(tools.reading_server(kept.reads_server).remembering(kept.memory))
+            Some(tools.reading_server(kept.reads_server).remembering(kept.memory).following_mode(mode.clone()))
         }
         None => None,
     };
@@ -1406,7 +1412,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
             asker: now.clone(),
             agent: me.clone(),
         };
-        Some(crate::approvals::Desk::open_in(state, place, Some(&sockets))?)
+        Some(crate::approvals::Desk::open_in(state, place, Some(&sockets), mode)?)
     } else {
         None
     };
@@ -1453,7 +1459,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
         people: Mutex::new(People { all, now: now.clone() }),
         following,
     });
-    let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
+    let limits = resident::Limits::of(harness.kind(), crate::session_limit::limit(state, me.id).await);
     let mut kept_state = resident::State::new(std::time::Instant::now());
     kept_state.pending = record.pending;
     kept_state.running = record.running;
@@ -1872,6 +1878,7 @@ impl Task {
                 reads_server: tools.reads_server(),
                 memory: tools.remembers(),
                 jail: tools.jail(),
+                mode: tools.mode(),
             }),
             desk: self.desk.is_some(),
             under_way: self.subagents.is_some(),

@@ -11,6 +11,7 @@
 
 pub mod fetch;
 pub mod files;
+pub mod images;
 pub mod search;
 pub mod shell;
 pub mod workspace;
@@ -221,21 +222,30 @@ pub struct Tools {
     pub approvals: Option<PathBuf>,
     /// The permission mode (see `agents::PERMISSIONS`): plan becomes accept edits once its plan is approved.
     pub mode: String,
+    /// Who calls them: Polybius's own harness, or a harness of a subscription through the relay (see `permissions`).
+    pub caller: permissions::Caller,
     /// The agent's home, where it may change files as its own.
     pub home: PathBuf,
-    pub client: reqwest::Client,
     /// The agent's list, as `todo_write` last set it.
     pub todos: Value,
+    /// Where an answer too long to give whole is kept (see `MOST_ANSWER`).
+    spill: PathBuf,
 }
+
+/// The most of a tool's answer given at once, in bytes (about 25 000 tokens): a longer one is kept whole in a file of
+/// the agent's (`spill`), and its start and end given with where it is.
+pub const MOST_ANSWER: usize = 100_000;
 
 impl Tools {
     /// The tools of the session `session` (its background commands' outputs under `tmp`), for an agent whose home is
-    /// `home`, in the permission mode `mode`; and the news of its shell (a background command that ended).
+    /// `home`, in the permission mode `mode`, called by `caller`; and the news of its shell (a background command that
+    /// ended).
     pub fn new(
         session: &str,
         tmp: &Path,
         home: PathBuf,
         mode: &str,
+        caller: permissions::Caller,
         approvals: Option<PathBuf>,
         workspace: Option<workspace::Workspace>,
     ) -> (Tools, UnboundedReceiver<shell::ShellNews>) {
@@ -246,9 +256,10 @@ impl Tools {
             workspace,
             approvals,
             mode: mode.to_owned(),
+            caller,
             home,
-            client: reqwest::Client::new(),
             todos: Value::Array(Vec::new()),
+            spill: tmp.join("polybius-agent").join(session).join("results"),
         };
         (tools, heard)
     }
@@ -290,9 +301,58 @@ impl Tools {
     }
 
     /// Uses the tool `name` (a workspace tool by its own name, or the plan's tool) with `input`, as the permission
-    /// mode lets it (asked of the people where it must be): what it gave back. Polybius's own tools run here, in the
-    /// container; the others go to the server.
+    /// mode lets it (asked of the people where it must be): what it gave back, bounded (its text to `MOST_ANSWER`, the
+    /// rest kept in a file; its pictures made to fit, see `images`). Polybius's own tools run here, in the container;
+    /// the others go to the server.
     pub async fn run(&mut self, name: &str, input: &Value) -> Outcome {
+        let outcome = self.run_unbounded(name, input).await;
+        self.bounded(name, outcome)
+    }
+
+    /// An answer as it is given back: its text to `MOST_ANSWER` (a longer one kept whole in a file of the agent's, with
+    /// its start and its end given, and where it is), its pictures made to fit (one that cannot be is said instead).
+    fn bounded(&self, name: &str, mut outcome: Outcome) -> Outcome {
+        let mut fitted = Vec::new();
+        for image in std::mem::take(&mut outcome.images) {
+            match images::fit(image) {
+                Ok(image) => fitted.push(image),
+                Err(why) => {
+                    outcome.text.push_str("\n\n");
+                    outcome.text.push_str(&why);
+                }
+            }
+        }
+        outcome.images = fitted;
+        if outcome.text.len() <= MOST_ANSWER {
+            return outcome;
+        }
+        let total = outcome.text.len();
+        let kept = std::fs::create_dir_all(&self.spill).ok().and_then(|()| {
+            let path = self.spill.join(format!("{name}-{}.txt", shell::task_id()));
+            std::fs::write(&path, &outcome.text).ok().map(|()| path)
+        });
+        let edge = |at: usize, back: bool| {
+            let mut at = at.min(total);
+            while !outcome.text.is_char_boundary(at) {
+                at = if back { at - 1 } else { at + 1 };
+            }
+            at
+        };
+        let (head_end, tail_start) = (edge(MOST_ANSWER * 4 / 5, true), edge(total - MOST_ANSWER / 5, false));
+        let whole = match &kept {
+            Some(path) => format!("its whole text ({total} bytes) is in {}: read it by parts with file_read, or search it with file_grep", path.display()),
+            None => format!("its whole text was {total} bytes, and could not be kept in a file"),
+        };
+        outcome.text = format!(
+            "{}\n\n… (This answer is too long to give whole: {whole}.) …\n\n{}",
+            &outcome.text[..head_end],
+            &outcome.text[tail_start..]
+        );
+        outcome
+    }
+
+    /// `run`, its answer as the tool gave it.
+    async fn run_unbounded(&mut self, name: &str, input: &Value) -> Outcome {
         if let Some(written) = input.get(INVALID).and_then(Value::as_str) {
             let shown: String = written.chars().take(300).collect();
             return Outcome::error(format!(
@@ -302,7 +362,7 @@ impl Tools {
         if !self.offers(name) {
             return Outcome::error(format!("There is no tool {name}: use one of those you are given."));
         }
-        match permissions::decide(&self.mode, name, input, &self.home) {
+        match permissions::decide(&self.mode, name, input, &self.home, self.caller) {
             Decision::Allow => {}
             Decision::Deny(why) => return Outcome::error(why),
             Decision::Ask => {
@@ -332,7 +392,7 @@ impl Tools {
                 self.shell.bash(input, ceiling).await
             }
             "shell_stop" => self.shell.kill(input).await,
-            "web_fetch" => fetch::fetch(&self.client, input).await,
+            "web_fetch" => fetch::fetch(input).await,
             "todo_write" => {
                 let (outcome, todos) = todo(input);
                 if let Some(todos) = todos {
@@ -426,7 +486,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-native-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let (mut tools, _news) = Tools::new("t1", &folder, folder.clone(), "plan", None, None);
+        let (mut tools, _news) = Tools::new("t1", &folder, folder.clone(), "plan", permissions::Caller::Native, None, None);
         let file = folder.join("a.txt");
         let path = file.to_str().unwrap();
         // In plan mode, nothing is written; reading goes.
@@ -446,6 +506,13 @@ mod tests {
         assert_eq!(tools.todos[0]["content"], "A");
         let ill = tools.run("shell", &json!({ INVALID: "{\"comm" })).await;
         assert!(ill.is_error && ill.text.contains("not a whole JSON object"));
+        // An answer too long is kept whole in a file, its start and its end given.
+        let long = tools.run("shell", &json!({ "command": "head -c 300000 /dev/zero | tr '\\0' a; echo; echo end" })).await;
+        assert!(long.text.len() < MOST_ANSWER + 1000 && long.text.contains("whole output is in"), "{}", long.text.len());
+        let spilled = tools.bounded("x", Outcome::ok("é".repeat(80_000)));
+        assert!(spilled.text.contains("too long to give whole") && spilled.text.len() < MOST_ANSWER + 1000);
+        let path = spilled.text.split(" is in ").nth(1).unwrap().split(':').next().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "é".repeat(80_000));
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

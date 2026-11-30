@@ -87,8 +87,8 @@ fn config(folder: &Path, url: &str, mode: &str, resuming: bool) -> Config {
             model: "kimi-k3.1-pro".into(),
             effort: Some("high".into()),
             window: Some(1_048_576),
-            output: None,
-            images: false,
+            reasoning_field: Some("reasoning_content".into()),
+            ..Endpoint::default()
         }),
         tmp: Some(folder.join("tmp")),
     }
@@ -277,12 +277,36 @@ async fn the_model_is_reached_through_the_gateway_and_the_workspace_tools_throug
     // Set to Claude Code, its harness's way to the model is closed.
     crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("claude-code".into())).await.unwrap();
     let calls = crate::agent_tools::Calls::default();
-    let refused = super::gate(&state, claude.id, &calls).await;
+    let refused = super::gate(&state, claude.id, &calls, false).await;
     assert_eq!(refused["ok"], false);
     drop(tools);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_turn_ends_at_its_most_tool_steps() {
+    let folder = folder("steps");
+    let calls: Vec<(String, String, Value)> = (0..100)
+        .map(|n| (format!("call_{n}"), own("todo_write"), json!({ "todos": [{ "content": "Step", "status": "pending" }] })))
+        .collect();
+    let calls: Vec<(&str, &str, Value)> = calls.iter().map(|(id, name, input)| (id.as_str(), name.as_str(), input.clone())).collect();
+    let answers = vec![Ok(openai_events("", &calls)), Ok(openai_events("", &calls)), Ok(openai_events("Never asked.", &[]))];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(config(&folder, &url, "bypass", false), "Work on.").await;
+    let Some(HarnessEvent::Result { text, is_error: false }) = written.events().last().cloned() else { panic!() };
+    assert!(text.contains("used 200 tools"), "{text}");
+    assert_eq!(seen.lock().unwrap().len(), 2, "the model is not asked again past the limit");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_models_address_must_be_on_its_providers_site() {
+    assert!(super::same_origin("https://opencode.ai/inference/openai/v1", "https://opencode.ai/zen/v1"));
+    assert!(!super::same_origin("https://evil.example/v1", "https://opencode.ai/zen/v1"));
+    assert!(!super::same_origin("http://opencode.ai/v1", "https://opencode.ai/zen/v1"));
+    assert!(!super::same_origin("https://opencode.ai:8443/v1", "https://opencode.ai/zen/v1"));
 }
 
 /// A stand-in for the harness's process in its container: this test binary, run again with
@@ -349,7 +373,11 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
     let place: crate::jobs::Place = (1, None);
     let folder = layout.session(place);
     let tools = crate::agent_tools::Tools::open(&state, crate::agent_tools::tests::caller(&users, 0)).unwrap();
-    let view = crate::work::tests::bare_view(&layout);
+    // (With the agent's memory, as Polybius binds it where Claude Code reads it.)
+    let core = folder.join("core.md");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&core, "# Memory").unwrap();
+    let view = crate::work::tests::bare_view(&layout).with_memory(&core, &[]);
     let spec = SessionSpec {
         view: &view,
         folder: &folder,
@@ -368,13 +396,17 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
     assert_eq!(launch.args, ["agent", "run", super::CONFIG_SHOWN]);
     assert!(launch.env.is_empty(), "no token, no key in its environment");
     let own = folder.join(super::FOLDER);
-    assert_eq!(launch.mounts.len(), 3);
+    assert_eq!(launch.mounts.len(), 5);
     assert!(launch.mounts.iter().any(|m| m.host == own.join("conversations") && m.rw));
     assert!(launch.mounts.iter().all(|m| m.rw == (m.container == Path::new(super::CONVERSATIONS_SHOWN))));
+    // Claude Code's folder hidden under an empty one, the memory shown apart.
+    let hidden = launch.mounts.iter().find(|m| m.container == view.config()).unwrap();
+    assert!(hidden.host.is_dir() && std::fs::read_dir(&hidden.host).unwrap().next().is_none());
+    assert!(launch.mounts.iter().any(|m| m.host == core && m.container == Path::new(super::MEMORY_SHOWN)));
     let written: Config = serde_json::from_str(&std::fs::read_to_string(own.join("config.json")).unwrap()).unwrap();
     assert_eq!((written.session.as_str(), written.resuming, written.resident), ("polybius-session-1", true, true));
     assert_eq!(written.permissions, "auto");
-    assert_eq!(written.memory.as_deref(), Some(Path::new("/home/claude/.claude/CLAUDE.md")));
+    assert_eq!(written.memory.as_deref(), Some(Path::new(super::MEMORY_SHOWN)));
     assert_eq!(written.instructions, Path::new("/workspace/AGENTS.md"));
     assert_eq!(written.workspace.unwrap().socket, Path::new("/run/polybius/workspace.sock"));
     assert_eq!((written.approvals, written.endpoint), (None, None));

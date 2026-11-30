@@ -6,8 +6,12 @@
 //!
 //! - **A token per session:** each session of a harness gets a random token (`issue`), valid only while its `Pass`
 //!   lives (the session's workspace tools hold it: it goes when the session ends), only for that agent and that
-//!   provider (at the address of the model's API), and only for the agent's models (a request naming another `model` is refused). The agent can read its token; it is
-//!   worth nothing once the session ends, and never was a key.
+//!   provider (at the address of the model's API), and only for the agent's models (a request naming another `model`,
+//!   or none, is refused). The agent can read its token; it is worth nothing once the session ends, and never was a key.
+//! - **Only a model's requests:** by its API (`allowed`), OpenAI's `POST /chat/completions` and `GET /models`,
+//!   Anthropic's `POST /messages`, `POST /messages/count_tokens` and `GET /models`; the path read as it is written
+//!   (`path_of`: no `..`, no character written in `%` form, no doubled slash), so no other endpoint of the provider is
+//!   reached with its key.
 //! - **The key added:** a request with a token the gateway knows (as `Authorization: Bearer`, or Anthropic's
 //!   `x-api-key`) goes to the provider's address, the token replaced by the provider's key in its API's way (see
 //!   `providers::authorization`); the path after the gateway's `/v1` follows the provider's address (which holds its
@@ -159,8 +163,30 @@ fn token_of(headers: &HeaderMap) -> Option<String> {
     bearer.or(key).map(|t| t.trim().to_owned())
 }
 
-/// The path to follow the provider's address with: the request's, without the gateway's `/v1` (once or more: a harness
-/// that adds its API's version itself may write it twice).
+/// The path to follow the provider's address with, if the request may take it: the request's, as written (refused with
+/// a `..`, a `.` alone, a character in `%` form, a backslash or a doubled slash), without the gateway's `/v1` (once or
+/// more: a harness that adds its API's version itself may write it twice).
+fn path_of(path: &str) -> Option<&str> {
+    let plain = path.starts_with('/')
+        && !path.contains("//")
+        && !path.contains('%')
+        && !path.contains('\\')
+        && path.split('/').all(|part| part != ".." && part != ".");
+    plain.then(|| rest_of(path))
+}
+
+/// Whether a request may go to the provider: the API's own endpoints for a model (see the module).
+fn allowed(style: Style, method: &Method, rest: &str) -> bool {
+    match style {
+        Style::OpenAi => matches!((method, rest), (&Method::POST, "/chat/completions") | (&Method::GET, "/models")),
+        Style::Anthropic => matches!(
+            (method, rest),
+            (&Method::POST, "/messages") | (&Method::POST, "/messages/count_tokens") | (&Method::GET, "/models")
+        ),
+    }
+}
+
+/// The path without the gateway's `/v1` (see `path_of`).
 fn rest_of(path: &str) -> &str {
     let mut rest = path;
     while let Some(after) = rest.strip_prefix("/v1") {
@@ -178,25 +204,39 @@ async fn forward(client: reqwest::Client, request: Request) -> Response {
     let Some(grant) = token_of(&parts.headers).and_then(|token| grants().get(&token).cloned()) else {
         return refused(StatusCode::UNAUTHORIZED, "This token is not valid (any more): it lives only as long as its session.");
     };
-    if parts.method != Method::GET && parts.method != Method::POST {
-        return refused(StatusCode::METHOD_NOT_ALLOWED, "Only GET and POST go through the gateway.");
+    // Only a model's requests, by the path as written.
+    let Some(rest) = path_of(parts.uri.path()) else {
+        return refused(StatusCode::BAD_REQUEST, "This path is not one the gateway takes.");
+    };
+    if !allowed(grant.style, &parts.method, rest) {
+        return refused(StatusCode::NOT_FOUND, "Only a model's requests go through the gateway.");
     }
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return refused(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
     };
-    // Only the agent's models.
-    if let Ok(asked) = serde_json::from_slice::<Value>(&body)
-        && let Some(model) = asked["model"].as_str()
-        && !grant.models.is_empty()
-        && !grant.models.iter().any(|m| m == model)
-    {
-        return refused(
-            StatusCode::FORBIDDEN,
-            &format!("The model {model} is not the agent's: it may use {}.", grant.models.join(", ")),
-        );
+    // Only the agent's models, named at the top of the request.
+    if parts.method == Method::POST {
+        let asked = serde_json::from_slice::<Value>(&body).ok();
+        let model = asked.as_ref().and_then(|asked| asked["model"].as_str());
+        match model {
+            Some(model) if grant.models.iter().any(|m| m == model) => {}
+            Some(model) => {
+                return refused(
+                    StatusCode::FORBIDDEN,
+                    &format!("The model {model} is not the agent's: it may use {}.", grant.models.join(", ")),
+                );
+            }
+            None => return refused(StatusCode::BAD_REQUEST, "The request names no model."),
+        }
     }
-    let rest = rest_of(parts.uri.path());
-    let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    // (A query only for the list of models, of plain words.)
+    let query = match parts.uri.query() {
+        Some(q) if parts.method == Method::GET && q.chars().all(|c| c.is_ascii_alphanumeric() || "=&_-".contains(c)) => {
+            format!("?{q}")
+        }
+        Some(_) => return refused(StatusCode::BAD_REQUEST, "This query is not one the gateway takes."),
+        None => String::new(),
+    };
     let mut upstream = client.request(parts.method.clone(), format!("{}{rest}{query}", grant.url));
     for name in PASSED {
         if let Some(value) = parts.headers.get(name) {
@@ -365,6 +405,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_a_models_requests_by_a_plain_path_go_through() {
+        for path in ["/v1/../admin", "/v1/%2e%2e/x", "/v1//chat/completions", "/v1/./messages", "/v1/a\\b", "v1/models"] {
+            assert_eq!(path_of(path), None, "{path}");
+        }
+        assert_eq!(path_of("/v1/chat/completions"), Some("/chat/completions"));
+        assert!(allowed(Style::OpenAi, &Method::POST, "/chat/completions"));
+        assert!(allowed(Style::OpenAi, &Method::GET, "/models"));
+        assert!(!allowed(Style::OpenAi, &Method::POST, "/files"));
+        assert!(!allowed(Style::OpenAi, &Method::GET, "/chat/completions"));
+        assert!(!allowed(Style::OpenAi, &Method::POST, "/messages"));
+        assert!(allowed(Style::Anthropic, &Method::POST, "/messages/count_tokens"));
+        assert!(!allowed(Style::Anthropic, &Method::POST, "/messages/batches"));
+        assert!(!allowed(Style::Anthropic, &Method::DELETE, "/models"));
+    }
+
+    #[test]
     fn the_gateways_version_is_left_out_of_the_path() {
         assert_eq!(rest_of("/v1/chat/completions"), "/chat/completions");
         assert_eq!(rest_of("/v1/v1/messages"), "/messages");
@@ -421,9 +477,13 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(used, vec![(users[3].id, 3, 1, 42, 7)]);
-        // Another model is refused, and nothing reaches the provider.
+        // Another model is refused, and nothing reaches the provider; so is a request naming none, or another endpoint.
         let other = ask("gpt-huge", &token).await.unwrap();
         assert_eq!(other.status(), 403);
+        let unnamed = client.post(format!("http://{at}/v1/chat/completions")).bearer_auth(&token).json(&json!({})).send();
+        assert_eq!(unnamed.await.unwrap().status(), 400);
+        let files = client.post(format!("http://{at}/v1/files")).bearer_auth(&token).json(&json!({ "model": "qwen3:8b" }));
+        assert_eq!(files.send().await.unwrap().status(), 404);
         assert_eq!(seen.lock().unwrap().len(), 1);
         // A token it never gave, and the session's once it ended.
         assert_eq!(ask("qwen3:8b", "polybius-made-up").await.unwrap().status(), 401);

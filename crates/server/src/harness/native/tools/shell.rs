@@ -19,8 +19,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Outcome, text_arg};
 
-/// The most of a command's output given back (its start and its end, beyond).
-const MOST_OUTPUT: usize = 30_000;
+/// The most of a command's output given back, in bytes (its start and its end, beyond: never more is read of its file).
+const MOST_OUTPUT: u64 = 30_000;
+/// The most of its end told when a command left in the background ends, in bytes.
+const MOST_TAIL: u64 = 2_000;
 
 /// A command running in the background.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,22 +54,42 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
-/// A command's output, cut to `MOST_OUTPUT` (its start and its end kept).
-fn cut(text: &str) -> String {
-    let count = text.chars().count();
-    if count <= MOST_OUTPUT {
-        return text.to_owned();
+/// A command's output file, read only so far as is given back: whole if it holds at most `most` bytes, else its start
+/// and its end (half of `most` each, read by seeking, never the rest), with how much was left out; and whether it was
+/// cut.
+fn head_and_tail(output: &Path, most: u64) -> (String, bool) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(output) else { return (String::new(), false) };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut read = |from: u64, count: u64| -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(from)).is_ok() {
+            let _ = (&mut file).take(count).read_to_end(&mut bytes);
+        }
+        bytes
+    };
+    if len <= most {
+        return (String::from_utf8_lossy(&read(0, most)).into_owned(), false);
     }
-    let head: String = text.chars().take(MOST_OUTPUT / 2).collect();
-    let tail: String = text.chars().skip(count - MOST_OUTPUT / 2).collect();
-    format!("{head}\n\n… ({} characters left out) …\n\n{tail}", count - MOST_OUTPUT)
+    let half = most / 2;
+    let head = read(0, half);
+    let tail = read(len - half, half);
+    // (A character cut in two at either edge is left out.)
+    let head = String::from_utf8_lossy(&head).trim_end_matches('\u{FFFD}').to_owned();
+    let tail = String::from_utf8_lossy(&tail).trim_start_matches('\u{FFFD}').to_owned();
+    (format!("{head}\n\n… ({} bytes left out) …\n\n{tail}", len - 2 * half), true)
 }
 
-/// The last lines of an output file (2000 characters at most).
+/// The end of an output file (`MOST_TAIL` bytes at most, read by seeking), trimmed.
 fn tail_of(output: &Path) -> String {
-    let text = std::fs::read(output).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let count = text.chars().count();
-    text.chars().skip(count.saturating_sub(2000)).collect::<String>().trim().to_owned()
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(output) else { return String::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(len.saturating_sub(MOST_TAIL))).is_ok() {
+        let _ = file.take(MOST_TAIL).read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes).trim_start_matches('\u{FFFD}').trim().to_owned()
 }
 
 /// How a process ended, in words.
@@ -93,6 +115,11 @@ impl Shell {
     /// The folder its next command starts in.
     pub fn cwd(&self) -> PathBuf {
         self.cwd.clone()
+    }
+
+    /// The list of the commands running in the background, as it changes (for whoever reports it as it does).
+    pub fn running_list(&self) -> Arc<Mutex<Vec<Running>>> {
+        self.running.clone()
     }
 
     /// The commands running in the background.
@@ -150,15 +177,24 @@ impl Shell {
         if let Some(wait) = wait
             && let Ok(status) = tokio::time::timeout(wait, child.wait()).await
         {
-            let said = std::fs::read(&output).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let (said, cut) = head_and_tail(&output, MOST_OUTPUT);
             if let Some(cwd) = std::fs::read_to_string(&cwd_file).ok().map(|c| PathBuf::from(c.trim())).filter(|c| c.is_dir()) {
                 self.cwd = cwd;
             }
-            let _ = std::fs::remove_file(&output);
+            // (An output cut short is kept whole in its file, for the agent to read the rest.)
+            let said = if cut {
+                format!(
+                    "{}\n\n(Its whole output is in {}: read it by parts with file_read, or search it with file_grep.)",
+                    said.trim_end(),
+                    output.display()
+                )
+            } else {
+                let _ = std::fs::remove_file(&output);
+                said.trim_end().to_owned()
+            };
             let _ = std::fs::remove_file(&cwd_file);
             let status = status.ok();
             let failed = !status.is_some_and(|s| s.success());
-            let said = cut(said.trim_end());
             let text = match (said.is_empty(), failed) {
                 (true, false) => "(It printed nothing.)".to_owned(),
                 (true, true) => format!("(It printed nothing.) It ended with {}.", ended_with(status)),
@@ -229,7 +265,7 @@ impl Shell {
 }
 
 /// A new task's id.
-fn task_id() -> String {
+pub fn task_id() -> String {
     let mut bytes = [0u8; 4];
     let _ = getrandom::fill(&mut bytes);
     format!("b{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
@@ -276,9 +312,14 @@ mod tests {
     }
 
     #[test]
-    fn long_outputs_keep_their_start_and_end() {
-        let long = format!("{}{}", "a".repeat(20_000), "b".repeat(20_000));
-        let kept = cut(&long);
-        assert!(kept.starts_with("aaa") && kept.ends_with("bbb") && kept.contains("10000 characters left out"));
+    fn long_outputs_keep_their_start_and_end_read_by_seeking() {
+        let file = std::env::temp_dir().join(format!("polybius-native-output-{}", std::process::id()));
+        std::fs::write(&file, format!("{}{}", "a".repeat(20_000), "b".repeat(20_000))).unwrap();
+        let (kept, cut) = head_and_tail(&file, MOST_OUTPUT);
+        assert!(cut && kept.starts_with("aaa") && kept.ends_with("bbb") && kept.contains("10000 bytes left out"));
+        assert_eq!(tail_of(&file), "b".repeat(2000));
+        std::fs::write(&file, "short").unwrap();
+        assert_eq!(head_and_tail(&file, MOST_OUTPUT), ("short".to_owned(), false));
+        let _ = std::fs::remove_file(&file);
     }
 }

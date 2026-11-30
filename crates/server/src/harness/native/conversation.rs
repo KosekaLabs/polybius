@@ -1,11 +1,14 @@
 //! The conversation of a session of Polybius's harness: its messages in a form of its own, whatever API its model
 //! speaks (see `model`), so a session goes on when its model or its provider changes. Kept as it grows, one JSON line
-//! for each message (and for each change of its plan, see `tools::todo`), in the place's own folder outside the agent's
-//! (`harness::native`, bound into the container): a line is written whole or not at all, so a process killed mid-step
-//! (a Stop, a restart) leaves the conversation as it was after its last step, and a resumed session loads it.
+//! for each message (and for each change of its plan, see `tools::todo`, and of its permission mode, its plan approved),
+//! in the place's own folder outside the agent's (`harness::native`, bound into the container): a process killed
+//! mid-step (a Stop, a restart) leaves the conversation as it was after its last whole line, and a resumed session loads
+//! it, mended (`Conversation::load`: a torn last line cut off, every tool use left unanswered answered as interrupted).
+//! The file is the agent's own, as Claude Code's transcripts are its own: it is the conversation the agent had, read and
+//! written by its harness in its container, never by Polybius, which keeps what it needs of a session apart.
 
 use std::{
-    io::{BufRead, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -102,8 +105,16 @@ pub enum Block {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Line {
-    Message { message: Message },
-    Todos { todos: Value },
+    Message {
+        message: Message,
+    },
+    Todos {
+        todos: Value,
+    },
+    /// The permission mode it switched to (plan approved: accept edits).
+    Mode {
+        mode: String,
+    },
 }
 
 /// A session's conversation, kept in its file.
@@ -112,6 +123,8 @@ pub struct Conversation {
     pub messages: Vec<Message>,
     /// The agent's plan, as its todo tool last set it.
     pub todos: Value,
+    /// The permission mode it switched to in the session, if it did (its plan approved).
+    pub mode: Option<String>,
 }
 
 /// What a tool use left without its result is answered, when a session goes on after its process was stopped mid-step.
@@ -129,38 +142,58 @@ impl Conversation {
         if path.exists() {
             let _ = std::fs::rename(&path, path.with_extension("jsonl.before"));
         }
-        Conversation { path, messages: Vec::new(), todos: Value::Array(Vec::new()) }
+        Conversation { path, messages: Vec::new(), todos: Value::Array(Vec::new()), mode: None }
     }
 
-    /// The conversation kept in `path`, if there is one: its lines read (a last line cut short is left out), and the
-    /// tool uses left without their results answered as interrupted.
+    /// The conversation kept in `path`, if there is one: its lines read, and made whole for a model to read it again.
+    /// A last line cut short (the process killed as it wrote it) is cut off the file, so what is written next starts a
+    /// line of its own; and every tool use left without its result, wherever it is (the session stopped mid-step, then
+    /// went on), is answered as interrupted right after it, as both APIs ask (a result with no use before it goes), the
+    /// file written anew when anything was mended.
     pub fn load(path: PathBuf) -> Option<Conversation> {
-        let file = std::fs::File::open(&path).ok()?;
-        let mut conversation = Conversation { path, messages: Vec::new(), todos: Value::Array(Vec::new()) };
-        for line in std::io::BufReader::new(file).lines() {
-            let Ok(line) = line else { break };
-            match serde_json::from_str::<Line>(&line) {
+        let bytes = std::fs::read(&path).ok()?;
+        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |end| end + 1);
+        if whole < bytes.len() {
+            let cut = std::fs::OpenOptions::new().write(true).open(&path).and_then(|file| file.set_len(whole as u64));
+            if let Err(e) = cut {
+                eprintln!("The line cut short at the end of {} could not be taken off: {e}", path.display());
+            }
+        }
+        let mut conversation = Conversation { path, messages: Vec::new(), todos: Value::Array(Vec::new()), mode: None };
+        for line in bytes[..whole].split(|b| *b == b'\n') {
+            match serde_json::from_slice::<Line>(line) {
                 Ok(Line::Message { message }) => conversation.messages.push(message),
                 Ok(Line::Todos { todos }) => conversation.todos = todos,
+                Ok(Line::Mode { mode }) => conversation.mode = Some(mode),
                 Err(_) => {}
             }
         }
-        let unanswered = conversation.unanswered();
-        if !unanswered.is_empty() {
-            let results = unanswered
-                .into_iter()
-                .map(|id| Block::ToolResult { id, text: INTERRUPTED.into(), is_error: true, images: Vec::new() })
-                .collect();
-            conversation.push(Message { role: Role::User, content: results });
+        if mended(&mut conversation.messages) {
+            conversation.rewrite();
         }
         Some(conversation)
     }
 
-    /// The ids of the last message's tool uses, if it is the model's and no result followed.
-    fn unanswered(&self) -> Vec<String> {
-        match self.messages.last() {
-            Some(last) if last.role == Role::Assistant => last.tool_uses().iter().map(|(id, ..)| (*id).to_owned()).collect(),
-            _ => Vec::new(),
+    /// Writes the file anew, whole, from what it holds (then names it, so a failure leaves the one before): after its
+    /// messages were mended.
+    pub fn rewrite(&self) {
+        let mut lines: Vec<Line> = self.messages.iter().map(|m| Line::Message { message: m.clone() }).collect();
+        if self.todos.as_array().is_none_or(|t| !t.is_empty()) {
+            lines.push(Line::Todos { todos: self.todos.clone() });
+        }
+        if let Some(mode) = &self.mode {
+            lines.push(Line::Mode { mode: mode.clone() });
+        }
+        let mut text = String::new();
+        for line in &lines {
+            if let Ok(json) = serde_json::to_string(line) {
+                text.push_str(&json);
+                text.push('\n');
+            }
+        }
+        let partial = self.path.with_extension("jsonl.part");
+        if let Err(e) = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &self.path)) {
+            eprintln!("The conversation could not be written anew in {}: {e}", self.path.display());
         }
     }
 
@@ -168,6 +201,12 @@ impl Conversation {
     pub fn push(&mut self, message: Message) {
         self.keep(&Line::Message { message: message.clone() });
         self.messages.push(message);
+    }
+
+    /// Keeps the permission mode it switched to.
+    pub fn set_mode(&mut self, mode: &str) {
+        self.keep(&Line::Mode { mode: mode.to_owned() });
+        self.mode = Some(mode.to_owned());
     }
 
     /// Sets the agent's plan, and keeps it.
@@ -190,6 +229,64 @@ impl Conversation {
             eprintln!("The conversation could not be kept in {}: {e}", self.path.display());
         }
     }
+}
+
+/// Mends a conversation for a model to read it (see `Conversation::load`): each of the model's tool uses answered in
+/// the people's message right after it (an interrupted result put in for any that is not), and every result that
+/// answers no use right before it taken out. Whether anything changed.
+fn mended(messages: &mut Vec<Message>) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < messages.len() {
+        if messages[i].role != Role::Assistant {
+            let asked: Vec<String> = match i.checked_sub(1).map(|p| &messages[p]) {
+                Some(before) if before.role == Role::Assistant => {
+                    before.tool_uses().iter().map(|(id, ..)| (*id).to_owned()).collect()
+                }
+                _ => Vec::new(),
+            };
+            let kept = messages[i].content.len();
+            messages[i].content.retain(|b| !matches!(b, Block::ToolResult { id, .. } if !asked.contains(id)));
+            changed |= messages[i].content.len() != kept;
+            if messages[i].content.is_empty() {
+                messages.remove(i);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let asked: Vec<String> = messages[i].tool_uses().iter().map(|(id, ..)| (*id).to_owned()).collect();
+        let answered: Vec<String> = messages
+            .get(i + 1)
+            .filter(|next| next.role == Role::User)
+            .map(|next| {
+                next.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::ToolResult { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<Block> = asked
+            .iter()
+            .filter(|id| !answered.contains(id))
+            .map(|id| Block::ToolResult { id: id.clone(), text: INTERRUPTED.into(), is_error: true, images: Vec::new() })
+            .collect();
+        if !missing.is_empty() {
+            changed = true;
+            match messages.get_mut(i + 1).filter(|next| next.role == Role::User) {
+                Some(next) => {
+                    let rest = std::mem::take(&mut next.content);
+                    next.content = missing.into_iter().chain(rest).collect();
+                }
+                None => messages.insert(i + 1, Message { role: Role::User, content: missing }),
+            }
+        }
+        i += 1;
+    }
+    changed
 }
 
 /// Removes the conversations in `folder` but the `kept` newest (and `current`), each with what was set aside of it.
@@ -239,9 +336,38 @@ mod tests {
         assert_eq!(loaded.todos[0]["status"], "in_progress");
         let Block::ToolResult { id, is_error, .. } = &loaded.messages[2].content[0] else { panic!() };
         assert_eq!((id.as_str(), *is_error), ("t1", true));
-        // Loaded again, nothing more is added: the answer was kept.
+        // The torn line is cut off the file, and the answer kept: loaded again, nothing more is added.
+        assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
         assert_eq!(Conversation::load(path.clone()).unwrap().messages.len(), 3);
+        // What is added after a torn line starts a line of its own.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"todos\":[").unwrap();
+        let mut again = Conversation::load(path.clone()).unwrap();
+        again.push(Message::user("Go on."));
+        assert_eq!(Conversation::load(path.clone()).unwrap().messages.len(), 4);
         assert!(Conversation::load(folder.join("none.jsonl")).is_none());
+        // A tool use left unanswered in the middle of the history is answered right after it; a result that answers
+        // nothing goes.
+        let middle = Conversation::file(&folder, "s2");
+        let mut broken = Conversation::new(middle.clone());
+        broken.push(Message::user("A."));
+        broken.push(asked.clone());
+        broken.push(Message::user("Meanwhile."));
+        broken.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Ok.".into() }] });
+        broken.push(Message {
+            role: Role::User,
+            content: vec![Block::ToolResult { id: "stray".into(), text: "x".into(), is_error: false, images: Vec::new() }],
+        });
+        broken.push(Message::user("B."));
+        let mended = Conversation::load(middle.clone()).unwrap();
+        let Block::ToolResult { id, text, .. } = &mended.messages[2].content[0] else { panic!("{:?}", mended.messages) };
+        assert_eq!((id.as_str(), text.as_str()), ("t1", INTERRUPTED));
+        assert_eq!(mended.messages[2].content[1], Block::Text { text: "Meanwhile.".into() });
+        assert_eq!(mended.messages.len(), 5, "the stray result's message is gone");
+        assert_eq!(Conversation::load(middle).unwrap().messages, mended.messages, "written anew, whole");
+        // The mode it switched to is kept.
+        let mut switched = Conversation::load(path.clone()).unwrap();
+        switched.set_mode("accept-edits");
+        assert_eq!(Conversation::load(path.clone()).unwrap().mode.as_deref(), Some("accept-edits"));
         // A new one with the same id sets the old one aside.
         let fresh = Conversation::new(path.clone());
         assert!(fresh.messages.is_empty() && path.with_extension("jsonl.before").exists());
@@ -255,7 +381,7 @@ mod tests {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
             .count();
-        assert_eq!(left, 2, "two kept besides the current one, which has no file yet");
+        assert_eq!(left, 2, "two kept besides the current one");
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

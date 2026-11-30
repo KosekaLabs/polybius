@@ -196,6 +196,9 @@ pub struct Calls {
     /// The token its harness reaches its model with, through Polybius's own harness (see `harness::native::gate`), and
     /// what it is for (the provider, the address and the model): it lives as long as these tools.
     model: Mutex<Option<(String, crate::gateway::Pass)>>,
+    /// The permission mode its session is in now, as the server knows it (see `approvals::SessionMode`): what the
+    /// relay runs Polybius's own tools in.
+    mode: Mutex<Option<crate::approvals::SessionMode>>,
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -220,6 +223,16 @@ impl Calls {
         let token = pass.token().to_owned();
         *held = Some((what.to_owned(), pass));
         Ok(token)
+    }
+
+    /// Lets the model's token go, for a new one to be made (the gateway refused it).
+    pub fn forget_model_pass(&self) {
+        *held(&self.model) = None;
+    }
+
+    /// The permission mode its session is in now, if the server knows it.
+    pub fn mode(&self) -> Option<String> {
+        held(&self.mode).as_ref().map(crate::approvals::SessionMode::get)
     }
 
     /// What runs its jobs (see `agent_jobs`), once its container is made.
@@ -361,6 +374,18 @@ impl Tools {
         self.asker.clone()
     }
 
+    /// The same tools, following the permission mode `mode` of their session (see `approvals::SessionMode`): what the
+    /// relay runs Polybius's own tools in.
+    pub fn following_mode(self, mode: crate::approvals::SessionMode) -> Self {
+        *held(&self.calls.mode) = Some(mode);
+        self
+    }
+
+    /// The permission mode their session is in now, if they follow one (to keep it through a restart).
+    pub fn mode(&self) -> Option<String> {
+        self.calls.mode()
+    }
+
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
     pub fn remembering(mut self, on: bool) -> Self {
         self.offered = if on { Offered::WithMemory } else { Offered::Workspace };
@@ -458,6 +483,9 @@ pub fn server_with(reads_server: bool, offered: Offered) -> (&'static str, Value
     }
     (SERVER, json!({ "type": "stdio", "command": command, "args": args }))
 }
+
+/// The most of what the relay tells a session of a command that ended, in characters.
+const MAX_TOLD: usize = 8_000;
 
 /// What tells the tools' MCP server to list the tools that read the server.
 const SERVER_FLAG: &str = "--server";
@@ -581,8 +609,48 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     }
     // (And Polybius's own harness, for where its model is reached: see `harness::native`.)
     if request.as_ref().is_some_and(|r| r["gate"] == "model") {
-        let answer = crate::harness::native::gate(state, caller.agent.id, calls).await;
+        let fresh = request.as_ref().is_some_and(|r| r["fresh"] == true);
+        let answer = crate::harness::native::gate(state, caller.agent.id, calls, fresh).await;
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+        return;
+    }
+    // (And the relay, for the session's permission mode as it is now, which it runs Polybius's own tools in.)
+    if request.as_ref().is_some_and(|r| r["gate"] == "mode") {
+        let answer = match calls.mode() {
+            Some(mode) => json!({ "ok": true, "mode": mode }),
+            None => json!({ "ok": false }),
+        };
+        let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+        return;
+    }
+    // (And the relay, for a command of Polybius's own tools that ended in the background, told to the session at once,
+    // and for those still running, which keep the session at work: see `OwnTools`.)
+    if let Some(request) = request.as_ref().filter(|r| r["gate"] == "ended" || r["gate"] == "background") {
+        let told = match caller.place {
+            Some(place) => {
+                let seat = crate::jobs::Seat::new(place, caller.agent.id);
+                if request["gate"] == "ended" {
+                    let text = request["text"].as_str().unwrap_or_default().chars().take(MAX_TOLD).collect::<String>();
+                    crate::work::tell_session(seat, &crate::whereabouts::stamped(&text)).await
+                } else {
+                    let tasks: Vec<crate::harness::BackgroundTask> = request["tasks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(100)
+                        .map(|task| crate::harness::BackgroundTask {
+                            id: task["task_id"].as_str().unwrap_or_default().chars().take(40).collect(),
+                            kind: "local_bash".to_owned(),
+                            description: task["description"].as_str().unwrap_or_default().chars().take(200).collect(),
+                        })
+                        .collect();
+                    crate::resident::relayed(seat, tasks);
+                    true
+                }
+            }
+            None => false,
+        };
+        let _ = writer.write_all(format!("{}\n", json!({ "ok": told })).as_bytes()).await;
         return;
     }
     // (And the hook before each shell command, for the agent's ceiling: see `bash_gate`.)
@@ -2411,7 +2479,8 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
                         let (ok, text) = call_through(&socket, &params);
                         json!({ "content": content(ok, text), "isError": !ok })
                     };
-                    // (A command of its own that ended in the background is told with the next call's answer.)
+                    // (A command of its own that ended in the background, which the server could not tell the session,
+                    // is told with the next call's answer.)
                     if let (Some(told), Some(content)) = (own.news(), result["content"].as_array_mut()) {
                         content.push(json!({ "type": "text", "text": told }));
                     }
@@ -2431,23 +2500,47 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
 }
 
 /// Polybius's own tools, as the relay runs them for a harness that calls them through it (Claude Code): the same code
-/// as Polybius's harness runs (`harness::native::tools::Tools`), on a runtime of the relay's own, in the agent's
-/// permission mode as the relay's flags say (`--mode`, `--asks`), what their commands left running told as they end.
+/// as Polybius's harness runs (`harness::native::tools::Tools`), on a runtime of the relay's own.
+///
+/// - **In the session's mode as it is now:** before each call, the relay asks the server which permission mode the
+///   session is in (`{"gate":"mode"}`, answered from `approvals::SessionMode`: the mode it started in, accept edits once
+///   a person approved its plan), so a plan approved lets its file changes through as Claude Code's own tools do. Should
+///   the server not answer, the mode its flags gave (`--mode`), and with none, plan: never more than it was given. As a
+///   relayed caller (`permissions::Caller::Relayed`), auto lets through only what is proven safe, Claude Code's own
+///   classifier being the judge of everything else.
+/// - **Commands left running:** as one ends, the server is told at once (`{"gate":"ended"}`), which tells the session
+///   (in its turn under way, or in a turn of its own, as Claude Code's own background commands are told), even if the
+///   agent calls nothing more; and the list of those running goes to the server as it changes (`{"gate":"background"}`),
+///   so the session counts as at work in the background, and a rollover or a retirement waits for them. Only when the
+///   server cannot tell the session (a piece of work run once) is the end told with the next call's answer.
 struct OwnTools {
     runtime: tokio::runtime::Runtime,
     tools: tokio::sync::Mutex<crate::harness::native::tools::Tools>,
     told: Arc<Mutex<Vec<String>>>,
+    /// The mode its flags gave, for when the server does not say.
+    flagged: String,
 }
+
+/// The permission mode the relay runs Polybius's own tools in when its flags name none: plan, the strictest.
+const RELAY_MODE: &str = "plan";
 
 impl OwnTools {
     fn new(socket: &str, flags: &[String]) -> OwnTools {
-        use crate::harness::native::tools::{Tools, shell::ShellNews, workspace::Workspace};
+        use crate::harness::native::{
+            permissions::Caller,
+            tools::{Tools, shell::ShellNews, workspace::Workspace},
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("the relay's runtime could not be made: {e}"));
-        let mode = flags.iter().find_map(|f| f.strip_prefix(MODE_FLAG)).unwrap_or(crate::agents::DEFAULT_PERMISSIONS);
+        let flagged = flags
+            .iter()
+            .find_map(|f| f.strip_prefix(MODE_FLAG))
+            .filter(|mode| crate::agents::PERMISSIONS.iter().any(|(id, _)| id == mode))
+            .unwrap_or(RELAY_MODE)
+            .to_owned();
         let asks = flags.iter().any(|f| f == ASKS_FLAG);
         let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
         let session = std::env::var("POLYBIUS_SESSION").unwrap_or_else(|_| "work".to_owned());
@@ -2455,24 +2548,43 @@ impl OwnTools {
         let approvals = asks.then(|| PathBuf::from(crate::approvals::SOCKET_IN_CONTAINER));
         let told = Arc::new(Mutex::new(Vec::new()));
         let tools = runtime.block_on(async {
-            let (tools, mut heard) = Tools::new(&session, Path::new("/tmp"), home, mode, approvals, Some(workspace));
-            let told = told.clone();
+            let (tools, mut heard) =
+                Tools::new(&session, Path::new("/tmp"), home, &flagged, Caller::Relayed, approvals, Some(workspace.clone()));
+            let (told, running) = (told.clone(), tools.shell.running_list());
             tokio::spawn(async move {
                 while let Some(news) = heard.recv().await {
-                    if let ShellNews::Ended(said) = news {
-                        held(&told).push(said);
+                    match news {
+                        ShellNews::Ended(said) => {
+                            let text = format!("<task-notification>\n{said}\n</task-notification>");
+                            let asked = workspace.ask(json!({ "gate": "ended", "text": text }), Some(Duration::from_secs(10)));
+                            if !asked.await.is_ok_and(|answer| answer["ok"] == true) {
+                                held(&told).push(said);
+                            }
+                        }
+                        ShellNews::Changed => {
+                            let tasks: Vec<Value> = held(&running)
+                                .iter()
+                                .map(|r| json!({ "task_id": r.id, "task_type": "local_bash", "description": r.description }))
+                                .collect();
+                            let _ = workspace.ask(json!({ "gate": "background", "tasks": tasks }), Some(Duration::from_secs(10))).await;
+                        }
                     }
                 }
             });
             tools
         });
-        OwnTools { runtime, tools: tokio::sync::Mutex::new(tools), told }
+        OwnTools { runtime, tools: tokio::sync::Mutex::new(tools), told, flagged }
     }
 
-    /// Calls one of them: its answer, as MCP gives it (a picture as a picture), stamped with the server's time as
-    /// Claude Code's hook stamps its own tools' answers.
+    /// Calls one of them, in the session's mode as the server says it now: its answer, as MCP gives it (a picture as a
+    /// picture). (Claude Code's own hook stamps it with the server's time, as it stamps every tool's result: see
+    /// `whereabouts::tool_time`.)
     fn call(&self, name: &str, arguments: &Value) -> Value {
-        let outcome = self.runtime.block_on(async { self.tools.lock().await.run(name, arguments).await });
+        let outcome = self.runtime.block_on(async {
+            let mut tools = self.tools.lock().await;
+            tools.mode = self.mode_now(&tools).await;
+            tools.run(name, arguments).await
+        });
         let mut content: Vec<Value> = outcome
             .images
             .iter()
@@ -2482,7 +2594,19 @@ impl OwnTools {
         json!({ "content": content, "isError": outcome.is_error })
     }
 
-    /// What ended in the background since last told, in words, if anything.
+    /// The session's permission mode now, as the server says it; else the one its flags gave.
+    async fn mode_now(&self, tools: &crate::harness::native::tools::Tools) -> String {
+        let Some(workspace) = &tools.workspace else { return self.flagged.clone() };
+        let answer = workspace.ask(json!({ "gate": "mode" }), Some(Duration::from_secs(5))).await;
+        answer
+            .ok()
+            .filter(|answer| answer["ok"] == true)
+            .and_then(|answer| answer["mode"].as_str().map(str::to_owned))
+            .filter(|mode| crate::agents::PERMISSIONS.iter().any(|(id, _)| id == mode))
+            .unwrap_or_else(|| self.flagged.clone())
+    }
+
+    /// What ended in the background since last told, and that the server could not tell the session, in words.
     fn news(&self) -> Option<String> {
         let ended = std::mem::take(&mut *held(&self.told));
         (!ended.is_empty()).then(|| format!("<task-notification>\n{}\n</task-notification>", ended.join("\n\n")))
@@ -2631,6 +2755,9 @@ pub(crate) mod tests {
         let write = json!({ "file_path": file.to_str().unwrap(), "content": "hello" });
         // (No server on the socket: its own tools need none.)
         let socket = folder.join("none.sock").display().to_string();
+        // (Without a mode given, as strict as plan.)
+        let unflagged = OwnTools::new(&socket, &[]);
+        assert!(unflagged.call("file_write", &write)["content"][0]["text"].as_str().unwrap().contains("plan mode"));
         let planning = OwnTools::new(&socket, &own_tools_flags("plan", false));
         let refused = planning.call("file_write", &write);
         assert_eq!(refused["isError"], true);
@@ -2645,6 +2772,35 @@ pub(crate) mod tests {
         assert_eq!(listed["tools"][0]["name"], "file_read");
         assert_eq!(listed, listing_for(&[]));
         assert_eq!(own_tools_flags("auto", true), ["--mode=auto", "--asks"]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_relay_follows_the_sessions_mode_as_the_server_knows_it() {
+        let (state, data, users) = workspace("relay-mode").await;
+        let mode = crate::approvals::SessionMode::new("accept-edits");
+        let tools = Tools::open(&state, caller(&users, 0)).unwrap().following_mode(mode);
+        let folder = std::env::temp_dir().join(format!("polybius-relay-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.txt");
+        let write = json!({ "file_path": file.to_str().unwrap(), "content": "hello" });
+        let socket = tools.socket().display().to_string();
+        // Started in plan by its flags, but its session's plan was approved: it changes files in its folders now.
+        let relay = std::thread::spawn(move || {
+            let own = OwnTools::new(&socket, &own_tools_flags("plan", false));
+            let written = own.call("file_write", &write);
+            let ran = own.call("shell", &json!({ "command": "cargo build" }));
+            (written, ran)
+        });
+        let (written, ran) = tokio::task::spawn_blocking(move || relay.join().unwrap()).await.unwrap();
+        assert_eq!(written["isError"], false, "{written}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
+        // A command that does more than read is still asked (and nobody can be asked here).
+        assert_eq!(ran["isError"], true, "{ran}");
+        drop(tools);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

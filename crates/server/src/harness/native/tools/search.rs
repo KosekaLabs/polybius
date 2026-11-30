@@ -19,8 +19,11 @@ const MOST_SEEN: usize = 200_000;
 const MOST_FOUND: usize = 200;
 /// The largest file Grep reads.
 const LARGEST: u64 = 10 * 1024 * 1024;
-/// How many lines (or files) Grep gives unless asked for another number.
+/// How many lines (or files) Grep gives unless asked for another number, and the most it gives whatever it is asked;
+/// the most text it gives (about 25 000 tokens).
 const HEAD: usize = 250;
+const MOST_HEAD: usize = 2_000;
+const MOST_TEXT: usize = 100_000;
 
 /// A glob as a regular expression on a path relative to where the search starts: `**/` any folders (none too), `**`
 /// anything, `*` and `?` within a name, `{a,b}` either, `[…]` a class. A pattern without `/` matches a name at any
@@ -180,11 +183,13 @@ pub fn grep(input: &Value, cwd: &Path) -> Outcome {
         None => None,
     };
     let mode = input["output_mode"].as_str().unwrap_or("files_with_matches");
-    let head = input["head_limit"].as_u64().map_or(HEAD, |h| usize::try_from(h).unwrap_or(HEAD)).max(1);
+    let head = input["head_limit"].as_u64().map_or(HEAD, |h| usize::try_from(h).unwrap_or(MOST_HEAD)).clamp(1, MOST_HEAD);
     let around = |key: &str| input[key].as_u64().or_else(|| input["-C"].as_u64()).map_or(0, |n| n.min(20) as usize);
     let (before, after) = (around("-B"), around("-A"));
     let (files, stopped) = walk(&base);
     let mut out: Vec<String> = Vec::new();
+    let mut size = 0usize;
+    let mut too_much = false;
     for (path, relative) in files {
         if only.as_ref().is_some_and(|only| !only.is_match(&relative)) {
             continue;
@@ -224,14 +229,30 @@ pub fn grep(input: &Value, cwd: &Path) -> Outcome {
             }
             _ => out.push(shown),
         }
-        if out.len() > head {
+        size = out.iter().map(String::len).sum();
+        if out.len() > head || size > MOST_TEXT {
+            too_much = size > MOST_TEXT;
             break;
         }
+    }
+    if too_much {
+        // (Cut to the text's bound, at a line's end.)
+        let mut kept = 0;
+        let mut total = 0;
+        for line in &out {
+            if total + line.len() + 1 > MOST_TEXT {
+                break;
+            }
+            total += line.len() + 1;
+            kept += 1;
+        }
+        out.truncate(kept.max(1).min(head));
+        out.push(format!("(Cut at about 25 000 tokens ({size} characters found): narrow the search, with `glob` or `path`.)"));
     }
     if out.is_empty() {
         return Outcome::ok(format!("Nothing under {} matches {pattern}.", base.display()));
     }
-    if out.len() > head {
+    if !too_much && out.len() > head {
         out.truncate(head);
         out.push(format!("(Cut at {head}: narrow the search, or raise `head_limit`.)"));
     }

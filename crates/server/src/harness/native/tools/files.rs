@@ -13,12 +13,18 @@ use serde_json::Value;
 use super::{Outcome, text_arg};
 use crate::harness::native::conversation::Image;
 
-/// The most lines `Read` gives at once, unless asked for fewer; the most characters of a line it shows.
+/// The most lines `file_read` gives at once, unless asked for fewer; the most characters of a line it shows.
 const LINES: usize = 2000;
 const LINE_CHARS: usize = 2000;
-/// The largest file `Read` reads in full (more: by lines, with an offset and a limit), and the largest picture.
+/// The most text `file_read` gives at once (about 25 000 tokens): past it, it stops at a line's end, saying where to
+/// read on.
+pub const MOST_TEXT: usize = 100_000;
+/// The largest file `file_read` reads whole when not asked for a part (more: by parts, with an offset and a limit), the
+/// most of a file it looks through to count its lines, and the largest picture it reads (made to fit after, see
+/// `images`).
 const MAX_TEXT: u64 = 256 * 1024;
-const MAX_IMAGE: u64 = 5 * 1024 * 1024;
+const MOST_COUNTED: u64 = 64 * 1024 * 1024;
+const MAX_IMAGE: u64 = 30 * 1024 * 1024;
 
 /// The files read in the session, with the time each was last changed when it was read.
 #[derive(Default)]
@@ -70,7 +76,8 @@ fn picture_type(path: &Path) -> Option<&'static str> {
 }
 
 /// `file_read`: a file's lines (`offset`, the first, counted from 1; `limit`, how many), numbered as `cat -n` does; a
-/// picture as a picture.
+/// picture as a picture. Only a regular file (not a device, a FIFO or a socket, which could give without end), read
+/// line by line, each line's bytes bounded as they are read, the whole answer bounded too (`MOST_TEXT`).
 pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
     let path = match path_arg(input) {
         Ok(path) => path,
@@ -82,6 +89,12 @@ pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
     };
     if metadata.is_dir() {
         return Outcome::error(format!("{} is a folder: list it with `ls` (shell) or file_glob.", path.display()));
+    }
+    if !metadata.is_file() {
+        return Outcome::error(format!(
+            "{} is not a regular file (a device, a FIFO or a socket): it is not read, as it may never end.",
+            path.display()
+        ));
     }
     if let Some(media_type) = picture_type(&path) {
         if metadata.len() > MAX_IMAGE {
@@ -101,7 +114,7 @@ pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
             Err(e) => Outcome::error(format!("{} cannot be read: {e}.", path.display())),
         };
     }
-    let offset = input["offset"].as_u64().map_or(1, |o| usize::try_from(o).unwrap_or(1)).max(1);
+    let offset = input["offset"].as_u64().map_or(1, |o| usize::try_from(o).unwrap_or(usize::MAX)).max(1);
     let limit = input["limit"].as_u64().map_or(LINES, |l| usize::try_from(l).unwrap_or(LINES)).clamp(1, LINES);
     let ranged = input["offset"].is_u64() || input["limit"].is_u64();
     if metadata.len() > MAX_TEXT && !ranged {
@@ -112,33 +125,102 @@ pub fn read(seen: &mut Seen, input: &Value) -> Outcome {
             metadata.len()
         ));
     }
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) => return Outcome::error(format!("{} cannot be read: {e}.", path.display())),
     };
-    if bytes.iter().take(8000).any(|b| *b == 0) {
-        return Outcome::error(format!("{} is not text (a binary file).", path.display()));
+    let mut reader = std::io::BufReader::new(file);
+    let mut out = String::new();
+    let mut number = 0usize;
+    let mut scanned = 0u64;
+    // Where it stopped: the last line given, and whether the text's bound stopped it.
+    let mut last = 0usize;
+    let mut bounded = false;
+    let mut first = true;
+    loop {
+        let (line, read, ended) = match bounded_line(&mut reader, LINE_CHARS * 4) {
+            Ok(Some(found)) => found,
+            Ok(None) => break,
+            Err(e) => return Outcome::error(format!("{} cannot be read: {e}.", path.display())),
+        };
+        if first {
+            first = false;
+            if line.contains(&0) {
+                return Outcome::error(format!("{} is not text (a binary file).", path.display()));
+            }
+        }
+        number += 1;
+        scanned += read;
+        if number >= offset && number < offset.saturating_add(limit) && !bounded {
+            let text = String::from_utf8_lossy(&line);
+            let text = text.strip_suffix('\r').unwrap_or(&text);
+            let shown: String = text.chars().take(LINE_CHARS).collect();
+            let cut = if shown.len() < text.len() || !ended { "… (line cut)" } else { "" };
+            let row = format!("{number:>6}\t{shown}{cut}\n");
+            if out.len() + row.len() > MOST_TEXT && !out.is_empty() {
+                bounded = true;
+            } else {
+                out.push_str(&row);
+                last = number;
+            }
+        } else if number >= offset.saturating_add(limit) || bounded {
+            // (Only counted, so far as is reasonable.)
+            if scanned > MOST_COUNTED {
+                seen.note(&path);
+                return Outcome::ok(format!(
+                    "{out}\n(Lines {offset} to {last}; the file goes on: read on with `offset` {}.)",
+                    last + 1
+                ));
+            }
+        }
     }
     seen.note(&path);
-    let text = String::from_utf8_lossy(&bytes);
-    if text.is_empty() {
+    let total = number;
+    if total == 0 {
         return Outcome::ok(format!("{} is empty.", path.display()));
-    }
-    let total = text.lines().count();
-    let mut out = String::new();
-    for (n, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
-        let shown: String = line.chars().take(LINE_CHARS).collect();
-        let cut = if shown.len() < line.len() { "… (line cut)" } else { "" };
-        out.push_str(&format!("{:>6}\t{shown}{cut}\n", n + 1));
     }
     if out.is_empty() {
         return Outcome::error(format!("{} has {total} lines: none from line {offset}.", path.display()));
     }
-    let last = (offset - 1 + limit).min(total);
-    if last < total {
+    if bounded {
+        out.push_str(&format!(
+            "\n(Lines {offset} to {last} of {total}: cut there to stay within about 25 000 tokens; read on with `offset` \
+             {}.)",
+            last + 1
+        ));
+    } else if last < total {
         out.push_str(&format!("\n(Lines {offset} to {last} of {total}: read on with `offset` {}.)", last + 1));
     }
     Outcome::ok(out)
+}
+
+/// The next line of `reader` (without its end): at most `most` of its bytes kept, the rest read past; with how many
+/// bytes it took, and whether it was whole. None at the file's end.
+fn bounded_line(reader: &mut impl std::io::BufRead, most: usize) -> std::io::Result<Option<(Vec<u8>, u64, bool)>> {
+    let mut line = Vec::new();
+    let mut read = 0u64;
+    let mut whole = true;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((read > 0).then_some((line, read, whole)));
+        }
+        let (taken, ends) = match buffer.iter().position(|b| *b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (buffer.len(), false),
+        };
+        let content = if ends { &buffer[..taken - 1] } else { &buffer[..taken] };
+        let room = most.saturating_sub(line.len());
+        if content.len() > room {
+            whole = false;
+        }
+        line.extend_from_slice(&content[..content.len().min(room)]);
+        reader.consume(taken);
+        read += taken as u64;
+        if ends {
+            return Ok(Some((line, read, whole)));
+        }
+    }
 }
 
 /// `file_write`: a file written whole (its folders made), over one read before if it exists.
@@ -267,6 +349,22 @@ mod tests {
         std::fs::write(&other, "theirs").unwrap();
         let over = write(&mut Seen::default(), &json!({ "file_path": other.to_str().unwrap(), "content": "mine" }));
         assert!(over.is_error && std::fs::read_to_string(&other).unwrap() == "theirs");
+        // Not a regular file: never read.
+        assert!(read(&mut seen, &json!({ "file_path": "/dev/zero" })).text.contains("not a regular file"));
+        assert!(read(&mut seen, &json!({ "file_path": "/dev/zero", "offset": 1 })).is_error);
+        // A long file read by parts: bounded, saying where to read on; a line too long, cut.
+        let long = folder.join("long.txt");
+        let line = "x".repeat(1500);
+        std::fs::write(&long, format!("{line}\n").repeat(500) + &"y".repeat(50_000)).unwrap();
+        let part = read(&mut seen, &json!({ "file_path": long.to_str().unwrap(), "offset": 1, "limit": 2000 }));
+        assert!(part.text.len() <= MOST_TEXT + 300, "{}", part.text.len());
+        assert!(
+            part.text.contains("cut there to stay within") && part.text.contains("of 501"),
+            "{}",
+            &part.text[part.text.len() - 200..]
+        );
+        let end = read(&mut seen, &json!({ "file_path": long.to_str().unwrap(), "offset": 501 }));
+        assert!(end.text.contains("(line cut)") && end.text.len() < 9000, "{}", end.text.len());
         // A picture as a picture; a binary file is not text.
         std::fs::write(folder.join("p.png"), [0x89, b'P', b'N', b'G']).unwrap();
         let picture = read(&mut seen, &json!({ "file_path": folder.join("p.png").to_str().unwrap() }));
