@@ -427,7 +427,7 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
     let harnesses = Kind::ALL
         .into_iter()
         .filter(|_| works_with_tools)
-        .map(|kind| HarnessChoice { id: kind.id().to_owned(), label: kind.name().to_owned(), ready: true })
+        .map(|kind| HarnessChoice { id: kind.id().to_owned(), label: kind.name().to_owned() })
         .collect();
     // Through Polybius's harness: its own provider, the model chosen of those it lists, the efforts that model offers.
     let api = harness == Kind::Polybius;
