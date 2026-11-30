@@ -112,8 +112,6 @@ pub enum Happening {
     Reached,
     /// The session closed: why, if it was closed (none: it exited on its own).
     Closed { why: Option<Why> },
-    /// It asks to be allowed to do something (its harness's own request): answered with `answer`.
-    Ask(crate::harness::Ask),
     /// It waits between turns on its background work, and its context is about to leave its model's cache: it is to be
     /// pinged (`warm`), unless something else goes in first (see `warm_due`).
     Warm,
@@ -389,8 +387,6 @@ struct Session {
     tools: Mutex<OwnTools>,
     /// Its harness's protocol: what goes in on its input, what its output means.
     protocol: Mutex<Box<dyn Protocol>>,
-    /// Its protocol has events of its own making (a turn begun as a message was written, see `Protocol::noted`).
-    noted: Notify,
     /// Its harness runs under the supervisor that drains it (see `drain`): where a drain's folders go, as its container
     /// shows them and on the server (see `supervised`).
     drains_to: Mutex<Option<(PathBuf, PathBuf)>>,
@@ -726,7 +722,7 @@ pub fn spawn(
     }
     live().insert(seat, session.clone());
     let output = Output::Pipe { child: Box::new(child), lines: BufReader::new(stdout).lines() };
-    tokio::spawn(run(seat, output, session, events, false));
+    tokio::spawn(run(seat, output, session, events));
     Ok(())
 }
 
@@ -757,7 +753,6 @@ fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol
         stderr: Mutex::new(Vec::new()),
         tools: Mutex::new(OwnTools::default()),
         protocol: Mutex::new(protocol),
-        noted: Notify::new(),
         drains_to: Mutex::new(None),
     })
 }
@@ -810,7 +805,7 @@ pub(crate) async fn attach(
         live.insert(seat, session.clone());
     }
     let output = Output::Kept { link, input, ended: false };
-    tokio::spawn(run(seat, output, session, events, adopted));
+    tokio::spawn(run(seat, output, session, events));
     Ok(())
 }
 
@@ -956,10 +951,7 @@ async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
     }
     let written = tokio::time::timeout(limits.write, pipe.send(&line)).await;
     let problem = match written {
-        Ok(Ok(())) => {
-            session.noted.notify_one();
-            return Ok(());
-        }
+        Ok(Ok(())) => return Ok(()),
         Ok(Err(e)) => e.to_string(),
         Err(_) => "it took too long".to_owned(),
     };
@@ -969,27 +961,6 @@ async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
         state.warm = Warm::No;
     }
     Err(Refused::Failed(problem))
-}
-
-/// Writes what a session's protocol has to write on its input of its own (its handshake, answers to its requests), in
-/// time or not at all. Whether it was written.
-async fn put(session: &Session, bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    let limits = session.limits();
-    let Ok(mut stdin) = tokio::time::timeout(limits.write, session.stdin.lock()).await else { return false };
-    let Some(pipe) = stdin.as_mut() else { return false };
-    let written = tokio::time::timeout(limits.write, pipe.send(bytes)).await;
-    matches!(written, Ok(Ok(())))
-}
-
-/// Answers a request of a place's session's harness (`Happening::Ask`, by its id), as Polybius decided it. Whether the
-/// answer was written (the session may have closed meanwhile).
-pub async fn answer(seat: Seat, ask: &str, allowed: bool) -> bool {
-    let Some(session) = find(seat) else { return false };
-    let bytes = session.protocol().answer(ask, allowed);
-    put(&session, &bytes).await
 }
 
 /// Stops a place's session now (its process is killed). Returns whether one was live.
@@ -1066,7 +1037,6 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         | Happening::Nearing { .. }
         | Happening::Reached
         | Happening::Closed { .. }
-        | Happening::Ask(_)
         | Happening::Warm
         | Happening::Other => {}
     }
@@ -1170,11 +1140,9 @@ pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
             HarnessEvent::Window { tokens } => Happening::Window { tokens },
             HarnessEvent::Spent(spent) => Happening::Spent(spent),
             HarnessEvent::Result { text, is_error } => Happening::Result { text: text.trim().to_owned(), is_error },
-            HarnessEvent::Ask(ask) => Happening::Ask(ask),
             HarnessEvent::ToolDone { .. }
             | HarnessEvent::Subagent(_)
             | HarnessEvent::Tasks(_)
-            | HarnessEvent::Thinking
             | HarnessEvent::Other => Happening::Other,
         })
         .collect()
@@ -1185,12 +1153,6 @@ pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
 fn take(session: &Session, seat: Seat, line: &str, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
     session.state().last = Instant::now();
     let said = session.protocol().read(line);
-    take_events(session, seat, said, events);
-}
-
-/// Takes what a session's harness said (read from its output, or of its protocol's own making): its state follows, and
-/// what it means goes to `events`.
-fn take_events(session: &Session, seat: Seat, said: Vec<HarnessEvent>, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
     for event in &said {
         crate::subagents::took(seat, event);
         session.tools().took(event);
@@ -1235,24 +1197,11 @@ fn look(session: &Session, seat: Seat, events: &mpsc::UnboundedSender<(Seat, Hap
     why
 }
 
-/// Reads a session's events until it exits or closes, keeps its state, and closes it when due. (`adopted`: a session
-/// its keeper held through a restart, its harness's handshake done long ago.)
-async fn run(
-    seat: Seat,
-    mut output: Output,
-    session: Arc<Session>,
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
-    adopted: bool,
-) {
+/// Reads a session's events until it exits or closes, keeps its state, and closes it when due.
+async fn run(seat: Seat, mut output: Output, session: Arc<Session>, events: mpsc::UnboundedSender<(Seat, Happening)>) {
     let limits = session.limits();
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // What its harness writes first (a handshake), before anything else. (A message given meanwhile is held by such a
-    // harness until its session is ready.)
-    if !adopted {
-        let opening = session.protocol().opening();
-        put(&session, &opening).await;
-    }
     let (why, stdin) = loop {
         // (What it has written already is read before it looks at whether to close: a background task's end and the
         // turn it begins for it come together, and it is idle only in between.)
@@ -1264,19 +1213,6 @@ async fn run(
                 let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
                 take(&session, seat, &line, &events);
                 output.took(seq).await;
-                // (What comes of it for its input: an answer to its request, its handshake's next step, the messages it
-                // held until its turn ended.)
-                let outgoing = session.protocol().outgoing();
-                put(&session, &outgoing).await;
-                // Its harness has nothing more to do (its handshake failed): it is as if its output had ended.
-                if session.protocol().ended() {
-                    break (None, session.stdin.lock().await.take());
-                }
-                None
-            }
-            () = session.noted.notified() => {
-                let noted = session.protocol().noted();
-                take_events(&session, seat, noted, &events);
                 None
             }
             () = session.check.notified() => look(&session, seat, &events),

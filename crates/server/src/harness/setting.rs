@@ -1,8 +1,9 @@
-//! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through, its model's provider
-//! (none: the harness's own sign-in, the Claude account Claude Code is signed in with), the model, the effort, and what
-//! it may do on its own (its permission mode). Kept for each agent in the workspace's settings (`agent_harness_<id>`,
-//! as JSON); until a head chooses, the defaults. Only Claude Code can be chosen yet; OpenCode is coming (see
-//! `opencode`).
+//! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through (Claude Code, with a
+//! subscription; or Polybius's own, with a model of an API, see `native`), its model's provider (none: the harness's
+//! own sign-in, the Claude account Claude Code is signed in with; through Polybius's harness, the agent's own provider),
+//! the model and what is known of it, the effort, and what it may do on its own (its permission mode). Kept for each
+//! agent in the workspace's settings (`agent_harness_<id>`, as JSON); until a head chooses, the defaults. A setting
+//! kept from before names a harness Polybius no longer has (OpenCode): it reads as the default.
 
 use polybius_protocol::Id;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,28 @@ pub struct Choice {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<String>,
+    /// What is known of the model, through Polybius's harness (as its provider listed it when it was chosen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<ModelFacts>,
+}
+
+/// What is known of a model of an API, as its provider lists it: the API it speaks (`openai`, `anthropic`; none: its
+/// provider's), where (a provider whose models are at several addresses, OpenCode Zen's), its window and the most it
+/// writes at once (in tokens), whether it reads pictures, and the efforts it offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub images: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
 }
 
 impl Choice {
@@ -32,15 +55,20 @@ impl Choice {
         self.harness.as_deref().and_then(Kind::of).unwrap_or(Kind::ClaudeCode)
     }
 
-    /// Itself, each field trimmed and empty ones left out (the default).
+    /// Itself, each field trimmed and empty ones left out (the default). One kept for a harness Polybius no longer has
+    /// (OpenCode) is the default but for its permission mode: its provider, model and effort were that harness's.
     fn tidy(self) -> Self {
         let tidy = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        if tidy(self.harness.clone()).is_some_and(|h| Kind::of(&h).is_none()) {
+            return Choice { permissions: tidy(self.permissions), ..Choice::default() };
+        }
         Choice {
             harness: tidy(self.harness),
             provider: tidy(self.provider),
             model: tidy(self.model),
             effort: tidy(self.effort),
             permissions: tidy(self.permissions),
+            facts: self.facts,
         }
     }
 }
@@ -56,6 +84,24 @@ pub async fn of(db: &crate::db::Db, agent: Option<Id>) -> Choice {
         None => None,
     };
     kept.and_then(|json| serde_json::from_str::<Choice>(&json).ok()).map(Choice::tidy).unwrap_or_default()
+}
+
+/// As the server starts: each agent's setting kept for a harness Polybius no longer has (OpenCode), kept anew as the
+/// default (see `Choice::tidy`), and the provider it named left to the suggestions or to no one.
+pub async fn migrate(db: &crate::db::Db) {
+    let agents = crate::auth::all_users(db).await.unwrap_or_default();
+    for agent in agents.iter().filter(|u| u.is_agent) {
+        let Ok(Some(json)) = crate::db::setting(db, &key(agent.id)).await else { continue };
+        let Ok(kept) = serde_json::from_str::<Choice>(&json) else { continue };
+        let gone = kept.harness.as_deref().map(str::trim).is_some_and(|h| !h.is_empty() && Kind::of(h).is_none());
+        if gone {
+            let was = kept.harness.clone().unwrap_or_default();
+            tracing::info!("{}'s harness ({was}) is no more: it is set to the default", agent.username);
+            if let Err(e) = keep(db, agent.id, kept.tidy()).await {
+                tracing::warn!("{}'s harness could not be set to the default: {e:?}", agent.username);
+            }
+        }
+    }
 }
 
 /// The account of the agent with the handle `username`, if it has joined the workspace.
@@ -125,6 +171,24 @@ mod tests {
         assert!(change(db, "ada", |_| {}).await.is_err());
         let odd = Choice { harness: Some("codex".into()), ..Choice::default() };
         assert_eq!(odd.kind(), Kind::ClaudeCode);
+        // One kept for OpenCode is the default as it is read, and kept so as the server starts, its mode kept.
+        let opencode = r#"{"harness":"opencode","provider":"4","model":"qwen3:8b","permissions":"plan"}"#;
+        crate::db::set_setting(db, &key(claude.id), Some(opencode)).await.unwrap();
+        let read = of(db, Some(claude.id)).await;
+        assert_eq!(read, Choice { permissions: Some("plan".into()), ..Choice::default() });
+        migrate(db).await;
+        assert_eq!(crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap(), r#"{"permissions":"plan"}"#);
+        // Polybius's own, with what is known of its model.
+        let api = Choice {
+            harness: Some("polybius".into()),
+            provider: Some("9".into()),
+            model: Some("kimi-k3.1-pro".into()),
+            facts: Some(ModelFacts { api: Some("openai".into()), window: Some(1_048_576), ..ModelFacts::default() }),
+            ..Choice::default()
+        };
+        keep(db, claude.id, api.clone()).await.unwrap();
+        assert_eq!(of(db, Some(claude.id)).await, api);
+        assert_eq!(api.kind(), Kind::Polybius);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

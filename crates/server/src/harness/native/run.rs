@@ -1,0 +1,448 @@
+//! `polybius agent run CONFIG`: Polybius's own harness, as it runs in the agent's container in place of Claude Code.
+//! It speaks Claude Code's stream-json on its input and output (see `harness::claude_code`), so everything Polybius
+//! does with a session (resident sessions and their turns, Stop, safe points, the context and its rollover, the usage,
+//! the steps people see) works the same:
+//!
+//! - **Its input:** a resident session's messages, one JSON line each (`{"type":"user","message":{…}}`), taken as they
+//!   come (into the turn under way, at its next step, or into a turn of their own); a piece of work run once is given
+//!   what it is asked whole, and its input closes.
+//! - **Its output:** `system`/`init` as each turn begins; each message taken echoed (`isReplay`); each answer of the
+//!   model as an `assistant` message (its text, its tool uses, its usage); each tool's result as a `user` message; the
+//!   commands left running in the background as `background_tasks_changed`; and a `result` as each turn ends (its last
+//!   text, or what went wrong, with the turn's usage and the model's window).
+//! - **Its loop:** the model is asked (`model`), its tool uses run one after the other (`tools`), their results given
+//!   back, until it answers without one. A command that ends in the background is told to it: in the turn under way,
+//!   else in a turn of its own (as Claude Code does).
+//! - **Its conversation** is kept in the place's folder as it goes (`conversation`), and a resumed session loads it.
+//! - **Its model** is reached through Polybius's gateway: before each request, the server says where and with which
+//!   token over the workspace tools' socket (`harness::native::gate`), so the session survives a restart of the server,
+//!   and follows a model changed in its setup.
+
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    sync::mpsc,
+};
+
+use super::{
+    Config,
+    conversation::{Block, Conversation, Message, Role},
+    model::{self, Endpoint, Failure, Usage},
+    prompt,
+    tools::{self, Outcome, Tools, shell::ShellNews},
+};
+
+/// How many conversations of a place are kept besides the one under way.
+const KEPT: usize = 5;
+
+/// What comes to the loop: a message sent in, news of the shell, or the input's end.
+#[derive(Debug)]
+enum Incoming {
+    Message(String),
+    Shell(ShellNews),
+    Closed,
+}
+
+/// Where the events go: the process's output, a line each.
+#[derive(Clone)]
+pub struct Out(Arc<Mutex<Box<dyn Write + Send>>>);
+
+impl Out {
+    pub fn new(writer: Box<dyn Write + Send>) -> Out {
+        Out(Arc::new(Mutex::new(writer)))
+    }
+
+    fn emit(&self, event: &Value) {
+        let mut out = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writeln!(out, "{event}").and_then(|()| out.flush());
+    }
+}
+
+/// `polybius agent run CONFIG`, in the agent's container: the harness, reading its input and writing its output.
+pub fn main(config: Option<&String>) -> mabe::Result<()> {
+    let Some(path) = config else { mabe::bail!("Usage: polybius agent run CONFIG") };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => mabe::bail!("{path} could not be read: {e}"),
+    };
+    let config: Config = match serde_json::from_str(&text) {
+        Ok(config) => config,
+        Err(e) => mabe::bail!("{path} is not a configuration: {e}"),
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    runtime.block_on(run(config, tokio::io::stdin(), Out::new(Box::new(std::io::stdout()))));
+    Ok(())
+}
+
+/// The harness for `config`, its input `input` and its output `out`, until its input ends (a resident session) or its
+/// one turn does.
+pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static, out: Out) {
+    let path = Conversation::file(&config.conversations, &config.session);
+    let conversation = if config.resuming {
+        match Conversation::load(path.clone()) {
+            Some(conversation) => conversation,
+            None => {
+                // (As Claude Code says it: Polybius starts the session anew.)
+                let why = format!("No conversation found with session ID: {}", config.session);
+                out.emit(&json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [why], "session_id": config.session }));
+                return;
+            }
+        }
+    } else {
+        Conversation::new(path.clone())
+    };
+    super::conversation::prune(&config.conversations, &path, KEPT);
+    let (send, inbox) = mpsc::unbounded_channel();
+    let (news, mut heard) = mpsc::unbounded_channel();
+    {
+        let send = send.clone();
+        tokio::spawn(async move {
+            while let Some(news) = heard.recv().await {
+                if send.send(Incoming::Shell(news)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    tokio::spawn(read_input(input, config.resident, send));
+    let told = std::fs::read_to_string(&config.system).unwrap_or_default();
+    let system = prompt::system(&config.permissions, &told, config.memory.as_deref(), &config.instructions);
+    let tmp = config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
+    let tools = Tools {
+        seen: tools::files::Seen::default(),
+        shell: tools::shell::Shell::new(&config.session, &tmp, crate::work::view::WORKSPACE.into(), news),
+        workspace: config.workspace.clone().map(|w| tools::workspace::Workspace { socket: w.socket, flags: w.flags }),
+        approvals: config.approvals.clone(),
+        mode: config.permissions.clone(),
+        home: config.home.clone(),
+        client: model::client(),
+    };
+    let mut agent =
+        Agent { config, conversation, tools, system, out, inbox, closed: false, client: model::client(), model: String::new() };
+    agent.serve().await;
+}
+
+/// Reads the input: a resident session's messages line by line, or a piece of work's whole.
+async fn read_input(input: impl AsyncRead + Unpin, resident: bool, send: mpsc::UnboundedSender<Incoming>) {
+    if !resident {
+        let mut text = String::new();
+        let _ = BufReader::new(input).read_to_string(&mut text).await;
+        let _ = send.send(Incoming::Message(text));
+        let _ = send.send(Incoming::Closed);
+        return;
+    }
+    let mut lines = BufReader::new(input).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        if message["type"] != "user" {
+            continue;
+        }
+        let content = &message["message"]["content"];
+        let text = match content {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n\n"),
+            _ => continue,
+        };
+        if send.send(Incoming::Message(text)).is_err() {
+            return;
+        }
+    }
+    let _ = send.send(Incoming::Closed);
+}
+
+/// The harness at work on a session.
+struct Agent {
+    config: Config,
+    conversation: Conversation,
+    tools: Tools,
+    system: String,
+    out: Out,
+    inbox: mpsc::UnboundedReceiver<Incoming>,
+    closed: bool,
+    client: reqwest::Client,
+    /// The model the last request went to.
+    model: String,
+}
+
+impl Agent {
+    /// Its loop: a turn for each message (or each command that ended) that comes while it is idle, until its input
+    /// ends.
+    async fn serve(&mut self) {
+        while !self.closed {
+            let Some(incoming) = self.inbox.recv().await else { break };
+            match incoming {
+                Incoming::Closed => break,
+                Incoming::Shell(ShellNews::Changed) => self.tasks(),
+                first => {
+                    self.turn(first).await;
+                    if !self.config.resident {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes in what came: a message (echoed, as Claude Code does), a command's end (told to the model), the list of
+    /// commands in the background (told to Polybius), the input's end.
+    fn take(&mut self, incoming: Incoming) {
+        match incoming {
+            Incoming::Message(text) => {
+                self.out.emit(&json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": text },
+                    "parent_tool_use_id": null,
+                    "session_id": self.config.session,
+                    "isReplay": true,
+                }));
+                self.conversation.push(Message::user(text));
+            }
+            Incoming::Shell(ShellNews::Ended(said)) => {
+                let text = crate::whereabouts::stamped(&format!("<task-notification>\n{said}\n</task-notification>"));
+                self.out.emit(&json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": text },
+                    "parent_tool_use_id": null,
+                    "session_id": self.config.session,
+                    "isReplay": true,
+                    "origin": { "kind": "task-notification" },
+                }));
+                self.conversation.push(Message::user(text));
+            }
+            Incoming::Shell(ShellNews::Changed) => self.tasks(),
+            Incoming::Closed => self.closed = true,
+        }
+    }
+
+    /// Takes in all that came meanwhile.
+    fn take_waiting(&mut self) {
+        while let Ok(incoming) = self.inbox.try_recv() {
+            self.take(incoming);
+        }
+    }
+
+    /// Tells Polybius which commands run in the background.
+    fn tasks(&self) {
+        let tasks: Vec<Value> = self
+            .tools
+            .shell
+            .running()
+            .into_iter()
+            .map(|r| json!({ "task_id": r.id, "task_type": "local_bash", "description": r.description }))
+            .collect();
+        self.out.emit(&json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks, "session_id": self.config.session }));
+    }
+
+    /// One turn, from what began it until the model answers without a tool use (or fails).
+    async fn turn(&mut self, first: Incoming) {
+        let started = Instant::now();
+        let names: Vec<String> = self.tools.specs().into_iter().map(|t| t.name).collect();
+        self.out.emit(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": self.config.session,
+            "cwd": crate::work::view::WORKSPACE,
+            "tools": names,
+            "permissionMode": self.tools.mode,
+        }));
+        self.take(first);
+        let mut used = Usage::default();
+        let mut last = Usage::default();
+        let mut window = None;
+        let mut steps = 0u32;
+        loop {
+            self.take_waiting();
+            let specs = self.tools.specs();
+            let (answer, endpoint) = match self.ask(&specs).await {
+                Ok(asked) => asked,
+                Err(why) => {
+                    self.result(&why, true, &used, &last, window, steps, started);
+                    return;
+                }
+            };
+            steps += 1;
+            window = endpoint.window.or(window);
+            used.add(&answer.usage);
+            last = answer.usage;
+            self.model.clone_from(&endpoint.model);
+            self.conversation.push(answer.message.clone());
+            self.assistant(&answer);
+            let uses: Vec<(String, String, Value)> = answer
+                .message
+                .tool_uses()
+                .into_iter()
+                .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
+                .collect();
+            if uses.is_empty() {
+                let mut text = answer.message.text();
+                if answer.truncated {
+                    text.push_str("\n\n(The answer was cut short: it reached the most the model may write at once.)");
+                }
+                self.result(&text, false, &used, &last, window, steps, started);
+                return;
+            }
+            let mut results = Vec::new();
+            for (id, name, input) in uses {
+                let outcome = if name == "TodoWrite" {
+                    let (outcome, todos) = tools::todo(&input);
+                    if let Some(todos) = todos {
+                        self.conversation.set_todos(todos);
+                    }
+                    outcome
+                } else {
+                    self.tools.run(&name, &input).await
+                };
+                let outcome = self.stamped(outcome);
+                self.out.emit(&json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": outcome.text,
+                        "is_error": outcome.is_error,
+                    }] },
+                    "parent_tool_use_id": null,
+                    "session_id": self.config.session,
+                }));
+                results.push(Block::ToolResult { id, text: outcome.text, is_error: outcome.is_error, images: outcome.images });
+            }
+            self.conversation.push(Message { role: Role::User, content: results });
+        }
+    }
+
+    /// A tool's result, stamped with the server's time (and the commands of the session gone quiet in the
+    /// background), as Claude Code's hook stamps its own (see `whereabouts::tool_time`).
+    fn stamped(&self, mut outcome: Outcome) -> Outcome {
+        let quiet = crate::bash_gate::quiet_note(&json!({ "session_id": self.config.session }))
+            .map(|note| format!("\n\n{note}"))
+            .unwrap_or_default();
+        outcome.text =
+            format!("{}\n\n[{}, the server's time]{quiet}", outcome.text.trim_end(), crate::whereabouts::server_now());
+        outcome
+    }
+
+    /// Asks the model, with the conversation as it is: tried again while it fails for a reason that passes.
+    async fn ask(&mut self, specs: &[model::ToolSpec]) -> Result<(model::Answer, Endpoint), String> {
+        let mut token_asked = false;
+        let mut last = String::new();
+        for attempt in 1..=model::ATTEMPTS {
+            let endpoint = match self.endpoint().await {
+                Ok(endpoint) => endpoint,
+                Err(why) => return Err(why),
+            };
+            match model::ask(&self.client, &endpoint, &self.system, specs, &self.conversation.messages).await {
+                Ok(answer) => return Ok((answer, endpoint)),
+                Err(Failure::Final(why)) => return Err(why),
+                Err(Failure::Token(why)) if token_asked => return Err(why),
+                Err(Failure::Token(_)) => token_asked = true,
+                Err(Failure::Passing { why, after }) => {
+                    last = why;
+                    if attempt < model::ATTEMPTS {
+                        tokio::time::sleep(model::backoff(attempt, after)).await;
+                    }
+                }
+            }
+        }
+        Err(format!("{last} (tried {} times)", model::ATTEMPTS))
+    }
+
+    /// Where the model is reached now: the configuration's (in the tests), else as the server says.
+    async fn endpoint(&self) -> Result<Endpoint, String> {
+        if let Some(fixed) = &self.config.endpoint {
+            return Ok(fixed.clone());
+        }
+        let Some(workspace) = &self.tools.workspace else {
+            return Err("Polybius's harness has no way to its model here (no workspace socket).".into());
+        };
+        let answer = workspace.ask(json!({ "gate": "model" }), Some(std::time::Duration::from_secs(30))).await?;
+        if answer["ok"] != true {
+            return Err(answer["text"].as_str().unwrap_or("Polybius gave no model to work with.").to_owned());
+        }
+        serde_json::from_value(answer["endpoint"].clone())
+            .map_err(|e| format!("Polybius's answer about the model was unclear ({e})."))
+    }
+
+    /// Tells Polybius the model's answer, as Claude Code's `assistant` message.
+    fn assistant(&self, answer: &model::Answer) {
+        let content: Vec<Value> = answer
+            .message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text } => Some(json!({ "type": "text", "text": text })),
+                Block::Thinking { text, .. } => Some(json!({ "type": "thinking", "thinking": text })),
+                Block::ToolUse { id, name, input } => {
+                    Some(json!({ "type": "tool_use", "id": id, "name": name, "input": input }))
+                }
+                _ => None,
+            })
+            .collect();
+        let usage = &answer.usage;
+        self.out.emit(&json!({
+            "type": "assistant",
+            "message": {
+                "id": answer.id,
+                "role": "assistant",
+                "model": self.model,
+                "content": content,
+                "usage": {
+                    "input_tokens": usage.input,
+                    "cache_read_input_tokens": usage.cache_read,
+                    "cache_creation_input_tokens": usage.cache_write,
+                    "output_tokens": usage.output,
+                },
+            },
+            "parent_tool_use_id": null,
+            "session_id": self.config.session,
+        }));
+    }
+
+    /// Tells Polybius the turn ended, as Claude Code's `result`: its last text or what went wrong, what the turn took,
+    /// and the model's window (from its last request's context).
+    #[allow(clippy::too_many_arguments)]
+    fn result(
+        &self,
+        text: &str,
+        is_error: bool,
+        used: &Usage,
+        last: &Usage,
+        window: Option<u64>,
+        steps: u32,
+        started: Instant,
+    ) {
+        let mut event = json!({
+            "type": "result",
+            "subtype": if is_error { "error_during_execution" } else { "success" },
+            "is_error": is_error,
+            "result": text,
+            "session_id": self.config.session,
+            "num_turns": steps,
+            "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "usage": {
+                "input_tokens": used.input,
+                "cache_read_input_tokens": used.cache_read,
+                "cache_creation_input_tokens": used.cache_write,
+                "output_tokens": used.output,
+            },
+        });
+        if let Some(window) = window
+            && !self.model.is_empty()
+        {
+            event["modelUsage"] = json!({ self.model.clone(): {
+                "inputTokens": last.input,
+                "outputTokens": last.output,
+                "cacheReadInputTokens": last.cache_read,
+                "cacheCreationInputTokens": last.cache_write,
+                "contextWindow": window,
+            } });
+        }
+        self.out.emit(&event);
+    }
+}

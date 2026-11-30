@@ -3042,8 +3042,8 @@ pub struct ProviderKind {
     pub needs_key: bool,
 }
 
-/// A model provider, which agents working through OpenCode reach through Polybius's gateway: its kind, name and address,
-/// a hint of its API key (its last four characters; the key itself is never sent back), whether every workspace of the
+/// A model provider, which agents working through an API reach through Polybius's gateway: its kind, name and address, a
+/// hint of its API key (its last four characters; the key itself is never sent back), whether every workspace of the
 /// installation shares it (an admin's) or it is this workspace's own (a head's), and the handles of the agents set to
 /// it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3251,12 +3251,16 @@ pub struct AgentSetup {
     pub harness: String,
     #[serde(default)]
     pub harnesses: Vec<HarnessChoice>,
-    /// Its model's provider (a provider's id, as text), when it works through OpenCode, and the providers it may be set
-    /// to.
+    /// Through Polybius's own harness, its own provider: its kind (one of `provider_kinds`), its address (shown for a
+    /// kind that has none of its own), and a hint of its key (its last four characters; the key is never sent back).
     #[serde(default)]
-    pub provider: Option<String>,
+    pub provider_kind: Option<String>,
     #[serde(default)]
-    pub providers: Vec<Choice>,
+    pub provider_kinds: Vec<ProviderKind>,
+    #[serde(default)]
+    pub provider_url: Option<String>,
+    #[serde(default)]
+    pub key_hint: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub models: Vec<Choice>,
@@ -3529,8 +3533,14 @@ pub struct StoppedWork {
 pub struct EditAgent {
     #[serde(default)]
     pub harness: Option<String>,
+    /// Through Polybius's own harness: its provider's kind, its address (empty: the kind's own), and its API key (empty:
+    /// none any more), each only if given.
     #[serde(default)]
-    pub provider: Option<String>,
+    pub provider_kind: Option<String>,
+    #[serde(default)]
+    pub provider_url: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

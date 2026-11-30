@@ -1,15 +1,16 @@
-//! The model providers: where the agents working through OpenCode (see `harness::opencode`) get their models, through
-//! an API (Anthropic, OpenAI, OpenRouter, or any server compatible with OpenAI's) or on the server itself (Ollama, a
-//! llama.cpp server). A head adds the workspace's own in Settings, Providers; an admin adds those every workspace of the
-//! installation shares (`shared`). They are the installation's (`providers` in `accounts.db`: a shared one has no
-//! workspace), as their keys' seal is. Each has a kind, a name, an address (the kind's own unless another is given, always
-//! with its API's version: `https://api.openai.com/v1`) and an API key, sealed at rest (see `secrets`, for the purpose
-//! `provider:<id>`) and never sent back: a browser sees only its last four characters (`key_hint`).
+//! The model providers: where the agents working through Polybius's own harness (see `harness::native`) get their
+//! models, through an API (OpenCode Zen, Anthropic, OpenAI, OpenRouter, or any server compatible with OpenAI's) or on
+//! the server itself (Ollama, a llama.cpp server). Each agent has its own, made in its setup (`set_own`, see `agents`);
+//! the installation keeps them all (`providers` in `accounts.db`, each with its workspace), as their keys' seal is. Each
+//! has a kind, a name, an address (the kind's own unless another is given, always with its API's version:
+//! `https://api.openai.com/v1`) and an API key, sealed at rest (see `secrets`, for the purpose `provider:<id>`) and never
+//! sent back: a browser sees only its last four characters (`key_hint`). (The workspace's providers of before, and
+//! those an admin shared, are still read for the suggestions of the message box.)
 //!
 //! No key enters an agent's container: its harness reaches the provider through Polybius's gateway (see `gateway`),
-//! which adds the key, and counts what each agent used (`provider_usage` in `accounts.db`, by day). A provider set for
-//! an agent (of any workspace, for a shared one) cannot be removed until the agent is set to another. The models a provider lists are asked of its API (`GET <url>/models`),
-//! with its key, from the server.
+//! which adds the key, and counts what each agent used (`provider_usage` in `accounts.db`, by day). The models a
+//! provider lists are asked of its API (`GET <url>/models`), with its key, from the server, with what each says of
+//! itself (`catalog`: OpenCode Zen's say which API each speaks, and where).
 
 use std::time::Duration;
 
@@ -46,8 +47,15 @@ pub struct Kind {
     pub style: Style,
 }
 
-/// The kinds of providers Polybius knows.
-pub const KINDS: [Kind; 6] = [
+/// The kinds of providers Polybius knows, OpenCode Zen first (the agents' first provider through an API).
+pub const KINDS: [Kind; 7] = [
+    Kind {
+        id: ZEN,
+        label: "OpenCode Zen",
+        url: Some("https://opencode.ai/zen/v1"),
+        needs_key: true,
+        style: Style::OpenAi,
+    },
     Kind {
         id: "anthropic",
         label: "Anthropic",
@@ -74,6 +82,9 @@ pub const KINDS: [Kind; 6] = [
     },
 ];
 
+/// OpenCode Zen's kind: a catalog of models from many makers, each at the address of the API it speaks (see `catalog`).
+pub const ZEN: &str = "opencode-zen";
+
 /// The kind kept as `id`.
 pub fn kind(id: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.id == id)
@@ -97,7 +108,7 @@ pub struct Stored {
 impl Stored {
     /// Its kind (one Polybius no longer knows reads as OpenAI-compatible).
     pub fn kind(&self) -> &'static Kind {
-        kind(&self.kind).unwrap_or(&KINDS[3])
+        kind(&self.kind).unwrap_or_else(|| kind("openai-compatible").unwrap_or(&KINDS[0]))
     }
 
     /// Its key, opened (none if it has none).
@@ -415,8 +426,28 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// The models a provider's API lists (`GET <url>/models`: `{"data": [{"id": …}]}` for both APIs), sorted.
 pub async fn listed(style: Style, url: &str, key: Option<&str>) -> Result<Vec<Choice>, String> {
+    let models = catalog("", style, url, key).await?;
+    Ok(models.into_iter().map(|m| Choice { id: m.id, label: m.label }).collect())
+}
+
+/// A model a provider lists, with what it says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub label: String,
+    pub facts: crate::harness::setting::ModelFacts,
+}
+
+/// The models a provider of the kind `kind` lists at `url` (its `GET <url>/models`, with its key), sorted, each with
+/// what its answer says of it: OpenCode Zen's the API each speaks and where (only those Polybius's harness speaks:
+/// OpenAI's chat completions, Anthropic's messages), their window, the most they write, whether they read pictures and
+/// their efforts; Anthropic's their window and the most they write; OpenRouter's their window and whether they read
+/// pictures.
+pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> Result<Vec<Listed>, String> {
     let client = reqwest::Client::builder().timeout(LISTING).build().map_err(|e| e.to_string())?;
-    let mut request = client.get(format!("{url}/models"));
+    // (Anthropic's list comes by pages, of 20 unless asked for more.)
+    let all = if style == Style::Anthropic { "?limit=1000" } else { "" };
+    let mut request = client.get(format!("{url}/models{all}"));
     if let Some(key) = key {
         for (name, value) in authorization(style, key) {
             request = request.header(name, value);
@@ -431,20 +462,131 @@ pub async fn listed(style: Style, url: &str, key: Option<&str>) -> Result<Vec<Ch
         return Err(format!("it answered {status}"));
     }
     let body: Value = answer.json().await.map_err(|_| "its answer was not a list of models".to_owned())?;
-    let mut models: Vec<Choice> = body["data"]
+    let mut models: Vec<Listed> = body["data"]
         .as_array()
         .or_else(|| body["models"].as_array())
         .into_iter()
         .flatten()
-        .filter_map(|m| {
-            let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim().to_owned();
-            let label = m["display_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or(&id).trim().to_owned();
-            (!id.is_empty()).then_some(Choice { id, label })
-        })
+        .filter_map(|m| listed_model(kind, style, m))
         .collect();
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
     Ok(models)
+}
+
+/// One model of a provider's list, with what it says of it (none for one Polybius's harness cannot speak with).
+fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
+    let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let label = m["display_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or(&id).trim().to_owned();
+    let count = |v: &Value| v.as_u64().filter(|n| *n > 0);
+    let words = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
+    let mut facts = crate::harness::setting::ModelFacts::default();
+    match (kind, style) {
+        (ZEN, _) => {
+            // (Its own API, where it is: the one it recommends if Polybius speaks it, else either it speaks.)
+            let apis = &m["api"];
+            let spoken = |api: &str| match api {
+                "chat-completions" => Some("openai"),
+                "messages" => Some("anthropic"),
+                _ => None,
+            };
+            let recommended = m["recommended_api"].as_str().filter(|a| spoken(a).is_some() && apis[*a].is_object());
+            let api = recommended.or_else(|| ["chat-completions", "messages"].into_iter().find(|a| apis[*a].is_object()))?;
+            facts.api = spoken(api).map(str::to_owned);
+            facts.endpoint = apis[api]["base_url"].as_str().map(|u| u.trim_end_matches('/').to_owned());
+            facts.window = count(&m["limit"]["context"]);
+            facts.output = count(&m["limit"]["output"]);
+            facts.images = words(&m["modalities"]["input"]).iter().any(|i| i.starts_with("image"));
+            facts.efforts = words(&m["capabilities"]["reasoning"]["effort"]);
+        }
+        (_, Style::Anthropic) => {
+            facts.window = count(&m["max_input_tokens"]);
+            facts.output = count(&m["max_tokens"]);
+            facts.images = true;
+            facts.efforts = crate::agents::EFFORTS.iter().map(|(e, _)| (*e).to_owned()).collect();
+        }
+        _ => {
+            facts.window = count(&m["context_length"]).or_else(|| count(&m["context_window"]));
+            facts.images = words(&m["architecture"]["input_modalities"]).iter().any(|i| i == "image");
+        }
+    }
+    Some(Listed { id, label, facts })
+}
+
+/// The agent's own provider, as its setup names it (`choice`): one of its workspace's, never a shared one.
+pub async fn own(state: &AppState, choice: &crate::harness::setting::Choice) -> Option<Stored> {
+    named(state, choice.provider.as_deref()).await.filter(|p| !p.shared)
+}
+
+/// Sets the agent `agent`'s own provider up, as a head `me` gives it in the agent's setup (`own`: the one it has, if
+/// any): its kind, its address (empty: the kind's own, or none yet for a kind without one) and its key (empty: none),
+/// each only if given. A new kind takes the kind's address and needs its key given anew. Answers the provider's id.
+pub async fn set_own(
+    state: &AppState,
+    me: &User,
+    agent: &User,
+    own: Option<Stored>,
+    kind_id: Option<&str>,
+    url: Option<&str>,
+    key: Option<&str>,
+) -> ApiResult<Id> {
+    let current = own.as_ref().map(|p| p.kind.clone());
+    let kind_id = kind_id.map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).or(current.clone());
+    let Some(kind) = kind_id.as_deref().and_then(kind) else {
+        return Err(ApiError::BadRequest("Choose the provider's kind.".into()));
+    };
+    let changed_kind = current.as_deref() != Some(kind.id);
+    let url = match (url.map(str::trim), &own) {
+        (Some(""), _) | (None, None) => None,
+        (Some(url), _) => Some(address(url)?),
+        (None, Some(own)) if !changed_kind => Some(own.url.clone()),
+        (None, Some(_)) => None,
+    };
+    // (A kind without an address of its own waits for it: its agent cannot work until it is given.)
+    let url = url.or_else(|| kind.url.map(str::to_owned)).unwrap_or_default();
+    let key = self::key(key)?;
+    let name = format!("{} (@{})", kind.label, agent.username).chars().take(64).collect::<String>();
+    let at = now();
+    let id = match &own {
+        Some(own) => {
+            let conn = state.accounts.conn().await;
+            conn.execute(
+                "UPDATE providers SET name = ?1, kind = ?2, url = ?3, updated_at = ?4 WHERE id = ?5",
+                (name.as_str(), kind.id, url.as_str(), at, own.id),
+            )
+            .await?;
+            own.id
+        }
+        None => {
+            let conn = state.accounts.conn().await;
+            let mut rows = conn
+                .query(
+                    "INSERT INTO providers (workspace_id, name, kind, url, created_by, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING id",
+                    (state.workspace.id, name.as_str(), kind.id, url.as_str(), me.id, at),
+                )
+                .await?;
+            rows.next().await?.ok_or(ApiError::Internal)?.get(0)?
+        }
+    };
+    if key.is_some() || changed_kind {
+        set_key(state, id, key.as_deref()).await?;
+    }
+    Ok(id)
+}
+
+/// Removes the agent's own provider (its agent removed, or set to another harness for good).
+pub async fn remove_own(state: &AppState, own: &Stored) {
+    if own.shared {
+        return;
+    }
+    let conn = state.accounts.conn().await;
+    if let Err(e) = conn.execute("DELETE FROM providers WHERE id = ?1 AND workspace_id = ?2", (own.id, state.workspace.id)).await {
+        tracing::warn!("Provider {} could not be removed: {e}", own.id);
+    }
 }
 
 /// An error of reqwest's, without its URL (which says nothing a person needs here).

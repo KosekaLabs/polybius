@@ -152,7 +152,7 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     ",
-    // 2: the model providers the agents working through OpenCode reach through the gateway (see `providers`): a
+    // 2: the model providers the agents working through an API reach through the gateway (see `providers`): a
     // workspace's own, or shared by every workspace (no workspace), with its kind, name and address, its API key sealed
     // (`secrets`) and its last four characters; and what each agent asked of each provider, by day (requests, tokens in
     // and out).

@@ -1,11 +1,12 @@
 //! The key gateway: how an agent's harness reaches a model provider without its key ever entering the agent's
 //! container. The server listens on the loopback (`127.0.0.1`, the port `POLYBIUS_GATEWAY_PORT` names, else one the
-//! system gives), which the containers reach because they share the server's network (`work::contained`). OpenCode's
-//! provider points at it (`http://127.0.0.1:<port>/v1`, see `harness::opencode`) with a token in place of a key.
+//! system gives), which the containers reach because they share the server's network (`work::contained`). Polybius's
+//! own harness asks its model there (`http://127.0.0.1:<port>/v1`, see `harness::native`) with a token in place of a
+//! key.
 //!
 //! - **A token per session:** each session of a harness gets a random token (`issue`), valid only while its `Pass`
-//!   lives (the session's protocol holds it: it goes when the session ends), only for that agent and that provider, and
-//!   only for the agent's models (a request naming another `model` is refused). The agent can read its token; it is
+//!   lives (the session's workspace tools hold it: it goes when the session ends), only for that agent and that
+//!   provider (at the address of the model's API), and only for the agent's models (a request naming another `model` is refused). The agent can read its token; it is
 //!   worth nothing once the session ends, and never was a key.
 //! - **The key added:** a request with a token the gateway knows (as `Authorization: Bearer`, or Anthropic's
 //!   `x-api-key`) goes to the provider's address, the token replaced by the provider's key in its API's way (see
@@ -34,10 +35,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use polybius_protocol::Id;
 use serde_json::{Value, json};
 
-use crate::{
-    db::Db,
-    providers::{Stored, Style},
-};
+use crate::{db::Db, providers::Style};
 
 /// The most a request's body may hold.
 const MAX_BODY: usize = 32 * 1024 * 1024;
@@ -96,17 +94,25 @@ impl Drop for Pass {
     }
 }
 
-/// A token for a session of the agent `agent`, for `provider` (its key opened: `key`) and its `models` alone; what it
-/// uses is counted in `accounts`.
-pub fn issue(accounts: &Db, agent: Id, provider: &Stored, key: Option<String>, models: Vec<String>) -> Result<Pass, String> {
+/// A token for a session of the agent `agent`, for the provider `provider` (its API's `style`, at `url`, its key opened:
+/// `key`) and its `models` alone; what it uses is counted in `accounts`.
+pub fn issue(
+    accounts: &Db,
+    agent: Id,
+    provider: Id,
+    style: Style,
+    url: &str,
+    key: Option<String>,
+    models: Vec<String>,
+) -> Result<Pass, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| "no randomness from the system".to_owned())?;
     let token = format!("polybius-{}", URL_SAFE_NO_PAD.encode(bytes));
     let grant = Grant {
         agent,
-        provider: provider.id,
-        style: provider.kind().style,
-        url: provider.url.clone(),
+        provider,
+        style,
+        url: url.trim_end_matches('/').to_owned(),
         key,
         models,
         accounts: accounts.clone(),
@@ -341,6 +347,23 @@ pub(crate) mod tests {
         (format!("http://{at}/v1"), seen)
     }
 
+    /// The gateway, for every test: on a runtime of its own, which outlives each test's (the gateway is the process's,
+    /// started once).
+    pub(crate) fn started() -> SocketAddr {
+        static AT: OnceLock<SocketAddr> = OnceLock::new();
+        *AT.get_or_init(|| {
+            let (sent, at) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async move {
+                    sent.send(start().await.unwrap()).unwrap();
+                    std::future::pending::<()>().await
+                });
+            });
+            at.recv().unwrap()
+        })
+    }
+
     #[test]
     fn the_gateways_version_is_left_out_of_the_path() {
         assert_eq!(rest_of("/v1/chat/completions"), "/chat/completions");
@@ -354,8 +377,8 @@ pub(crate) mod tests {
     async fn the_key_is_added_the_token_lives_with_its_session_and_streams_pass() {
         let (state, data, users) = crate::agent_tools::tests::workspace("gateway").await;
         let (url, seen) = fake_provider().await;
-        let at = start().await.unwrap();
-        let provider = Stored {
+        let at = started();
+        let provider = crate::providers::Stored {
             id: 3,
             name: "Local".into(),
             kind: "openai-compatible".into(),
@@ -364,8 +387,9 @@ pub(crate) mod tests {
             hint: None,
             shared: false,
         };
-        let pass =
-            issue(&state.accounts, users[3].id, &provider, Some("sk-real-0000a1b2".into()), vec!["qwen3:8b".into()]).unwrap();
+        let key = Some("sk-real-0000a1b2".to_owned());
+        let pass = issue(&state.accounts, users[3].id, provider.id, Style::OpenAi, &provider.url, key, vec!["qwen3:8b".into()])
+            .unwrap();
         let token = pass.token().to_owned();
         assert!(!token.contains("sk-real"));
         let client = reqwest::Client::new();

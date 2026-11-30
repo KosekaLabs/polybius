@@ -263,6 +263,7 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
 /// the time spent, the drafts. (The agent's requests still waiting wait on, through restarts: see `approvals`.)
 pub async fn start(state: &AppState) {
     crate::mentions::convert(state).await;
+    crate::harness::setting::migrate(&state.db).await;
     crate::agents::ensure(state).await;
     crate::wakeups::start(state);
     crate::due::start(state);

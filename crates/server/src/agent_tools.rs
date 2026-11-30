@@ -193,6 +193,9 @@ pub struct Calls {
     /// Whether the piece of work ended, and the way a request still waiting is told.
     over: std::sync::atomic::AtomicBool,
     ended: tokio::sync::Notify,
+    /// The token its harness reaches its model with, through Polybius's own harness (see `harness::native::gate`), and
+    /// what it is for (the provider, the address and the model): it lives as long as these tools.
+    model: Mutex<Option<(String, crate::gateway::Pass)>>,
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -200,6 +203,25 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Calls {
+    /// The token for the model `what` names (its provider, its address and the model), the one already made for it if
+    /// it is the same, else one `make` makes (the one before goes).
+    pub fn model_pass(
+        &self,
+        what: &str,
+        make: impl FnOnce() -> Result<crate::gateway::Pass, String>,
+    ) -> Result<String, String> {
+        let mut held = held(&self.model);
+        if let Some((kept, pass)) = held.as_ref()
+            && kept == what
+        {
+            return Ok(pass.token().to_owned());
+        }
+        let pass = make()?;
+        let token = pass.token().to_owned();
+        *held = Some((what.to_owned(), pass));
+        Ok(token)
+    }
+
     /// What runs its jobs (see `agent_jobs`), once its container is made.
     pub fn jail(&self) -> Option<Arc<crate::agent_jobs::Jail>> {
         held(&self.jail).clone()
@@ -540,6 +562,12 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     // (The hook before each subagent asks here too: see `subagents`.)
     if let Some(request) = request.as_ref().filter(|r| r["gate"] == "subagent") {
         let answer = crate::subagents::decide(state, caller.agent.id, caller.place, request).await;
+        let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+        return;
+    }
+    // (And Polybius's own harness, for where its model is reached: see `harness::native`.)
+    if request.as_ref().is_some_and(|r| r["gate"] == "model") {
+        let answer = crate::harness::native::gate(state, caller.agent.id, calls).await;
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
@@ -2336,14 +2364,7 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
     let Some(socket) = socket.cloned() else {
         mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]")
     };
-    let reads_server = flags.iter().any(|f| f == SERVER_FLAG);
-    let offered = if flags.iter().any(|f| f == MEMORY_ONLY_FLAG) {
-        Offered::MemoryOnly
-    } else if flags.iter().any(|f| f == MEMORY_FLAG) {
-        Offered::WithMemory
-    } else {
-        Offered::Workspace
-    };
+    let (reads_server, offered) = flagged(flags);
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let say = |out: &Mutex<std::io::Stdout>, message: Value| {
         let mut out = held(out);
@@ -2379,6 +2400,26 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
         say(&out, json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
     Ok(())
+}
+
+/// What the relay's flags (see `server_with`) say it offers: the tools that read the server, and which others.
+fn flagged(flags: &[String]) -> (bool, Offered) {
+    let reads_server = flags.iter().any(|f| f == SERVER_FLAG);
+    let offered = if flags.iter().any(|f| f == MEMORY_ONLY_FLAG) {
+        Offered::MemoryOnly
+    } else if flags.iter().any(|f| f == MEMORY_FLAG) {
+        Offered::WithMemory
+    } else {
+        Offered::Workspace
+    };
+    (reads_server, offered)
+}
+
+/// The tools the relay would list with `flags` (as MCP's `tools/list` answers), for a harness that offers them as its
+/// own (see `harness::native`).
+pub fn listing_for(flags: &[String]) -> Value {
+    let (reads_server, offered) = flagged(flags);
+    listing(reads_server, offered)
 }
 
 /// What a tool answered, as MCP gives it: its text; or, when it answered a picture (`image`, see `browsing`), the
