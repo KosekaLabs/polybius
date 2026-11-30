@@ -181,21 +181,6 @@ async fn used_by(state: &AppState, id: Id, shared: bool) -> ApiResult<Vec<String
     Ok(using)
 }
 
-/// Whether a workspace writes its suggestions with the provider `id` (this one, and for a shared one any).
-async fn suggests_with(state: &AppState, id: Id, shared: bool) -> bool {
-    if crate::suggest::uses(state, id).await {
-        return true;
-    }
-    if shared {
-        for workspace in state.install.all() {
-            if crate::suggest::uses(&workspace, id).await {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// A provider's address, tidied: `http` or `https`, no spaces, without its last slash.
 fn address(url: &str) -> ApiResult<String> {
     let url = url.trim().trim_end_matches('/');
@@ -371,9 +356,6 @@ pub async fn remove(
     let provider = get(&state, id).await?.ok_or_else(|| ApiError::NotFound("There is no such provider.".into()))?;
     may_change(&state, &me, provider.shared).await?;
     let using = used_by(&state, id, provider.shared).await?;
-    if suggests_with(&state, id, provider.shared).await {
-        return Err(ApiError::Conflict(words("The suggestions in the message box are written with it: choose another provider for them first.")));
-    }
     if !using.is_empty() {
         let who = using.iter().map(|u| format!("@{u}")).collect::<Vec<_>>().join(", ");
         return Err(ApiError::Conflict(words("{who} works with it: set them to another provider first.").with("who", who)));
@@ -499,27 +481,6 @@ async fn usage(state: &AppState) -> ApiResult<Vec<ProviderUsage>> {
             requests: count(row.get(2)?),
             input_tokens: count(row.get(3)?),
             output_tokens: count(row.get(4)?),
-            suggestions: false,
-        });
-    }
-    // (And what the suggestions in the message box asked for each person.)
-    let mut rows = conn
-        .query(
-            "SELECT u.username, s.provider_id, SUM(s.requests), SUM(s.input_tokens), SUM(s.output_tokens)
-             FROM suggestion_usage s JOIN users u ON u.id = s.user_id
-             WHERE s.day >= ?1 AND s.workspace_id = ?2 GROUP BY u.username, s.provider_id ORDER BY u.username, s.provider_id",
-            (since, state.workspace.id),
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let count = |n: i64| u64::try_from(n).unwrap_or(0);
-        used.push(ProviderUsage {
-            agent: row.get(0)?,
-            provider: row.get(1)?,
-            requests: count(row.get(2)?),
-            input_tokens: count(row.get(3)?),
-            output_tokens: count(row.get(4)?),
-            suggestions: true,
         });
     }
     Ok(used)
@@ -643,8 +604,7 @@ pub(crate) mod tests {
                 provider: 7,
                 requests: 2,
                 input_tokens: 150,
-                output_tokens: 25,
-                suggestions: false
+                output_tokens: 25
             }]
         );
         drop(state);

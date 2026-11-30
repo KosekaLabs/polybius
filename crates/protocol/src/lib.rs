@@ -1061,9 +1061,6 @@ pub struct Space {
     /// folders.
     #[serde(default)]
     pub archive: bool,
-    /// Whether a head turned on the suggestions in the message box (each person may still turn them off for themselves).
-    #[serde(default)]
-    pub suggestions: bool,
 }
 
 fn dev_branch() -> String {
@@ -3127,54 +3124,29 @@ pub struct ProviderUsage {
     pub requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// What the suggestions in the message box asked for this person (`agent` is then their handle), not an agent.
-    #[serde(default)]
-    pub suggestions: bool,
 }
 
-/// The suggestions in the message box (`GET /api/suggestions`): whether a head turned them on for the workspace, with
-/// which provider and model, whether the person asking turned them off for themselves, and, for a head, the providers
-/// to choose from and why the provider cannot be used, if it cannot.
+/// One's suggestions in the message box (`GET /api/suggestions`): whether the person asking turned them off for
+/// themselves (they are on for everyone otherwise).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestions {
-    /// On for the workspace (a provider and a model chosen).
-    pub on: bool,
-    /// Turned off by the person asking, for themselves.
     pub off_for_me: bool,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    /// Whether the person asking may change the workspace's choice (a head), and then the providers.
-    #[serde(default)]
-    pub manage: bool,
-    #[serde(default)]
-    pub providers: Vec<Choice>,
 }
 
-/// What `PUT /api/suggestions` changes, each if given: the workspace's (a head: on or off, the provider, the model) or
-/// one's own (off for oneself).
+/// What `PUT /api/suggestions` changes, if given: whether the person asking turns them off for themselves.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditSuggestions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_for_me: Option<bool>,
 }
 
-/// What `POST /api/channels/{id}/suggest` takes: the place (a thread's first message, else the conversation), what is
-/// written so far (up to the caret, which is at its end), and the language the person's Polybius is shown in.
+/// What `POST /api/channels/{id}/suggest` takes: the place (a thread's first message, else the conversation) and what
+/// is written so far (up to the caret, which is at its end).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuggestFor {
     #[serde(default)]
     pub thread_root: Option<Id>,
     pub text: String,
-    #[serde(default)]
-    pub language: Option<String>,
 }
 
 /// What comes next, as suggested: the words to add after the text as they are (empty: nothing to suggest).
