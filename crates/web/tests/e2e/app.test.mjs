@@ -1682,8 +1682,8 @@ async function steps(page) {
 	// under it, or a pane's blurs made to work out another's afresh, took each frame from about 25 ms to about 100. A
 	// slow moment of a busy machine is measured again (three times at most) before it fails. WebKit's drawing on the
 	// processor (a GL emulator, as the browsers under test keep off the trainings' card) is slower than Chromium's
-	// and Gecko's: its budgets are its own, about one and a half times its best on a quiet machine (Amon,
-	// 2026-11-30). What guards each engine against slowing down is the comparison with the live version, made in all
+	// and Gecko's: its budgets are its own, about one and a half times its best on a quiet machine.
+	// What guards each engine against slowing down is the comparison with the live version, made in all
 	// three (`tools/speed-vs-live.sh`).
 	await test(page, "the app stays quick: typing, moving the caret and scrolling a long conversation", async () => {
 		const bodies = ["A short line.", "A longer message with **bold** words and `code`, going on for a while so that it wraps over two lines at least on a wide screen.", "- a list\n- of things\n- three", "```rust\nfn main() {\n    println!(\"hi\");\n}\n```", "> a quote\n\nand an answer"]
