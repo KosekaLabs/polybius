@@ -321,9 +321,11 @@ await test("it keeps up easily: a minute played at every speed takes a small par
 	for (const speed of SPEEDS) {
 		const {stretcher, send} = made(sound, speed)
 		send({type: "play"})
-		const started = performance.now()
+		// Its own processor time, not the clock's: what else runs on the machine does not count.
+		const started = process.cpuUsage()
 		play(stretcher, 60 / speed + 0.1)
-		const took = (performance.now() - started) / 1000
+		const used = process.cpuUsage(started)
+		const took = (used.user + used.system) / 1e6
 		assert.ok(took < (60 / speed) * 0.1, `${took}s for ${60 / speed}s at ${speed}×`)
 	}
 })
