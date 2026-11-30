@@ -842,7 +842,8 @@ pub async fn close(
             };
             let since = task.started_at.unwrap_or(task.created_at);
             let seat = place.map(|place| crate::jobs::Seat::new(place, agent.id));
-            let Some((seat, finished)) = seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat, since, task.id)?)))
+            let Some((seat, finished)) =
+                seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat.agent, since, task.id)?)))
             else {
                 return Err(ApiError::Conflict(
                     "No subagent of yours has reviewed this task's work since it began, here, for this task alone: \
@@ -1226,11 +1227,8 @@ mod tests {
         assert!(task(json!({ "action": "done", "task": id })).await.unwrap_err().contains("Say what landed"));
         assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
         // (A review from before the task began does not count.)
-        let here = crate::jobs::Seat::new((3, None), users[3].id);
+        let here = users[3].id;
         crate::subagents::finished(here, 0, "an old review");
-        assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
-        // (Nor one that ran elsewhere.)
-        crate::subagents::finished(crate::jobs::Seat::new((2, None), users[3].id), crate::db::now(), "review elsewhere");
         assert!(task(done.clone()).await.unwrap_err().contains("No subagent of yours has reviewed"));
         crate::subagents::finished(here, crate::db::now(), "review the search");
         assert!(task(json!({ "action": "done", "task": id, "note": "In 1a2b3c4." })).await.unwrap_err().contains("`review`"));

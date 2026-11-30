@@ -33,7 +33,7 @@ use crate::{
     auth::CurrentUser,
     error::ApiResult,
     harness::{BackgroundTask, HarnessEvent, SubagentEvent, ToolKind},
-    jobs::{Place, Seat},
+    
 };
 
 fn key(agent: Id) -> String {
@@ -59,8 +59,8 @@ enum Stage {
 
 #[derive(Default)]
 struct Ledger {
-    /// Each subagent, by the id of the tool use that started it: its seat (its agent and place) and its stage.
-    uses: HashMap<String, (Seat, Stage)>,
+    /// Each subagent, by the id of the tool use that started it: its agent and its stage.
+    uses: HashMap<String, (Id, Stage)>,
     /// The background tasks of subagents, by task id, with their tool use's id (their ends may name only the task).
     tasks: HashMap<String, String>,
     /// What each was started for, as its tool use said (shown by the agent's `sessions` tool).
@@ -68,16 +68,16 @@ struct Ledger {
     /// When each was first seen (ms).
     seen_at: HashMap<String, i64>,
     /// Each agent's subagents that ran to their end, by when each began, the latest last (at most `FINISHED_KEPT`):
-    /// where each ran, when it began, what it was started for, and the task it was counted for as its review, if it was. A task is closed
-    /// only once one ran since it began, in the place it is closed from, counted for no other (see `review_for`).
+    /// when each began, what it was started for, and the task it was counted for as its review, if it was. A task is
+    /// closed only once one ran since it began, counted for no other (see `review_for`).
     finished: HashMap<Id, std::collections::VecDeque<Finished>>,
 }
 
-/// A subagent that ran to its end: its seat (its agent and place), when it began (ms), what it was started for, and the
-/// task it reviewed, once counted for one.
+/// A subagent that ran to its end: its agent, when it began (ms), what it was started for, and the task it reviewed,
+/// once counted for one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
-    pub seat: Seat,
+    pub agent: Id,
     /// Its tool use's id, which tells it from any other (empty: kept before ids were, told by the rest).
     pub id: String,
     pub began: i64,
@@ -101,7 +101,7 @@ impl Ledger {
         self.uses
             .iter()
             .filter(|(id, (_, stage))| *stage != Stage::Asked && Some(id.as_str()) != except)
-            .filter(|(_, (seat, _))| of.is_none_or(|agent| seat.agent == agent))
+            .filter(|(_, (by, _))| of.is_none_or(|agent| *by == agent))
             .count()
     }
 
@@ -112,10 +112,10 @@ impl Ledger {
         self.tasks.retain(|_, use_id| use_id != id);
         let description = self.descriptions.remove(id).unwrap_or_default();
         let began = self.seen_at.remove(id);
-        if let (true, Some((seat, stage)), Some(began)) = (finished, used, began)
+        if let (true, Some((agent, stage)), Some(began)) = (finished, used, began)
             && stage != Stage::Asked
         {
-            self.keep_finished(Finished { seat, id: id.to_owned(), began, description, reviewed: None });
+            self.keep_finished(Finished { agent, id: id.to_owned(), began, description, reviewed: None });
         }
     }
 
@@ -123,12 +123,12 @@ impl Ledger {
     /// it began (one that began earlier may end later, and several sessions' come back from a restart one after the
     /// other): the earliest begun goes first.
     fn keep_finished(&mut self, finished: Finished) {
-        let kept = self.finished.entry(finished.seat.agent).or_default();
+        let kept = self.finished.entry(finished.agent).or_default();
         // (The same subagent, its tool use's id the same: several begun in one message share their moment and may share
-        // a description. One kept without an id is told by its seat, its moment and its description.)
+        // a description. One kept without an id is told by its moment and its description.)
         let same = |f: &Finished| match (f.id.is_empty(), finished.id.is_empty()) {
             (false, false) => f.id == finished.id,
-            _ => f.seat == finished.seat && f.began == finished.began && f.description == finished.description,
+            _ => f.began == finished.began && f.description == finished.description,
         };
         if !kept.iter().any(same) {
             let at = kept.partition_point(|f| f.began <= finished.began);
@@ -139,12 +139,12 @@ impl Ledger {
         }
     }
 
-    /// What one event of the harness's (in `seat`) says of its subagents.
-    fn took(&mut self, seat: Seat, event: &HarnessEvent) {
+    /// What one event of the agent `agent`'s harness says of its subagents.
+    fn took(&mut self, agent: Id, event: &HarnessEvent) {
         match event {
             // (A subagent's own tool uses start nothing: subagents have none.)
             HarnessEvent::Tool { id: Some(id), kind: ToolKind::Subagent { description }, own: true } => {
-                self.uses.entry(id.clone()).or_insert((seat, Stage::Asked));
+                self.uses.entry(id.clone()).or_insert((agent, Stage::Asked));
                 self.seen_at.entry(id.clone()).or_insert_with(crate::db::now);
                 if !description.is_empty() {
                     self.descriptions.insert(id.clone(), description.clone());
@@ -160,7 +160,7 @@ impl Ledger {
             HarnessEvent::Subagent(SubagentEvent::Started { id, task, background }) => {
                 let stage = if *background { Stage::Background } else { Stage::Running };
                 self.seen_at.entry(id.clone()).or_insert_with(crate::db::now);
-                let entry = self.uses.entry(id.clone()).or_insert((seat, stage));
+                let entry = self.uses.entry(id.clone()).or_insert((agent, stage));
                 if stage == Stage::Background || entry.1 == Stage::Asked {
                     entry.1 = stage;
                 }
@@ -179,11 +179,11 @@ impl Ledger {
     }
 }
 
-/// Takes one event of what the harness says as it works in `seat`.
-pub fn took(seat: Seat, event: &HarnessEvent) {
+/// Takes one event of what the agent `agent`'s harness says as it works.
+pub fn took(agent: Id, event: &HarnessEvent) {
     if let HarnessEvent::Tasks(listed) = event {
         let mut all = tasks();
-        let before = all.remove(&seat).unwrap_or_default();
+        let before = all.remove(&agent).unwrap_or_default();
         let now = crate::db::now();
         let kept: Vec<(BackgroundTask, i64)> = listed
             .iter()
@@ -193,53 +193,42 @@ pub fn took(seat: Seat, event: &HarnessEvent) {
             })
             .collect();
         if !kept.is_empty() {
-            all.insert(seat, kept);
+            all.insert(agent, kept);
         }
         return;
     }
-    ledger().took(seat, event);
+    ledger().took(agent, event);
 }
 
-/// Each session's background tasks, as its harness last listed them, with when each was first seen (ms).
-type Tasks = HashMap<Seat, Vec<(BackgroundTask, i64)>>;
+/// Each agent's session's background tasks, as its harness last listed them, with when each was first seen (ms).
+type Tasks = HashMap<Id, Vec<(BackgroundTask, i64)>>;
 static TASKS: LazyLock<Mutex<Tasks>> = LazyLock::new(Mutex::default);
 
 fn tasks() -> std::sync::MutexGuard<'static, Tasks> {
     TASKS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The background tasks of the session in `seat` (its commands and its subagents), with when each was first seen: for
-/// the agent's `sessions` tool, which shows them from any of its sessions.
-pub fn tasks_in(seat: Seat) -> Vec<(BackgroundTask, i64)> {
-    tasks().get(&seat).cloned().unwrap_or_default()
+/// The background tasks of the agent `agent`'s session (its commands and its subagents), with when each was first
+/// seen: for its `session` tool, and a head's view of what it runs (see `running`).
+pub fn tasks_of(agent: Id) -> Vec<(BackgroundTask, i64)> {
+    tasks().get(&agent).cloned().unwrap_or_default()
 }
 
-/// The background tasks of all of `agent`'s sessions, each with its seat and when it was first seen: for a head's view
-/// of what it runs (see `running`).
-pub fn tasks_of(agent: Id) -> Vec<(Seat, BackgroundTask, i64)> {
-    tasks()
-        .iter()
-        .filter(|(seat, _)| seat.agent == agent)
-        .flat_map(|(seat, listed)| listed.iter().map(|(task, since)| (*seat, task.clone(), *since)))
-        .collect()
-}
-
-/// The subagents at work in `seat`, and those that ran there to their end (the reviews a task may still need, see
+/// The agent `agent`'s subagents at work, and those that ran to their end (the reviews a task may still need, see
 /// `review_for`), as the ledger has them, for a session its keeper holds through a restart (see `restore`).
-pub fn snapshot(seat: Seat) -> Value {
+pub fn snapshot(agent: Id) -> Value {
     let ledger = ledger();
     let finished: Vec<Value> = ledger
         .finished
-        .get(&seat.agent)
+        .get(&agent)
         .into_iter()
         .flatten()
-        .filter(|f| f.seat == seat)
         .map(|f| json!({ "id": f.id, "began": f.began, "description": f.description, "reviewed": f.reviewed }))
         .collect();
     let uses: Vec<Value> = ledger
         .uses
         .iter()
-        .filter(|(_, (at, _))| *at == seat)
+        .filter(|(_, (by, _))| *by == agent)
         .map(|(id, (_, stage))| {
             let stage = match stage {
                 Stage::Asked => "asked",
@@ -259,17 +248,17 @@ pub fn snapshot(seat: Seat) -> Value {
     json!({ "uses": uses, "finished": finished })
 }
 
-/// Puts back the subagents at work in `seat` as `snapshot` kept them, and those that ran there to their end: the
-/// server back from a restart counts them, knows when they end, and still has the reviews they gave. (A snapshot from
-/// before the finished were kept is the list of those at work alone.)
-pub fn restore(seat: Seat, kept: &Value) {
+/// Puts back the agent `agent`'s subagents at work as `snapshot` kept them, and those that ran to their end: the server
+/// back from a restart counts them, knows when they end, and still has the reviews they gave. (A snapshot from before
+/// the finished were kept is the list of those at work alone.)
+pub fn restore(agent: Id, kept: &Value) {
     let mut ledger = ledger();
     let uses = kept.as_array().or_else(|| kept["uses"].as_array());
     for finished in kept["finished"].as_array().into_iter().flatten() {
         let Some(began) = finished["began"].as_i64() else { continue };
         let description = finished["description"].as_str().unwrap_or_default().to_owned();
         let id = finished["id"].as_str().unwrap_or_default().to_owned();
-        ledger.keep_finished(Finished { seat, id, began, description, reviewed: finished["reviewed"].as_i64() });
+        ledger.keep_finished(Finished { agent, id, began, description, reviewed: finished["reviewed"].as_i64() });
     }
     for kept in uses.into_iter().flatten() {
         let Some(id) = kept["id"].as_str() else { continue };
@@ -278,7 +267,7 @@ pub fn restore(seat: Seat, kept: &Value) {
             Some("running") => Stage::Running,
             _ => Stage::Asked,
         };
-        ledger.uses.insert(id.to_owned(), (seat, stage));
+        ledger.uses.insert(id.to_owned(), (agent, stage));
         let began = kept["began"].as_i64().unwrap_or_else(crate::db::now);
         ledger.seen_at.insert(id.to_owned(), began);
         for task in kept["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -290,33 +279,33 @@ pub fn restore(seat: Seat, kept: &Value) {
     }
 }
 
-/// The harness stopped in `seat`: its subagents went with it.
-pub fn ended(seat: Seat) {
-    // (Its commands still running in the background were cut with it: its next turn there is told, see `bash_gate`.)
-    let gone = tasks().remove(&seat);
+/// The agent `agent`'s harness stopped: its subagents went with it.
+pub fn ended(agent: Id) {
+    // (Its commands still running in the background were cut with it: its next turn is told, see `bash_gate`.)
+    let gone = tasks().remove(&agent);
     if let Some(gone) = gone {
-        crate::bash_gate::cut(seat, gone);
+        crate::bash_gate::cut(agent, gone);
     }
     let mut ledger = ledger();
-    let gone: Vec<String> = ledger.uses.iter().filter(|(_, (at, _))| *at == seat).map(|(id, _)| id.clone()).collect();
+    let gone: Vec<String> = ledger.uses.iter().filter(|(_, (by, _))| *by == agent).map(|(id, _)| id.clone()).collect();
     for id in gone {
         ledger.end(&id, false);
     }
 }
 
-/// The review the task `task` needs before it is closed from `seat` (see `tasks`): the latest begun of the agent's
-/// subagents that ran there to its end, began at `since` or later (when the task began), and was counted for no other
-/// task; counted for this one from now on (see `unreview` should the task not close after all), which the caller writes
-/// into the session's kept record at once (`work::reviews_kept`), so a crash never makes it count again. None if there
-/// is none.
-pub fn review_for(seat: Seat, since: i64, task: Id) -> Option<Finished> {
+/// The review the task `task` needs before the agent `agent` closes it (see `tasks`): the latest begun of its
+/// subagents that ran to its end, began at `since` or later (when the task began), and was counted for no other task;
+/// counted for this one from now on (see `unreview` should the task not close after all), which the caller writes into
+/// the session's kept record at once (`work::reviews_kept`), so a crash never makes it count again. None if there is
+/// none.
+pub fn review_for(agent: Id, since: i64, task: Id) -> Option<Finished> {
     let mut ledger = ledger();
     let found = ledger
         .finished
-        .get_mut(&seat.agent)?
+        .get_mut(&agent)?
         .iter_mut()
         .rev()
-        .find(|f| f.seat == seat && f.began >= since && f.reviewed.is_none_or(|t| t == task))?;
+        .find(|f| f.began >= since && f.reviewed.is_none_or(|t| t == task))?;
     found.reviewed = Some(task);
     Some(found.clone())
 }
@@ -329,23 +318,23 @@ pub fn unreview(agent: Id, task: Id) {
     }
 }
 
-/// Says that a subagent ran to its end in `seat`, from `began` (in tests, which have no harness).
+/// Says that a subagent of the agent `agent` ran to its end, from `began` (in tests, which have no harness).
 #[cfg(test)]
-pub fn finished(seat: Seat, began: i64, description: &str) {
-    ledger().keep_finished(Finished { seat, id: String::new(), began, description: description.to_owned(), reviewed: None });
+pub fn finished(agent: Id, began: i64, description: &str) {
+    ledger().keep_finished(Finished { agent, id: String::new(), began, description: description.to_owned(), reviewed: None });
 }
 
-/// Lets the subagent of the tool use `id` (in `seat`) start if fewer than `limit` of its agent's are at work, counting
-/// it from then on; else says how many are. Without an id, it is let in only if there is room, and not counted until it
-/// is seen.
-fn admit(seat: Seat, id: Option<&str>, limit: u32) -> Result<(), usize> {
+/// Lets the subagent of the tool use `id` (the agent `agent`'s) start if fewer than `limit` of its are at work,
+/// counting it from then on; else says how many are. Without an id, it is let in only if there is room, and not counted
+/// until it is seen.
+fn admit(agent: Id, id: Option<&str>, limit: u32) -> Result<(), usize> {
     let mut ledger = ledger();
-    let at_work = ledger.at_work(id, Some(seat.agent));
+    let at_work = ledger.at_work(id, Some(agent));
     if at_work >= usize::try_from(limit).unwrap_or(usize::MAX) {
         return Err(at_work);
     }
     if let Some(id) = id {
-        ledger.uses.entry(id.to_owned()).or_insert((seat, Stage::Running)).1 = Stage::Running;
+        ledger.uses.entry(id.to_owned()).or_insert((agent, Stage::Running)).1 = Stage::Running;
         ledger.seen_at.entry(id.to_owned()).or_insert_with(crate::db::now);
     }
     Ok(())
@@ -361,19 +350,14 @@ pub fn at_work_of(agent: Id) -> usize {
     ledger().at_work(None, Some(agent))
 }
 
-/// How many subagents are at work in `seat`: what the sidebar and presence count, as the gate does.
-pub fn at_work_in(seat: Seat) -> usize {
-    ledger().uses.values().filter(|(at, stage)| *at == seat && *stage != Stage::Asked).count()
-}
-
-/// The subagents at work in `seat` (let in, or in the background), each with what it was started for and whether it
-/// runs in the background: for the agent's `sessions` tool.
-pub fn in_place(seat: Seat) -> Vec<(String, bool)> {
+/// The subagents at work (let in, or in the background) in the agent `agent`'s session, each with what it was started
+/// for and whether it runs in the background: for its `session` tool.
+pub fn running_of(agent: Id) -> Vec<(String, bool)> {
     let ledger = ledger();
     let mut found: Vec<(String, bool)> = ledger
         .uses
         .iter()
-        .filter(|(_, (at, stage))| *at == seat && *stage != Stage::Asked)
+        .filter(|(_, (by, stage))| *by == agent && *stage != Stage::Asked)
         .map(|(id, (_, stage))| {
             let description = ledger.descriptions.get(id).cloned().unwrap_or_else(|| "a subagent".to_owned());
             (description, *stage == Stage::Background)
@@ -395,13 +379,12 @@ pub async fn told(state: &AppState, agent: Id) -> String {
     )
 }
 
-/// The gate's question, as the server answers it for the piece of work of `agent` in `place`: the hook's own input, as
-/// the harness gave it (the id of the subagent tool's use).
-pub async fn decide(state: &AppState, agent: Id, place: Option<Place>, request: &Value) -> Value {
-    let Some(place) = place else { return json!({ "ok": true }) };
+/// The gate's question, as the server answers it for the agent `agent`'s session: the hook's own input, as the harness
+/// gave it (the id of the subagent tool's use).
+pub async fn decide(state: &AppState, agent: Id, request: &Value) -> Value {
     let limit = limit(state, agent).await;
-    // (Only its own count: each agent's limit is for its subagents, whatever other agents run in the same place.)
-    match admit(Seat::new(place, agent), request["tool_use_id"].as_str(), limit) {
+    // (Only its own count: each agent's limit is for its subagents, whatever other agents run.)
+    match admit(agent, request["tool_use_id"].as_str(), limit) {
         Ok(()) => json!({ "ok": true }),
         Err(running) => json!({
             "ok": false,
@@ -485,20 +468,20 @@ mod tests {
     #[test]
     fn a_session_s_background_tasks_are_kept_with_when_each_began() {
         use crate::harness::BackgroundTask;
-        let seat = Seat::new((88_001, None), 88_002);
+        let seat: Id = 88_002;
         let task = |id: &str, kind: &str| BackgroundTask { id: id.into(), kind: kind.into(), description: id.into() };
         took(seat, &HarnessEvent::Tasks(vec![task("b1", "local_bash")]));
-        let first = tasks_in(seat);
+        let first = tasks_of(seat);
         assert_eq!(first.len(), 1);
         took(seat, &HarnessEvent::Tasks(vec![task("b1", "local_bash"), task("a1", "local_agent")]));
-        let both = tasks_in(seat);
+        let both = tasks_of(seat);
         assert_eq!(both.len(), 2);
         assert_eq!(both[0].1, first[0].1, "the first keeps when it began");
         took(seat, &HarnessEvent::Tasks(Vec::new()));
-        assert!(tasks_in(seat).is_empty());
+        assert!(tasks_of(seat).is_empty());
         took(seat, &HarnessEvent::Tasks(vec![task("b2", "local_bash")]));
         ended(seat);
-        assert!(tasks_in(seat).is_empty(), "gone with the session");
+        assert!(tasks_of(seat).is_empty(), "gone with the session");
     }
 
     use super::*;
@@ -506,15 +489,15 @@ mod tests {
 
     impl Ledger {
         /// What one event of Claude Code's says of its subagents (read through its driver, see `harness::claude_code`).
-        fn saw(&mut self, place: Seat, event: &Value) {
+        fn saw(&mut self, place: Id, event: &Value) {
             for event in crate::harness::claude_code::events(event) {
                 self.took(place, &event);
             }
         }
     }
 
-    /// Takes one event of what Claude Code says as it works in `place`.
-    fn saw(place: Seat, event: &Value) {
+    /// Takes one event of what Claude Code says as the agent `place` works.
+    fn saw(place: Id, event: &Value) {
         ledger().saw(place, event);
     }
 
@@ -542,7 +525,7 @@ mod tests {
     #[test]
     fn subagents_are_let_in_up_to_the_limit_and_counted_until_they_end() {
         let mut ledger = Ledger::default();
-        let here = Seat::new((1, None), 7);
+        let here: Id = 7;
         // Three asked for at once, with a limit of two: the first two are let in, the third refused.
         ledger.saw(here, &uses(&["a", "b", "c"]));
         assert_eq!(ledger.at_work(None, None), 0);
@@ -597,7 +580,7 @@ mod tests {
         );
         assert_eq!(ledger.at_work(None, None), 1);
         // Each agent's limit counts its own, another agent's in the same place apart.
-        let there = Seat::new((1, None), 8);
+        let there: Id = 8;
         ledger.uses.insert("g".into(), (there, Stage::Running));
         assert_eq!((ledger.at_work(None, Some(7)), ledger.at_work(None, Some(8))), (1, 1));
         assert_eq!(ledger.at_work(None, None), 2);
@@ -606,7 +589,7 @@ mod tests {
     #[test]
     fn only_a_subagent_that_ran_to_its_end_without_error_is_kept_finished() {
         let mut ledger = Ledger::default();
-        let here = Seat::new((9_904, None), 7);
+        let here: Id = 7;
         let failed = |id: &str| {
             json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [
                 { "type": "tool_result", "tool_use_id": id, "content": "API Error", "is_error": true }
@@ -656,8 +639,8 @@ mod tests {
 
     #[test]
     fn the_sidebar_counts_subagents_only() {
-        let place = Seat::new((9_903, None), 7);
-        let other = Seat::new((9_903, Some(1)), 7);
+        let place: Id = 9_903_001;
+        let other: Id = 9_903_002;
         let started = |task: &str, id: &str, kind: &str| {
             json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": id, "task_type": kind,
                     "is_backgrounded": true })
@@ -668,18 +651,18 @@ mod tests {
         saw(place, &started("t2", "p2", "local_bash"));
         saw(place, &result("p1"));
         saw(place, &result("p2"));
-        // A subagent asked for but not let in yet does not count; one let in elsewhere counts there.
+        // A subagent asked for but not let in yet does not count; one let in counts for its agent.
         saw(other, &uses(&["p3"]));
-        assert_eq!((at_work_in(place), at_work_in(other)), (1, 0));
+        assert_eq!((at_work_of(place), at_work_of(other)), (1, 0));
         assert_eq!(admit(other, Some("p3"), 10), Ok(()));
-        assert_eq!(at_work_in(other), 1);
+        assert_eq!(at_work_of(other), 1);
         saw(
             place,
             &line(r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"p1","status":"completed"}"#),
         );
-        assert_eq!(at_work_in(place), 0);
+        assert_eq!(at_work_of(place), 0);
         ended(other);
-        assert_eq!(at_work_in(other), 0);
+        assert_eq!(at_work_of(other), 0);
     }
 
     #[test]
@@ -722,20 +705,18 @@ mod tests {
         let Json(limit) = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 1 })).await.unwrap();
         assert_eq!(limit.max, 1);
         assert!(told(&state, claude.id).await.starts_with("You may run at most 1 subagent at once"));
-        // The gate, in a place of this test's own: one in, the next refused, in again once the first ends.
-        let place: Place = (9_901, None);
-        let seat = Seat::new(place, claude.id);
-        assert_eq!(decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g1" })).await["ok"], true);
-        let no = decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g2" })).await;
+        // The gate: one in, the next refused, in again once the first ends.
+        let seat = claude.id;
+        assert_eq!(decide(&state, claude.id, &json!({ "tool_use_id": "g1" })).await["ok"], true);
+        let no = decide(&state, claude.id, &json!({ "tool_use_id": "g2" })).await;
         assert_eq!(no["ok"], false);
         assert!(no["text"].as_str().unwrap().starts_with("Not started: you may run at most 1 subagent at once"));
         saw(seat, &result("g1"));
-        assert_eq!(decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g2" })).await["ok"], true);
+        assert_eq!(decide(&state, claude.id, &json!({ "tool_use_id": "g2" })).await["ok"], true);
         ended(seat);
-        // The one that ran to its end counts as a review since it began (a task's, see `tasks`), in its place, for one
-        // task; the one cut with its session does not.
+        // The one that ran to its end counts as a review since it began (a task's, see `tasks`), for one task; the one
+        // cut with its session does not.
         assert!(review_for(seat, crate::db::now() + 60_000, 1).is_none());
-        assert!(review_for(Seat::new((9_909, None), claude.id), 0, 1).is_none(), "another place's");
         assert!(review_for(seat, 0, 1).is_some());
         assert!(review_for(seat, 0, 1).is_some(), "the same task may ask again");
         assert!(review_for(seat, 0, 2).is_none(), "counted for one task only");
@@ -750,7 +731,7 @@ mod tests {
         assert!(review_for(seat, 0, 3).is_none());
         // Several sessions' come back one after the other: they are kept by when each began, the latest begun counted
         // first, the earliest dropped first.
-        let other = Seat::new((9_902, None), claude.id);
+        let other = claude.id;
         let earlier = json!({ "finished": [{ "began": 10, "description": "earlier" }] });
         let later = json!({ "finished": [{ "began": 30, "description": "later" }, { "began": 20, "description": "between" }] });
         ledger().finished.remove(&claude.id);
@@ -762,11 +743,11 @@ mod tests {
         for n in 0..FINISHED_KEPT {
             finished(other, 100 + i64::try_from(n).unwrap(), "more");
         }
-        assert!(review_for(seat, 0, 5).is_none(), "the earliest begun dropped first");
+        assert!(!ledger().finished[&claude.id].iter().any(|f| f.began == 10), "the earliest begun dropped first");
         ledger().finished.remove(&claude.id);
         // (A snapshot from before: those at work alone.)
         restore(seat, &json!([{ "id": "old1", "stage": "running", "began": 5 }]));
-        assert_eq!(at_work_in(seat), 1);
+        assert_eq!(at_work_of(seat), 1);
         ended(seat);
         // Never below one: none is refused, and a none kept from before reads as one.
         let none = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 0 })).await;
@@ -796,7 +777,7 @@ mod tests {
         };
         assert_eq!(ask("s1").await["ok"], true);
         assert_eq!(ask("s2").await["ok"], false);
-        ended(Seat::new((9_902, None), claude.id));
+        ended(claude.id);
         drop(tools);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

@@ -55,6 +55,22 @@ impl Seat {
     }
 }
 
+/// What one request to an agent is about: where it was asked, by whom (whose rights its work has), and its message
+/// (none for Polybius's own words: a scheduled wake-up, a job's end). An agent's one session works on many requests,
+/// each with its own context; its tools, its desk and its commits follow the context of the request concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Context {
+    pub place: Place,
+    pub asker: Id,
+    pub request: Option<Id>,
+}
+
+impl Context {
+    pub fn new(place: Place, asker: Id, request: Option<Id>) -> Self {
+        Self { place, asker, request }
+    }
+}
+
 /// What the agent is told of its sessions, besides its instructions.
 pub const CONTINUING: &str = "Each place where you are asked (a channel's thread, a direct conversation) is one session \
      of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
@@ -229,7 +245,7 @@ impl Job {
     /// Keeps the subagents its work runs as they change (see `under_way`): what is cut off is said once the server is
     /// back, whatever stopped it.
     pub async fn note_subagents(&self) {
-        let now = crate::under_way::running_in(self.seat());
+        let now = crate::under_way::running_in(self.agent);
         let changed = {
             let mut kept = self.subagents.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let changed = *kept != now;
@@ -609,7 +625,7 @@ pub async fn follow(
             // (A line that is not text is no event, a warning's say.)
             let Ok(text) = std::str::from_utf8(&line) else { continue };
             for event in protocol.read(text) {
-                crate::subagents::took(job.seat(), &event);
+                crate::subagents::took(job.agent, &event);
                 if matches!(event, HarnessEvent::Subagent(_) | HarnessEvent::Tool { .. } | HarnessEvent::ToolDone { .. }) {
                     job.note_subagents().await;
                 }
@@ -679,7 +695,7 @@ pub async fn follow(
         } => Ended::TimedOut,
     };
     // (Its subagents end with it.)
-    crate::subagents::ended(job.seat());
+    crate::subagents::ended(job.agent);
     if !matches!(ended, Ended::Exited) {
         let _ = child.start_kill();
     }

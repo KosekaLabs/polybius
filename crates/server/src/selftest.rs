@@ -18,7 +18,7 @@ use tokio::{process::Command, sync::mpsc};
 
 use crate::{
     harness::Harness,
-    jobs::Seat,
+    jobs::{Context, Seat},
     resident::{self, Happening, Limits, Why},
 };
 
@@ -109,11 +109,11 @@ while IFS= read -r line; do
 done
 "#;
 
-/// The agent the self-test's sessions are of, and who asks them.
-const AGENT: Id = 4;
+/// Who asks the self-test's sessions.
 const ASKER: Id = 1;
 
-/// The places its sessions are in (numbers no channel has, past those of tests).
+/// The places its sessions are in, and the agents they are of, one for each step (numbers no channel nor agent has,
+/// past those of tests: an agent has one session).
 const PLACES: std::ops::RangeInclusive<Id> = 9_000_001..=9_000_007;
 
 /// How long a step waits for what it expects.
@@ -128,8 +128,8 @@ pub async fn run(print: impl Fn(&str)) -> Result<(), String> {
     std::fs::write(&script, STAND_IN).map_err(|e| format!("the stand-in could not be written ({e})"))?;
     let test = Test { folder: folder.clone(), script };
     let outcome = test.steps(&print).await;
-    for seat in resident::live_seats().into_iter().filter(|seat| PLACES.contains(&seat.place.0)) {
-        resident::stop(seat);
+    for agent in resident::live_agents().into_iter().filter(|agent| PLACES.contains(agent)) {
+        resident::stop(agent);
     }
     let _ = std::fs::remove_dir_all(&folder);
     outcome
@@ -141,7 +141,7 @@ struct Test {
 }
 
 /// A session's happenings, as the self-test follows them.
-struct Events(mpsc::UnboundedReceiver<(Seat, Happening)>);
+struct Events(mpsc::UnboundedReceiver<(Id, Happening)>);
 
 impl Events {
     /// What happens until `wanted` does (it included), within `WAIT`.
@@ -210,11 +210,11 @@ impl Test {
         command
     }
 
-    /// A session of the stand-in in `place` (a channel's number), with `limits`.
+    /// A session of the stand-in in `place` (a channel's number, and its agent's), with `limits`.
     fn spawn(&self, place: Id, limits: Limits) -> Result<(Seat, Events), String> {
-        let seat = Seat::new((place, None), AGENT);
+        let seat = Seat::new((place, None), place);
         let (sender, events) = mpsc::unbounded_channel();
-        resident::spawn(seat, ASKER, self.command(), protocol(), sender, limits)
+        resident::spawn(seat.agent, asked(seat), self.command(), protocol(), sender, limits)
             .map_err(|e| format!("the session could not start ({e})"))?;
         Ok((seat, Events(events)))
     }
@@ -252,8 +252,8 @@ impl Test {
         send(seat, "hello").await?;
         let seen = events.answer("Done.").await?;
         check(seen.iter().any(|h| matches!(h, Happening::Step(_))), || format!("its tool use was not seen ({seen:?})"))?;
-        check(!thinking(seat)? && !resident::at_work(seat), || "the agent still shows at work after its turn".into())?;
-        resident::close(seat).await;
+        check(!thinking(seat)? && !resident::at_work(seat.agent), || "the agent still shows at work after its turn".into())?;
+        resident::close(seat.agent).await;
         Ok(())
     }
 
@@ -269,7 +269,7 @@ impl Test {
         check(count(&Happening::Taken) == 2 && count(&Happening::Turn) == 0, || {
             format!("the second message did not go into the turn ({seen:?})")
         })?;
-        resident::close(seat).await;
+        resident::close(seat.agent).await;
         Ok(())
     }
 
@@ -277,12 +277,12 @@ impl Test {
         let (seat, mut events) = self.spawn(9_000_003, LIMITS)?;
         send(seat, "background").await?;
         events.answer("Started it.").await?;
-        check(resident::in_background(seat) && resident::at_work(seat), || "its background task is not seen".into())?;
+        check(resident::in_background(seat.agent) && resident::at_work(seat.agent), || "its background task is not seen".into())?;
         check(!thinking(seat)?, || "the agent shows at work while only its background task runs".into())?;
         events.until("its task's end", |h| *h == Happening::Background { running: false }).await?;
         events.answer("It finished.").await?;
         check(!thinking(seat)?, || "the agent still shows at work after the turn its task began".into())?;
-        resident::close(seat).await;
+        resident::close(seat.agent).await;
         Ok(())
     }
 
@@ -294,14 +294,14 @@ impl Test {
         let asked = Instant::now();
         events.until("the ping to keep it warm", |h| *h == Happening::Warm).await?;
         check(asked.elapsed() >= Duration::from_millis(250), || "it was pinged before its time".into())?;
-        resident::warm(seat, "A note from Polybius: this only keeps your context warm.")
+        resident::warm(seat.agent, "A note from Polybius: this only keeps your context warm.")
             .await
             .map_err(|e| format!("the ping was refused ({e})"))?;
         events.until("the ping's turn", |h| *h == Happening::Turn).await?;
         check(!thinking(seat)?, || "the agent shows at work for a ping".into())?;
         events.answer("quiet").await?;
-        check(resident::in_background(seat), || "its task did not run on".into())?;
-        resident::close(seat).await;
+        check(resident::in_background(seat.agent), || "its task did not run on".into())?;
+        resident::close(seat.agent).await;
         Ok(())
     }
 
@@ -314,12 +314,12 @@ impl Test {
         send(seat, "and this too").await?;
         let seen = events.answer("Saved.").await?;
         check(seen.contains(&Happening::Window { tokens: 1_000_000 }), || format!("its window was not said ({seen:?})"))?;
-        resident::close(seat).await;
+        resident::close(seat.agent).await;
         Ok(())
     }
 
     async fn restart(&self) -> Result<(), String> {
-        let seat = Seat::new((9_000_006, None), AGENT);
+        let seat = Seat::new((9_000_006, None), 9_000_006);
         let sockets = self.folder.join("sockets");
         std::fs::create_dir_all(&sockets).map_err(|e| e.to_string())?;
         let socket = sockets.join(crate::keeper::SOCKET);
@@ -332,19 +332,19 @@ impl Test {
         let (sender, events) = mpsc::unbounded_channel();
         let mut events = Events(events);
         let started = resident::State::new(Instant::now());
-        resident::attach(seat, ASKER, protocol(), sender, limits, &socket, started, false)
+        resident::attach(seat.agent, asked(seat), protocol(), sender, limits, &socket, started, false)
             .await
             .map_err(|e| format!("its keeper could not be reached ({e})"))?;
         send(seat, "background").await?;
         events.answer("Started it.").await?;
-        let (kept, age, _) = resident::kept_state(seat).ok_or("its state was not kept")?;
-        check(resident::release(seat).await, || "it was not let go".into())?;
+        let (kept, age, _) = resident::kept_state(seat.agent).ok_or("its state was not kept")?;
+        check(resident::release(seat.agent).await, || "it was not let go".into())?;
         events.until("its letting go", |h| *h == Happening::Closed { why: Some(Why::Released) }).await?;
         // (Its task ends while no server is there: its keeper keeps what it says.)
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let (sender, events) = mpsc::unbounded_channel();
         let mut events = Events(events);
-        resident::adopt(seat, ASKER, protocol(), sender, limits, &socket, kept, age)
+        resident::adopt(seat.agent, asked(seat), protocol(), sender, limits, &socket, kept, age)
             .await
             .map_err(|e| format!("it could not be taken back ({e})"))?;
         let seen = events.until("its close once idle", |h| matches!(h, Happening::Closed { .. })).await?;
@@ -368,7 +368,7 @@ impl Test {
         check(seen.last() == Some(&Happening::Closed { why: Some(Why::Idle) }), || {
             format!("it did not close idle ({seen:?})")
         })?;
-        check(!resident::is_live(seat), || "it is still live".into())
+        check(!resident::is_live(seat.agent), || "it is still live".into())
     }
 }
 
@@ -379,8 +379,13 @@ fn protocol() -> Box<dyn crate::harness::Protocol> {
     crate::harness::claude_code::ClaudeCode::at(Path::new("claude")).protocol(true)
 }
 
+/// What a step's session works on: a request of `ASKER`'s in its place.
+fn asked(seat: Seat) -> Context {
+    Context::new(seat.place, ASKER, None)
+}
+
 async fn send(seat: Seat, text: &str) -> Result<(), String> {
-    resident::send(seat, text).await.map_err(|e| format!("\"{text}\" could not be sent ({e})"))
+    resident::send(seat.agent, text).await.map_err(|e| format!("\"{text}\" could not be sent ({e})"))
 }
 
 #[cfg(test)]

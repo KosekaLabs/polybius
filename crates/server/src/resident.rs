@@ -1,8 +1,8 @@
-//! Resident agent sessions: one process of an agent's harness per seat (the agent in a place: a direct conversation, a
-//! thread; other agents keep their own there), kept alive between messages. Messages go in on its input, its events come
-//! out on its output, both through the harness's protocol (see `harness`), so what follows holds whatever the harness. A
-//! session works for whoever's message it took last (see `works_for`), and closes when idle, when stuck, at its limit,
-//! when retired (once idle), or when stopped.
+//! Resident agent sessions: one process of an agent's harness per agent, kept alive between messages, whichever place
+//! they come from (a direct conversation, a channel's thread: each request carries its own place and asker, see
+//! `jobs::Context`). Messages go in on its input, its events come out on its output, both through the harness's
+//! protocol (see `harness`), so what follows holds whatever the harness. A session's focus is the request it works on
+//! now (see `set_focus`); it closes when idle, when stuck, at its limit, when retired (once idle), or when stopped.
 //!
 //! Its limit is the admin's setting for the agent (see `session_limit`), none at all if the admin chose so. It is never
 //! cut off abruptly: twenty minutes before its limit, a session at work is told once (`Happening::Nearing`, which the
@@ -39,7 +39,7 @@ use tokio::{
 
 use crate::{
     harness::{HarnessEvent, OwnTools, Protocol},
-    jobs::{Seat, step},
+    jobs::{Context, step},
 };
 
 /// How long a session lives and waits.
@@ -373,9 +373,9 @@ impl Output {
 }
 
 struct Session {
-    seat: Seat,
-    /// Whom it works for now: whose message it took last (see `works_for`).
-    asker: std::sync::atomic::AtomicI64,
+    agent: Id,
+    /// The request it works on now (see `set_focus`).
+    focus: Mutex<Context>,
     /// Its limits (its `limit` changes with the admin's setting, see `set_limit`).
     limits: Mutex<Limits>,
     stdin: tokio::sync::Mutex<Option<Input>>,
@@ -412,7 +412,7 @@ struct Session {
     /// shows them and on the server (see `supervised`).
     drains_to: Mutex<Option<(PathBuf, PathBuf)>>,
     /// Where its happenings go (for what it is told apart from its output: `relayed`).
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    events: mpsc::UnboundedSender<(Id, Happening)>,
     /// Its background tasks as its harness last listed them, and the commands of Polybius's own tools its harness left
     /// running through the workspace tools' relay (see `relayed`): both count.
     listed: Mutex<Vec<crate::harness::BackgroundTask>>,
@@ -445,7 +445,7 @@ impl Session {
 
     /// Whether something of it is seen at work beside its turn's words: a tool use of its own under way, or a subagent.
     fn working(&self) -> bool {
-        self.tools().count() > 0 || crate::subagents::at_work_in(self.seat) > 0
+        self.tools().count() > 0 || crate::subagents::at_work_of(self.agent) > 0
     }
 
     /// Whether it closes once idle: it retires, or renews itself.
@@ -467,7 +467,7 @@ impl Session {
     fn rolled(&self, state: &State, now: Instant) -> Option<Why> {
         // (Its background commands go on through the rollover, drained, once no subagent of its runs: it need not
         // wait for them.)
-        if !state.running && state.pending == 0 && self.drains() && crate::subagents::at_work_in(self.seat) == 0 {
+        if !state.running && state.pending == 0 && self.drains() && crate::subagents::at_work_of(self.agent) == 0 {
             return Some(Why::Rolled);
         }
         let mut wrapped = self.wrapped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -478,7 +478,7 @@ impl Session {
     /// supervised, or has none.
     fn drain_of(&self) -> Option<((PathBuf, PathBuf), Vec<crate::harness::BackgroundTask>)> {
         let to = self.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
-        let commands: Vec<crate::harness::BackgroundTask> = crate::subagents::tasks_in(self.seat)
+        let commands: Vec<crate::harness::BackgroundTask> = crate::subagents::tasks_of(self.agent)
             .into_iter()
             .map(|(task, _)| task)
             .filter(|t| t.kind == "local_bash")
@@ -525,14 +525,14 @@ impl Session {
     }
 }
 
-static LIVE: LazyLock<Mutex<HashMap<Seat, Arc<Session>>>> = LazyLock::new(Default::default);
+static LIVE: LazyLock<Mutex<HashMap<Id, Arc<Session>>>> = LazyLock::new(Default::default);
 
-fn live() -> std::sync::MutexGuard<'static, HashMap<Seat, Arc<Session>>> {
+fn live() -> std::sync::MutexGuard<'static, HashMap<Id, Arc<Session>>> {
     LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn find(seat: Seat) -> Option<Arc<Session>> {
-    live().get(&seat).cloned()
+fn find(agent: Id) -> Option<Arc<Session>> {
+    live().get(&agent).cloned()
 }
 
 /// Whether resident sessions are switched on (`POLYBIUS_AGENT_RESIDENT=1`); otherwise each message starts a process.
@@ -540,37 +540,37 @@ pub fn enabled() -> bool {
     std::env::var("POLYBIUS_AGENT_RESIDENT").is_ok_and(|v| v.trim() == "1")
 }
 
-/// Whether a place has a live session.
-pub fn is_live(seat: Seat) -> bool {
-    live().contains_key(&seat)
+/// Whether the agent has a live session.
+pub fn is_live(agent: Id) -> bool {
+    live().contains_key(&agent)
 }
 
 /// The seats with a live session.
-pub fn live_seats() -> Vec<Seat> {
+pub fn live_agents() -> Vec<Id> {
     live().keys().copied().collect()
 }
 
-/// Whether a place's live session is at work, as the last line it read says.
-pub fn at_work(seat: Seat) -> bool {
-    find(seat).is_some_and(|session| !session.state().idle())
+/// Whether the agent's live session is at work, as the last line it read says.
+pub fn at_work(agent: Id) -> bool {
+    find(agent).is_some_and(|session| !session.state().idle())
 }
 
-/// Whether a place's live session has background tasks running (a subagent, a command), as the last line it read says.
-pub fn in_background(seat: Seat) -> bool {
-    find(seat).is_some_and(|session| session.state().background)
+/// Whether the agent's live session has background tasks running (a subagent, a command), as the last line it read says.
+pub fn in_background(agent: Id) -> bool {
+    find(agent).is_some_and(|session| session.state().background)
 }
 
-/// How long a place's live session has lived, its limit (none for no limit), and whether it is in its last minutes
+/// How long the agent's live session has lived, its limit (none for no limit), and whether it is in its last minutes
 /// (told to round things up, or to finish).
-pub fn life(seat: Seat) -> Option<(Duration, Option<Duration>, bool)> {
-    let session = find(seat)?;
+pub fn life(agent: Id) -> Option<(Duration, Option<Duration>, bool)> {
+    let session = find(agent)?;
     let state = *session.state();
     Some((Instant::now().saturating_duration_since(state.spawned), session.limits().limit, state.warned))
 }
 
-/// Whether a place's live session is held by its keeper, apart from the server (see `keeper`).
-pub fn is_kept(seat: Seat) -> bool {
-    find(seat).is_some_and(|session| session.kept)
+/// Whether the agent's live session is held by its keeper, apart from the server (see `keeper`).
+pub fn is_kept(agent: Id) -> bool {
+    find(agent).is_some_and(|session| session.kept)
 }
 
 /// The processes of the keepers holding the live sessions (see `keeper::sweep`).
@@ -578,21 +578,21 @@ pub fn keepers() -> std::collections::HashSet<u32> {
     live().values().filter_map(|session| session.keeper).collect()
 }
 
-/// A place's session closes once it has nothing to do, as a retired one does, without waiting for it (one taken back
+/// The agent's session closes once it has nothing to do, as a retired one does, without waiting for it (one taken back
 /// after an update renews itself so: see `work::session::adopt`); until then it takes messages, so one whose background
 /// tasks run for hours keeps answering meanwhile. Answers whether one was live there.
-pub fn renew_when_idle(seat: Seat) -> bool {
-    let Some(session) = find(seat) else { return false };
+pub fn renew_when_idle(agent: Id) -> bool {
+    let Some(session) = find(agent) else { return false };
     session.renewing.store(true, Ordering::SeqCst);
     session.check.notify_one();
     true
 }
 
-/// Lets a place's kept session go, for a restart: it does not close, its keeper holding it on, and its happenings end
+/// Lets the agent's kept session go, for a restart: it does not close, its keeper holding it on, and its happenings end
 /// with `Happening::Closed { why: Some(Why::Released) }`. Waits until it has let it go. Answers whether one was kept
 /// there.
-pub async fn release(seat: Seat) -> bool {
-    let Some(session) = find(seat).filter(|s| s.kept) else { return false };
+pub async fn release(agent: Id) -> bool {
+    let Some(session) = find(agent).filter(|s| s.kept) else { return false };
     let mut phase = session.phase.subscribe();
     session.release.notify_one();
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
@@ -601,8 +601,8 @@ pub async fn release(seat: Seat) -> bool {
 
 /// What a session's state is, to keep for the server back from a restart (see `adopt`): its state, how long it has
 /// lived, and its limit.
-pub fn kept_state(seat: Seat) -> Option<(State, Duration, Option<Duration>)> {
-    let session = find(seat)?;
+pub fn kept_state(agent: Id) -> Option<(State, Duration, Option<Duration>)> {
+    let session = find(agent)?;
     let state = *session.state();
     Some((state, Instant::now().saturating_duration_since(state.spawned), session.limits().limit))
 }
@@ -611,10 +611,10 @@ pub fn kept_state(seat: Seat) -> Option<(State, Duration, Option<Duration>)> {
 /// long it had lived, `age`): its keeper says again what the server before had not taken.
 #[allow(clippy::too_many_arguments)]
 pub async fn adopt(
-    seat: Seat,
-    asker: Id,
+    agent: Id,
+    focus: Context,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    events: mpsc::UnboundedSender<(Id, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
     mut state: State,
@@ -623,7 +623,7 @@ pub async fn adopt(
     let now = Instant::now();
     state.spawned = now.checked_sub(age).unwrap_or(now);
     state.last = now;
-    attach(seat, asker, protocol, events, limits, socket, state, true).await
+    attach(agent, focus, protocol, events, limits, socket, state, true).await
 }
 
 /// A session's background commands that went on through its rollover (see `drain`): where their outputs and marks go
@@ -637,48 +637,48 @@ pub struct Drained {
     pub keeper: Option<u32>,
 }
 
-/// The sessions drained as they rolled over, by seat, until their next session takes them (see `take_drained`).
-static DRAINED: LazyLock<Mutex<HashMap<Seat, Drained>>> = LazyLock::new(Default::default);
+/// The sessions drained as they rolled over, by agent, until their next session takes them (see `take_drained`).
+static DRAINED: LazyLock<Mutex<HashMap<Id, Drained>>> = LazyLock::new(Default::default);
 
-/// A place's session runs under the supervisor that drains it (see `drain`): its drains' folders go in `shown` (as its
+/// The agent's session runs under the supervisor that drains it (see `drain`): its drains' folders go in `shown` (as its
 /// container shows it), which is `host` on the server.
-pub fn supervised(seat: Seat, shown: PathBuf, host: PathBuf) {
-    if let Some(session) = find(seat) {
+pub fn supervised(agent: Id, shown: PathBuf, host: PathBuf) {
+    if let Some(session) = find(agent) {
         *session.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((shown, host));
     }
 }
 
-/// Where a place's live session would be drained to, if it is supervised (see `supervised`).
-pub fn drains_to(seat: Seat) -> Option<(PathBuf, PathBuf)> {
-    find(seat).and_then(|session| session.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
+/// Where the agent's live session would be drained to, if it is supervised (see `supervised`).
+pub fn drains_to(agent: Id) -> Option<(PathBuf, PathBuf)> {
+    find(agent).and_then(|session| session.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
 }
 
-/// What a place's last session left running as it was drained, if it was (taken: once).
-pub fn take_drained(seat: Seat) -> Option<Drained> {
-    DRAINED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&seat)
+/// What the agent's last session left running as it was drained, if it was (taken: once).
+pub fn take_drained(agent: Id) -> Option<Drained> {
+    DRAINED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&agent)
 }
 
 /// How long a drained session's commands may go on, at most.
 pub const DRAIN_HOURS: f64 = 24.0;
 
-/// Whom a place's live session works for now.
-pub fn asker(seat: Seat) -> Option<Id> {
-    find(seat).map(|session| session.asker.load(Ordering::SeqCst))
+/// The request the agent's live session works on now (its focus: where, and for whom).
+pub fn focus(agent: Id) -> Option<Context> {
+    find(agent).map(|session| *session.focus.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
-/// A place's live session works for `asker` from now on (it took their message). Answers whether one is live there.
-pub fn works_for(seat: Seat, asker: Id) -> bool {
-    find(seat).inspect(|session| session.asker.store(asker, Ordering::SeqCst)).is_some()
+/// The agent's live session works on the request `focus` from now on. Answers whether one is live.
+pub fn set_focus(agent: Id, focus: Context) -> bool {
+    find(agent).inspect(|session| *session.focus.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = focus).is_some()
 }
 
 /// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, while a tool
 /// use of its own is under way in the turn the kind of the latest begun, and how many subagents run (as `subagents`
 /// counts them for its limit: never its background commands).
-pub fn activity() -> Vec<(Seat, bool, Option<ToolUse>, usize)> {
-    let sessions: Vec<(Seat, Arc<Session>)> = live().iter().map(|(seat, s)| (*seat, s.clone())).collect();
+pub fn activity() -> Vec<(Id, bool, Option<ToolUse>, usize)> {
+    let sessions: Vec<(Id, Arc<Session>)> = live().iter().map(|(agent, s)| (*agent, s.clone())).collect();
     sessions
         .into_iter()
-        .map(|(seat, session)| {
+        .map(|(agent, session)| {
             let state = *session.state();
             // (Rolling over, from its call to its close: said so, rather than its latest tool use.)
             let tool = if session.rolling.load(Ordering::SeqCst) {
@@ -692,16 +692,16 @@ pub fn activity() -> Vec<(Seat, bool, Option<ToolUse>, usize)> {
             // close, to start a fresh one, is.)
             let awaited = session.awaited.load(Ordering::SeqCst);
             let turn = ((state.running || state.pending > 0) && !state.warming()) || awaited;
-            (seat, turn, tool, crate::subagents::at_work_in(seat))
+            (agent, turn, tool, crate::subagents::at_work_of(agent))
         })
         .collect()
 }
 
-/// Changes the limit of a place's live session (the admin changed the setting): it applies at once. One found at work
+/// Changes the limit of the agent's live session (the admin changed the setting): it applies at once. One found at work
 /// near its new limit is told so as usual (again, if it was told before); one already past it has its twenty minutes
 /// to round things up from now, rather than being cut off. Returns whether a session was live there.
-pub fn set_limit(seat: Seat, limit: Option<Duration>) -> bool {
-    let Some(session) = find(seat) else { return false };
+pub fn set_limit(agent: Id, limit: Option<Duration>) -> bool {
+    let Some(session) = find(agent) else { return false };
     {
         let mut limits = session.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state = session.state();
@@ -714,19 +714,19 @@ pub fn set_limit(seat: Seat, limit: Option<Duration>) -> bool {
     true
 }
 
-/// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, the harness's own
-/// for a resident session, see `harness::Harness::launch`), its input and output through the harness's `protocol`,
-/// with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. A seat has one session at
-/// most (each agent its own in a place).
+/// Spawns the agent's session, working on the request `focus`, from a command the caller built (sandboxed, the
+/// harness's own for a resident session, see `harness::Harness::launch`), its input and output through the harness's
+/// `protocol`, with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. An agent has
+/// one session at most.
 pub fn spawn(
-    seat: Seat,
-    asker: Id,
+    agent: Id,
+    focus: Context,
     mut command: Command,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    events: mpsc::UnboundedSender<(Id, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
-    if is_live(seat) {
+    if is_live(agent) {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
     }
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -736,7 +736,7 @@ pub fn spawn(
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
     let session =
-        new_session(seat, asker, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()), events.clone());
+        new_session(agent, focus, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()), events.clone());
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
         let session = session.clone();
@@ -755,21 +755,21 @@ pub fn spawn(
             }
         });
     }
-    live().insert(seat, session.clone());
+    live().insert(agent, session.clone());
     let output = Output::Pipe { child: Box::new(child), lines: BufReader::new(stdout).lines() };
-    tokio::spawn(run(seat, output, session, events));
+    tokio::spawn(run(agent, output, session, events));
     Ok(())
 }
 
 /// A session's state and ways in, as `spawn` and `spawn_kept` make it.
 fn new_session(
-    seat: Seat,
-    asker: Id,
+    agent: Id,
+    focus: Context,
     limits: Limits,
     protocol: Box<dyn Protocol>,
     input: Input,
     state: State,
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    events: mpsc::UnboundedSender<(Id, Happening)>,
 ) -> Arc<Session> {
     let kept = matches!(input, Input::Kept(_));
     let keeper = match &input {
@@ -777,8 +777,8 @@ fn new_session(
         Input::Pipe(_) => None,
     };
     Arc::new(Session {
-        seat,
-        asker: std::sync::atomic::AtomicI64::new(asker),
+        agent,
+        focus: Mutex::new(focus),
         limits: Mutex::new(limits),
         stdin: tokio::sync::Mutex::new(Some(input)),
         state: Mutex::new(state),
@@ -806,29 +806,29 @@ fn new_session(
 /// Spawns a session as `spawn` does, but kept apart from the server by a keeper listening on `socket` (see `keeper`):
 /// it lives on through the server's restarts.
 pub async fn spawn_kept(
-    seat: Seat,
-    asker: Id,
+    agent: Id,
+    focus: Context,
     command: &Command,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    events: mpsc::UnboundedSender<(Id, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
 ) -> std::io::Result<()> {
-    if is_live(seat) {
+    if is_live(agent) {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
     }
     crate::keeper::launch(command, socket).await.map_err(std::io::Error::other)?;
-    attach(seat, asker, protocol, events, limits, socket, State::new(Instant::now()), false).await
+    attach(agent, focus, protocol, events, limits, socket, State::new(Instant::now()), false).await
 }
 
 /// Takes a session its keeper holds (on `socket`), as `spawn_kept` leaves it or as a restart found it (`adopted`: its
 /// state as it was kept, `state`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attach(
-    seat: Seat,
-    asker: Id,
+    agent: Id,
+    focus: Context,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    events: mpsc::UnboundedSender<(Id, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
     state: State,
@@ -839,68 +839,68 @@ pub(crate) async fn attach(
         return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
     }
     let input = link.input();
-    let session = new_session(seat, asker, limits, protocol, Input::Kept(input.clone()), state, events.clone());
+    let session = new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), state, events.clone());
     if adopted {
         session.phase.send_replace(Phase::Began);
     }
     {
         let mut live = live();
-        if live.contains_key(&seat) {
+        if live.contains_key(&agent) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
         }
-        live.insert(seat, session.clone());
+        live.insert(agent, session.clone());
     }
     let output = Output::Kept { link, input, ended: false };
-    tokio::spawn(run(seat, output, session, events));
+    tokio::spawn(run(agent, output, session, events));
     Ok(())
 }
 
 /// Spawns a session as `spawn` does, with Claude Code's protocol (for the tests, which run a stand-in for it).
 #[cfg(test)]
 pub fn spawn_with(
-    seat: Seat,
-    asker: Id,
+    agent: Id,
+    focus: Context,
     command: Command,
-    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    events: mpsc::UnboundedSender<(Id, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
     use crate::harness::Harness;
     let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
-    spawn(seat, asker, command, protocol, events, limits)
+    spawn(agent, focus, command, protocol, events, limits)
 }
 
-/// Sends a message to a place's session, as its harness reads one. A session about to close (idle too long, stuck,
+/// Sends a message to the agent's session, as its harness reads one. A session about to close (idle too long, stuck,
 /// retiring, rolling over, or near its limit) takes none: the message goes to a new session.
-pub async fn send(seat: Seat, text: &str) -> Result<(), Refused> {
-    write(seat, text, false, false).await
+pub async fn send(agent: Id, text: &str) -> Result<(), Refused> {
+    write(agent, text, false, false).await
 }
 
-/// Tells a place's session something of Polybius's own (that a restart waits, that its limit nears), as a message.
+/// Tells the agent's session something of Polybius's own (that a restart waits, that its limit nears), as a message.
 /// Unlike a message, it goes in even near the session's limit, or while it retires: only a session closing takes none.
-pub async fn tell(seat: Seat, text: &str) -> Result<(), Refused> {
-    write(seat, text, true, false).await
+pub async fn tell(agent: Id, text: &str) -> Result<(), Refused> {
+    write(agent, text, true, false).await
 }
 
-/// Tells a place's session something of Polybius's own as `tell` does, but only into the turn under way: refused
+/// Tells the agent's session something of Polybius's own as `tell` does, but only into the turn under way: refused
 /// (`Refused::NoTurn`) if none runs, so it never begins one.
-pub async fn slip(seat: Seat, text: &str) -> Result<(), Refused> {
-    write(seat, text, true, true).await
+pub async fn slip(agent: Id, text: &str) -> Result<(), Refused> {
+    write(agent, text, true, true).await
 }
 
-/// Pings a place's session to keep its context warm in its model's cache (`text`, Polybius's own word, asking for
+/// Pings the agent's session to keep its context warm in its model's cache (`text`, Polybius's own word, asking for
 /// nothing), as `Happening::Warm` asked: only if it is still due, no turn running and no message waiting (else
 /// `Refused::Busy`). Its turn does not show the agent at work.
-pub async fn warm(seat: Seat, text: &str) -> Result<(), Refused> {
-    let refused = write_as(seat, text, Kind::Warm).await;
+pub async fn warm(agent: Id, text: &str) -> Result<(), Refused> {
+    let refused = write_as(agent, text, Kind::Warm).await;
     if refused.is_err() {
-        cool(seat);
+        cool(agent);
     }
     refused
 }
 
-/// A ping to keep a place's session warm, asked for (`Happening::Warm`), is not sent: it is due again at the next look.
-pub fn cool(seat: Seat) {
-    if let Some(session) = find(seat) {
+/// A ping to keep the agent's session warm, asked for (`Happening::Warm`), is not sent: it is due again at the next look.
+pub fn cool(agent: Id) {
+    if let Some(session) = find(agent) {
         let mut state = session.state();
         if state.warm == Warm::Due {
             state.warm = Warm::No;
@@ -908,39 +908,39 @@ pub fn cool(seat: Seat) {
     }
 }
 
-/// Whether a place's session is ending (rolling over, or retiring): it takes no more work, and closes once it has
+/// Whether the agent's session is ending (rolling over, or retiring): it takes no more work, and closes once it has
 /// finished what it was doing.
-pub fn ending(seat: Seat) -> bool {
-    find(seat).is_some_and(|session| session.rolling.load(Ordering::SeqCst) || session.retiring.load(Ordering::SeqCst))
+pub fn ending(agent: Id) -> bool {
+    find(agent).is_some_and(|session| session.rolling.load(Ordering::SeqCst) || session.retiring.load(Ordering::SeqCst))
 }
 
 /// A message waits for a place's ending session to close (it took none, see `ending`), to start a fresh one: the
 /// session shows at work meanwhile, and one rolling over closes as soon as its turn ends (see `rolled`).
-pub fn awaited(seat: Seat) {
-    if let Some(session) = find(seat) {
+pub fn awaited(agent: Id) {
+    if let Some(session) = find(agent) {
         session.awaited.store(true, Ordering::SeqCst);
         session.check.notify_one();
     }
 }
 
-/// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
+/// Asks the agent's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
 /// background tasks have its overtime, unless a message waits for it to close). Returns whether one was live.
-pub fn roll(seat: Seat) -> bool {
-    let Some(session) = find(seat) else { return false };
+pub fn roll(agent: Id) -> bool {
+    let Some(session) = find(agent) else { return false };
     session.rolling.store(true, Ordering::SeqCst);
     session.check.notify_one();
     true
 }
 
-/// Writes one message to a place's session, as its harness reads it: a message (refused near its limit, while it
+/// Writes one message to the agent's session, as its harness reads it: a message (refused near its limit, while it
 /// retires, or while it rolls over), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
-async fn write(seat: Seat, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
+async fn write(agent: Id, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
     let kind = match (ours, turn_only) {
         (false, _) => Kind::Message,
         (true, false) => Kind::Ours,
         (true, true) => Kind::IntoTurn,
     };
-    write_as(seat, text, kind).await
+    write_as(agent, text, kind).await
 }
 
 /// What is written into a session.
@@ -956,11 +956,11 @@ enum Kind {
     Warm,
 }
 
-/// Writes one message to a place's session, as its harness reads it, of its kind (see `Kind`).
-async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
+/// Writes one message to the agent's session, as its harness reads it, of its kind (see `Kind`).
+async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
     let ours = kind != Kind::Message;
     let turn_only = kind == Kind::IntoTurn;
-    let Some(session) = find(seat) else { return Err(Refused::Gone) };
+    let Some(session) = find(agent) else { return Err(Refused::Gone) };
     let limits = session.limits();
     // (Stamped with the server's time, as everything put into an agent's context.)
     let line = session.protocol().input(&crate::whereabouts::as_written(text));
@@ -1009,9 +1009,9 @@ async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
     Err(Refused::Failed(problem))
 }
 
-/// Stops a place's session now (its process is killed). Returns whether one was live.
-pub fn stop(seat: Seat) -> bool {
-    match find(seat) {
+/// Stops the agent's session now (its process is killed). Returns whether one was live.
+pub fn stop(agent: Id) -> bool {
+    match find(agent) {
         Some(session) => {
             // (The permit is kept if the session is not waiting right now.)
             session.stop.notify_one();
@@ -1021,27 +1021,27 @@ pub fn stop(seat: Seat) -> bool {
     }
 }
 
-/// Stops a place's session, and waits until it has closed.
-pub async fn close(seat: Seat) {
-    let Some(session) = find(seat) else { return };
+/// Stops the agent's session, and waits until it has closed.
+pub async fn close(agent: Id) {
+    let Some(session) = find(agent) else { return };
     session.stop.notify_one();
     let mut phase = session.phase.subscribe();
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
 }
 
-/// Asks a place's session to end once it is idle (its turns answered, its background tasks done), taking no more
+/// Asks the agent's session to end once it is idle (its turns answered, its background tasks done), taking no more
 /// messages meanwhile, and waits until it has closed.
-pub async fn retire(seat: Seat) {
-    let Some(session) = find(seat) else { return };
+pub async fn retire(agent: Id) {
+    let Some(session) = find(agent) else { return };
     session.retiring.store(true, Ordering::SeqCst);
     session.check.notify_one();
     let mut phase = session.phase.subscribe();
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
 }
 
-/// Waits until a place's session begins; false if it closed first (or there is none).
-pub async fn began(seat: Seat) -> bool {
-    let Some(session) = find(seat) else { return false };
+/// Waits until the agent's session begins; false if it closed first (or there is none).
+pub async fn began(agent: Id) -> bool {
+    let Some(session) = find(agent) else { return false };
     let mut phase = session.phase.subscribe();
     matches!(phase.wait_for(|p| *p != Phase::Starting).await.map(|p| *p), Ok(Phase::Began))
 }
@@ -1204,23 +1204,23 @@ pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
 
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
 /// shows it alive.
-fn take(session: &Session, seat: Seat, line: &str, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
+fn take(session: &Session, agent: Id, line: &str, events: &mpsc::UnboundedSender<(Id, Happening)>) {
     session.state().last = Instant::now();
     let said = session.protocol().read(line);
     let said = session.with_relayed(said);
-    take_events(session, seat, said, events);
+    take_events(session, agent, said, events);
 }
 
 /// The commands of Polybius's own tools that a harness of a subscription left running through the workspace tools'
-/// relay, in the session of `seat`, as the relay lists them when they change (see `agent_tools::OwnTools`): counted
+/// relay, in the session of `agent`, as the relay lists them when they change (see `agent_tools::OwnTools`): counted
 /// with the harness's own background tasks, so the session is at work while they run, and a rollover or a retirement
 /// waits for them as it waits for the harness's own.
-pub fn relayed(seat: Seat, tasks: Vec<crate::harness::BackgroundTask>) {
-    let Some(session) = find(seat) else { return };
+pub fn relayed(agent: Id, tasks: Vec<crate::harness::BackgroundTask>) {
+    let Some(session) = find(agent) else { return };
     *session.relayed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tasks;
     let listed = session.listed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let said = session.with_relayed(vec![HarnessEvent::Tasks(listed)]);
-    take_events(&session, seat, said, &session.events.clone());
+    take_events(&session, agent, said, &session.events.clone());
 }
 
 /// A harness's events (`said`) with the commands its relay left running (`relayed`) counted in: its list of background
@@ -1252,9 +1252,9 @@ fn counted_in(
 }
 
 /// What a session's harness and its relay said, as one session's events.
-fn take_events(session: &Session, seat: Seat, said: Vec<HarnessEvent>, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
+fn take_events(session: &Session, agent: Id, said: Vec<HarnessEvent>, events: &mpsc::UnboundedSender<(Id, Happening)>) {
     for event in &said {
-        crate::subagents::took(seat, event);
+        crate::subagents::took(agent, event);
         session.tools().took(event);
     }
     for happening in happenings(said) {
@@ -1276,29 +1276,29 @@ fn take_events(session: &Session, seat: Seat, said: Vec<HarnessEvent>, events: &
             session.phase.send_replace(Phase::Began);
         }
         if happening != Happening::Other {
-            let _ = events.send((seat, happening));
+            let _ = events.send((agent, happening));
         }
     }
 }
 
 /// Whether a session should close now, and why; if not, what its limit asks of it goes to `events`.
-fn look(session: &Session, seat: Seat, events: &mpsc::UnboundedSender<(Seat, Happening)>) -> Option<Why> {
+fn look(session: &Session, agent: Id, events: &mpsc::UnboundedSender<(Id, Happening)>) -> Option<Why> {
     let now = Instant::now();
     let state = *session.state();
     let why = session.closing(&state, now);
     if why.is_none()
         && let Some(happening) = session.limit_due(now)
     {
-        let _ = events.send((seat, happening));
+        let _ = events.send((agent, happening));
     }
     if why.is_none() && session.warm_now(now) {
-        let _ = events.send((seat, Happening::Warm));
+        let _ = events.send((agent, Happening::Warm));
     }
     why
 }
 
 /// Reads a session's events until it exits or closes, keeps its state, and closes it when due.
-async fn run(seat: Seat, mut output: Output, session: Arc<Session>, events: mpsc::UnboundedSender<(Seat, Happening)>) {
+async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc::UnboundedSender<(Id, Happening)>) {
     let limits = session.limits();
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1311,25 +1311,25 @@ async fn run(seat: Seat, mut output: Output, session: Arc<Session>, events: mpsc
             () = session.release.notified(), if session.kept => Some(Why::Released),
             line = output.next(&session) => {
                 let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
-                take(&session, seat, &line, &events);
+                take(&session, agent, &line, &events);
                 output.took(seq).await;
                 None
             }
-            () = session.check.notified() => look(&session, seat, &events),
-            _ = tick.tick() => look(&session, seat, &events),
+            () = session.check.notified() => look(&session, agent, &events),
+            _ = tick.tick() => look(&session, agent, &events),
         };
         let Some(why) = due else { continue };
         // Let go for a restart: its keeper holds it on, as it is (nothing closed, nothing killed).
         if why == Why::Released {
             {
                 let mut live = live();
-                if live.get(&seat).is_some_and(|s| Arc::ptr_eq(s, &session)) {
-                    live.remove(&seat);
+                if live.get(&agent).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                    live.remove(&agent);
                 }
             }
-            tracing::info!("The agent's session in channel {} is let go for a restart, its keeper holding it", seat.place.0);
+            tracing::info!("Agent {agent}'s session is let go for a restart, its keeper holding it");
             session.phase.send_replace(Phase::Closed);
-            let _ = events.send((seat, Happening::Closed { why: Some(why) }));
+            let _ = events.send((agent, Happening::Closed { why: Some(why) }));
             return;
         }
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
@@ -1358,29 +1358,28 @@ async fn run(seat: Seat, mut output: Output, session: Arc<Session>, events: mpsc
         && let Some(((shown, host), commands)) = session.drain_of()
         && let Some(input) = stdin.as_mut()
     {
-        let name = format!("{}-{}-{}", seat.place.0, seat.place.1.unwrap_or(0), crate::db::now());
+        let name = format!("{agent}-{}", crate::db::now());
         let (shown, host) = (shown.join(&name), host.join(&name));
         let ids: Vec<String> = commands.iter().map(|c| c.id.clone()).collect();
         if input.send(crate::drain::line(&shown, &ids, DRAIN_HOURS).as_bytes()).await.is_ok() {
             tracing::info!(
-                "The agent's session in channel {} rolled over with {} command(s) running: drained, they go on",
-                seat.place.0,
+                "Agent {agent}'s session rolled over with {} command(s) running: drained, they go on",
                 commands.len()
             );
             output.let_go();
             DRAINED
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(seat, Drained { shown, host, commands, keeper: session.keeper });
+                .insert(agent, Drained { shown, host, commands, keeper: session.keeper });
             {
                 let mut live = live();
-                if live.get(&seat).is_some_and(|s| Arc::ptr_eq(s, &session)) {
-                    live.remove(&seat);
+                if live.get(&agent).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                    live.remove(&agent);
                 }
             }
-            crate::subagents::ended(seat);
+            crate::subagents::ended(agent);
             session.phase.send_replace(Phase::Closed);
-            let _ = events.send((seat, Happening::Closed { why }));
+            let _ = events.send((agent, Happening::Closed { why }));
             return;
         }
     }
@@ -1391,7 +1390,7 @@ async fn run(seat: Seat, mut output: Output, session: Arc<Session>, events: mpsc
     }
     let draining = async {
         while let Some((seq, line)) = output.next(&session).await {
-            take(&session, seat, &line, &events);
+            take(&session, agent, &line, &events);
             output.took(seq).await;
         }
     };
@@ -1401,7 +1400,7 @@ async fn run(seat: Seat, mut output: Output, session: Arc<Session>, events: mpsc
     output.wait(&session, limits.grace).await;
     let began = session.state().began;
     match why {
-        Some(why) => tracing::info!("The agent's session in channel {} closed ({why:?})", seat.place.0),
+        Some(why) => tracing::info!("Agent {agent}'s session closed ({why:?})"),
         None => {
             let stderr = String::from_utf8_lossy(&session.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
                 .lines()
@@ -1409,19 +1408,19 @@ async fn run(seat: Seat, mut output: Output, session: Arc<Session>, events: mpsc
                 .unwrap_or("no output")
                 .to_owned();
             let when = if began { "" } else { " before its session began" };
-            tracing::warn!("The agent's session in channel {} ended on its own{when}: {stderr}", seat.place.0);
+            tracing::warn!("Agent {agent}'s session ended on its own{when}: {stderr}");
         }
     }
     {
         let mut live = live();
-        if live.get(&seat).is_some_and(|s| Arc::ptr_eq(s, &session)) {
-            live.remove(&seat);
+        if live.get(&agent).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+            live.remove(&agent);
         }
     }
     // (Its subagents ended with it.)
-    crate::subagents::ended(seat);
+    crate::subagents::ended(agent);
     session.phase.send_replace(Phase::Closed);
-    let _ = events.send((seat, Happening::Closed { why }));
+    let _ = events.send((agent, Happening::Closed { why }));
 }
 
 #[cfg(test)]
@@ -1447,8 +1446,22 @@ pub(crate) mod tests {
         String::from_utf8(code.protocol(true).input(text)).unwrap().trim_end_matches('\n').to_owned()
     }
 
-    pub(crate) fn state(place: Seat) -> Option<State> {
-        find(place).map(|session| *session.state())
+    /// Tests whose sessions are of an agent every test workspace has (its id the same in each) take turns with it: an
+    /// agent has one session at most.
+    pub(crate) async fn agent_turn(agent: Id) -> tokio::sync::OwnedMutexGuard<()> {
+        type Turns = HashMap<Id, Arc<tokio::sync::Mutex<()>>>;
+        static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Default::default);
+        let turn = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(agent).or_default().clone();
+        turn.lock_owned().await
+    }
+
+    /// A request of `asker`'s to the agent `agent` (in a place of the agent's own number).
+    pub(crate) fn asked(agent: Id, asker: Id) -> Context {
+        Context::new((agent, None), asker, None)
+    }
+
+    pub(crate) fn state(agent: Id) -> Option<State> {
+        find(agent).map(|session| *session.state())
     }
 
     #[test]
@@ -1781,7 +1794,7 @@ pub(crate) mod tests {
         warm_for: Duration::ZERO,
     };
 
-    pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>) -> Happening {
+    pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>) -> Happening {
         let (_, happening) =
             tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("an event in time").expect("an event");
         happening
@@ -1835,7 +1848,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_waiting_on_its_background_task_is_kept_warm_for_a_while_unseen() {
-        let place = Seat::new((9031, None), 7);
+        let place = 9031007;
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(30),
@@ -1843,7 +1856,7 @@ pub(crate) mod tests {
             warm_for: Duration::from_millis(2500),
             ..QUICK
         };
-        spawn_with(place, 7, fake_claude("warm"), sender, limits).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("warm"), sender, limits).unwrap();
         send(place, "hold").await.unwrap();
         while next(&mut events).await != (Happening::Result { text: "Started it.".into(), is_error: false }) {}
         // Its task runs: pinged once its last request is old enough, it answers quiet, never shown at work.
@@ -1857,7 +1870,7 @@ pub(crate) mod tests {
                     pings += 1;
                 }
                 Happening::Turn | Happening::Taken => {
-                    let shown = activity().into_iter().find(|(seat, ..)| *seat == place).map(|(_, turn, ..)| turn);
+                    let shown = activity().into_iter().find(|(agent, ..)| *agent == place).map(|(_, turn, ..)| turn);
                     assert_eq!(shown, Some(false), "a ping's turn is not shown");
                 }
                 Happening::Result { text, .. } => assert_eq!(text, "quiet"),
@@ -1877,7 +1890,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_kept_apart_by_its_keeper_works_as_any_other() {
-        let place = Seat::new((9020, Some(1)), 7);
+        let place = 9020017;
         let (sender, mut events) = mpsc::unbounded_channel();
         // Its keeper, in this process: the session's process its child, on a socket in the session's folder.
         let sockets = folder("kept").join("sockets");
@@ -1890,7 +1903,7 @@ pub(crate) mod tests {
         let keeper = tokio::spawn(crate::keeper::serve(listener, child));
         use crate::harness::Harness;
         let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
-        attach(place, 7, protocol, sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        attach(place, asked(place, 7), protocol, sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_live(place));
         send(place, "hello").await.unwrap();
         assert!(began(place).await);
@@ -1912,7 +1925,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_kept_session_let_go_for_a_restart_is_taken_back_where_it_was() {
-        let place = Seat::new((9021, None), 7);
+        let place = 9021007;
         let (sender, mut events) = mpsc::unbounded_channel();
         let sockets = folder("kept-restart").join("sockets");
         std::fs::create_dir_all(&sockets).unwrap();
@@ -1923,7 +1936,7 @@ pub(crate) mod tests {
         let keeper = tokio::spawn(crate::keeper::serve(listener, command.spawn().unwrap()));
         use crate::harness::Harness;
         let protocol = || crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
-        attach(place, 7, protocol(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        attach(place, asked(place, 7), protocol(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_kept(place));
         // It starts a task in the background, answers, and is let go while the task runs.
         send(place, "go on in the background").await.unwrap();
@@ -1940,7 +1953,7 @@ pub(crate) mod tests {
         // Meanwhile its task ends and it says so to no one: its keeper keeps it.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let (sender, mut events) = mpsc::unbounded_channel();
-        adopt(place, 7, protocol(), sender, QUICK, &socket, kept, age).await.unwrap();
+        adopt(place, asked(place, 7), protocol(), sender, QUICK, &socket, kept, age).await.unwrap();
         assert!(is_live(place) && is_kept(place));
         assert!(state(place).unwrap().began);
         // What it said while no server was there comes now, and it goes on: idle, it closes.
@@ -1960,12 +1973,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_answers_works_in_the_background_and_closes_when_idle() {
-        let place = Seat::new((9001, Some(1)), 7);
+        let place = 9001017;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("idle"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("idle"), sender, QUICK).unwrap();
         assert!(is_live(place));
-        assert_eq!(asker(place), Some(7));
-        assert!(spawn_with(place, 7, fake_claude("idle"), mpsc::unbounded_channel().0, QUICK).is_err());
+        assert_eq!(focus(place).map(|f| f.asker), Some(7));
+        assert!(spawn_with(place, asked(place, 7), fake_claude("idle"), mpsc::unbounded_channel().0, QUICK).is_err());
 
         send(place, "hello").await.unwrap();
         assert!(began(place).await);
@@ -2002,9 +2015,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_notice_goes_only_into_a_turn_and_a_rollover_closes_once_it_ends() {
-        let place = Seat::new((9013, None), 7);
+        let place = 9013007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("roll"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("roll"), sender, QUICK).unwrap();
         // With no turn under way, what may only go into one is refused: it begins none.
         assert_eq!(slip(place, "A notice.").await, Err(Refused::NoTurn));
         send(place, "fill").await.unwrap();
@@ -2036,9 +2049,9 @@ pub(crate) mod tests {
         assert_eq!(closed, Some(Why::Rolled));
         assert!(!is_live(place));
         // One with nothing to do closes at once.
-        let idle = Seat::new((9014, None), 7);
+        let idle = 9014007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(idle, 7, fake_claude("roll"), sender, QUICK).unwrap();
+        spawn_with(idle, asked(idle, 7), fake_claude("roll"), sender, QUICK).unwrap();
         send(idle, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert!(roll(idle));
@@ -2049,9 +2062,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_stops_or_ends_on_its_own() {
-        let place = Seat::new((9002, None), 7);
+        let place = 9002007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("stop"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("stop"), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
@@ -2070,9 +2083,9 @@ pub(crate) mod tests {
             }
         }
 
-        let place = Seat::new((9002, Some(2)), 7);
+        let place = 9002027;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("exit"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("exit"), sender, QUICK).unwrap();
         send(place, "exit").await.unwrap();
         loop {
             if let Happening::Closed { why } = next(&mut events).await {
@@ -2088,20 +2101,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn two_agents_keep_their_own_sessions_in_one_place() {
         // Two agents in one thread (or in their own direct conversation): each has its own session there.
-        let (one, other) = (Seat::new((9015, Some(2)), 7), Seat::new((9015, Some(2)), 8));
+        let (one, other) = (9015027, 9015028);
         let (sender, mut events) = mpsc::unbounded_channel();
         let patient = Limits { idle: Duration::from_secs(30), ..QUICK };
-        spawn_with(one, 1, fake_claude("two-agents"), sender.clone(), patient).unwrap();
-        spawn_with(other, 2, fake_claude("two-agents-other"), sender, patient).unwrap();
+        spawn_with(one, asked(one, 1), fake_claude("two-agents"), sender.clone(), patient).unwrap();
+        spawn_with(other, asked(other, 2), fake_claude("two-agents-other"), sender, patient).unwrap();
         assert!(is_live(one) && is_live(other));
-        assert_eq!((asker(one), asker(other)), (Some(1), Some(2)));
-        assert_eq!(live_seats().iter().filter(|seat| seat.place == one.place).count(), 2);
-        // A message goes into the seat it is sent to, and only its events come back.
+        assert_eq!((focus(one).map(|f| f.asker), focus(other).map(|f| f.asker)), (Some(1), Some(2)));
+        assert_eq!(live_agents().iter().filter(|agent| [one, other].contains(agent)).count(), 2);
+        // A message goes into the agent it is sent to, and only its events come back.
         send(other, "hello").await.unwrap();
         loop {
-            let (seat, happening) =
+            let (agent, happening) =
                 tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("an event");
-            assert_eq!(seat, other, "{happening:?}");
+            assert_eq!(agent, other, "{happening:?}");
             if matches!(happening, Happening::Result { .. }) {
                 break;
             }
@@ -2118,14 +2131,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_near_its_limit_takes_no_message() {
-        let place = Seat::new((9003, None), 7);
+        let place = 9003007;
         let (sender, _events) = mpsc::unbounded_channel();
         let limits = Limits { last_call: Duration::from_secs(60), ..QUICK };
-        spawn_with(place, 7, fake_claude("last-call"), sender, limits).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("last-call"), sender, limits).unwrap();
         assert_eq!(send(place, "hello").await, Err(Refused::Ending));
-        assert_eq!(send(Seat::new((9003, Some(404)), 7), "hello").await, Err(Refused::Gone));
-        // (Nor another agent's seat in the same place.)
-        assert_eq!(send(Seat::new((9003, None), 8), "hello").await, Err(Refused::Gone));
+        assert_eq!(send(9007047, "hello").await, Err(Refused::Gone));
+        // (Nor another agent's.)
+        assert_eq!(send(9003008, "hello").await, Err(Refused::Gone));
         // Polybius's own word still goes in.
         assert_eq!(tell(place, "Polybius restarts soon.").await, Ok(()));
         close(place).await;
@@ -2134,9 +2147,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_retiring_session_answers_then_closes() {
-        let place = Seat::new((9004, None), 7);
+        let place = 9004007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("retire"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("retire"), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         let retiring = tokio::spawn(retire(place));
@@ -2160,9 +2173,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_renewing_session_takes_messages_until_it_is_idle() {
-        let place = Seat::new((9016, None), 7);
+        let place = 9016007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("renew"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("renew"), sender, QUICK).unwrap();
         // Taken back from another version while its background task runs: it renews itself once idle, and meanwhile
         // still takes messages (its background tasks may run for hours).
         send(place, "hold it in the background").await.unwrap();
@@ -2192,12 +2205,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_stuck_write_never_holds_a_stop_back() {
-        let place = Seat::new((9005, None), 7);
+        let place = 9005007;
         let (sender, mut events) = mpsc::unbounded_channel();
         // It never reads its input, so a long message fills the pipe and its write hangs.
         let mut deaf = Command::new("sleep");
         deaf.arg("30");
-        spawn_with(place, 7, deaf, sender, QUICK).unwrap();
+        spawn_with(place, asked(place, 7), deaf, sender, QUICK).unwrap();
         let long = "x".repeat(1 << 20);
         let writing = tokio::spawn(async move { send(place, &long).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2208,12 +2221,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_closing_session_still_answers_what_it_was_given() {
-        let place = Seat::new((9006, None), 7);
+        let place = 9006007;
         let (sender, mut events) = mpsc::unbounded_channel();
         // It reaches its limit while its background task runs: its input is closed, and its answer still read.
         let limits =
             Limits { limit: Some(Duration::from_millis(500)), last_call: Duration::ZERO, overtime: Duration::ZERO, ..QUICK };
-        spawn_with(place, 7, fake_claude("limit"), sender, limits).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("limit"), sender, limits).unwrap();
         send(place, "go on in the background").await.unwrap();
         let mut seen = Vec::new();
         loop {
@@ -2229,7 +2242,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(folder("limit")).unwrap();
     }
     /// Reads a session's events until its limit asks something of it (or it closes): what, and when.
-    async fn limit_news(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>) -> (Happening, Instant) {
+    async fn limit_news(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>) -> (Happening, Instant) {
         loop {
             let happening = next(events).await;
             if matches!(happening, Happening::Nearing { .. } | Happening::Reached | Happening::Closed { .. }) {
@@ -2240,7 +2253,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_at_work_is_told_before_its_limit_and_at_it_then_has_its_overtime() {
-        let place = Seat::new((9010, None), 7);
+        let place = 9010007;
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(5),
@@ -2250,7 +2263,7 @@ pub(crate) mod tests {
             ..QUICK
         };
         let spawned = Instant::now();
-        spawn_with(place, 7, fake_claude("overtime"), sender, limits).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("overtime"), sender, limits).unwrap();
         // It leaves a task running: at work, and told nothing yet.
         send(place, "hold it").await.unwrap();
         // Near its limit: told to round things up, with when it comes; it takes no more messages.
@@ -2275,7 +2288,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_told_to_finish_closes_once_it_has() {
-        let place = Seat::new((9011, None), 7);
+        let place = 9011007;
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(5),
@@ -2284,7 +2297,7 @@ pub(crate) mod tests {
             overtime: Duration::from_secs(20),
             ..QUICK
         };
-        spawn_with(place, 7, fake_claude("finish"), sender, limits).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("finish"), sender, limits).unwrap();
         send(place, "hold it").await.unwrap();
         assert!(matches!(limit_news(&mut events).await.0, Happening::Nearing { .. }));
         let (reached, at) = limit_news(&mut events).await;
@@ -2308,10 +2321,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_limit_changed_applies_to_the_session_running() {
-        let place = Seat::new((9012, None), 7);
+        let place = 9012007;
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits { idle: Duration::from_secs(5), last_call: Duration::from_millis(800), ..QUICK };
-        spawn_with(place, 7, fake_claude("changed"), sender, limits).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("changed"), sender, limits).unwrap();
         send(place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Lowered below its age, it is not cut off: it has its time to round things up, from now.
@@ -2333,7 +2346,7 @@ pub(crate) mod tests {
     }
 
     /// Reads a session's events until it has answered `answers` times; the answers' texts.
-    async fn until_answered(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>, answers: usize) -> Vec<String> {
+    async fn until_answered(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>, answers: usize) -> Vec<String> {
         let mut said = Vec::new();
         while said.len() < answers {
             match next(events).await {
@@ -2349,7 +2362,7 @@ pub(crate) mod tests {
     const WATCHFUL: Limits = Limits { idle: Duration::from_millis(600), silent: Duration::from_millis(1500), ..QUICK };
 
     /// Waits until the session closes, and says why.
-    async fn closed(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>) -> Option<Why> {
+    async fn closed(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>) -> Option<Why> {
         loop {
             if let Happening::Closed { why } = next(events).await {
                 return why;
@@ -2359,9 +2372,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_subagent_finishing_in_the_background_leaves_nothing_at_work() {
-        let place = Seat::new((9007, None), 7);
+        let place = 9007007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("subagent"), sender, WATCHFUL).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("subagent"), sender, WATCHFUL).unwrap();
         send(place, "ask a subagent").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Its steps come while no turn runs: only its task keeps the session at work.
@@ -2387,9 +2400,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_message_sent_as_a_background_task_ends() {
-        let place = Seat::new((9008, None), 7);
+        let place = 9008007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("race"), sender, WATCHFUL).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("race"), sender, WATCHFUL).unwrap();
         send(place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // The message's turn, then the one it begins by itself for the task.
@@ -2402,9 +2415,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_message_and_news_during_a_turn_go_into_it() {
-        let place = Seat::new((9009, None), 7);
+        let place = 9009007;
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, 7, fake_claude("fold"), sender, WATCHFUL).unwrap();
+        spawn_with(place, asked(place, 7), fake_claude("fold"), sender, WATCHFUL).unwrap();
         send(place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         send(place, "slow down").await.unwrap();

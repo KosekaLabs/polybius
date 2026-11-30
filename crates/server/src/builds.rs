@@ -675,7 +675,7 @@ fn quiet() -> bool {
         && crate::subagents::at_work() == 0
         && crate::resident::activity()
             .into_iter()
-            .all(|(place, busy, _, subagents)| !busy && subagents == 0 && !crate::resident::in_background(place))
+            .all(|(agent, busy, _, subagents)| !busy && subagents == 0 && !crate::resident::in_background(agent))
 }
 
 /// Cleans the build folders by itself, as long as the server runs: once a day and after an update, each at the first

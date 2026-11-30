@@ -217,8 +217,8 @@ pub struct Wait {
     pub closing: Duration,
     /// How often it looks.
     pub poll: Duration,
-    /// The places it waits for: every one, but in tests.
-    pub among: fn(crate::jobs::Place) -> bool,
+    /// The agents it waits for: every one, but in tests.
+    pub among: fn(Id) -> bool,
 }
 
 /// Where a restart's wait stands, as it is shown.
@@ -250,7 +250,7 @@ impl Drop for Quiet {
 /// How many conversations the agent is at work in, among the places `among` takes: its resident sessions at work
 /// (bringing their changes in included), the requests let in and still starting, and the piece of work on the shared
 /// copies.
-fn at_work(among: fn(crate::jobs::Place) -> bool) -> usize {
+fn at_work(among: fn(Id) -> bool) -> usize {
     let starting = GATE.borrow().starting;
     starting + session::busy(among).len() + usize::from(TURN.try_lock().is_err())
 }
@@ -337,7 +337,7 @@ const RELEASED: &str = "A note from Polybius: Polybius restarts now. Your sessio
 
 /// Holds a safe point if nothing is at work (among the places `among` takes): from then on nothing new starts. A
 /// request let in just before is seen, and then nothing is held. Answers whether it holds one.
-fn hold_if_idle(among: fn(crate::jobs::Place) -> bool) -> bool {
+fn hold_if_idle(among: fn(Id) -> bool) -> bool {
     if at_work(among) > 0 {
         return false;
     }
@@ -1539,7 +1539,7 @@ pub(crate) async fn ask_for(
     let unmerged = unmerged::told(state, me, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
     let tasks = crate::tasks::told(state, me, asker).await;
-    let running = crate::bash_gate::still_running(crate::jobs::Seat::new(place, me.id));
+    let running = crate::bash_gate::still_running(me.id);
     let who = crate::notices::writer(state, asker, message).await;
     let ask = asking(&who, me, notified.then_some(message.id), again, None);
     [Some(ask), Some(tasks), unmerged, unsent, Some(subagents), running].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
@@ -1999,7 +1999,7 @@ fn to_post(speaks: bool, at: crate::jobs::Seat, answer: Result<String, String>) 
         if !speaks {
             return text;
         }
-        crate::speaking::turn_ended(at, &text);
+        crate::speaking::turn_ended(at.agent, &text);
         String::new()
     })
 }
@@ -2103,7 +2103,7 @@ pub async fn work(
     // sessions at work. (It can be stopped while it waits.)
     let place_lock = session::place_lock(job.seat());
     let (_place, _turn, _slot) = loop {
-        let ready = match (place_lock.try_lock(), crate::resident::is_live(job.seat()), TURN.try_lock(), try_slot()) {
+        let ready = match (place_lock.try_lock(), crate::resident::is_live(job.seat().agent), TURN.try_lock(), try_slot()) {
             (Ok(place), false, Ok(turn), Some(slot)) => Some((place, turn, slot)),
             _ => None,
         };
@@ -2154,7 +2154,7 @@ pub async fn work(
     real_folders(state.layout.root(), &state.layout.session_inbox(job.place()))?;
     // Its last turn there ended with text outside a tool call: what it is given now says so first, if the session goes on
     // (a new one has no such turn behind it).
-    let noted = crate::speaking::take(job.seat());
+    let noted = crate::speaking::take(job.seat().agent);
     // Whether it runs again in a fresh session already, its run having failed for want of room.
     let mut anew = false;
     let run = loop {
@@ -2170,7 +2170,7 @@ pub async fn work(
         // instruction, or what Polybius tells it.
         let ask = match asked {
             Asked::Standing(standing) | Asked::Told(standing) => {
-                let running = crate::bash_gate::still_running(job.seat()).map(|r| format!("\n\n{r}")).unwrap_or_default();
+                let running = crate::bash_gate::still_running(job.seat().agent).map(|r| format!("\n\n{r}")).unwrap_or_default();
                 format!("{standing}\n\n{}{running}", crate::subagents::told(state, me.id).await)
             }
             Asked::Message | Asked::Again => {
@@ -5016,18 +5016,18 @@ pub(crate) mod tests {
         let at = crate::jobs::Seat::new((94_001, Some(3)), 7);
         // With its tools: nothing posted, and its next input is told; nothing is sent now.
         assert_eq!(to_post(true, at, Ok("Here is the logo.".into())), Ok(String::new()));
-        assert!(crate::speaking::take(at).any());
+        assert!(crate::speaking::take(at.agent).any());
         // Quiet, or nothing: nothing posted, nothing to tell.
         for said in ["quiet", ""] {
             assert_eq!(to_post(true, at, Ok(said.into())), Ok(String::new()));
-            assert!(!crate::speaking::take(at).any());
+            assert!(!crate::speaking::take(at.agent).any());
         }
         // A failure stays one (Polybius says it, in its own words), and tells it nothing.
         assert_eq!(to_post(true, at, Err("it broke".into())), Err("it broke".into()));
-        assert!(!crate::speaking::take(at).any());
+        assert!(!crate::speaking::take(at.agent).any());
         // Without its tools, its final text is its answer.
         assert_eq!(to_post(false, at, Ok("Here.".into())), Ok("Here.".into()));
-        assert!(!crate::speaking::take(at).any());
+        assert!(!crate::speaking::take(at.agent).any());
     }
 
     #[test]
@@ -5129,7 +5129,7 @@ pub(crate) mod tests {
     }
 
     /// A restart's wait, quick enough for a test, for the places `among` takes only.
-    pub(crate) fn quick_wait(among: fn(crate::jobs::Place) -> bool, cap: Duration) -> Wait {
+    pub(crate) fn quick_wait(among: fn(Id) -> bool, cap: Duration) -> Wait {
         Wait {
             cap,
             note: "An update is waiting to restart Polybius: finish what is under way, then end your turn.".into(),
@@ -5149,7 +5149,7 @@ pub(crate) mod tests {
 
     /// Reads a session's events until it closes: what it answered, and why it closed.
     async fn until_closed(
-        events: &mut mpsc::UnboundedReceiver<(crate::jobs::Seat, Happening)>,
+        events: &mut mpsc::UnboundedReceiver<(Id, Happening)>,
     ) -> (Vec<String>, Option<resident::Why>) {
         let mut answers = Vec::new();
         loop {
@@ -5164,9 +5164,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_restart_waits_until_the_agent_is_idle_and_the_conversations_go_on() {
         let _one = one_restart_at_a_time().await;
-        let (busy, other) = (crate::jobs::Seat::new((9101, None), 7), crate::jobs::Seat::new((9104, None), 7));
+        let (busy, other): (Id, Id) = (9101, 9104);
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(busy, 7, fake_claude("safe-point"), sender, QUICK).unwrap();
+        resident::spawn_with(busy, crate::jobs::Context::new((9101, None), 7, None), fake_claude("safe-point"), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
         resident::send(busy, "go on in the background").await.unwrap();
@@ -5174,7 +5174,7 @@ pub(crate) mod tests {
         let waiting = {
             let told = told.clone();
             tokio::spawn(async move {
-                let wait = quick_wait(|at| at.0 == 9101 || at.0 == 9104, Duration::from_secs(20));
+                let wait = quick_wait(|agent| agent == 9101 || agent == 9104, Duration::from_secs(20));
                 safe_point(&wait, move |stage| told.lock().unwrap().push(stage)).await
             })
         };
@@ -5184,7 +5184,7 @@ pub(crate) mod tests {
         assert!(!paused());
         drop(starting().expect("a request is let in while the restart waits"));
         let (sender, mut other_events) = mpsc::unbounded_channel();
-        resident::spawn_with(other, 7, fake_claude("safe-point-other"), sender, QUICK).unwrap();
+        resident::spawn_with(other, crate::jobs::Context::new((9104, None), 7, None), fake_claude("safe-point-other"), sender, QUICK).unwrap();
         resident::send(other, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut other_events).await {
@@ -5230,15 +5230,15 @@ pub(crate) mod tests {
     async fn a_restart_past_its_cap_tells_the_sessions_then_stops_them() {
         let _one = one_restart_at_a_time().await;
         // One session holds a background task until its next message; the other never reads what it is sent.
-        let (held, deaf) = (crate::jobs::Seat::new((9102, None), 7), crate::jobs::Seat::new((9103, None), 7));
+        let (held, deaf): (Id, Id) = (9102, 9103);
         let (sender, mut held_events) = mpsc::unbounded_channel();
         // (It would close on its own once idle, before the end of the wait, with the quick limits.)
         let patient = resident::Limits { idle: Duration::from_secs(30), ..QUICK };
-        resident::spawn_with(held, 7, fake_claude("cap"), sender, patient).unwrap();
+        resident::spawn_with(held, crate::jobs::Context::new((9102, None), 7, None), fake_claude("cap"), sender, patient).unwrap();
         let (sender, mut deaf_events) = mpsc::unbounded_channel();
         let mut never_reads = tokio::process::Command::new("sleep");
         never_reads.arg("30");
-        resident::spawn_with(deaf, 7, never_reads, sender, QUICK).unwrap();
+        resident::spawn_with(deaf, crate::jobs::Context::new((9103, None), 7, None), never_reads, sender, QUICK).unwrap();
         resident::send(held, "hold it").await.unwrap();
         resident::send(deaf, "hello").await.unwrap();
         loop {
@@ -5249,7 +5249,7 @@ pub(crate) mod tests {
         }
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let started = Instant::now();
-        let wait = quick_wait(|at| at.0 == 9102 || at.0 == 9103, Duration::from_millis(500));
+        let wait = quick_wait(|agent| agent == 9102 || agent == 9103, Duration::from_millis(500));
         let quiet = {
             let told = told.clone();
             safe_point(&wait, move |stage| told.lock().unwrap().push(stage)).await
