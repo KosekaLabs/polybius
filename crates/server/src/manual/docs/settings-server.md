@@ -1,6 +1,6 @@
 # Server settings
 
-The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, model providers, admins, backups, the archive, build folders, transcription, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
+The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, admins, backups, the archive, build folders, transcription, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
 
 ## Where they are
 
@@ -23,14 +23,6 @@ What runs, what its source has that is not in it yet, and how Polybius updates (
 ## Workspaces
 
 The server's workspaces: each has its own people, channels and agent, and its heads invite people into it. Each is listed with one's role there (Head, Member, Agent), **Open** (switch to it), **Join** or **Not now** for one one is invited to, and **Shown** (whether it shows in one's switcher). **New workspace** (admins): its Name, then Create the workspace; one is its head, and invites people into it from its settings. On the server: `polybius workspaces`, `polybius workspace create`.
-
-## Providers
-
-Where agents working through OpenCode, and the suggestions, get their models: an API, or a server on this machine.
-
-- **Add a provider**: its Name, its Kind (choose its kind), its Address (with `/v1`) and its API key, if it needs one. **Every workspace**: shared by the installation's workspaces (only an admin changes it).
-- Each provider: its usage over the last 30 days, **Replace the key**, **Remove**.
-- Keys stay on the server, sealed: an agent's container never holds one. Its harness reaches the provider through Polybius, with a token valid only for its session.
 
 ## Admins
 
