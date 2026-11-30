@@ -2,11 +2,14 @@
 //! time a browser asks for it (in Brotli, or gzip for a browser without it), and the compressed bytes kept, so the
 //! next browsers get them at once rather than the file compressed again for each.
 //!
-//! A file is known by the folder it is served from, its path in the address, and what the file server says of it (when
-//! it last changed, its length): a new build of the client brings new files, compressed anew, in place of the old.
-//! Two requests for a file not compressed yet wait for the same compression (a page's preload of its WebAssembly, and
-//! the load itself, ask for it together). What is kept is held to [`KEPT`] bytes, the files used least lately dropped
-//! first. The official client's files are compressed in Brotli as the server starts (see [`warm`]), before anyone asks.
+//! A file is known by the file it is on disk (its path in the address decoded and resolved in its folder, as the file
+//! server resolves it, so `/app.js` and `/%61pp.js` are one), and what the file server says of it (when it last
+//! changed, its length): a new build of the client brings new files, compressed anew, in place of the old. Two requests
+//! for a file not compressed yet wait for the same compression (a page's preload of its WebAssembly, and the load
+//! itself, ask for it together). At most [`AT_ONCE`] files are compressed at once: while they are, another file is
+//! served as it is (compressed for a later request). What is kept is held to [`KEPT`] bytes, those being compressed
+//! counted at their length, the files used least lately dropped first. The official client's files are compressed in
+//! Brotli as the server starts (see [`warm`]), before anyone asks.
 //!
 //! The rest of the server's answers (its API) are still compressed as they go, by the layer in `main`: an answer
 //! compressed here says so (`Content-Encoding`), and that layer leaves it alone.
@@ -14,10 +17,10 @@
 use std::{
     collections::HashMap,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -27,7 +30,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::Response,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use tower::ServiceExt;
 use tower_http::services::ServeDir;
 
@@ -35,6 +38,8 @@ use tower_http::services::ServeDir;
 const KEPT: u64 = 256 * 1024 * 1024;
 /// A file longer than this is served as it is (no client file is near it).
 const LONGEST: u64 = 512 * 1024 * 1024;
+/// How many files are compressed at once, at most.
+const AT_ONCE: usize = 2;
 /// Brotli's quality and window: quick enough for the largest client file as the server starts, and close to its best.
 const BROTLI_QUALITY: u32 = 6;
 const BROTLI_WINDOW: u32 = 22;
@@ -117,18 +122,64 @@ fn compressible(headers: &HeaderMap) -> bool {
         || matches!(kind, "application/javascript" | "application/wasm" | "application/json" | "image/svg+xml")
 }
 
-/// A file as kept: what the file server said of it when it was compressed, and its compressed bytes once they are
-/// (none when compressing it gained nothing).
+/// A file as kept: what the file server said of it when it was compressed, its compressed bytes once they are (none
+/// when compressing it gained nothing), and whether it is being compressed.
 struct Entry {
     changed: String,
     length: u64,
     bytes: OnceCell<Option<Bytes>>,
+    compressing: AtomicBool,
     used: AtomicU64,
 }
 
-type Key = (PathBuf, String, Encoding);
+impl Entry {
+    /// The bytes it holds, or will once compressed (at most its length).
+    fn size(&self) -> u64 {
+        match self.bytes.get() {
+            Some(bytes) => bytes.as_ref().map_or(0, |b| b.len() as u64),
+            None if self.compressing.load(Ordering::Relaxed) => self.length,
+            None => 0,
+        }
+    }
+}
+
+/// A file kept: the file on disk, and its encoding.
+type Key = (PathBuf, Encoding);
 
 static KEPT_FILES: LazyLock<Mutex<HashMap<Key, Arc<Entry>>>> = LazyLock::new(Default::default);
+/// The compressions under way (see [`AT_ONCE`]).
+static COMPRESSIONS: Semaphore = Semaphore::const_new(AT_ONCE);
+
+/// The file an address's path names in `folder`, as the file server resolves it: decoded, `.` left out; none for a path
+/// it refuses (`..`, a root, one that is not UTF-8 once decoded).
+fn resolved(folder: &Path, path: &str) -> Option<PathBuf> {
+    let encoded = path.trim_start_matches('/').as_bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut at = 0;
+    while at < encoded.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (encoded[at], encoded.get(at + 1).copied().and_then(hex), encoded.get(at + 2).copied().and_then(hex)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    let mut file = folder.to_path_buf();
+    for component in Path::new(&decoded).components() {
+        match component {
+            Component::Normal(part) => file.push(part),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+        }
+    }
+    Some(file)
+}
 /// Moves forward at each use, to tell which file was used least lately.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
@@ -137,7 +188,13 @@ fn entry(key: Key, changed: &str, length: u64) -> Arc<Entry> {
     let mut kept = KEPT_FILES.lock().unwrap_or_else(PoisonError::into_inner);
     let found = kept.get(&key).filter(|e| e.changed == changed && e.length == length).cloned();
     let entry = found.unwrap_or_else(|| {
-        let made = Arc::new(Entry { changed: changed.to_owned(), length, bytes: OnceCell::new(), used: AtomicU64::new(0) });
+        let made = Arc::new(Entry {
+            changed: changed.to_owned(),
+            length,
+            bytes: OnceCell::new(),
+            compressing: AtomicBool::new(false),
+            used: AtomicU64::new(0),
+        });
         kept.insert(key, made.clone());
         made
     });
@@ -145,16 +202,15 @@ fn entry(key: Key, changed: &str, length: u64) -> Arc<Entry> {
     entry
 }
 
-/// Drops the files used least lately until what is kept fits in [`KEPT`].
+/// Drops the files used least lately until what is kept, and what is being compressed, fits in [`KEPT`].
 fn trim() {
     let mut kept = KEPT_FILES.lock().unwrap_or_else(PoisonError::into_inner);
-    let size = |e: &Entry| e.bytes.get().and_then(Option::as_ref).map_or(0, |b| b.len() as u64);
-    let mut total: u64 = kept.values().map(|e| size(e)).sum();
+    let mut total: u64 = kept.values().map(|e| e.size()).sum();
     if total <= KEPT {
         return;
     }
     let mut by_use: Vec<(u64, Key, u64)> =
-        kept.iter().map(|(k, e)| (e.used.load(Ordering::Relaxed), k.clone(), size(e))).collect();
+        kept.iter().map(|(k, e)| (e.used.load(Ordering::Relaxed), k.clone(), e.size())).collect();
     by_use.sort_by_key(|(used, ..)| *used);
     for (_, key, bytes) in by_use {
         if total <= KEPT {
@@ -168,18 +224,23 @@ fn trim() {
 /// Serves `request` from `folder` with `files` (a `ServeDir` of it), the file compressed once and kept when the
 /// browser takes Brotli or gzip.
 pub async fn serve(files: ServeDir, folder: &Path, request: Request) -> Response {
+    serve_with(files, folder, request, &COMPRESSIONS).await
+}
+
+/// [`serve`], compressing under `compressions`.
+async fn serve_with(files: ServeDir, folder: &Path, request: Request, compressions: &Semaphore) -> Response {
     let encoding = (request.method() == Method::GET && !request.headers().contains_key(header::RANGE))
         .then(|| chosen(request.headers()))
         .flatten();
-    let path = request.uri().path().to_owned();
+    let file = resolved(folder, request.uri().path());
     let Ok(served) = files.oneshot(request).await;
     let response = served.map(Body::new);
-    let Some(encoding) = encoding else { return response };
-    compressed(response, folder, path, encoding).await
+    let (Some(encoding), Some(file)) = (encoding, file) else { return response };
+    compressed(response, file, encoding, compressions).await
 }
 
-/// `response`, a whole file the file server gave, in `encoding` if it is worth it.
-async fn compressed(response: Response, folder: &Path, path: String, encoding: Encoding) -> Response {
+/// `response`, the whole file `file` the file server gave, in `encoding` if it is worth it.
+async fn compressed(response: Response, file: PathBuf, encoding: Encoding, compressions: &Semaphore) -> Response {
     let headers = response.headers();
     if response.status() != StatusCode::OK || headers.contains_key(header::CONTENT_ENCODING) || !compressible(headers) {
         return response;
@@ -190,22 +251,26 @@ async fn compressed(response: Response, folder: &Path, path: String, encoding: E
     if length > LONGEST {
         return response;
     }
-    let entry = entry((folder.to_path_buf(), path, encoding), &changed, length);
+    let entry = entry((file, encoding), &changed, length);
     let (mut parts, body) = response.into_parts();
     parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
-    // (The first to ask reads the file and compresses it; the others wait for it, and leave their own file unread.)
+    // (The first to ask reads the file and compresses it, if fewer than `AT_ONCE` are being compressed; the others wait
+    // for it, and leave their own file unread.)
     let mut unread = Some(body);
     let mut read: Option<Bytes> = None;
     let (unread_now, read_now) = (&mut unread, &mut read);
+    let compressing = &entry.compressing;
     let kept = entry
         .bytes
         .get_or_try_init(|| async move {
+            let Ok(_turn) = compressions.try_acquire() else { return Err(Unpacked::Busy) };
+            let _compressing = Compressing::now(compressing);
             let body = unread_now.take().expect("only the first to ask compresses");
-            let bytes = axum::body::to_bytes(body, LONGEST as usize).await.map_err(|_| ())?;
+            let bytes = axum::body::to_bytes(body, LONGEST as usize).await.map_err(|_| Unpacked::Failed)?;
             *read_now = Some(bytes.clone());
-            let packed =
-                tokio::task::spawn_blocking(move || encoding.compress(&bytes)).await.map_err(|_| ())?.map_err(|_| ())?;
-            Ok::<_, ()>((packed.len() < length as usize).then(|| Bytes::from(packed)))
+            let packed = tokio::task::spawn_blocking(move || encoding.compress(&bytes)).await;
+            let packed = packed.map_err(|_| Unpacked::Failed)?.map_err(|_| Unpacked::Failed)?;
+            Ok((packed.len() < length as usize).then(|| Bytes::from(packed)))
         })
         .await;
     let body = match (kept, unread, read) {
@@ -215,8 +280,8 @@ async fn compressed(response: Response, folder: &Path, path: String, encoding: E
             parts.headers.remove(header::ACCEPT_RANGES);
             Body::from(packed.clone())
         }
-        // (Not worth compressing: the file as it is, as read here or still unread.)
-        (Ok(None), Some(body), _) => body,
+        // (Not worth compressing, or others being compressed: the file as it is, as read here or still unread.)
+        (Ok(None) | Err(Unpacked::Busy), Some(body), _) => body,
         (Ok(None), None, Some(bytes)) => Body::from(bytes),
         _ => {
             let mut failed = Response::new(Body::empty());
@@ -226,6 +291,31 @@ async fn compressed(response: Response, folder: &Path, path: String, encoding: E
     };
     trim();
     Response::from_parts(parts, body)
+}
+
+/// An entry marked as being compressed, until this is dropped (its compression done, failed, or given up with its
+/// request).
+struct Compressing<'a>(&'a AtomicBool);
+
+impl<'a> Compressing<'a> {
+    fn now(flag: &'a AtomicBool) -> Compressing<'a> {
+        flag.store(true, Ordering::Relaxed);
+        Compressing(flag)
+    }
+}
+
+impl Drop for Compressing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Why a file was not compressed.
+#[derive(Clone, Copy, Debug)]
+enum Unpacked {
+    /// Others were being compressed.
+    Busy,
+    Failed,
 }
 
 /// Compresses the official client's files in Brotli now, so that the first browser to load it gets them at once.
@@ -281,6 +371,19 @@ fn service(folder: PathBuf) -> impl tower::Service<Request, Response = Response,
     tower::service_fn(move |request: Request| {
         let (files, folder) = (files.clone(), folder.clone());
         async move { Ok(serve(files, &folder, request).await) }
+    })
+}
+
+/// The same, compressing under `compressions` of its own.
+#[cfg(test)]
+fn service_with(
+    folder: PathBuf,
+    compressions: Arc<Semaphore>,
+) -> impl tower::Service<Request, Response = Response, Error = std::convert::Infallible> + Clone {
+    let files = ServeDir::new(&folder);
+    tower::service_fn(move |request: Request| {
+        let (files, folder, compressions) = (files.clone(), folder.clone(), compressions.clone());
+        async move { Ok(serve_with(files, &folder, request, &compressions).await) }
     })
 }
 
@@ -344,7 +447,7 @@ mod tests {
         let first = body(first).await;
         assert!(first.len() < script.len() / 4);
         assert_eq!(unbrotli(&first), script.as_bytes());
-        let key = (folder.clone(), "/app.js".to_owned(), Encoding::Brotli);
+        let key = (folder.join("app.js"), Encoding::Brotli);
         let kept = KEPT_FILES.lock().unwrap()[&key].clone();
 
         // (The second browser gets the very bytes kept.)
@@ -369,6 +472,68 @@ mod tests {
         file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
         let third = body(site.clone().oneshot(get("/app.js", Some("br"))).await.unwrap()).await;
         assert_eq!(unbrotli(&third), newer.as_bytes());
+    }
+
+    #[test]
+    fn a_path_names_the_file_the_file_server_serves() {
+        let folder = Path::new("/srv/web");
+        assert_eq!(resolved(folder, "/app.js"), Some(folder.join("app.js")));
+        assert_eq!(resolved(folder, "/%61pp.js"), Some(folder.join("app.js")));
+        assert_eq!(resolved(folder, "//ui/./my%20file.css"), Some(folder.join("ui/my file.css")));
+        assert_eq!(resolved(folder, "/ui/%zz"), Some(folder.join("ui/%zz")));
+        assert_eq!(resolved(folder, "/../secret"), None);
+        assert_eq!(resolved(folder, "/%2e%2e/secret"), None);
+        assert_eq!(resolved(folder, "/%ff"), None);
+    }
+
+    #[tokio::test]
+    async fn a_file_asked_for_under_other_spellings_is_compressed_once() {
+        let folder = scratch("spellings");
+        let script: String = (0..2000).map(|i| format!("let other{i} = {i};\n")).collect();
+        std::fs::write(folder.join("app.js"), &script).unwrap();
+        let site = service(folder.clone());
+        let mut kept = Vec::new();
+        for path in ["/app.js", "/%61pp.js", "/./app.js", "/%61%70%70.js"] {
+            let served = site.clone().oneshot(get(path, Some("br"))).await.unwrap();
+            assert_eq!(served.headers()[header::CONTENT_ENCODING], "br", "{path}");
+            assert_eq!(unbrotli(&body(served).await), script.as_bytes());
+            kept.push(KEPT_FILES.lock().unwrap()[&(folder.join("app.js"), Encoding::Brotli)].clone());
+        }
+        assert!(kept.iter().all(|k| Arc::ptr_eq(k, &kept[0])), "one entry, one compression");
+        let entries = KEPT_FILES.lock().unwrap().keys().filter(|(file, _)| file.starts_with(&folder)).count();
+        assert_eq!(entries, 1);
+    }
+
+    #[tokio::test]
+    async fn while_others_are_compressed_a_file_is_served_as_it_is() {
+        let folder = scratch("busy");
+        let page = "<p>hello</p>".repeat(500);
+        std::fs::write(folder.join("page.html"), &page).unwrap();
+        // (No compression may start: the file as it is, compressed for a later request.)
+        let busy = service_with(folder.clone(), Arc::new(Semaphore::new(0)));
+        let served = busy.oneshot(get("/page.html", Some("br"))).await.unwrap();
+        assert!(!served.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(body(served).await, page.as_bytes());
+        let free = service_with(folder.clone(), Arc::new(Semaphore::new(1)));
+        let served = free.oneshot(get("/page.html", Some("br"))).await.unwrap();
+        assert_eq!(served.headers()[header::CONTENT_ENCODING], "br");
+        assert_eq!(unbrotli(&body(served).await), page.as_bytes());
+    }
+
+    #[test]
+    fn a_file_being_compressed_counts_at_its_length() {
+        let entry = Entry {
+            changed: String::new(),
+            length: 1000,
+            bytes: OnceCell::new(),
+            compressing: AtomicBool::new(false),
+            used: AtomicU64::new(0),
+        };
+        assert_eq!(entry.size(), 0);
+        entry.compressing.store(true, Ordering::Relaxed);
+        assert_eq!(entry.size(), 1000);
+        entry.bytes.set(Some(Bytes::from_static(b"packed"))).unwrap();
+        assert_eq!(entry.size(), 6);
     }
 
     #[tokio::test]
@@ -423,7 +588,7 @@ mod tests {
         std::fs::create_dir(folder.join("ui")).unwrap();
         std::fs::write(folder.join("ui/my file.css"), "a { color: red }\n".repeat(400)).unwrap();
         warm(folder.clone());
-        let key = (folder.clone(), "/ui/my%20file.css".to_owned(), Encoding::Brotli);
+        let key = (folder.join("ui/my file.css"), Encoding::Brotli);
         for _ in 0..200 {
             let ready = KEPT_FILES.lock().unwrap().get(&key).is_some_and(|e| e.bytes.get().is_some_and(Option::is_some));
             if ready {
