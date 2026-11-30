@@ -590,11 +590,13 @@ async function steps(page) {
 	// In another engine, the person goes on there, signed in with the session the passkey opened.
 	if (ENGINE !== "chromium" && !stopped) {
 		const {cookies} = await page.send("Network.getCookies", {urls: [site]})
-		// (A camera and a microphone made up by the browser, granted without asking, as Chromium's flags do there.)
+		// (A camera and a microphone made up by the browser, granted without asking, as Chromium's flags do there: Gecko's
+		// by its preferences; WebKit has its own made-up ones ("Mock audio device", "Mock video device") under Playwright,
+		// but refuses them to a page not granted them.)
 		const media = {"media.navigator.streams.fake": true, "media.navigator.permission.disabled": true}
 		const browser = await engineOf(ENGINE).launch(ENGINE === "firefox" ? {firefoxUserPrefs: media} : {})
 		cleanups.unshift(() => browser.close().catch(() => {}))
-		page = await EnginePage.open(browser, cookies, site)
+		page = await EnginePage.open(browser, cookies, site, ENGINE === "webkit" ? {permissions: ["camera", "microphone"]} : {})
 		await page.until(`!!document.querySelector("aside, nav")`, `the app in ${ENGINE}`, LOAD_MS)
 		console.log(`(the steps go on in ${ENGINE})`)
 	}
