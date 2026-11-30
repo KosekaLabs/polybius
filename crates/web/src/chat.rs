@@ -244,8 +244,8 @@ fn sidebar_row(store: Store, id: Id) -> View {
 
 /// The channels' section with no channel in it, as everyone starts (no one joins a channel by themselves: the heads
 /// make them, and add people to them): a short line, and for a head a button that makes the first one.
-fn no_channel(store: Store) -> View {
-    if store.may(Act::CreateChannel) {
+fn no_channel(store: Store, may_create: bool) -> View {
+    if may_create {
         view! {
             div(class="space-y-1 px-1 pt-1/2 pb-1") {
                 p(class="text-xs text-faint") { (tr("No channel yet. A channel is a project: its people, its messages and its files.")) }
@@ -281,6 +281,10 @@ pub fn Sidebar() -> View {
     let store = use_context::<Store>();
     let me = store.me_id();
     let channels = create_selector(move || store.channels.with(|cs| listed_channels(cs)));
+    // (A selector, so that what hangs on it is made again only when the right changes: one's profile and powers are
+    // refreshed as the page settles, and a button made again under the mouse loses the click it was taking.)
+    let may_create = create_selector(move || store.may(Act::CreateChannel));
+    let no_channels = create_selector(move || channels.with(Vec::is_empty));
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
     // (Cross-faded, unless the sidebar slides away over it on a phone.)
     // (Pressed again while they show, it closes them, back to the conversation.)
@@ -326,7 +330,7 @@ pub fn Sidebar() -> View {
             div(class="side-heading") {
                 span(class="section-label") { (tr("Channels")) (section_count(move || channels.with(Vec::len))) }
                 // Making a channel is a head's.
-                (if store.may(Act::CreateChannel) {
+                (if may_create.get() {
                     view! {
                         button(
                             r#type="button",
@@ -360,7 +364,7 @@ pub fn Sidebar() -> View {
             ) {
                 Keyed(list=channels, view=move |id| sidebar_row(store, id), key=|id| *id)
             }
-            (if channels.with(Vec::is_empty) { no_channel(store) } else { view! {} })
+            (if no_channels.get() { no_channel(store, may_create.get()) } else { view! {} })
             (crate::parties::parties_section(store))
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")

@@ -692,6 +692,11 @@ async function steps(page) {
 	const channel = "Testing room"
 	let channelId = null
 	await test(page, "a channel is made from the sidebar, and opens with its message box", async () => {
+		// The sidebar's + is never made again while the page settles (one's profile and powers refreshed): made again
+		// under the mouse, between its press and its release, it loses the click.
+		await page.eval(`(() => { window.remadeButtons = 0; new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
+			if (n.nodeType === 1 && c.target.closest?.(".side-heading, nav") && (n.matches('button[aria-label="New channel"]') || n.querySelector('.side-heading button[aria-label="New channel"]'))) window.remadeButtons++ })
+			.observe(document.body, {childList: true, subtree: true}); return true })()`)
 		await page.click('button[aria-label="New channel"]')
 		await page.click('input[placeholder="Website redesign"]')
 		await page.send("Input.insertText", {text: channel})
@@ -706,6 +711,7 @@ async function steps(page) {
 		const {said} = await api(page, "GET", "/api/workspace")
 		channelId = said?.channels?.find((c) => c.display_name === channel)?.id
 		assert.ok(channelId, "the server has no such channel")
+		assert.equal(await page.eval("window.remadeButtons"), 0, "the sidebar's New channel button was made again while the page settled")
 	})
 
 	await test(page, "a message is written and sent", async () => {
