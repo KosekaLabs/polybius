@@ -83,7 +83,6 @@ mod push;
 mod reads;
 mod repos;
 mod resident;
-mod rollover;
 mod running;
 mod screentime;
 mod search;
@@ -405,6 +404,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
         .route("/agents/{id}/context-window", get(context::view).put(context::edit))
         .route("/agents/{id}/idle-compact", get(context::view_mark).put(context::edit_mark))
+        .route("/agents/{id}/session/new", post(context::new_session))
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
@@ -787,8 +787,7 @@ fn main() -> Result<()> {
         Some("session-context") => return context::session_context(args.get(1)),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
         Some("session-keeper") => return keeper::main(args.get(1)),
-        // What runs a resident session's harness in its container, and keeps its background commands going through a
-        // rollover (see `drain`).
+        // What runs a resident session's harness in its container (see `drain`).
         Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
         // Polybius's own harness, in the agent's container (see `harness::native`).
         Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),

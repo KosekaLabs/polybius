@@ -2,7 +2,7 @@
 //! own or a subagent's (see `harness::Spent`), in tokens, by day (UTC) and by place (a conversation, or a thread in
 //! it). Each turn reads the agent's whole context again (most of it from the model's cache), so what a long session
 //! takes grows with it: the counts show which agent, where, and how much its subagents take, for the heads to set each
-//! agent's context window (see `rollover`), its wake-ups and its subagents' cap, and for the agent to see its own (its
+//! agent's context window (see `context`), its wake-ups and its subagents' cap, and for the agent to see its own (its
 //! `session` tool). A message a harness tells in several events (Claude Code: one per content block, each with the
 //! message's usage) counts once.
 //!

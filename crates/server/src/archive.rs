@@ -8,9 +8,7 @@
 //!
 //! The heads may let an agent read archived channels (`agent_archived_{agent}`: none, the default; all; or only those
 //! listed): their repositories, read only in its container (never a copy, never a commit), and their messages, through
-//! its `read` tool. People never do. When the agent reads only the channels of the person asking
-//! (`space::agent_reads_own`), only the heads' requests get them, an archived channel having no one in it; else every
-//! request does.
+//! its `read` tool, whoever asks. People never do.
 
 use polybius_protocol::words::words;
 use std::time::Duration;
@@ -771,16 +769,14 @@ mod tests {
     #[tokio::test]
     async fn the_agent_has_no_copy_of_an_archived_channel() {
         let (state, data, users) = crate::deploy::tests::people("archive-copies").await;
-        let (ada, bo) = (&users[0], &users[1]);
-        let archived = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
-        let open = make_channel(&state, ada, "General", "", None, vec![bo.id]).await.unwrap();
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let archived = make_channel(&state, ada, "Design", "", None, vec![bo.id, claude.id]).await.unwrap();
+        let open = make_channel(&state, ada, "General", "", None, vec![bo.id, claude.id]).await.unwrap();
         archive(&state, ada, archived.id).await.unwrap();
-        // Not for its former members, nor for the admin, whose requests reach every channel.
-        for asker in [ada, bo] {
-            let copies = crate::work::copied_channels(&state, asker).await.unwrap();
-            let ids: Vec<(Id, bool)> = copies.iter().map(|(c, writable)| (c.id, *writable)).collect();
-            assert_eq!(ids, [(open.id, true)]);
-        }
+        // Not for the agent, though it was a member: only the open channels it is in.
+        let copies = crate::work::copied_channels(&state, claude).await.unwrap();
+        let ids: Vec<(Id, bool)> = copies.iter().map(|(c, writable)| (c.id, *writable)).collect();
+        assert!(ids.contains(&(open.id, true)) && !ids.iter().any(|(id, _)| *id == archived.id), "{ids:?}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

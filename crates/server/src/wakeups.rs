@@ -212,8 +212,7 @@ pub fn serving(said: String) {
 
 /// The agent's first wake-up after the server started, once it serves (`serving`), whatever its wake-ups: it carries on
 /// in each place where the restart cut its work short (unless a request kept there runs again by itself), and is woken
-/// in its wake-ups' thread when nothing of its was cut short, in a fresh session there (from its memory and that
-/// thread's handoff, so it costs little): an agent that ended its turn to let an update restart Polybius, as `update`
+/// in its wake-ups' thread when nothing of its was cut short, in its one session: an agent that ended its turn to let an update restart Polybius, as `update`
 /// asks, carries its work on. Answers whether it was woken there (the rhythm of its wake-ups goes on from then).
 async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     let mut serving = STARTED.subscribe();
@@ -237,10 +236,7 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     let mut carried = false;
     let mut updated_from = take_updated_from(state, agent.id).await;
     // (Where a session of its was taken back after the restart, its work goes on.)
-    let kept_on = |place| {
-        let seat = crate::jobs::Seat::new(place, agent.id);
-        crate::resident::is_live(seat) && crate::resident::is_kept(seat)
-    };
+    let kept_on = |_place| crate::resident::is_live(agent.id) && crate::resident::is_kept(agent.id);
     for cut in crate::under_way::take(&state.db, agent.id, kept_on).await {
         carried = true;
         // (Where it started the update, the work cut short is carried on: told once.)
@@ -283,7 +279,7 @@ fn restart_words(at: &str, said: &str) -> String {
     format!(
         "No one has written: Polybius restarted at {at} UTC ({said}), and wakes every agent after a restart. Nothing of \
          yours was cut short. Carry on with what is under way, by your memory and the workspace's {instructions} \
-         (`sessions` shows what runs now, `unmerged` what waits): if you started this update, see that it is live, say \
+         (`session` shows what runs now, `unmerged` what waits): if you started this update, see that it is live, say \
          so to whoever should know, and go on with your work. Say something only with your workspace tools; if \
          nothing needs anyone, send nothing and answer only the word quiet.",
         instructions = crate::work::INSTRUCTIONS
@@ -294,8 +290,8 @@ fn restart_words(at: &str, said: &str) -> String {
 fn updated_words(at: &str, said: &str) -> String {
     format!(
         "Polybius is back at {at} UTC from the update you started here ({said}). See that it is live (`version`), say so \
-         here, and carry on at once with whatever of your work here is left, where your memory, your handoff and this \
-         conversation say it stood: everything asked here, and everything you said you would do after the update. \
+         here, and carry on at once with whatever of your work here is left, where your memory and this conversation \
+         say it stood: everything asked here, and everything you said you would do after the update. \
          Answer only the word quiet only if nothing at all is left."
     )
 }

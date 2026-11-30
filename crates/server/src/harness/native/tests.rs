@@ -307,9 +307,11 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
     command.env("POLYBIUS_NATIVE_CONFIG", &path);
     let place: crate::jobs::Place = (91, None);
     let seat = crate::jobs::Seat::new(place, users[3].id);
+    let _turn = crate::resident::tests::agent_turn(users[3].id).await;
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-    resident::spawn(seat, users[0].id, command, Native.protocol(true), sender, resident::LIMITS).unwrap();
-    resident::send(seat, "What does it say?").await.unwrap();
+    let focus = crate::jobs::Context::new(place, users[0].id, None);
+    resident::spawn(seat.agent, focus, command, Native.protocol(true), sender, resident::LIMITS).unwrap();
+    resident::send(seat.agent, "What does it say?").await.unwrap();
     let mut said = Vec::new();
     loop {
         let (_, happened) =
@@ -326,7 +328,7 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
     assert!(said.contains(&Happening::Context { tokens: 1200 }));
     assert!(said.contains(&Happening::Window { tokens: 1_048_576 }));
     assert_eq!(said.last(), Some(&Happening::Result { text: "It says to be useful.".into(), is_error: false }));
-    resident::close(seat).await;
+    resident::close(seat.agent).await;
     while !matches!(
         tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap().1,
         Happening::Closed { .. }
@@ -844,9 +846,11 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     let caller = crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) };
     let answer = crate::context::requests(&state, &caller).await;
     assert_eq!(answer["ok"], true);
+    // (The agent's one session's, whatever place; never another agent's.)
     let listed = answer["requests"].as_array().unwrap();
-    assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 3, 4]);
     assert_eq!((listed[0]["place"].as_str(), listed[0]["asker"].as_str()), (Some("#team, thread 1"), Some("@bo")));
+    assert_eq!(listed[2]["place"].as_str(), Some("#general"));
     assert!(listed[0]["since"].as_str().unwrap().contains('('));
     // Over the socket, as the harness asks it.
     let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
@@ -856,9 +860,9 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     // Answered, a request is no longer open.
     crate::pending::answered(&state.db, claude.id, &[2]).await;
     let answer = crate::context::requests(&state, &crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
-    assert_eq!(answer["requests"].as_array().unwrap().len(), 1);
-    // No place, no request.
-    assert_eq!(crate::context::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], json!([]));
+    assert_eq!(answer["requests"].as_array().unwrap().len(), 2);
+    // From wherever the session is asked: the same.
+    assert_eq!(crate::context::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], answer["requests"]);
     drop(tools);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
@@ -982,9 +986,9 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
     let (state, data, _) = crate::agent_tools::tests::workspace("native-review").await;
     // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
     // have the same ids, in workspaces of their own.)
-    let (place, agent) = ((9_931, None), 9_931);
-    let seat = crate::jobs::Seat::new(place, agent);
-    let gate = crate::subagents::decide(&state, agent, Some(place), &json!({ "tool_use_id": "r1" })).await;
+    let agent = 9_931;
+    let seat = agent;
+    let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r1" })).await;
     assert_eq!(gate["ok"], true);
     for event in &events {
         crate::subagents::took(seat, event);
@@ -1013,16 +1017,16 @@ async fn a_review_that_fails_counts_as_no_review() {
     let (state, data, _) = crate::agent_tools::tests::workspace("native-review-failed").await;
     // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
     // have the same ids, in workspaces of their own.)
-    let (place, agent) = ((9_932, None), 9_932);
-    let seat = crate::jobs::Seat::new(place, agent);
-    let gate = crate::subagents::decide(&state, agent, Some(place), &json!({ "tool_use_id": "r2" })).await;
+    let agent = 9_932;
+    let seat = agent;
+    let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r2" })).await;
     assert_eq!(gate["ok"], true);
     for event in &events {
         crate::subagents::took(seat, event);
     }
     assert_eq!(crate::subagents::review_for(seat, 0, 7), None, "a failed review is no review");
     // Nor does it hold a seat against the limit any more.
-    let gate = crate::subagents::decide(&state, agent, Some(place), &json!({ "tool_use_id": "r3" })).await;
+    let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r3" })).await;
     assert_eq!(gate["ok"], true);
     crate::subagents::ended(seat);
     drop(state);

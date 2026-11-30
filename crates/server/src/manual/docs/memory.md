@@ -7,7 +7,7 @@ How Polybius keeps each agent's memory: facts, episodes and skills, their audien
 Polybius keeps each agent's memory in its database, the same in every conversation and shared out by audience, whatever harness runs the agent. A memory is:
 
 - a **fact**: what is true now, under a key (`release.day`). Written again under its key, it replaces the text, which is kept as a revision.
-- an **episode**: what happened (who, when, where), with the conversation it came from. Never changed: a correction is a new one. Under the key `handoff`, it is the agent's handoff for a place, given to its fresh session after a rollover.
+- an **episode**: what happened (who, when, where), with the conversation it came from. Never changed: a correction is a new one.
 - a **skill**: how something is done here, under a slug, with a line saying what it is for.
 
 Nothing is drawn from what the agent thinks: it remembers only what it chooses to, with its tools.
@@ -18,7 +18,7 @@ Each memory has an audience, whose work may recall it: the whole workspace, one 
 
 ## The core
 
-A session starts with a short core of the agent's memory (about 1,500 tokens): the workspace's pinned facts, those of the channel it works in, what it knows of the person it works for, the commitments now due, its own pinned facts, the last episodes of the conversation, and how many more it can recall. It reaches the rest with its tools: `remember`, `recall` (a BM25 search over what it may recall for the person who asked), `forget` (with why; kept for its history) and `memory_core`.
+An agent's session starts with a short core of its memory (about 1,500 tokens): the workspace's pinned facts, the commitments now due, its own pinned facts, and how many more it can recall. For the request it works on, `memory_core` gives the core with that place and person: the channel's pinned facts, what it knows of the person, the commitments due for them and the last episodes of the conversation. It reaches the rest with its tools: `remember`, `recall` (a BM25 search over what it may recall for the person who asked), `forget` (with why; kept for its history) and `memory_core`.
 
 ## Due commitments
 

@@ -48,16 +48,27 @@ impl Seat {
     pub fn new(place: Place, agent: Id) -> Self {
         Self { place, agent }
     }
+}
 
-    /// The conversation it is in.
-    pub fn channel(&self) -> Id {
-        self.place.0
+/// What one request to an agent is about: where it was asked, by whom (whose rights its work has), and its message
+/// (none for Polybius's own words: a scheduled wake-up, a job's end). An agent's one session works on many requests,
+/// each with its own context; its tools, its desk and its commits follow the context of the request concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Context {
+    pub place: Place,
+    pub asker: Id,
+    pub request: Option<Id>,
+}
+
+impl Context {
+    pub fn new(place: Place, asker: Id, request: Option<Id>) -> Self {
+        Self { place, asker, request }
     }
 }
 
 /// What the agent is told of its sessions, besides its instructions.
-pub const CONTINUING: &str = "Each place where you are asked (a channel's thread, a direct conversation) is one session \
-     of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
+pub const CONTINUING: &str = "You have one session, which goes on whichever place you are asked in (a channel's thread, \
+     a direct conversation): each new request comes as a notice of what is new in its place since you last read it, which \
      you read with `read`, your own answers included as they were posted (when someone stopped your work, it failed, or it \
      was cut short, Polybius says so in a notice of its own, never in your name, as it says where your changes went); \
      without your workspace tools, it brings what was said since instead. Carry on from where you left off. Your harness \
@@ -108,46 +119,69 @@ pub async fn keep(db: &crate::db::Db, place: Place, agent: Id, id: &str, seen: I
     }
 }
 
-/// How many pieces of work in a row failed in each place, for each agent (begun, then failed on their own: not
-/// stopped).
-static FAILED: LazyLock<Mutex<std::collections::HashMap<(Place, Id), u32>>> = LazyLock::new(Default::default);
+/// The agent `agent`'s one session, as its harness knows it (its id): the same whichever place it is asked in, until
+/// a head starts it anew (see `forget_agent_session`).
+pub async fn agent_session(db: &crate::db::Db, agent: Id) -> Option<String> {
+    let conn = db.conn().await;
+    let mut rows = conn.query("SELECT session_id FROM agent_session WHERE agent_id = ?1", [agent]).await.ok()?;
+    let row = rows.next().await.ok()??;
+    row.get(0).ok()
+}
 
-/// Notes how a piece of work in `place` ended. Three failures in a row there (a session too long to go on, say, or one
-/// a broken run left unusable) and the place's session is forgotten: the next piece of work starts a fresh one, with
-/// the whole conversation, rather than failing again and again.
-pub async fn ended(db: &crate::db::Db, place: Place, agent: Id, failed: bool) {
+/// Keeps `id` as the agent `agent`'s one session.
+pub async fn keep_agent_session(db: &crate::db::Db, agent: Id, id: &str) {
+    let now = crate::db::now();
+    let conn = db.conn().await;
+    let kept = conn
+        .execute(
+            "INSERT INTO agent_session (agent_id, session_id, started_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT (agent_id) DO UPDATE SET
+                 started_at = CASE WHEN session_id = excluded.session_id THEN started_at ELSE excluded.started_at END,
+                 session_id = excluded.session_id, updated_at = excluded.updated_at",
+            (agent, id, now),
+        )
+        .await;
+    if let Err(e) = kept {
+        tracing::error!("Could not keep agent {agent}'s session: {e}");
+    }
+}
+
+/// Forgets the agent `agent`'s session: its next input starts a new one (a head asked for it, see
+/// `context::new_session`).
+pub async fn forget_agent_session(db: &crate::db::Db, agent: Id) {
+    let conn = db.conn().await;
+    if let Err(e) = conn.execute("DELETE FROM agent_session WHERE agent_id = ?1", [agent]).await {
+        tracing::error!("Could not forget agent {agent}'s session: {e}");
+    }
+}
+
+/// How many pieces of work in a row failed for each agent (begun, then failed on their own: not stopped).
+static FAILED: LazyLock<Mutex<std::collections::HashMap<Id, u32>>> = LazyLock::new(Default::default);
+
+/// Notes how a piece of work of the agent `agent` (in `place`) ended. Three failures in a row (a session a broken run
+/// left unusable, say) and the heads are told, in the error log: the session is kept, for only a head starts it anew
+/// (Settings → Agents), never Polybius by itself.
+pub fn ended(place: Place, agent: Id, failed: bool) {
     let again = {
         let mut counts = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !failed {
-            counts.remove(&(place, agent));
+            counts.remove(&agent);
             return;
         }
-        let count = counts.entry((place, agent)).or_insert(0);
+        let count = counts.entry(agent).or_insert(0);
         *count += 1;
         let again = *count >= 3;
         if again {
-            counts.remove(&(place, agent));
+            counts.remove(&agent);
         }
         again
     };
     if again {
-        tracing::warn!("The agent's session in channel {} failed three times in a row: the next starts anew", place.0);
-        forget(db, place, agent).await;
-    }
-}
-
-/// Forgets the agent `agent`'s session in a place: its next piece of work there starts a fresh one (after three
-/// failures in a row, or a rollover, see `rollover`).
-pub async fn forget(db: &crate::db::Db, place: Place, agent: Id) {
-    let conn = db.conn().await;
-    let forgotten = conn
-        .execute(
-            "DELETE FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2 AND agent_id = ?3",
-            (place.0, place.1.unwrap_or(0), agent),
-        )
-        .await;
-    if let Err(e) = forgotten {
-        tracing::error!("Could not forget the agent's session in channel {}: {e}", place.0);
+        tracing::error!(
+            "Agent {agent}'s session failed three times in a row (lately in channel {}): it is kept as it is; a head may \
+             start it anew",
+            place.0
+        );
     }
 }
 
@@ -228,7 +262,7 @@ impl Job {
     /// Keeps the subagents its work runs as they change (see `under_way`): what is cut off is said once the server is
     /// back, whatever stopped it.
     pub async fn note_subagents(&self) {
-        let now = crate::under_way::running_in(self.seat());
+        let now = crate::under_way::running_in(self.agent);
         let changed = {
             let mut kept = self.subagents.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let changed = *kept != now;
@@ -540,11 +574,6 @@ impl Run {
         }
     }
 
-    /// Whether it failed for want of room, as its harness said (see `rollover::overflowed`).
-    pub fn overflowed(&self) -> bool {
-        matches!((&self.ended, &self.result), (Ended::Exited, Some((said, true))) if crate::rollover::overflowed(said))
-    }
-
     /// Who stopped it, if someone did.
     pub fn stopped_by(&self) -> Option<&str> {
         match &self.ended {
@@ -608,7 +637,7 @@ pub async fn follow(
             // (A line that is not text is no event, a warning's say.)
             let Ok(text) = std::str::from_utf8(&line) else { continue };
             for event in protocol.read(text) {
-                crate::subagents::took(job.seat(), &event);
+                crate::subagents::took(job.agent, &event);
                 if matches!(event, HarnessEvent::Subagent(_) | HarnessEvent::Tool { .. } | HarnessEvent::ToolDone { .. }) {
                     job.note_subagents().await;
                 }
@@ -627,7 +656,7 @@ pub async fn follow(
                     }
                     HarnessEvent::Compacted { ref trigger, before_tokens } => {
                         job.tools(&event);
-                        crate::context::compacted(&job.state, job.seat(), trigger, before_tokens).await;
+                        crate::context::compacted(&job.state, job.agent, Some(job.place), trigger, before_tokens).await;
                     }
                     HarnessEvent::Fault { ref text } => {
                         tracing::error!("An agent's work in channel {}: {text}", job.seat().place.0);
@@ -641,14 +670,9 @@ pub async fn follow(
                             );
                         }
                     }
-                    // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
-                    // own); the safety net rolls it over once it ends.
-                    HarnessEvent::Usage { context } => {
-                        if let crate::rollover::Due::Notice(words) = crate::rollover::measured(job.seat(), context) {
-                            crate::rollover::queue_note(job.seat(), &words);
-                        }
-                    }
-                    HarnessEvent::Window { tokens } => crate::rollover::reported(job.seat(), tokens),
+                    // Its context, measured (see `context`).
+                    HarnessEvent::Usage { context } => crate::context::measured(job.agent, context),
+                    HarnessEvent::Window { tokens } => crate::context::reported(job.agent, tokens),
                     HarnessEvent::Spent(spent) => job.spent(&spent).await,
                     // The result is the last event: what comes after it (a command it left running that holds the
                     // output open, say) is not waited for.
@@ -673,7 +697,7 @@ pub async fn follow(
         } => Ended::TimedOut,
     };
     // (Its subagents end with it.)
-    crate::subagents::ended(job.seat());
+    crate::subagents::ended(job.agent);
     if !matches!(ended, Ended::Exited) {
         let _ = child.start_kill();
     }
@@ -986,12 +1010,17 @@ mod tests {
         keep(&db, place, 7, "two", 9, 130).await;
         let kept = session(&db, place, 7).await.unwrap();
         assert_eq!((kept.id.as_str(), kept.seen), ("two", 9));
-        // Another agent's session in the same place is its own, and forgetting one leaves the other.
+        // Another agent's marks in the same place are its own.
         keep(&db, place, 8, "other", 3, 140).await;
         assert_eq!(session(&db, place, 7).await.unwrap().id, "two");
-        forget(&db, place, 8).await;
-        assert!(session(&db, place, 8).await.is_none());
-        assert!(session(&db, place, 7).await.is_some());
+        assert_eq!(session(&db, place, 8).await.unwrap().seen, 3);
+        // Each agent's one session, kept until a head starts it anew.
+        assert_eq!(agent_session(&db, 7).await, None);
+        keep_agent_session(&db, 7, "s-7").await;
+        keep_agent_session(&db, 8, "s-8").await;
+        assert_eq!(agent_session(&db, 7).await.as_deref(), Some("s-7"));
+        forget_agent_session(&db, 7).await;
+        assert_eq!((agent_session(&db, 7).await, agent_session(&db, 8).await.as_deref()), (None, Some("s-8")));
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }

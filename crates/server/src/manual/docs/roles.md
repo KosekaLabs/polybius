@@ -8,7 +8,7 @@ Everyone in a workspace is a party with a role, shown in a small tag beside thei
 
 - A **head** runs the workspace. There may be several, one at least. The heads make channels (and lead those they make), invite people, make other heads, choose any channel's leads, set up the agents and everything they may do, decide what an agent proposes for the workspace's instructions and the memories it proposes for the whole workspace, and see the workspace's settings.
 - A **member** works in the workspace: in the channels they are in, and their direct conversations.
-- An **agent** is an AI agent of the workspace, with its own name, handle, memory, sessions and rights.
+- An **agent** is an AI agent of the workspace, with its own name, handle, memory, session and rights.
 
 A profile says what someone runs, as far as one shares it ("Head of the workspace · Lead of #design").
 
@@ -36,6 +36,6 @@ An agent works with its own rights, and checks what the person asking may have b
 
 - Its commits come into a channel only for someone who may change it: someone in that channel, or a head.
 - It writes in a channel's log, archives files, cuts releases and writes in a data folder only for someone who may change that channel.
-- Whether it is given only the channels of the person asking, or every channel, is a head's setting (Workspace card).
+- Its channels are those it is a member of: a channel's leads or a head add it or take it out.
 - What it reads of the server goes only to an admin, or to anyone when an admin lets it.
 - Its memories are shared by audience: a member's private memories are recalled only when working for them.

@@ -1,12 +1,11 @@
 //! The agent's inbox: the files attached to the messages it reads, so it can open them (Claude Code reads images, PDFs
-//! and text). It only ever holds what the agent reads, so it gets no file of a message it does not read anyway. Each
-//! place where the agent is asked has an inbox of its own, outside the agent's home (`inbox/<channel>-<thread, or 0>`
-//! in the agent's folder), given read only to the work there, where its container shows it as its home's `inbox`
-//! (see `work::view`): what it reads, with its `read` tool or given with a request (a scheduled wake-up's thread; the
-//! conversation, when it has no tools), brings the files there (`<message id>/<name>`), wherever it read them, and the
-//! inbox is emptied when a piece of work there begins and ends (a resident session's when it has nothing left to do,
-//! and when it closes), so nothing of one conversation is left for the next. Voice messages are read by their
-//! transcripts instead.
+//! and text). It only ever holds what the agent reads, so it gets no file of a message it does not read anyway. The
+//! agent has one, outside its home (`inbox/session` in the agent's folder), given read only to its session, where its
+//! container shows it as its home's `inbox` (see `work::view`): what it reads, with its `read` tool or given with a
+//! request (a scheduled wake-up's thread; the conversation, when it has no tools), brings the files there
+//! (`<message id>/<name>`), wherever it read them, and the inbox is emptied when its session has nothing left to do,
+//! and when it closes (a piece of work run once: when it begins and ends). Voice messages are read by their transcripts
+//! instead.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -27,16 +26,16 @@ const MAX_TOTAL: i64 = 200 * 1024 * 1024;
 /// place's inbox (`<message id>/<name>`), by the attachment's id (none: too large to be given).
 pub struct Inbox {
     places: HashMap<Id, Option<PathBuf>>,
-    /// The place's own inbox, on the server.
+    /// The agent's inbox, on the server.
     own: PathBuf,
     /// Where the agent's container shows it.
     shown: PathBuf,
 }
 
 impl Inbox {
-    /// A place's own inbox, with nothing planned yet, which the agent's container shows at `shown`.
-    pub fn of_place(layout: &Layout, place: crate::jobs::Place, shown: &FsPath) -> Inbox {
-        Inbox { places: HashMap::new(), own: layout.session_inbox(place), shown: shown.to_owned() }
+    /// The agent's inbox, with nothing planned yet, which its container shows at `shown`.
+    pub fn of_agent(layout: &Layout, shown: &FsPath) -> Inbox {
+        Inbox { places: HashMap::new(), own: layout.agent_inbox(), shown: shown.to_owned() }
     }
 
     /// Plans where the attachments of `messages` go in this inbox, the newest messages' first while they fit.
@@ -69,9 +68,9 @@ impl Inbox {
     }
 }
 
-/// Empties a place's own inbox. The folder itself stays: its session sees it where it was given.
-pub fn empty_place(layout: &Layout, place: crate::jobs::Place) -> Result<(), String> {
-    let own = layout.session_inbox(place);
+/// Empties the agent's inbox. The folder itself stays: its session sees it where it was given.
+pub fn empty(layout: &Layout) -> Result<(), String> {
+    let own = layout.agent_inbox();
     let entries = match std::fs::read_dir(&own) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("could not empty {}: {e}", own.display())),
@@ -265,7 +264,7 @@ mod tests {
                 ],
             ),
         ];
-        let mut inbox = Inbox::of_place(data, (1, None), FsPath::new("/home/claude/inbox"));
+        let mut inbox = Inbox::of_agent(data, FsPath::new("/home/claude/inbox"));
         inbox.replan(&messages);
         assert_eq!(inbox.places[&12].as_deref(), Some(FsPath::new("3/a.png")));
         assert_eq!(inbox.places[&13].as_deref(), Some(FsPath::new("3/13-a.png")));
@@ -279,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn a_place_has_an_inbox_of_its_own() {
+    fn the_agent_has_an_inbox_of_its_own() {
         let data = std::env::temp_dir().join(format!("polybius-inbox-{}", std::process::id()));
         let message = Message {
             id: 3,
@@ -302,18 +301,17 @@ mod tests {
             via: None,
         };
         let layout = Layout::within(&data);
-        let mut inbox = Inbox::of_place(&layout, (4, Some(9)), FsPath::new("/home/claude/inbox"));
+        let mut inbox = Inbox::of_agent(&layout, FsPath::new("/home/claude/inbox"));
         inbox.replan(&[message]);
-        assert_eq!(inbox.own.join(inbox.places[&12].as_ref().unwrap()), layout.session_inbox((4, Some(9))).join("3/a.png"));
+        assert_eq!(inbox.own.join(inbox.places[&12].as_ref().unwrap()), layout.agent_inbox().join("3/a.png"));
         // Emptied, it keeps its folder: its session sees it where it was given.
-        let own = layout.session_inbox((4, Some(9)));
+        let own = layout.agent_inbox();
         std::fs::create_dir_all(own.join("3")).unwrap();
         std::fs::write(own.join("3/a.png"), "png").unwrap();
         std::fs::write(own.join("loose"), "x").unwrap();
-        empty_place(&layout, (4, Some(9))).unwrap();
+        empty(&layout).unwrap();
         assert!(own.is_dir());
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
-        empty_place(&layout, (4, Some(10))).unwrap();
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

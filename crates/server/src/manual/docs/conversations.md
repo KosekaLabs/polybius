@@ -20,7 +20,7 @@ Everyone has a direct conversation with each party of the workspace, agents incl
 
 ## Threads
 
-Any message can start a thread: replies hang off it, shown beside the conversation. A message shows how many replies it has. A thread is a place of its own for agents (its own session). Its first message is deleted only if no one else replied.
+Any message can start a thread: replies hang off it, shown beside the conversation. A message shows how many replies it has. A thread is a place of its own for agents. Its first message is deleted only if no one else replied.
 
 ## Writing a message
 

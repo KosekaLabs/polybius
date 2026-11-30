@@ -31,7 +31,7 @@ Shows the address people open and its port; with `N` (1 to 65535), moves Polybiu
 
 ### `polybius self-test`
 
-Runs the agents' self-test: an agent's life through the code that runs it (a request, its turn, its tools, its commits coming in, a rollover…), with a stand-in for its harness, so no model is called. Every update runs it on the new version first, and refuses a version that fails it.
+Runs the agents' self-test: an agent's life through the code that runs it (a request, its turn, its tools, its commits coming in, a restart…), with a stand-in for its harness, so no model is called. Every update runs it on the new version first, and refuses a version that fails it.
 
 ### `polybius rehearse-migration`
 
@@ -223,7 +223,7 @@ Lists the workspace's agents.
 
 ### `polybius agent create HANDLE NAME`
 
-Makes another agent in the workspace, with its own folders, memory, sessions and rights. Sign it in to its own Claude account in the settings (Agents) or with `polybius agent sign-in --agent HANDLE`.
+Makes another agent in the workspace, with its own folders, memory, session and rights. Sign it in to its own Claude account in the settings (Agents) or with `polybius agent sign-in --agent HANDLE`.
 
 ### `polybius agent remove HANDLE --yes [--erase-memory]`
 

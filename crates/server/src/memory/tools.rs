@@ -48,8 +48,7 @@ pub fn listing() -> Vec<Value> {
                 under a key (`release.day`, `bo.language`): writing the same key again replaces its text (the old one \
                 kept in its history); without a key, a close fact already kept is shown back first, to replace (call \
                 again with its key) or keep both (`new` true). An `episode` is what happened (who, when, where): never \
-                changed, a correction is a new one. Under the key `handoff`, an episode is your handoff for this place, \
-                given whole to the fresh session after a rollover. A `skill` is how something is done here, under a \
+                changed, a correction is a new one. A `skill` is how something is done here, under a \
                 slug (its key): written again, it replaces. The audience is the conversation's by default: private \
                 to the person in a direct conversation, the channel's in a channel. A memory for the whole workspace \
                 waits for a head to accept it when the person you work for is not one. Answers its id.",
@@ -61,8 +60,7 @@ pub fn listing() -> Vec<Value> {
                     "text": { "type": "string", "description": "What to remember, plainly: 4,000 characters at most (a \
                         skill's Markdown, 16,000)." },
                     "key": { "type": "string", "description": "A fact's key or a skill's slug: letters, digits, dots, \
-                        hyphens and underscores (`project.release.status`, `deploy-the-website`); for an episode, only \
-                        `handoff`." },
+                        hyphens and underscores (`project.release.status`, `deploy-the-website`); an episode has none." },
                     "summary": { "type": "string", "description": "A skill's one line saying what it is for (its first \
                         line if not given)." },
                     "about": { "type": "string", "description": "Whom it is about, as @username: they can always see, \
@@ -114,8 +112,8 @@ pub fn listing() -> Vec<Value> {
         }),
         json!({
             "name": "memory_core",
-            "description": "Your memory's core as it stands now, for this conversation and the person you work for: \
-                what a new session here would start with.",
+            "description": "Your memory's core as it stands now, for the request you act for (its place and the person \
+                who asked): what Polybius gives you for it.",
             "inputSchema": { "type": "object", "properties": {} },
         }),
     ]
@@ -325,16 +323,11 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
     if kind == MemoryKind::Skill && key.is_none() {
         return Err("A skill needs a slug, as its `key` (`deploy-the-website`).".into());
     }
-    // An episode has no key, but a handoff: the key `handoff`, kept as this place's (see `rollover`), never replacing.
+    // An episode has no key: it is never replaced. (`handoff`, which an agent may still write by habit, keeps it as an
+    // ordinary episode: nothing rolls over any more.)
     let key = match (kind, key) {
-        (MemoryKind::Episode, Some(key)) => {
-            let place = caller.place.ok_or("A handoff is for the place you work in, and there is none.")?;
-            let ours = crate::rollover::handoff_key(place);
-            if key != "handoff" && key != ours {
-                return Err("An episode has no key (it is never replaced), but a handoff: the key `handoff`.".into());
-            }
-            Some(ours)
-        }
+        (MemoryKind::Episode, Some(key)) if key == "handoff" => None,
+        (MemoryKind::Episode, Some(_)) => return Err("An episode has no key: it is never replaced.".into()),
         (_, key) => key,
     };
     let summary = match (kind, text_in(arguments, "summary")?) {
@@ -373,25 +366,6 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
     let mut status =
         if importing || (reaches_everyone && !viewer.head) { MemoryStatus::Proposed } else { MemoryStatus::Active };
     let memories = super::of_agent(&state.db, agent.id).await.map_err(failed)?;
-    // A place's handoff (the only episode with a key) replaces the one kept before it for the same audience: only the
-    // latest is given to a fresh session, and the text before stays in its history.
-    if kind == MemoryKind::Episode
-        && status == MemoryStatus::Active
-        && let Some(key) = &key
-        && let Some(old) = super::same_key(&memories, agent.id, kind, audience, key)
-    {
-        let now = super::rewrite(&state.db, old, &text, None, Some(agent.id), None).await.map_err(failed)?;
-        retouch(state, now.id, pin, due, subject).await?;
-        tracing::info!("The agent replaced its handoff {} ({key}), for {}", now.id, asker.username);
-        return Ok(json!({
-            "id": now.id,
-            "kind": kind.id(),
-            "key": key,
-            "replaced": true,
-            "revision": now.revision,
-            "audience": audience_words(&now, &users, &channels),
-        }));
-    }
     let mut replaces = None;
     if let Some(key) = key.as_ref().filter(|_| kind != MemoryKind::Episode) {
         // Under a key already kept: replaced now, or once a proposal is accepted.
@@ -473,12 +447,6 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
         });
     }
     Ok(answer)
-}
-
-/// Keeps a handoff for the place the agent works in (an episode under its handoff key, for whom it works: see
-/// `rollover`), whatever its memory is. Answers what `remember` answers.
-pub async fn keep_handoff(state: &AppState, caller: &Caller, text: &str) -> Result<Value, String> {
-    remember(state, caller, false, &json!({ "kind": "episode", "key": "handoff", "text": text })).await
 }
 
 /// Sets what was given besides a replaced text: pinned, when it comes due, whom it is about.

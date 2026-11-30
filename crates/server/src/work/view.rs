@@ -28,7 +28,7 @@ use polybius_protocol::Channel;
 
 use super::Copy;
 use crate::harness::claude_code::SESSION_FOLDERS;
-use crate::{agent_access::Mount, agent_tools::Folders, jobs::Place, layout::Layout};
+use crate::{agent_access::Mount, agent_tools::Folders, layout::Layout};
 
 /// The agent's working folder in its container.
 pub const WORKSPACE: &str = "/workspace";
@@ -164,9 +164,8 @@ pub(super) struct Given<'a> {
     /// them (Polybius's backups).
     pub mounts: &'a [Mount],
     pub masks: &'a [PathBuf],
-    /// Its place's own Claude Code sessions (see `place_sessions`).
+    /// Its own Claude Code sessions: the agent's one session's, or a place's for a piece of work run once there.
     pub sessions: &'a Path,
-    pub place: Place,
     /// Whether it is a resident session (its own copies, with their build caches, where the shared ones are shown).
     pub resident: bool,
 }
@@ -244,7 +243,7 @@ impl View {
         }
         add(&mut view, Bind::new(layout.proposals(), home.join("proposals"), true), true);
         add(&mut view, Bind::new(layout.agent_tmp(), home.join("tmp"), true), true);
-        add(&mut view, Bind::new(layout.session_inbox(given.place), home.join("inbox"), false), true);
+        add(&mut view, Bind::new(layout.agent_inbox(), home.join("inbox"), false), true);
         // The build slot, shared by every container: its programs, and its lock.
         add(&mut view, Bind::new(layout.build_slot(), TOOLS, false), false);
         add(&mut view, Bind::new(layout.build_lock(), BUILD_LOCK, false), false);
@@ -439,7 +438,7 @@ mod tests {
         let data_folders = [(engine, Mount { path: data, writable: true, only_for: None })];
         let mounts = [Mount { path: "/srv/runs".into(), writable: true, only_for: None }];
         let masks = [PathBuf::from("/srv/runs/backups")];
-        let sessions = layout.session(place);
+        let sessions = if resident { layout.agent_session() } else { layout.session(place) };
         let given = Given {
             layout: &layout,
             agent: "claude",
@@ -449,7 +448,6 @@ mod tests {
             mounts: &mounts,
             masks: &masks,
             sessions: &sessions,
-            place,
             resident,
         };
         let view = View::of(&given);
@@ -493,7 +491,7 @@ mod tests {
         let rest = [
             (at("agents/claude/home/proposals"), "/home/claude/proposals", true),
             (at("agents/claude/home/tmp"), "/home/claude/tmp", true),
-            (at("agents/claude/inbox/4-9"), "/home/claude/inbox", false),
+            (at("agents/claude/inbox/session"), "/home/claude/inbox", false),
             (program("build-slot"), "/opt/polybius/bin", false),
             (program("run/build.lock"), "/run/polybius/build.lock", false),
             (PathBuf::from("/srv/runs"), "/srv/runs", true),
@@ -515,7 +513,7 @@ mod tests {
             ("/home/claude/.claude/CLAUDE.md", at("agents/claude/home/.claude/CLAUDE.md")),
             ("/home/claude/.claude/projects/-workspace/a.jsonl", at("agents/claude/sessions/4-9/projects/-workspace/a.jsonl")),
             ("/home/claude/tmp/plot.png", at("agents/claude/home/tmp/plot.png")),
-            ("/home/claude/inbox/3/a.png", at("agents/claude/inbox/4-9/3/a.png")),
+            ("/home/claude/inbox/3/a.png", at("agents/claude/inbox/session/3/a.png")),
             ("/run/polybius/build.lock", program("run/build.lock")),
             ("/srv/runs/1/out.txt", PathBuf::from("/srv/runs/1/out.txt")),
         ] {
@@ -526,8 +524,8 @@ mod tests {
         for shown in ["/etc/passwd", "/workspace", "/workspace/other", "/srv/runs/backups/polybius.db", "/home/ops"] {
             assert_eq!(view.host_of(Path::new(shown)), None, "{shown}");
         }
-        // Nor the workspace's database, another channel's copies, another place's inbox or session, another agent's
-        // copy of a channel it is given.
+        // Nor the workspace's database, another channel's copies, a place's old inbox, another place's session, another
+        // agent's copy of a channel it is given.
         for host in [
             layout.database(),
             at("channels/other/copies/claude"),
@@ -597,13 +595,13 @@ mod tests {
         let engine = channel(7, "engine");
         let copy = layout.copy_of(&engine, None);
         let copies = [copy_of(engine, copy.clone(), layout.repository(7), true)];
-        for folder in [copy.clone(), layout.agent_home().join(".claude"), layout.agent_tmp(), layout.session_inbox(place)] {
+        for folder in [copy.clone(), layout.agent_home().join(".claude"), layout.agent_tmp(), layout.agent_inbox()] {
             std::fs::create_dir_all(folder).unwrap();
         }
         std::fs::write(copy.join("a.md"), "a").unwrap();
         std::fs::write(layout.agent_home().join("plot.png"), "png").unwrap();
         std::fs::write(layout.agent_tmp().join("out.txt"), "out").unwrap();
-        std::fs::write(layout.session_inbox(place).join("pic.jpg"), "jpg").unwrap();
+        std::fs::write(layout.agent_inbox().join("pic.jpg"), "jpg").unwrap();
         std::fs::write(layout.agent_home().join(".claude/.credentials.json"), "{}").unwrap();
         let sessions = layout.session(place);
         let given = Given {
@@ -615,7 +613,6 @@ mod tests {
             mounts: &[],
             masks: &[],
             sessions: &sessions,
-            place,
             resident: false,
         };
         let folders = View::of(&given).folders(&layout);
@@ -624,7 +621,7 @@ mod tests {
         assert_eq!(found("engine/a.md"), Ok(copy.join("a.md")), "from the working folder");
         assert_eq!(found("~/plot.png"), Ok(layout.agent_home().join("plot.png")));
         assert_eq!(found("/home/claude/tmp/out.txt"), Ok(layout.agent_tmp().join("out.txt")));
-        assert_eq!(found("/home/claude/inbox/pic.jpg"), Ok(layout.session_inbox(place).join("pic.jpg")));
+        assert_eq!(found("/home/claude/inbox/pic.jpg"), Ok(layout.agent_inbox().join("pic.jpg")));
         // Never outside the agent's own folders, nor by its path on the server, nor its sign-in, nor through `..`.
         let on_server = layout.agent_tmp().join("out.txt").to_string_lossy().into_owned();
         for refused in [

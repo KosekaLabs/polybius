@@ -58,6 +58,15 @@ pub async fn accept(db: &Db, message: Id, place: Place, asker: Id, agent: Id) {
 
 /// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped).
 pub async fn answered(db: &Db, agent: Id, messages: &[Id]) {
+    // (Kept a day in memory, with their places and askers: see `answered_lately`.)
+    let now = crate::db::now();
+    let kept: Vec<Pending> = of_agent(db, agent).await.into_iter().filter(|p| messages.contains(&p.message)).collect();
+    {
+        let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lately = all.entry(agent).or_default();
+        lately.retain(|(p, at)| now - *at < ANSWERED_FOR && !messages.contains(&p.message));
+        lately.extend(kept.into_iter().map(|p| (p, now)));
+    }
     let conn = db.conn().await;
     for message in messages {
         let forgotten =
@@ -89,22 +98,38 @@ pub async fn all(db: &Db) -> Vec<Pending> {
     read_rows(rows).await
 }
 
-/// The requests kept for the agent `agent` in `place` (its session there took them, and has not answered them yet),
-/// oldest first.
-pub async fn of(db: &Db, agent: Id, place: Place) -> Vec<Pending> {
+/// The requests kept for the agent `agent`, whatever place, oldest first: those its one session has open.
+pub async fn of_agent(db: &Db, agent: Id) -> Vec<Pending> {
     let conn = db.conn().await;
     let rows = conn
         .query(
             "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id FROM agent_pending
-             WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3
-             ORDER BY created_at, message_id",
-            (agent, place.0, place.1.unwrap_or(0)),
+             WHERE agent_id = ?1 ORDER BY created_at, message_id",
+            [agent],
         )
         .await;
     read_rows(rows).await
 }
 
-/// The requests in `rows` (as `all` and `of` select them).
+/// The requests the agent `agent` was asked and answered in the last day (none forgotten by a restart: kept in memory
+/// since the server started), each with its place and asker, and when it was answered: a call may still be `for` one
+/// (see `agent_tools::serve`).
+pub fn answered_lately(agent: Id) -> Vec<(Pending, i64)> {
+    let since = crate::db::now() - ANSWERED_FOR;
+    let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = all.entry(agent).or_default();
+    kept.retain(|(_, at)| *at >= since);
+    kept.clone()
+}
+
+/// How long an answered request may still be named by a call (`for`): a day.
+const ANSWERED_FOR: i64 = 24 * 3_600_000;
+
+/// The requests answered lately, by agent, each with when (see `answered_lately`).
+type Answered = std::collections::HashMap<Id, Vec<(Pending, i64)>>;
+static ANSWERED: std::sync::LazyLock<std::sync::Mutex<Answered>> = std::sync::LazyLock::new(Default::default);
+
+/// The requests in `rows` (as `all` and `of_agent` select them).
 async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {
     let mut rows = match rows {
         Ok(rows) => rows,

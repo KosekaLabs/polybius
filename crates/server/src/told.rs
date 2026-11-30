@@ -88,12 +88,12 @@ where
     let seat = crate::jobs::Seat::new(place, agent.id);
     let until = std::time::Instant::now() + wait;
     loop {
-        if crate::resident::at_work(seat) && crate::work::tell_session(seat, &words(true)).await {
+        if crate::resident::at_work(seat.agent) && crate::work::tell_session(seat, &words(true)).await {
             return Ok(Delivered::Joined);
         }
         // (A session of its live there, even idle, is work under way too: work of its own would retire it, and the
         // person's message, likely right behind, would then start a session cold again. Another agent's is not.)
-        let under_way = crate::resident::is_live(seat)
+        let under_way = crate::resident::is_live(seat.agent)
             || crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place && job.user_id == agent.id);
         if !under_way {
             break;
@@ -299,7 +299,7 @@ async fn retry_once(state: &AppState) {
         let said =
             format!("(No session of yours could start to be told this at first: Polybius tells you again now.)\n{words}");
         let kind = kind_named(&kind);
-        let given = crate::agent_tools::wake_kept(state, &agent, &asker, &channel, thread_root, said, kind, None, Some(id));
+        let given = crate::agent_tools::wake_kept(state, &agent, &asker, &channel, thread_root, said, kind, Some(id));
         if let Err(problem) = given.await {
             tracing::info!("{}'s undelivered notice {id} waits on: {problem}", agent.username);
             retried(state, id, false).await;

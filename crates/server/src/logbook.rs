@@ -2,7 +2,7 @@
 //! time, never in git. The workspace's is in its folder (`logs/2026-11-22.md`); a channel's is in its data folder
 //! (`logs/2026-11-22.md` there: its people see it, read only, in its Files, and it is in the backups). Polybius writes
 //! in them what an agent would need to trace back what went on: work beginning and ending (whose, where, for whom, how
-//! it went), commits coming in, cards decided, updates and restarts, rollovers, wake-ups, voice messages transcribed,
+//! it went), commits coming in, cards decided, updates and restarts, sessions' compactions, wake-ups, voice messages transcribed,
 //! people joining, channels made and settings changed, tasks added and closed (see `tasks`), and errors (the workspace's, kind `error`, see `faults`). Agents
 //! write a channel's with their `log` tool. A log is read by time, never by line: the `logs` tool takes a place and a
 //! span, and Polybius gathers the entries from the day files, oldest first, each with its moment.
@@ -43,7 +43,7 @@ pub mod kind {
     pub const CARD: &str = "card";
     /// Polybius updated, started or stopped.
     pub const SERVER: &str = "server";
-    /// An agent's session rolled over, or closed.
+    /// An agent's session compacted, or closed.
     pub const SESSION: &str = "session";
     /// An agent woken on its schedule.
     pub const WAKE: &str = "wake-up";
