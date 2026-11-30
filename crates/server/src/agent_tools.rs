@@ -114,24 +114,30 @@ impl Caller {
     }
 }
 
-/// Whom a piece of work is for now, shared by what serves it (its tools, its approvals desk): a resident session's
-/// changes with each person whose message it takes (see `work::session`).
+/// The request a piece of work is on now, shared by what serves it (its tools, its approvals desk): whom it is for,
+/// and where it was asked. An agent's session changes it with each request it takes, whatever place that is in (see
+/// `work::session`).
 #[derive(Clone)]
-pub struct Following(Arc<Mutex<User>>);
+pub struct Following(Arc<Mutex<(User, Option<Place>)>>);
 
 impl Following {
     pub fn new(asker: &User) -> Self {
-        Following(Arc::new(Mutex::new(asker.clone())))
+        Following(Arc::new(Mutex::new((asker.clone(), None))))
     }
 
     /// Whom it is for now.
     pub fn now(&self) -> User {
-        held(&self.0).clone()
+        held(&self.0).0.clone()
     }
 
-    /// It is for `asker` from now on.
-    pub fn set(&self, asker: &User) {
-        *held(&self.0) = asker.clone();
+    /// Where the request it is on now was asked, once a request set it.
+    pub fn place(&self) -> Option<Place> {
+        held(&self.0).1
+    }
+
+    /// It is on `asker`'s request in `place` from now on.
+    pub fn set(&self, asker: &User, place: Place) {
+        *held(&self.0) = (asker.clone(), Some(place));
     }
 }
 
@@ -278,6 +284,12 @@ impl Calls {
         std::mem::take(&mut *held(&self.wrote)).contains(&at)
     }
 
+    /// A turn ended: the places where the agent posted or sent a message during it (its answers there). Forgotten, for
+    /// the next turn.
+    pub fn wrote(&self) -> Vec<Place> {
+        std::mem::take(&mut *held(&self.wrote))
+    }
+
     /// The piece of work ended: what still waits for a person stops waiting.
     pub fn end(&self) {
         self.over.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -336,9 +348,9 @@ impl Tools {
                     if !crate::approvals::ours(&stream) {
                         continue;
                     }
-                    // (Each call is for whom the work is for at that moment.)
+                    // (Each call is for the request the work is on at that moment: whose, and where.)
                     let (state, calls) = (state.clone(), calls.clone());
-                    let caller = Caller { asker: asker.now(), ..caller.clone() };
+                    let caller = Caller { asker: asker.now(), place: asker.place().or(caller.place), ..caller.clone() };
                     tokio::spawn(async move { serve(&state, &caller, &calls, stream).await });
                 }
             }
@@ -449,6 +461,11 @@ impl Tools {
     /// A turn ended in `at`: whether the agent posted or sent a message there during it (see `Calls::wrote_in`).
     pub fn wrote_in(&self, at: Place) -> bool {
         self.calls.wrote_in(at)
+    }
+
+    /// A turn ended: the places where the agent sent a message during it (see `Calls::wrote`).
+    pub fn wrote(&self) -> Vec<Place> {
+        self.calls.wrote()
     }
 
     /// A turn ended: the agent no longer types where it left a draft (see `Calls::rest`).
@@ -1547,15 +1564,15 @@ fn edited_since(shown: &Value, id: Id, count: i64) -> Value {
     short
 }
 
-/// The files of the messages the agent reads, given to it in the inbox of its place (see `inbox`): none outside a
-/// piece of work, or when they could not be given (it is told only their names then).
+/// The files of the messages the agent reads, given to it in its inbox (see `inbox`): none outside a piece of work, or
+/// when they could not be given (it is told only their names then).
 async fn given(state: &AppState, caller: &Caller, messages: &[Message]) -> Option<crate::inbox::Inbox> {
-    let place = caller.place?;
+    caller.place?;
     if messages.iter().all(|m| m.attachments.iter().all(|a| a.kind == AttachmentKind::Voice)) {
         return None;
     }
     let shown = crate::work::view::home(&state.layout, &caller.agent.username).join("inbox");
-    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, place, &shown);
+    let mut inbox = crate::inbox::Inbox::of_agent(&state.layout, &shown);
     inbox.replan(messages);
     match inbox.fill(state).await {
         Ok(()) => Some(inbox),
@@ -3301,7 +3318,7 @@ pub(crate) mod tests {
             async move { call(&state, &caller, &Calls::default(), "read", &arguments).await }
         };
         let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
-        let inbox = state.layout.session_inbox(place).join(looked.id.to_string()).join("plan.png");
+        let inbox = state.layout.agent_inbox().join(looked.id.to_string()).join("plan.png");
         // (Told where its container shows it.)
         let shown = crate::work::view::home(&state.layout, &users[3].username).join(format!("inbox/{}/plan.png", looked.id));
         assert_eq!((got["new"].as_bool(), got["older"].as_bool()), (Some(true), Some(false)));

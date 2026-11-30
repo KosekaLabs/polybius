@@ -196,6 +196,34 @@ pub async fn for_session(state: &AppState, agent: &User, asker: &User, channel: 
     Some(ForSession { core: path, hidden })
 }
 
+/// Gets the agent `agent`'s one session its memory, when it is Polybius's: the core as the agent itself recalls it
+/// (the workspace's, those of the channels it is in, its own), whoever asks it next, written into its session's own
+/// folder. What is private to a person is recalled for them, with `recall`, as their requests come. None when the agent
+/// keeps its own file, or the core could not be written (its session then starts without it).
+pub async fn for_agent(state: &AppState, agent: &User) -> Option<ForSession> {
+    if !polybius(state, agent.id).await {
+        return None;
+    }
+    let core = match core_for(state, agent, agent, None, false).await {
+        Ok(core) => core,
+        Err(e) => {
+            tracing::error!("The agent's memory could not be read for its session: {e}");
+            return None;
+        }
+    };
+    let path = state.layout.agent_session().join(CORE);
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, &core.text));
+    if let Err(e) = written {
+        tracing::error!("The core of the agent's memory could not be written ({}): {e}", path.display());
+        return None;
+    }
+    let hidden = set_aside_files(&state.layout.claude_config())
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    Some(ForSession { core: path, hidden })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

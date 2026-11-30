@@ -8,13 +8,12 @@
 //! and may change the channel, authored by them or by the agent, come in so; any other waits on a branch of its own
 //! for a head (see `authorship`); and a channel's history only ever grows. What was said there reaches it as a notice (who wrote, where, how many messages and when),
 //! which it reads with its workspace tools (see `notices`). Every copy it has may be changed: each commit comes in only
-//! for someone who asked for that work and may change the channel, else waits for a head (see `authorship`). Which it
-//! reads is the admin's
-//! choice (`space::agent_reads_own`): only the channels of the person asking (the admin's requests read all), whose
-//! copies and repositories alone it is given (the others' copies not shown), or every channel, whoever asks.
+//! for someone who asked for that work and may change the channel, else waits for a head (see `authorship`). It is
+//! given the channels it is a member of (its access to a channel is its own membership), whoever asks: their copies,
+//! repositories and data folders, no other channel's.
 //!
 //! It runs contained, by bubblewrap, in a fixed view of its own (see `view`): `/workspace` holds the above, the data
-//! folders of the channels of the person asking (see `channel_data`) beside them, and `/home/<agent>` its home (its
+//! folders of its channels (see `channel_data`) beside them, and `/home/<agent>` its home (its
 //! Claude Code sign-in, its memory, its caches, its own files); besides, it sees the system's programs, the Rust
 //! toolchain and Node read only, and what the admin lets it reach (server folders, the graphics cards: see
 //! `agent_access`), and nothing else of the server: not the workspace's database, keys, settings or command line, not
@@ -91,11 +90,11 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
     }
 }
 
-/// Sends Polybius's own word into the agent's live session in `at`, waking it if idle (see `session::message`), logged
-/// as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether
-/// it went in.
-pub async fn message_session_as(at: crate::jobs::Place, agent: Id, text: &str, kind: &str) -> bool {
-    session::message(crate::jobs::Seat::new(at, agent), text, kind).await
+/// Sends Polybius's own word for `asker` in `channel`'s place `at` into the agent's live session, waking it if idle (see
+/// `session::message_for`), logged as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`;
+/// `note` otherwise). Answers whether it went in.
+pub async fn message_session_as(at: crate::jobs::Place, agent: Id, asker: &User, channel: &Channel, text: &str, kind: &str) -> bool {
+    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, text, kind).await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
@@ -815,7 +814,7 @@ fn instructions(
     agent: &Agent,
     workspace: &str,
     place: &str,
-    asker: &User,
+    asker: Option<&User>,
     own: &Identity,
     in_name_of: Option<&str>,
     copies: &[Copy],
@@ -842,7 +841,11 @@ fn instructions(
             )
         })
         .collect();
-    let asker_name = &asker.display_name;
+    // (The agent's one session works for many people: each commit names the person whose request it carries out.)
+    let asked_by = match asker {
+        Some(asker) => format!("`Asked-by: {}`", asker.display_name),
+        None => "`Asked-by:` and the name of the person whose request it carries out (the notice's who)".to_owned(),
+    };
     // Who its commits are by: the agent, as git is set; Polybius makes each the person's its `Asked-by:` names, when
     // they asked for the work (see `signed`), and holds for the heads anything else (see `authorship`).
     let authored = match in_name_of {
@@ -876,7 +879,7 @@ fn instructions(
     );
     let commit = format!(
         "When you change something, commit it in its copy, on its main branch, with a clear message that follows the \
-         repository's own conventions, as its {INSTRUCTIONS} says, ending with the line `Asked-by: {asker_name}` \
+         repository's own conventions, as its {INSTRUCTIONS} says, ending with the line {asked_by} \
          (Polybius reads it); leave nothing uncommitted that should not go in, stay on its main branch, and build on \
          what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings your \
          commits into the channels' repositories and tells each channel. To try another version of a project's \
@@ -888,7 +891,7 @@ fn instructions(
     // asks for the rest, when it can ask.
     let uncommitted = format!(
         "stay on each copy's main branch, and leave your changes uncommitted, for Polybius commits them for you when \
-         you finish, brings them into the channels' repositories and tells each channel (with `Asked-by: {asker_name}`)"
+         you finish, brings them into the channels' repositories and tells each channel (with {asked_by})"
     );
     let doing = match (permissions, asking) {
         ("plan", Some(_)) => format!(
@@ -941,6 +944,16 @@ fn instructions(
         None => "; you see that conversation as a transcript, each message starting with its author's name and the time.",
     };
     let tools = tools.map(|told| format!("{told}\n\n")).unwrap_or_default();
+    // Who asked, and where: one person in one place for a piece of work run once; any place, for the agent's one
+    // session, each request saying its own.
+    let asked = match asker {
+        Some(asker) => format!("{} asked you, as @{}, in {place}", asker.display_name, agent.username),
+        None => format!(
+            "People ask you, as @{}, wherever they write to you: your direct conversations, and the channels you are \
+             in. You have one session for all of them, and each request says its place and who asked",
+            agent.username
+        ),
+    };
     // Its memory: Polybius's (its core, and its memory tools), or its own file, which it writes itself.
     let memory = memory.unwrap_or_else(|| crate::memory::session::own_file_told(view.config(), None));
     // (The workspace by its name, when it has one: a server may have several.)
@@ -948,8 +961,7 @@ fn instructions(
         if workspace.is_empty() { "this team's workspace".to_owned() } else { format!("the workspace {workspace}") };
     format!(
         "You are {name}, an agent of {workspace} in Polybius, the team's own app for conversations, notes and \
-         code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
-         @{username}, in {place}{seeing}\n\n\
+         code, where every channel is a git repository holding its project's notes and code. {asked}{seeing}\n\n\
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
          agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
          {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
@@ -975,8 +987,6 @@ fn instructions(
          {answering}: say briefly, in the language of the request, what you did (what changed and where, what you ran and \
          how it went, what is left), as a colleague would in a team chat; use Markdown only when it helps.",
         name = agent.name,
-        username = agent.username,
-        asker = asker.display_name,
         root = view::WORKSPACE,
         instructions = INSTRUCTIONS,
         proposal = view.proposal().display(),
@@ -1082,36 +1092,6 @@ async fn copy_git(
 /// branch yet.
 async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) -> Result<Option<Copy>, String> {
     prepare_in(state, me, channel, writable, None).await
-}
-
-/// The shared copy of a channel as it is, read only, without making it ready (another piece of work has the shared
-/// copies). None if it has none yet.
-async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Copy>, String> {
-    let repo = state.git.path_of(channel.id);
-    let name = view::name(&channel);
-    let path = state.layout.copy_of(&channel, None);
-    if !repo.is_dir() || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-        return Ok(None);
-    }
-    let head = crate::repos::self_head(&state.git, &repo).await.map_err(|e| e.to_string())?;
-    let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
-    let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
-    let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
-    Ok(Some(Copy {
-        channel,
-        repo,
-        name,
-        path,
-        main,
-        base,
-        writable: false,
-        author: None,
-        asked_for: None,
-        askers: Vec::new(),
-        in_their_name: false,
-        place: None,
-        own: None,
-    }))
 }
 
 /// `prepare`, with the copy a resident session's own (`own`: its place), or the shared one.
@@ -1443,6 +1423,15 @@ fn place_sessions(layout: &Layout, place: crate::jobs::Place) -> Result<PathBuf,
     Ok(path)
 }
 
+/// The agent's one session's own folder (`Layout::agent_session`), with Claude Code's session folders made real.
+fn agent_sessions(layout: &Layout) -> Result<PathBuf, String> {
+    let path = layout.agent_session();
+    for name in crate::harness::claude_code::SESSION_FOLDERS {
+        real_folders(layout.root(), &path.join(name))?;
+    }
+    Ok(path)
+}
+
 /// What a piece of work came to: the agent's answer to post (its final text, only when it has no tools to speak
 /// through: one that has them speaks only with them, see `speaking`; empty otherwise), Polybius's word on how it ended
 /// if it ended badly (stopped, failed, cut short), and where its changes went, in Polybius's words (none if it changed
@@ -1589,7 +1578,7 @@ async fn set_up(
     ready_folders(&state.layout)?;
     // Every channel's copy, up to date: the whole picture. Only the asker's channels can be changed.
     let mut copies = Vec::new();
-    for (other, writable) in copied_channels(state, asker).await? {
+    for (other, writable) in copied_channels(state, me).await? {
         let id = other.id;
         match prepare(state, me, other, writable).await {
             Ok(Some(copy)) => copies.push(copy),
@@ -1600,27 +1589,20 @@ async fn set_up(
     set_up_with(state, agent, me, channel, asker, author, job, copies, false).await
 }
 
-/// The channels the agent has a copy of when it works for `asker`, each with whether it may change it: every channel
-/// (an archived one is left out, as a deleted one is), or only the asker's when the admin keeps it to them (all of
-/// them for a head). It may change every copy it has: what it commits comes in only for someone who asked for it and
-/// may change that channel, else waits for a head (see `authorship`).
-pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
+/// The channels the agent `me` has a copy of, each with whether it may change it: those it is a member of (an archived
+/// one is left out, as a deleted one is). An agent's access to a channel is its own membership of it, whoever asks: it
+/// may change every copy it has, and what it commits comes in only for someone who asked for it and may change that
+/// channel, else waits for a head (see `authorship`).
+pub(crate) async fn copied_channels(state: &AppState, me: &User) -> Result<Vec<(Channel, bool)>, String> {
     let channels = crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())?;
-    let own_only = crate::space::agent_reads_own(&state.db).await;
-    let every = crate::access::reaches_every_channel(asker);
-    Ok(channels
-        .into_iter()
-        .filter(|channel| !own_only || every || channel.members.contains(&asker.id))
-        .map(|channel| (channel, true))
-        .collect())
+    Ok(channels.into_iter().filter(|channel| channel.members.contains(&me.id)).map(|channel| (channel, true)).collect())
 }
 
-/// The channels whose data folders the agent `me`'s container has, among those it has a copy of for `asker` (see
-/// `copied_channels`), each with whether it is written to: for the channels the agent is in (its own rights), read only
-/// for the others. What is written there is never checked as commits are: the agent writes there only for someone who
-/// may change the channel, as it is told (see `channel_data::told`).
-pub(crate) async fn data_channels(state: &AppState, me: &User, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
-    let channels = copied_channels(state, asker).await?;
+/// The channels whose data folders the agent `me`'s container has: those it is a member of (see `copied_channels`),
+/// each written to as a member may. What is written there is never checked as commits are: the agent writes there only
+/// for someone who may change the channel, as it is told (see `channel_data::told`).
+pub(crate) async fn data_channels(state: &AppState, me: &User) -> Result<Vec<(Channel, bool)>, String> {
+    let channels = copied_channels(state, me).await?;
     Ok(channels
         .into_iter()
         .map(|(channel, _)| {
@@ -1630,20 +1612,16 @@ pub(crate) async fn data_channels(state: &AppState, me: &User, asker: &User) -> 
         .collect())
 }
 
-/// What of a session's container depends on the person it starts for (see `set_up_with`): the channels it has a copy
-/// of, every one unless the heads keep the agent to the channels of the person asking (see `copied_channels`). The rest
-/// follows the agent's own rights (its data folders, its server folders, reading the server). A container is made once,
-/// as its session starts: a resident session takes another person's message only when they would be given the same
-/// (see `session`), and otherwise ends for a new one.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Fit {
-    copies: Vec<Id>,
-}
-
-/// What of the agent's container depends on `asker` (see `Fit`).
-pub(crate) async fn fit(state: &AppState, _me: &User, asker: &User) -> Result<Fit, String> {
-    let copies = copied_channels(state, asker).await?.into_iter().map(|(channel, _)| channel.id).collect();
-    Ok(Fit { copies })
+/// Someone (`user`) joined or left a channel: if it is an agent, its session's container is made anew before its next
+/// turn (its copies and data folders are those of the channels it is a member of: its access to a channel is its own
+/// membership of it), its conversation going on. Its tools follow at once (see `agent_tools`).
+pub async fn membership_changed(state: &AppState, user: Id) {
+    let agent = crate::auth::user_by_id(&state.db, user).await.ok().flatten().filter(|u| u.is_agent);
+    if let Some(agent) = agent
+        && crate::resident::renew_when_idle(agent.id)
+    {
+        tracing::info!("{}'s channels changed: its session's container is made anew once it is idle", agent.username);
+    }
 }
 
 /// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
@@ -1767,7 +1745,7 @@ async fn set_up_with(
     let thread_root = job.place().1;
     // A resident session's sockets are in a folder of its own, which its container sees whole: the server back from a
     // restart opens them again there (see `keeper`).
-    let sockets = resident.then(|| state.layout.session_sockets(job.seat()));
+    let sockets = resident.then(|| state.layout.session_sockets(job.seat().agent));
     // The mode the work is in, which a plan approved switches (see `approvals::SessionMode`); outside bypass, what the
     // mode would ask about is asked in the conversation (see `approvals`).
     let mode = crate::approvals::SessionMode::new(permissions);
@@ -1805,9 +1783,9 @@ async fn set_up_with(
         })
         .filter(|(_, repo)| repo.is_dir())
         .collect();
-    let given = data_channels(state, me, asker).await.unwrap_or_default();
+    let given = data_channels(state, me).await.unwrap_or_default();
     let data_folders = crate::channel_data::mounts(&state.layout, &given);
-    let sessions = place_sessions(&state.layout, job.place())?;
+    let sessions = if resident { agent_sessions(&state.layout)? } else { place_sessions(&state.layout, job.place())? };
     let view = view::View::of(&view::Given {
         layout: &state.layout,
         agent: &me.username,
@@ -1817,12 +1795,14 @@ async fn set_up_with(
         mounts: &mounts,
         masks: &masks,
         sessions: &sessions,
-        place: job.place(),
         resident,
     });
     // Its memory, when it is Polybius's: the core for this place and whom it works for, read only where Claude Code
     // reads its memory, its own files set aside shown empty (see `memory::session`).
-    let memory = crate::memory::session::for_session(state, me, asker, channel, job.place()).await;
+    let memory = match resident {
+        true => crate::memory::session::for_agent(state, me).await,
+        false => crate::memory::session::for_session(state, me, asker, channel, job.place()).await,
+    };
     let view = match &memory {
         Some(memory) => view.with_memory(&memory.core, &memory.hidden),
         None => view,
@@ -1880,7 +1860,7 @@ async fn set_up_with(
         agent,
         &workspace,
         &place,
-        asker,
+        (!resident).then_some(asker),
         &identity,
         author.map(|person| person.display_name.as_str()),
         &copies,
@@ -1908,13 +1888,6 @@ async fn set_up_with(
              reaches it as a person's would, and it works on it for the same person as you, with their rights. Never \
              wait for a person to pass it on, and never wake each other without need.",
             others.join(", ")
-        ));
-    }
-    if !crate::access::reaches_every_channel(asker) && crate::space::agent_reads_own(&state.db).await {
-        system.push_str(&format!(
-            "\n\nAs the workspace's heads set it, you are given only the channels {} is in: the others are not yours to \
-             read for this request, so never try to reach them.",
-            asker.display_name
         ));
     }
     // (The server folders are at their own paths in its container.)
@@ -2018,7 +1991,6 @@ pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), St
         mounts: &[],
         masks: &[],
         sessions: &sessions,
-        place,
         resident: true,
     };
     let view = view::View::of(&given);
@@ -2131,8 +2103,8 @@ pub async fn work(
     // scheduled wake-ups, or without its tools, it is given the conversation instead; told something by Polybius, only that.
     let notifying = tools.is_some() && matches!(asked, Asked::Message | Asked::Again);
     // What it reads with them, wherever it read it, brings its files into the place's own inbox, empty to begin with.
-    crate::inbox::empty_place(&state.layout, job.place())?;
-    real_folders(state.layout.root(), &state.layout.session_inbox(job.place()))?;
+    crate::inbox::empty(&state.layout)?;
+    real_folders(state.layout.root(), &state.layout.agent_inbox())?;
     // Its last turn there ended with text outside a tool call: what it is given now says so first, if the session goes on
     // (a new one has no such turn behind it).
     let noted = crate::speaking::take(job.seat().agent);
@@ -2178,7 +2150,7 @@ pub async fn work(
                 // (The message asked about is always read, even if a request before it read it already.)
                 let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
                 // The files attached to what it reads are given to it in its place's inbox (emptied for each run).
-                let mut inbox = crate::inbox::Inbox::of_place(&state.layout, job.place(), &view.inbox());
+                let mut inbox = crate::inbox::Inbox::of_agent(&state.layout, &view.inbox());
                 let (conversation, seen) =
                     crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
                 // What it read before and was edited since comes first.
@@ -2233,7 +2205,7 @@ pub async fn work(
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };
-        if let Err(problem) = crate::inbox::empty_place(&state.layout, job.place()) {
+        if let Err(problem) = crate::inbox::empty(&state.layout) {
             tracing::warn!("{problem}");
         }
         let Some(run) = followed else {
@@ -2273,7 +2245,7 @@ pub async fn work(
     if let Some(tools) = &tools {
         tools.rested();
     }
-    crate::jobs::ended(&state.db, job.place(), me.id, run.began && answer.is_err() && stopped.is_none()).await;
+    crate::jobs::ended(job.place(), me.id, run.began && answer.is_err() && stopped.is_none());
     // What was done comes in even if the work failed or was stopped, but then onto a branch of its own, for someone to
     // look at: half-done work never lands on the main branch.
     let landing = if answer.is_ok() { Landing::Main } else { Landing::Branch("stopped") };
@@ -2779,6 +2751,18 @@ fn aside_words(why: &str, commits: u64, files: Said) -> (Words, Words) {
                 commits,
                 "{agent}'s {n} commit (asked by {asked}) did not build on {main}, so it is on the branch {branch}",
                 "{agent}'s {n} commits (asked by {asked}) did not build on {main}, so they are on the branch {branch}",
+            ),
+        ),
+        "leftovers" => (
+            counted(
+                commits,
+                "{agent}'s {n} commit in {place} holds what it left uncommitted while it worked on several people's requests, so it is on the branch {branch}",
+                "{agent}'s {n} commits in {place} hold what it left uncommitted while it worked on several people's requests, so they are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit holds what it left uncommitted while it worked on several people's requests, for none of them alone, so it is on the branch {branch}",
+                "{agent}'s {n} commits hold what it left uncommitted while it worked on several people's requests, for none of them alone, so they are on the branch {branch}",
             ),
         ),
         "kept" => (
@@ -4615,34 +4599,34 @@ pub(crate) mod tests {
             mounts: &[],
             masks: &[],
             sessions: &sessions,
-            place: (1, None),
             resident: false,
         };
         view::View::of(&given)
     }
 
     #[tokio::test]
-    async fn the_agent_is_given_only_the_askers_channels_when_the_admin_says_so() {
+    async fn the_agent_is_given_only_the_channels_it_is_a_member_of() {
         let (state, data) = landing_workspace("reading").await;
-        // A workspace keeps the agent to the asker's channels, until its heads say otherwise.
-        assert!(crate::space::agent_reads_own(&state.db).await);
         let (ours, ..) = channel_with(&state, "ours", &[("a.md", "a\n")]).await;
         let (theirs, ..) = channel_with(&state, "theirs", &[("b.md", "b\n")]).await;
-        state
-            .db
-            .conn()
-            .await
-            .execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)", [ours.id])
-            .await
-            .unwrap();
+        let member = |channel: Id, user: Id| {
+            let state = state.clone();
+            async move {
+                let conn = state.db.conn().await;
+                conn.execute("INSERT OR IGNORE INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (channel, user))
+                    .await
+                    .unwrap();
+            }
+        };
+        // Ada and the agent in #ours; #theirs has neither.
+        member(ours.id, 1).await;
+        member(ours.id, 3).await;
+        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = 3", [theirs.id]).await.unwrap();
         let ours = crate::chat::channel_by_id(&state.db, ours.id).await.unwrap().unwrap();
-        let (admin, member) = (
-            crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap(),
-            crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap(),
-        );
+        let agent = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let given = |list: Vec<(Channel, bool)>| list.iter().map(|(c, w)| (c.id, *w)).collect::<Vec<_>>();
-        assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true)]);
-        assert_eq!(given(copied_channels(&state, &admin).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
+        let copied = given(copied_channels(&state, &agent).await.unwrap());
+        assert!(copied.contains(&(ours.id, true)) && !copied.iter().any(|(id, _)| *id == theirs.id), "{copied:?}");
         // The agent's copies of the others are not in its container at all (nor those set aside): never shown, never
         // attached.
         let (mine, other) = (view::name(&ours), view::name(&theirs));
@@ -4676,21 +4660,12 @@ pub(crate) mod tests {
         for hidden in [&other_copy, &aside] {
             assert_eq!(shown.shown(hidden), None, "{}", hidden.display());
         }
-        // Open reading: every channel, each copy changed (each commit checked for whom it is), nothing hidden; the data
-        // folders written to only for the channels the agent is in, whoever asks (read only for the others).
-        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
-        assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
-        let agent = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        state
-            .db
-            .conn()
-            .await
-            .execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 3, 0)", [theirs.id])
-            .await
-            .unwrap();
-        for asker in [&member, &admin] {
-            assert_eq!(given(data_channels(&state, &agent, asker).await.unwrap()), [(ours.id, false), (theirs.id, true)]);
-        }
+        // Made a member of #theirs, it is given it too, its data folder written to, whoever asks.
+        member(theirs.id, 3).await;
+        let copied = given(copied_channels(&state, &agent).await.unwrap());
+        assert!(copied.contains(&(ours.id, true)) && copied.contains(&(theirs.id, true)), "{copied:?}");
+        let data_given = given(data_channels(&state, &agent).await.unwrap());
+        assert!(data_given.contains(&(theirs.id, true)), "{data_given:?}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4780,7 +4755,7 @@ pub(crate) mod tests {
                 &agent,
                 "",
                 "the channel #engine",
-                &asker,
+                Some(&asker),
                 &own,
                 None,
                 std::slice::from_ref(&copy),
@@ -4829,7 +4804,7 @@ pub(crate) mod tests {
             &agent,
             "",
             "#engine",
-            &asker,
+            Some(&asker),
             &own,
             Some("Ada"),
             std::slice::from_ref(&copy),
@@ -4868,7 +4843,7 @@ pub(crate) mod tests {
         let shown = plain_view(&state.layout, &[], &[]);
         let told = |tools: Option<String>| {
             let place = "a direct conversation with you";
-            instructions(&agent, "", place, &asker, &own, None, &[], &shown, "", "bypass", None, tools, None)
+            instructions(&agent, "", place, Some(&asker), &own, None, &[], &shown, "", "bypass", None, tools, None)
         };
         let with = told(Some("Your workspace tools.".into()));
         assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");
@@ -4884,7 +4859,7 @@ pub(crate) mod tests {
             &agent,
             "",
             "#engine",
-            &asker,
+            Some(&asker),
             &own,
             None,
             &[],
@@ -4919,7 +4894,7 @@ pub(crate) mod tests {
             &agent,
             "",
             "a direct conversation with you",
-            &asker,
+            Some(&asker),
             &own,
             None,
             &[],
