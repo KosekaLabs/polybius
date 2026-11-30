@@ -96,6 +96,7 @@ mod space;
 mod suggest;
 mod tasks;
 mod speaking;
+mod static_files;
 mod subagents;
 mod terminal;
 mod told;
@@ -617,6 +618,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     }
     let addr = address::listen_address(&state.accounts).await.context("Could not read the workspace's port.")?;
     let web = state.layout.web();
+    // (The web client's files are compressed once, from now, rather than for each browser: see `static_files`.)
+    static_files::warm(web.clone());
     // Each workspace's own: its agent, its looks, who is here, the time spent, the drafts.
     for workspace in install.all() {
         workspaces::start(&workspace).await;
