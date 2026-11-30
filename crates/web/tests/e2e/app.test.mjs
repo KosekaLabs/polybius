@@ -320,30 +320,42 @@ async function test(page, name, body) {
 
 // ---- The blur gradients -----------------------------------------------------------------------------------------------
 
-// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (the
-// same everywhere, never a tint alone, never a blur that starts too low to be seen): each field shown grows from no
-// blur at its near edge to the full blur (`--blur-radius`, the same in every field) at its ramp's end (`--blur-ramp`,
-// else the whole field), and stays full from there to its far edge, its tint full from the ramp's end too; a ramp is
-// at least 16 px (or the whole field). And no rule of the app's styles makes a blur gradient of its own (a backdrop
-// filter under a mask) outside blur.js's classes. Each problem in words; none: an empty list.
+// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (the same everywhere,
+// never a tint alone, never a blur that starts too low to be seen): each field shown is drawn in one pass, one layer
+// that is the glass's full blur (`--blur`, the same in every field) under the tint (`--tint`), or that blur alone where a
+// field has no tint, over the field's whole length from its near edge to its far edge, masked to fade in from clear at
+// its near edge to opaque at its ramp's end (`--blur-ramp` stretched to `--blur-fade` ramps, else the whole field), and
+// opaque from there to its far edge; a ramp is at least 16 px (or the whole field). And no rule of the app's styles makes
+// a blur gradient of its own (a backdrop filter under a mask) outside blur.js's classes. Each problem in words; none: an
+// empty list.
 const BLUR_PROBLEMS = `((within) => {
 	const problems = []
 	const px = (value) => parseFloat(value)
 	const root = getComputedStyle(document.documentElement)
 	const cap = px(root.getPropertyValue("--blur-radius"))
 	if (!(cap > 0)) problems.push("no --blur-radius")
+	// (The glass's blur and the tint as the browser gives them back, and the blur alone.)
+	const probe = document.createElement("div")
+	probe.style.cssText = "position:fixed;left:-99px;top:0;width:1px;height:1px;background-color:var(--tint);backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur)"
+	document.body.append(probe)
+	const tint = getComputedStyle(probe).backgroundColor
+	const full = getComputedStyle(probe).backdropFilter || getComputedStyle(probe).webkitBackdropFilter
+	probe.style.backdropFilter = probe.style.webkitBackdropFilter = "blur(var(--blur-radius))"
+	const plain = getComputedStyle(probe).backdropFilter || getComputedStyle(probe).webkitBackdropFilter
+	probe.remove()
+	if (!full || full === "none" || !full.includes("saturate")) problems.push("no --blur with its saturation: " + full)
+	const clear = (c) => !c || c === "transparent" || /^rgba\\([^)]*,\\s*0\\)$/.test(c) || /\\/\\s*0\\)$/.test(c)
 	const name = (e) => e.className && typeof e.className === "string" ? "." + e.className.trim().split(/\\s+/).join(".") : e.tagName
 	const fields = [...(within || document).querySelectorAll("[data-blur]")].filter((f) => f.getClientRects().length && getComputedStyle(f).display !== "none" && getComputedStyle(f).visibility !== "hidden")
 	for (const field of fields) {
 		const style = getComputedStyle(field)
-		const vertical = /top|bottom/.test(field.dataset.blur)
+		const direction = field.dataset.blur.trim()
+		const vertical = /top|bottom/.test(direction)
 		const size = vertical ? field.clientHeight : field.clientWidth
 		if (!size) continue
-		// (Its ramp as blur.js lays it: --blur-ramp, stretched to where ¼ d², --blur-gain times the curve, is full.)
-		const gain = px(style.getPropertyValue("--blur-gain")) || 1
-		const power = px(style.getPropertyValue("--blur-curve")) || 1
-		const stretch = gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(power, 1)) : 1
-		const ramp = Math.min((px(style.getPropertyValue("--blur-ramp")) > 0 ? px(style.getPropertyValue("--blur-ramp")) : size) * stretch, size)
+		// (Its ramp as blur.js lays it: --blur-ramp, stretched to --blur-fade ramps, within the field.)
+		const fade = px(style.getPropertyValue("--blur-fade")) || 1
+		const ramp = Math.min(px(style.getPropertyValue("--blur-ramp")) > 0 ? px(style.getPropertyValue("--blur-ramp")) * fade : size, size)
 		const what = name(field) + " (" + size + " px, ramp " + ramp + " px)"
 		if (!field.classList.contains("fog-field")) { problems.push(what + ": not set up by blur.js"); continue }
 		if (px(style.getPropertyValue("--blur-radius")) !== cap) problems.push(what + ": a full blur of its own")
@@ -352,31 +364,31 @@ const BLUR_PROBLEMS = `((within) => {
 			if (style[own] && style[own] !== "none") problems.push(what + ": the field itself has a " + own)
 		}
 		if (px(style.opacity) < 1) problems.push(what + ": the field itself is see-through")
-		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer") && !l.classList.contains("fog-tint") && l.style.display !== "none")
-		// (A layer's box may start past the near edge, where it begins to show: its mask's stops count from there.)
-		const near = {"to top": "bottom", "to bottom": "top", "to left": "right", "to right": "left"}[field.dataset.blur.trim()] || "bottom"
-		const parts = layers.map((l) => {
-			const radius = px(/blur\\(([\\d.]+)px\\)/.exec(l.style.backdropFilter || l.style.webkitBackdropFilter || "")?.[1])
-			const stops = /transparent ([\\d.]+)px, (?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(l.style.maskImage || l.style.webkitMaskImage || "")
-			const offset = px(getComputedStyle(l)[near]) || 0
-			return {radius, from: stops ? offset + px(stops[1]) : NaN, to: stops ? offset + px(stops[2]) : NaN}
-		})
-		if (parts.some((p) => !(p.radius > 0) || !(p.to > p.from))) { problems.push(what + ": a layer that is not a step of the ramp"); continue }
-		// The blur at a distance from the near edge: the layers' radii added as blurs add up, each by how far in it is.
-		const at = (d) => Math.sqrt(parts.reduce((sum, p) => sum + (p.radius * Math.min(1, Math.max(0, (d - p.from) / (p.to - p.from)))) ** 2, 0))
-		const start = at(0), end = at(ramp), far = at(size), half = at(ramp / 2)
-		if (start > 0.05) problems.push(what + ": blurred at its near edge already (" + start.toFixed(2) + " px)")
-		if (end < cap * 0.97) problems.push(what + ": only " + end.toFixed(2) + " px of blur at its ramp's end, not " + cap)
-		if (far < cap * 0.97) problems.push(what + ": only " + far.toFixed(2) + " px of blur at its far edge, not " + cap)
-		// (Halfway up a ramp, the blur its curve gives there: half the full blur on an even ramp, a quarter on a square.)
-		const curve = px(style.getPropertyValue("--blur-curve")) || 1
-		const expected = cap * Math.pow(0.5, curve)
-		if (Math.abs(half - expected) > cap * 0.15) problems.push(what + ": " + half.toFixed(2) + " px halfway up its ramp, not " + expected.toFixed(2) + " as its curve says")
-		const tint = [...field.children].find((l) => l.classList.contains("fog-tint"))
-		if (tint && getComputedStyle(tint).display !== "none") {
-			const full = /(?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(tint.style.maskImage || tint.style.webkitMaskImage || "")
-			if (!full || Math.abs(px(full[1]) - ramp) > 1) problems.push(what + ": its tint does not come in with its blur")
-		}
+		// One pass: one layer, shown.
+		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer"))
+		if (layers.length !== 1) { problems.push(what + ": drawn in " + layers.length + " layers, not in one pass"); continue }
+		const layer = layers[0]
+		const ls = getComputedStyle(layer)
+		if (ls.display === "none" || ls.visibility === "hidden") { problems.push(what + ": its layer is not shown"); continue }
+		if (px(ls.opacity) < 1) problems.push(what + ": its layer is see-through")
+		if (ls.filter && ls.filter !== "none") problems.push(what + ": its layer has a filter")
+		// The glass's full blur under the tint, or that blur alone.
+		const bf = ls.backdropFilter || ls.webkitBackdropFilter || "none"
+		const tinted = bf === full && ls.backgroundColor === tint
+		const untinted = bf === plain && clear(ls.backgroundColor)
+		if (!tinted && !untinted) problems.push(what + ": its layer is " + bf + " over " + ls.backgroundColor + ", not the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")")
+		// From the field's near edge to its far edge.
+		const f = field.getBoundingClientRect(), l = layer.getBoundingClientRect()
+		const ends = vertical ? [[l.top, f.top], [l.bottom, f.bottom]] : [[l.left, f.left], [l.right, f.right]]
+		if (ends.some(([a, b]) => Math.abs(a - b) > 0.5)) problems.push(what + ": its layer does not reach from the field's near edge to its far edge")
+		// Faded in along the ramp, in the field's direction: clear at the near edge, opaque from the ramp's end.
+		const mask = layer.style.maskImage || layer.style.webkitMaskImage || ""
+		// (A browser may leave out the default direction, to bottom, and write the colours its own way.)
+		const stops = /^linear-gradient\\((?:(to (?:top|bottom|left|right)), )?(?:transparent|rgba\\(0, 0, 0, 0\\)) 0px, (?:#000|black|rgb\\(0, 0, 0\\)) ([\\d.]+)px\\)$/.exec(mask)
+		const shown = ls.maskImage || ls.webkitMaskImage || "none"
+		if (!stops || shown === "none") problems.push(what + ": its layer does not fade in along a ramp (" + mask + ")")
+		else if ((stops[1] || "to bottom") !== direction) problems.push(what + ": its layer fades in " + (stops[1] || "to bottom") + ", not " + direction)
+		else if (Math.abs(px(stops[2]) - ramp) > 1) problems.push(what + ": its layer is opaque at " + stops[2] + " px, not at its ramp's end")
 	}
 	// No blur gradient made by hand: a backdrop filter under a mask, outside blur.js's classes. (The keyboard's pull is
 	// a glow, made see-through at each move: a field's layers under it would blur nothing. The whiteboard's own styles,
