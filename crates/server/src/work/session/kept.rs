@@ -97,6 +97,40 @@ pub(in crate::work) struct KeptTools {
     pub mode: Option<String>,
 }
 
+/// A place's own session that a keeper held for the version before an agent had one session (its record in
+/// `agent_kept_sessions`): its place, its keeper's socket, whom it worked for last, and its copies.
+pub(in crate::work) struct Legacy {
+    pub place: Place,
+    pub socket: PathBuf,
+    pub now: Option<Id>,
+    pub copies: Vec<KeptCopy>,
+}
+
+/// The places' own sessions kept for the agent `agent` by the version before, taken (their records go).
+pub(in crate::work) async fn take_legacy(db: &Db, agent: Id) -> Vec<Legacy> {
+    let conn = db.conn().await;
+    let read = async {
+        let mut found = Vec::new();
+        let mut rows =
+            conn.query("SELECT channel_id, thread_root, record FROM agent_kept_sessions WHERE agent_id = ?1", [agent]).await?;
+        while let Some(row) = rows.next().await? {
+            let thread: Id = row.get(1)?;
+            let place = (row.get(0)?, (thread != 0).then_some(thread));
+            let record: Value = serde_json::from_str(&row.get::<String>(2)?).unwrap_or(Value::Null);
+            let Some(socket) = record["socket"].as_str() else { continue };
+            let copies = serde_json::from_value(record["copies"].clone()).unwrap_or_default();
+            found.push(Legacy { place, socket: PathBuf::from(socket), now: record["now"].as_i64(), copies });
+        }
+        drop(rows);
+        conn.execute("DELETE FROM agent_kept_sessions WHERE agent_id = ?1", [agent]).await?;
+        Ok::<_, turso::Error>(found)
+    };
+    read.await.unwrap_or_else(|e| {
+        tracing::warn!("Could not read the sessions kept for agent {agent} by the version before: {e}");
+        Vec::new()
+    })
+}
+
 /// Keeps (or keeps anew) the record of the agent `agent`'s session.
 pub(in crate::work) async fn keep(db: &Db, agent: Id, record: &Record) {
     let Ok(json) = serde_json::to_string(record) else { return };
@@ -168,6 +202,43 @@ pub(in crate::work) async fn take(db: &Db, agent: Id) -> Option<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_places_session_the_version_before_kept_is_read_and_taken_once() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("kept-legacy").await;
+        let agent = users[3].id;
+        // As the version before wrote it: one record for each place, people and asks without places.
+        let old = serde_json::json!({
+            "version": "abc1234",
+            "socket": "/run/s/session-4-5-6/keeper.sock",
+            "people": [users[0].id],
+            "now": users[0].id,
+            "asks": [{ "Request": { "message": 12, "anchor": null } }, "Note"],
+            "copies": [{
+                "channel": 5, "path": "/data/copies/claude@5-6", "name": "x", "main": "dev", "base": "a",
+                "writable": true, "asked_for": null, "askers": [users[0].id], "in_their_name": true, "own": true,
+            }],
+        });
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at) VALUES (?1, 5, 6, ?2, 0)",
+                (agent, old.to_string()),
+            )
+            .await
+            .unwrap();
+        let taken = take_legacy(&state.db, agent).await;
+        assert_eq!(taken.len(), 1);
+        assert_eq!((taken[0].place, taken[0].now), ((5, Some(6)), Some(users[0].id)));
+        assert_eq!(taken[0].socket, PathBuf::from("/run/s/session-4-5-6/keeper.sock"));
+        assert_eq!(taken[0].copies.len(), 1);
+        assert!(taken[0].copies[0].own && taken[0].copies[0].writable);
+        assert!(take_legacy(&state.db, agent).await.is_empty(), "taken once");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[tokio::test]
     async fn a_kept_session_is_taken_back_once() {

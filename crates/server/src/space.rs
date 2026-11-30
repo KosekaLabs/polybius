@@ -1,6 +1,7 @@
 //! The space everyone here belongs to: its name and its icon, which the admin sets, the branch its new repositories
-//! start on (`default_branch`, see `repos::default_branch`), and whether the agent reads only the
-//! channels of the person asking (`agent_reads_own_channels`). Its icon is
+//! start on (`default_branch`, see `repos::default_branch`). (Which channels an agent reads is its own membership: the
+//! setting that once kept it to the channels of the person asking, `agent_reads_own_channels`, is left unread.) Its
+//! icon is
 //! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
 //! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
 //! workspace no longer uploads any. A workspace that did keeps its `space_font` setting and the files in its data
@@ -43,8 +44,7 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     };
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
     let default_branch = crate::repos::default_branch(db).await;
-    let agent_reads_own_channels = agent_reads_own(db).await;
-    Ok(Space { name, icon, default_branch, agent_reads_own_channels, archive: false })
+    Ok(Space { name, icon, default_branch, archive: false })
 }
 
 /// The workspace as its people are shown it: with whether the server has an archive.
@@ -52,15 +52,6 @@ pub async fn shown(state: &AppState) -> ApiResult<Space> {
     let mut space = space(&state.db).await?;
     space.archive = crate::archiving::folder(state).await?.is_some();
     Ok(space)
-}
-
-/// The setting that says whether the agent reads only the channels of the person asking (`1`) or every channel (`0`).
-pub const AGENT_READS_OWN: &str = "agent_reads_own_channels";
-
-/// Whether the agent reads only the channels of the person asking (the admin's requests read all): on unless the admin
-/// turned it off.
-pub async fn agent_reads_own(db: &Db) -> bool {
-    !matches!(setting(db, AGENT_READS_OWN).await, Ok(Some(value)) if value == "0")
 }
 
 /// Tells everyone the space changed, and returns it.
@@ -93,9 +84,6 @@ pub async fn edit(
         }
         if let Some(branch) = branch {
             set_setting(&state.db, crate::repos::DEFAULT_BRANCH, Some(branch)).await?;
-        }
-        if let Some(own) = form.agent_reads_own_channels {
-            set_setting(&state.db, AGENT_READS_OWN, Some(if own { "1" } else { "0" })).await?;
         }
         Ok(Json(updated(&state).await?))
     })

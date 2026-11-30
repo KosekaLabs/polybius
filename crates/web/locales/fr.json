@@ -1058,7 +1058,6 @@
 	"on {branch}": "sur {branch}",
 	"on {day}": "le {day}",
 	"on {day} at {time}": "le {day} à {time}",
-	"On, the agent is given only the channels its asker is in: their repositories, messages and members. Your own requests and its scheduled looks reach every channel. Off, it reads every channel, whoever asks.": "Activé, l’agent ne reçoit que les canaux dont fait partie la personne qui demande : leurs dépôts, messages et membres. Vos propres demandes et ses passages programmés atteignent tous les canaux. Désactivé, il lit tous les canaux, quelle que soit la personne qui demande.",
 	"Once a day at a quiet moment, and after each update.": "Une fois par jour à un moment calme, et après chaque mise à jour.",
 	"Once more": "Encore une fois",
 	"One less": "Un de moins",
@@ -1333,7 +1332,6 @@
 	"The agent answers through an API: it works through no harness.": "L’agent répond par une API : il ne travaille dans aucun harnais.",
 	"The agent has not joined the workspace yet.": "L’agent n’a pas encore rejoint l’espace de travail.",
 	"The agent is now called {name}.": "L’agent s’appelle désormais {name}.",
-	"The agent reads only the channels of the person asking": "L’agent ne lit que les canaux de la personne qui demande",
 	"The agent's requests are approved by members or the heads only (and only Claude Code asks).": "Seuls des membres ou les responsables approuvent les demandes de l’agent (et seul Claude Code en fait).",
 	"The agent's work": "Travail de l’agent",
 	"The agents had nothing under way any more.": "Les agents n’avaient plus rien en cours.",
@@ -2431,5 +2429,10 @@
 	"How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, sessions and rights.": "Le nom par lequel on le mentionne, en @identifiant : lettres minuscules, chiffres, points, tirets et tirets bas. Il a ses propres dossiers, sa mémoire, ses sessions et ses droits.",
 	"Once it is made, set up its provider, its key and its model in its setup.": "Une fois créé, réglez son fournisseur, sa clé et son modèle dans sa configuration.",
 	"Once it is made, sign it in to its own Claude account in its setup.": "Une fois créé, connectez-le à son propre compte Claude dans sa configuration.",
-	"my provider could not be read on this server (it is said in its log)": "mon fournisseur n’a pas pu être lu sur ce serveur (son journal dit pourquoi)"
+	"my provider could not be read on this server (it is said in its log)": "mon fournisseur n’a pas pu être lu sur ce serveur (son journal dit pourquoi)",
+	"Its session": "Sa session",
+	"It has one session, whichever place it is asked in, which its harness compacts as it fills. If it keeps failing, or its conversation is broken, start it anew: its next request begins a new conversation, from its memory and its open requests.": "Il a une seule session, quel que soit l’endroit où on lui demande quelque chose, que son harnais compacte à mesure qu’elle se remplit. Si elle échoue sans cesse, ou si sa conversation est cassée, recommencez-la : sa prochaine demande commence une nouvelle conversation, à partir de sa mémoire et de ses demandes ouvertes.",
+	"Start a new session": "Commencer une nouvelle session",
+	"Start it anew?": "La recommencer ?",
+	"Started anew": "Recommencée"
 }

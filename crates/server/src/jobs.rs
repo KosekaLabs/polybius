@@ -145,6 +145,15 @@ pub async fn keep_agent_session(db: &crate::db::Db, agent: Id, id: &str) {
     }
 }
 
+/// Forgets the agent `agent`'s session: its next input starts a new one (a head asked for it, see
+/// `context::new_session`).
+pub async fn forget_agent_session(db: &crate::db::Db, agent: Id) {
+    let conn = db.conn().await;
+    if let Err(e) = conn.execute("DELETE FROM agent_session WHERE agent_id = ?1", [agent]).await {
+        tracing::error!("Could not forget agent {agent}'s session: {e}");
+    }
+}
+
 /// How many pieces of work in a row failed for each agent (begun, then failed on their own: not stopped).
 static FAILED: LazyLock<Mutex<std::collections::HashMap<Id, u32>>> = LazyLock::new(Default::default);
 
@@ -1014,7 +1023,8 @@ mod tests {
         keep_agent_session(&db, 7, "s-7").await;
         keep_agent_session(&db, 8, "s-8").await;
         assert_eq!(agent_session(&db, 7).await.as_deref(), Some("s-7"));
-        assert_eq!(agent_session(&db, 8).await.as_deref(), Some("s-8"));
+        forget_agent_session(&db, 7).await;
+        assert_eq!((agent_session(&db, 7).await, agent_session(&db, 8).await.as_deref()), (None, Some("s-8")));
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }

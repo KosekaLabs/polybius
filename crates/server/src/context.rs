@@ -219,6 +219,25 @@ pub async fn edit_idle(
     Ok(Json(IdleRollover { tokens: form.tokens }))
 }
 
+// A new session.
+
+/// `POST /api/agents/{id}/session/new`: a head starts the agent's session anew (it keeps failing, or its conversation
+/// is broken). Its conversation is let go: its process closes once idle, and its next input starts a new conversation,
+/// seeded once from its memory and the requests it has open. Nothing else ever starts one.
+pub async fn new_session(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<axum::http::StatusCode> {
+    let agent = agent_for(&state, &me, id).await?;
+    let own = crate::agents::state_for(&state, agent.id).await;
+    crate::jobs::forget_agent_session(&own.db, agent.id).await;
+    crate::resident::renew_when_idle(agent.id);
+    measures().remove(&agent.id);
+    tracing::info!("{} started {}'s session anew", me.username, agent.username);
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 // The session's measure.
 
 /// What is known of an agent's session's context.
@@ -335,6 +354,20 @@ mod tests {
         assert_eq!(setting(&state, agent.id).await, Some(500_000));
         assert_eq!(set(head, None).await.unwrap().0.tokens, None);
         assert_eq!(setting(&state, agent.id).await, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn only_a_head_starts_an_agents_session_anew() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("context-new-session").await;
+        let (head, member, agent) = (&users[0], &users[1], &users[3]);
+        crate::jobs::keep_agent_session(&state.db, agent.id, "s1").await;
+        let start = |who: &User| new_session(State(state.clone()), CurrentUser(who.clone()), Path(agent.id));
+        assert!(matches!(start(member).await, Err(ApiError::Forbidden(_))));
+        assert_eq!(crate::jobs::agent_session(&state.db, agent.id).await.as_deref(), Some("s1"));
+        assert_eq!(start(head).await.unwrap(), axum::http::StatusCode::NO_CONTENT);
+        assert_eq!(crate::jobs::agent_session(&state.db, agent.id).await, None, "its next request begins a new one");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

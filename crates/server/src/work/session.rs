@@ -902,6 +902,15 @@ async fn start_with(
         Some(id) => (id, true),
         None => (crate::jobs::new_session_id(), false),
     };
+    // A new conversation (the agent's first, or one a head started anew) is seeded once: its memory's core is in its
+    // instructions; the requests it has open are said first.
+    let prompt = if resuming {
+        prompt
+    } else {
+        let seed = seed(state, me).await;
+        crate::told::log(state, me.id, asker.id, at.place, "note", &seed).await;
+        format!("{seed}\n\n{prompt}")
+    };
     // The lanes that came back into its copies, if any (see `lanes`).
     let prompt = match super::lanes::told(&copies) {
         Some(lanes) => {
@@ -1023,6 +1032,30 @@ async fn start_with(
     crate::jobs::keep_agent_session(&state.db, me.id, &id).await;
     crate::jobs::keep(&state.db, at.place, me.id, &id, seen, seen_at).await;
     Ok(Sent::In)
+}
+
+/// What a new conversation of the agent's session is told first: that it is new, where its memory is, and the requests
+/// it has open (each with its message, who asked and where).
+async fn seed(state: &AppState, me: &User) -> String {
+    let open = crate::pending::of_agent(&state.db, me.id).await;
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+    let listed: Vec<String> = open
+        .iter()
+        .map(|p| {
+            let thread = p.place.1.map(|t| format!(", thread {t}")).unwrap_or_default();
+            format!("message {} (asked by {} in channel {}{thread})", p.message, named(p.asker), p.place.0)
+        })
+        .collect();
+    let requests = if listed.is_empty() {
+        "You have no request open.".to_owned()
+    } else {
+        format!("The requests open for you: {}.", listed.join(", "))
+    };
+    format!(
+        "A note from Polybius: this is a new session of yours (your first, or a head started it anew). Your memory's \
+         core is in your instructions; `recall`, `notices`, `tasks` and `read` bring back the rest. {requests}"
+    )
 }
 
 /// Sends an input into the place's session, after Polybius's note if its last turn ended with text outside a tool call
@@ -1344,6 +1377,10 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
     let mut adopted = Vec::new();
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
+        // (The places' own sessions the version before kept finish first: their work comes in, their requests again.)
+        for legacy in kept::take_legacy(&own.db, agent.id).await {
+            finish_legacy(&own, &agent, legacy).await;
+        }
         let Some(record) = kept::take(&own.db, agent.id).await else { continue };
         let at = Seat::new(record.home, agent.id);
         match adopt(&own, &agent, record, said).await {
@@ -1355,6 +1392,91 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
         }
     }
     adopted
+}
+
+/// Removes the session's own copies named after `place` (the place its process began in), once all they held came in
+/// (removed inside a container: a link in them is never followed).
+async fn remove_own_copies(state: &AppState, place: Place) {
+    for own in state.layout.session_own_copies(place) {
+        let shown = own.to_string_lossy().into_owned();
+        let program = super::system_program("find");
+        let find = [program.as_str(), &shown, "-mindepth", "1", "-delete"];
+        let removed = match in_folder(state, &own, None, &find, &[]).await {
+            Ok(_) => std::fs::remove_dir(&own).map_err(|e| e.to_string()),
+            Err(problem) => Err(problem),
+        };
+        if let Err(problem) = removed {
+            tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", place.0);
+        }
+    }
+}
+
+/// What the agent's one session is told, with its next input, of the places' own sessions the version before kept
+/// through the update (see `finish_legacy`).
+const LEGACY_NOTE: &str = "Polybius now gives you one session for every place you are asked in. Your sessions from \
+    before, one in each place, were ended at the update: what they committed came in, what they left uncommitted is on \
+    branches of their own (`unmerged`), and the requests they had not answered come to this session again.";
+
+/// A place's own session that a keeper held through the update for the version before (an agent has one session now):
+/// it is ended (its keeper and its process), its commits come onto the main branch and what it left uncommitted onto
+/// a branch of its own, said in its place, its copies go (their lanes kept for the agent's session), and the agent's
+/// session is told with its next input. The requests it had not answered stay kept (`pending`), and run again in the
+/// agent's one session.
+async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) {
+    let place = legacy.place;
+    let ended = crate::keeper::end_at(&legacy.socket).await;
+    let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
+    let asker = match legacy.now {
+        Some(id) => user(id).await,
+        None => None,
+    };
+    let mut changes = Vec::new();
+    for kept in legacy.copies.iter().filter(|c| c.writable && c.own) {
+        let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, kept.channel).await else { continue };
+        let asked_for = match kept.asked_for {
+            Some(id) => user(id).await,
+            None => None,
+        };
+        let copy = Copy {
+            repo: state.git.path_of(channel.id),
+            channel,
+            path: kept.path.clone(),
+            name: kept.name.clone(),
+            main: kept.main.clone(),
+            base: kept.base.clone(),
+            writable: true,
+            author: None,
+            asked_for,
+            askers: kept.askers.clone(),
+            in_their_name: kept.in_their_name,
+            place: Some(place),
+            own: Some(place),
+        };
+        for (landing, leftovers) in [(Landing::Main, false), (Landing::Branch("stopped"), true)] {
+            match bring_in_as(state, &copy, me, asker.as_ref(), landing, leftovers).await {
+                Ok(brought) => changes.extend(brought.said),
+                Err(problem) => {
+                    tracing::warn!("{}'s work in channel {} from before could not come in: {problem}", me.username, kept.channel);
+                    changes.push(super::not_in_yet(me, &copy.channel, &problem));
+                }
+            }
+        }
+        super::lanes::keep(state, me, &copy).await;
+    }
+    remove_own_copies(state, place).await;
+    tracing::info!(
+        "{}'s session in channel {} from before the update is finished (its keeper {}): an agent has one session now",
+        me.username,
+        place.0,
+        if ended { "ended" } else { "was gone" }
+    );
+    if (ended || !changes.is_empty())
+        && let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, place.0).await
+    {
+        let said = crate::ended::cut_short(&me.display_name);
+        crate::ended::post(state, &channel, me, place.1, None, Ending::notice(said, &changes)).await;
+    }
+    keep_waiting(Seat::new(place, me.id), vec![LEGACY_NOTE.to_owned()]);
 }
 
 /// Ends the keepers of the workspace's agents' sessions that hold no live session (see `keeper::sweep`): once every
@@ -1843,17 +1965,8 @@ impl Task {
         if job_runs && !self.kept {
             tracing::info!("The agent's own copies in channel {} stay: a job of its still runs there", self.at.place.0);
         }
-        for own in self.state.layout.session_own_copies(self.at.place).into_iter().filter(|_| !self.kept && !job_runs) {
-            let shown = own.to_string_lossy().into_owned();
-            let program = super::system_program("find");
-            let find = [program.as_str(), &shown, "-mindepth", "1", "-delete"];
-            let removed = match in_folder(&self.state, &own, None, &find, &[]).await {
-                Ok(_) => std::fs::remove_dir(&own).map_err(|e| e.to_string()),
-                Err(problem) => Err(problem),
-            };
-            if let Err(problem) = removed {
-                tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", self.at.place.0);
-            }
+        if !self.kept && !job_runs {
+            remove_own_copies(&self.state, self.at.place).await;
         }
         // Done with its copies: a session following it there may make its own ready now.
         drop(self.own_copies.take());

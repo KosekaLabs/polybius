@@ -371,11 +371,8 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
     let opened = async {
         use mabe::Context;
         let (layout, db) = crate::open_database(layout).await?;
-        // Its name, and what a new workspace's agent reads (only the asker's channels), before it opens.
+        // Its name, before it opens.
         crate::db::set_setting(&db, "space_name", Some(name)).await.context("Could not name the workspace.")?;
-        crate::db::set_setting(&db, crate::space::AGENT_READS_OWN, Some("1"))
-            .await
-            .context("Could not set what the workspace's agent reads.")?;
         crate::open_in(install, layout, db, &row).await
     }
     .await;

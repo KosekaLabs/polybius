@@ -195,6 +195,55 @@ fn work_row(store: Store, id: Id, work: Work) -> View {
     }
 }
 
+/// A head starts an agent's session anew: its one session goes on whichever place it is asked in, and only this starts
+/// another (it keeps failing, or its conversation is broken). Asked twice, as it cannot be undone: the next request
+/// then begins a new conversation, from the agent's memory and its open requests.
+fn new_session_button(store: Store, id: Id) -> View {
+    let armed = create_signal(false);
+    let sending = create_signal(false);
+    let done = create_signal(false);
+    let start = move |_| {
+        if sending.get_untracked() {
+            return;
+        }
+        if !armed.get_untracked() {
+            armed.set(true);
+            done.set(false);
+            return;
+        }
+        sending.set(true);
+        spawn_local(async move {
+            let started = api::post::<()>(&format!("/api/agents/{id}/session/new"), &()).await;
+            if !sending.is_alive() {
+                return;
+            }
+            sending.set(false);
+            armed.set(false);
+            match started {
+                Ok(()) => done.set(true),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let label = move || {
+        if done.get() {
+            tr("Started anew")
+        } else if armed.get() {
+            tr("Start it anew?")
+        } else {
+            tr("Start a new session")
+        }
+    };
+    view! {
+        button(
+            r#type="button",
+            class=move || if armed.get() { "btn btn-danger" } else { "btn" },
+            disabled=move || sending.get(),
+            on:click=start,
+        ) { (label()) }
+    }
+}
+
 /// With several agents, at the top of their card: Stop all agents, each one's work as its own Stop would.
 fn stop_all_row(store: Store, work: Work) -> View {
     let at_work = create_selector(move || {
@@ -681,6 +730,13 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::context_window::idle_stepper(store, id),
     );
+    let fresh = right(
+        tr("Its session"),
+        tr(
+            "It has one session, whichever place it is asked in, which its harness compacts as it fills. If it keeps failing, or its conversation is broken, start it anew: its next request begins a new conversation, from its memory and its open requests.",
+        ),
+        new_session_button(store, id),
+    );
     let picture = crate::ui::picture_editor(
         avatar(store, id, "h-24 w-24"),
         move || if has_picture.get() { tr("Change the picture").to_string() } else { tr("Add a picture").to_string() },
@@ -737,7 +793,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (subagents) (archiving) (foreground) (session) (context) (idle) }
+                ul(class="divide-y divide-border text-sm") { (updates) (subagents) (archiving) (foreground) (session) (context) (idle) (fresh) }
             }
             div {
                 span(class="label") { (tr("Wake-ups")) }

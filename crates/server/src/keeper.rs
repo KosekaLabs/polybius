@@ -577,7 +577,7 @@ pub fn keep_here(command: &tokio::process::Command, socket: &Path) -> Result<(),
 }
 
 /// Ends the keeper listening on `socket`, if one does, and the session it holds. Answers whether one did.
-async fn end_at(socket: &Path) -> bool {
+pub(crate) async fn end_at(socket: &Path) -> bool {
     let Ok(Ok((mut link, _))) = tokio::time::timeout(Duration::from_secs(5), Link::connect(socket)).await else {
         return false;
     };

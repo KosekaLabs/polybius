@@ -2184,8 +2184,9 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "session",
-            "description": "Where your session stands: whether it stays between messages or is a piece of work run \
-                once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
+            "description": "Where your one session stands: the requests open in it, whatever place (each with its \
+                message, to name as `for`, its place, who asked and since when) and the one your tools act for now; \
+                whether it stays between messages or is a piece of work run once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
                 twenty minutes before to round things up), your subagents running (in all, and the most you may \
                 run), your background tasks, how full your context is (its tokens, its window, where your harness \
                 compacts it, and how often it did), when you next wake up on your own (your scheduled wake-ups), and \
