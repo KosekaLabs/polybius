@@ -83,12 +83,6 @@ async fn off_for(db: &Db, user: Id) -> bool {
     setting(db, &off_key(user)).await.ok().flatten().as_deref() == Some("1")
 }
 
-/// Whether the workspace of `state` writes its suggestions with the provider `id` (it may not be removed meanwhile).
-pub async fn uses(state: &AppState, id: Id) -> bool {
-    let choice = choice(&state.db).await;
-    choice.provider.as_deref().and_then(|p| p.trim().parse::<Id>().ok()) == Some(id)
-}
-
 /// `GET /api/suggestions`: whether they are on, and for the person asking; a head sees the choice and the providers.
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Suggestions>> {
     Ok(Json(shown(&state, &me).await?))
@@ -125,7 +119,10 @@ pub async fn edit(
             set_setting(&state.db, PROVIDER, None).await?;
         } else {
             let id = provider.parse::<Id>().map_err(|_| ApiError::BadRequest("There is no such provider.".into()))?;
-            crate::providers::get(&state, id).await?.ok_or_else(|| ApiError::BadRequest("There is no such provider.".into()))?;
+            // (Never an agent's own provider: see `providers::for_suggestions`.)
+            crate::providers::for_suggestions_named(&state, Some(&id.to_string()))
+                .await
+                .ok_or_else(|| ApiError::BadRequest("There is no such provider.".into()))?;
             set_setting(&state.db, PROVIDER, Some(&id.to_string())).await?;
         }
     }
@@ -173,7 +170,9 @@ pub async fn suggest(
     if off_for(&state.db, me.id).await {
         return nothing();
     }
-    let Some(provider) = crate::providers::named(&state, choice.provider.as_deref()).await else { return nothing() };
+    let Some(provider) = crate::providers::for_suggestions_named(&state, choice.provider.as_deref()).await else {
+        return nothing();
+    };
     let thread = match form.thread_root {
         Some(root) => match crate::chat::message_by_id(&state.db, root).await? {
             Some(message) if message.channel_id == channel.id => Some(message),
@@ -591,7 +590,6 @@ mod tests {
     use std::sync::Arc;
 
     use axum::{Router, routing};
-    use polybius_protocol::NewProvider;
 
     use super::*;
 
@@ -630,15 +628,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("suggestions").await;
         let (ada, bo) = (&users[0], &users[1]);
         let (url, seen) = fake_chat("I think we should ship it today.").await;
-        let form = NewProvider {
-            kind: "llama-cpp".into(),
-            name: "Local".into(),
-            url: Some(url),
-            key: None,
-            shared: false,
-        };
-        let added = crate::providers::tests::add(&state, ada, form).await.unwrap();
-        let provider = added.providers[0].id;
+        let provider = crate::providers::tests::add(&state, "llama-cpp", &url, None).await;
         let team = crate::chat::all_channels(&state.db).await.unwrap().into_iter().find(|c| c.name == "team").unwrap();
         // Off: nothing, and nothing asked.
         assert_eq!(ask_as(&state, bo, team.id, "I thin").await.unwrap(), "");
@@ -669,12 +659,13 @@ mod tests {
         // The same again: kept, not asked twice. Counted for Bo.
         assert_eq!(ask_as(&state, bo, team.id, "I thin").await.unwrap(), "k we should ship it today.");
         assert_eq!(seen.lock().unwrap().len(), 1);
-        let Json(listed) = crate::providers::list(State(state.clone()), CurrentUser(ada.clone())).await.unwrap();
-        let [used] = &listed.usage[..] else { panic!("{:?}", listed.usage) };
-        assert_eq!((used.agent.as_str(), used.requests, used.input_tokens, used.suggestions), ("bo", 1, 120, true));
-        // The provider cannot be removed while they use it.
-        let removed = crate::providers::remove(State(state.clone()), CurrentUser(ada.clone()), Path(provider)).await;
-        assert!(matches!(removed, Err(ApiError::Conflict(_))));
+        let counted = {
+            let conn = state.accounts.conn().await;
+            let mut rows = conn.query("SELECT user_id, requests, input_tokens FROM suggestion_usage", ()).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap(), row.get::<i64>(2).unwrap())
+        };
+        assert_eq!(counted, (bo.id, 1, 120));
         // Bo turns them off for himself: nothing for him.
         let off = EditSuggestions { off_for_me: Some(true), ..EditSuggestions::default() };
         let mine = put(&state, bo, off).await.unwrap();
