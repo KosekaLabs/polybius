@@ -78,6 +78,8 @@ struct Ledger {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
     pub seat: Seat,
+    /// Its tool use's id, which tells it from any other (empty: kept before ids were, told by the rest).
+    pub id: String,
     pub began: i64,
     pub description: String,
     pub reviewed: Option<Id>,
@@ -113,7 +115,7 @@ impl Ledger {
         if let (true, Some((seat, stage)), Some(began)) = (finished, used, began)
             && stage != Stage::Asked
         {
-            self.keep_finished(Finished { seat, began, description, reviewed: None });
+            self.keep_finished(Finished { seat, id: id.to_owned(), began, description, reviewed: None });
         }
     }
 
@@ -122,7 +124,12 @@ impl Ledger {
     /// other): the earliest begun goes first.
     fn keep_finished(&mut self, finished: Finished) {
         let kept = self.finished.entry(finished.seat.agent).or_default();
-        let same = |f: &Finished| f.seat == finished.seat && f.began == finished.began && f.description == finished.description;
+        // (The same subagent, its tool use's id the same: several begun in one message share their moment and may share
+        // a description. One kept without an id is told by its seat, its moment and its description.)
+        let same = |f: &Finished| match (f.id.is_empty(), finished.id.is_empty()) {
+            (false, false) => f.id == finished.id,
+            _ => f.seat == finished.seat && f.began == finished.began && f.description == finished.description,
+        };
         if !kept.iter().any(same) {
             let at = kept.partition_point(|f| f.began <= finished.began);
             kept.insert(at, finished);
@@ -227,7 +234,7 @@ pub fn snapshot(seat: Seat) -> Value {
         .into_iter()
         .flatten()
         .filter(|f| f.seat == seat)
-        .map(|f| json!({ "began": f.began, "description": f.description, "reviewed": f.reviewed }))
+        .map(|f| json!({ "id": f.id, "began": f.began, "description": f.description, "reviewed": f.reviewed }))
         .collect();
     let uses: Vec<Value> = ledger
         .uses
@@ -261,7 +268,8 @@ pub fn restore(seat: Seat, kept: &Value) {
     for finished in kept["finished"].as_array().into_iter().flatten() {
         let Some(began) = finished["began"].as_i64() else { continue };
         let description = finished["description"].as_str().unwrap_or_default().to_owned();
-        ledger.keep_finished(Finished { seat, began, description, reviewed: finished["reviewed"].as_i64() });
+        let id = finished["id"].as_str().unwrap_or_default().to_owned();
+        ledger.keep_finished(Finished { seat, id, began, description, reviewed: finished["reviewed"].as_i64() });
     }
     for kept in uses.into_iter().flatten() {
         let Some(id) = kept["id"].as_str() else { continue };
@@ -324,7 +332,7 @@ pub fn unreview(agent: Id, task: Id) {
 /// Says that a subagent ran to its end in `seat`, from `began` (in tests, which have no harness).
 #[cfg(test)]
 pub fn finished(seat: Seat, began: i64, description: &str) {
-    ledger().keep_finished(Finished { seat, began, description: description.to_owned(), reviewed: None });
+    ledger().keep_finished(Finished { seat, id: String::new(), began, description: description.to_owned(), reviewed: None });
 }
 
 /// Lets the subagent of the tool use `id` (in `seat`) start if fewer than `limit` of its agent's are at work, counting
@@ -610,11 +618,11 @@ mod tests {
             ))
         };
         let kept = |ledger: &Ledger| ledger.finished.get(&7).map_or(0, std::collections::VecDeque::len);
-        // (Each its own description: two begun in the same millisecond for the same thing are one, kept once.)
+        // (All for the same thing, begun in one message, in the same millisecond: each is told by its own id.)
         let uses = |ids: &[&str]| {
             let blocks: Vec<Value> = ids
                 .iter()
-                .map(|id| json!({ "type": "tool_use", "id": id, "name": "Agent", "input": { "description": format!("Subagent {id}") } }))
+                .map(|id| json!({ "type": "tool_use", "id": id, "name": "Agent", "input": { "description": "A review" } }))
                 .collect();
             json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "content": blocks } })
         };
@@ -636,6 +644,14 @@ mod tests {
         assert_eq!((ledger.at_work(None, None), kept(&ledger)), (1, 1));
         ledger.saw(here, &line(r#"{"type":"system","subtype":"task_notification","task_id":"t3","tool_use_id":"e","status":"completed"}"#));
         assert_eq!((ledger.at_work(None, None), kept(&ledger)), (0, 2));
+        // Two in the foreground, begun together for the same thing, both run to their end: both are kept.
+        ledger.saw(here, &uses(&["f", "g"]));
+        ledger.uses.insert("f".into(), (here, Stage::Running));
+        ledger.uses.insert("g".into(), (here, Stage::Running));
+        ledger.seen_at.insert("g".into(), ledger.seen_at["f"]);
+        ledger.saw(here, &result("f"));
+        ledger.saw(here, &result("g"));
+        assert_eq!((ledger.at_work(None, None), kept(&ledger)), (0, 4));
     }
 
     #[test]
