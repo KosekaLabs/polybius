@@ -4373,6 +4373,30 @@ pub(crate) mod tests {
         assert_eq!(at(&t, "ws").await, latest);
         assert!(in_tree(&t, &["ls-files"]).await.lines().any(|f| f == "d.md"));
         assert_eq!(in_tree(&t, &["status", "--porcelain"]).await, "");
+        std::fs::remove_dir_all(&t.path).unwrap();
+
+        // An untracked file where the newer commit puts one: its files cannot follow, so the lane stays, the newer
+        // commit beside it, the worktree untouched (its real index too: Polybius reads it only through a copy), and the
+        // session told, as it comes back the same way.
+        let (u, v) = (own(23).await, own(25).await);
+        commit_on(&u, "ws", "e.md").await;
+        let blocked = at(&u, "ws").await;
+        close(u).await;
+        std::fs::write(tree.join("e.md"), "mine\n").unwrap();
+        let index = v.path.join(".git/worktrees/wt/index");
+        let before = std::fs::read(&index).unwrap();
+        lanes::keep(&state, &claude, &v).await;
+        assert_eq!(std::fs::read(&index).unwrap(), before, "its real index untouched");
+        assert_eq!(at(&v, "ws").await, latest);
+        std::fs::remove_dir_all(&v.path).unwrap();
+        assert_eq!(std::fs::read_to_string(tree.join("e.md")).unwrap(), "mine\n", "its file is kept");
+        let w = own(27).await;
+        let aside = format!("ws@{}", &blocked[..8]);
+        assert_eq!(at(&w, "ws").await, latest);
+        assert_eq!(lanes_of(&w).await, ["dev".to_owned(), "ws".to_owned(), aside.clone()]);
+        let told = lanes::told(std::slice::from_ref(&w)).unwrap();
+        assert!(told.contains(&aside), "{told}");
+        assert_eq!(in_tree(&w, &["status", "--porcelain"]).await.trim(), "?? e.md");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
