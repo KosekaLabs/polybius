@@ -319,7 +319,8 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
 /// Sets the agent `agent`'s own provider up, as a head `me` gives it in the agent's setup (`own`: the one it has, if
 /// any): its kind, its address (empty: the kind's own, or none yet for a kind without one) and its key (empty: none),
 /// each only if given. A new kind takes the kind's address and needs its key given anew, as does an address on another
-/// site (a key is for its site alone). Answers the provider's id.
+/// site (a key is for its site alone). Two heads setting it up at once make one: the later one's is a change of it.
+/// Answers the provider's id.
 pub async fn set_own(
     state: &AppState,
     me: &User,
@@ -329,6 +330,7 @@ pub async fn set_own(
     url: Option<&str>,
     key: Option<&str>,
 ) -> ApiResult<Id> {
+    let (url_given, key_given) = (url, key);
     let current = own.as_ref().map(|p| p.kind.clone());
     let kind_id = kind_id.map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).or(current.clone());
     let Some(kind) = kind_id.as_deref().and_then(kind) else {
@@ -358,14 +360,28 @@ pub async fn set_own(
         }
         None => {
             let conn = state.accounts.conn().await;
-            let mut rows = conn
+            let inserted = conn
                 .query(
                     "INSERT INTO providers (workspace_id, agent_id, name, kind, url, created_by, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) RETURNING id",
                     (state.workspace.id, agent.id, name.as_str(), kind.id, url.as_str(), me.id, at),
                 )
-                .await?;
-            rows.next().await?.ok_or(ApiError::Internal)?.get(0)?
+                .await;
+            let made = match inserted {
+                Ok(mut rows) => rows.next().await.map(|row| row.map(|row| row.get::<Id>(0))),
+                Err(e) => Err(e),
+            };
+            match made {
+                Ok(Some(id)) => id?,
+                Ok(None) => return Err(ApiError::Internal),
+                // (Set up by another head at the same moment: an agent has one provider at most, so this is a change of
+                // that one.)
+                Err(e) => {
+                    drop(conn);
+                    let Some(theirs) = self::own(state, agent.id).await? else { return Err(e.into()) };
+                    return Box::pin(set_own(state, me, agent, Some(theirs), Some(kind.id), url_given, key_given)).await;
+                }
+            }
         }
     };
     // (An address given where there was none yet is the one the key was given for.)
@@ -670,6 +686,21 @@ pub(crate) mod tests {
         set_own(&state, ada, claude, Some(stored), None, Some("https://example.com/v1"), None).await.unwrap();
         let stored = own(&state, claude.id).await.unwrap().unwrap();
         assert_eq!((stored.sealed.as_deref(), stored.hint.as_deref()), (None, None), "the key does not follow the address");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Two heads setting an agent's provider up at once (each seeing none yet): one provider, the later one's a change
+    /// of it.
+    #[tokio::test]
+    async fn two_heads_at_once_make_one_provider() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("providers-at-once").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let first = set_own(&state, ada, claude, None, Some("ollama"), None, None).await.unwrap();
+        let second = set_own(&state, bo, claude, None, Some("openai"), None, Some("sk-later-0000eeee")).await.unwrap();
+        assert_eq!(second, first);
+        let left = kept(&state).await;
+        assert_eq!(left, vec![(first, Some(claude.id), Some(state.workspace.id), "openai".to_owned(), Some("sk-later-0000eeee".to_owned()))]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
