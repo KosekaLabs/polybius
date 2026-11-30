@@ -6,7 +6,8 @@
 //! - **Launched** (`Native::launch`) with what the place's folder on the server holds for it (`<place>/polybius`,
 //!   outside the agent's): its configuration (`config.json`, read only at `CONFIG_SHOWN`), what Polybius tells the
 //!   agent (Claude Code's same file, `claude_code::SYSTEM_FILE`, read only at its place), and its conversations
-//!   (`conversations/`, written at `CONVERSATIONS_SHOWN`), so a resumed session goes on from its own. Claude Code's
+//!   (`conversations/`, written at `CONVERSATIONS_SHOWN`), so a resumed session goes on from its own, compacted as it
+//!   grows near its model's window (`compact`), so it never has to be started anew for want of room. Claude Code's
 //!   folder in the agent's home is hidden under an empty one (its sign-in is no business of a model of an API's), the
 //!   agent's memory shown at `MEMORY_SHOWN` instead. It needs the workspace tools' socket: its tools are offered there,
 //!   and its model is reached through it.
@@ -21,6 +22,7 @@
 //!   speaks, where, its window: `setting::ModelFacts`).
 
 pub mod commands;
+pub mod compact;
 pub mod conversation;
 pub mod model;
 pub mod permissions;
@@ -76,6 +78,10 @@ pub struct Config {
     /// Where its commands' outputs go, when not the container's `/tmp` (the tests).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmp: Option<PathBuf>,
+    /// The context, in tokens, past which its conversation is compacted, when Polybius wants it compacted earlier than
+    /// its model's window asks (see `compact::Marks`): none, by the window alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at: Option<u64>,
 }
 
 /// The workspace tools' socket, and the relay's flags.
@@ -125,6 +131,7 @@ impl Harness for Native {
             approvals: spec.desk.map(|_| crate::approvals::SOCKET_IN_CONTAINER.into()),
             endpoint: None,
             tmp: None,
+            compact_at: None,
         };
         let written = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let config_file = own.join("config.json");

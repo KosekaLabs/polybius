@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use super::{
-    Config, Native, WorkspaceSocket,
-    conversation::Conversation,
+    Config, Native, WorkspaceSocket, compact,
+    conversation::{Block, Conversation, Message, Role},
     model::{
         Api, Endpoint,
         tests::{fake_model, openai_events},
@@ -91,6 +91,7 @@ fn config(folder: &Path, url: &str, mode: &str, resuming: bool) -> Config {
             ..Endpoint::default()
         }),
         tmp: Some(folder.join("tmp")),
+        compact_at: None,
     }
 }
 
@@ -442,5 +443,190 @@ async fn a_piece_of_work_run_once_through_polybius() {
     drop(job);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A model's events without the usage its provider would report (as some do not).
+fn unmeasured(events: Vec<Value>) -> Vec<Value> {
+    events.into_iter().filter(|e| e.get("usage").is_none()).collect()
+}
+
+/// The text of the last message a request held.
+fn last_text(asked: &Value) -> &str {
+    asked["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or_default()
+}
+
+/// A conversation of `turns` earlier turns, kept for the session `s-1` in `folder`: each a request (with `asked`
+/// characters more), a command and its result (of `result` characters), and an answer. Its file.
+fn earlier(folder: &Path, turns: usize, asked: usize, result: usize) -> PathBuf {
+    let path = Conversation::file(&folder.join("conversations"), "s-1");
+    let mut conversation = Conversation::new(path.clone());
+    for n in 0..turns {
+        conversation.push(Message::user(format!("Request {n}: {}", "r".repeat(asked))));
+        let id = format!("call_{n}");
+        let input = json!({ "command": "ls" });
+        conversation.push(Message { role: Role::Assistant, content: vec![Block::ToolUse { id: id.clone(), name: own("shell"), input }] });
+        let text = "x".repeat(result);
+        conversation.push(Message { role: Role::User, content: vec![Block::ToolResult { id, text, is_error: false, images: Vec::new() }] });
+        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}.") }] });
+    }
+    path
+}
+
+/// A stand-in for a model's API (OpenAI's) that tells the requests that summarise (asked with no tools) from the
+/// others: a summary says which it is (a part's by its number, the parts' made one with how many, the whole's), any
+/// other request is answered `answer`; no usage is reported. It keeps what it was asked.
+async fn summarising_model(answer: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    let answering = move |Json(asked): Json<Value>| {
+        let kept = kept.clone();
+        async move {
+            let said = last_text(&asked).to_owned();
+            let text = if asked.get("tools").is_some() {
+                answer.to_owned()
+            } else if said.starts_with(compact::MERGE) {
+                format!("Merged {} parts.", said.matches("<summary part=").count())
+            } else if let Some(rest) = said.strip_prefix("Below is part ") {
+                format!("Part {} summary.", rest.split(' ').next().unwrap_or_default())
+            } else {
+                "Whole summary.".to_owned()
+            };
+            kept.lock().unwrap().push(asked);
+            let events = unmeasured(openai_events(&text, &[]));
+            let body = events.iter().map(|e| format!("data: {e}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+            ([("content-type", "text/event-stream")], body).into_response()
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(answering));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{at}/v1"), seen)
+}
+
+/// A configuration whose model has a window of `window` tokens, and writes `output` at most.
+fn small(folder: &Path, url: &str, window: u64, output: u64) -> Config {
+    let mut config = config(folder, url, "bypass", true);
+    if let Some(endpoint) = &mut config.endpoint {
+        endpoint.window = Some(window);
+        endpoint.output = Some(output);
+    }
+    config
+}
+
+#[tokio::test]
+async fn a_conversation_past_its_mark_is_compacted_by_its_estimate_and_goes_on() {
+    let folder = folder("compact-estimate");
+    // Twenty turns of about 5 000 tokens each, past the mark of a window of 100 000 (76 000: 8 000 for the answer, and
+    // the margin); the provider reports no usage, so the harness goes by its estimate.
+    let path = earlier(&folder, 20, 0, 20_000);
+    let answers = vec![
+        Ok(unmeasured(openai_events("Earlier work, summarised.", &[]))),
+        Ok(unmeasured(openai_events("Going on.", &[]))),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(small(&folder, &url, 100_000, 8_000), "Go on.").await;
+    // The summary was asked first, of the same model, with no tools and its own system prompt, the earlier part written
+    // out (its results cut short), its answer short too; then the conversation went on from it.
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    let summarising = &asked[0].1;
+    assert!(summarising.get("tools").is_none());
+    assert_eq!(summarising["messages"][0]["content"], compact::SYSTEM);
+    let text = last_text(summarising);
+    assert!(text.contains("<conversation>\n[user]\nRequest 0:") && text.contains("characters left out"), "{text}");
+    assert_eq!(summarising["model"], "kimi-k3.1-pro");
+    let going_on = asked[1].1["messages"].as_array().unwrap();
+    let first = going_on[1]["content"].as_str().unwrap();
+    assert!(first.starts_with("<summary>\nEarlier work, summarised.\n</summary>"), "{first}");
+    assert!(first.contains("Polybius compacted the"), "{first}");
+    assert_eq!(going_on.last().unwrap()["content"], "Go on.");
+    assert!(going_on.len() < 60, "{}", going_on.len());
+    // Polybius was told, as Claude Code tells it: compacting, then the boundary with what it held before.
+    let lines = written.lines();
+    let boundary = lines.iter().find(|l| l["subtype"] == "compact_boundary").expect("a boundary");
+    assert_eq!(boundary["compact_metadata"]["trigger"], "auto");
+    let before = boundary["compact_metadata"]["pre_tokens"].as_u64().unwrap();
+    assert!(before > 76_000, "{before}");
+    let events = written.events();
+    let compacting = events.iter().position(|e| *e == HarnessEvent::Compacting).expect("compacting");
+    let compacted = HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: before };
+    assert!(events.iter().position(|e| *e == compacted).expect("compacted") > compacting);
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Going on.".into(), is_error: false }));
+    // Its file was written anew, its compaction first; the one before kept whole beside it.
+    let kept = Conversation::load(path.clone()).unwrap();
+    let compaction = kept.compacted.clone().unwrap();
+    assert_eq!((kept.compactions, compaction.before_tokens), (1, before));
+    assert_eq!(kept.messages.len(), 81 - compaction.replaced + 2, "the summary, the tail, the answer");
+    assert!(kept.messages[0].text().starts_with("<summary>"));
+    let first_line = std::fs::read_to_string(&path).unwrap().lines().next().unwrap().to_owned();
+    assert!(first_line.starts_with("{\"compacted\":"), "{first_line}");
+    let before_file = Conversation::load(folder.join("conversations/s-1.1.jsonl")).unwrap();
+    assert_eq!(before_file.messages.len(), 81);
+    // Resumed, it goes on from the compacted conversation.
+    let (url, seen) = fake_model(vec![Ok(openai_events("Still here.", &[]))]).await;
+    let again = once(config(&folder, &url, "bypass", true), "Again.").await;
+    assert_eq!(again.events().last(), Some(&HarnessEvent::Result { text: "Still here.".into(), is_error: false }));
+    assert!(seen.lock().unwrap()[0].1["messages"][1]["content"].as_str().unwrap().starts_with("<summary>"));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_conversation_its_provider_says_is_too_long_is_compacted_and_asked_again() {
+    let folder = folder("compact-overflow");
+    // Well under the mark by its estimate, yet refused as too long: compacted with a small tail, then asked again.
+    earlier(&folder, 6, 0, 2_000);
+    let answers =
+        vec![Err(413), Ok(openai_events("Summarised.", &[])), Ok(openai_events("Fits now.", &[]))];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(config(&folder, &url, "bypass", true), "Go on.").await;
+    let events = written.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Fits now.".into(), is_error: false }));
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Compacted { .. })));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[1].1.get("tools").is_none());
+    let again = asked[2].1["messages"].as_array().unwrap();
+    assert!(again[1]["content"].as_str().unwrap().starts_with("<summary>\nSummarised."));
+    assert!(again.len() < 12, "a small tail: {}", again.len());
+    // Refused again, even compacted: told as Claude Code tells it, and nothing more is tried.
+    let (url, seen) = fake_model(vec![Err(413), Ok(openai_events("Summarised again.", &[])), Err(413)]).await;
+    let written = once(config(&folder, &url, "bypass", true), "And now?").await;
+    let Some(HarnessEvent::Result { text, is_error: true }) = written.events().last().cloned() else { panic!() };
+    assert!(text.starts_with(super::model::OVERFLOW), "{text}");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_conversation_too_long_for_one_summary_is_summarised_in_parts() {
+    let folder = folder("compact-parts");
+    // Twelve turns of about 8 000 tokens each, for a model whose window is 60 000: its earlier part does not fit one
+    // request, so it is summarised in parts, then the parts' summaries made one.
+    earlier(&folder, 12, 30_000, 2_000);
+    let (url, seen) = summarising_model("Going on.").await;
+    let written = once(small(&folder, &url, 60_000, 4_000), "Go on.").await;
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Going on.".into(), is_error: false }));
+    let asked = seen.lock().unwrap().clone();
+    let parts: Vec<&Value> = asked.iter().filter(|a| last_text(a).starts_with("Below is part ")).collect();
+    assert!(parts.len() >= 2, "{}", parts.len());
+    assert!(last_text(parts[0]).starts_with(&format!("Below is part 1 of {}", parts.len())));
+    let merges: Vec<&Value> = asked.iter().filter(|a| last_text(a).starts_with(compact::MERGE)).collect();
+    assert_eq!(merges.len(), 1);
+    for n in 1..=parts.len() {
+        assert!(last_text(merges[0]).contains(&format!("Part {n} summary.")), "{}", last_text(merges[0]));
+    }
+    // Each request fit its window.
+    for request in &asked {
+        let size = request.to_string().len() as u64 / 4;
+        assert!(size < 60_000, "{size}");
+    }
+    let last = asked.last().unwrap();
+    assert!(last.get("tools").is_some());
+    let first = last["messages"][1]["content"].as_str().unwrap();
+    assert!(first.starts_with(&format!("<summary>\nMerged {} parts.", parts.len())), "{first}");
+    assert_eq!(asked.len(), parts.len() + 2);
     let _ = std::fs::remove_dir_all(&folder);
 }
