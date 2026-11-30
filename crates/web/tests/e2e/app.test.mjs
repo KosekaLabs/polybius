@@ -17,7 +17,7 @@
 
 import assert from "node:assert/strict"
 import {spawn, execFileSync} from "node:child_process"
-import {existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
 import {tmpdir, networkInterfaces} from "node:os"
 import {join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
@@ -295,25 +295,51 @@ function panicsIn(said) {
 	return lines.flatMap((line, i) => (/ panicked at /.test(line) ? [`${line.trim()} ${(lines[i + 1] || "").trim()}`] : []))
 }
 
-// How busy the machine's processors are, all of them together, over `ms` (0 to 1; null where it cannot be read).
+// How busy the machine's processors are with other work than this test's, all of them together, over `ms` (0 to 1;
+// null where it cannot be read). This test and what it started (the server, the browser and its processes) do not
+// count: a page that keeps drawing would otherwise never let the machine look quiet.
 async function busy(ms) {
-	const read = () => {
-		try {
-			const [, ...n] = readFileSync("/proc/stat", "utf8").split("\n")[0].trim().split(/\s+/).map(Number)
-			return {total: n.reduce((a, b) => a + b, 0), idle: n[3] + n[4]}
-		} catch {
-			return null
-		}
+	const machine = () => {
+		// (user, nice, system, idle, iowait, irq, softirq, steal: the guests are counted in user already.)
+		const n = readFileSync("/proc/stat", "utf8").split("\n")[0].trim().split(/\s+/).slice(1, 9).map(Number)
+		return {total: n.reduce((a, b) => a + b, 0), idle: n[3] + n[4]}
 	}
-	const before = read()
-	await sleep(ms)
-	const after = read()
-	if (!before || !after || after.total === before.total) return null
-	return 1 - (after.idle - before.idle) / (after.total - before.total)
+	// The processor time of this test's processes and all they started, in the same ticks.
+	const ours = () => {
+		const parent = new Map()
+		const used = new Map()
+		for (const name of readdirSync("/proc")) {
+			if (!/^\d+$/.test(name)) continue
+			try {
+				const stat = readFileSync(`/proc/${name}/stat`, "utf8")
+				const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+				parent.set(Number(name), Number(fields[1]))
+				used.set(Number(name), Number(fields[11]) + Number(fields[12]))
+			} catch {
+				// (Gone meanwhile.)
+			}
+		}
+		const mine = (pid) => {
+			for (let p = pid, hops = 0; p > 1 && hops < 64; p = parent.get(p) ?? 0, hops++) if (p === process.pid) return true
+			return false
+		}
+		return [...used].reduce((sum, [pid, ticks]) => (mine(pid) ? sum + ticks : sum), 0)
+	}
+	try {
+		const before = {...machine(), ours: ours()}
+		await sleep(ms)
+		const after = {...machine(), ours: ours()}
+		const total = after.total - before.total
+		if (total <= 0) return null
+		const others = total - (after.idle - before.idle) - Math.max(0, after.ours - before.ours)
+		return Math.max(0, others) / total
+	} catch {
+		return null
+	}
 }
 
-// Waits until the machine is quiet: under a quarter of its processors busy, twice running over three seconds,
-// whatever else uses them (a build, a training's checks); it says when it waits and how long it did.
+// Waits until the machine is quiet: under a quarter of its processors busy with other work (a build, a training's
+// checks), twice running over three seconds; it says when it waits and how long it did.
 async function quiet() {
 	const started = Date.now()
 	let calm = 0
@@ -324,7 +350,7 @@ async function quiet() {
 		if (now < 0.25) calm++
 		else {
 			calm = 0
-			if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy)`)
+			if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy with other work)`)
 			told = true
 		}
 	}
