@@ -323,7 +323,7 @@ pub fn prompt(listing: Option<&Value>, prefix: &str) -> String {
             "\n\n## Your workspace tools\n\nEach tool Polybius gives you, as it is defined, then how it works. Polybius's \
              own tools for your container come first (`file_read`, `file_write`, `file_edit`, `file_glob`, `file_grep`, \
              `shell`, `shell_stop`, `web_fetch`, `todo_write`): every agent has them, whatever its harness, and they run \
-             in your permission mode; a harness may have tools of its own beside them, which it describes.\n\n",
+             unrestricted in your container; a harness may have tools of its own beside them, which it describes.\n\n",
         );
         let entries: Vec<String> = tools.iter().map(|tool| tool_entry(tool, prefix)).collect();
         text.push_str(&entries.join("\n"));

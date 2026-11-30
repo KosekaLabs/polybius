@@ -1,7 +1,8 @@
-//! What the agent asks to be allowed to do as it works, the new versions of the workspace's instructions it proposes,
-//! its requests to read one of the server's terminals, and its commits attributed to someone else, which Polybius holds
-//! for the heads: their cards in the conversation, where whoever may decide approves or denies them (`access`), and
-//! which then say who did, and when. A card never expires: it waits, with its two buttons, until someone who may
+//! What an agent asks people for: the new versions of an `AGENTS.md` it proposes (the workspace's, or a channel's), and
+//! its commits attributed to someone else, which Polybius holds for the heads; and, as they were decided, the cards of
+//! what it no longer asks (what it asked to do as it worked under a permission mode, a read of a terminal). Their cards
+//! are in the conversations, where whoever may decide approves or denies them (`access`), and then say who did, and
+//! when. A card never expires: it waits, with its two buttons, until someone who may
 //! decides it, however far back in the conversation it is, and every page showing it changes as soon as one does.
 //! (Cards from before that rule may say they expired: they stay so.)
 
@@ -17,24 +18,22 @@ use crate::{
 };
 
 /// A request's card (it looks like a pull request's): what the agent wants to do, Approve and Deny for whoever may
-/// decide (anyone in the conversation or a head, or the heads only, as the heads chose; a proposal or held commits, the
-/// heads always; a terminal's read, an admin) for as long as it waits, and whom it waits for; then who decided, and
-/// when. `author`: the agent who asks (the card's message's author).
-pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
+/// decide (the workspace's `AGENTS.md` or held commits: the heads; a channel's `AGENTS.md`: its leads and the heads) for
+/// as long as it waits, and whom it waits for; then who decided, and when. `author`: the agent who asks (the card's
+/// message's author); `channel`: the conversation the card is in.
+pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -> View {
     let id = request.id;
     let me = store.me.with_untracked(Clone::clone);
     // (A proposal for the workspace's instructions, shown as its diff: its cards from before heads say `admin`.)
     let proposal = request.terminal.is_none()
         && request.authorship.is_none()
         && (request.deciders == "admin" || request.tool == "AGENTS.md");
-    let heads_only = request.deciders != "members";
+    let leads = request.deciders == "leads";
     let pending = request.state == "pending";
-    let may = if request.terminal.is_some() {
-        store.may_untracked(Act::UseTerminal)
-    } else if heads_only {
-        store.may_untracked(Act::DecideForHeads)
+    let may = if leads {
+        untrack(|| store.may_in(Act::DecideChannelInstructions, channel))
     } else {
-        true
+        store.may_untracked(Act::DecideForHeads)
     };
     let may_decide = pending && may && me.as_ref().is_some_and(|u| !u.is_agent);
     let busy = create_signal(false);
@@ -79,7 +78,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     };
     let state_tag = view! { span(class=class) { (icon(state_icon, "h-3.5 w-3.5")) (state) } };
     if let Some(read) = request.terminal.clone() {
-        return terminal_card(store, &request, read, author, state_tag, buttons);
+        return terminal_card(store, &request, read, author, state_tag);
     }
     if let Some(held) = request.authorship.clone() {
         return held_card(store, &request, held, author, state_tag, buttons);
@@ -97,16 +96,17 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         }
         // (Cards from before requests waited until someone decided: they expired.)
         "expired" if proposal => trf("Nobody answered in time: {file} stays as it was.", &[("file", file)]),
-        "outdated" => {
+        "outdated" if proposal => {
             trf("{file} changed since this was proposed, and the two clash, so nothing was written.", &[("file", file)])
         }
+        "outdated" => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
         "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),
         "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
-        _ if heads_only => tr("Waiting for a head. It stays open until one decides.").to_owned(),
-        _ => tr("Waiting for anyone in this conversation, or a head. It stays open until one decides.").to_owned(),
+        _ if leads => tr("Waiting for one of the channel's leads, or a head. It stays open until one decides.").to_owned(),
+        _ => tr("Waiting for a head. It stays open until one decides.").to_owned(),
     };
-    // A plan reads as the text it is; a proposal, as its diff; anything else, exactly as it would run.
+    // A proposal reads as its diff; anything else, exactly as it would have run.
     let what = if request.summary.is_empty() {
         view! {}
     } else if proposal {
@@ -114,10 +114,6 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         let fence = "`".repeat(longest.max(2) + 1);
         let html = crate::markdown::render(&format!("{fence}diff\n{}{fence}\n", request.summary), &[], None);
         view! { div(class="message-body max-h-96 overflow-y-auto text-sm text-text", dangerously_set_inner_html=html) }
-    } else if request.tool == "ExitPlanMode" {
-        let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
-        let html = crate::markdown::render(&request.summary, &usernames, None);
-        view! { div(class="message-body max-h-80 overflow-y-auto break-words text-sm text-text", dangerously_set_inner_html=html) }
     } else {
         let summary = request.summary.clone();
         view! { div(class="message-body") { pre(class="max-h-60") { code { (summary) } } } }
@@ -154,17 +150,10 @@ fn grouped(n: u32) -> String {
     out
 }
 
-/// A request to read one of the server's terminals: the agent asking to read a terminal, why, which terminal and how
-/// many of its last lines, and while it waits a warning that a terminal may show secrets; Approve and Deny for an admin
-/// alone, then what was decided, and when.
-fn terminal_card(
-    store: Store,
-    request: &PermissionRequest,
-    read: TerminalRead,
-    author: Id,
-    state_tag: View,
-    buttons: View,
-) -> View {
+/// A request to read one of the server's terminals, from when agents asked for those (an agent reads them now as an
+/// admin lets it, with no card): the agent asking to read a terminal, why, which terminal and how many of its last
+/// lines, and what was decided, and when.
+fn terminal_card(store: Store, request: &PermissionRequest, read: TerminalRead, author: Id, state_tag: View) -> View {
     let agent = store
         .users
         .with_untracked(|users| users.iter().find(|u| u.id == author).map(|u| u.display_name.clone()))
@@ -174,27 +163,12 @@ fn terminal_card(
     // (`when` opens with its space: ` at 14:05`, or nothing.)
     let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
     let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
-    let pending = request.state == "pending";
     let said = match request.state.as_str() {
         "allowed" => trf("Approved by {name}{when}, for one read-only snapshot.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}: nothing was read.", &[("name", &by), ("when", &when)]),
         // (Cards from before requests waited until someone decided: they expired.)
         "expired" => trf("Expired{when} without an answer: nothing was read.", &[("when", &when)]),
-        _ => tr("Waiting for an admin. It stays open until one decides.").to_owned(),
-    };
-    let warning = if pending {
-        let warned = trf(
-            "Terminal output may hold secrets (passwords, tokens, keys). Approved, {name} is given one read-only \
-             snapshot of these lines, nothing more.",
-            &[("name", &agent)],
-        );
-        view! {
-            p(class="flex items-start gap-1/2 text-xs text-muted") {
-                (icon("danger-triangle", "mt-px h-3.5 w-3.5 flex-none")) span { (warned) }
-            }
-        }
-    } else {
-        view! {}
+        _ => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
     };
     let reason = request.summary.clone();
     let session = read.session;
@@ -215,9 +189,7 @@ fn terminal_card(
                 span(class="request-fact") { (icon("programming", "h-3.5 w-3.5")) (session) (ended) }
                 span(class="request-fact") { (icon("list", "h-3.5 w-3.5")) (lines) }
             }
-            (warning)
             p(class="text-sm text-muted") { (said) }
-            (buttons)
         }
     }
 }

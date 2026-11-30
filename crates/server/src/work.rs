@@ -126,6 +126,14 @@ pub fn roll_session(at: crate::jobs::Seat) -> bool {
 /// The workspace's instructions for agents, at its root.
 pub const INSTRUCTIONS: &str = "AGENTS.md";
 
+/// What the agent is told of commands it cannot run itself (outside its container, on the server): it sends them as
+/// runnable code blocks, which people copy, and an admin runs in a terminal with the block's Run button (see the web
+/// client's `markdown::runnable`).
+pub const RUNNABLE: &str = "A command you cannot run yourself (it needs the server outside your container: a service \
+    restarted, a package or a toolchain installed, a setting of the system), send to the people as a runnable code block \
+    (```sh), whole and ready to run as it is, saying what it does: people copy it, and an admin runs it with the \
+    block's ▶ button, in their terminal on the server.";
+
 /// One piece of work at a time on the shared copies: the server is small, and a build takes all it can.
 static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -839,8 +847,6 @@ fn instructions(
     copies: &[Copy],
     view: &view::View,
     heads: &str,
-    permissions: &str,
-    asking: Option<&str>,
     tools: Option<String>,
     memory: Option<String>,
 ) -> String {
@@ -902,49 +908,12 @@ fn instructions(
          there, and come back to the main branch before you finish: it comes into the channel's branch of the same \
          name, never onto its main branch."
     );
-    // What the heads' permission mode lets it do (Claude Code holds it to that; this says so beforehand), and how it
-    // asks for the rest, when it can ask.
-    let uncommitted = format!(
-        "stay on each copy's main branch, and leave your changes uncommitted, for Polybius commits them for you when \
-         you finish, brings them into the channels' repositories and tells each channel (with `Asked-by: {asker_name}`)"
+    // It works unrestricted in its container; what it cannot run there, people run.
+    let doing = format!(
+        "Work in the copies: read and change files, run commands, build and test. Nothing you do in your container is \
+         asked of anyone first: it is your limit, so weigh yourself what is hard to undo, and ask the person you work \
+         for in words before it. {commit} {RUNNABLE}"
     );
-    let doing = match (permissions, asking) {
-        ("plan", Some(_)) => format!(
-            "You are in plan mode, as the workspace's heads set it: read the copies and the repositories as much as you \
-             need, and change nothing until your plan is approved. When it is ready, present it with ExitPlanMode, for the \
-             team to approve. Once it is approved, carry it out: you may change files then, and other commands are asked \
-             of the team first, so run only those the work needs; {uncommitted}. If it is denied, change nothing, and \
-             answer with what you found."
-        ),
-        ("accept-edits", Some(_)) => format!(
-            "You may read and change files in the copies; other commands (git, builds, tests, scripts), apart from simple \
-             ones on files, are asked of the team first, as the workspace's heads set it, so run only those the request \
-             needs. Change the files, {uncommitted}. Say what you could not check because it was denied."
-        ),
-        ("auto", Some(_)) => format!(
-            "Work in the copies: read and change files, run commands, build and test. Claude Code's own check refuses what \
-             it finds risky, and what is hard to undo (deleting folders, discarding or rewriting history) is asked of the \
-             team first: when something is refused or denied, say so in your answer rather than work around it. {commit}"
-        ),
-        ("plan", _) => "You are in plan mode, as the workspace's heads set it: read the copies and the repositories as much \
-                   as you need, but change nothing; answer with what you found, or with your plan for what is asked, for \
-                   someone to carry out (a head can let you act, in the settings)."
-            .to_owned(),
-        ("accept-edits", _) => format!(
-            "You may read and change files in the copies, but commands are refused (git, builds, tests, scripts), apart \
-             from simple ones on files, as the workspace's heads set it: change the files, {uncommitted}. Say what you \
-             could not check for want of running it."
-        ),
-        ("auto", _) => format!(
-            "Work in the copies: read and change files, run commands, build and test. Claude Code's own check refuses what \
-             it finds risky: when it refuses something, say so in your answer rather than work around it. {commit}"
-        ),
-        _ => format!("Work in the copies: read and change files, run commands, build and test. {commit}"),
-    };
-    let doing = match asking {
-        Some(approvals) => format!("{doing} {}", crate::approvals::told(approvals)),
-        None => doing,
-    };
     // With its tools, it answers through its draft, sent, and nothing else it writes reaches anyone; without, its final
     // words are posted.
     let answering = if tools.is_some() {
@@ -970,8 +939,12 @@ fn instructions(
          @{username}, in {place}{seeing}\n\n\
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
          agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
-         {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
-         asked to approve it when your work ends. Each channel you are given is there under its repository's name: `<name>` is \
+         {instructions} is read only for you: to change it, write the whole new version to {proposal}; every head is \
+         asked to approve it when your work ends. A repository's own {instructions} you never change in its copy \
+         either: to change it, write its whole new version to {proposals}/<name>/{instructions} (`<name>`: the \
+         repository's name, as below); the channel's leads and the workspace's heads are asked to approve it when your \
+         work ends, and Polybius commits it once one does. Asking for these is the only thing you ask people for: \
+         everything else in your container you do yourself. Each channel you are given is there under its repository's name: `<name>` is \
          your copy of it, on its own main branch (named below), where you work; `<name>.git`, beside it, is the \
          repository itself, all its branches and history, read only; and `<name>.data` is the channel's data folder, when \
          you are given it (those are listed further down). Yours:\n\
@@ -998,6 +971,7 @@ fn instructions(
         root = view::WORKSPACE,
         instructions = INSTRUCTIONS,
         proposal = view.proposal().display(),
+        proposals = view.proposals().display(),
         listed = listed.join("\n"),
         slot = view::TOOLS,
         home = view.home().display(),
@@ -1048,11 +1022,33 @@ async fn in_folder(
 /// so it is never proposed twice) and read, inside a container, as everything in its folder is (a link there leads
 /// nowhere the agent could not read itself). Its bytes, cut after `max` and one more (so a longer one shows).
 pub(crate) async fn take_proposal(state: &AppState, max: usize) -> Result<Option<Vec<u8>>, String> {
-    take_proposal_of(state, INSTRUCTIONS, max).await
+    take_proposal_of(state, INSTRUCTIONS, INSTRUCTIONS, max).await
 }
 
-/// The same, for the proposal in the file `file` of the agent's proposals.
-async fn take_proposal_of(state: &AppState, file: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+/// The repositories the agent left a proposal for (`proposals/<name>/AGENTS.md`), by name: the folders of its
+/// proposals that are folders (never a link), named as a repository may be.
+pub(crate) fn channel_proposals(layout: &crate::layout::Layout) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(layout.proposals()) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name != "sent" && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Takes the agent's proposal for the repository `name`'s own instructions, if it left one (as `take_proposal`).
+pub(crate) async fn take_channel_proposal(state: &AppState, name: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Ok(None);
+    }
+    take_proposal_of(state, &format!("{name}/{INSTRUCTIONS}"), &format!("{name}-{INSTRUCTIONS}"), max).await
+}
+
+/// The same, for the proposal in the file `file` of the agent's proposals, moved aside as `sent/<time>-<sent>`.
+async fn take_proposal_of(state: &AppState, file: &str, sent: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
     use base64::Engine;
     let (agent, proposals) = (state.layout.agent(), state.layout.proposals());
     // (Nothing there: no container to start.)
@@ -1060,7 +1056,7 @@ async fn take_proposal_of(state: &AppState, file: &str, max: usize) -> Result<Op
         return Ok(None);
     }
     let script = format!(
-        r#"f="$2/{file}"; s="$2/sent/$1-{file}"
+        r#"f="$2/{file}"; s="$2/sent/$1-{sent}"
 [ -e "$f" ] || [ -L "$f" ] || exit 0
 mkdir -p "$2/sent" && mv -f -- "$f" "$s" || exit 1
 if [ -L "$s" ] || [ ! -f "$s" ]; then exit 0; fi
@@ -1310,7 +1306,7 @@ pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 /// The container's command: the agent's harness inside bubblewrap (what `harness` adds: its program, its folder and its
 /// environment, and its command line, see `harness::Launch`), in its working folder, seeing only what its view shows
 /// (see `view`): the copies of channels the asker may not change read only, its place's own inbox and sessions, a
-/// resident session's own copies. With a desk, it can ask the conversation too; with its workspace tools, reach the
+/// resident session's own copies. With its workspace tools, it reaches the
 /// workspace's people; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin lets it.
 #[allow(clippy::too_many_arguments)]
 fn contained(
@@ -1319,7 +1315,6 @@ fn contained(
     view: &view::View,
     identity: &Identity,
     gpu: &[std::ffi::OsString],
-    desk: Option<&crate::approvals::Desk>,
     agent_tools: Option<&crate::agent_tools::Tools>,
     place: crate::jobs::Place,
     resident: bool,
@@ -1410,21 +1405,14 @@ fn contained(
     if resident {
         set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
-    // This program, read only, for the MCP servers the container runs it as (the approvals relay, the workspace
-    // tools), and the socket of each.
-    let program = agent_tools.map(crate::agent_tools::Tools::program).or(desk.map(crate::approvals::Desk::program));
-    if let Some(program) = program {
-        command.arg("--ro-bind").arg(program.as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
-    }
-    if let Some(desk) = desk {
-        desk.bind(&mut command);
-    }
+    // This program, read only, for the MCP server the container runs it as (the workspace tools), and its socket.
     if let Some(agent_tools) = agent_tools {
+        command.arg("--ro-bind").arg(agent_tools.program().as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
         agent_tools.bind(&mut command);
     }
     // A resident session's harness runs under this program's supervisor, which keeps the commands it left running in
     // the background going through a rollover (see `drain`).
-    if resident && program.is_some() {
+    if resident && agent_tools.is_some() {
         command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
     }
     command.arg(harness.program.as_os_str()).args(&harness.args);
@@ -1447,7 +1435,7 @@ pub(crate) fn job_jail(
         program: PathBuf::from("/bin/sh"),
         args: crate::agent_jobs::SCRIPT_ARGS.iter().map(|a| (*a).to_owned()).collect(),
     };
-    let command = contained(bwrap, &launch, view, identity, gpu, None, None, place, false);
+    let command = contained(bwrap, &launch, view, identity, gpu, None, place, false);
     crate::agent_jobs::Jail::of(&command, view)
 }
 
@@ -1574,14 +1562,12 @@ fn place_in_words(channel: &Channel) -> String {
     }
 }
 
-/// What a piece of work needs before Claude Code starts: the copies, the approvals desk, the workspace tools, the system
+/// What a piece of work needs before Claude Code starts: the copies, the workspace tools, the system
 /// prompt, what its container shows and the graphics cards.
 struct Setup {
     copies: Vec<Copy>,
     identity: Identity,
     place: String,
-    permissions: &'static str,
-    desk: Option<crate::approvals::Desk>,
     tools: Option<crate::agent_tools::Tools>,
     system: String,
     /// What its container shows.
@@ -1593,7 +1579,7 @@ struct Setup {
     speaks: bool,
 }
 
-/// Gets a piece of work ready: the copies made ready, the approvals desk and the workspace tools opened, the system
+/// Gets a piece of work ready: the copies made ready, the workspace tools opened, the system
 /// prompt written. `author`: whom its commits are by (see `author_for`).
 async fn set_up(
     state: &AppState,
@@ -1782,28 +1768,10 @@ async fn set_up_with(
         note_asked_for(state, copy).await;
     }
     let place = place_in_words(channel);
-    let permissions = crate::agents::permissions_of(&state.db, me.id).await;
-    let thread_root = job.place().1;
     // A resident session's sockets are in a folder of its own, which its container sees whole: the server back from a
     // restart opens them again there (see `keeper`).
+    let thread_root = job.place().1;
     let sockets = resident.then(|| state.layout.session_sockets(job.seat()));
-    // The mode the work is in, which a plan approved switches (see `approvals::SessionMode`); outside bypass, what the
-    // mode would ask about is asked in the conversation (see `approvals`).
-    let mode = crate::approvals::SessionMode::new(permissions);
-    let desk = if permissions == "bypass" {
-        None
-    } else {
-        let at = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: me.clone() };
-        crate::approvals::Desk::open_in(state, at, sockets.as_deref(), mode.clone())
-            .inspect_err(|problem| {
-                tracing::warn!("The agent cannot ask the conversation, so what it asks is refused: {problem}")
-            })
-            .ok()
-    };
-    let asking = match desk {
-        Some(_) => Some(crate::approvals::approvals_in(&state.db).await),
-        None => None,
-    };
     // What its container shows (see `view`): its copies; the server folders the admin lets it reach (see
     // `agent_access`), Polybius's own backups (its database and keys) hidden even inside them; the archived channels
     // the admin lets it read for this request, their repositories alone (never a copy); each channel's data folder,
@@ -1854,7 +1822,7 @@ async fn set_up_with(
     let tools = crate::agent_tools::Tools::open_in(state, caller, sockets.as_deref())
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok()
-        .map(|tools| tools.reading_server(reads_server).remembering(memory.is_some()).following_mode(mode));
+        .map(|tools| tools.reading_server(reads_server).remembering(memory.is_some()));
     let here = match &tools {
         Some(_) => crate::agent_tools::address(state, channel, thread_root, me.id).await,
         None => None,
@@ -1868,9 +1836,6 @@ async fn set_up_with(
             }
             if crate::archiving::agent_may(state, me.id).await {
                 told.push_str(crate::archiving::TOLD);
-            }
-            if crate::terminal::shared().enabled() && crate::server_read::reads_terminals_for(state, me, asker).await {
-                told.push_str(crate::server_read::TOLD_TERMINALS);
             }
             Some(told)
         }
@@ -1905,8 +1870,6 @@ async fn set_up_with(
         &copies,
         &view,
         &heads,
-        permissions,
-        asking,
         told,
         remembered,
     );
@@ -1988,7 +1951,7 @@ async fn set_up_with(
     };
     let listed = tools.as_ref().map(crate::agent_tools::Tools::listed);
     let system = system_prompt(&system, listed.as_ref());
-    Ok(Setup { copies, identity, place, permissions, desk, tools, system, view, gpu, speaks })
+    Ok(Setup { copies, identity, place, tools, system, view, gpu, speaks })
 }
 
 /// What of a turn's end (`answer`: its final text, or what went wrong) is posted as the agent's, in `at`: speaking
@@ -2049,11 +2012,9 @@ pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), St
         session: "self-test",
         resuming: false,
         resident: true,
-        permissions: "bypass",
         system: &system,
         model: Some("a-model"),
         effort: Some("high"),
-        desk: None,
         tools: None,
         compact_at: None,
     };
@@ -2139,7 +2100,7 @@ pub async fn work(
     // Kept under way until it ends, so whatever stops the server, it is carried on (see `under_way`).
     let under_way = crate::under_way::Guard::begin(&state.db, me.id, job.place(), asker.id).await;
     let author = author_for(&asker, me, matches!(asked, Asked::Standing(_) | Asked::Told(_)));
-    let Setup { copies, identity, place, permissions, desk, tools, system, view, gpu, speaks } =
+    let Setup { copies, identity, place, tools, system, view, gpu, speaks } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
     // It may take as long as the agent's sessions may run (the admin's setting), and is stopped then.
     let limit = crate::session_limit::limit(state, me.id).await;
@@ -2234,7 +2195,7 @@ pub async fn work(
             }
             None => prompt,
         };
-        let (desk, tools) = (desk.as_ref(), tools.as_ref());
+        let tools = tools.as_ref();
         let folder = state.layout.session(job.place());
         let spec = crate::harness::SessionSpec {
             view: &view,
@@ -2242,16 +2203,14 @@ pub async fn work(
             session: &id,
             resuming,
             resident: false,
-            permissions,
             system: &system,
             model,
             effort,
-            desk,
             tools,
             compact_at: Some(crate::rollover::idle_setting(state, me.id).await),
         };
         let launch = harness.launch(&spec)?;
-        let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, desk, tools, job.place(), false);
+        let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, tools, job.place(), false);
         if let Some(tools) = tools {
             tools.set_jail(job_jail(&bwrap, &view, &identity, &gpu, job.place()));
         }
@@ -2297,10 +2256,6 @@ pub async fn work(
         }
         break Some(run);
     };
-    // What still waits for an answer then is told it stays open: its card waits on (see `approvals`).
-    if let Some(desk) = desk {
-        desk.close();
-    }
     // Failed for want of room (its harness said so, or it failed with its context near full): it rolls over too.
     let failed = |run: &crate::jobs::Run| run.stopped_by().is_none() && run.answer(&limit_words).is_err();
     if run.as_ref().is_some_and(|run| run.began && failed(run) && (run.overflowed() || crate::rollover::near_full(job.seat())))
@@ -2940,13 +2895,12 @@ pub(crate) mod tests {
         view: &view::View,
         identity: &Identity,
         gpu: &[std::ffi::OsString],
-        desk: Option<&crate::approvals::Desk>,
         agent_tools: Option<&crate::agent_tools::Tools>,
         place: crate::jobs::Place,
         resident: bool,
     ) -> tokio::process::Command {
-        let launch = crate::harness::claude_code::ClaudeCode::at(claude).container(view, desk.is_some(), agent_tools.is_some());
-        super::contained(bwrap, &launch, view, identity, gpu, desk, agent_tools, place, resident)
+        let launch = crate::harness::claude_code::ClaudeCode::at(claude).container(view, agent_tools.is_some());
+        super::contained(bwrap, &launch, view, identity, gpu, agent_tools, place, resident)
     }
 
     /// Runs one of the build slot's programs as a container would (with `path` as its PATH, `{tools}` and `{real}` in
@@ -4516,7 +4470,7 @@ pub(crate) mod tests {
         let claude = FsPath::new("/opt/claude/versions/1/claude");
         let bwrap = FsPath::new("/usr/bin/bwrap");
         let plain = plain_view(layout, &[], &[]);
-        let command = contained(bwrap, claude, &plain, &identity, &[], None, None, (1, None), false);
+        let command = contained(bwrap, claude, &plain, &identity, &[], None, (1, None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
         assert_eq!(got[..start.len()], start);
@@ -4547,7 +4501,7 @@ pub(crate) mod tests {
         assert!(!got.iter().any(|a| a == "--dev-bind" || a.starts_with("/sys")), "{got:?}");
         let gpu: Vec<std::ffi::OsString> =
             ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"].map(Into::into).to_vec();
-        let with = args(&contained(bwrap, claude, &plain, &identity, &gpu, None, None, (1, None), false));
+        let with = args(&contained(bwrap, claude, &plain, &identity, &gpu, None, (1, None), false));
         let dev = with.windows(2).position(|w| w == ["--dev", "/dev"]).unwrap();
         assert_eq!(
             with[dev + 4..dev + 10],
@@ -4568,7 +4522,7 @@ pub(crate) mod tests {
             (channel(8, "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
         ];
         let shown = plain_view(layout, &[], &folders);
-        let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, None, (1, None), true));
+        let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, (1, None), true));
         let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
         assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), "/workspace/7.data"]), "{with:?}");
         assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), "/workspace/8.data"]), "{with:?}");
@@ -4589,11 +4543,9 @@ pub(crate) mod tests {
             session: "s-1",
             resuming,
             resident,
-            permissions: "accept-edits",
             system: "Told.",
             model: Some("claude-opus-5-5"),
             effort: None,
-            desk: None,
             tools: None,
             compact_at: None,
         };
@@ -4609,7 +4561,7 @@ pub(crate) mod tests {
             "--session-id",
             "s-1",
             "--permission-mode",
-            "acceptEdits",
+            "bypassPermissions",
             "--permission-prompts",
             "none",
             "--strict-mcp-config",
@@ -4647,7 +4599,7 @@ pub(crate) mod tests {
         // In the container, its program comes last, its command line after it.
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let command =
-            super::contained(FsPath::new("/usr/bin/bwrap"), &once, &plain, &identity, &[], None, None, (1, None), false);
+            super::contained(FsPath::new("/usr/bin/bwrap"), &once, &plain, &identity, &[], None, (1, None), false);
         let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
@@ -4839,30 +4791,29 @@ pub(crate) mod tests {
         };
         let own = Identity::of(&me, "https://host.example");
         let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[]);
-        let told = |mode: &str| {
-            instructions(
-                &agent,
-                "",
-                "the channel #engine",
-                &asker,
-                &own,
-                None,
-                std::slice::from_ref(&copy),
-                &shown,
-                "",
-                mode,
-                None,
-                None,
-                None,
-            )
-        };
-        let bypass = told("bypass");
+        let bypass = instructions(
+            &agent,
+            "",
+            "the channel #engine",
+            &asker,
+            &own,
+            None,
+            std::slice::from_ref(&copy),
+            &shown,
+            "",
+            None,
+            None,
+        );
         assert!(bypass.contains("engine, on its main branch trunk (its repository"), "{bypass}");
         // Every path as its container shows it, none as the server keeps it.
         for said in [
             "You live in the workspace (/workspace, your working folder)",
             "- #engine: /workspace/engine, on its main branch trunk (its repository /workspace/engine.git)",
             "write the whole new version to /home/claude/proposals/AGENTS.md",
+            "write its whole new version to /home/claude/proposals/<name>/AGENTS.md",
+            "the channel's leads and the workspace's heads are asked to approve it",
+            "send to the people as a runnable code block (```sh)",
+            "an admin runs it with the block's ▶ button",
             "`<name>.git`, beside it, is the repository itself",
             "`<name>.data` is the channel's data folder",
             "your working folder as described and your home (/home/claude)",
@@ -4876,12 +4827,8 @@ pub(crate) mod tests {
         assert!(!bypass.contains(&data.display().to_string()), "{bypass}");
         assert!(bypass.contains("on its main branch, with a clear message that follows the repository's own conventions"));
         assert!(bypass.contains("stay on its main branch") && bypass.contains("`Asked-by: Ada`"), "{bypass}");
-        assert!(told("accept-edits").contains("stay on each copy's main branch"));
-        for mode in ["bypass", "accept-edits", "auto", "plan"] {
-            let words = told(mode);
-            for gone in ["Phased Versioning", "Conventional Commits", "on dev", "no main or master"] {
-                assert!(!words.contains(gone), "{mode}: {gone}");
-            }
+        for gone in ["Phased Versioning", "Conventional Commits", "on dev", "no main or master", "plan mode", "ExitPlanMode"] {
+            assert!(!bypass.contains(gone), "{gone}");
         }
         // Whom its commits are by: whoever asked or itself, never anyone else, which the admin alone decides.
         let host = own.address.clone();
@@ -4899,8 +4846,6 @@ pub(crate) mod tests {
             std::slice::from_ref(&copy),
             &shown,
             "",
-            "auto",
-            None,
             None,
             None,
         );
@@ -4932,7 +4877,7 @@ pub(crate) mod tests {
         let shown = plain_view(&state.layout, &[], &[]);
         let told = |tools: Option<String>| {
             let place = "a direct conversation with you";
-            instructions(&agent, "", place, &asker, &own, None, &[], &shown, "", "bypass", None, tools, None)
+            instructions(&agent, "", place, &asker, &own, None, &[], &shown, "", tools, None)
         };
         let with = told(Some("Your workspace tools.".into()));
         assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");
@@ -4954,8 +4899,6 @@ pub(crate) mod tests {
             &[],
             &shown,
             "",
-            "bypass",
-            None,
             Some("Your workspace tools.".into()),
             Some(crate::memory::tools::told(&core)),
         );
@@ -4989,8 +4932,6 @@ pub(crate) mod tests {
             &[],
             &shown,
             "",
-            "bypass",
-            None,
             Some(tools),
             None,
         );

@@ -877,7 +877,7 @@ pub(crate) mod tests {
         assert_eq!(crate::harness::setting::provider_named_before(&state.db, ari.id).await.unwrap(), None);
         assert_eq!(
             crate::db::setting(&state.db, &format!("agent_harness_{}", ari.id)).await.unwrap().as_deref(),
-            Some(r#"{"effort":"low","permissions":"plan"}"#)
+            Some(r#"{"effort":"low"}"#)
         );
         assert_eq!(kept(&state).await.len(), 2);
         drop(state);

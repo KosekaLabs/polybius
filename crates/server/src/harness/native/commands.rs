@@ -1,8 +1,6 @@
-//! What a shell command line does, as the permission modes judge it (see `permissions`): whether it only reads
-//! (`read_only`), which plan and accept edits let through on their own, and whether it does one of the things always
-//! asked about outside bypass (`always_asked`), which auto asks about. Both are security boundaries, so both read the
-//! line as bash would, and both lean the same way when in doubt: a command is read only only when every part of it is
-//! proven to be, and a command is let through by auto only when nothing in it can hide what runs.
+//! What a shell command line does, as a reviewer's tools judge it (see `permissions`): whether it only reads
+//! (`read_only`), which a reviewer's `shell` lets through. It is a security boundary, so it reads the line as bash
+//! would, and leans one way when in doubt: a command is read only only when every part of it is proven to be.
 //!
 //! - **Reading the line** (`parse`): its words with their quotes taken off, split into simple commands at `|`, `||`,
 //!   `&&`, `;`, `&` and new lines; its redirections; its heredocs (a body with an unquoted delimiter is expanded by
@@ -19,14 +17,7 @@
 //!   `-fls`), `git` (only its global options that change nothing, `-C dir`, `--no-pager`, `-P`; only subcommands that
 //!   read, each with the options it reads with: never `-c`, `--output`, `--ext-diff`, `--textconv`, `-O`), `xargs`
 //!   (only to run a program that is safe whatever options it is given, since its input becomes them).
-//! - **Always asked** (`always_asked`): `approvals::ASK`'s rules (Claude Code's `Bash(prefix:*)`), matched by their
-//!   meaning, not their letters: past the wrappers that run another command (`sudo`, `env`, `nice`, `timeout`, `nohup`,
-//!   `command`, `exec`, `time`, `stdbuf`, `ionice`, `xargs`, `find -exec`), into what `bash -c`, `sh -c` and `eval`
-//!   run and what a substitution runs, past `git`'s global options (`git -C dir push`, `git -c x=y push`), with an
-//!   option found wherever it stands and in any cluster (`rm -fR`, `git reset x --hard`). A line whose program is not
-//!   known before it runs (`$CMD push`, `eval "$x"`, `bash -c "$script"`) is asked too.
 
-use std::collections::HashSet;
 
 /// One word of a line: its text with its quotes taken off, and what bash would do to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -141,7 +132,7 @@ fn until_backquote(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Str
     (body, false)
 }
 
-/// Reads a line as bash would, for what the permission modes need to know of it (see the module).
+/// Reads a line as bash would, for what a reviewer's tools need to know of it (see the module).
 fn parse(command: &str) -> Line {
     let (text, expanding_heredoc) = heredocs(command);
     let mut line = Line { expanding_heredoc, ..Line::default() };
@@ -358,7 +349,7 @@ fn word_has_brace(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool 
 
 // Read only.
 
-/// Whether a command line only reads (see the module): what plan and accept edits let through without asking.
+/// Whether a command line only reads (see the module): what a reviewer's `shell` lets through.
 pub fn read_only(command: &str) -> bool {
     let line = parse(command);
     if line.unreadable || line.apart || line.expanding_heredoc || !line.substituted.is_empty() || line.commands.is_empty() {
@@ -1661,198 +1652,6 @@ fn listing_reads(subcommand: &str, rest: &[&str]) -> bool {
     }
 }
 
-// Always asked.
-
-/// Whether a command line does one of the things always asked about outside bypass (see the module).
-pub fn always_asked(command: &str) -> bool {
-    asked_within(command, 0)
-}
-
-/// `always_asked`, `depth` lines deep (a `bash -c` in a substitution in an `eval`…): too deep is asked.
-fn asked_within(command: &str, depth: usize) -> bool {
-    if depth > 8 {
-        return true;
-    }
-    let line = parse(command);
-    if line.unreadable {
-        return true;
-    }
-    if line.substituted.iter().any(|body| asked_within(body, depth + 1)) {
-        return true;
-    }
-    line.commands.iter().any(|simple| {
-        let words: Vec<&Word> = simple.words.iter().collect();
-        command_asked(&words, depth)
-    })
-}
-
-/// Whether one simple command (its words) is asked about: past its wrappers, into what it runs.
-fn command_asked(words: &[&Word], depth: usize) -> bool {
-    let mut at = 0;
-    // Variables set for it.
-    while words.get(at).is_some_and(|w| is_assignment(&w.text)) {
-        at += 1;
-    }
-    let Some(program) = words.get(at) else { return false };
-    // What runs is not known before it does.
-    if program.expands {
-        return true;
-    }
-    let name = program.text.rsplit('/').next().unwrap_or(&program.text);
-    let rest = &words[at + 1..];
-    let texts: Vec<&str> = rest.iter().map(|w| w.text.as_str()).collect();
-    // The rest, from the word `skip` on, as a command of its own.
-    let then = |skip: usize| rest.get(skip..).is_some_and(|run| command_asked(run, depth));
-    match name {
-        "sudo" | "doas" => then(texts.iter().take_while(|t| t.starts_with('-')).count()),
-        "env" => then(texts.iter().take_while(|t| t.starts_with('-') || is_assignment(t)).count()),
-        "command" | "exec" | "time" | "nohup" | "builtin" => then(texts.iter().take_while(|t| t.starts_with('-')).count()),
-        "nice" | "ionice" | "stdbuf" | "timeout" | "chrt" | "taskset" | "setsid" | "unbuffer" | "flock" => {
-            // Its options (with their values, for those that take one), then (for some) one more word, then what it runs.
-            let mut i = 0;
-            while let Some(t) = texts.get(i) {
-                if matches!(*t, "-n" | "-c" | "-k" | "-s" | "-p" | "-i" | "-o" | "-e" | "-w") {
-                    i += 2;
-                } else if t.starts_with('-') {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if matches!(name, "timeout" | "chrt" | "taskset" | "flock") {
-                i += 1;
-            }
-            then(i)
-        }
-        "xargs" => {
-            let mut i = 0;
-            while let Some(t) = texts.get(i).filter(|t| t.starts_with('-')) {
-                i += if matches!(*t, "-n" | "-P" | "-I" | "-L" | "-d" | "-s" | "-E" | "-a") { 2 } else { 1 };
-            }
-            then(i)
-        }
-        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => {
-            // The script `-c` gives (or what its input would run: not known).
-            match texts.iter().position(|t| t.starts_with('-') && !t.starts_with("--") && t.contains('c')) {
-                Some(c) => match rest.get(c + 1) {
-                    Some(script) if script.expands => true,
-                    Some(script) => asked_within(&script.text, depth + 1),
-                    None => true,
-                },
-                None => false,
-            }
-        }
-        "eval" => {
-            if rest.iter().any(|w| w.expands) {
-                return true;
-            }
-            asked_within(&texts.join(" "), depth + 1)
-        }
-        "find" | "fd" | "fdfind" => {
-            // What `-exec`, `-execdir`, `-ok`, `-okdir`, `-x`, `-X` run.
-            let mut asked = false;
-            for (i, t) in texts.iter().enumerate() {
-                if matches!(*t, "-exec" | "-execdir" | "-ok" | "-okdir" | "-x" | "-X" | "--exec" | "--exec-batch") {
-                    let end = texts[i + 1..].iter().position(|t| *t == ";" || *t == "+").map_or(texts.len(), |p| i + 1 + p);
-                    asked |= rest.get(i + 1..end).is_some_and(|run| command_asked(run, depth));
-                }
-            }
-            asked
-        }
-        _ => rule_matches(name, &texts),
-    }
-}
-
-/// Whether a command (its program's name and its arguments, past every wrapper) is one `approvals::ASK` names: its
-/// program the rule's, for `git` its subcommand past its global options, and each option of the rule found among its
-/// own, wherever it stands and in any cluster of short ones.
-fn rule_matches(program: &str, args: &[&str]) -> bool {
-    let (args, subcommand) = if program == "git" {
-        let rest = past_git_options(args);
-        match rest.split_first() {
-            Some((sub, rest)) => (rest.to_vec(), Some(*sub)),
-            None => return false,
-        }
-    } else {
-        (args.to_vec(), None)
-    };
-    let given = options(&args);
-    rules().iter().any(|rule| {
-        let Some((first, rest)) = rule.split_first() else { return false };
-        if *first != program {
-            return false;
-        }
-        let (wanted, rule_sub) = if program == "git" {
-            match rest.split_first() {
-                Some((sub, wanted)) => (wanted.to_vec(), Some(*sub)),
-                None => return false,
-            }
-        } else {
-            (rest.to_vec(), None)
-        };
-        if rule_sub != subcommand {
-            return false;
-        }
-        options(&wanted).iter().all(|option| given.contains(option) || alias(program, subcommand, option, &given))
-    })
-}
-
-/// A rule's option also given another way: `rm --recursive` for `-r` (and `-R`), `git branch --delete --force` (or `-d
-/// -f`) for `-D`.
-fn alias(program: &str, subcommand: Option<&str>, option: &str, given: &HashSet<String>) -> bool {
-    match (program, subcommand, option) {
-        ("rm", _, "-r" | "-R") => given.contains("-r") || given.contains("-R") || given.contains("--recursive"),
-        ("rm", _, "-f") => given.contains("--force"),
-        ("git", Some("branch"), "-D") => {
-            (given.contains("-d") || given.contains("--delete")) && (given.contains("-f") || given.contains("--force"))
-        }
-        _ => false,
-    }
-}
-
-/// The options among `args`, each short one of a cluster apart (`-rf`: `-r`, `-f`), a long one without its value.
-fn options(args: &[&str]) -> HashSet<String> {
-    let mut found = HashSet::new();
-    for arg in args {
-        if *arg == "--" {
-            break;
-        }
-        if let Some(long) = arg.strip_prefix("--") {
-            found.insert(format!("--{}", long.split('=').next().unwrap_or(long)));
-        } else if let Some(letters) = arg.strip_prefix('-') {
-            found.extend(letters.chars().filter(char::is_ascii_alphabetic).map(|l| format!("-{l}")));
-        }
-    }
-    found
-}
-
-/// `git`'s arguments past its global options (`-C dir`, `-c key=value`, `--git-dir=…`, `--no-pager`…).
-fn past_git_options<'a>(args: &'a [&'a str]) -> &'a [&'a str] {
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        if matches!(
-            *arg,
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env" | "--super-prefix"
-        ) {
-            i += 2;
-        } else if arg.starts_with('-') {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    &args[i.min(args.len())..]
-}
-
-/// `approvals::ASK`'s rules, each as its words (`Bash(git reset --hard:*)`: `git`, `reset`, `--hard`).
-fn rules() -> Vec<Vec<&'static str>> {
-    crate::approvals::ASK
-        .iter()
-        .filter_map(|rule| rule.strip_prefix("Bash(")?.strip_suffix(')'))
-        .map(|rule| rule.strip_suffix(":*").unwrap_or(rule).split_whitespace().collect())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1988,61 +1787,6 @@ mod tests {
             "",
         ] {
             assert!(!read_only(command), "{command:?}");
-        }
-    }
-
-    #[test]
-    fn what_is_always_asked_is_found_past_wrappers_and_options() {
-        for command in [
-            "git push",
-            "cargo test && git push origin dev",
-            "git -C /workspace/app push",
-            "git -c user.name=x push --force",
-            "git --git-dir=x push",
-            "cd x; rm -rf target",
-            "rm -fR target",
-            "rm --recursive x",
-            "rm -r -f x",
-            "nice -n 19 git reset --hard HEAD~1",
-            "git reset HEAD~1 --hard",
-            "git branch -d -f old",
-            "git branch --delete --force old",
-            "sudo git clean -fdx",
-            "env A=1 git rebase main",
-            "timeout 60 git push",
-            "bash -c 'git push'",
-            "sh -c \"cd x && git push\"",
-            "eval git push",
-            "echo x | xargs git push",
-            "find . -name x -exec rm -rf {} \\;",
-            "echo $(git push)",
-            "$CMD push",
-            "eval \"$x\"",
-            "bash -c \"$script\"",
-            "A=1 B=2 git push",
-            "/usr/bin/git push",
-        ] {
-            assert!(always_asked(command), "{command:?}");
-        }
-        for command in [
-            "cargo test",
-            "git pushx",
-            "git status",
-            "git -C x log",
-            "rm -f a.txt",
-            "rm file",
-            "git reset --soft HEAD~1",
-            "git branch -d merged",
-            "bash -c 'ls'",
-            "echo 'git push'",
-            "grep -r 'rm -rf' .",
-            "sh build.sh",
-        ] {
-            assert!(!always_asked(command), "{command:?}");
-        }
-        // Every rule of the list is found.
-        for rule in rules() {
-            assert!(always_asked(&rule.join(" ")), "{rule:?}");
         }
     }
 }

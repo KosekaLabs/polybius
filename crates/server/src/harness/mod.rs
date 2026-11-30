@@ -104,15 +104,11 @@ pub struct SessionSpec<'a> {
     pub resuming: bool,
     /// Whether it is kept between messages (`resident`), or runs once.
     pub resident: bool,
-    /// What the agent may do on its own (Polybius's permission mode, see `agents::PERMISSIONS`).
-    pub permissions: &'a str,
     /// What the agent is told after the harness's own instructions (see `work::system_prompt`).
     pub system: &'a str,
     /// The model and the effort chosen for the agent, if any (the harness's own default otherwise).
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
-    /// Where what its permission mode would ask about is asked (the conversation); none: it is refused.
-    pub desk: Option<&'a crate::approvals::Desk>,
     /// The workspace tools, when the piece of work has them.
     pub tools: Option<&'a crate::agent_tools::Tools>,
     /// The context, in tokens, past which a harness that compacts its context itself compacts it, when Polybius wants

@@ -313,9 +313,11 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
 }
 
 /// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its scheduled wake-ups, who is here,
-/// the time spent, the drafts. (The agent's requests still waiting wait on, through restarts: see `approvals`.)
+/// the time spent, the drafts. (The agent's requests still waiting wait on, through restarts, but for those of kinds no
+/// longer made, retired: see `approvals`.)
 pub async fn start(state: &AppState) {
     crate::mentions::convert(state).await;
+    crate::approvals::retire(state).await;
     crate::harness::setting::migrate(&state.db).await;
     crate::agents::ensure(state).await;
     crate::wakeups::start(state);

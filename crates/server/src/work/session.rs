@@ -2,7 +2,7 @@
 //! (Claude Code's, see `crate::harness`), kept between messages (see `crate::resident`). A message goes into the
 //! place's live session, whoever wrote it, or starts one, as a notice of what is new there (see `crate::notices`): into
 //! the turn under way, if one runs, which reads it with its tools when it chooses. The session is the agent's, not a
-//! person's: it works for whoever's message it took last (its tools and its approvals desk follow them, see
+//! person's: it works for whoever's message it took last (its tools follow them, see
 //! `agent_tools::Following`), and what it commits comes in for whoever its `Asked-by:` lines name among all who asked
 //! in it (see `authorship`). Only its container is made once, as it starts, from the rights of whom it started for: a
 //! person whose rights would give another container (other data folders, say) waits for it to finish, and a new session
@@ -70,7 +70,7 @@ struct Handle {
     fit: Option<super::Fit>,
     /// Who asked in it, in the order they first did; the last whose message it took is whom it works for now.
     people: Mutex<People>,
-    /// What follows whom it works for: its tools, its approvals desk.
+    /// What follows whom it works for: its tools.
     following: Vec<crate::agent_tools::Following>,
 }
 
@@ -101,7 +101,7 @@ impl Handle {
         self.people().all.iter().map(|u| u.id).collect()
     }
 
-    /// It works for `asker` from now on (it takes their message): its tools and desk follow. Answers whom it worked for
+    /// It works for `asker` from now on (it takes their message): its tools follow. Answers whom it worked for
     /// until now, if that was someone else.
     fn works_for(&self, at: Seat, asker: &User) -> Option<User> {
         let before = {
@@ -833,7 +833,7 @@ async fn start_with(
         .inspect_err(|problem| tracing::warn!("What the agent's container is made of could not be told: {problem}"))
         .ok();
     let author = super::author_for(asker, me, false);
-    let Setup { copies, identity, permissions, desk, tools, system, view, gpu, speaks, .. } =
+    let Setup { copies, identity, tools, system, view, gpu, speaks, .. } =
         set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.layout, at.place)?;
@@ -883,16 +883,14 @@ async fn start_with(
         session: &id,
         resuming,
         resident: true,
-        permissions,
         system: &system,
         model,
         effort,
-        desk: desk.as_ref(),
         tools: tools.as_ref(),
         compact_at: Some(crate::rollover::idle_setting(state, me.id).await),
     };
     let launch = harness.launch(&spec)?;
-    let command = contained(&bwrap, &launch, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at.place, true);
+    let command = contained(&bwrap, &launch, &view, &identity, &gpu, tools.as_ref(), at.place, true);
     if let Some(tools) = &tools {
         tools.set_jail(super::job_jail(&bwrap, &view, &identity, &gpu, at.place));
     }
@@ -906,8 +904,7 @@ async fn start_with(
         First::Told { from: None, .. } => Ask::Note,
     }]);
     let shared = Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0 };
-    let following = tools.iter().map(crate::agent_tools::Tools::following);
-    let following = following.chain(desk.iter().map(crate::approvals::Desk::following)).collect();
+    let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
     let people = People { all: vec![asker.clone()], now: asker.clone() };
     let handle = Arc::new(Handle {
         agent: me.id,
@@ -944,7 +941,7 @@ async fn start_with(
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
     // (Its harness runs under the supervisor that drains it, when this program is in its container: see `drain`.)
-    if tools.is_some() || desk.is_some() {
+    if tools.is_some() {
         let shown = view.home().join("tmp").join(crate::drain::FOLDER);
         resident::supervised(at, shown, state.layout.agent_tmp().join(crate::drain::FOLDER));
     }
@@ -959,7 +956,6 @@ async fn start_with(
         kept: false,
         restarting: false,
         marked: Default::default(),
-        desk,
         tools,
         speaks,
         handle: handle.clone(),
@@ -1390,14 +1386,10 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
             own: kept.own.then_some(at.place),
         });
     }
-    // Its tools and its approvals, opened again where its container reaches them: beside its keeper's socket.
+    // Its tools, opened again where its container reaches them: beside its keeper's socket. (A session started before
+    // agents worked unrestricted, with an approvals desk, gets none back: what its harness would ask is refused, until
+    // it ends and the next starts unrestricted.)
     let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at), Path::to_path_buf);
-    // (In the mode it was in, its plan approved or not; else its agent's.)
-    let kept_mode = record.tools.as_ref().and_then(|kept| kept.mode.clone());
-    let mode = match kept_mode {
-        Some(mode) => crate::approvals::SessionMode::new(&mode),
-        None => crate::approvals::SessionMode::new(crate::agents::permissions_of(&state.db, me.id).await),
-    };
     let tools = match &record.tools {
         Some(kept) => {
             let caller = crate::agent_tools::Caller {
@@ -1408,20 +1400,9 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
             };
             let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))?;
             tools.set_jail(kept.jail.clone());
-            Some(tools.reading_server(kept.reads_server).remembering(kept.memory).following_mode(mode.clone()))
+            Some(tools.reading_server(kept.reads_server).remembering(kept.memory))
         }
         None => None,
-    };
-    let desk = if record.desk {
-        let place = crate::approvals::Place {
-            channel: channel.clone(),
-            thread_root: at.place.1,
-            asker: now.clone(),
-            agent: me.clone(),
-        };
-        Some(crate::approvals::Desk::open_in(state, place, Some(&sockets), mode)?)
-    } else {
-        None
     };
     let first = all.first().cloned().unwrap_or_else(|| now.clone());
     let fit = super::fit(state, me, &first).await.ok();
@@ -1453,8 +1434,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
         asks,
         taken: record.taken,
     };
-    let following = tools.iter().map(crate::agent_tools::Tools::following);
-    let following = following.chain(desk.iter().map(crate::approvals::Desk::following)).collect();
+    let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
     let handle = Arc::new(Handle {
         agent: me.id,
         state: state.clone(),
@@ -1502,7 +1482,6 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
         kept: false,
         restarting: false,
         marked: Default::default(),
-        desk,
         tools,
         speaks: record.speaks,
         handle,
@@ -1542,7 +1521,6 @@ struct Task {
     /// The copies whose commits went onto a branch of their own while it was at work, to go back to the main branch
     /// once it is idle.
     marked: std::collections::HashSet<Id>,
-    desk: Option<crate::approvals::Desk>,
     /// Its workspace tools, open while it lives.
     tools: Option<crate::agent_tools::Tools>,
     /// It speaks only through its tools: its final text is never posted (see `speaking`).
@@ -1762,7 +1740,7 @@ impl Task {
             finished.send_replace(true);
             return;
         }
-        // The session is gone: its slot goes back, its job ends, its desk closes and its inbox is emptied. (What it
+        // The session is gone: its slot goes back, its job ends and its inbox is emptied. (What it
         // was asked and did not answer stays kept: a session that never began leaves it to the work done instead.)
         {
             let mut shared = self.handle.shared();
@@ -1775,9 +1753,6 @@ impl Task {
         }
         if job.take().is_some() {
             self.thinking(false);
-        }
-        if let Some(desk) = self.desk.take() {
-            desk.close();
         }
         self.empty_inbox();
         // Its lanes in its own copies are kept for its next session (see `lanes`), then its own copies go, once all they
@@ -1906,9 +1881,8 @@ impl Task {
                 reads_server: tools.reads_server(),
                 memory: tools.remembers(),
                 jail: tools.jail(),
-                mode: tools.mode(),
             }),
-            desk: self.desk.is_some(),
+            desk: false,
             under_way: self.subagents.is_some(),
             subagents: crate::subagents::snapshot(self.at),
             rolling: crate::rollover::rolling(self.at).map(|rolling| match rolling {
@@ -2601,7 +2575,6 @@ mod tests {
             kept: false,
             restarting: false,
             marked: Default::default(),
-            desk: None,
             tools: None,
             speaks,
             handle,

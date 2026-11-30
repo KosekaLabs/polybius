@@ -215,7 +215,7 @@ Every agent command is for the workspace's first agent (the configured one), or 
 
 ### `polybius agent`
 
-Says how the agent is set up (its harness, model, intelligence, permissions, approvals, sign-in), and whether it can work in repositories.
+Says how the agent is set up (its harness, model, intelligence, sign-in), and whether it can work in repositories (unrestricted in its container, with no setting).
 
 ### `polybius agent list`
 
@@ -236,14 +236,6 @@ Sets the agent's model (`claude-opus-5-5`, `claude-sonnet-5-5`…), or the defau
 ### `polybius agent effort LEVEL|default`
 
 Sets how hard it thinks: `low`, `medium`, `high`, `xhigh` (extra) or `max`.
-
-### `polybius agent permissions MODE|default`
-
-Sets what it may do on its own as it works: `plan` (read and propose), `accept-edits` (change files, run nothing), `auto` (Claude Code refuses what is risky) or `bypass` (anything, within its container: the default). Outside bypass, what it would ask about is asked in the conversation, on a card.
-
-### `polybius agent approvals WHO|default`
-
-Sets who approves what it asks in the conversation: `members` (the conversation's members, or a head: the default) or `heads` (the heads only).
 
 ### `polybius agent sign-in`
 

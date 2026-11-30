@@ -857,8 +857,8 @@ pub const MAX_AGENT_FOLDERS: usize = 32;
 /// turns it on): list its folders, read its text files and run a fixed set of read-only programs on it, from tools
 /// Polybius serves outside the agent's container, nothing that changes the server and nothing that holds a secret.
 /// It does so only for an admin's requests, unless `anyone` (off until an admin turns it on) lets it for anyone's.
-/// `terminals` (off until an admin turns it on) lets it read the admins' terminals without asking: its `terminal` tool
-/// then gives their snapshot at once, with no card, for the same askers. `calls` is only said, never taken: its latest
+/// `terminals` (off until an admin turns it on) lets it read the admins' terminals: its `terminal` tool then gives
+/// their snapshot, with no card ever; off, it is refused. `calls` is only said, never taken: its latest
 /// reads of the server and of terminals, newest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentServerRead {
@@ -1586,14 +1586,13 @@ pub struct MessageVersion {
     pub body: String,
 }
 
-/// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),
-/// a new version of the workspace's instructions it proposes, a read of one of the server's terminals, or commits it
-/// made that are attributed to someone else, answered in the conversation (`POST /api/agent/requests/{id}`).
-/// `deciders` says who may answer: `members` (the conversation's members, and the heads), `heads` (the heads only, as
-/// they chose; a proposal or held commits, always) or `admin` (a terminal's read: an admin; cards from before heads
-/// say it of proposals and held commits too, which the heads decide); `state` is
-/// `pending`, `allowed`, `denied`, `expired` or, for a proposal whose file changed since (or held commits whose branch
-/// changed since), `outdated`.
+/// What an agent asks people for, on a card (`POST /api/agent/requests/{id}` decides it): a new version of an
+/// `AGENTS.md` it proposes (the workspace's, or a channel's), or commits it made that are attributed to someone else.
+/// Cards of kinds no longer made (what it asked to do as it works under a permission mode, a read of a terminal) stay
+/// as they were decided. `deciders` says who may answer: `heads` (the workspace's heads: the workspace's `AGENTS.md`,
+/// held commits), `leads` (the channel's leads and the workspace's heads: a channel's `AGENTS.md`), or, on cards from
+/// before, `members` or `admin`; `state` is `pending`, `allowed`, `denied`, `expired` or, for a proposal whose file
+/// changed since (or held commits whose branch changed since, or a card of a kind no longer made), `outdated`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub id: Id,
@@ -1610,7 +1609,7 @@ pub struct PermissionRequest {
     /// When it was answered, or expired (none while it waits).
     #[serde(default)]
     pub decided_at: Option<Timestamp>,
-    /// A request to read one of the server's terminals: which one, and how much of it.
+    /// A request to read one of the server's terminals, from when agents asked for those: which one, and how much.
     #[serde(default)]
     pub terminal: Option<TerminalRead>,
     /// Commits the agent made that are attributed to someone else than whom it worked for (or itself), held on a
@@ -1654,9 +1653,8 @@ pub struct HeldCommit {
     pub committer: Option<String>,
 }
 
-/// What the agent asks to read of one of the server's terminals: the terminal, by its name (`Terminal 2`), and how many
-/// of its last lines, given once, read only, if an admin approves; and whether that terminal had ended (what it showed
-/// last, kept until an admin deletes it).
+/// What the agent asked to read of one of the server's terminals, on a card from when it asked for those: the terminal,
+/// by its name (`Terminal 2`), how many of its last lines, and whether that terminal had ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRead {
     pub session: String,
@@ -3153,8 +3151,7 @@ pub struct HarnessChoice {
 /// through and
 /// the harnesses (none when it does not work in the workspace), the model it uses and how hard it thinks (its effort:
 /// none means the backend's own default), the choices for both (no models: any model the backend knows, written out),
-/// what it may do on its own as it works (its permission mode, and the modes: none when it does not work in the
-/// workspace), and whether it can work in the workspace (if not, why).
+/// and whether it can work in the workspace (if not, why).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSetup {
     pub name: String,
@@ -3178,14 +3175,6 @@ pub struct AgentSetup {
     pub effort: Option<String>,
     pub models: Vec<Choice>,
     pub efforts: Vec<Choice>,
-    pub permissions: String,
-    pub permission_modes: Vec<Choice>,
-    /// Who approves what the agent asks to do as it works (outside bypass): `members` or `heads`, and the choices
-    /// (none when it does not work in the workspace).
-    #[serde(default)]
-    pub approvals: String,
-    #[serde(default)]
-    pub approval_choices: Vec<Choice>,
     pub works: bool,
     pub problem: Option<String>,
     /// Whether it is signed in to Claude on its own (always, for an API), and whether an admin can sign it in here.
@@ -3440,8 +3429,8 @@ pub struct StoppedWork {
     pub places: u32,
 }
 
-/// What `PUT /api/agents/{id}/setup` takes: the harness, the model, the effort, the permission mode and who approves its
-/// requests, each only if given (an empty one: back to the default).
+/// What `PUT /api/agents/{id}/setup` takes: the harness, the model and the effort, each only if given (an empty one:
+/// back to the default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditAgent {
     #[serde(default)]
@@ -3458,10 +3447,6 @@ pub struct EditAgent {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
-    pub permissions: Option<String>,
-    #[serde(default)]
-    pub approvals: Option<String>,
 }
 
 /// What `GET /api/address` answers (admins only): the address people open Polybius at, its port, and whether Tailscale

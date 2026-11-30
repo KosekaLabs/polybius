@@ -136,7 +136,7 @@ fn cards_view(store: Store, cards: Vec<Message>) -> View {
                 let when = format!("{} {}", crate::time::day(m.created_at), crate::time::clock(m.created_at));
                 let author = m.author_id;
                 let opened = m.clone();
-                let card = crate::approvals::card(store, request, author);
+                let card = crate::approvals::card(store, request, author, m.channel_id);
                 Some(view! {
                     section(class="waiting-card") {
                         div(class="search-meta waiting-where") {

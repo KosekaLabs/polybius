@@ -4,9 +4,9 @@
 //!   (`--output-format stream-json --verbose`). A resident session takes its messages as JSON lines too
 //!   (`--input-format stream-json`), and echoes each one as it takes it (`--replay-user-messages`); a piece of work run
 //!   once is given what it is asked on its input. It carries a place's session on (`--resume`), or starts it with the id
-//!   Polybius chose (`--session-id`). Its permission mode is Polybius's (see `agents::PERMISSIONS`); what the mode would
-//!   ask about is asked through Polybius's prompt tool, or refused (`approval_arguments`). Its MCP servers are the
-//!   approvals relay and the workspace tools, nothing else (`--strict-mcp-config`); what Polybius tells the agent comes
+//!   Polybius chose (`--session-id`). It works unrestricted in its container (`bypassPermissions`, with no prompt
+//!   relayed: its container is the limit, and nothing is asked as it works). Its MCP server is the workspace tools,
+//!   nothing else (`--strict-mcp-config`); what Polybius tells the agent comes
 //!   after Claude Code's own system prompt. Its own compaction is off: Polybius rolls sessions over (see `rollover`).
 //! - **Read** line by line (`Stream`): every turn starts with a `system`/`init` and ends with a `result`, one turn at a
 //!   time; its tool uses come in `assistant` messages and their results in `user` ones (a subagent's carry the
@@ -37,10 +37,6 @@ const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
 /// Claude Code's shell tool, which the bash gate sees to before each command (see `bash_gate`).
 const SHELL_TOOL: &str = "Bash";
 
-/// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius` (see
-/// `approvals::server`).
-const PROMPT_TOOL: &str = "mcp__polybius__approve";
-
 /// Claude Code's folders that hold a conversation's sessions (its transcripts, tasks, plans and shell state): each
 /// place has its own, bound over the agent's (see `work::place_sessions`, `work::view`).
 pub const SESSION_FOLDERS: [&str; 7] =
@@ -68,9 +64,9 @@ impl ClaudeCode {
         asked. Text you write outside a tool call reaches no one.";
 
     /// What Claude Code adds to the container, beside its command line: its program's folder, read only, and its
-    /// environment (its folder in the agent's home, no updates, no compaction of its own, and how long a tool's call may
-    /// wait for a person: a request to approve, or a terminal's read).
-    pub fn container(&self, view: &crate::work::view::View, desk: bool, tools: bool) -> Launch {
+    /// environment (its folder in the agent's home, no updates, no compaction of its own, and how long a workspace
+    /// tool's call may take).
+    pub fn container(&self, view: &crate::work::view::View, tools: bool) -> Launch {
         let mut env: Vec<(&'static str, OsString)> = vec![
             ("CLAUDE_CONFIG_DIR", view.config().as_os_str().to_owned()),
             ("DISABLE_AUTOUPDATER", "1".into()),
@@ -78,14 +74,9 @@ impl ClaudeCode {
             // rolls its sessions over instead, before their context is full (see `rollover`).
             ("DISABLE_AUTO_COMPACT", "1".into()),
         ];
-        // (A request to approve waits as long as it may; a workspace tool may wait for the admin: the longer of the two.)
-        let longest = match (desk, tools) {
-            (true, _) => Some(crate::approvals::longest_wait()),
-            (false, true) => Some(crate::agent_tools::LONGEST_WAIT),
-            (false, false) => None,
-        };
-        if let Some(longest) = longest {
-            env.push(("MCP_TOOL_TIMEOUT", (longest + Duration::from_secs(60)).as_millis().to_string().into()));
+        if tools {
+            let longest = crate::agent_tools::LONGEST_CALL + Duration::from_secs(60);
+            env.push(("MCP_TOOL_TIMEOUT", longest.as_millis().to_string().into()));
         }
         // Claude Code reminds a long turn that "the user" has not heard from it; with its workspace tools, the agent
         // speaks only through them, and text it writes otherwise reaches no one: the reminder says so.
@@ -108,7 +99,7 @@ impl Harness for ClaudeCode {
     }
 
     fn launch(&self, spec: &SessionSpec<'_>) -> Result<Launch, String> {
-        let mut launch = self.container(spec.view, spec.desk.is_some(), spec.tools.is_some());
+        let mut launch = self.container(spec.view, spec.tools.is_some());
         // What the agent is told goes in a file, never on the command line: Linux refuses to start a program one of
         // whose arguments passes 128 KiB, and the manual alone comes near it. Written whole, then named, so that a
         // session still running keeps the one it read.
@@ -157,10 +148,9 @@ fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
         add(&["-p", "--output-format", "stream-json", "--verbose"]);
     }
     add(&[if spec.resuming { "--resume" } else { "--session-id" }, spec.session]);
-    // What the mode would ask about is asked in the conversation, or refused when nobody can be asked.
-    add(&["--permission-mode", mode(spec.permissions)]);
-    args.extend(approval_arguments(spec.desk));
-    args.extend(mcp_arguments(spec.desk, spec.tools, spec.permissions));
+    // Unrestricted in its container, nothing asked as it works.
+    args.extend(permission_arguments());
+    args.extend(mcp_arguments(spec.tools));
     args.extend(["--strict-mcp-config", "--append-system-prompt-file", SYSTEM_SHOWN].map(str::to_owned));
     if let Some(model) = spec.model {
         args.extend(["--model".to_owned(), model.to_owned()]);
@@ -171,68 +161,26 @@ fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
     args
 }
 
-/// A permission mode (Polybius's, see `agents::PERMISSIONS`) as Claude Code names it.
-pub fn mode(permissions: &str) -> &'static str {
-    match permissions {
-        "plan" => "plan",
-        "accept-edits" => "acceptEdits",
-        "auto" => "auto",
-        _ => "bypassPermissions",
-    }
+/// Claude Code's arguments for what it may do: everything, in its container (`bypassPermissions`), with no prompt
+/// relayed to anyone.
+pub fn permission_arguments() -> Vec<String> {
+    ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"].map(str::to_owned).to_vec()
 }
 
-/// Claude Code's arguments for what its permission mode would ask about. With a desk: asked through Polybius (the
-/// prompt tool, whose server comes in `approvals::server`), with only the server's own settings (none a project folder
-/// holds, where the agent could write rules allowing more) and what it always asks about (`approvals::ASK`). Without one
-/// (bypass, or no way to ask): refused.
-pub fn approval_arguments(desk: Option<&crate::approvals::Desk>) -> Vec<String> {
-    if desk.is_none() {
-        return vec!["--permission-prompts".into(), "none".into()];
-    }
-    let settings = json!({ "permissions": { "ask": crate::approvals::ASK } });
-    let arguments = [
-        "--permission-prompts",
-        "host",
-        "--permission-prompt-tool",
-        PROMPT_TOOL,
-        "--setting-sources",
-        "user",
-        "--settings",
-        &settings.to_string(),
-    ];
-    arguments.into_iter().map(str::to_owned).collect()
-}
-
-/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode: Polybius's
-/// own tools among them, which the relay runs in Polybius's mode `permissions`, asking through the desk if any), and the
-/// approvals relay with a desk.
-pub fn mcp_arguments(
-    desk: Option<&crate::approvals::Desk>,
-    tools: Option<&crate::agent_tools::Tools>,
-    permissions: &str,
-) -> Vec<String> {
-    let mut servers = serde_json::Map::new();
+/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (Polybius's own tools among them, which the
+/// relay runs unrestricted too).
+pub fn mcp_arguments(tools: Option<&crate::agent_tools::Tools>) -> Vec<String> {
     let mut arguments = Vec::new();
-    if desk.is_some() {
-        let (name, server) = crate::approvals::server();
-        servers.insert(name.to_owned(), server);
-    }
     if let Some(tools) = tools {
-        let (name, mut server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
-        if let Some(args) = server["args"].as_array_mut() {
-            let flags = crate::agent_tools::own_tools_flags(permissions, desk.is_some());
-            args.extend(flags.into_iter().map(Value::String));
-        }
-        servers.insert(name.to_owned(), server);
+        let (name, server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
+        let servers: serde_json::Map<String, Value> = [(name.to_owned(), server)].into_iter().collect();
         arguments.extend(["--allowedTools".to_owned(), allowed_tools()]);
-    }
-    if !servers.is_empty() {
         arguments.extend(["--mcp-config".to_owned(), json!({ "mcpServers": servers }).to_string()]);
     }
     arguments
 }
 
-/// The rule that lets Claude Code use the workspace tools without asking, in every permission mode.
+/// The rule that lets Claude Code use the workspace tools without asking.
 pub fn allowed_tools() -> String {
     format!("mcp__{}", crate::agent_tools::SERVER)
 }
@@ -742,11 +690,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_permission_modes_as_claude_code_names_them() {
-        assert_eq!(mode("plan"), "plan");
-        assert_eq!(mode("accept-edits"), "acceptEdits");
-        assert_eq!(mode("auto"), "auto");
-        assert_eq!(mode("bypass"), "bypassPermissions");
-        assert_eq!(mode(""), "bypassPermissions");
+    fn claude_code_works_unrestricted_and_asks_no_one() {
+        let args = permission_arguments();
+        assert_eq!(args, ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"]);
+        assert!(!args.iter().any(|a| a.contains("permission-prompt-tool")));
+        assert!(mcp_arguments(None).is_empty());
     }
 }
