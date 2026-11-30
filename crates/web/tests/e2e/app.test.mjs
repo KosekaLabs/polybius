@@ -1079,14 +1079,19 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".file-preview:not([hidden]) .voice-said")`, "the transcript menu closed")
 	})
 
+	// The microphone the page opens next, kept as `window.e2eMicrophone`, to take it back as a device would. (On the
+	// prototype: WebKit may let the page's MediaDevices object go and make another, losing what was set on it.)
+	const tapMicrophone = `(() => {
+		const devices = MediaDevices.prototype
+		if (devices.e2eOpen) return
+		devices.e2eOpen = devices.getUserMedia
+		devices.getUserMedia = async function (asked) { return (window.e2eMicrophone = await devices.e2eOpen.call(this, asked)) }
+	})()`
+
 	// (A phone can take the microphone back in the middle of a recording: what was recorded went out by itself, and its
 	// pill stood frozen in the box for a few seconds.)
 	await test(page, "a recording the device cuts off stays in the box, unsent", async () => {
-		await page.eval(`(() => {
-			const devices = navigator.mediaDevices
-			const open = devices.getUserMedia.bind(devices)
-			devices.getUserMedia = async (asked) => (window.e2eMicrophone = await open(asked))
-		})()`)
+		await page.eval(tapMicrophone)
 		await page.click(".pbx-record")
 		await page.until(`!!window.e2eMicrophone && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
 		await sleep(1500)
@@ -1135,13 +1140,7 @@ async function steps(page) {
 			const chip = ".pbx-editor .pbx-chip[data-voice]"
 			const sent = (voice) => shown(`.voice-chip[data-voice="${voice}"]`)
 			// The device taking the microphone back: what was recorded stays in the box, as with the browser's own.
-			// (First, before anything plays: in WebKit, the microphone asked for just after a voice message played did not
-			// come within the step's wait.)
-			await page.eval(`(() => {
-				const devices = navigator.mediaDevices
-				const open = devices.getUserMedia.bind(devices)
-				devices.getUserMedia = async (asked) => (window.e2eMicrophone = await open(asked))
-			})()`)
+			await page.eval(tapMicrophone)
 			await page.click(".pbx-record")
 			await page.until(`!!window.e2eMicrophone && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
 			await sleep(1500)
