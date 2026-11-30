@@ -4212,7 +4212,8 @@ pub(crate) mod tests {
             listed.lines().map(str::to_owned).collect::<Vec<_>>()
         };
         let commit_on = async |copy: &Copy, lane: &str, file: &str| {
-            git(copy, &["checkout", "--quiet", lane]).await.unwrap();
+            // (The lane is a worktree's, as git's records say: it is checked out here all the same.)
+            git(copy, &["checkout", "--quiet", "--ignore-other-worktrees", lane]).await.unwrap();
             std::fs::write(copy.path.join(file), "x\n").unwrap();
             git(copy, &["add", file]).await.unwrap();
             git(copy, &["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", file]).await.unwrap();
@@ -4294,7 +4295,8 @@ pub(crate) mod tests {
             listed.lines().map(str::to_owned).collect::<Vec<_>>()
         };
         let commit_on = async |copy: &Copy, lane: &str, file: &str| {
-            git(copy, &["checkout", "--quiet", lane]).await.unwrap();
+            // (The lane is a worktree's, as git's records say: it is checked out here all the same.)
+            git(copy, &["checkout", "--quiet", "--ignore-other-worktrees", lane]).await.unwrap();
             std::fs::write(copy.path.join(file), "x\n").unwrap();
             git(copy, &["add", file]).await.unwrap();
             git(copy, &["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", file]).await.unwrap();
