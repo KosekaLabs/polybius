@@ -828,6 +828,23 @@ Expired: nobody answered in time.'
     DELETE FROM settings WHERE key IN ('suggestions_on', 'suggestions_provider', 'suggestions_model');
     CREATE INDEX messages_by_author ON messages(author_id, id);
     ",
+    // One session for each agent, whichever place it is asked in: its harness's id for it (`agent_session`), and what
+    // the server keeps of it while a keeper holds it, for a restart (`agent_kept_session`). The places' read marks stay
+    // in `agent_sessions` (its session id is the agent's now); the per-place records stay, for an older version rolled
+    // back to.
+    "
+    CREATE TABLE agent_session (
+        agent_id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE agent_kept_session (
+        agent_id INTEGER PRIMARY KEY,
+        record TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

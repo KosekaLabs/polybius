@@ -40,7 +40,7 @@ pub(crate) async fn wake_kept(
     kept: Option<Id>,
 ) -> Result<&'static str, String> {
     let place = (channel.id, thread);
-    if crate::work::message_session_as(place, agent.id, &said, kind).await {
+    if crate::work::message_session_as(place, agent.id, asker, channel, &said, kind).await {
         tracing::info!("{}'s session in channel {} was told {kind}", agent.username, channel.id);
         if let Some(id) = kept {
             crate::told::retried(state, id, true).await;

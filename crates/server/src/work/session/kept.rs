@@ -1,11 +1,12 @@
-//! What the server keeps of each resident session a keeper holds (see `crate::keeper`), so that the server back from a
-//! restart (an update's, or a crash's) takes it again where it was (see `super::adopt`): the keeper's socket, who asked
-//! in it and whom it works for now, the messages it was given and not answered yet, its state as its events said, how
-//! long it has lived, its copies and where each started, what its tools and approvals were made with, whether its work
-//! is under way, and the subagents it runs. Written as it changes (so a crash finds it nearly as it was) and as the
-//! server lets it go for a restart; gone when the session closes.
+//! What the server keeps of each agent's session while a keeper holds it (see `crate::keeper`), so that the server back
+//! from a restart (an update's, or a crash's) takes it again where it was (see `super::adopt`): the keeper's socket, who
+//! asked it lately and the request it works on now (whose, where), the messages it was given and not answered yet (each
+//! with its place), its state as its events said, how long it has lived, its copies and where each started, what its
+//! tools and approvals were made with, where its work is under way, and the subagents it runs. Written as it changes
+//! (so a crash finds it nearly as it was) and as the server lets it go for a restart; gone when the session closes.
 //!
-//! Kept in the workspace's database (`agent_kept_sessions`, migration 39).
+//! Kept in the workspace's database, one record for each agent (`agent_kept_session`). The records of the places' own
+//! sessions from before (`agent_kept_sessions`) are left for an older version rolled back to.
 
 use std::path::PathBuf;
 
@@ -18,8 +19,8 @@ use crate::{db::Db, jobs::Place};
 /// A message given to the session and not answered yet (see `super::Ask`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::work) enum KeptAsk {
-    Request { message: Id, anchor: Option<LineAnchor> },
-    Note,
+    Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: Id },
+    Note { place: Place },
     LastCall,
 }
 
@@ -47,9 +48,12 @@ pub(in crate::work) struct Record {
     pub version: Option<String>,
     /// Its keeper's socket.
     pub socket: PathBuf,
-    /// Who asked in it, in order, and whom it works for now.
-    pub people: Vec<Id>,
+    /// Who asked it lately (with when each last did), and whose request it works on now, where.
+    pub people: Vec<(Id, i64)>,
     pub now: Id,
+    pub place: Place,
+    /// The place its process began in: its own copies and its folder of sockets are named after it.
+    pub home: Place,
     pub asks: Vec<KeptAsk>,
     pub taken: usize,
     /// What its task had of its state (see `super::Shared`): the messages sent in and not taken yet, whether a turn
@@ -73,8 +77,9 @@ pub(in crate::work) struct Record {
     pub tools: Option<KeptTools>,
     /// It had an approvals desk.
     pub desk: bool,
-    /// Its work was under way (see `under_way`).
+    /// Its work was under way (see `under_way`), in these places.
     pub under_way: bool,
+    pub under_way_in: Vec<Place>,
     /// Its subagents, as the ledger had them (see `subagents::snapshot`).
     pub subagents: Value,
 }
@@ -92,88 +97,72 @@ pub(in crate::work) struct KeptTools {
     pub mode: Option<String>,
 }
 
-/// Keeps (or keeps anew) the record of the agent `agent`'s session in `place`.
-pub(in crate::work) async fn keep(db: &Db, agent: Id, place: Place, record: &Record) {
+/// Keeps (or keeps anew) the record of the agent `agent`'s session.
+pub(in crate::work) async fn keep(db: &Db, agent: Id, record: &Record) {
     let Ok(json) = serde_json::to_string(record) else { return };
     let conn = db.conn().await;
     let kept = conn
         .execute(
-            "INSERT OR REPLACE INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            (agent, place.0, place.1.unwrap_or(0), json.as_str(), crate::db::now()),
+            "INSERT OR REPLACE INTO agent_kept_session (agent_id, record, updated_at) VALUES (?1, ?2, ?3)",
+            (agent, json.as_str(), crate::db::now()),
         )
         .await;
     if let Err(e) = kept {
-        tracing::warn!("Could not keep agent {agent}'s session in channel {} for a restart: {e}", place.0);
+        tracing::warn!("Could not keep agent {agent}'s session for a restart: {e}");
     }
 }
 
-/// Writes the subagents of the agent `agent`'s session in `place` anew into its record, if it has one: what the ledger
-/// has of them now (`subagents::snapshot`), each review counted for a task with it. The rest of the record as it was.
-pub(in crate::work) async fn subagents(db: &Db, agent: Id, place: Place, subagents: Value) {
+/// Writes the subagents of the agent `agent`'s session anew into its record, if it has one: what the ledger has of them
+/// now (`subagents::snapshot`), each review counted for a task with it. The rest of the record as it was.
+pub(in crate::work) async fn subagents(db: &Db, agent: Id, subagents: Value) {
     let conn = db.conn().await;
-    let thread = place.1.unwrap_or(0);
     let written = async {
-        let mut rows = conn
-            .query(
-                "SELECT record FROM agent_kept_sessions WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-                (agent, place.0, thread),
-            )
-            .await?;
+        let mut rows = conn.query("SELECT record FROM agent_kept_session WHERE agent_id = ?1", [agent]).await?;
         let Some(row) = rows.next().await? else { return Ok(()) };
         let mut record: Value = serde_json::from_str(&row.get::<String>(0)?).unwrap_or(Value::Null);
         drop(rows);
         let Some(fields) = record.as_object_mut() else { return Ok(()) };
         fields.insert("subagents".into(), subagents);
         conn.execute(
-            "UPDATE agent_kept_sessions SET record = ?4, updated_at = ?5 WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-            (agent, place.0, thread, record.to_string(), crate::db::now()),
+            "UPDATE agent_kept_session SET record = ?2, updated_at = ?3 WHERE agent_id = ?1",
+            (agent, record.to_string(), crate::db::now()),
         )
         .await?;
         Ok::<_, turso::Error>(())
     };
     if let Err(e) = written.await {
-        tracing::warn!("Could not keep the subagents of agent {agent}'s session in channel {} for a restart: {e}", place.0);
+        tracing::warn!("Could not keep the subagents of agent {agent}'s session for a restart: {e}");
     }
 }
 
-/// The agent `agent`'s session in `place` closed: nothing of it is to be taken back.
-pub(in crate::work) async fn forget(db: &Db, agent: Id, place: Place) {
+/// The agent `agent`'s session closed: nothing of it is to be taken back.
+pub(in crate::work) async fn forget(db: &Db, agent: Id) {
     let conn = db.conn().await;
-    let gone = conn
-        .execute(
-            "DELETE FROM agent_kept_sessions WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-            (agent, place.0, place.1.unwrap_or(0)),
-        )
-        .await;
-    if let Err(e) = gone {
-        tracing::warn!("Could not forget agent {agent}'s session in channel {}: {e}", place.0);
+    if let Err(e) = conn.execute("DELETE FROM agent_kept_session WHERE agent_id = ?1", [agent]).await {
+        tracing::warn!("Could not forget agent {agent}'s session: {e}");
     }
 }
 
-/// The agent `agent`'s sessions kept, taken (the records go: those taken back are kept anew).
-pub(in crate::work) async fn take(db: &Db, agent: Id) -> Vec<(Place, Record)> {
+/// The agent `agent`'s session kept, taken (the record goes: one taken back is kept anew).
+pub(in crate::work) async fn take(db: &Db, agent: Id) -> Option<Record> {
     let conn = db.conn().await;
     let read = async {
-        let mut found = Vec::new();
-        let mut rows =
-            conn.query("SELECT channel_id, thread_root, record FROM agent_kept_sessions WHERE agent_id = ?1", [agent]).await?;
-        while let Some(row) = rows.next().await? {
-            let thread: Id = row.get(1)?;
-            let record: String = row.get(2)?;
-            match serde_json::from_str::<Record>(&record) {
-                Ok(record) => found.push(((row.get(0)?, (thread != 0).then_some(thread)), record)),
-                Err(e) => tracing::warn!("A session kept for agent {agent} cannot be read ({e}): it is not taken back"),
-            }
-        }
+        let mut rows = conn.query("SELECT record FROM agent_kept_session WHERE agent_id = ?1", [agent]).await?;
+        let found = match rows.next().await? {
+            Some(row) => Some(row.get::<String>(0)?),
+            None => None,
+        };
         drop(rows);
-        conn.execute("DELETE FROM agent_kept_sessions WHERE agent_id = ?1", [agent]).await?;
+        conn.execute("DELETE FROM agent_kept_session WHERE agent_id = ?1", [agent]).await?;
         Ok::<_, turso::Error>(found)
     };
-    read.await.unwrap_or_else(|e| {
-        tracing::warn!("Could not read agent {agent}'s kept sessions: {e}");
-        Vec::new()
-    })
+    let record = read.await.unwrap_or_else(|e| {
+        tracing::warn!("Could not read agent {agent}'s kept session: {e}");
+        None
+    })?;
+    serde_json::from_str::<Record>(&record)
+        .inspect_err(|e| tracing::warn!("The session kept for agent {agent} cannot be read ({e}): it is not taken back"))
+        .ok()
 }
 
 #[cfg(test)]
@@ -187,9 +176,14 @@ mod tests {
         let record = Record {
             version: Some("abc1234".into()),
             socket: "/run/s/keeper.sock".into(),
-            people: vec![users[0].id, users[1].id],
+            people: vec![(users[0].id, 10), (users[1].id, 20)],
             now: users[1].id,
-            asks: vec![KeptAsk::Request { message: 12, anchor: None }, KeptAsk::Note],
+            place: (5, Some(6)),
+            home: (7, None),
+            asks: vec![
+                KeptAsk::Request { message: 12, anchor: None, place: (5, Some(6)), asker: users[1].id },
+                KeptAsk::Note { place: (7, None) },
+            ],
             taken: 1,
             task_pending: 1,
             task_running: true,
@@ -218,21 +212,22 @@ mod tests {
             tools: None,
             desk: false,
             under_way: true,
+            under_way_in: vec![(5, Some(6))],
             subagents: Value::Array(Vec::new()),
         };
-        keep(&state.db, agent, (5, Some(6)), &record).await;
-        keep(&state.db, agent, (7, None), &record).await;
-        forget(&state.db, agent, (7, None)).await;
+        keep(&state.db, agent, &record).await;
+        // Another agent's, kept then forgotten: not this one's.
+        keep(&state.db, users[0].id, &record).await;
+        forget(&state.db, users[0].id).await;
         // Its subagents written anew alone (a review counted for a task), the rest as it was; none for a session not kept.
         let reviewed = serde_json::json!({ "uses": [], "finished": [{ "began": 5, "description": "Review", "reviewed": 9 }] });
-        subagents(&state.db, agent, (5, Some(6)), reviewed.clone()).await;
-        subagents(&state.db, agent, (8, None), reviewed.clone()).await;
-        let taken = take(&state.db, agent).await;
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].0, (5, Some(6)));
-        assert_eq!(taken[0].1.subagents, reviewed);
-        assert_eq!((taken[0].1.asks.clone(), taken[0].1.copies.clone()), (record.asks.clone(), record.copies.clone()));
-        assert!(take(&state.db, agent).await.is_empty(), "taken once");
+        subagents(&state.db, agent, reviewed.clone()).await;
+        subagents(&state.db, users[0].id, reviewed.clone()).await;
+        let taken = take(&state.db, agent).await.expect("its session kept");
+        assert_eq!(taken.subagents, reviewed);
+        assert_eq!((taken.asks.clone(), taken.copies.clone(), taken.place), (record.asks.clone(), record.copies.clone(), record.place));
+        assert!(take(&state.db, agent).await.is_none(), "taken once");
+        assert!(take(&state.db, users[0].id).await.is_none());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

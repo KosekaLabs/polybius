@@ -621,9 +621,10 @@ pub async fn end_left(sockets: &Path) -> usize {
     for entry in entries.flatten() {
         let socket = entry.path().join(SOCKET);
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(seat) = name.strip_prefix("session-").and_then(seat_named) else { continue };
-        // (A session the server took back is its own again.)
-        if !socket.exists() || crate::resident::is_live(seat.agent) {
+        let Some((agent, place)) = name.strip_prefix("session-").and_then(agent_named) else { continue };
+        // (A session the server took back is its own again. One a place's own session held before the agent had one
+        // session never is.)
+        if !socket.exists() || (place.is_none() && crate::resident::is_live(agent)) {
             continue;
         }
         if end_at(&socket).await {
@@ -669,12 +670,13 @@ fn keeps_for(cmdline: &[u8], sockets: &Path) -> bool {
         .any(|pair| pair[0] == b"session-keeper" && Path::new(std::ffi::OsStr::from_bytes(pair[1])).starts_with(sockets))
 }
 
-/// The seat a session's folder of sockets is named after (`<agent>-<channel>-<thread or 0>`, see
-/// `Layout::session_sockets`).
-fn seat_named(name: &str) -> Option<crate::jobs::Seat> {
+/// The agent a session's folder of sockets is named after (`<agent>`, see `Layout::session_sockets`), with the place
+/// for one a place's own session had before the agent had one session (`<agent>-<channel>-<thread or 0>`).
+fn agent_named(name: &str) -> Option<(polybius_protocol::Id, Option<crate::jobs::Place>)> {
     let numbers: Vec<polybius_protocol::Id> = name.split('-').map(str::parse).collect::<Result<_, _>>().ok()?;
     match numbers[..] {
-        [agent, channel, thread] => Some(crate::jobs::Seat::new((channel, (thread != 0).then_some(thread)), agent)),
+        [agent] => Some((agent, None)),
+        [agent, channel, thread] => Some((agent, Some((channel, (thread != 0).then_some(thread))))),
         _ => None,
     }
 }
@@ -698,17 +700,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_folder_of_sockets_names_its_seat() {
-        use crate::jobs::Seat;
-        assert_eq!(seat_named("7-120-0"), Some(Seat::new((120, None), 7)));
-        assert_eq!(seat_named("7-120-45"), Some(Seat::new((120, Some(45)), 7)));
-        for other in ["", "120", "120-45", "a-120-0", "1-2-3-4", "7-120-"] {
-            assert_eq!(seat_named(other), None, "{other:?}");
+    fn a_folder_of_sockets_names_its_agent() {
+        assert_eq!(agent_named("7"), Some((7, None)));
+        // (A place's own session's, from before an agent had one session.)
+        assert_eq!(agent_named("7-120-0"), Some((7, Some((120, None)))));
+        assert_eq!(agent_named("7-120-45"), Some((7, Some((120, Some(45))))));
+        for other in ["", "120-45", "a-120-0", "1-2-3-4", "7-120-"] {
+            assert_eq!(agent_named(other), None, "{other:?}");
         }
         let layout = crate::layout::Layout::within("/data");
-        let sockets = layout.session_sockets(Seat::new((120, Some(45)), 7));
+        let sockets = layout.session_sockets(7);
         let name = sockets.file_name().unwrap().to_str().unwrap();
-        assert_eq!(seat_named(name.strip_prefix("session-").unwrap()), Some(Seat::new((120, Some(45)), 7)));
+        assert_eq!(agent_named(name.strip_prefix("session-").unwrap()), Some((7, None)));
     }
 
     /// A keeper for `script` (a shell's), in this process, on a socket in `folder`.

@@ -247,6 +247,7 @@ pub async fn add_member(state: &AppState, channel: Channel, user_id: Id) -> ApiR
         tracing::error!("The channels' order could not be told: {e:?}");
     }
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+    crate::work::membership_changed(state, user_id).await;
     Ok(channel)
 }
 
@@ -702,6 +703,7 @@ pub async fn remove_member(
         // What they were writing there goes with them.
         let told = state.live.drafts(|d| d.left(user_id, id));
         crate::drafts::tell(&state, told);
+        crate::work::membership_changed(&state, user_id).await;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

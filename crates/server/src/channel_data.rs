@@ -443,18 +443,17 @@ mod tests {
     async fn the_container_gets_the_data_of_the_agents_channels() {
         let (state, data, users) = crate::agent_tools::tests::workspace("data-mounts").await;
         let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
-        let given = |asker: &User| {
-            let (state, agent, asker) = (state.clone(), agent.clone(), asker.clone());
-            async move { crate::work::data_channels(&state, &agent, &asker).await.unwrap() }
+        let given = |_asker: &User| {
+            let (state, agent) = (state.clone(), agent.clone());
+            async move { crate::work::data_channels(&state, &agent).await.unwrap() }
         };
         let shown = |mounts: Vec<(Channel, Mount)>| -> Vec<(String, bool)> {
             let mut shown: Vec<(String, bool)> = mounts.into_iter().map(|(c, m)| (c.name, m.writable)).collect();
             shown.sort();
             shown
         };
-        // With every channel open to the agent, whoever asks (a head, a member), the same: written to for the channels
-        // the agent is in (#general, #team), made as needed; read only for the others (#design), once made.
-        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
+        // Whoever asks (a head, a member), the same: the channels the agent is in (#general, #team), written to, made
+        // as needed; never the others (#design), even made.
         assert_eq!(given(ada).await, given(bo).await);
         let mounted = mounts(&state.layout, &given(ada).await);
         for (channel, mount) in &mounted {
@@ -465,11 +464,11 @@ mod tests {
         let design = crate::chat::all_channels(&state.db).await.unwrap().into_iter().find(|c| c.name == "design").unwrap();
         std::fs::create_dir_all(state.layout.channel_data(&design).unwrap()).unwrap();
         let mounted = mounts(&state.layout, &given(bo).await);
-        assert_eq!(shown(mounted), [("design".into(), false), ("general".into(), true), ("team".into(), true)]);
+        assert_eq!(shown(mounted), [("general".into(), true), ("team".into(), true)]);
         // It is told which it writes to, and for whom.
         let told = told(&mounts(&state.layout, &given(bo).await), |c| PathBuf::from(format!("/workspace/{}.data", c.name)));
         assert!(told.contains("#general: /workspace/general.data (read and write)"), "{told}");
-        assert!(told.contains("#design: /workspace/design.data (read only)"), "{told}");
+        assert!(!told.contains("#design"), "{told}");
         assert!(told.contains("only for someone who may change its channel (check with `may`)"), "{told}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
