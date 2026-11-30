@@ -145,6 +145,13 @@ pub enum HarnessEvent {
     Spent(Spent),
     /// A turn's end said the window its model works in, in tokens (see `rollover`).
     Window { tokens: u64 },
+    /// It began to compact its context (Claude Code's `status` of `compacting`): its older messages are being replaced
+    /// by their summary, so that its conversation goes on in less room.
+    Compacting,
+    /// It compacted its context (Claude Code's `compact_boundary`, which Polybius's own harness writes too): by itself
+    /// as its window filled (`trigger` `auto`) or as it was asked (`manual`), its context holding about `before_tokens`
+    /// tokens before.
+    Compacted { trigger: String, before_tokens: u64 },
     /// A turn's end: its answer (as the harness gave it), and whether it failed.
     Result { text: String, is_error: bool },
     /// Anything else it said: it shows it alive, and means nothing more.
@@ -260,16 +267,27 @@ fn workspace_tool(tool: &str) -> ToolUse {
 }
 
 /// The agent's own tool uses under way in a turn, as its harness's events tell them, in the order they began: each
-/// with its id (when the harness gives one) and the kind of use it is.
+/// with its id (when the harness gives one) and the kind of use it is. Its harness compacting its context counts as one
+/// (`ToolUse::Compacting`), from its beginning to its end, as nothing else is done meanwhile.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OwnTools(Vec<(Option<String>, ToolUse)>);
 
+/// The id the compaction of a context is kept under among the tool uses under way (no tool use's id is ever empty).
+const COMPACTION: &str = "";
+
 impl OwnTools {
     /// Takes in what its harness said: a tool use of its own begins, or one ends (its result came back): the one of
-    /// that id, else the first begun without one; with no id, the first begun.
+    /// that id, else the first begun without one; with no id, the first begun. Its context's compaction begins, or
+    /// ends (only by its own end).
     pub fn took(&mut self, event: &HarnessEvent) {
         match event {
             HarnessEvent::Tool { id, kind, own: true } => self.0.push((id.clone(), kind.used())),
+            HarnessEvent::Compacting => {
+                if !self.0.iter().any(|(id, _)| id.as_deref() == Some(COMPACTION)) {
+                    self.0.push((Some(COMPACTION.to_owned()), ToolUse::Compacting));
+                }
+            }
+            HarnessEvent::Compacted { .. } => self.0.retain(|(id, _)| id.as_deref() != Some(COMPACTION)),
             HarnessEvent::ToolDone { id } => {
                 let ended = match id {
                     Some(id) => self
@@ -277,7 +295,8 @@ impl OwnTools {
                         .iter()
                         .position(|(began, _)| began.as_deref() == Some(id.as_str()))
                         .or_else(|| self.0.iter().position(|(began, _)| began.is_none())),
-                    None => (!self.0.is_empty()).then_some(0),
+                    // (Never the compaction, which only its end ends.)
+                    None => self.0.iter().position(|(began, _)| began.as_deref() != Some(COMPACTION)),
                 };
                 if let Some(at) = ended {
                     self.0.remove(at);
@@ -412,5 +431,11 @@ mod tests {
         assert_eq!((under_way.count(), under_way.latest()), (1, Some(ToolUse::Executing)));
         under_way.clear();
         assert_eq!(under_way.count(), 0);
+        // Compacting its context shows as such until it is done, whatever began or ended meanwhile.
+        under_way.took(&HarnessEvent::Compacting);
+        under_way.took(&HarnessEvent::ToolDone { id: None });
+        assert_eq!(under_way.latest(), Some(ToolUse::Compacting));
+        under_way.took(&HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: 900_000 });
+        assert_eq!(under_way.latest(), None);
     }
 }

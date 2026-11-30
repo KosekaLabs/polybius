@@ -12,7 +12,8 @@
 //!   time; its tool uses come in `assistant` messages and their results in `user` ones (a subagent's carry the
 //!   `parent_tool_use_id` of the use that started it); its background tasks in `system` events
 //!   (`background_tasks_changed`, `task_started`, `task_notification`, `task_updated`); the context of each request in
-//!   its `usage`, and its model's window in the `result`'s `modelUsage`.
+//!   its `usage`, and its model's window in the `result`'s `modelUsage`; its context's compaction in a `status` of
+//!   `compacting` as it begins and a `compact_boundary` once done (Polybius's own harness writes both too).
 //! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
 //!   subagent (`settings`, see `subagents`), the one that sends what would block it to the background (see
 //!   `bash_gate`), and the one that stamps each tool's result with the server's time.
@@ -330,6 +331,15 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
         }
         Some("system") => match event["subtype"].as_str() {
             Some("init") => vec![HarnessEvent::Began],
+            // Its context's compaction: as it begins, and once done (by itself, or asked), with what it held before.
+            Some("status") if event["status"] == "compacting" => vec![HarnessEvent::Compacting],
+            Some("compact_boundary") => {
+                let metadata = &event["compact_metadata"];
+                vec![HarnessEvent::Compacted {
+                    trigger: metadata["trigger"].as_str().unwrap_or("auto").to_owned(),
+                    before_tokens: metadata["pre_tokens"].as_u64().unwrap_or(0),
+                }]
+            }
             // It lists the tasks that run: an empty list means none.
             Some("background_tasks_changed") => {
                 let tasks: Vec<BackgroundTask> = event["tasks"]
@@ -492,6 +502,21 @@ pub(crate) mod tests {
         }});
         assert_eq!(window_of(&result), Some(1_000_000));
         assert_eq!(window_of(&json!({"type": "result", "modelUsage": {}})), None);
+    }
+
+    /// Its compaction, in the shapes of the Agent SDK's `status` and `compact_boundary` messages.
+    #[test]
+    fn a_compaction_in_events() {
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s","uuid":"u1"}"#),
+            [HarnessEvent::Compacting]
+        );
+        assert_eq!(read(r#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#), [HarnessEvent::Other]);
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","uuid":"u2","compact_metadata":{"trigger":"auto","pre_tokens":167204}}"#;
+        assert_eq!(read(boundary), [HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: 167_204 }]);
+        let asked =
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":5000}}"#;
+        assert_eq!(read(asked), [HarnessEvent::Compacted { trigger: "manual".into(), before_tokens: 5000 }]);
     }
 
     // Lines as Claude Code wrote them (recorded on the server, cut short).

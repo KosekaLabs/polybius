@@ -1701,6 +1701,14 @@ impl Task {
                 // Its context, measured: the notice, or the safety net, once each (see `rollover`).
                 Wake::Happened(Some(Happening::Context { tokens })) => self.measured(tokens).await,
                 Wake::Happened(Some(Happening::Window { tokens })) => crate::rollover::reported(self.at, tokens),
+                // Its harness compacted its context (its step said so meanwhile): the server's log keeps it.
+                Wake::Happened(Some(Happening::Compacted { trigger, before_tokens })) => {
+                    tracing::info!(
+                        "{}'s session in channel {} compacted its context ({trigger}, about {before_tokens} tokens before)",
+                        self.me.username,
+                        self.at.place.0
+                    );
+                }
                 Wake::Happened(Some(Happening::Spent(spent))) => {
                     crate::usage::spent(&self.state.db, self.me.id, self.at.place, &spent).await;
                 }

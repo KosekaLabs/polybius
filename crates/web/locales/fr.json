@@ -638,6 +638,7 @@
 	"Committed to {branch}.": "Commit enregistré sur {branch}.",
 	"Committing moves the file here.": "Le commit déplace le fichier ici.",
 	"Committing…": "Commit en cours…",
+	"Compacting…": "Compacte…",
 	"Comparing…": "Comparaison…",
 	"Confirm": "Confirmer",
 	"Conflict": "Conflit",

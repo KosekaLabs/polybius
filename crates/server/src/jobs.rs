@@ -620,6 +620,19 @@ pub async fn follow(
                         job.step(&step(kind));
                     }
                     HarnessEvent::ToolDone { .. } => job.tools(&event),
+                    // Its context compacted by its harness: a step while it runs, and the server's log once done.
+                    HarnessEvent::Compacting => {
+                        job.tools(&event);
+                        job.step(COMPACTING);
+                    }
+                    HarnessEvent::Compacted { ref trigger, before_tokens } => {
+                        job.tools(&event);
+                        tracing::info!(
+                            "An agent's work in channel {} compacted its context ({trigger}, about {before_tokens} tokens \
+                             before)",
+                            job.seat().place.0
+                        );
+                    }
                     // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
                     // own); the safety net rolls it over once it ends.
                     HarnessEvent::Usage { context } => {
@@ -700,6 +713,9 @@ fn short_command(command: &str) -> String {
     }
     crate::work::view::short_command(text)
 }
+
+/// The step, in words, of a harness compacting its agent's context (see `HarnessEvent::Compacting`).
+pub const COMPACTING: &str = "Compacting its context";
 
 /// What a tool use is, in words, whatever harness made it: "Reading crates/server/src/work.rs", "Running cargo test".
 pub fn step(kind: &ToolKind) -> String {

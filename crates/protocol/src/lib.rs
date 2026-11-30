@@ -402,7 +402,8 @@ pub enum WritingTo {
 /// it works through: reading (a file, or a workspace tool that looks something up), editing a file, executing a command,
 /// searching (files, or its tools), browsing the web, delegating to a subagent, planning, remembering (its memory
 /// tools), writing a message (its tools that write one), regrouping (rolling over: its session ending, its context nearly full,
-/// a fresh one to follow), or anything else, working. Between its turns, a job of its running in the background shows
+/// a fresh one to follow), compacting (its harness replacing its context's older part by a summary, to go on in less
+/// room), or anything else, working. Between its turns, a job of its running in the background shows
 /// too: building (a build, a check or a test suite) or running (any other command). A kind an older client does not
 /// know reads as working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -419,6 +420,7 @@ pub enum ToolUse {
     Memorizing,
     Writing,
     Rolling,
+    Compacting,
     Building,
     Running,
     #[default]
@@ -441,6 +443,7 @@ impl ToolUse {
             ToolUse::Memorizing => "memorizing",
             ToolUse::Writing => "writing",
             ToolUse::Rolling => "rolling",
+            ToolUse::Compacting => "compacting",
             ToolUse::Building => "building",
             ToolUse::Running => "running",
             ToolUse::Working => "working",
