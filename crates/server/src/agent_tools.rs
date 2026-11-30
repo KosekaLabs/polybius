@@ -267,12 +267,6 @@ impl Calls {
         }
     }
 
-    /// A turn ended in `at`: whether the agent posted or sent a message there during it (its answer, which is then not
-    /// posted again). What it wrote is forgotten, for the next turn.
-    pub fn wrote_in(&self, at: Place) -> bool {
-        std::mem::take(&mut *held(&self.wrote)).contains(&at)
-    }
-
     /// A turn ended: the places where the agent posted or sent a message during it (its answers there). Forgotten, for
     /// the next turn.
     pub fn wrote(&self) -> Vec<Place> {
@@ -420,11 +414,6 @@ impl Tools {
         crate::approvals::bind_socket(command, &self.socket, self.in_folder, SOCKET_IN_CONTAINER);
     }
 
-    /// A turn ended in `at`: whether the agent posted or sent a message there during it (see `Calls::wrote_in`).
-    pub fn wrote_in(&self, at: Place) -> bool {
-        self.calls.wrote_in(at)
-    }
-
     /// A turn ended: the places where the agent sent a message during it (see `Calls::wrote`).
     pub fn wrote(&self) -> Vec<Place> {
         self.calls.wrote()
@@ -471,25 +460,17 @@ const SERVER_FLAG: &str = "--server";
 const MEMORY_FLAG: &str = "--memory";
 const MEMORY_ONLY_FLAG: &str = "--memory-only";
 
-/// What the agent is told about the tools (`asker`: who asked the work; `here`: how the tools name the place it was
-/// asked in, where it answers through its draft, if they can).
-pub fn told(asker: &User, here: Option<&str>, one_session: bool) -> String {
-    let asker = &asker.display_name;
-    let answer = match here {
-        // (The agent's one session: each request where it was asked.)
-        Some(_) if one_session => "Answer each request that way, in the place it was asked (its notice names it, with \
-            the arguments that reach it): as soon as you start writing your answer, write it as your draft there, add \
-            to it as you go and attach what helps, then send it. What you send is all anyone sees: text you write \
-            outside a tool call reaches no one, so once it is sent, end your turn without more words. If you sent a short \
-            acknowledgment there first, send your answer there too once the work is done."
-            .to_owned(),
-        Some(here) => format!(
-            "Answer this request that way, here ({here}): as soon as you start writing your answer, write it as your \
-             draft, add to it as you go and attach what helps, then send it. What you send is all anyone sees: text you \
-             write outside a tool call reaches no one, so once it is sent, end your turn without more words. If you sent \
-             a short acknowledgment here first, send your answer here too once the work is done."
-        ),
-        None => "Your answer here is posted for you.".to_owned(),
+/// What the agent is told about the tools (`answers_here`: its tools can name the places it is asked in, where it
+/// answers each request through its draft).
+pub fn told(answers_here: bool) -> String {
+    let answer = if answers_here {
+        "Answer each request that way, in the place it was asked (its notice names it, with the arguments that reach \
+         it): as soon as you start writing your answer, write it as your draft there, add to it as you go and attach \
+         what helps, then send it. What you send is all anyone sees: text you write outside a tool call reaches no one, \
+         so once it is sent, end your turn without more words. If you sent a short acknowledgment there first, send \
+         your answer there too once the work is done."
+    } else {
+        "Your answer here is posted for you."
     };
     let terminal = if crate::terminal::shared().enabled() { terminal_read::TOLD } else { "" };
     format!(
@@ -503,7 +484,7 @@ pub fn told(asker: &User, here: Option<&str>, one_session: bool) -> String {
          with them, opened if needed; or in a channel), or adds to it with `append`; `attach` adds a file from your own \
          folders (your copies, your inbox, your home) to it; `send` posts it, with its files. {answer} `post` writes a \
          short message at once, for one-off messages elsewhere. Use the tools when asked (\"tell Sam I liked the \
-         demo\": tell Sam, saying it is from {asker}), and on your own when something needs a person or another agent \
+         demo\": tell Sam, saying who it is from), and on your own when something needs a person or another agent \
          (a finished job, a problem, a question). You are autonomous: you work with your own rights, and may write to \
          anyone, other agents included, whenever you need to. When someone asks you something, check that they may \
          have it before you tell them or do it for them: `may` says what a party may see and change by Polybius's \
@@ -2124,7 +2105,7 @@ fn workspace_listing() -> Value {
             "name": "session",
             "description": "Where your one session stands: the requests open in it, whatever place (each with its \
                 message, to name as `for`, its place, who asked and since when) and the one your tools act for now; \
-                whether it stays between messages or is a piece of work run once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
+                when its process started, its limit (the admin's setting), when it ends and the time left (you are told \
                 twenty minutes before to round things up), your subagents running (in all, and the most you may \
                 run), your background tasks, how full your context is (its tokens, its window, where your harness \
                 compacts it, and how often it did), when you next wake up on your own (your scheduled wake-ups), and \
@@ -2991,9 +2972,9 @@ pub(crate) mod tests {
         // Taken back from the agent: no more, for anyone.
         crate::updates::grant(&state, users[3].id, false, None).await.unwrap();
         assert!(update(&ada).await.starts_with("You may not update Polybius"));
-        assert!(told(&users[0], None, false).contains("`update` updates Polybius"));
-        assert!(told(&users[0], None, false).contains("`version` says which version runs"));
-        assert!(told(&users[0], Some("`to` @ada"), true).contains("Answer each request that way, in the place it was asked"));
+        assert!(told(false).contains("`update` updates Polybius"));
+        assert!(told(false).contains("`version` says which version runs"));
+        assert!(told(true).contains("Answer each request that way, in the place it was asked"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

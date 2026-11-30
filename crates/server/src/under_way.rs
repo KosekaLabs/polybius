@@ -119,45 +119,6 @@ pub async fn take(db: &Db, agent: Id, except: impl Fn(Place) -> bool) -> Vec<Und
     })
 }
 
-/// A piece of work kept under way while it lives (see `begin`): ended when it is done (`done`), or when dropped, unless
-/// kept (`keep`: a restart cut it short, and it carries on once the server is back).
-pub struct Guard {
-    db: Db,
-    agent: Id,
-    place: Place,
-    open: bool,
-}
-
-impl Guard {
-    /// Keeps the agent `agent`'s work in `place`, for `asker`, under way.
-    pub async fn begin(db: &Db, agent: Id, place: Place, asker: Id) -> Self {
-        begin(db, agent, place, asker).await;
-        Self { db: db.clone(), agent, place, open: true }
-    }
-
-    /// It ended as usual.
-    pub async fn done(mut self) {
-        self.open = false;
-        end(&self.db, self.agent, self.place).await;
-    }
-
-    /// A restart cut it short: it stays under way, to be carried on.
-    pub fn keep(mut self) {
-        self.open = false;
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        if self.open
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let (db, agent, place) = (self.db.clone(), self.agent, self.place);
-            runtime.spawn(async move { end(&db, agent, place).await });
-        }
-    }
-}
-
 /// The subagents at work in the agent `agent`'s session now, as the subagents' ledger has them.
 pub fn running_in(agent: Id) -> Vec<Subagent> {
     crate::subagents::running_of(agent).into_iter().map(|(description, background)| Subagent { description, background }).collect()

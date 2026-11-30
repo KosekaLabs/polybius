@@ -47,7 +47,7 @@ const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
 const SHELL_TOOL: &str = "Bash";
 
 /// Claude Code's folders that hold a conversation's sessions (its transcripts, tasks, plans and shell state): each
-/// place has its own, bound over the agent's (see `work::place_sessions`, `work::view`).
+/// is the agent session's own, bound over the agent's (see `work::agent_sessions`, `work::view`).
 pub const SESSION_FOLDERS: [&str; 7] =
     ["projects", "sessions", "session-env", "shell-snapshots", "plans", "todos", "file-history"];
 

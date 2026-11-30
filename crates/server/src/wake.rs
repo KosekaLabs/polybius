@@ -19,9 +19,9 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, Id, Message, User, WAKE_AWAY_MINUTES};
+use polybius_protocol::{Channel, Id, User, WAKE_AWAY_MINUTES};
 
-use crate::{AppState, db::Db, error::ApiError, jobs::Job, presence::Back, told::Delivered, work::Done};
+use crate::{AppState, db::Db, error::ApiError, jobs::Job, presence::Back, told::Delivered};
 
 /// How long a person must have had no page open for their coming back to be told (five minutes): shorter, and a page
 /// reloaded, a phone that drops its connection for a moment or a restart of the server would count as being away.
@@ -139,19 +139,17 @@ async fn tell_one(state: &AppState, config: &crate::agents::Agent, agent: &User,
         tracing::info!("{} is not told {what}: it keeps nothing due for them, and no turn of its runs there", agent.username);
         return;
     }
-    let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
-        crate::work::work(state, config, agent, c, m, job, crate::work::Asked::Told(w)).await
-    };
+    let run = async |c: &Channel, job: Job, w: &str| crate::told::in_session(state, config, agent, person, c, job, w).await;
     match tell(state, agent, person, &back, WAIT_AT_MOST, run).await {
         Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
         Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
-        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: other work is under way there", agent.username),
+        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: its session was still starting", agent.username),
         Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
     }
 }
 
 /// Tells `agent` that `person` came back as `back`: in its direct conversation with them (opened if need be), for
-/// them, as `told::deliver` does (waiting `wait` at most for other work there), with `run` doing the work.
+/// them, as `told::deliver` does (waiting `wait` at most for its session starting there), with `run` giving it to its session.
 async fn tell<R>(
     state: &AppState,
     agent: &User,
@@ -161,7 +159,7 @@ async fn tell<R>(
     run: R,
 ) -> Result<Delivered, String>
 where
-    R: AsyncFnOnce(&Channel, &Message, &Job, &str) -> Result<Done, String>,
+    R: AsyncFnOnce(&Channel, Job, &str) -> Result<(), String>,
 {
     let said = |e: ApiError| e.to_string();
     let direct = match crate::chat::direct_of(&state.db, agent.id, person.id).await.map_err(said)? {
@@ -172,7 +170,7 @@ where
         }
     };
     let say = |joined| words(person, back, joined);
-    crate::told::deliver(state, agent, person, &direct, None, back.at, &say, wait, run).await
+    crate::told::deliver(state, agent, person, &direct, None, &say, wait, run).await
 }
 
 #[cfg(test)]
@@ -187,19 +185,6 @@ mod tests {
         Back { user, at, offline_since }
     }
 
-    fn job(agent: Id, asker: Id) -> polybius_protocol::AgentJob {
-        polybius_protocol::AgentJob {
-            id: 1,
-            channel_id: 9,
-            thread_root: None,
-            user_id: agent,
-            asker_id: asker,
-            started_at: 0,
-            step: String::new(),
-            waiting: false,
-        }
-    }
-
     #[test]
     fn every_real_return_is_told() {
         let now = 1_000 * MINUTE;
@@ -210,11 +195,6 @@ mod tests {
         assert!(!worth_telling(&back(2, now - AWAY + 1, now)));
         assert!(!worth_telling(&back(2, now - 3_000, now)));
         assert_eq!(AWAY, 5 * MINUTE);
-        // Other work in that conversation (theirs, since): it gives way; its own, or elsewhere: not.
-        let asked_meanwhile = crate::told::asked_meanwhile;
-        assert!(asked_meanwhile(&[job(4, 2)], (9, None), 2));
-        assert!(!asked_meanwhile(&[job(4, 2)], (9, None), 1));
-        assert!(!asked_meanwhile(&[job(4, 2)], (9, Some(3)), 2));
         assert!(TOLD.contains("comes back online") && TOLD.contains("answer only the word quiet"));
     }
 
@@ -243,17 +223,17 @@ mod tests {
         let now = crate::db::now();
         let away = back(bo.id, now - 100 * MINUTE, now);
         let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
-        // Quiet: nothing posted, and nothing shown to Bo of the work.
+        // Given to its session in their direct conversation, for Bo: nothing posted, and nothing shown to Bo of the work.
         let mut given = None;
-        tell(&state, agent, bo, &away, Duration::ZERO, async |channel, asks, job, words| {
+        tell(&state, agent, bo, &away, Duration::ZERO, async |channel, job, words| {
             let working = crate::jobs::snapshot().into_iter().find(|j| (j.channel_id, j.thread_root) == job.place());
-            given = Some((channel.id, job.place(), asks.author_id, working.map(|j| (j.user_id, j.asker_id)), words.to_owned()));
-            Ok(Done::new("Quiet.".into(), Vec::new()))
+            given = Some((channel.id, job.place(), working.map(|j| (j.user_id, j.asker_id)), words.to_owned()));
+            Ok(())
         })
         .await
         .unwrap();
-        let (channel, place, asker, working, words) = given.unwrap();
-        assert_eq!((channel, place, asker, working), (direct.id, (direct.id, None), bo.id, Some((agent.id, bo.id))));
+        let (channel, place, working, words) = given.unwrap();
+        assert_eq!((channel, place, working), (direct.id, (direct.id, None), Some((agent.id, bo.id))));
         let expected = format!(
             "Bo came back online at {}, after being offline since {}. Polybius tells you so here",
             crate::notices::clock(now),
@@ -267,44 +247,16 @@ mod tests {
             !shown.iter().any(|e| matches!(e, Event::AgentJob(_) | Event::AgentJobEnded { .. } | Event::Thinking { .. })),
             "{shown:?}"
         );
-        // Sent through its tools: posted already, not again; nothing to say but changes: only where they went, by Polybius.
-        let sent = async |_: &Channel, _: &Message, _: &Job, _: &str| {
-            Ok(Done { sent_here: true, ..Done::new("Asked.".into(), Vec::new()) })
-        };
-        tell(&state, agent, bo, &away, Duration::ZERO, sent).await.unwrap();
-        assert!(posted().await.is_empty());
-        let changed = async |_: &Channel, _: &Message, _: &Job, _: &str| {
-            Ok(Done::new("quiet".into(), vec!["Claude's changes came into #design.".into()]))
-        };
-        tell(&state, agent, bo, &away, Duration::ZERO, changed).await.unwrap();
-        // (Where changes went is said in the channel they land in, never in a direct conversation.)
-        assert!(posted().await.is_empty());
-        // An answer for Bo is posted, as the agent's.
-        let answer = async |_: &Channel, _: &Message, _: &Job, _: &str| {
-            Ok(Done::new("Welcome back. Ada asks: lunch?".into(), Vec::new()))
-        };
-        tell(&state, agent, bo, &away, Duration::ZERO, answer).await.unwrap();
-        let last = posted().await.pop().unwrap();
-        assert_eq!((last.author_id, last.by_polybius, last.body.as_str()), (agent.id, false, "Welcome back. Ada asks: lunch?"));
-        // Bo asks the agent there meanwhile: the run gives way at once (stopped), and says nothing.
-        let waits = async |_: &Channel, _: &Message, job: &Job, _: &str| {
-            let theirs = Job::begin(&state, &direct, (direct.id, None), agent.id, bo.id);
-            let who = job.stopped().await;
-            drop(theirs);
-            Ok(Done::ended(crate::ended::stopped(&who, "Claude", ""), Vec::new()))
-        };
-        let gave_way =
-            tokio::time::timeout(Duration::from_secs(5), tell(&state, agent, bo, &away, Duration::ZERO, waits)).await;
-        assert!(matches!(gave_way, Ok(Ok(Delivered::Ran))), "{gave_way:?}");
-        // Other work under way there already: it waits for it, and here, waiting no longer, is not told.
-        let theirs = Job::begin(&state, &direct, (direct.id, None), agent.id, bo.id);
-        let never = async |_: &Channel, _: &Message, _: &Job, _: &str| -> Result<Done, String> { panic!("it ran") };
+        // Its session's process starting there for a request (not live yet): it waits for it, and here, waiting no
+        // longer, is not told.
+        let starting = Job::begin(&state, &direct, (direct.id, None), agent.id, bo.id);
+        let never = async |_: &Channel, _: Job, _: &str| -> Result<(), String> { panic!("it was given") };
         assert_eq!(tell(&state, agent, bo, &away, Duration::ZERO, never).await, Ok(Delivered::Skipped));
-        drop(theirs);
-        // A failure says nothing there either.
-        let failed = async |_: &Channel, _: &Message, _: &Job, _: &str| Err("no bubblewrap".to_owned());
+        drop(starting);
+        // A session that cannot take it: said back, nothing posted.
+        let failed = async |_: &Channel, _: Job, _: &str| Err("no bubblewrap".to_owned());
         assert!(tell(&state, agent, bo, &away, Duration::ZERO, failed).await.is_err());
-        assert_eq!(posted().await.len(), 1);
+        assert!(posted().await.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

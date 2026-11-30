@@ -13,9 +13,9 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, Id, Message, User, words::words};
+use polybius_protocol::{Channel, Id, User, words::words};
 
-use crate::{AppState, error::ApiError, jobs::Job, told::Delivered, work::Done};
+use crate::{AppState, error::ApiError, jobs::Job, told::Delivered};
 
 /// How long the notice waits for other work under way in that conversation to end.
 const WAIT_AT_MOST: Duration = Duration::from_secs(10 * 60);
@@ -122,14 +122,14 @@ async fn tell_agents(state: &AppState, user: Id, at: i64) {
     for (own, config, agent) in crate::told::working_agents(state, &what).await {
         let (person, inviter, what) = (person.clone(), inviter.clone(), what.clone());
         telling.spawn(async move {
-            let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
-                crate::work::work(&own, &config, &agent, c, m, job, crate::work::Asked::Told(w)).await
+            let run = async |c: &Channel, job: Job, w: &str| {
+                crate::told::in_session(&own, &config, &agent, &person, c, job, w).await
             };
             match tell(&own, &agent, &person, inviter.as_ref(), at, WAIT_AT_MOST, run).await {
                 Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
                 Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
                 Ok(Delivered::Skipped) => {
-                    tracing::info!("{} is not told {what}: other work is under way there", agent.username);
+                    tracing::info!("{} is not told {what}: its session was still starting", agent.username);
                 }
                 Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
             }
@@ -139,7 +139,7 @@ async fn tell_agents(state: &AppState, user: Id, at: i64) {
 }
 
 /// Tells `agent` that `person` joined at `at`, invited by `inviter`: in its direct conversation with them (opened if
-/// need be), for them, as `told::deliver` does (waiting `wait` at most for other work there), with `run` doing the work.
+/// need be), for them, as `told::deliver` does (waiting `wait` at most for its session starting there), with `run` giving it to its session.
 async fn tell<R>(
     state: &AppState,
     agent: &User,
@@ -150,7 +150,7 @@ async fn tell<R>(
     run: R,
 ) -> Result<Delivered, String>
 where
-    R: AsyncFnOnce(&Channel, &Message, &Job, &str) -> Result<Done, String>,
+    R: AsyncFnOnce(&Channel, Job, &str) -> Result<(), String>,
 {
     let said = |e: ApiError| e.to_string();
     let direct = match crate::chat::direct_of(&state.db, agent.id, person.id).await.map_err(said)? {
@@ -161,7 +161,7 @@ where
         }
     };
     let say = |joined| told(&person.display_name, &person.username, inviter, at, joined);
-    crate::told::deliver(state, agent, person, &direct, None, at, &say, wait, run).await
+    crate::told::deliver(state, agent, person, &direct, None, &say, wait, run).await
 }
 
 /// Who joined (`name`, `username`), as the notice says it: who they are and who invited them, in Polybius's words.
@@ -198,7 +198,6 @@ fn told(name: &str, username: &str, inviter: Option<&Inviter>, at: i64, joined: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::work::Done;
 
     #[test]
     fn what_the_agent_is_told() {
@@ -252,9 +251,9 @@ mod tests {
         state.db.conn().await.execute(place_of_its_own, ()).await.unwrap();
         // Told in their direct conversation with the agent, for Cy, nothing posted when quiet.
         let mut given = None;
-        let delivered = tell(&state, agent, cy, by.as_ref(), 1_000, Duration::ZERO, async |channel, asks, job, words| {
-            given = Some((channel.id, job.place(), asks.author_id, words.to_owned()));
-            Ok(Done::new("quiet".into(), Vec::new()))
+        let delivered = tell(&state, agent, cy, by.as_ref(), 1_000, Duration::ZERO, async |channel, job, words| {
+            given = Some((channel.id, job.place(), cy.id, words.to_owned()));
+            Ok(())
         })
         .await
         .unwrap();
@@ -270,9 +269,9 @@ mod tests {
         assert_eq!(crate::agents::all(&state).await.iter().map(|a| a.id).collect::<Vec<_>>(), [agent.id, aria.id]);
         let own = crate::agents::state_for(&state, aria.id).await;
         let mut given = None;
-        let delivered = tell(&own, &aria, cy, by.as_ref(), 1_000, Duration::ZERO, async |channel, asks, job, words| {
-            given = Some((channel.id, job.place(), asks.author_id, words.to_owned()));
-            Ok(Done::new("quiet".into(), Vec::new()))
+        let delivered = tell(&own, &aria, cy, by.as_ref(), 1_000, Duration::ZERO, async |channel, job, words| {
+            given = Some((channel.id, job.place(), cy.id, words.to_owned()));
+            Ok(())
         })
         .await
         .unwrap();
