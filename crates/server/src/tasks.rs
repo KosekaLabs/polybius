@@ -56,8 +56,21 @@ pub const NOTE_MAX: usize = 8_000;
 /// How many closed tasks a list shows at most (the latest).
 pub const CLOSED_SHOWN: usize = 50;
 
-/// Held while a list's ranks change, so two changes at once never leave a gap or a rank twice.
-static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Each list's lock, by its workspace and its key (see `changing`).
+static CHANGING: std::sync::LazyLock<std::sync::Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
+
+type Locks = std::collections::HashMap<(Id, Id), std::sync::Arc<tokio::sync::Mutex<()>>>;
+
+/// Holds `list` while its ranks change, so two changes of it at once never leave a gap or a rank twice; other lists,
+/// those of other workspaces too, change meanwhile.
+async fn changing(state: &AppState, list: &List) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut all = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        all.entry((state.workspace.id, list.key())).or_default().clone()
+    };
+    lock.lock_owned().await
+}
 
 /// Runs `statements` (each with its parameters) as one: all of them, or none if one fails, so a list's ranks never
 /// keep a gap or a rank twice. Answers how many rows each changed.
@@ -417,7 +430,7 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
         }
     }
     let id = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         let length = u32::try_from(open(&state.db, list).await?.len()).unwrap_or(u32::MAX);
         let rank = match adding.rank {
             Some(rank) if rank != length + 1 && !may_rank(person, list) => return Err(refused_rank()),
@@ -484,7 +497,7 @@ pub async fn move_to(
         return Err(ApiError::Conflict("This task has left its list already.".into()));
     }
     let (from, to) = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         let ids: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
         let Some(from) = ids.iter().position(|id| *id == task.id) else {
             return Err(ApiError::Conflict("This task has left its list already.".into()));
@@ -529,7 +542,7 @@ pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[Id]) -
         return Err(refused_rank());
     }
     let moved = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         let before: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
         let mut given = ids.to_vec();
         given.sort_unstable();
@@ -580,7 +593,7 @@ pub async fn edit(
         return Ok(task.clone());
     }
     let changed_rows = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         state
             .db
             .conn()
@@ -639,7 +652,7 @@ pub async fn set_state(
         _ => task.started_at,
     };
     let changed_rows = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         state
             .db
             .conn()
@@ -749,7 +762,7 @@ pub async fn patch(
         }
     }
     let changed_rows = {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         state
             .db
             .conn()
@@ -834,7 +847,7 @@ pub async fn close(
         _ => None,
     };
     {
-        let _changing = CHANGING.lock().await;
+        let _changing = changing(state, list).await;
         // (Its rank as it is now: the list may have moved since it was read.)
         let current = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
         if current.outcome.is_some() {
@@ -1010,6 +1023,23 @@ mod tests {
 
     fn adding<'a>(list: &'a List, title: &'a str, rank: Option<u32>) -> Adding<'a> {
         Adding { list, title, text: "", rank, message: None }
+    }
+
+    #[tokio::test]
+    async fn a_list_changing_holds_only_itself() {
+        let (state, data, _users, team) = team("tasks-locks").await;
+        let soon = std::time::Duration::from_millis(200);
+        let held = changing(&state, &team).await;
+        // Another list changes meanwhile: the workspace's, another channel's.
+        let design = list_of(&state.db, 2).await.unwrap();
+        assert!(tokio::time::timeout(soon, changing(&state, &List::Workspace)).await.is_ok());
+        assert!(tokio::time::timeout(soon, changing(&state, &design)).await.is_ok());
+        // The same list waits for it.
+        assert!(tokio::time::timeout(soon, changing(&state, &team)).await.is_err());
+        drop(held);
+        assert!(tokio::time::timeout(soon, changing(&state, &team)).await.is_ok());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
