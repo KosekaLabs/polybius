@@ -1775,7 +1775,7 @@ impl Task {
         // held came in (removed inside a container: a link in them is never followed).
         if !self.kept {
             for copy in self.copies.iter().filter(|c| c.own.is_some()) {
-                super::lanes::keep(&self.state, copy).await;
+                super::lanes::keep(&self.state, &self.me, copy).await;
             }
         }
         // (Not while a job it started still runs: its container shows them, and removing them would pull its folder

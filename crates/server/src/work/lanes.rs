@@ -17,9 +17,13 @@
 //! commits), the lane is the one that holds it, in the copy as in what is kept, whichever was kept last, and the other,
 //! held by it, is dropped. Only two that went different ways keep both: the copy's under the lane's name, the other
 //! beside it (`<lane>@<commit>`). A lane kept beside another and since held by it (or holding it) is folded back into
-//! it the same way, each time lanes are kept or come back. A lane a worktree has out is moved on all the same, as that
-//! worktree's own files are the newer commit's (it was made in it, through another session's copy, which every
-//! container shows at the same path): its index is moved with it, its files left as they are (as `git reset --mixed`).
+//! it the same way, each time lanes are kept or come back. A lane a worktree has out is moved on only when its files can
+//! follow: when they are the newer commit's already (it was made in that worktree, through another session's copy,
+//! which every container shows at the same path), only its index is moved (as `git reset --mixed`); when they are the
+//! older commit's, untouched, the newer is checked out in it (as `git checkout`); a worktree whose folder is gone has
+//! only its index moved. A worktree with changes of its own (or one Polybius cannot see, outside the agent's home)
+//! keeps the lane where it is, and the newer commit is kept beside it (`<lane>@<commit>`), its session told: never is a
+//! newer commit shown there as undone, for a `git commit -a` to undo it.
 //!
 //! The worktrees themselves live where the agent made them (its home, say), which outlives its sessions; their records
 //! name them, and the copy, by the paths its container shows, which every session's container shows alike, so they hold
@@ -31,6 +35,8 @@ use std::{
     path::{Path as FsPath, PathBuf},
     sync::{Arc, LazyLock, Mutex, PoisonError},
 };
+
+use polybius_protocol::User;
 
 use super::{Copy, copy_git, in_folder, real_folders, system_program};
 use crate::AppState;
@@ -127,21 +133,88 @@ async fn worktrees_on(state: &AppState, copy: &Copy, head: &str) -> Vec<String> 
     said.lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect()
 }
 
-/// Moves a copy's lane `head` (full name) on from `from` to `to`, a commit after it the copy has: even one a worktree has
-/// out, whose index then follows it, its files left as they are (see the module's words).
-async fn move_on(state: &AppState, copy: &Copy, head: &str, to: &str, from: &str) -> Result<(), String> {
-    copy_git(state, &copy.path, None, &["update-ref", "-m", "polybius: the lane's newer commit", head, to, from], &[]).await?;
-    for name in worktrees_on(state, copy, head).await {
-        let git_dir = format!(".git/worktrees/{name}");
-        copy_git(state, &copy.path, None, &["--git-dir", &git_dir, "read-tree", to], &[]).await?;
+/// Where a worktree is on the server, from where its record says it is in the agent's containers (`gitdir`, its `.git`
+/// there): in the agent's home (`home`, as its containers show it), the only place of the agent's own that outlives its
+/// sessions. None elsewhere.
+fn worktree_on_server(state: &AppState, home: &FsPath, gitdir: &str) -> Option<PathBuf> {
+    let dot_git = FsPath::new(gitdir.trim());
+    let shown = dot_git.parent().filter(|_| dot_git.file_name() == Some(".git".as_ref()))?;
+    let inside = shown.strip_prefix(home).ok()?;
+    let fine = inside.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    fine.then(|| state.layout.agent_home().join(inside))
+}
+
+/// How a worktree's files stand, for its lane to move on from `from` to `to` (see `worktree_stands`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stands {
+    /// They are `to`'s already: only its index follows.
+    AtNewer,
+    /// They are `from`'s, untouched: `to` is checked out in it (where it is on the server).
+    AtOlder(PathBuf),
+    /// Its folder is gone: only its index follows.
+    Gone,
+    /// It has changes of its own, or cannot be seen: the lane stays.
+    Apart,
+}
+
+/// How the worktree `name` of a copy, which has a lane out, stands for that lane to move on from `from` to `to`.
+async fn worktree_stands(state: &AppState, copy: &Copy, home: &FsPath, name: &str, from: &str, to: &str) -> Stands {
+    let sh = system_program("sh");
+    let gitdir = in_folder(state, &copy.path, None, &[&sh, "-c", "cat \".git/worktrees/$1/gitdir\"", "sh", name], &[]).await;
+    let Some(tree) = gitdir.ok().and_then(|g| worktree_on_server(state, home, &g)) else { return Stands::Apart };
+    // (Its files against an index read from `to`, then against its own index, which must be `from`'s.)
+    let script = r#"git="$1"; dir="$2"; tree="$3"; from="$4"; to="$5"
+[ -d "$tree" ] || { echo gone; exit 0; }
+g() { "$git" -c core.hooksPath=/dev/null -c core.fsmonitor=false --git-dir="$dir" --work-tree="$tree" "$@"; }
+GIT_INDEX_FILE="$PWD/$dir/polybius-index"; export GIT_INDEX_FILE
+rm -f "$GIT_INDEX_FILE"
+g read-tree "$to" && { g update-index -q --refresh >/dev/null 2>&1; g diff-files --quiet; } && newer=1
+rm -f "$GIT_INDEX_FILE"; unset GIT_INDEX_FILE
+[ -n "$newer" ] && { echo newer; exit 0; }
+g update-index -q --refresh >/dev/null 2>&1
+g diff-index --cached --quiet "$from" -- && g diff-files --quiet && { echo older; exit 0; }
+echo apart"#;
+    let (git, dir, shown) = (system_program("git"), format!(".git/worktrees/{name}"), text(&tree));
+    let said = in_folder(state, &copy.path, None, &[&sh, "-c", script, "sh", &git, &dir, &shown, from, to], &[]).await;
+    match said.as_deref().map(str::trim) {
+        Ok("newer") => Stands::AtNewer,
+        Ok("older") => Stands::AtOlder(tree),
+        Ok("gone") => Stands::Gone,
+        _ => Stands::Apart,
     }
-    Ok(())
+}
+
+/// Moves a copy's lane `head` (full name) on from `from` to `to`, a commit after it the copy has, with each worktree that
+/// has it out, if their files can follow (see the module's words; `home`: the agent's home in its containers). Answers
+/// whether it moved: not when such a worktree has changes of its own, or cannot be seen.
+async fn move_on(state: &AppState, copy: &Copy, home: &FsPath, head: &str, to: &str, from: &str) -> Result<bool, String> {
+    let mut worktrees = Vec::new();
+    for name in worktrees_on(state, copy, head).await {
+        let stands = worktree_stands(state, copy, home, &name, from, to).await;
+        if stands == Stands::Apart {
+            return Ok(false);
+        }
+        worktrees.push((name, stands));
+    }
+    for (name, stands) in worktrees {
+        let git_dir = format!(".git/worktrees/{name}");
+        if let Stands::AtOlder(tree) = stands {
+            let tree = text(&tree);
+            let args = ["--git-dir", &git_dir, "--work-tree", &tree, "read-tree", "-m", "-u", from, to];
+            copy_git(state, &copy.path, None, &args, &[]).await?;
+        } else {
+            copy_git(state, &copy.path, None, &["--git-dir", &git_dir, "read-tree", to], &[]).await?;
+        }
+    }
+    copy_git(state, &copy.path, None, &["update-ref", "-m", "polybius: the lane's newer commit", head, to, from], &[]).await?;
+    Ok(true)
 }
 
 /// Folds each lane kept beside another (`<lane>@<commit>`) back into it once one holds the other: dropped if the lane
-/// holds it, else the lane moved on to it, then dropped (see `move_on`); two that went different ways stay apart.
+/// holds it, else the lane moved on to it, then dropped (see `move_on`); two that went different ways stay apart, and so
+/// does one a worktree keeps from moving on.
 /// Answers what it folded, as `<lane> (moved on to <commit>)` for a lane moved on.
-async fn fold_beside(state: &AppState, copy: &Copy) -> Result<Vec<String>, String> {
+async fn fold_beside(state: &AppState, copy: &Copy, home: &FsPath) -> Result<Vec<String>, String> {
     let mut moved = Vec::new();
     for head in branches(state, copy).await? {
         let Some((lane, _)) = kept_beside(&head) else { continue };
@@ -152,7 +225,9 @@ async fn fold_beside(state: &AppState, copy: &Copy) -> Result<Vec<String>, Strin
             if !holds(state, copy, &other, &here).await {
                 continue;
             }
-            move_on(state, copy, lane, &other, &here).await?;
+            if !move_on(state, copy, home, lane, &other, &here).await? {
+                continue;
+            }
             let name = lane.trim_start_matches("refs/heads/");
             moved.push(format!("{name} (moved on to {})", other.get(..8).unwrap_or(&other)));
         }
@@ -255,16 +330,17 @@ async fn began_with(state: &AppState, copy: &Copy) -> Option<Vec<String>> {
 
 /// Keeps the lanes of `copy`, which is about to go (its session closes, or it is made anew): its local branches but the
 /// main one, and its worktrees' records, in place of those kept before. With none, nothing is kept.
-pub(super) async fn keep(state: &AppState, copy: &Copy) {
+pub(super) async fn keep(state: &AppState, me: &User, copy: &Copy) {
     if !copy.writable {
         return;
     }
-    if let Err(problem) = try_keep(state, copy).await {
+    let home = super::view::home(&state.layout, &me.username);
+    if let Err(problem) = try_keep(state, copy, &home).await {
         tracing::warn!("The agent's lanes in channel {} could not be kept: {problem}", copy.channel.id);
     }
 }
 
-async fn try_keep(state: &AppState, copy: &Copy) -> Result<(), String> {
+async fn try_keep(state: &AppState, copy: &Copy, home: &FsPath) -> Result<(), String> {
     let main = format!("refs/heads/{}", copy.main);
     let folder = folder(state, copy);
     let _held = hold(&folder).await;
@@ -294,9 +370,9 @@ async fn try_keep(state: &AppState, copy: &Copy) -> Result<(), String> {
             if holds(state, copy, &here, &commit).await {
                 continue;
             }
-            // What was kept came after the copy's (made in another session): the newer wins the name.
-            if holds(state, copy, &commit, &here).await {
-                move_on(state, copy, &head, &commit, &here).await?;
+            // What was kept came after the copy's (made in another session): the newer wins the name, unless a worktree
+            // that has it out keeps it (then the newer is kept beside it).
+            if holds(state, copy, &commit, &here).await && move_on(state, copy, home, &head, &commit, &here).await? {
                 continue;
             }
             let other = beside(&head, &commit);
@@ -313,7 +389,7 @@ async fn try_keep(state: &AppState, copy: &Copy) -> Result<(), String> {
         put_records(state, copy, &records, &carried).await?;
     }
     // (What is folded is no longer kept apart: the lanes are read again after it.)
-    fold_beside(state, copy).await?;
+    fold_beside(state, copy, home).await?;
     let lanes: Vec<String> = branches(state, copy).await?.into_iter().filter(|b| *b != main).collect();
     let worktrees = has_worktrees(state, copy).await;
     if lanes.is_empty() && !worktrees {
@@ -342,11 +418,12 @@ async fn try_keep(state: &AppState, copy: &Copy) -> Result<(), String> {
 /// Gives a copy the lanes kept for its channel, as it is made ready (made anew, or one that stays): each branch it has
 /// not (never the main one), each worktree's records it has not, and another commit of a lane it has, moved on to or
 /// kept beside it. What came back is kept for its session to be told (see `told`).
-pub(super) async fn restore(state: &AppState, copy: &Copy) {
+pub(super) async fn restore(state: &AppState, me: &User, copy: &Copy) {
     if !copy.writable {
         return;
     }
-    match try_restore(state, copy).await {
+    let home = super::view::home(&state.layout, &me.username);
+    match try_restore(state, copy, &home).await {
         Ok(Some(said)) => {
             CAME_BACK.lock().unwrap_or_else(PoisonError::into_inner).insert(copy.path.clone(), said);
         }
@@ -355,7 +432,7 @@ pub(super) async fn restore(state: &AppState, copy: &Copy) {
     }
 }
 
-async fn try_restore(state: &AppState, copy: &Copy) -> Result<Option<String>, String> {
+async fn try_restore(state: &AppState, copy: &Copy, home: &FsPath) -> Result<Option<String>, String> {
     let folder = folder(state, copy);
     let _held = hold(&folder).await;
     let (bundle, records) = (folder.join("lanes.bundle"), folder.join("worktrees.tar"));
@@ -380,9 +457,10 @@ async fn try_restore(state: &AppState, copy: &Copy) -> Result<Option<String>, St
             if holds(state, copy, &here, &commit).await {
                 continue;
             }
-            // Moved on to what was kept, if that came after it here; else kept beside it.
-            if holds(state, copy, &commit, &here).await {
-                move_on(state, copy, &head, &commit, &here).await?;
+            // Moved on to what was kept, if that came after it here and a worktree that has it out lets it; else kept
+            // beside it.
+            let newer = holds(state, copy, &commit, &here).await;
+            if newer && move_on(state, copy, home, &head, &commit, &here).await? {
                 came.push(format!("{name} (moved on to {})", commit.get(..8).unwrap_or(&commit)));
                 continue;
             }
@@ -390,7 +468,11 @@ async fn try_restore(state: &AppState, copy: &Copy) -> Result<Option<String>, St
             if commit_of(state, copy, &other).await.is_none() {
                 take(state, copy, &bundle_text, &head, &other).await?;
                 let other = other.trim_start_matches("refs/heads/");
-                came.push(format!("{other} (where {name} is in another of your sessions)"));
+                came.push(if newer {
+                    format!("{other} (a newer commit of {name}, which stays where it is: a worktree of yours has it out with changes of its own)")
+                } else {
+                    format!("{other} (where {name} is in another of your sessions)")
+                });
             }
         }
     }
@@ -402,7 +484,7 @@ async fn try_restore(state: &AppState, copy: &Copy) -> Result<Option<String>, St
     }
     // (After the worktrees' records, so that a lane moved on moves the index of the worktree that has it out.)
     // What was folded is said once, as moved on, and a name kept beside that was folded away is not said at all.
-    let moved = fold_beside(state, copy).await?;
+    let moved = fold_beside(state, copy, home).await?;
     let left = branches(state, copy).await?;
     came.retain(|said| {
         let name = said.split(' ').next().unwrap_or(said);
