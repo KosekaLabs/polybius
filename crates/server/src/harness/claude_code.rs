@@ -325,7 +325,9 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
             let taken = echo.then_some(HarnessEvent::Taken);
             // Its own tools' results (a subagent's are its own).
             let done: Vec<HarnessEvent> = if own {
-                blocks("tool_result").map(|b| HarnessEvent::ToolDone { id: id(&b["tool_use_id"]) }).collect()
+                blocks("tool_result")
+                    .map(|b| HarnessEvent::ToolDone { id: id(&b["tool_use_id"]), is_error: b["is_error"] == true })
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -378,14 +380,20 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
                     background: event["is_backgrounded"] == true,
                 })]
             }
+            // (A task that ran to its end says `completed`; one that failed or was stopped says otherwise.)
             Some("task_notification") => {
                 vec![HarnessEvent::Subagent(SubagentEvent::Ended {
                     id: id(&event["tool_use_id"]),
                     task: id(&event["task_id"]),
+                    failed: event["status"].as_str().is_some_and(|status| status != "completed"),
                 })]
             }
             Some("task_updated") if event["patch"]["status"].as_str().is_some_and(|s| s != "running" && s != "pending") => {
-                vec![HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: id(&event["task_id"]) })]
+                vec![HarnessEvent::Subagent(SubagentEvent::Ended {
+                    id: None,
+                    task: id(&event["task_id"]),
+                    failed: event["patch"]["status"] != "completed",
+                })]
             }
             _ => vec![HarnessEvent::Other],
         },
@@ -609,8 +617,13 @@ pub(crate) mod tests {
         let results = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"[package]"},{"tool_use_id":"toolu_2","type":"tool_result","content":"ok"}]},"parent_tool_use_id":null,"session_id":"s"}"#;
         assert_eq!(
             read(results),
-            [HarnessEvent::ToolDone { id: Some("toolu_1".into()) }, HarnessEvent::ToolDone { id: Some("toolu_2".into()) }]
+            [
+                HarnessEvent::ToolDone { id: Some("toolu_1".into()), is_error: false },
+                HarnessEvent::ToolDone { id: Some("toolu_2".into()), is_error: false }
+            ]
         );
+        let failed = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_3","type":"tool_result","content":"refused","is_error":true}]},"parent_tool_use_id":null,"session_id":"s"}"#;
+        assert_eq!(read(failed), [HarnessEvent::ToolDone { id: Some("toolu_3".into()), is_error: true }]);
         // A subagent's tool uses are steps, not the session's own; its results are not counted, nor is its context the
         // session's, but what its requests take is spent all the same.
         let theirs = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_9","name":"Grep","input":{"pattern":"TURN"}}],"usage":{"input_tokens":5}},"parent_tool_use_id":"toolu_a1"}"#;
@@ -662,10 +675,27 @@ pub(crate) mod tests {
         let ended = r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_a1","status":"completed","summary":"Done"}"#;
         assert_eq!(
             read(ended),
-            [HarnessEvent::Subagent(SubagentEvent::Ended { id: Some("toolu_a1".into()), task: Some("a1".into()) })]
+            [HarnessEvent::Subagent(SubagentEvent::Ended {
+                id: Some("toolu_a1".into()),
+                task: Some("a1".into()),
+                failed: false
+            })]
+        );
+        let stopped = r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_a1","status":"failed","summary":"Error"}"#;
+        assert_eq!(
+            read(stopped),
+            [HarnessEvent::Subagent(SubagentEvent::Ended { id: Some("toolu_a1".into()), task: Some("a1".into()), failed: true })]
         );
         let over = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"failed"}}"#;
-        assert_eq!(read(over), [HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: Some("a1".into()) })]);
+        assert_eq!(
+            read(over),
+            [HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: Some("a1".into()), failed: true })]
+        );
+        let done = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"completed"}}"#;
+        assert_eq!(
+            read(done),
+            [HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: Some("a1".into()), failed: false })]
+        );
         let still = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"running"}}"#;
         assert_eq!(read(still), [HarnessEvent::Other]);
         let asked = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"List the files","prompt":"ls /","run_in_background":true}}]},"parent_tool_use_id":null}"#;

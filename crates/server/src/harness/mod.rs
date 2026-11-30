@@ -143,8 +143,9 @@ pub enum HarnessEvent {
     Taken,
     /// A tool use: its own (`own`), or a subagent's; with the use's id, when the harness gives one.
     Tool { id: Option<String>, kind: ToolKind, own: bool },
-    /// One of its own tool uses ended: its result came back.
-    ToolDone { id: Option<String> },
+    /// One of its own tool uses ended: its result came back, an error's (`is_error`: the tool failed, or was refused)
+    /// or not.
+    ToolDone { id: Option<String>, is_error: bool },
     /// Something of its subagents' (their tasks), beside the subagent tool's uses and results.
     Subagent(SubagentEvent),
     /// Its background tasks changed: whether any still runs.
@@ -206,8 +207,9 @@ pub enum SubagentEvent {
     /// A subagent started: the id of the tool use that asked for it, its task's id, and whether it runs in the
     /// background (its tool answers at once, and it goes on until its task ends).
     Started { id: String, task: Option<String>, background: bool },
-    /// A task ended (a subagent's, or another): by its tool use's id, or its own.
-    Ended { id: Option<String>, task: Option<String> },
+    /// A task ended (a subagent's, or another): by its tool use's id, or its own; `failed` when it did not run to its
+    /// end (it failed, or was stopped).
+    Ended { id: Option<String>, task: Option<String>, failed: bool },
 }
 
 /// What a tool use is, whatever harness names it: a step reads the same whatever the harness (see `jobs::step`).
@@ -309,7 +311,7 @@ impl OwnTools {
             HarnessEvent::Compacted { .. } | HarnessEvent::CompactingEnded { .. } => {
                 self.0.retain(|(id, _)| id.as_deref() != Some(COMPACTION));
             }
-            HarnessEvent::ToolDone { id } => {
+            HarnessEvent::ToolDone { id, .. } => {
                 let ended = match id {
                     Some(id) => self
                         .0
@@ -430,7 +432,7 @@ mod tests {
     #[test]
     fn the_latest_own_tool_use_under_way() {
         let tool = |id: &str, kind: ToolKind, own| HarnessEvent::Tool { id: Some(id.into()), kind, own };
-        let done = |id: &str| HarnessEvent::ToolDone { id: Some(id.into()) };
+        let done = |id: &str| HarnessEvent::ToolDone { id: Some(id.into()), is_error: false };
         let mut under_way = OwnTools::default();
         assert_eq!(under_way.latest(), None);
         // Two side by side: the latest shows, then the other once it ended.
@@ -448,13 +450,13 @@ mod tests {
         // Without ids, the first begun ends first.
         under_way.took(&HarnessEvent::Tool { id: None, kind: ToolKind::Plan { doing: None }, own: true });
         under_way.took(&HarnessEvent::Tool { id: None, kind: ToolKind::Watch, own: true });
-        under_way.took(&HarnessEvent::ToolDone { id: None });
+        under_way.took(&HarnessEvent::ToolDone { id: None, is_error: false });
         assert_eq!((under_way.count(), under_way.latest()), (1, Some(ToolUse::Executing)));
         under_way.clear();
         assert_eq!(under_way.count(), 0);
         // Compacting its context shows as such until it is done, whatever began or ended meanwhile.
         under_way.took(&HarnessEvent::Compacting);
-        under_way.took(&HarnessEvent::ToolDone { id: None });
+        under_way.took(&HarnessEvent::ToolDone { id: None, is_error: false });
         assert_eq!(under_way.latest(), Some(ToolUse::Compacting));
         under_way.took(&HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: 900_000 });
         assert_eq!(under_way.latest(), None);
