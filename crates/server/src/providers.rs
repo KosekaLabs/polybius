@@ -4,9 +4,7 @@
 //! the installation keeps them all (`providers` in `accounts.db`, each with its workspace), as their keys' seal is. Each
 //! has a kind, a name, an address (the kind's own unless another is given, always with its API's version:
 //! `https://api.openai.com/v1`) and an API key, sealed at rest (see `secrets`, for the purpose `provider:<id>`) and never
-//! sent back: a browser sees only its last four characters (`key_hint`). The workspace's providers of before, and those
-//! an admin shared, made when providers were set up apart, are still read for the suggestions of the message box
-//! (`for_suggestions`), and only for them: an agent's own provider is never offered there, nor anyone else's to use.
+//! sent back: a browser sees only its last four characters (`key_hint`).
 //!
 //! No key enters an agent's container: its harness reaches the provider through Polybius's gateway (see `gateway`),
 //! which adds the key, and counts what each agent used (`provider_usage` in `accounts.db`, by day). The models a
@@ -15,16 +13,11 @@
 
 use std::time::Duration;
 
-use axum::{
-    Json,
-    extract::{Path, State},
-};
-use polybius_protocol::{Choice, Id, ProviderModels, User, access::Act};
+use polybius_protocol::{Id, User};
 use serde_json::Value;
 
 use crate::{
     AppState,
-    auth::CurrentUser,
     db::{Db, now},
     error::{ApiError, ApiResult},
 };
@@ -159,30 +152,6 @@ pub async fn named(state: &AppState, id: Option<&str>) -> Option<Stored> {
     get(state, id).await.ok().flatten()
 }
 
-/// The providers the suggestions of the message box may be written with: the workspace's of before and those shared,
-/// never an agent's own (the one its harness's setting names: its key is for its work alone).
-pub async fn for_suggestions(state: &AppState) -> Vec<Stored> {
-    let agents = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let mut owned = Vec::new();
-    for agent in agents.iter().filter(|u| u.is_agent) {
-        let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
-        owned.extend(choice.provider.as_deref().and_then(|p| p.trim().parse::<Id>().ok()));
-    }
-    all(state).await.unwrap_or_default().into_iter().filter(|p| !owned.contains(&p.id)).collect()
-}
-
-/// The provider a setting of the suggestions names (its id, as text), if they may be written with it (see
-/// `for_suggestions`).
-pub async fn for_suggestions_named(state: &AppState, id: Option<&str>) -> Option<Stored> {
-    let id = id?.trim().parse::<Id>().ok()?;
-    for_suggestions(state).await.into_iter().find(|p| p.id == id)
-}
-
-/// The providers the suggestions may be written with, as choices.
-pub async fn choices(state: &AppState) -> Vec<Choice> {
-    for_suggestions(state).await.into_iter().map(|p| Choice { id: p.id.to_string(), label: p.name }).collect()
-}
-
 /// A provider's address, tidied: `http` or `https`, no spaces, without its last slash.
 fn address(url: &str) -> ApiResult<String> {
     let url = url.trim().trim_end_matches('/');
@@ -226,29 +195,6 @@ async fn set_key(state: &AppState, id: Id, key: Option<&str>) -> ApiResult<()> {
     Ok(())
 }
 
-/// `GET /api/providers/{id}/models` (heads, for the suggestions): the models a provider they may be written with
-/// lists, asked of its API with its key.
-pub async fn models(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<ProviderModels>> {
-    crate::access::require_of(&state.db, &me, Act::SetSuggestions).await?;
-    let provider = for_suggestions(&state)
-        .await
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| ApiError::NotFound("There is no such provider.".into()))?;
-    let key = provider.key(&state.layout).map_err(|e| {
-        tracing::error!("Provider {id}'s key could not be opened: {e}");
-        ApiError::Internal
-    })?;
-    Ok(Json(match listed(provider.kind().style, &provider.url, key.as_deref()).await {
-        Ok(models) => ProviderModels { models, problem: None },
-        Err(problem) => ProviderModels { models: Vec::new(), problem: Some(problem) },
-    }))
-}
-
 /// The headers that carry a provider's key, in its API's way.
 pub fn authorization(style: Style, key: &str) -> [(&'static str, String); 1] {
     match style {
@@ -259,12 +205,6 @@ pub fn authorization(style: Style, key: &str) -> [(&'static str, String); 1] {
 
 /// The version of Anthropic's API its requests name, unless the harness names one.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
-
-/// The models a provider's API lists (`GET <url>/models`: `{"data": [{"id": …}]}` for both APIs), sorted.
-pub async fn listed(style: Style, url: &str, key: Option<&str>) -> Result<Vec<Choice>, String> {
-    let models = catalog("", style, url, key).await?;
-    Ok(models.into_iter().map(|m| Choice { id: m.id, label: m.label }).collect())
-}
 
 /// A model a provider lists, with what it says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,6 +386,28 @@ pub async fn remove_own(state: &AppState, own: &Stored) {
     }
 }
 
+/// Removes the providers no agent works with, as the server starts: those of before, set up apart (a workspace's, and
+/// those every workspace shared) for the model's suggestions and OpenCode, which are gone, and any an agent no longer
+/// names. An agent's own provider is the one its setting names (see `own`); their keys go with them.
+pub async fn forget_unused(install: &crate::workspaces::Installation) -> ApiResult<u64> {
+    let mut forgotten = 0;
+    for state in install.all() {
+        let mut named = Vec::new();
+        for agent in crate::auth::all_users(&state.db).await?.into_iter().filter(|u| u.is_agent) {
+            let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
+            named.extend(choice.provider.as_deref().and_then(|p| p.trim().parse::<Id>().ok()));
+        }
+        let unused: Vec<Id> = all(&state).await?.into_iter().filter(|p| !p.shared && !named.contains(&p.id)).map(|p| p.id).collect();
+        let conn = state.accounts.conn().await;
+        for id in unused {
+            forgotten += conn.execute("DELETE FROM providers WHERE id = ?1 AND workspace_id = ?2", (id, state.workspace.id)).await?;
+        }
+    }
+    let conn = install.accounts.conn().await;
+    forgotten += conn.execute("DELETE FROM providers WHERE workspace_id IS NULL", ()).await?;
+    Ok(forgotten)
+}
+
 /// An error of reqwest's, without its URL (which says nothing a person needs here).
 fn short_error(e: reqwest::Error) -> String {
     if e.is_timeout() {
@@ -479,7 +441,7 @@ pub async fn record(accounts: &Db, agent: Id, provider: Id, input: u64, output: 
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use axum::{Router, routing};
+    use axum::{Json, Router, routing};
 
     use super::*;
 
@@ -501,49 +463,66 @@ pub(crate) mod tests {
         format!("http://{at}/v1")
     }
 
-    /// Adds a provider of the workspace's of before (as they were set up apart), of the kind `kind` at `url`, with its
-    /// key: its id.
-    pub(crate) async fn add(state: &AppState, kind: &str, url: &str, key: Option<&str>) -> Id {
-        let id: Id = {
-            let conn = state.accounts.conn().await;
-            let mut rows = conn
-                .query(
-                    "INSERT INTO providers (workspace_id, name, kind, url, created_by, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5) RETURNING id",
-                    (state.workspace.id, format!("My {kind}"), kind, url, now()),
-                )
-                .await
-                .unwrap();
-            rows.next().await.unwrap().unwrap().get(0).unwrap()
-        };
-        set_key(state, id, key).await.unwrap();
-        id
-    }
-
     #[tokio::test]
-    async fn keys_are_sealed_and_an_agents_own_provider_is_never_offered_to_the_suggestions() {
+    async fn an_agents_own_key_is_sealed_and_its_models_listed_with_it() {
         let (state, data, users) = crate::agent_tools::tests::workspace("providers").await;
-        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let (ada, claude) = (&users[0], &users[3]);
         let upstream = fake_models().await;
-        let id = add(&state, "openai-compatible", &upstream, Some("good-key-0000a1b2")).await;
+        let id = set_own(&state, ada, claude, None, Some("openai-compatible"), Some(&upstream), Some("good-key-0000a1b2"))
+            .await
+            .unwrap();
         // The key is never in the database as it is.
         let stored = get(&state, id).await.unwrap().unwrap();
         assert!(!stored.sealed.as_deref().unwrap().contains("good-key"));
         assert_eq!(stored.hint.as_deref(), Some("…a1b2"));
         assert_eq!(stored.key(&state.layout).unwrap().as_deref(), Some("good-key-0000a1b2"));
-        // Its models, from its API, with its key, for a head who sets the suggestions; not for a member.
-        let Json(listed) = models(State(state.clone()), CurrentUser(ada.clone()), Path(id)).await.unwrap();
-        assert_eq!(listed.problem, None);
-        assert_eq!(listed.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-x", "qwen3:8b"]);
-        assert!(matches!(models(State(state.clone()), CurrentUser(bo.clone()), Path(id)).await, Err(ApiError::Forbidden(_))));
-        // An agent's own provider: never among the suggestions' choices, nor its models listed for them.
-        crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("polybius".into())).await.unwrap();
+        assert!(!stored.shared);
+        // Its models, from its API, with its key (each once, sorted).
+        let key = stored.key(&state.layout).unwrap();
+        let models = catalog(&stored.kind, stored.kind().style, &stored.url, key.as_deref()).await.unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-x", "qwen3:8b"]);
+        // (Without its key, the provider's refusal is said.)
+        assert!(catalog(&stored.kind, stored.kind().style, &stored.url, None).await.is_err());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_providers_no_agent_works_with_are_forgotten_as_the_server_starts() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("providers-forgotten").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let made = |workspace: Option<Id>, name: &'static str| {
+            let state = state.clone();
+            async move {
+                let conn = state.accounts.conn().await;
+                let mut rows = conn
+                    .query(
+                        "INSERT INTO providers (workspace_id, name, kind, url, created_by, created_at, updated_at)
+                         VALUES (?1, ?2, 'ollama', 'http://127.0.0.1:11434/v1', 1, 0, 0) RETURNING id",
+                        (workspace, name),
+                    )
+                    .await
+                    .unwrap();
+                rows.next().await.unwrap().unwrap().get::<Id>(0).unwrap()
+            }
+        };
+        // (One of before, for the workspace; one every workspace shared; Claude's own, which its setting names.)
+        let before = made(Some(state.workspace.id), "Before").await;
+        let shared = made(None, "Shared").await;
         let own = set_own(&state, ada, claude, None, Some("openai"), None, Some("sk-agent-0000wxyz")).await.unwrap();
-        crate::harness::setting::change(&state.db, "claude", |c| c.provider = Some(own.to_string())).await.unwrap();
-        let offered: Vec<String> = choices(&state).await.into_iter().map(|c| c.id).collect();
-        assert_eq!(offered, [id.to_string()]);
-        assert!(for_suggestions_named(&state, Some(&own.to_string())).await.is_none());
-        assert!(matches!(models(State(state.clone()), CurrentUser(ada.clone()), Path(own)).await, Err(ApiError::NotFound(_))));
+        crate::harness::setting::change(&state.db, "claude", |c| {
+            c.harness = Some("polybius".into());
+            c.provider = Some(own.to_string());
+        })
+        .await
+        .unwrap();
+        let forgotten = forget_unused(&state.install).await.unwrap();
+        assert_eq!(forgotten, 2);
+        let left: Vec<Id> = all(&state).await.unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(left, [own]);
+        assert!(get(&state, before).await.unwrap().is_none() && get(&state, shared).await.unwrap().is_none());
+        // (Again: nothing more.)
+        assert_eq!(forget_unused(&state.install).await.unwrap(), 0);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

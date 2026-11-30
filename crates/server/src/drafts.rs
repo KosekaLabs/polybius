@@ -188,6 +188,15 @@ impl Drafts {
         self.kept.get(&key).map(|kept| kept.body.clone())
     }
 
+    /// The words of the newest drafts `writer` has, `at_most` of them, with where each is (those with words only),
+    /// the latest changed first.
+    pub fn written_by(&self, writer: Id, at_most: usize) -> Vec<(Key, String)> {
+        let mut found: Vec<(&Key, &Kept)> =
+            self.kept.iter().filter(|(key, kept)| key.0 == writer && !words(&kept.body).trim().is_empty()).collect();
+        found.sort_by_key(|(key, kept)| (std::cmp::Reverse(kept.updated_at), **key));
+        found.into_iter().take(at_most).map(|(key, kept)| (*key, kept.body.clone())).collect()
+    }
+
     /// Who sees a draft of `writer`'s among `others`, the place's other members: all of them for an agent's draft, only
     /// the agents for a person's.
     fn seers(&self, writer: Id, others: &[Id]) -> Arc<[Id]> {

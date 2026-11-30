@@ -369,7 +369,6 @@ fn api() -> Router<AppState> {
         .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/previews", get(previews::view))
         .route("/previews/{name}", post(previews::build_now).delete(previews::remove))
-        .route("/providers/{id}/models", get(providers::models))
         .route("/suggestions", get(suggest::view).put(suggest::edit))
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
@@ -607,6 +606,12 @@ pub async fn serve(layout: Layout) -> Result<()> {
     }
     // (The agents' conduct, once kept apart, is at the head of each workspace's instructions.)
     conduct::into_instructions(&install).await.context("Could not move the agents' conduct into the workspaces' instructions.")?;
+    // (The model providers of before, set up apart for the suggestions and OpenCode, go: each agent has its own.)
+    match providers::forget_unused(&install).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("{n} model providers no agent works with were removed"),
+        Err(e) => tracing::warn!("The model providers no agent works with could not be removed: {e:?}"),
+    }
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;

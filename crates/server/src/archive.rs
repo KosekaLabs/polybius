@@ -258,6 +258,8 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         drop(conn);
         forget_in_access(&state.db, id).await;
         crate::agent_access::forget_channel(state, id).await;
+        // (Its messages are no one's words any more, for the suggestions.)
+        state.live.words(|w| w.forget_place(id));
         // Its repository, with the drafts and icons kept beside it in its folder; its picture.
         let repository = state.git.path_of(id);
         if repository.exists()

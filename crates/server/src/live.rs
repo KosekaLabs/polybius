@@ -42,6 +42,7 @@ use crate::{
     drafts::Drafts,
     presence::{Audience, Changes, OpenOn, Status, Tracker},
     screentime::Screens,
+    suggest::Words,
 };
 
 /// What goes out: an event, the same for all who receive it, or a party's status, which each sees in their own terms.
@@ -112,10 +113,16 @@ pub struct Live {
     tx: broadcast::Sender<Envelope>,
     tracker: Arc<Mutex<Tracker>>,
     drafts: Arc<Mutex<Drafts>>,
+    /// This workspace's number among those the server runs: its people's words, counted for their suggestions, are
+    /// held under it, with every workspace's (see `suggest`), and kept current from what is sent here.
+    space: u64,
     screens: Arc<Mutex<Screens>>,
     calls: Arc<Mutex<Calls>>,
     next_connection: Arc<AtomicU64>,
 }
+
+/// The number the next workspace's `Live` takes (see `Live::space`).
+static SPACES: AtomicU64 = AtomicU64::new(1);
 
 /// How long a connection trusts what it read of a conversation's members, before it reads them again.
 const MEMBERS_KEPT: Duration = Duration::from_secs(30);
@@ -126,6 +133,7 @@ impl Live {
             tx: broadcast::channel(1024).0,
             tracker: Arc::default(),
             drafts: Arc::default(),
+            space: SPACES.fetch_add(1, Ordering::Relaxed),
             screens: Arc::default(),
             calls: Arc::default(),
             next_connection: Arc::default(),
@@ -147,6 +155,11 @@ impl Live {
     pub fn drafts<T>(&self, change: impl FnOnce(&mut Drafts) -> T) -> T {
         let mut drafts = self.drafts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         change(&mut drafts)
+    }
+
+    /// Reads or changes the people's words counted for their suggestions.
+    pub fn words<T>(&self, change: impl FnOnce(&mut Words<'_>) -> T) -> T {
+        crate::suggest::reach(self.space, change)
     }
 
     /// Reads or changes the pages open, for time connected.
@@ -185,8 +198,19 @@ impl Live {
         }
     }
 
-    /// Sends `event` to the people in `audience` (`None`: everyone).
+    /// Sends `event` to the people in `audience` (`None`: everyone). A message posted, edited or deleted is learned
+    /// for its author's suggestions first, and a party's handle followed there.
     pub fn send(&self, audience: Option<Vec<Id>>, event: Event) {
+        if matches!(
+            event,
+            Event::MessagePosted { .. }
+                | Event::MessageEdited(_)
+                | Event::MessageDeleted { .. }
+                | Event::UserJoined(_)
+                | Event::UserUpdated(_)
+        ) {
+            self.words(|words| words.heard(&event));
+        }
         // No client listening is not an error.
         let _ = self.tx.send(Envelope {
             audience: audience.map(Into::into),
