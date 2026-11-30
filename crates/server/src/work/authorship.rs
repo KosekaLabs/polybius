@@ -13,7 +13,7 @@
 //! (`claude/authorship-…`), kept in the list of the agent's unmerged branches, said where the work was asked and in the
 //! channel, but not told as pushed (a commit's notice would show it as from whom it names). Polybius puts them to the
 //! heads on a card of its own (see `approvals::hold_commits`), which names the commits (short hash, subject, author) and
-//! who asked. Only a head decides, whatever the agent's permission mode, and the card waits until one does.
+//! who asked. Only a head decides, and the card waits until one does.
 //! Approved, they come in as they would have (onto the main branch, merged with it if it moved, or a branch of their own
 //! if they clash or were unfinished); denied, they stay on their branch, flagged, and the agent is told to leave them.
 //! Commits held again while a card holds them already, or after a head denied them (the agent built on them, or

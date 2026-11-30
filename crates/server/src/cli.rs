@@ -119,13 +119,6 @@ Commands:
                                Removes an agent made so (its messages stay; its memory is kept unless erased).
   agent model ID|default       Sets the agent's model (claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5…).
   agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
-  agent permissions MODE|default
-                               Sets what it may do on its own as it works: plan (read and propose), accept-edits
-                               (change files, run nothing), auto (Claude Code refuses what is risky) or bypass
-                               (anything, within its container: the default). Outside bypass, what it would ask
-                               about is asked in the conversation.
-  agent approvals WHO|default  Sets who approves what it asks in the conversation: members (the conversation's
-                               members, or a head: the default) or heads (the heads only).
   agent sign-in                Signs the agent in to its own Claude account (once, in a terminal), so it can work
                                in the workspace's repositories, contained on the server (--agent HANDLE: that agent;
                                the settings do it too, Agents).
@@ -1088,21 +1081,9 @@ async fn agent_command(state: &AppState, words: &[String]) -> std::result::Resul
                         Some(id) => list.iter().find(|c| c.id == *id).map_or_else(|| id.clone(), |c| c.label.clone()),
                         None => "the default".to_owned(),
                     };
-                    let mode = setup
-                        .permission_modes
-                        .iter()
-                        .find(|c| c.id == setup.permissions)
-                        .map_or_else(|| setup.permissions.clone(), |c| c.label.clone());
                     let can = match &setup.problem {
-                        None => format!("It works in the workspace when asked, contained on the server, in {mode} mode."),
-                        Some(reason) => format!("It only talks: {reason}. Working, it will be in {mode} mode."),
-                    };
-                    // (Outside bypass, what it would ask about is asked in the conversation.)
-                    let can = if setup.permissions == "bypass" || setup.approval_choices.is_empty() {
-                        can
-                    } else {
-                        let who = crate::approvals::deciders_in_words(&setup.approvals);
-                        format!("{can} What it asks is approved in the conversation by {who}.")
+                        None => "It works in the workspace when asked, contained on the server, unrestricted there.".to_owned(),
+                        Some(reason) => format!("It only talks: {reason}."),
                     };
                     Ok(format!(
                         "{} (@{}), through {}: {}, effort {}. Its folder: {}\n{can}",
@@ -1116,7 +1097,7 @@ async fn agent_command(state: &AppState, words: &[String]) -> std::result::Resul
                 }
                 ["model", model] => {
                     let model = if *model == "default" { "" } else { model };
-                    crate::agents::choose(state, &agent, Some(model), None, None).await.map_err(said)?;
+                    crate::agents::choose(state, &agent, Some(model), None).await.map_err(said)?;
                     Ok(if model.is_empty() {
                         format!("{} uses its default model.", agent.display_name)
                     } else {
@@ -1125,26 +1106,12 @@ async fn agent_command(state: &AppState, words: &[String]) -> std::result::Resul
                 }
                 ["effort", effort] => {
                     let effort = if *effort == "default" { "" } else { effort };
-                    crate::agents::choose(state, &agent, None, Some(effort), None).await.map_err(said)?;
+                    crate::agents::choose(state, &agent, None, Some(effort)).await.map_err(said)?;
                     Ok(if effort.is_empty() {
                         "The agent thinks as hard as its model does by default.".into()
                     } else {
                         format!("The agent's effort is {effort}.")
                     })
-                }
-                ["permissions", mode] => {
-                    let mode = if *mode == "default" { "" } else { mode };
-                    crate::agents::choose(state, &agent, None, None, Some(mode)).await.map_err(said)?;
-                    let chosen = crate::agents::permissions_of(&state.db, agent.id).await;
-                    let label = crate::agents::PERMISSIONS.iter().find(|(id, _)| *id == chosen).map_or(chosen, |(_, l)| l);
-                    Ok(format!("The agent works in {label} mode{}.", if mode.is_empty() { ", the default" } else { "" }))
-                }
-                ["approvals", who] => {
-                    let who = if *who == "default" { "" } else { who };
-                    crate::approvals::choose(state, who).await.map_err(said)?;
-                    let chosen = crate::approvals::approvals_in(&state.db).await;
-                    let default = if who.is_empty() { " (the default)" } else { "" };
-                    Ok(format!("What the agent asks is approved by {}{default}.", crate::approvals::deciders_in_words(chosen)))
                 }
                 _ => Err(format!("Unknown command: agent {}. See `polybius help`.", rest.join(" "))),
             }

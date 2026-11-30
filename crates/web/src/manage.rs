@@ -782,8 +782,8 @@ pub fn agents_server_card(store: Store) -> View {
                 read.read_switch(),
             ))
             (right(
-                tr("Read terminals without asking"),
-                tr("Its terminal tool then reads an admin's terminal at once, with no card, secret-looking values hidden. For an admin's requests."),
+                tr("Read terminals"),
+                tr("Its terminal tool reads the server's terminals, a snapshot at a time, secret-looking values hidden, with no card. Off, it cannot read them."),
                 read.terminals_switch(),
             ))
             (if read.anyone_matters() {

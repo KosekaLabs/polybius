@@ -1,8 +1,10 @@
 //! The workspace's instructions for agents (`AGENTS.md` at its root), which the agent reads but only proposes to
 //! change. They are read only in its container; to change them, it writes the whole new version in its own folder
 //! (`proposals/AGENTS.md`). When its work ends, Polybius takes that proposal (moved aside, so it is never proposed
-//! twice) and, if it differs from the file, posts a card with the diff in the conversation, for a head to
-//! decide, whatever the approvals setting or the permission mode. The proposal is kept in the database as the card
+//! twice) and, if it differs from the file, posts a card with the diff in each head's direct conversation with the
+//! agent, for every head to decide (see `approvals`). A channel's own `AGENTS.md` (at its repository's root) is
+//! proposed the same way (`proposals/<repository>/AGENTS.md`), on a card in that channel for its leads and the heads;
+//! approved, it is committed on the channel's main branch. The proposal is kept in the database as the card
 //! shows it, with the file as it was then, so what is written is exactly what the head approved. Approved, the new
 //! version is written over the old in place (see `write`), so the agent's sessions under way read it at once where
 //! their containers show the file, and each is told to read it again (see `changed`); the version before is kept in
@@ -115,18 +117,27 @@ pub enum Applied {
 /// it is, if the file is still `base`; else merged with the changes made since (see `merge`), unless the two clash.
 pub fn apply(layout: &Layout, base: Option<&str>, content: &str, at: i64) -> Result<Applied, Unwritten> {
     let now = current(layout).map_err(|e| Unwritten::Failed(format!("could not read it: {e}")))?;
-    if now.as_deref() == base {
-        write(layout, base, content, at)?;
-        return Ok(if base.is_none() { Applied::Made } else { Applied::Written });
+    let (applied, text) = resolve(now.as_deref(), base, content)?;
+    if let Some(text) = text {
+        write(layout, now.as_deref(), &text, at)?;
+    }
+    Ok(applied)
+}
+
+/// What an approved proposal (`content`, made on `base`) makes of an `AGENTS.md` that is `now` (none: there is none):
+/// how it is written, and the text to write (none: nothing to write, the same change was made meanwhile). As it is, if
+/// the file is still `base`; else merged with the changes made since (see `merge`), unless the two clash or the file
+/// is gone.
+pub fn resolve(now: Option<&str>, base: Option<&str>, content: &str) -> Result<(Applied, Option<String>), Unwritten> {
+    if now == base {
+        let applied = if base.is_none() { Applied::Made } else { Applied::Written };
+        return Ok((applied, Some(content.to_owned())));
     }
     // (Gone since: nothing to merge into.)
     let Some(now) = now else { return Err(Unwritten::Changed) };
-    let merged = merge(base.unwrap_or_default(), &now, content).ok_or(Unwritten::Changed)?;
+    let merged = merge(base.unwrap_or_default(), now, content).ok_or(Unwritten::Changed)?;
     // (The same change was made meanwhile: nothing to write.)
-    if merged != now {
-        write(layout, Some(&now), &merged, at)?;
-    }
-    Ok(Applied::Merged)
+    Ok((Applied::Merged, (merged != now).then_some(merged)))
 }
 
 /// A three-way merge, line by line: the changes from `base` to `ours` and those from `base` to `theirs`, together, as
@@ -423,56 +434,129 @@ pub fn diff(old: &str, new: &str) -> Diff {
     Diff { text, added: count(Line::New), removed: count(Line::Gone) }
 }
 
-/// When a piece of work ends: the agent's proposal, if it left one that differs from the file, goes to the heads as a
-/// card where the work was asked (`channel`, in the thread `thread_root`, by `asker`).
+/// When a piece of work ends: the agent's proposals, each if it differs from the file, go on their cards (see
+/// `approvals`): one for the workspace's `AGENTS.md` to every head, each in their direct conversation with the agent;
+/// one for a channel's (`proposals/<repository>/AGENTS.md`) to that channel's leads and the heads, in the channel. The
+/// work was asked in `channel` (in the thread `thread_root`, by `asker`): a proposal that cannot be put is said there.
 pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>, asker: &User, agent: &User) {
-    let taken = match crate::work::take_proposal(state, MAX_PROPOSAL).await {
-        Ok(Some(taken)) => taken,
-        Ok(None) => return,
+    let place = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: agent.clone() };
+    if let Some(content) = taken(state, &place, crate::work::take_proposal(state, MAX_PROPOSAL).await, INSTRUCTIONS).await {
+        let base = match current(&state.layout) {
+            Ok(base) => base,
+            Err(e) => {
+                tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
+                return;
+            }
+        };
+        if base.as_deref() != Some(content.as_str()) {
+            let diff = diff(base.as_deref().unwrap_or_default(), &content);
+            match crate::approvals::propose(state, &place, &diff, base.as_deref(), &content).await {
+                Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
+                Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
+            }
+        }
+    }
+    for name in crate::work::channel_proposals(&state.layout) {
+        let file = format!("{name}/{INSTRUCTIONS}");
+        let Some(content) = taken(state, &place, crate::work::take_channel_proposal(state, &name, MAX_PROPOSAL).await, &file).await
+        else {
+            continue;
+        };
+        let Some(target) = channel_of_repository(state, &name).await else {
+            let body = polybius_protocol::words::words(
+                "{agent} proposed a new {file}, but no channel's repository is called {name}, so it was not put to anyone.",
+            )
+            .with("agent", &agent.display_name)
+            .with("file", INSTRUCTIONS)
+            .with("name", &name);
+            crate::ended::notice(state, channel, agent, thread_root, &body.into()).await;
+            continue;
+        };
+        let base = match crate::folders::committed_text(state, target.id, INSTRUCTIONS).await {
+            Ok(base) => base,
+            Err(e) => {
+                tracing::error!("#{}'s {INSTRUCTIONS} could not be read: {e}", target.name);
+                continue;
+            }
+        };
+        if base.as_deref() == Some(content.as_str()) {
+            continue;
+        }
+        let diff = diff(base.as_deref().unwrap_or_default(), &content);
+        match crate::approvals::propose_for_channel(state, &place, &target, &diff, base.as_deref(), &content).await {
+            Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} for #{} (request {id})", target.name),
+            Err(e) => tracing::error!("The agent's proposal for #{}'s {INSTRUCTIONS} could not be posted: {e}", target.name),
+        }
+    }
+}
+
+/// A proposal taken (`taken`, from the agent's file `file`), as text: none if there was none, or it could not be read
+/// (then logged), or it is no proposal (too large, empty, not text: then said where the work was asked, `place`).
+async fn taken(
+    state: &AppState,
+    place: &crate::approvals::Place,
+    taken: Result<Option<Vec<u8>>, String>,
+    file: &str,
+) -> Option<String> {
+    use polybius_protocol::words::words;
+    let taken = match taken {
+        Ok(taken) => taken?,
         Err(problem) => {
-            tracing::warn!("The agent's proposal for {INSTRUCTIONS} could not be taken: {problem}");
-            return;
+            tracing::warn!("The agent's proposal {file} could not be taken: {problem}");
+            return None;
         }
     };
-    use polybius_protocol::words::words;
     let content = match String::from_utf8(taken) {
         Ok(text) if text.len() > MAX_PROPOSAL => Err(words("it is larger than 64 KB")),
         Ok(text) if text.trim().is_empty() => Err(words("it is empty")),
         Ok(text) => Ok(text),
         Err(_) => Err(words("it is not text (UTF-8)")),
     };
-    let content = match content {
-        Ok(content) => content,
+    match content {
+        Ok(content) => Some(content),
         Err(why) => {
-            let body = words("{agent} proposed a new {file}, but {why}, so it was not put to the heads.")
-                .with("agent", &agent.display_name)
+            let body = words("{agent} proposed a new {file}, but {why}, so it was not put to anyone.")
+                .with("agent", &place.agent.display_name)
                 .with("file", INSTRUCTIONS)
                 .with("why", why);
-            crate::ended::notice(state, channel, agent, thread_root, &body.into()).await;
-            return;
+            crate::ended::notice(state, &place.channel, &place.agent, place.thread_root, &body.into()).await;
+            None
         }
-    };
-    let base = match current(&state.layout) {
-        Ok(base) => base,
-        Err(e) => {
-            tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
-            return;
-        }
-    };
-    if base.as_deref() == Some(content.as_str()) {
-        return;
     }
-    let diff = diff(base.as_deref().unwrap_or_default(), &content);
-    let place = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: agent.clone() };
-    match crate::approvals::propose(state, &place, &diff, base.as_deref(), &content).await {
-        Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
-        Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
-    }
+}
+
+/// The channel whose repository is called `name`, if it is a channel (not a direct conversation) still there.
+async fn channel_of_repository(state: &AppState, name: &str) -> Option<Channel> {
+    let id: Id = {
+        let conn = state.db.conn().await;
+        let mut rows = conn.query("SELECT channel_id FROM repositories WHERE name = ?1", [name]).await.ok()?;
+        rows.next().await.ok()??.get(0).ok()?
+    };
+    let channel = crate::chat::channel_by_id(&state.db, id).await.ok()??;
+    (channel.kind == polybius_protocol::ChannelKind::Channel && channel.archived_at.is_none()).then_some(channel)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channels_proposal_is_found_by_its_repositorys_folder() {
+        let data = std::env::temp_dir().join(format!("polybius-channel-proposals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let layout = Layout::within(&data);
+        let proposals = layout.proposals();
+        for folder in ["engine", "web-app", "sent", "Odd_Name", "elsewhere"] {
+            std::fs::create_dir_all(proposals.join(folder)).unwrap();
+        }
+        std::fs::write(proposals.join("engine").join(INSTRUCTIONS), "Be kind.\n").unwrap();
+        std::fs::write(proposals.join(INSTRUCTIONS), "Be brief.\n").unwrap();
+        // (A link the agent made, to a folder of its own or anywhere, is never followed.)
+        std::os::unix::fs::symlink(proposals.join("elsewhere"), proposals.join("linked")).unwrap();
+        assert_eq!(crate::work::channel_proposals(&layout), ["elsewhere", "engine", "web-app"]);
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(crate::work::channel_proposals(&layout).is_empty());
+    }
 
     #[test]
     fn diffs_show_what_changes() {
