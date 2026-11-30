@@ -21,6 +21,23 @@ serde = { version = "1", features = ["derive"] }
 [profile.dev]
 opt-level = 0
 
+# The compressors run optimised even in a debug build: the server compresses the web client's files as it starts (a
+# debug client's WebAssembly is over 100 MB), which unoptimised takes most of a minute.
+[profile.dev.package.brotli]
+opt-level = 3
+[profile.dev.package.alloc-no-stdlib]
+opt-level = 3
+[profile.dev.package.alloc-stdlib]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.adler2]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 
