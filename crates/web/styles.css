@@ -569,6 +569,29 @@
 		}
 	}
 
+	/* The thread docked beside the conversation (1100 px and wider): as the docked sidebar (.sidebar-pane::before),
+	   once it is in place nothing passes behind it but the window's wash (the stage's blurs stop at its edge), so its
+	   glass paints the wash as its blur would show it, rather than working out a blur of it whenever something
+	   changes in front of it or inside it. While it moves, the blur stays: as it comes in, the conversation narrows
+	   beside it (0.42 s, .main-area) and its messages pass behind it, and the pane itself grows into place (a
+	   background fixed to the window is not, in an element that moves), so its glass holds the live blur that long
+	   (`glass-live`); as it goes (.leaving), the conversation widens behind it. The same conditions as the sidebar's
+	   otherwise: relative colours, and a background that stays fixed to the window (not iOS). */
+	@media (min-width: 1100px) {
+		@supports (color: rgb(from red r g b)) and (not (-webkit-touch-callout: none)) {
+			.thread-pane.layered:not(.leaving)::before {
+				background-color: var(--bg-seen);
+				background-image: var(--glass-sheen), linear-gradient(var(--glass), var(--glass)), var(--wash-seen);
+				background-attachment: scroll, scroll, fixed, fixed, fixed, fixed;
+				-webkit-backdrop-filter: none;
+				backdrop-filter: none;
+				animation:
+					appear var(--spawn) var(--ease) backwards,
+					glass-live 0.42s linear;
+			}
+		}
+	}
+
 	@media (min-width: 768px) {
 		/* Panes side by side (Files, a note, the code): the main area already starts one gap from the sidebar, so
 		 * their row adds none on that side, and every gap between large panes is the sidebar's own from the window. */
@@ -7877,6 +7900,18 @@
 	to {
 		opacity: 0;
 		transform: translateY(var(--menu-shift, -4px)) scale(0.97);
+	}
+}
+
+/* A pane's glass that paints the wash it would blur (.thread-pane::before), holding its live blur while it moves: the
+   glass's colour and sheen over the blur, as everywhere else, the whole time. */
+@keyframes glass-live {
+	from,
+	to {
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 	}
 }
 
