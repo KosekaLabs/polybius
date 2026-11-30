@@ -226,22 +226,10 @@ pub async fn target(state: &AppState, agent: Id, choice: &super::setting::Choice
     let facts = choice.facts.clone().unwrap_or_default();
     let target = Target { provider, key, model, facts };
     // The key goes only where its provider is: a model's own address on its provider's site, never another's.
-    if !same_origin(target.url(), &target.provider.url) {
+    if !crate::providers::same_origin(target.url(), &target.provider.url) {
         return Err(words("my model's address is not on my provider's site, so its key is not sent there (a head chooses the model again in my setup)").to_string());
     }
     Ok(target)
-}
-
-/// Whether two addresses are on the same site: the same scheme, host and port.
-fn same_origin(one: &str, other: &str) -> bool {
-    match (reqwest::Url::parse(one), reqwest::Url::parse(other)) {
-        (Ok(one), Ok(other)) => {
-            one.scheme() == other.scheme()
-                && one.host_str() == other.host_str()
-                && one.port_or_known_default() == other.port_or_known_default()
-        }
-        _ => false,
-    }
 }
 
 /// The agent's model as its setup says (`choice`), its facts read again first if an older reading of its provider's

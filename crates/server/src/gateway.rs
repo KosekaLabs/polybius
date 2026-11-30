@@ -136,10 +136,7 @@ pub async fn start() -> Result<SocketAddr, String> {
         .map_err(|e| format!("the gateway could not listen on 127.0.0.1:{port} ({e})"))?;
     let at = listener.local_addr().map_err(|e| e.to_string())?;
     let _ = ADDRESS.set(at);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("the gateway could not be set up ({e})"))?;
+    let client = client().map_err(|e| format!("the gateway could not be set up ({e})"))?;
     let app = Router::new().fallback(move |request: Request| forward(client.clone(), request));
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -148,6 +145,12 @@ pub async fn start() -> Result<SocketAddr, String> {
     });
     tracing::info!("The model gateway listens on http://{at}");
     Ok(at)
+}
+
+/// The gateway's client to the providers: it follows no redirect, so a key reaches only its provider's address (see
+/// `providers::client`); a redirect is passed back as it came.
+fn client() -> reqwest::Result<reqwest::Client> {
+    crate::providers::client().connect_timeout(Duration::from_secs(15)).build()
 }
 
 /// An error, as both APIs' clients read one.
@@ -402,6 +405,26 @@ pub(crate) mod tests {
             });
             at.recv().unwrap()
         })
+    }
+
+    #[tokio::test]
+    async fn the_key_never_follows_a_redirect() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("gateway-redirect").await;
+        let (url, reached) = crate::providers::tests::redirecting().await;
+        let key = Some("sk-ant-secret-0000a1b2".to_owned());
+        let pass = issue(&state.accounts, users[3].id, 3, Style::Anthropic, &url, key, vec!["claude-x".into()]).unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header("x-api-key", pass.token())
+            .body(Body::from(r#"{"model":"claude-x","max_tokens":1,"messages":[]}"#))
+            .unwrap();
+        let answer = forward(client().unwrap(), request).await;
+        assert_eq!(answer.status(), StatusCode::TEMPORARY_REDIRECT, "passed back as it came");
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "the key went nowhere else");
+        drop(pass);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

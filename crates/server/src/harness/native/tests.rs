@@ -302,10 +302,10 @@ async fn a_turn_ends_at_its_most_tool_steps() {
 
 #[test]
 fn a_models_address_must_be_on_its_providers_site() {
-    assert!(super::same_origin("https://opencode.ai/inference/openai/v1", "https://opencode.ai/zen/v1"));
-    assert!(!super::same_origin("https://evil.example/v1", "https://opencode.ai/zen/v1"));
-    assert!(!super::same_origin("http://opencode.ai/v1", "https://opencode.ai/zen/v1"));
-    assert!(!super::same_origin("https://opencode.ai:8443/v1", "https://opencode.ai/zen/v1"));
+    assert!(crate::providers::same_origin("https://opencode.ai/inference/openai/v1", "https://opencode.ai/zen/v1"));
+    assert!(!crate::providers::same_origin("https://evil.example/v1", "https://opencode.ai/zen/v1"));
+    assert!(!crate::providers::same_origin("http://opencode.ai/v1", "https://opencode.ai/zen/v1"));
+    assert!(!crate::providers::same_origin("https://opencode.ai:8443/v1", "https://opencode.ai/zen/v1"));
 }
 
 /// A stand-in for the harness's process in its container: this test binary, run again with
