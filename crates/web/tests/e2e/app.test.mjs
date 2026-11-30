@@ -1602,6 +1602,11 @@ async function steps(page) {
 				const reads = await page.eval(`[...window.__reads].sort((a, b) => b[1] - a[1]).slice(0, 40)`)
 				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
+			// (The box, emptied and focused, asks after a pause for the words a message might start with, and shows them
+			// in its placeholder's place: a change of the box's own, which lays it out once, whatever the conversation
+			// does. Its answer came in the middle of the scroll. The scroll is measured once they show, or could have.)
+			const erased = await page.eval(`performance.now()`)
+			await page.until(`!!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
