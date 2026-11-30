@@ -1732,7 +1732,7 @@ fn forward(terminals: Arc<Terminals>, state: AppState) {
             }
             while changes.try_recv().is_ok() {}
             // (The admins of every workspace: the terminals are the server's.)
-            for workspace in state.install.all() {
+            for workspace in state.install().all() {
                 if let Ok(admins) = crate::access::admins(&workspace.db).await {
                     workspace.live.send(Some(admins.iter().map(|a| a.id).collect()), Event::TerminalsChanged);
                 }

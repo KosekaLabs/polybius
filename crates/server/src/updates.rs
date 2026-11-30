@@ -407,7 +407,7 @@ pub fn mark_for(user: &User) -> bool {
 /// Tells those who may update, in every workspace, that an update or a rollback started (`Event::UpdateUnderWay`): the
 /// Updates section open in their settings follows it, whoever started it (an agent included).
 pub async fn tell_under_way(state: &AppState) {
-    for workspace in state.install.all() {
+    for workspace in state.install().all() {
         match crate::auth::all_users(&workspace.db).await {
             Ok(users) => {
                 let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
@@ -432,7 +432,7 @@ pub async fn check(state: &AppState) {
     drop(turn);
     if before != now_something {
         // (Those who may update, in every workspace.)
-        for workspace in state.install.all() {
+        for workspace in state.install().all() {
             match crate::auth::all_users(&workspace.db).await {
                 Ok(users) => {
                     let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
