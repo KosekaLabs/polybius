@@ -282,6 +282,17 @@ for (const name of Object.getOwnPropertyNames(Page.prototype)) {
 // Once a step fails, the steps after it (which build on it) are not tried.
 let stopped = false
 
+// What the server has said so far (set once it runs). A panic of the server's, in a step, fails it: the browser may say
+// nothing of a request cut short by one (Chromium and Gecko keep quiet; WebKit says it "cannot load … due to access
+// control checks").
+let serverSaid = () => ""
+
+// The lines of what the server said that tell of a panic (each with its message, the line after it).
+function panicsIn(said) {
+	const lines = said.split("\n")
+	return lines.flatMap((line, i) => (/ panicked at /.test(line) ? [`${line.trim()} ${(lines[i + 1] || "").trim()}`] : []))
+}
+
 async function test(page, name, body) {
 	// (`POLYBIUS_E2E_ONLY`, a regular expression: only the steps whose name it matches, as the speed comparison with
 	// the live version runs them; the others are left out without a word.)
@@ -290,9 +301,12 @@ async function test(page, name, body) {
 		console.log(`skipped ${name}`)
 		return
 	}
+	const heard = serverSaid().length
 	try {
 		await body()
 		await sleep(300)
+		const panics = panicsIn(serverSaid().slice(heard))
+		if (panics.length) throw new Error(`the server panicked:\n${panics.join("\n")}`)
 		page.healthy()
 		assert.equal(await page.eval(`!!document.querySelector(".crash")`), false, "the crash notice shows")
 		checks++
@@ -305,6 +319,8 @@ async function test(page, name, body) {
 		failures++
 		console.error(`FAIL ${name}\n  ${(error.stack || error.message).split("\n").slice(0, 8).join("\n  ")}`)
 		if (page.console.length) console.error(`  console:\n    ${page.console.slice(-10).join("\n    ")}`)
+		const warned = serverSaid().slice(heard).split("\n").filter((l) => / (WARN|ERROR) | panicked at /.test(l))
+		if (warned.length) console.error(`  the server said:\n    ${warned.slice(-10).join("\n    ")}`)
 		stopped = true
 		// What the page showed: its words here, its picture beside the browser.
 		const words = await page.eval(`document.body.innerText`).catch(() => "")
@@ -593,6 +609,7 @@ async function main() {
 		"the server"
 	)
 	const invite = server.found[1]
+	serverSaid = server.output
 	await run(
 		await browserProgram(),
 		[
