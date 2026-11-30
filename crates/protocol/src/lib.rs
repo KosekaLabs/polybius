@@ -3142,13 +3142,11 @@ pub struct ProviderModels {
     pub problem: Option<String>,
 }
 
-/// A harness an agent can work through (see `AgentSetup`): what is stored, what people read, and whether it can be
-/// chosen yet (one that cannot is shown as coming).
+/// A harness an agent can work through (see `AgentSetup`): what is stored, and what people read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessChoice {
     pub id: String,
     pub label: String,
-    pub ready: bool,
 }
 
 /// What `GET /api/agents/{id}/setup` answers (heads only): the agent, what it answers through, the harness it works
