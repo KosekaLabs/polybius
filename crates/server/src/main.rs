@@ -615,12 +615,12 @@ pub async fn serve(layout: Layout) -> Result<()> {
     conduct::into_instructions(&install).await.context("Could not move the agents' conduct into the workspaces' instructions.")?;
     // (Each model provider is one agent's own: those of before are given to the agents that named them, once, and those
     // of agents removed go.)
-    match providers::settle(&install).await {
-        Ok(providers::Settled { given: 0, removed: 0 }) => {}
-        Ok(providers::Settled { given, removed }) => {
-            tracing::info!("{given} agents were given their own model provider, and {removed} providers were removed")
-        }
-        Err(e) => tracing::warn!("The model providers could not be settled (the next start tries again): {e:?}"),
+    let providers::Settled { given, removed, failed } = providers::settle(&install).await;
+    if given > 0 || removed > 0 {
+        tracing::info!("{given} agents were given their own model provider, and {removed} providers were removed");
+    }
+    if failed > 0 {
+        tracing::warn!("The model providers of {failed} workspaces could not all be settled (the next start tries again)");
     }
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
