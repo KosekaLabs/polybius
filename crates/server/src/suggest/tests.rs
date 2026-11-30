@@ -442,6 +442,23 @@ fn the_counts_slide_past_their_limit() {
 }
 
 /// How long learning a person who wrote much takes, and asking after it (`cargo test suggest -- --nocapture` shows it).
+/// The machine's pace now: how long a fixed piece of work of the suggestions' kind takes (counting words in a map, as
+/// learning does), taken as the slowest of a few tries, so a test build on a busy machine bounds its timings by it.
+fn pace(vocabulary: &[String]) -> std::time::Duration {
+    (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            let mut counted: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+            for i in 0..50_000usize {
+                *counted.entry(vocabulary[(i * 7919) % vocabulary.len()].as_str()).or_default() += 1;
+            }
+            std::hint::black_box(&counted);
+            started.elapsed()
+        })
+        .max()
+        .unwrap_or_default()
+}
+
 #[test]
 fn learning_and_suggesting_are_quick() {
     // About `LEARN_TOKENS` words in 20 places, of a vocabulary of 6000 words whose use falls off as in a language.
@@ -485,9 +502,12 @@ fn learning_and_suggesting_are_quick() {
         ask(&mut w, BO, round % 20, asked[round as usize % asked.len()], &drafts, &drafts);
     }
     let each = started.elapsed() / u32::try_from(rounds).unwrap();
-    eprintln!("Learned {words} words in {learning:?} ({size} counts); a suggestion in {each:?}.");
-    // (Generous bounds, for a test build on a busy machine: a release build is many times quicker.)
-    assert!(each.as_millis() < 20, "{each:?}");
+    let pace = pace(&vocabulary);
+    eprintln!("Learned {words} words in {learning:?} ({size} counts); a suggestion in {each:?}; the machine's pace {pace:?}.");
+    // (Bounds for a test build on a busy machine, a release build being many times quicker: 20 ms, or more on a machine
+    // slowed down meanwhile, as its pace says: a suggestion takes about a quarter of it, so half of it leaves room.)
+    let bound = std::time::Duration::from_millis(20).max(pace / 2);
+    assert!(each < bound, "{each:?} (at most {bound:?})");
     assert!(size < HELD_GRAMS, "{size}");
 }
 
