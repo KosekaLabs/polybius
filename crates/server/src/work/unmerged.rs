@@ -1,11 +1,12 @@
 //! The agent's work left on branches of their own, not on their channel's main branch: commits that clashed with what
 //! the main branch got meanwhile, work stopped or cut short by a restart, work kept from an earlier request, commits
 //! held for their authorship (see `authorship`). Each such branch is kept in the database until its commits reach the
-//! main branch (or the branch is gone), and the agent is told of the ones it may merge as each of its turns begins, so
-//! none is forgotten; those held for their authorship it is told to leave, for a head decides them. Each branch is its
-//! agent's, by its name (`<username>/…`, see `work::branch_off`): an agent is told only of its own. When someone else's
-//! change to a channel's repository (a person's push, a pull request merged, another agent's work) takes one of them
-//! onto the main branch, or deletes it, its agent is told so where that work was asked (see `after_change`).
+//! main branch, or a preview's branch (`design/…`) for a preview's work, or the branch is gone; the agent is told of the
+//! ones it may merge as each of its turns begins, so none is forgotten; those held for their authorship it is told to
+//! leave, for a head decides them. Each branch is its agent's, by its name (`<username>/…`, see `work::branch_off`): an
+//! agent is told only of its own. When someone else's change to a channel's repository (a person's push, a pull request
+//! merged, another agent's work) takes one of them onto the main branch or a preview's, or deletes it, its agent is told
+//! so where that work was asked (see `after_change`).
 
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -126,14 +127,14 @@ pub(crate) fn is_of(branch: &str, username: &str) -> bool {
 /// What became of a kept branch that is no longer kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gone {
-    /// Its commits are on its channel's main branch (named).
+    /// Its commits are on its channel's main branch, or on one of its preview branches (named).
     Merged(String),
     /// The branch is gone, or its repository.
     Deleted,
 }
 
-/// Forgets the branches (of one channel, or of all) whose commits have reached their channel's main branch, or which
-/// are gone. Answers those left, each with the name of its channel's main branch.
+/// Forgets the branches (of one channel, or of all) whose commits have reached their channel's main branch (or one of its
+/// preview branches, `design/…`), or which are gone. Answers those left, each with the name of its channel's main branch.
 pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerged, String)> {
     swept(state, channel).await.0
 }
@@ -206,13 +207,24 @@ async fn swept(state: &AppState, channel: Option<Id>) -> (Vec<(Unmerged, String)
         let main = head.strip_prefix("refs/heads/").unwrap_or(head).to_owned();
         let tip = refs.get(&format!("refs/heads/{}", unmerged.branch)).map(|(_, commit)| commit.clone());
         let on_main = refs.get(head).map(|(_, commit)| commit.clone());
-        let merged = match (&tip, &on_main) {
+        let mut merged = match (&tip, &on_main) {
             (None, _) => Some(Gone::Deleted),
             (Some(tip), Some(on_main)) if tip == on_main || state.git.contains(&repo, tip, on_main).await == Some(true) => {
                 Some(Gone::Merged(main.clone()))
             }
             (Some(_), _) => None,
         };
+        // A preview's work belongs on its preview branch (`design/…`), never on the main branch: once it is there, it
+        // has its home.
+        if let (None, Some(tip)) = (&merged, &tip) {
+            let previews = refs.range("refs/heads/design/".to_owned()..).take_while(|(n, _)| n.starts_with("refs/heads/design/"));
+            for (name, (_, preview)) in previews {
+                if tip == preview || state.git.contains(&repo, tip, preview).await == Some(true) {
+                    merged = Some(Gone::Merged(name.trim_start_matches("refs/heads/").to_owned()));
+                    break;
+                }
+            }
+        }
         match merged {
             Some(how) => gone.push((unmerged, how)),
             None => left.push((unmerged, main)),
