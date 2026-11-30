@@ -1823,7 +1823,7 @@ async fn set_up_with(
     let speaks = here.is_some();
     let told = match &tools {
         Some(_) => {
-            let mut told = crate::agent_tools::told(asker, here.as_deref());
+            let mut told = crate::agent_tools::told(asker, here.as_deref(), resident);
             if reads_server {
                 told.push_str(crate::server_read::TOLD);
             }
@@ -4889,7 +4889,7 @@ pub(crate) mod tests {
         };
         let own = Identity::of(&me, "https://host.example");
         let shown = plain_view(&state.layout, &[], &[]);
-        let tools = crate::agent_tools::told(&asker, Some("`to` @ada"));
+        let tools = crate::agent_tools::told(&asker, Some("`to` @ada"), false);
         let told = instructions(
             &agent,
             "",

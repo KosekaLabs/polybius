@@ -355,36 +355,33 @@ pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls
 }
 
 /// What the server answers the harness over the workspace tools' socket (`{"gate":"requests"}`), for the session of
-/// `caller` (its agent, its place): the requests it took that are not answered yet (see `pending`), oldest first, each
-/// with its message's id, its place as the tools name it, who asked (`@username`), and since when (the server's time,
-/// as everything put into an agent's context is stamped).
+/// `caller`'s agent (its one session, whichever place): the requests it took that are not answered yet (see `pending`),
+/// oldest first, each with its message's id, its place as the tools name it, who asked (`@username`), and since when
+/// (the server's time, as everything put into an agent's context is stamped).
 pub async fn requests(state: &AppState, caller: &crate::agent_tools::Caller) -> Value {
-    let Some(place) = caller.place else { return json!({ "ok": true, "requests": [] }) };
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let channel = crate::chat::channel_by_id(&state.db, place.0).await.ok().flatten();
-    let name = match &channel {
-        Some(channel) => crate::agent_tools::place_name(state, channel, caller.agent.id).await,
-        None => None,
-    };
-    let name = name.unwrap_or_else(|| format!("channel {}", place.0));
-    let place_words = match place.1 {
-        Some(thread) => format!("{name}, thread {thread}"),
-        None => name,
-    };
     let zone = jiff::tz::TimeZone::system();
-    let listed: Vec<Value> = crate::pending::of(&state.db, caller.agent.id, place)
-        .await
-        .into_iter()
-        .map(|pending| {
-            let asker = users.iter().find(|u| u.id == pending.asker).map_or_else(|| format!("user {}", pending.asker), |u| format!("@{}", u.username));
-            json!({
-                "message": pending.message,
-                "place": place_words,
-                "asker": asker,
-                "since": crate::whereabouts::in_zone(pending.at, &zone),
-            })
-        })
-        .collect();
+    let mut listed = Vec::new();
+    for pending in crate::pending::of_agent(&state.db, caller.agent.id).await {
+        let (channel_id, thread) = pending.place;
+        let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
+        let name = match &channel {
+            Some(channel) => crate::agent_tools::place_name(state, channel, caller.agent.id).await,
+            None => None,
+        };
+        let name = name.unwrap_or_else(|| format!("channel {channel_id}"));
+        let place = match thread {
+            Some(thread) => format!("{name}, thread {thread}"),
+            None => name,
+        };
+        let asker = users.iter().find(|u| u.id == pending.asker).map_or_else(|| format!("user {}", pending.asker), |u| format!("@{}", u.username));
+        listed.push(json!({
+            "message": pending.message,
+            "place": place,
+            "asker": asker,
+            "since": crate::whereabouts::in_zone(pending.at, &zone),
+        }));
+    }
     json!({ "ok": true, "requests": listed })
 }
 
