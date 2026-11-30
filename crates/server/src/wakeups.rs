@@ -360,7 +360,7 @@ async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs:
     let Ok(Some(asker)) = crate::auth::user_by_id(&own.db, asker).await else { return };
     let Ok(Some(channel)) = crate::chat::channel_by_id(&own.db, place.0).await else { return };
     let words = |_: bool| words.to_owned();
-    crate::told::deliver_as_work(&own, &config, agent, &asker, &channel, place.1, now(), &words, SERVING_WAIT, what).await;
+    crate::told::deliver_as_work(&own, &config, agent, &asker, &channel, place.1, &words, SERVING_WAIT, what).await;
 }
 
 /// Stops the agent `agent`'s wake-ups (it is being removed): a wake-up under way finishes.

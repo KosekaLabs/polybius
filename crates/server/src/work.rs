@@ -24,10 +24,9 @@
 //! server's (Claude and the package registries need it). It signs in on its own (`polybius agent sign-in`), so it never
 //! uses anyone else's session; until then, or without bubblewrap, it only talks.
 //!
-//! Here each message (or scheduled wake-up) is one run, on the shared copies, one such run at a time. With resident
-//! sessions (`POLYBIUS_AGENT_RESIDENT=1`, see `session`), a conversation or a thread keeps its Claude Code session
-//! running between messages instead, in copies of its own, beside the others. A restart waits for all of it to reach a
-//! safe point first, the conversations going on meanwhile (see `safe_point`).
+//! Each agent works in its one session (see `session`), whichever place it is asked in: its harness's process kept
+//! between messages, in copies of its own, beside the other agents'. A restart waits for all of it to reach a safe point
+//! first, the conversations going on meanwhile (see `safe_point`).
 
 use std::{
     path::{Path as FsPath, PathBuf},
@@ -184,12 +183,6 @@ pub(crate) fn paused() -> bool {
 async fn unpaused() {
     let mut gate = GATE.subscribe();
     let _ = gate.wait_for(|gate| !gate.paused).await;
-}
-
-/// Waits until a restart's time is up (forever, if none comes).
-async fn cut_short() {
-    let mut gate = GATE.subscribe();
-    let _ = gate.wait_for(|gate| gate.cut).await;
 }
 
 /// How a restart waits for the agent (see `safe_point`).
@@ -815,14 +808,12 @@ const NOTICES: &str = ". Messages from people reach you as notices, never as wha
      it at once and acknowledge it there at once (a short message saying you saw it and what you will do), then go back \
      to your work. Polybius's own words (your scheduled wake-ups, a restart coming, approvals, reminders) come as they are.";
 
-/// What the agent is told when it works (`asking`: who approves what it asks in the conversation, if it can ask;
-/// `tools`: what it is told about its workspace tools, if it has them: people's messages then come as notices).
+/// What the agent's session is told (`tools`: what it is told about its workspace tools, if it has them: people's
+/// messages then come as notices).
 #[allow(clippy::too_many_arguments)]
 fn instructions(
     agent: &Agent,
     workspace: &str,
-    place: &str,
-    asker: Option<&User>,
     own: &Identity,
     in_name_of: Option<&str>,
     copies: &[Copy],
@@ -848,10 +839,7 @@ fn instructions(
         })
         .collect();
     // (The agent's one session works for many people: each commit names the person whose request it carries out.)
-    let asked_by = match asker {
-        Some(asker) => format!("`Asked-by: {}`", asker.display_name),
-        None => "`Asked-by:` and the name of the person whose request it carries out (the notice's who)".to_owned(),
-    };
+    let asked_by = "`Asked-by:` and the name of the person whose request it carries out (the notice's who)";
     // Who its commits are by: the agent, as git is set; Polybius makes each the person's its `Asked-by:` names, when
     // they asked for the work (see `signed`), and holds for the heads anything else (see `authorship`).
     let authored = match in_name_of {
@@ -913,16 +901,12 @@ fn instructions(
         None => "; you see that conversation as a transcript, each message starting with its author's name and the time.",
     };
     let tools = tools.map(|told| format!("{told}\n\n")).unwrap_or_default();
-    // Who asked, and where: one person in one place for a piece of work run once; any place, for the agent's one
-    // session, each request saying its own.
-    let asked = match asker {
-        Some(asker) => format!("{} asked you, as @{}, in {place}", asker.display_name, agent.username),
-        None => format!(
-            "People ask you, as @{}, wherever they write to you: your direct conversations, and the channels you are \
-             in. You have one session for all of them, and each request says its place and who asked",
-            agent.username
-        ),
-    };
+    // Who asks, and where: anyone, anywhere, into its one session, each request saying its own.
+    let asked = format!(
+        "People ask you, as @{}, wherever they write to you: your direct conversations, and the channels you are in. \
+         You have one session for all of them, and each request says its place and who asked",
+        agent.username
+    );
     // Its memory: Polybius's (its core, and its memory tools), or its own file, which it writes itself.
     let memory = memory.unwrap_or_else(|| crate::memory::session::own_file_told(view.config(), None));
     // (The workspace by its name, when it has one: a server may have several.)
@@ -1082,14 +1066,6 @@ async fn copy_git(
     in_folder(state, dir, repo, &program, env).await
 }
 
-/// Makes the agent's copy of a channel's repository match its main branch, with what is being written committed first,
-/// and what the last piece of work left in it that did not come in kept on a branch first. A copy that cannot be made
-/// right (a broken `.git`, a lock left by a killed run) is made anew. None if the repository has nothing on its main
-/// branch yet.
-async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) -> Result<Option<Copy>, String> {
-    prepare_in(state, me, channel, writable, None).await
-}
-
 /// `prepare`, with the copy a resident session's own (`own`: its place), or the shared one.
 async fn prepare_in(
     state: &AppState,
@@ -1185,14 +1161,6 @@ async fn prepare_in(
     lanes::restore(state, me, &copy).await;
     lanes::began(state, &copy).await;
     Ok(Some(copy))
-}
-
-/// Keeps the lanes of a piece of work's copies, which stay, for the agent's next sessions (see `lanes`): a session's own
-/// copies keep theirs as it closes.
-async fn keep_lanes(state: &AppState, me: &User, copies: &[Copy]) {
-    for copy in copies.iter().filter(|c| c.writable) {
-        lanes::keep(state, me, copy).await;
-    }
 }
 
 /// Puts a copy back on its main branch, at the commit `to`, with git's own files in it as git makes them (a hook, a
@@ -1400,17 +1368,6 @@ pub(crate) fn job_jail(
     crate::agent_jobs::Jail::of(&command, view)
 }
 
-/// A place's own sessions folder, outside the agent's (`Layout::session`), with Claude Code's session folders made real
-/// in it: bound over the shared ones in the container, so a piece of work sees, and can change, only its own
-/// conversation's sessions.
-fn place_sessions(layout: &Layout, place: crate::jobs::Place) -> Result<PathBuf, String> {
-    let path = layout.session(place);
-    for name in crate::harness::claude_code::SESSION_FOLDERS {
-        real_folders(layout.root(), &path.join(name))?;
-    }
-    Ok(path)
-}
-
 /// The agent's one session's own folder (`Layout::agent_session`), with Claude Code's session folders made real.
 fn agent_sessions(layout: &Layout) -> Result<PathBuf, String> {
     let path = layout.agent_session();
@@ -1444,20 +1401,6 @@ impl Done {
     pub fn ended(notice: Words, changes: Vec<Words>) -> Self {
         Done { notice: Some(notice), ..Done::new(String::new(), changes) }
     }
-}
-
-/// What the agent is to do.
-#[derive(Clone, Copy)]
-pub enum Asked<'a> {
-    /// What the last message asks.
-    Message,
-    /// What the last message asks, once more: a restart cut it short.
-    Again,
-    /// A standing instruction (its scheduled wake-ups).
-    Standing(&'a str),
-    /// Something Polybius tells it, for it alone (someone came back online, see `wake`): its words are all it is given,
-    /// no conversation, and no person asked.
-    Told(&'a str),
 }
 
 /// What the agent is told to do about the message that asks, `who`'s (the asker, or the agent writing for them): the last of the conversation it is given, or
@@ -1537,7 +1480,6 @@ fn place_in_words(channel: &Channel) -> String {
 struct Setup {
     copies: Vec<Copy>,
     identity: Identity,
-    place: String,
     tools: Option<crate::agent_tools::Tools>,
     system: String,
     /// What its container shows.
@@ -1547,32 +1489,6 @@ struct Setup {
     /// It speaks only through its tools: it has them, and they can name the place it was asked in. Its final text is
     /// then never posted (see `speaking`).
     speaks: bool,
-}
-
-/// Gets a piece of work ready: the copies made ready, the workspace tools opened, the system
-/// prompt written. `author`: whom its commits are by (see `author_for`).
-async fn set_up(
-    state: &AppState,
-    agent: &Agent,
-    me: &User,
-    channel: &Channel,
-    asker: &User,
-    author: Option<&User>,
-    job: &crate::jobs::Job,
-) -> Result<Setup, String> {
-    job.step("Getting the repositories ready");
-    ready_folders(&state.layout)?;
-    // Every channel's copy, up to date: the whole picture. Only the asker's channels can be changed.
-    let mut copies = Vec::new();
-    for (other, writable) in copied_channels(state, me).await? {
-        let id = other.id;
-        match prepare(state, me, other, writable).await {
-            Ok(Some(copy)) => copies.push(copy),
-            Ok(None) => {}
-            Err(problem) => tracing::warn!("The agent's copy of channel {id} could not be made ready: {problem}"),
-        }
-    }
-    set_up_with(state, agent, me, channel, asker, author, job, copies, false).await
 }
 
 /// The channels the agent `me` has a copy of, each with whether it may change it: those it is a member of (an archived
@@ -1695,7 +1611,7 @@ fn forget_copies_in(layout: &Layout, channel: &Channel) {
     }
 }
 
-/// `set_up`, with the copies made ready already (`resident`: for a resident session).
+/// What the agent's session needs before its harness starts, with its copies made ready already.
 #[allow(clippy::too_many_arguments)]
 async fn set_up_with(
     state: &AppState,
@@ -1706,7 +1622,6 @@ async fn set_up_with(
     author: Option<&User>,
     job: &crate::jobs::Job,
     mut copies: Vec<Copy>,
-    resident: bool,
 ) -> Result<Setup, String> {
     ready_tools(&state.layout)?;
     let identity = Identity::of(me, &state.public_origin);
@@ -1726,11 +1641,10 @@ async fn set_up_with(
         }
         note_asked_for(state, copy).await;
     }
-    let place = place_in_words(channel);
-    // A resident session's sockets are in a folder of its own, which its container sees whole: the server back from a
-    // restart opens them again there (see `keeper`).
+    // Its session's sockets are in a folder of its own, which its container sees whole: the server back from a restart
+    // opens them again there (see `keeper`).
     let thread_root = job.place().1;
-    let sockets = resident.then(|| state.layout.session_sockets(job.seat().agent));
+    let sockets = state.layout.session_sockets(job.seat().agent);
     // What its container shows (see `view`): its copies; the server folders the admin lets it reach (see
     // `agent_access`), Polybius's own backups (its database and keys) hidden even inside them; the archived channels
     // the admin lets it read for this request, their repositories alone (never a copy); each channel's data folder,
@@ -1753,7 +1667,7 @@ async fn set_up_with(
         .collect();
     let given = data_channels(state, me).await.unwrap_or_default();
     let data_folders = crate::channel_data::mounts(&state.layout, &given);
-    let sessions = if resident { agent_sessions(&state.layout)? } else { place_sessions(&state.layout, job.place())? };
+    let sessions = agent_sessions(&state.layout)?;
     let view = view::View::of(&view::Given {
         layout: &state.layout,
         agent: &me.username,
@@ -1763,14 +1677,10 @@ async fn set_up_with(
         mounts: &mounts,
         masks: &masks,
         sessions: &sessions,
-        resident,
     });
     // Its memory, when it is Polybius's: the core for this place and whom it works for, read only where Claude Code
     // reads its memory, its own files set aside shown empty (see `memory::session`).
-    let memory = match resident {
-        true => crate::memory::session::for_agent(state, me).await,
-        false => crate::memory::session::for_session(state, me, asker, channel, job.place()).await,
-    };
+    let memory = crate::memory::session::for_agent(state, me).await;
     let view = match &memory {
         Some(memory) => view.with_memory(&memory.core, &memory.hidden),
         None => view,
@@ -1780,7 +1690,7 @@ async fn set_up_with(
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
     // (With those that read the server, when an admin lets it and lets it for this asker: see `server_read`.)
     let reads_server = crate::server_read::offered(state, me, asker).await;
-    let tools = crate::agent_tools::Tools::open_in(state, caller, sockets.as_deref())
+    let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok()
         .map(|tools| tools.reading_server(reads_server).remembering(memory.is_some()));
@@ -1791,7 +1701,7 @@ async fn set_up_with(
     let speaks = here.is_some();
     let told = match &tools {
         Some(_) => {
-            let mut told = crate::agent_tools::told(asker, here.as_deref(), resident);
+            let mut told = crate::agent_tools::told(here.is_some());
             if reads_server {
                 told.push_str(crate::server_read::TOLD);
             }
@@ -1824,8 +1734,6 @@ async fn set_up_with(
     let mut system = instructions(
         agent,
         &workspace,
-        &place,
-        (!resident).then_some(asker),
         &identity,
         author.map(|person| person.display_name.as_str()),
         &copies,
@@ -1905,20 +1813,7 @@ async fn set_up_with(
     };
     let listed = tools.as_ref().map(crate::agent_tools::Tools::listed);
     let system = system_prompt(&system, listed.as_ref());
-    Ok(Setup { copies, identity, place, tools, system, view, gpu, speaks })
-}
-
-/// What of a turn's end (`answer`: its final text, or what went wrong) is posted as the agent's, in `at`: speaking
-/// through its tools (`speaks`), nothing, and if it wrote text outside a tool call, its next input there says so (see
-/// `speaking`); without them, its final text is its answer.
-fn to_post(speaks: bool, at: crate::jobs::Seat, answer: Result<String, String>) -> Result<String, String> {
-    answer.map(|text| {
-        if !speaks {
-            return text;
-        }
-        crate::speaking::turn_ended(at.agent, &text);
-        String::new()
-    })
+    Ok(Setup { copies, identity, tools, system, view, gpu, speaks })
 }
 
 /// The system prompt the agent is given, after its harness's own: Polybius's manual first (see `manual`: how its work
@@ -1943,8 +1838,7 @@ pub(crate) const LONGEST_TOLD: usize = 512 * 1024;
 pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), String> {
     use crate::harness::{Harness, SessionSpec};
     let layout = Layout::within(folder);
-    let place = (1, None);
-    let sessions = layout.session(place);
+    let sessions = layout.agent_session();
     let given = view::Given {
         layout: &layout,
         agent: "agent",
@@ -1954,7 +1848,6 @@ pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), St
         mounts: &[],
         masks: &[],
         sessions: &sessions,
-        resident: true,
     };
     let view = view::View::of(&given);
     let told = "Told at length. ".repeat(LONGEST_TOLD / 16);
@@ -1992,279 +1885,6 @@ pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), St
     }
 }
 
-/// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
-/// `job`'s place, and its commits come into the channels' repositories. `job` tells its members how it goes; it asks
-/// what it needs approved in the same place.
-pub async fn work(
-    state: &AppState,
-    agent: &Agent,
-    me: &User,
-    channel: &Channel,
-    message: &Message,
-    job: &crate::jobs::Job,
-    asked: Asked<'_>,
-) -> Result<Done, String> {
-    // The harness the agent works through (its setting, see `harness`), with the model and effort chosen for it.
-    let harness = crate::harness::driver(state, me.id, agent).await?;
-    let (model, effort) = agent.backend.chosen();
-    let bwrap = bubblewrap().ok_or("no bubblewrap")?;
-    let asker = crate::agents::asker_of(state, message).await?;
-    let stopped = |who: String| Ok(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new()));
-    // The place is this work's alone meanwhile, for its agent (no resident session of its starts there), and its resident
-    // session there ends first, once it has finished what it was doing: both would carry on its Claude Code session
-    // there. (Other agents' work in the same place is their own.)
-    // Then another piece of work on the shared copies first, if one is under way, and a slot, beside the resident
-    // sessions at work. (It can be stopped while it waits.)
-    let place_lock = session::place_lock(job.seat());
-    let (_place, _turn, _slot) = loop {
-        let ready = match (place_lock.try_lock(), crate::resident::is_live(job.seat().agent), TURN.try_lock(), try_slot()) {
-            (Ok(place), false, Ok(turn), Some(slot)) => Some((place, turn, slot)),
-            _ => None,
-        };
-        let taken = match ready {
-            Some(ready) => ready,
-            None => {
-                job.waiting();
-                let taken = async {
-                    let place = place_lock.lock().await;
-                    session::retire(job.seat()).await;
-                    (place, TURN.lock().await, self::slot().await)
-                };
-                tokio::select! {
-                    taken = taken => taken,
-                    who = job.stopped() => return stopped(who),
-                }
-            }
-        };
-        // While a restart holds its safe point, nothing new starts: this waits too (it is kept, and runs again after
-        // the restart if that comes first). Looked at once the shared copies are this work's, which the restart waits
-        // for.
-        if !paused() {
-            break taken;
-        }
-        drop(taken);
-        job.waiting();
-        tokio::select! {
-            () = unpaused() => {}
-            who = job.stopped() => return stopped(who),
-        }
-    };
-    job.started();
-    // Kept under way until it ends, so whatever stops the server, it is carried on (see `under_way`).
-    let under_way = crate::under_way::Guard::begin(&state.db, me.id, job.place(), asker.id).await;
-    let author = author_for(&asker, me, matches!(asked, Asked::Standing(_) | Asked::Told(_)));
-    let Setup { copies, identity, place, tools, system, view, gpu, speaks } =
-        set_up(state, agent, me, channel, &asker, author, job).await?;
-    // It may take as long as the agent's sessions may run (the admin's setting), and is stopped then.
-    let limit = crate::session_limit::limit(state, me.id).await;
-    let limit_words = crate::session_limit::in_words(limit);
-    // The place's session goes on if it has one (or starts anew if it cannot).
-    let mut session = crate::jobs::session(&state.db, job.place(), me.id).await;
-    // People's messages come as notices when it has its tools, and it reads them with its tools (see `notices`); on its
-    // scheduled wake-ups, or without its tools, it is given the conversation instead; told something by Polybius, only that.
-    let notifying = tools.is_some() && matches!(asked, Asked::Message | Asked::Again);
-    // What it reads with them, wherever it read it, brings its files into the place's own inbox, empty to begin with.
-    crate::inbox::empty(&state.layout)?;
-    real_folders(state.layout.root(), &state.layout.agent_inbox())?;
-    // Its last turn there ended with text outside a tool call: what it is given now says so first, if the session goes on
-    // (a new one has no such turn behind it).
-    let noted = crate::speaking::take(job.seat().agent);
-    let run = loop {
-        let (id, resuming) = match &session {
-            Some(session) => (session.id.clone(), true),
-            None => (crate::jobs::new_session_id(), false),
-        };
-        let notice = match notifying {
-            true => crate::notices::notice(state, me, channel, job.place(), &asker, message, resuming).await,
-            false => None,
-        };
-        // What it is to do: what the message asks (again, after a restart), or, on its own schedule, the standing
-        // instruction, or what Polybius tells it.
-        let ask = match asked {
-            Asked::Standing(standing) | Asked::Told(standing) => {
-                let running = crate::bash_gate::still_running(job.seat().agent).map(|r| format!("\n\n{r}")).unwrap_or_default();
-                format!("{standing}\n\n{}{running}", crate::subagents::told(state, me.id).await)
-            }
-            Asked::Message | Asked::Again => {
-                ask_for(state, &asker, me, job.place(), message, matches!(asked, Asked::Again), notice.is_some()).await
-            }
-        };
-        // What Polybius tells it is kept, for its `notices` tool: the notice and what to do, not the conversation.
-        let kind = match asked {
-            Asked::Message | Asked::Again => "message",
-            Asked::Standing(_) => "wake-up",
-            Asked::Told(_) => "told",
-        };
-        let told = notice.as_ref().map_or_else(|| ask.clone(), |notice| format!("{notice}\n\n{ask}"));
-        crate::told::log(state, me.id, asker.id, job.place(), kind, &told).await;
-        // The time it was told or given what was said, and the newest message then. (Given the conversation, a message
-        // edited after it read it is read again next time.)
-        let mut seen_at = crate::db::now();
-        let (prompt, seen) = match (&notice, asked) {
-            (Some(notice), _) => (notified(notice, &ask), message.id),
-            // (Told something, it reads nothing: what it had read, and when, stays as it was.)
-            (None, Asked::Told(_)) => {
-                seen_at = session.as_ref().map_or(0, |s| s.seen_at);
-                (ask.replace('@', "\u{FF20}"), session.as_ref().map_or(0, |s| s.seen))
-            }
-            (None, _) => {
-                // (The message asked about is always read, even if a request before it read it already.)
-                let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
-                // The files attached to what it reads are given to it in its place's inbox (emptied for each run).
-                let mut inbox = crate::inbox::Inbox::of_agent(&state.layout, &view.inbox());
-                let (conversation, seen) =
-                    crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
-                // What it read before and was edited since comes first.
-                let edited = match (&session, since) {
-                    (Some(session), Some(since)) => {
-                        crate::agents::edited_since(state, channel, message, since, session.seen_at).await?
-                    }
-                    _ => String::new(),
-                };
-                inbox.fill(state).await?;
-                (prompt(&place, resuming, &edited, &conversation, &ask), seen)
-            }
-        };
-        let prompt = if resuming { crate::speaking::with_note(&noted, &prompt) } else { prompt };
-        // The lanes that came back into its copies, if any (see `lanes`).
-        let prompt = match lanes::told(&copies) {
-            Some(lanes) => {
-                crate::told::log(state, me.id, asker.id, job.place(), "note", &lanes).await;
-                format!("A note from Polybius: {lanes}\n\n{prompt}")
-            }
-            None => prompt,
-        };
-        let tools = tools.as_ref();
-        let folder = state.layout.session(job.place());
-        let spec = crate::harness::SessionSpec {
-            view: &view,
-            folder: &folder,
-            session: &id,
-            resuming,
-            resident: false,
-            system: &system,
-            model,
-            effort,
-            tools,
-            compact_at: Some(crate::context::mark(state, me.id).await),
-        };
-        let launch = harness.launch(&spec)?;
-        let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, tools, job.place(), false);
-        if let Some(tools) = tools {
-            tools.set_jail(job_jail(&bwrap, &view, &identity, &gpu, job.place()));
-        }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        job.step("Starting");
-        let name = harness.kind().name();
-        let child = command.spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
-        // What it is asked goes in as the harness reads it (for a run once, as it is).
-        let protocol = harness.protocol(false);
-        let followed = tokio::select! {
-            run = crate::jobs::follow(child, harness.kind(), protocol, &prompt, job, limit) => Some(run),
-            // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
-            () = cut_short() => None,
-        };
-        if let Err(problem) = crate::inbox::empty(&state.layout) {
-            tracing::warn!("{problem}");
-        }
-        let Some(run) = followed else {
-            // (Kept, so it goes on when it runs again: one that never began starts anew then.)
-            crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
-            break None;
-        };
-        if resuming && run.never_began() {
-            let why = run.answer(&limit_words).err().unwrap_or_default();
-            tracing::warn!("The agent's session {id} in channel {} could not go on ({why}): it starts anew", channel.id);
-            session = None;
-            continue;
-        }
-        // The session is kept once it began (a new one that never did is not: the one before stays, if any), with
-        // what it has read. Pieces of work take turns, so nothing else changes it meanwhile.
-        if run.began {
-            crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
-        }
-        break Some(run);
-    };
-    let Some(run) = run else {
-        // (Cut short by a restart: it stays under way, and is carried on once the server is back.)
-        under_way.keep();
-        let done = cut(state, &copies, me, &asker, channel, job).await;
-        keep_lanes(state, me, &copies).await;
-        return Ok(done);
-    };
-    let answer = run.answer(&limit_words);
-    let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
-    let answer = to_post(speaks, job.seat(), answer);
-    // Whether it sent its answer itself, through its draft; it types nowhere once done (its draft, if any, stays).
-    let sent_here = tools.as_ref().is_some_and(|tools| tools.wrote_in(job.place()));
-    if let Some(tools) = &tools {
-        tools.rested();
-    }
-    crate::jobs::ended(job.place(), me.id, run.began && answer.is_err() && stopped.is_none());
-    // What was done comes in even if the work failed or was stopped, but then onto a branch of its own, for someone to
-    // look at: half-done work never lands on the main branch.
-    let landing = if answer.is_ok() { Landing::Main } else { Landing::Branch("stopped") };
-    job.step("Bringing the changes in");
-    let mut changes = Vec::new();
-    for copy in copies.iter().filter(|c| c.writable) {
-        match bring_in(state, copy, me, Some(&asker), landing).await {
-            Ok(Some(said)) => changes.push(said),
-            Ok(None) => {}
-            Err(problem) => {
-                tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
-                changes.push(not_in_yet(me, &copy.channel, &problem));
-            }
-        }
-        // Its design branches too, from work that went well (see `designs`).
-        if matches!(landing, Landing::Main) {
-            changes.extend(designs::bring_in(state, copy, me, Some(&asker)).await);
-        }
-    }
-    keep_lanes(state, me, &copies).await;
-    // A new version of the workspace's instructions it proposed goes to the admin.
-    crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
-    // An update it asked for once its work ended starts now, from what just came in (see `updates::after_turn`).
-    if crate::updates::after_turn_pending(job.seat()) {
-        let (state, seat, failed) = (state.clone(), job.seat(), answer.is_err());
-        tokio::spawn(async move { crate::updates::start_after_turn(&state, seat, failed).await });
-    }
-    under_way.done().await;
-    match answer {
-        Ok(answer) if !answer.is_empty() => Ok(Done { sent_here, ..Done::new(answer, changes) }),
-        Ok(_) => Ok(Done { sent_here, ..Done::new(String::new(), changes) }),
-        Err(_) if let Some((who, step)) = stopped => {
-            Ok(Done::ended(crate::ended::stopped(&who, &me.display_name, &step), changes))
-        }
-        Err(problem) if !changes.is_empty() => Ok(Done::ended(crate::ended::failed(&me.display_name, &problem, true), changes)),
-        Err(problem) => Err(problem),
-    }
-}
-
-/// What a piece of work on the shared copies leaves when a restart cuts it short: its commits come onto the main
-/// branch, what it left uncommitted onto a branch of its own, and it runs again once the server is back.
-async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel: &Channel, job: &crate::jobs::Job) -> Done {
-    // (A moment for its container to be gone.) It carries on here once the server is back (see `under_way`).
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    job.step("Bringing the changes in");
-    let mut changes = Vec::new();
-    for copy in copies.iter().filter(|c| c.writable) {
-        let brought = match bring_in_as(state, copy, me, Some(asker), Landing::Main, false).await {
-            Ok(brought) => bring_in(state, copy, me, Some(asker), Landing::Branch("stopped"))
-                .await
-                .map(|left| brought.said.into_iter().chain(left).collect::<Vec<_>>()),
-            Err(problem) => Err(problem),
-        };
-        match brought {
-            Ok(said) => changes.extend(said),
-            Err(problem) => {
-                tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
-                changes.push(not_in_yet(me, &copy.channel, &problem));
-            }
-        }
-    }
-    crate::instructions::offer(state, channel, job.place().1, asker, me).await;
-    Done { resumes: true, ..Done::ended(crate::ended::cut_short(&me.display_name), changes) }
-}
 
 /// Polybius's word when an agent's changes to a channel could not come in (`problem`): they are kept for next time.
 pub(crate) fn not_in_yet(me: &User, channel: &Channel, problem: &str) -> Words {
@@ -4013,7 +3633,7 @@ pub(crate) mod tests {
         let own = async |thread: Id| {
             prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
         };
-        let shared = async || prepare(&state, &claude, channel.clone(), true).await.unwrap().unwrap();
+        let shared = async || prepare_in(&state, &claude, channel.clone(), true, None).await.unwrap().unwrap();
         let at = async |copy: &Copy, lane: &str| {
             copy_git(&state, &copy.path, None, &["rev-parse", &format!("refs/heads/{lane}")], &[]).await.ok()
         };
@@ -4026,7 +3646,7 @@ pub(crate) mod tests {
             copy_git(&state, &copy.path, None, &["checkout", "--quiet", "dev"], &[]).await.unwrap();
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        if let Err(problem) = prepare(&state, &claude, channel.clone(), true).await {
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, None).await {
             assert!(problem.contains("namespace"), "{problem}");
             eprintln!("Skipped: the chores' container cannot run here ({problem}).");
             return;
@@ -4541,7 +4161,7 @@ pub(crate) mod tests {
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data
     /// folders `data`.
     fn plain_view(layout: &Layout, copies: &[Copy], data: &[(Channel, Mount)]) -> view::View {
-        let sessions = layout.session((1, None));
+        let sessions = layout.agent_session();
         let given = view::Given {
             layout,
             agent: "claude",
@@ -4551,7 +4171,6 @@ pub(crate) mod tests {
             mounts: &[],
             masks: &[],
             sessions: &sessions,
-            resident: false,
         };
         view::View::of(&given)
     }
@@ -4678,7 +4297,6 @@ pub(crate) mod tests {
     async fn the_agent_is_told_each_copys_own_main_branch() {
         let (state, data) = landing_workspace("told").await;
         let (channel, ..) = channel_with(&state, "engine", &[("a.md", "a\n")]).await;
-        let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let copy = Copy {
             repo: state.git.path_of(channel.id),
@@ -4705,8 +4323,6 @@ pub(crate) mod tests {
         let bypass = instructions(
             &agent,
             "",
-            "the channel #engine",
-            Some(&asker),
             &own,
             None,
             std::slice::from_ref(&copy),
@@ -4737,7 +4353,7 @@ pub(crate) mod tests {
         }
         assert!(!bypass.contains(&data.display().to_string()), "{bypass}");
         assert!(bypass.contains("on its main branch, with a clear message that follows the repository's own conventions"));
-        assert!(bypass.contains("stay on its main branch") && bypass.contains("`Asked-by: Ada`"), "{bypass}");
+        assert!(bypass.contains("stay on its main branch") && bypass.contains("`Asked-by:` and the name of the person whose request it carries out"), "{bypass}");
         for gone in ["Phased Versioning", "Conventional Commits", "on dev", "no main or master", "plan mode", "ExitPlanMode"] {
             assert!(!bypass.contains(gone), "{gone}");
         }
@@ -4750,8 +4366,6 @@ pub(crate) mod tests {
         let for_ada = instructions(
             &agent,
             "",
-            "#engine",
-            Some(&asker),
             &own,
             Some("Ada"),
             std::slice::from_ref(&copy),
@@ -4777,7 +4391,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn with_its_tools_the_agent_is_told_messages_come_as_notices() {
         let (state, data) = landing_workspace("notices").await;
-        let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let agent = Agent {
             backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },
@@ -4786,12 +4399,9 @@ pub(crate) mod tests {
         };
         let own = Identity::of(&me, "https://host.example");
         let shown = plain_view(&state.layout, &[], &[]);
-        let told = |tools: Option<String>| {
-            let place = "a direct conversation with you";
-            instructions(&agent, "", place, Some(&asker), &own, None, &[], &shown, "", tools, None)
-        };
+        let told = |tools: Option<String>| instructions(&agent, "", &own, None, &[], &shown, "", tools, None);
         let with = told(Some("Your workspace tools.".into()));
-        assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");
+        assert!(with.contains("each request says its place and who asked. Messages from people reach you as notices"), "{with}");
         assert!(with.contains("read it at once and acknowledge it there at once"), "{with}");
         assert!(!with.contains("as a transcript"), "{with}");
         let without = told(None);
@@ -4803,8 +4413,6 @@ pub(crate) mod tests {
         let remembering = instructions(
             &agent,
             "",
-            "#engine",
-            Some(&asker),
             &own,
             None,
             &[],
@@ -4823,7 +4431,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_manual_comes_first_and_the_rest_follows() {
         let (state, data) = landing_workspace("conduct").await;
-        let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let agent = Agent {
             backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },
@@ -4832,12 +4439,10 @@ pub(crate) mod tests {
         };
         let own = Identity::of(&me, "https://host.example");
         let shown = plain_view(&state.layout, &[], &[]);
-        let tools = crate::agent_tools::told(&asker, Some("`to` @ada"), false);
+        let tools = crate::agent_tools::told(true);
         let told = instructions(
             &agent,
             "",
-            "a direct conversation with you",
-            Some(&asker),
             &own,
             None,
             &[],
@@ -4861,25 +4466,6 @@ pub(crate) mod tests {
         assert!(!system_prompt(&told, None).contains("## Your workspace tools"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn a_final_text_is_posted_only_by_an_agent_without_its_tools() {
-        let at = crate::jobs::Seat::new((94_001, Some(3)), 7);
-        // With its tools: nothing posted, and its next input is told; nothing is sent now.
-        assert_eq!(to_post(true, at, Ok("Here is the logo.".into())), Ok(String::new()));
-        assert!(crate::speaking::take(at.agent).any());
-        // Quiet, or nothing: nothing posted, nothing to tell.
-        for said in ["quiet", ""] {
-            assert_eq!(to_post(true, at, Ok(said.into())), Ok(String::new()));
-            assert!(!crate::speaking::take(at.agent).any());
-        }
-        // A failure stays one (Polybius says it, in its own words), and tells it nothing.
-        assert_eq!(to_post(true, at, Err("it broke".into())), Err("it broke".into()));
-        assert!(!crate::speaking::take(at.agent).any());
-        // Without its tools, its final text is its answer.
-        assert_eq!(to_post(false, at, Ok("Here.".into())), Ok("Here.".into()));
-        assert!(!crate::speaking::take(at.agent).any());
     }
 
     #[test]
@@ -5114,8 +4700,6 @@ pub(crate) mod tests {
         assert_eq!(answers, ["Noted.", "Done.", "It finished."]);
         assert_eq!(why, Some(resident::Why::Stopped));
         assert_eq!(until_closed(&mut deaf_events).await, (Vec::new(), Some(resident::Why::Stopped)));
-        // The work on the shared copies is cut short too, until the restart.
-        tokio::time::timeout(Duration::from_secs(1), cut_short()).await.expect("the work on the shared copies stops");
         drop(quiet);
         assert!(!paused() && !GATE.borrow().cut);
         std::fs::remove_dir_all(folder("cap")).unwrap();

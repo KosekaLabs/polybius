@@ -133,7 +133,7 @@ pub fn transcribed(state: &AppState, id: Id) {
             let from =
                 crate::agent_tools::place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
             let say = |joined| transcript_words(&author, &channel, &from, &message, joined);
-            crate::told::deliver_as_work(state, &config, &agent, &author, &channel, place.1, at, &say, WAIT_AT_MOST, &what)
+            crate::told::deliver_as_work(state, &config, &agent, &author, &channel, place.1, &say, WAIT_AT_MOST, &what)
                 .await;
         }
     });
@@ -188,8 +188,7 @@ async fn tell(state: &AppState, editor: &User, id: Id, burst: &Burst) {
         let from =
             crate::agent_tools::place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
         let say = |joined| words(editor, &channel, &from, &message, burst, joined);
-        let at = burst.last_at;
-        crate::told::deliver_as_work(state, &config, &agent, editor, &channel, place.1, at, &say, WAIT_AT_MOST, &what).await;
+        crate::told::deliver_as_work(state, &config, &agent, editor, &channel, place.1, &say, WAIT_AT_MOST, &what).await;
     }
 }
 

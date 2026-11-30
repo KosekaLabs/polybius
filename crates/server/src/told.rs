@@ -5,39 +5,36 @@
 //! limit, the reminders that come with each turn), which the agent looks up with its `notices` tool, so a notice it
 //! missed or forgot is never lost to it.
 //!
-//! Telling it something for it alone goes into the turn of its session at work in that place, if one is (as a note of
-//! Polybius's, which it answers only quiet if there is nothing to say); otherwise, once no other work is under way
-//! there (or not at all, when it would come too late), as a piece of work of its own, unseen by the place's members,
-//! with the person's rights, which gives way to whatever they ask meanwhile. These notices are how Polybius works:
-//! they have no setting.
+//! Telling it something for it alone goes into the turn of its session if it is at work (as a note of Polybius's, which
+//! it answers only quiet if there is nothing to say); otherwise into its session as words of Polybius's for that place,
+//! unseen by the place's members, with the person's rights, waking it or starting it (once its process starting there
+//! is live, or not at all, when it would come too late). These notices are how Polybius works: they have no setting.
 //!
 //! The principle (the Blueprint's "Agents: notices and tools"): whatever Polybius puts into an agent's context on its
 //! own, the agent can also ask for itself with a tool call.
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, Id, Message, User};
+use polybius_protocol::{Channel, Id, User};
 
-use crate::{AppState, agents::Agent, ended::Ending, jobs::Job, jobs::Place, work::Done};
+use crate::{AppState, agents::Agent, jobs::Job, jobs::Place};
 
 /// How many notices are kept for each agent (the oldest go first).
 pub const KEPT: i64 = 200;
 /// The most of a notice's words kept, in characters (its reminders can be long): the rest is cut, and said so.
 const LONGEST: usize = 8_000;
 
-/// How often the work of telling the agent something looks whether something else was asked of it in that place.
-const GIVE_WAY_EVERY: Duration = Duration::from_millis(500);
-/// How often telling the agent something looks whether other work in the place ended.
+/// How often telling the agent something looks whether its session starting in the place is live.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 
 /// How a notice for the agent alone reached it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivered {
-    /// Into the turn of its session at work there.
+    /// Into the turn of its session at work.
     Joined,
-    /// As a piece of work of its own.
+    /// Into its session, woken or started for it.
     Ran,
-    /// Not at all: other work was under way there for longer than it could wait.
+    /// Not at all: its session was starting there for longer than it could wait.
     Skipped,
 }
 
@@ -66,9 +63,9 @@ pub async fn working_agents(state: &AppState, what: &str) -> Vec<(AppState, Agen
 }
 
 /// Tells `agent` something for it alone (`words`, given whether it comes into a turn under way) in `channel` (the
-/// thread `thread_root` in it), for `person`, at the time `at`: into the turn of its session at work there, if one is;
-/// otherwise as `tell_in` does with `run`, once no other work is under way there (a session live there, even idle, is
-/// some: it is never retired for a notice), waiting `wait` at most for it (not at all if it is zero).
+/// thread `thread_root` in it), for `person`: into the turn of its session if it is at work; otherwise as `tell_in`
+/// does with `run`, once no process of its session is starting there, waiting `wait` at most for it (not at all if it
+/// is zero).
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver<R>(
     state: &AppState,
@@ -76,13 +73,12 @@ pub async fn deliver<R>(
     person: &User,
     channel: &Channel,
     thread_root: Option<Id>,
-    at: i64,
     words: &(dyn Fn(bool) -> String + Sync),
     wait: Duration,
     run: R,
 ) -> Result<Delivered, String>
 where
-    R: AsyncFnOnce(&Channel, &Message, &Job, &str) -> Result<Done, String>,
+    R: AsyncFnOnce(&Channel, Job, &str) -> Result<(), String>,
 {
     let place = (channel.id, thread_root);
     let seat = crate::jobs::Seat::new(place, agent.id);
@@ -91,11 +87,11 @@ where
         if crate::resident::at_work(seat.agent) && crate::work::tell_session(seat, &words(true)).await {
             return Ok(Delivered::Joined);
         }
-        // (A session of its live there, even idle, is work under way too: work of its own would retire it, and the
-        // person's message, likely right behind, would then start a session cold again. Another agent's is not.)
-        let under_way = crate::resident::is_live(seat.agent)
-            || crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place && job.user_id == agent.id);
-        if !under_way {
+        // (Its session's process starting for a request there, not live yet, takes the words once it is: what is told
+        // goes into the session then.)
+        let starting = !crate::resident::is_live(seat.agent)
+            && crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place && job.user_id == agent.id);
+        if !starting {
             break;
         }
         if std::time::Instant::now() >= until {
@@ -103,11 +99,11 @@ where
         }
         tokio::time::sleep(LOOK_EVERY).await;
     }
-    tell_in(state, agent, person, channel, thread_root, at, &words(false), run).await.map(|()| Delivered::Ran)
+    tell_in(state, agent, person, channel, thread_root, &words(false), run).await.map(|()| Delivered::Ran)
 }
 
-/// `deliver`, with the agent's own work doing it (`config`: its configuration), and how it went logged (`what`: what
-/// it is told).
+/// `deliver`, into the agent's one session (`config`: its configuration), and how it went logged (`what`: what it is
+/// told).
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_as_work(
     state: &AppState,
@@ -116,20 +112,31 @@ pub async fn deliver_as_work(
     person: &User,
     channel: &Channel,
     thread_root: Option<Id>,
-    at: i64,
     words: &(dyn Fn(bool) -> String + Sync),
     wait: Duration,
     what: &str,
 ) {
-    let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
-        crate::work::work(state, config, agent, c, m, job, crate::work::Asked::Told(w)).await
-    };
-    match deliver(state, agent, person, channel, thread_root, at, words, wait, run).await {
+    let run = async |c: &Channel, job: Job, w: &str| in_session(state, config, agent, person, c, job, w).await;
+    match deliver(state, agent, person, channel, thread_root, words, wait, run).await {
         Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
         Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
-        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: other work is under way there", agent.username),
+        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: its session was still starting", agent.username),
         Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
     }
+}
+
+/// Gives the agent's one session `words` of Polybius's (logged as `told`) for `person` in `channel`'s place, with `job`
+/// showing it at work there (unseen): into its turn, waking it, or starting it.
+pub async fn in_session(
+    state: &AppState,
+    config: &Agent,
+    agent: &User,
+    person: &User,
+    channel: &Channel,
+    job: Job,
+    words: &str,
+) -> Result<(), String> {
+    crate::work::resident_told(state, config, agent, channel, person, words, "told", job, false).await
 }
 
 /// A notice as kept.
@@ -297,7 +304,7 @@ async fn retry_once(state: &AppState) {
             continue;
         };
         let said =
-            format!("(No session of yours could start to be told this at first: Polybius tells you again now.)\n{words}");
+            format!("(Your session could not start to be told this at first: Polybius tells you again now.)\n{words}");
         let kind = kind_named(&kind);
         let given = crate::agent_tools::wake_kept(state, &agent, &asker, &channel, thread_root, said, kind, Some(id));
         if let Err(problem) = given.await {
@@ -340,90 +347,24 @@ pub async fn logged(state: &AppState, agent: Id, after: Option<Id>, from: Option
     found
 }
 
-/// Whether other work is under way in `place` than the agent being told something there (`ours`): something someone
-/// asked of it there since.
-pub fn asked_meanwhile(jobs: &[polybius_protocol::AgentJob], place: Place, ours: u64) -> bool {
-    jobs.iter().any(|job| job.id != ours && (job.channel_id, job.thread_root) == place)
-}
-
 /// Tells `agent` something for it alone (`words`) in `channel` (the thread `thread_root` in it, if given), for
-/// `person` (with their rights: it may write to them there, and reads only what they may read), at the time `at`, with
-/// `run` doing the work, given that conversation, what asks (theirs, as far as whom it works for goes: it reads nothing
-/// of it), the work (unseen: the place's members see nothing of it) and the words. Posts its answer there only if it has
-/// one to post (it speaks through its tools: see `speaking`) and it is not quiet; Polybius's own word only where its
-/// changes went, if it changed something. What someone asks of the agent
-/// there meanwhile goes first: this gives way (stopped, as from the settings), so their message never waits on it.
-#[allow(clippy::too_many_arguments)]
+/// `person` (with their rights: it may write to them there, and reads only what they may read), with `run` giving it to
+/// its session, given that conversation, the work (unseen: the place's members see nothing of it) and the words. The
+/// session answers as its turn ends, as for anything else it takes; only with its tools (see `speaking`).
 pub async fn tell_in<R>(
     state: &AppState,
     agent: &User,
     person: &User,
     channel: &Channel,
     thread_root: Option<Id>,
-    at: i64,
     words: &str,
     run: R,
 ) -> Result<(), String>
 where
-    R: AsyncFnOnce(&Channel, &Message, &Job, &str) -> Result<Done, String>,
+    R: AsyncFnOnce(&Channel, Job, &str) -> Result<(), String>,
 {
-    let asks = Message {
-        id: 0,
-        channel_id: channel.id,
-        author_id: person.id,
-        thread_root,
-        body: String::new(),
-        created_at: at,
-        edited_at: None,
-        edits: 0,
-        reply_count: 0,
-        attachments: Vec::new(),
-        push: None,
-        pull: None,
-        anchor: None,
-        permission: None,
-        by_polybius: false,
-        notice: None,
-        sent_from: None,
-        via: None,
-    };
-    let place = (channel.id, thread_root);
-    let job = Job::unseen(state, place, agent.id, person.id);
-    let mut gave_way = false;
-    let done = {
-        let mut run = std::pin::pin!(run(channel, &asks, &job, words));
-        loop {
-            tokio::select! {
-                done = &mut run => break done,
-                () = tokio::time::sleep(GIVE_WAY_EVERY) => {
-                    if !gave_way && asked_meanwhile(&crate::jobs::snapshot(), place, job.id()) {
-                        gave_way = true;
-                        job.stop("Polybius");
-                    }
-                }
-            }
-        }
-    };
-    drop(job);
-    // Having given way is how this is meant to go, not a failure: the agent's next run, for whoever asked, carries on
-    // (told of the changes it left on a branch of their own), and nothing is said of it here.
-    if gave_way {
-        return done.map(|_| ());
-    }
-    let done = done?;
-    // (A run a restart cut short does not run again, and says nothing unless it left changes.)
-    let answer = if crate::agents::quiet(&done.answer) || done.resumes { String::new() } else { done.answer };
-    let notice = match (done.changes.is_empty(), done.resumes) {
-        (true, _) => None,
-        (false, true) => Some(
-            polybius_protocol::words::words("A restart of Polybius cut {agent}'s work short.")
-                .with("agent", &agent.display_name),
-        ),
-        (false, false) => done.notice,
-    };
-    let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
-    crate::ended::post(state, channel, agent, thread_root, None, ending).await;
-    Ok(())
+    let job = Job::unseen(state, (channel.id, thread_root), agent.id, person.id);
+    run(channel, job, words).await
 }
 
 #[cfg(test)]

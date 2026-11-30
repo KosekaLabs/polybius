@@ -849,7 +849,7 @@ mod tests {
         };
         // A turn that wrote elsewhere only: its answer is posted, as before.
         call(&state, &bo, &calls, "post", &json!({ "to": "@cy", "text": "From Bo: lunch?" })).await.unwrap();
-        assert!(!calls.wrote_in(here));
+        assert!(!calls.wrote().contains(&here));
         assert_eq!(ending("Done.", &[], false).answer.as_deref(), Some("Done."));
         // A turn that said nothing posts nothing: no word stands in for it (where its changes went is Polybius's).
         assert_eq!(ending("", &[], false), crate::ended::Ending::default());
@@ -859,12 +859,12 @@ mod tests {
         // A turn that sent its answer here: only where its changes went is said, if anywhere, by Polybius.
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 2, "text": "Lunch is at noon." })).await.unwrap();
         call(&state, &bo, &calls, "send", &json!({ "to": "#team", "thread": 1 })).await.unwrap();
-        assert!(calls.wrote_in(here));
+        assert!(calls.wrote().contains(&here));
         assert_eq!(ending("Sent.", &[], true), crate::ended::Ending::default());
         let sent = ending("Sent.", &said, true);
         assert_eq!((sent.notice_in(channel), sent.answer.as_deref()), (Some(said[0].clone().into()), None));
         // The next turn starts afresh.
-        assert!(!calls.wrote_in(here));
+        assert!(!calls.wrote().contains(&here));
         // Where it answers, as the tools name it.
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         assert_eq!(

@@ -560,7 +560,7 @@ fn span(ms: i64) -> String {
     }
 }
 
-/// `session`: where the agent's session (or piece of work run once) stands: since when it runs, its limit and the time
+/// `session`: where the agent's one session stands: since when its process runs, its limit and the time
 /// left (it is told twenty minutes before to round things up, and has ten minutes of grace at it), its subagents (here,
 /// in all, and the most it may run), its background tasks, how full its context is, when it next wakes up on its own,
 /// and an update under way.
@@ -571,16 +571,17 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
     let now = now();
     let setting = crate::session_limit::limit(state, agent).await;
     let as_ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
-    let (kind, started, limit, rounding_up) = match seat.and_then(|seat| crate::resident::life(seat.agent)) {
-        Some((age, limit, warned)) => ("a session that stays between messages", Some(now - as_ms(age)), limit, warned),
+    // (Its process live; or starting, its work under way there from when it began.)
+    let (started, limit, rounding_up) = match seat.and_then(|seat| crate::resident::life(seat.agent)) {
+        Some((age, limit, warned)) => (Some(now - as_ms(age)), limit, warned),
         None => {
             let job = place.and_then(|p| {
                 crate::jobs::snapshot().into_iter().find(|j| j.user_id == agent && (j.channel_id, j.thread_root) == p)
             });
-            ("a piece of work run once", job.map(|j| j.started_at), setting, false)
+            (job.map(|j| j.started_at), setting, false)
         }
     };
-    let mut answer = json!({ "kind": kind, "limit": crate::session_limit::in_words(limit) });
+    let mut answer = json!({ "limit": crate::session_limit::in_words(limit) });
     // Its one session's requests open, whatever place (each with its message, which a call names as `for`), and the
     // one it works on now.
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
@@ -1111,12 +1112,9 @@ mod tests {
         let got = call(&state, &bo, &calls, "presence", &json!({})).await.unwrap();
         assert_eq!(names(&got["parties"]), ["ada", "bo", "cy"]);
         assert!(call(&state, &bo, &calls, "presence", &json!({ "party": "#team" })).await.is_err());
-        // Its session: run once here, from when its work began, with the admin's limit and its subagents.
+        // Its session, its process starting: from when its work began, with the admin's limit and its subagents.
         let got = call(&state, &bo, &calls, "session", &json!({})).await.unwrap();
-        assert_eq!(
-            (got["kind"].as_str(), got["limit"].as_str(), got.get("started")),
-            (Some("a piece of work run once"), Some("3 hours"), None)
-        );
+        assert_eq!((got.get("kind"), got["limit"].as_str(), got.get("started")), (None, Some("3 hours"), None));
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         let place = (3, None);
         let job = crate::jobs::Job::begin(&state, &team, place, users[3].id, users[1].id);

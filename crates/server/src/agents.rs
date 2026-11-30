@@ -1237,16 +1237,11 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
             // Its members see how the work goes, and the admin may stop it.
             let asker = asker_of(state, &message).await.map_or(message.author_id, |asker| asker.id);
             let job = crate::jobs::Job::begin(state, &channel, place, agent.id, asker);
-            if crate::resident::enabled() {
-                match crate::work::resident_work(state, config, agent, &channel, &message, job, again).await {
-                    // The place's session answers, as each turn ends, and forgets the request then.
-                    Ok(None) => return,
-                    Ok(Some(done)) => Some(Ok(done)),
-                    Err(problem) => Some(Err(problem)),
-                }
-            } else {
-                let asked = if again { crate::work::Asked::Again } else { crate::work::Asked::Message };
-                Some(crate::work::work(state, config, agent, &channel, &message, &job, asked).await)
+            match crate::work::resident_work(state, config, agent, &channel, &message, job, again).await {
+                // The agent's session answers, as each turn ends, and forgets the request then.
+                Ok(None) => return,
+                Ok(Some(done)) => Some(Ok(done)),
+                Err(problem) => Some(Err(problem)),
             }
         }
         Some(_) => None,
@@ -1364,10 +1359,7 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
             root.id
         }
     };
-    // It goes on from the thread's newest message, in the name of the head it is for (whose rights it has).
-    let newest = crate::chat::messages_in(&state.db, channel.id, Some(root), Some(1)).await.map_err(said)?;
-    let mut message = newest.into_iter().next().ok_or("the thread is empty")?;
-    message.author_id = head.id;
+    // It goes into the agent's one session, for the head it is for (whose rights it has).
     let place = (channel.id, Some(root));
     let why = if told.is_some() { "Woken" } else { "Woken on its schedule" };
     let entry = crate::logbook::Entry::new(crate::logbook::kind::WAKE, &agent.display_name, format!("{why}, for {}.", head.display_name));
@@ -1387,37 +1379,19 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
     let job = crate::jobs::Job::begin(state, &channel, place, agent.id, head.id);
     let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
     state.live.send(crate::chat::audience(&channel), thinking(true));
-    // With resident sessions, it is one: what it starts (subagents, background tasks) lives past its turn, and the next
-    // wake-up, or any other session of the agent's, reaches it there. With nothing left running, it closes at once.
-    if crate::resident::enabled() {
-        let run =
-            crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", job, true).await;
-        if let Err(problem) = &run {
-            state.live.send(crate::chat::audience(&channel), thinking(false));
-            tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);
-            if !problem.ends_with("stopped it") {
-                let text = format!("{}'s scheduled wake-up could not start its session ({problem}).", agent.display_name);
-                let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, &agent.display_name, text);
-                crate::logbook::write_workspace(state, entry.in_place(&channel, place.1)).await;
-            }
+    // It goes into the agent's one session: what it starts (subagents, background tasks) lives past its turn. With
+    // nothing left running, the session's process closes at once.
+    let run = crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", job, true).await;
+    if let Err(problem) = &run {
+        state.live.send(crate::chat::audience(&channel), thinking(false));
+        tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);
+        if !problem.ends_with("stopped it") {
+            let text = format!("{}'s scheduled wake-up could not start its session ({problem}).", agent.display_name);
+            let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, &agent.display_name, text);
+            crate::logbook::write_workspace(state, entry.in_place(&channel, place.1)).await;
         }
-        return run;
     }
-    let done =
-        crate::work::work(state, &config, &agent, &channel, &message, &job, crate::work::Asked::Standing(&standing)).await;
-    // (The progress line goes away even when the wake-up was quiet and nothing is posted.)
-    state.live.send(crate::chat::audience(&channel), thinking(false));
-    let done = done?;
-    // (A wake-up a restart cut short does not run again: the next one comes on time, so it is said only when it left
-    // changes. Only where its changes went is said, as when the agent sent what it had to say itself.)
-    let notice = match (done.resumes, done.notice) {
-        (true, _) if done.changes.is_empty() => None,
-        (true, _) => Some(words("A restart of Polybius cut {agent}'s wake-up short.").with("agent", &agent.display_name)),
-        (false, notice) => notice,
-    };
-    let ending = Ending::of(String::new(), done.sent_here, notice, &done.changes);
-    crate::ended::post(state, &channel, &agent, Some(root), None, ending).await;
-    Ok(())
+    run
 }
 
 /// Whether the agent's answer says nothing: empty, or only the word quiet (on its scheduled wake-ups, or when told someone

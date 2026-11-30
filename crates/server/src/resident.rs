@@ -480,11 +480,6 @@ fn find(agent: Id) -> Option<Arc<Session>> {
     live().get(&agent).cloned()
 }
 
-/// Whether resident sessions are switched on (`POLYBIUS_AGENT_RESIDENT=1`); otherwise each message starts a process.
-pub fn enabled() -> bool {
-    std::env::var("POLYBIUS_AGENT_RESIDENT").is_ok_and(|v| v.trim() == "1")
-}
-
 /// Whether the agent has a live session.
 pub fn is_live(agent: Id) -> bool {
     live().contains_key(&agent)

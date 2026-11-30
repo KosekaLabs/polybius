@@ -395,28 +395,6 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
-#[tokio::test]
-async fn a_piece_of_work_run_once_through_polybius() {
-    let (state, data, users) = crate::agent_tools::tests::workspace("native-once").await;
-    let folder = folder("once");
-    let (url, _) = fake_model(vec![Ok(openai_events("Done once.", &[]))]).await;
-    let path = folder.join("config.json");
-    std::fs::write(&path, serde_json::to_string(&config(&folder, &url, false)).unwrap()).unwrap();
-    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-    command.args(["harness::native::tests::native_harness_process", "--exact", "--test-threads=1", "-q"]);
-    command.env("POLYBIUS_NATIVE_CONFIG", &path);
-    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let child = command.spawn().unwrap();
-    let job = crate::jobs::Job::unseen(&state, (2, None), users[3].id, users[0].id);
-    let run = crate::jobs::follow(child, crate::harness::Kind::Polybius, Native.protocol(false), "Once", &job, None).await;
-    assert!(run.began);
-    assert_eq!(run.answer("an hour").unwrap(), "Done once.");
-    drop(job);
-    drop(state);
-    let _ = std::fs::remove_dir_all(&data);
-    let _ = std::fs::remove_dir_all(&folder);
-}
-
 /// A model's events without the usage its provider would report (as some do not).
 fn unmeasured(events: Vec<Value>) -> Vec<Value> {
     events.into_iter().filter(|e| e.get("usage").is_none()).collect()

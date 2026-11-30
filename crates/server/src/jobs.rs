@@ -13,7 +13,6 @@ use std::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use axum::{
@@ -21,16 +20,13 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, StopAgent, StoppedWork, ToolUse};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::watch,
-};
+use tokio::sync::watch;
 
 use crate::{
     AppState,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
-    harness::{HarnessEvent, OwnTools, Protocol, ToolKind},
+    harness::{OwnTools, ToolKind},
 };
 
 /// Where the agent is asked: the conversation, and the thread in it (none for a direct conversation's own flow).
@@ -222,8 +218,6 @@ pub struct Job {
     place: Place,
     /// The agent at work.
     agent: Id,
-    /// The subagents its work runs, as last kept (see `under_way`).
-    subagents: Mutex<Vec<crate::under_way::Subagent>>,
     state: AppState,
     stop: watch::Receiver<Option<String>>,
 }
@@ -256,29 +250,7 @@ impl Job {
         };
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
         running().push(Running { id, job, audience, tools: OwnTools::default(), stop });
-        Self { id, place, agent, subagents: Mutex::default(), state: state.clone(), stop: stopped }
-    }
-
-    /// Keeps the subagents its work runs as they change (see `under_way`): what is cut off is said once the server is
-    /// back, whatever stopped it.
-    pub async fn note_subagents(&self) {
-        let now = crate::under_way::running_in(self.agent);
-        let changed = {
-            let mut kept = self.subagents.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = *kept != now;
-            if changed {
-                kept.clone_from(&now);
-            }
-            changed
-        };
-        if changed {
-            crate::under_way::subagents(&self.state.db, self.agent, self.place, &now).await;
-        }
-    }
-
-    /// Counts what one of its requests to the model took (see `usage`).
-    pub async fn spent(&self, spent: &crate::harness::Spent) {
-        crate::usage::spent(&self.state.db, self.agent, self.place, spent).await;
+        Self { id, place, agent, state: state.clone(), stop: stopped }
     }
 
     /// Where the work is.
@@ -289,18 +261,6 @@ impl Job {
     /// Its agent's seat in its place.
     pub fn seat(&self) -> Seat {
         Seat::new(self.place, self.agent)
-    }
-
-    /// Its number, as its members are shown it (`AgentJob::id`).
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Stops it, as `who`, as stopping it from the settings would.
-    pub fn stop(&self, who: &str) {
-        if let Some(entry) = running().iter().find(|r| r.id == self.id) {
-            stop_as(entry, who);
-        }
     }
 
     /// Changes what its members see of it, and tells them if that changed.
@@ -321,13 +281,6 @@ impl Job {
     pub fn step(&self, step: &str) {
         let step = shortened(step);
         self.update(|job| job.step = step);
-    }
-
-    /// What its harness said of the agent's own tool uses: one began, or ended (its result came back).
-    pub fn tools(&self, event: &HarnessEvent) {
-        if let Some(entry) = running().iter_mut().find(|r| r.id == self.id) {
-            entry.tools.took(event);
-        }
     }
 
     /// It waits for another piece of work to finish first.
@@ -525,193 +478,6 @@ pub fn under_way_in(channel_id: Id) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id)
 }
 
-/// How a harness's run ended.
-pub enum Ended {
-    /// It finished on its own (well or not).
-    Exited,
-    /// Someone stopped it: their name.
-    Stopped(String),
-    /// It took longer than it may.
-    TimedOut,
-}
-
-/// What a harness's run came to, read from its events.
-pub struct Run {
-    /// The harness that ran it (its name says what went wrong).
-    pub harness: crate::harness::Kind,
-    /// Its turn's end, if it got that far: its answer as the harness gave it, and whether it failed.
-    pub result: Option<(String, bool)>,
-    /// Whether its session began: the harness says so first thing, once it has loaded (or made) the session.
-    pub began: bool,
-    /// The end of what it wrote on its error output.
-    pub stderr: String,
-    pub ended: Ended,
-}
-
-impl Run {
-    /// Whether it ended before its session began: one that could not be resumed (gone, or broken), or a harness that
-    /// could not start at all.
-    pub fn never_began(&self) -> bool {
-        matches!(self.ended, Ended::Exited) && !self.began
-    }
-
-    /// Its answer, or what went wrong (`limit`: how long it may take, in words).
-    pub fn answer(&self, limit: &str) -> Result<String, String> {
-        match (&self.ended, &self.result) {
-            (Ended::TimedOut, _) => Err(format!("the work took more than {limit}, so it was stopped")),
-            (Ended::Stopped(who), _) => Err(format!("{who} stopped it")),
-            (Ended::Exited, Some((text, false))) => Ok(text.trim().to_owned()),
-            (Ended::Exited, Some((said, true))) => Err(format!(
-                "{} answered with an error: {}",
-                self.harness.name(),
-                if said.is_empty() { "unknown" } else { said }
-            )),
-            (Ended::Exited, None) => Err(format!(
-                "{} failed: {}",
-                self.harness.name(),
-                self.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no output")
-            )),
-        }
-    }
-
-    /// Who stopped it, if someone did.
-    pub fn stopped_by(&self) -> Option<&str> {
-        match &self.ended {
-            Ended::Stopped(who) => Some(who),
-            _ => None,
-        }
-    }
-}
-
-/// Follows a run of the harness `harness`, its input written and its output read through `protocol` (see `harness`):
-/// writes what it is asked (`input`) and closes its input, reads its events as they come, tells `job`'s members each
-/// step it takes, and keeps its result. It is killed if someone stops `job`, or after `timeout` (if any).
-pub async fn follow(
-    mut child: tokio::process::Child,
-    harness: crate::harness::Kind,
-    mut protocol: Box<dyn Protocol>,
-    input: &str,
-    job: &Job,
-    timeout: Option<Duration>,
-) -> Run {
-    // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
-    let stderr = child.stderr.take().map(|mut stream| {
-        tokio::spawn(async move {
-            let mut kept = Vec::new();
-            let mut buffer = [0u8; 4096];
-            while let Ok(n) = stream.read(&mut buffer).await {
-                if n == 0 {
-                    break;
-                }
-                kept.extend_from_slice(&buffer[..n]);
-                if kept.len() > 16 * 1024 {
-                    kept.drain(..kept.len() - 8 * 1024);
-                }
-            }
-            String::from_utf8_lossy(&kept).into_owned()
-        })
-    });
-    // Its input is written by a task of its own, and closed once written. (Stamped with the server's time, as
-    // everything put into an agent's context.)
-    if let Some(mut stdin) = child.stdin.take() {
-        let asked = protocol.input(&crate::whereabouts::as_written(input));
-        tokio::spawn(async move {
-            if stdin.write_all(&asked).await.is_ok() {
-                let _ = stdin.flush().await;
-            }
-        });
-    }
-    let mut result = None;
-    let mut began = false;
-    let stdout = child.stdout.take();
-    let reading = async {
-        let Some(stdout) = stdout else { return };
-        let mut lines = BufReader::new(stdout);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match lines.read_until(b'\n', &mut line).await {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-            // (A line that is not text is no event, a warning's say.)
-            let Ok(text) = std::str::from_utf8(&line) else { continue };
-            for event in protocol.read(text) {
-                crate::subagents::took(job.agent, &event);
-                if matches!(event, HarnessEvent::Subagent(_) | HarnessEvent::Tool { .. } | HarnessEvent::ToolDone { .. }) {
-                    job.note_subagents().await;
-                }
-                match event {
-                    HarnessEvent::Began => began = true,
-                    // Each step, its own or a subagent's; its own tool uses are kept until their results come.
-                    HarnessEvent::Tool { ref kind, .. } => {
-                        job.tools(&event);
-                        job.step(&step(kind));
-                    }
-                    HarnessEvent::ToolDone { .. } => job.tools(&event),
-                    // Its context compacted by its harness: a step while it runs, then counted and logged (see `context`).
-                    HarnessEvent::Compacting => {
-                        job.tools(&event);
-                        job.step(COMPACTING);
-                    }
-                    HarnessEvent::Compacted { ref trigger, before_tokens } => {
-                        job.tools(&event);
-                        crate::context::compacted(&job.state, job.agent, Some(job.place), trigger, before_tokens).await;
-                    }
-                    HarnessEvent::Fault { ref text } => {
-                        tracing::error!("An agent's work in channel {}: {text}", job.seat().place.0);
-                    }
-                    HarnessEvent::CompactingEnded { ref error } => {
-                        job.tools(&event);
-                        if let Some(why) = error {
-                            tracing::warn!(
-                                "An agent's work in channel {} could not compact its context: {why}",
-                                job.seat().place.0
-                            );
-                        }
-                    }
-                    // Its context, measured (see `context`).
-                    HarnessEvent::Usage { context } => crate::context::measured(job.agent, context),
-                    HarnessEvent::Window { tokens } => crate::context::reported(job.agent, tokens),
-                    HarnessEvent::Spent(spent) => job.spent(&spent).await,
-                    // The result is the last event: what comes after it (a command it left running that holds the
-                    // output open, say) is not waited for.
-                    HarnessEvent::Result { text, is_error } => {
-                        result = Some((text, is_error));
-                        return;
-                    }
-                    // (The rest says nothing more to a run once.)
-                    _ => {}
-                }
-            }
-        }
-    };
-    let ended = tokio::select! {
-        () = reading => Ended::Exited,
-        who = job.stopped() => Ended::Stopped(who),
-        () = async {
-            match timeout {
-                Some(timeout) => tokio::time::sleep(timeout).await,
-                None => std::future::pending().await,
-            }
-        } => Ended::TimedOut,
-    };
-    // (Its subagents end with it.)
-    crate::subagents::ended(job.agent);
-    if !matches!(ended, Ended::Exited) {
-        let _ = child.start_kill();
-    }
-    // Its result came, or its output ended: it exits now (or is made to).
-    if tokio::time::timeout(Duration::from_secs(30), child.wait()).await.is_err() {
-        let _ = child.kill().await;
-    }
-    let stderr = match stderr {
-        Some(task) => tokio::time::timeout(Duration::from_secs(5), task).await.ok().and_then(Result::ok).unwrap_or_default(),
-        None => String::new(),
-    };
-    Run { harness, result, began, stderr, ended }
-}
-
 /// A step, on one line and no longer than `STEP_LENGTH`.
 fn shortened(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
@@ -788,19 +554,6 @@ mod tests {
     /// How many of the agent's own tool uses an event of Claude Code's begins and ends, as its driver reads it.
     fn own_tool_calls(event: &Value) -> (usize, usize) {
         crate::harness::claude_code::tests::own_tools(&crate::harness::claude_code::events(event))
-    }
-
-    /// A run of Claude Code's that ended with `result` (its last event, as it wrote it), as its driver reads it.
-    fn run_of(result: Option<Value>, began: bool, ended: Ended) -> Run {
-        let result = result.and_then(|event| {
-            let mut event = event;
-            event["type"] = "result".into();
-            crate::harness::claude_code::events(&event).into_iter().find_map(|e| match e {
-                HarnessEvent::Result { text, is_error } => Some((text, is_error)),
-                _ => None,
-            })
-        });
-        Run { harness: crate::harness::Kind::ClaudeCode, result, began, stderr: String::new(), ended }
     }
 
     #[test]
@@ -974,24 +727,6 @@ mod tests {
         assert_eq!(id.len(), 36);
         assert_eq!(id.as_bytes()[14], b'4');
         assert_ne!(id, new_session_id());
-    }
-
-    #[test]
-    fn runs_that_never_began() {
-        let run = |result: Option<Value>, began| run_of(result, began, Ended::Exited);
-        // A session that is gone: an error, before the session began.
-        assert!(
-            run(Some(json!({ "type": "result", "is_error": true, "errors": ["No conversation found"] })), false).never_began()
-        );
-        assert!(run(None, false).never_began());
-        // Work that went wrong after it began (the service failing, say) is not done again in a new session.
-        assert!(!run(Some(json!({ "is_error": true })), true).never_began());
-        assert!(!run(Some(json!({ "is_error": false, "result": "ok" })), true).never_began());
-        // Nor is work someone stopped.
-        let stopped = run_of(None, false, Ended::Stopped("Ada".into()));
-        assert!(!stopped.never_began());
-        let gone = run(Some(json!({ "is_error": true, "errors": ["No conversation found"] })), false);
-        assert_eq!(gone.answer("3 hours").unwrap_err(), "Claude Code answered with an error: No conversation found");
     }
 
     #[tokio::test]

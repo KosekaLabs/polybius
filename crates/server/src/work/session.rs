@@ -1,4 +1,4 @@
-//! Work in an agent's resident session (`POLYBIUS_AGENT_RESIDENT=1`): one session for each agent, whichever place it
+//! Work in an agent's resident session, the only way it works: one session for each agent, whichever place it
 //! is asked in, its conversation kept by its harness and its process kept between messages (see `crate::resident`):
 //! the process closes when idle, at a restart or when stopped, and the next input starts a new one that resumes the same
 //! conversation. A message goes into the agent's live session, whoever wrote it and wherever, or starts its process, as
@@ -35,7 +35,7 @@ use polybius_protocol::{
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    Asked, Copy, Done, Landing, Setup, ask_for, bring_in_as, bubblewrap, contained, in_folder, notified, place_in_words,
+    Copy, Done, Landing, Setup, ask_for, bring_in_as, bubblewrap, contained, in_folder, notified, place_in_words,
     prepare_in, prompt, ready_folders, real_folders, reset, set_up_with,
 };
 use crate::{
@@ -431,9 +431,9 @@ fn thinking(state: &AppState, channel: &Channel, agent: &User, at: Seat, active:
     state.live.send(crate::chat::audience(channel), event);
 }
 
-/// The agent works on what `message` asks in its place's resident session: the message goes into the session, or a
-/// session starts. The session answers as each turn ends (`None`); if no session can take the message, it is done as
-/// `work` does it. `again`: a restart cut its work on it short.
+/// The agent works on what `message` asks in its one session: the message goes into the session, or its process
+/// starts. The session answers as each turn ends (`None`); an answer only if it was stopped before it began; an error if
+/// the session could not take the message. `again`: a restart cut its work on it short.
 pub async fn resident_work(
     state: &AppState,
     agent: &Agent,
@@ -462,13 +462,8 @@ pub async fn resident_work(
         }
         Ok(Some(done)) => Ok(Some(done)),
         Err(problem) => {
-            tracing::warn!(
-                "The agent's session in channel {} could not take message {} ({problem}): it works as before",
-                channel.id,
-                message.id
-            );
-            let asked = if again { Asked::Again } else { Asked::Message };
-            super::work(state, agent, me, channel, message, &job, asked).await.map(Some)
+            tracing::warn!("{}'s session could not take message {} ({problem})", me.username, message.id);
+            Err(problem)
         }
     }
 }
@@ -878,7 +873,7 @@ async fn start_with(
     }
     let author = super::author_for(asker, me, false);
     let Setup { copies, identity, tools, system, view, gpu, speaks, .. } =
-        set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
+        set_up_with(state, agent, me, channel, asker, author, job, copies).await?;
     // Its inbox is the agent's, outside the agent's folder, and given to it read only.
     crate::inbox::empty(&state.layout)?;
     real_folders(state.layout.root(), &state.layout.agent_inbox())?;

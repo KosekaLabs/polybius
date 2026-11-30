@@ -211,8 +211,7 @@ fn tell(state: &AppState, request: &Kept, decider: &User, said: String) {
                 None => decider,
             };
             let say = |joined: bool| words(&said, joined);
-            let at = crate::db::now();
-            crate::told::deliver_as_work(state, &config, &agent, &person, &channel, place.1, at, &say, WAIT_AT_MOST, &what)
+            crate::told::deliver_as_work(state, &config, &agent, &person, &channel, place.1, &say, WAIT_AT_MOST, &what)
                 .await;
         });
     }
