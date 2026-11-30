@@ -32,11 +32,40 @@ const MODIFIERS = [
 	[8, "Shift"],
 ]
 
+// In the page: its `fetch` holds the requests to an address that one of `sources` (regular expressions) matches, each
+// told by its id to `e2eHeld` (the test's), until `e2eHold.go(id)` lets it go on; `UNHOLD` lets every one go and puts
+// the page's own `fetch` back.
+const HOLD = (sources) => {
+	const hold = (window.e2eHold ??= {open: window.fetch, patterns: [], waiting: new Map(), next: 0})
+	hold.patterns.push(...sources.map((s) => new RegExp(s)))
+	hold.go = (id) => {
+		const go = hold.waiting.get(id)
+		hold.waiting.delete(id)
+		if (go) go()
+	}
+	window.fetch = function (input, init) {
+		const url = new URL(input instanceof Request ? input.url : String(input), location.href).href
+		if (!hold.patterns.some((p) => p.test(url))) return hold.open.call(this, input, init)
+		const id = `p${hold.next++}`
+		return new Promise((done) => {
+			hold.waiting.set(id, () => done(hold.open.call(window, input, init)))
+			window.e2eHeld(id)
+		})
+	}
+}
+const UNHOLD = () => {
+	const hold = window.e2eHold
+	if (!hold) return
+	delete window.e2eHold
+	window.fetch = hold.open
+	for (const go of hold.waiting.values()) go()
+}
+
 export class EnginePage {
 	// A page of `browser` (Playwright's), signed in with `cookies` (as Chromium's `Storage.getCookies` gives them), at
-	// 1280 by 800 as the Chromium pass's window.
-	static async open(browser, cookies, site) {
-		const context = await browser.newContext({viewport: {width: 1280, height: 800}})
+	// 1280 by 800 as the Chromium pass's window; `options`, more of its context's (Playwright's `newContext`).
+	static async open(browser, cookies, site, options = {}) {
+		const context = await browser.newContext({viewport: {width: 1280, height: 800}, ...options})
 		await context.addCookies(
 			cookies.map((c) => ({name: c.name, value: c.value, domain: c.domain, path: c.path || "/", httpOnly: !!c.httpOnly, secure: !!c.secure, sameSite: c.sameSite === "Strict" ? "Strict" : c.sameSite === "None" ? "None" : "Lax"}))
 		)
@@ -132,30 +161,45 @@ export class EnginePage {
 				await tab.setInputFiles(this.nodes.get(params.nodeId), params.files)
 				return {}
 			case "Fetch.enable": {
-				// (Held until let go, as Chromium's `Fetch.requestPaused`: each by an id.)
-				for (const {urlPattern} of params.patterns || [{urlPattern: "*"}]) {
-					const pattern = new RegExp("^" + urlPattern.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$")
-					const handler = (route) => {
-						const requestId = `r${Math.random().toString(36).slice(2)}`
-						this.waiting ??= new Map()
-						this.waiting.set(requestId, route)
-						this.held.push(requestId)
+				// (Held until let go, as Chromium's `Fetch.requestPaused`: each by an id, let go by `go`.)
+				this.waiting ??= new Map()
+				const hold = (go) => {
+					const requestId = `r${Math.random().toString(36).slice(2)}`
+					this.waiting.set(requestId, go)
+					this.held.push(requestId)
+				}
+				const patterns = (params.patterns || [{urlPattern: "*"}]).map(
+					({urlPattern}) => new RegExp("^" + urlPattern.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$")
+				)
+				// (WebKit never shows Playwright a request that went by the page's service worker, even one it let through
+				// untouched, as Polybius's does every request but a GET of the app's own files: while a service worker
+				// holds the page there, the page's own `fetch` holds the requests instead, where the app makes them.)
+				if (this.engine === "webkit" && (await tab.evaluate("!!navigator.serviceWorker?.controller"))) {
+					if (!this.holding) {
+						await tab.exposeFunction("e2eHeld", (id) => hold(() => tab.evaluate(`window.e2eHold?.go(${JSON.stringify(id)})`)))
+						this.holding = true
 					}
+					await tab.evaluate(HOLD, patterns.map((p) => p.source))
+					return {}
+				}
+				for (const pattern of patterns) {
+					const handler = (route) => hold(() => route.continue())
 					await tab.route(pattern, handler)
 					this.routes.push([pattern, handler])
 				}
 				return {}
 			}
 			case "Fetch.continueRequest": {
-				const route = this.waiting?.get(params.requestId)
+				const go = this.waiting?.get(params.requestId)
 				this.waiting?.delete(params.requestId)
-				if (route) await route.continue()
+				if (go) await go()
 				return {}
 			}
 			case "Fetch.disable":
 				for (const [pattern, handler] of this.routes.splice(0)) await tab.unroute(pattern, handler)
-				for (const route of this.waiting?.values() || []) await route.continue().catch(() => {})
+				for (const go of this.waiting?.values() || []) await go().catch(() => {})
 				this.waiting?.clear()
+				await tab.evaluate(UNHOLD).catch(() => {})
 				return {}
 			default:
 				throw new Unsupported(`${method} has no counterpart in ${this.engine}`)
