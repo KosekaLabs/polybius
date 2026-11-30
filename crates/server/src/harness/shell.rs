@@ -5,7 +5,9 @@
 //! machine) is browsing; one only reading (`cat`, `head`, `sed -n`, `git log`…) is reading; one writing files (its
 //! output into a file, `tee`, `sed -i`, `cp`, `mv`, `mkdir`, a heredoc into a file, a script given to Python, Node, Perl
 //! or Ruby that writes files and runs nothing) is editing, as the harness's own tools that write a file are; anything
-//! else (a build, a test, a loop) is executing. A guess from the words alone, never run: when in doubt, executing.
+//! else (a build, a test, a loop) is executing. A guess from the words alone, never run: when in doubt, executing. It
+//! labels steps, nothing more: what the permission modes let through is judged apart, strictly
+//! (`harness::native::commands`).
 
 use polybius_protocol::ToolUse;
 

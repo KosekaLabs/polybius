@@ -202,7 +202,7 @@ pub fn idle_stepper(store: Store, agent: Id) -> View {
         Some(tokens) => set(within(tokens)),
         None => typed.set(mark.get_untracked().map(in_thousands).unwrap_or_default()),
     };
-    let label = tr("Rolls over once idle, in thousands of tokens");
+    let label = tr("Rolls over once idle, or compacts, in thousands of tokens");
     view! {
         (crate::ui::stepper(
             label.into(),

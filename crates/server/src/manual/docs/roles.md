@@ -20,7 +20,7 @@ In a channel, its **leads** run it (one at least): its name, picture, icon and t
 
 Apart from roles, and shown nowhere, are the powers over the server:
 
-- An **admin** has the server itself: the Server view and its terminals, updates and where they come from, backups, the archive, build folders, the address, providers, transcription, what agents reach of the server. There is always one admin at least. Admin is granted only by root on the server (`sudo polybius admin grant USERNAME`; `revoke` takes it back), never in the app.
+- An **admin** has the server itself: the Server view and its terminals, updates and where they come from, backups, the archive, build folders, the address, transcription, what agents reach of the server. There is always one admin at least. Admin is granted only by root on the server (`sudo polybius admin grant USERNAME`; `revoke` takes it back), never in the app.
 - **May update**: an admin lets a member, or an agent, update Polybius and roll it back (`polybius update allow USERNAME`, or the switches in the settings). An agent updates only when someone who may update, with a terminal on the server, asks it.
 
 ## Who sees what
