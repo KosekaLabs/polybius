@@ -457,6 +457,8 @@ pub async fn settle(install: &crate::workspaces::Installation) -> ApiResult<Sett
             drop(conn);
             settled.given += 1;
         }
+        let conn = state.accounts.conn().await;
+        settled.removed += conn.execute("DELETE FROM providers WHERE agent_id IS NULL AND workspace_id = ?1", [state.workspace.id]).await?;
     }
     let conn = install.accounts.conn().await;
     settled.removed += conn.execute("DELETE FROM providers WHERE agent_id IS NULL AND workspace_id IS NULL", ()).await?;
@@ -486,8 +488,6 @@ fn short_error(e: reqwest::Error) -> String {
 pub async fn record(accounts: &Db, agent: Id, provider: Id, input: u64, output: u64) {
     let day = now() / 86_400_000;
     let (input, output) = (i64::try_from(input).unwrap_or(i64::MAX), i64::try_from(output).unwrap_or(i64::MAX));
-        let conn = state.accounts.conn().await;
-        settled.removed += conn.execute("DELETE FROM providers WHERE agent_id IS NULL AND workspace_id = ?1", [state.workspace.id]).await?;
     let conn = accounts.conn().await;
     let counted = conn
         .execute(
@@ -549,6 +549,20 @@ pub(crate) mod tests {
         assert!(catalog(&stored.kind, stored.kind().style, &stored.url, None).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The providers kept, as (id, agent, workspace, kind, its key opened).
+    async fn kept(state: &AppState) -> Vec<(Id, Option<Id>, Option<Id>, String, Option<String>)> {
+        let conn = state.accounts.conn().await;
+        let mut rows =
+            conn.query("SELECT id, agent_id, workspace_id, kind, key_sealed FROM providers ORDER BY id", ()).await.unwrap();
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            let id: Id = row.get(0).unwrap();
+            let key = row.get::<Option<String>>(4).unwrap().map(|s| crate::secrets::open(&state.layout, &purpose(id), &s).unwrap());
+            found.push((id, row.get(1).unwrap(), row.get(2).unwrap(), row.get(3).unwrap(), key));
+        }
+        found
     }
 
     #[tokio::test]
@@ -671,20 +685,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn usage_is_counted_per_agent_and_provider() {
-    /// The providers kept, as (id, agent, workspace, kind, its key opened).
-    async fn kept(state: &AppState) -> Vec<(Id, Option<Id>, Option<Id>, String, Option<String>)> {
-        let conn = state.accounts.conn().await;
-        let mut rows =
-            conn.query("SELECT id, agent_id, workspace_id, kind, key_sealed FROM providers ORDER BY id", ()).await.unwrap();
-        let mut found = Vec::new();
-        while let Some(row) = rows.next().await.unwrap() {
-            let id: Id = row.get(0).unwrap();
-            let key = row.get::<Option<String>>(4).unwrap().map(|s| crate::secrets::open(&state.layout, &purpose(id), &s).unwrap());
-            found.push((id, row.get(1).unwrap(), row.get(2).unwrap(), row.get(3).unwrap(), key));
-        }
-        found
-    }
-
         let (state, data, users) = crate::agent_tools::tests::workspace("provider-usage").await;
         record(&state.accounts, users[3].id, 7, 100, 20).await;
         record(&state.accounts, users[3].id, 7, 50, 5).await;

@@ -2231,10 +2231,10 @@ mod tests {
         let code = Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
         let zen = fake_zen().await;
         let choice = || async { crate::harness::setting::of(&state.db, Some(claude.id)).await };
+        let own_now = || async { crate::providers::own(&state, claude.id).await.unwrap().unwrap() };
         // A provider is only for an agent working through an API.
         let given = set_provider(&state, ada, claude, Some("opencode-zen"), Some(&zen), Some("zen-key-0000wxyz")).await;
         assert!(matches!(given, Err(ApiError::BadRequest(_))));
-        let own_now = || async { crate::providers::own(&state, claude.id).await.unwrap().unwrap() };
         crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("polybius".into())).await.unwrap();
         set_provider(&state, ada, claude, Some("opencode-zen"), Some(&zen), Some(" zen-key-0000wxyz ")).await.unwrap();
         let own = own_now().await;
