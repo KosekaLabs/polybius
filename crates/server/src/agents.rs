@@ -431,7 +431,7 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         .collect();
     // Through Polybius's harness: its own provider, the model chosen of those it lists, the efforts that model offers.
     let api = harness == Kind::Polybius;
-    let provider = if api { crate::providers::own(state, &choice).await } else { None };
+    let provider = if api { crate::providers::own(state, agent.id).await? } else { None };
     let efforts: Vec<Choice> = if api {
         let offered = choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default();
         offered.iter().map(|id| effort_choice(id)).collect()
@@ -499,8 +499,7 @@ pub async fn models(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<polybius_protocol::ProviderModels>> {
     let agent = for_head(&state, &me, id).await?;
-    let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
-    let Some(provider) = crate::providers::own(&state, &choice).await else {
+    let Some(provider) = crate::providers::own(&state, agent.id).await? else {
         let problem = Some("Set its provider up first.".to_owned());
         return Ok(Json(polybius_protocol::ProviderModels { models: Vec::new(), problem }));
     };
@@ -639,8 +638,8 @@ async fn choose_with(
     // Through Polybius's harness, what its provider says of the model (none if it does not list it).
     let facts = match (api, model) {
         (true, Some(model)) if !model.is_empty() => {
-            let provider = crate::providers::own(state, &choice)
-                .await
+            let provider = crate::providers::own(state, agent.id)
+                .await?
                 .ok_or_else(|| ApiError::BadRequest("Set the agent's provider up first.".into()))?;
             let listed = catalog_of(state, &provider).await.unwrap_or_default();
             Some(listed.into_iter().find(|m| m.id == model).map(|m| m.facts).unwrap_or_default())
@@ -735,10 +734,10 @@ pub async fn set_provider(
     if choice.kind() != Kind::Polybius {
         return Err(ApiError::BadRequest("Only an agent working through an API (Polybius) has a provider.".into()));
     }
-    let own = crate::providers::own(state, &choice).await;
+    let own = crate::providers::own(state, agent.id).await?;
     let before = own.as_ref().map(|p| p.kind.clone());
-    let id = crate::providers::set_own(state, me, agent, own, kind, url, key).await?;
-    let after = crate::providers::get(state, id).await?.map(|p| p.kind);
+    crate::providers::set_own(state, me, agent, own, kind, url, key).await?;
+    let after = crate::providers::own(state, agent.id).await?.map(|p| p.kind);
     tracing::info!("{} set up {}'s provider ({})", me.username, agent.username, after.as_deref().unwrap_or("?"));
     crate::harness::setting::change(&state.db, &agent.username, |choice| {
         if before != after {
@@ -746,7 +745,6 @@ pub async fn set_provider(
             choice.effort = None;
             choice.facts = None;
         }
-        choice.provider = Some(id.to_string());
     })
     .await
 }
@@ -967,10 +965,9 @@ pub async fn remove(state: &AppState, me: &User, agent: &User, erase_memory: boo
     if erase_memory {
         crate::memory::erase_all(&state.db, agent.id).await?;
     }
-    // Its own provider goes with it (its key with it).
-    let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
-    if let Some(own) = crate::providers::own(state, &choice).await {
-        crate::providers::remove_own(state, &own).await;
+    // Its own provider goes with it (its key with it; else as the server starts next, see `providers::settle`).
+    if let Err(e) = crate::providers::remove_own(state, agent.id).await {
+        tracing::warn!("{}'s provider could not be removed: {e:?}", agent.username);
     }
     {
         let _gate = state.writes.lock().await;
@@ -2237,9 +2234,10 @@ mod tests {
         // A provider is only for an agent working through an API.
         let given = set_provider(&state, ada, claude, Some("opencode-zen"), Some(&zen), Some("zen-key-0000wxyz")).await;
         assert!(matches!(given, Err(ApiError::BadRequest(_))));
+        let own_now = || async { crate::providers::own(&state, claude.id).await.unwrap().unwrap() };
         crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("polybius".into())).await.unwrap();
         set_provider(&state, ada, claude, Some("opencode-zen"), Some(&zen), Some(" zen-key-0000wxyz ")).await.unwrap();
-        let own = crate::providers::own(&state, &choice().await).await.unwrap();
+        let own = own_now().await;
         assert_eq!((own.kind.as_str(), own.url.as_str(), own.hint.as_deref()), ("opencode-zen", zen.as_str(), Some("…wxyz")));
         assert!(!own.sealed.as_deref().unwrap().contains("zen-key"), "the key is sealed");
         // Its catalog: the models Polybius speaks with, each with what Zen says of it.
@@ -2282,20 +2280,25 @@ mod tests {
         // Another kind: its key and model go; the key is never shown back.
         set_provider(&state, ada, claude, Some("anthropic"), None, None).await.unwrap();
         let now = choice().await;
-        let own = crate::providers::own(&state, &now).await.unwrap();
+        let own = own_now().await;
         assert_eq!((own.url.as_str(), own.hint.as_deref(), now.model.as_deref()), ("https://api.anthropic.com/v1", None, None));
-        assert!(crate::harness::native::target(&state, &now).await.is_err(), "no key, no model yet");
+        assert!(crate::harness::native::target(&state, claude.id, &now).await.is_err(), "no key, no model yet");
         // An OpenAI-compatible server waits for its address.
         set_provider(&state, ada, claude, Some("openai-compatible"), None, None).await.unwrap();
-        let own = crate::providers::own(&state, &choice().await).await.unwrap();
+        let own = own_now().await;
         assert_eq!(own.url, "");
         assert_eq!(catalog_of(&state, &own).await.unwrap_err(), "give its address first");
         // Its provider goes with it.
         let made = make(&state, ada, &polybius_protocol::NewAgent { name: "Ari".into(), username: "ari".into(), harness: Some("polybius".into()) }, Some(code.clone())).await.unwrap();
         set_provider(&state, ada, &made, Some("opencode-zen"), None, Some("k-0000abcd")).await.unwrap();
-        let theirs = crate::providers::own(&state, &crate::harness::setting::of(&state.db, Some(made.id)).await).await.unwrap();
+        assert!(crate::providers::own(&state, made.id).await.unwrap().is_some());
         remove(&state, ada, &made, true).await.unwrap();
-        assert!(crate::providers::get(&state, theirs.id).await.unwrap().is_none());
+        assert!(crate::providers::own(&state, made.id).await.unwrap().is_none());
+        let conn = state.accounts.conn().await;
+        let mut rows = conn.query("SELECT COUNT(*) FROM providers WHERE agent_id = ?1", [made.id]).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0, "its key went with it");
+        drop(rows);
+        drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

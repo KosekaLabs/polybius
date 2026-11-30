@@ -440,7 +440,6 @@ pub(crate) mod tests {
             url,
             sealed: None,
             hint: None,
-            shared: false,
         };
         let key = Some("sk-real-0000a1b2".to_owned());
         let pass = issue(&state.accounts, users[3].id, provider.id, Style::OpenAi, &provider.url, key, vec!["qwen3:8b".into()])

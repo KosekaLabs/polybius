@@ -198,11 +198,15 @@ impl Target {
     }
 }
 
-/// The agent's model, as its setup says (`choice`), or why it cannot work through it (in words that follow "I work
-/// through an API, but").
-pub async fn target(state: &AppState, choice: &super::setting::Choice) -> Result<Target, String> {
-    let provider = crate::providers::named(state, choice.provider.as_deref())
+/// The agent `agent`'s model, as its setup says (`choice`) with its own provider, or why it cannot work through it (in
+/// words that follow "I work through an API, but").
+pub async fn target(state: &AppState, agent: Id, choice: &super::setting::Choice) -> Result<Target, String> {
+    let provider = crate::providers::own(state, agent)
         .await
+        .map_err(|e| {
+            tracing::error!("Agent {agent}'s provider could not be read: {e:?}");
+            words("my provider could not be read on this server (it is said in its log)").to_string()
+        })?
         .ok_or_else(|| words("no provider is set up for me (a head sets one up in my setup, in the settings)").to_string())?;
     let model = choice
         .model
@@ -250,7 +254,7 @@ async fn current(state: &AppState, agent: Id, mut choice: super::setting::Choice
     if !stale || !READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(agent) {
         return choice;
     }
-    let (Some(model), Some(provider)) = (choice.model.clone(), crate::providers::own(state, &choice).await) else {
+    let (Some(model), Ok(Some(provider))) = (choice.model.clone(), crate::providers::own(state, agent).await) else {
         return choice;
     };
     let key = provider.key(&state.layout).ok().flatten();
@@ -282,8 +286,8 @@ pub async fn unable(state: &AppState, agent: Option<Id>, choice: &super::setting
             words("I work through an API, but Polybius's own program is not where it started from (it restarts soon)").to_string(),
         );
     }
-    agent?;
-    if let Err(problem) = target(state, choice).await {
+    let agent = agent?;
+    if let Err(problem) = target(state, agent, choice).await {
         return Some(words("I work through an API, but {problem}").with("problem", problem).to_string());
     }
     if crate::gateway::address().is_none() {
@@ -310,7 +314,7 @@ pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls
         return refused(words("This agent does not work through Polybius's harness any more: its session ends.").to_string());
     }
     let choice = current(state, agent, choice).await;
-    let target = match target(state, &choice).await {
+    let target = match target(state, agent, &choice).await {
         Ok(target) => target,
         Err(problem) => return refused(words("I cannot reach my model: {problem}.").with("problem", problem).to_string()),
     };
