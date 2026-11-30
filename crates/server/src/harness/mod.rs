@@ -170,6 +170,9 @@ pub enum HarnessEvent {
     CompactingEnded { error: Option<String> },
     /// A turn's end: its answer (as the harness gave it), and whether it failed.
     Result { text: String, is_error: bool },
+    /// Its harness says something went wrong that ends nothing (Polybius's own harness's `harness_error`: lines of its
+    /// conversation's file it could not read), for the server's log.
+    Fault { text: String },
     /// Anything else it said: it shows it alive, and means nothing more.
     Other,
 }

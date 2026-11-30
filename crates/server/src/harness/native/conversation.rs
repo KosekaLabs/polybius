@@ -138,6 +138,11 @@ enum Line {
     Window {
         window: Window,
     },
+    /// The lines of the file (numbered from 1) found that could not be read, once they were told (see
+    /// `Conversation::unread`): loaded again, they are not told again.
+    Unread {
+        unread: Vec<usize>,
+    },
 }
 
 /// A compaction of a conversation, as its line keeps it: when (in milliseconds since the epoch), how many of its
@@ -189,6 +194,9 @@ pub struct Conversation {
     /// The windows its models' providers said they have, by model, when they said it (an overflow's words, see
     /// `model::stated_window`): kept for the session, as the catalog may not say it, or say it wrong.
     pub windows: BTreeMap<String, u64>,
+    /// The whole lines of its file (numbered from 1) that could not be read as it loaded, and were not told before:
+    /// what they held is not in the conversation, and the session is to say so (see `told_unread`).
+    pub unread: Vec<usize>,
     /// Its file, opened and locked while the session runs (see `prune`).
     _lock: Option<std::fs::File>,
 }
@@ -221,6 +229,7 @@ impl Conversation {
             todos: Value::Array(Vec::new()),
             mode: None,
             windows: BTreeMap::new(),
+            unread: Vec::new(),
             _lock: lock,
         }
     }
@@ -229,7 +238,9 @@ impl Conversation {
     /// from where it says), and made whole for a model to read it again. A last line cut short (the process killed as
     /// it wrote it) is cut off the file, so what is written next starts a line of its own; and every tool use left
     /// without its result, wherever it is (the session stopped mid-step, then went on), is answered as interrupted
-    /// right after it, as both APIs ask (a result with no use before it goes), the mending kept as a line of its own.
+    /// right after it, as both APIs ask (a result with no use before it goes), the mending kept as a line of its own. A
+    /// whole line that cannot be read is left out, and noted (`unread`) for the session to say, never passed over in
+    /// silence.
     pub fn load(path: PathBuf) -> Option<Conversation> {
         let bytes = std::fs::read(&path).ok()?;
         let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |end| end + 1);
@@ -240,7 +251,12 @@ impl Conversation {
             }
         }
         let mut conversation = Conversation::empty(path);
-        for line in bytes[..whole].split(|b| *b == b'\n') {
+        let (mut unread, mut told) = (Vec::new(), Vec::new());
+        for (number, line) in bytes[..whole].split(|b| *b == b'\n').enumerate() {
+            // (An empty line holds nothing: the piece after the last line's end, say.)
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
             match serde_json::from_slice::<Line>(line) {
                 Ok(Line::Message { message }) => conversation.messages.push(message),
                 Ok(Line::Todos { todos }) => conversation.todos = todos,
@@ -253,14 +269,24 @@ impl Conversation {
                 Ok(Line::Window { window }) => {
                     conversation.windows.insert(window.model, window.tokens);
                 }
-                Err(_) => {}
+                Ok(Line::Unread { unread }) => told.extend(unread),
+                Err(_) => unread.push(number + 1),
             }
         }
+        conversation.unread = unread.into_iter().filter(|n| !told.contains(n)).collect();
         let before = conversation.messages.clone();
         if mended(&mut conversation.messages) {
             conversation.mended_from(&before);
         }
         Some(conversation)
+    }
+
+    /// Notes that the lines found unread as it loaded were told (see `unread`), so that they are not told again.
+    pub fn told_unread(&mut self) {
+        let unread = std::mem::take(&mut self.unread);
+        if !unread.is_empty() {
+            self.keep_synced(&Line::Unread { unread });
+        }
     }
 
     /// Keeps the conversation as it is now, mended from what it was (`before`): a line that says from which message
@@ -434,6 +460,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_is_told_once_never_passed_over() {
+        let folder = folder("unread");
+        let path = Conversation::file(&folder, "s1");
+        let mut conversation = Conversation::new(path.clone());
+        conversation.push(Message::user("One."));
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"message\":{\"role\":7}}\n").unwrap();
+        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Two.".into() }] });
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"not json\n").unwrap();
+        let mut loaded = Conversation::load(path.clone()).unwrap();
+        assert_eq!(loaded.messages.len(), 2, "what can be read is loaded");
+        assert_eq!(loaded.unread, [2, 4], "the others are noted, the last whole line too");
+        loaded.told_unread();
+        assert!(loaded.unread.is_empty());
+        // Told once: loaded again, they are not told again; a new one is.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"todos\"\n").unwrap();
+        let again = Conversation::load(path.clone()).unwrap();
+        assert_eq!(again.unread, [6]);
+        assert_eq!(again.messages.len(), 2);
     }
 
     #[test]

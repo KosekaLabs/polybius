@@ -634,6 +634,9 @@ pub async fn follow(
                             job.seat().place.0
                         );
                     }
+                    HarnessEvent::Fault { ref text } => {
+                        tracing::error!("An agent's work in channel {}: {text}", job.seat().place.0);
+                    }
                     HarnessEvent::CompactingEnded { ref error } => {
                         job.tools(&event);
                         if let Some(why) = error {

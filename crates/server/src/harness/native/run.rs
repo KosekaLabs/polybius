@@ -105,7 +105,7 @@ pub fn main(config: Option<&String>) -> mabe::Result<()> {
 /// one turn does.
 pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static, out: Out) {
     let path = Conversation::file(&config.conversations, &config.session);
-    let conversation = if config.resuming {
+    let mut conversation = if config.resuming {
         match Conversation::load(path.clone()) {
             Some(conversation) => conversation,
             None => {
@@ -118,6 +118,20 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
     } else {
         Conversation::new(path.clone())
     };
+    // (Lines of its file it could not read are said to Polybius, for its log, and to the model, at the head of what it
+    // reads next: what they held is missing.)
+    if !conversation.unread.is_empty() {
+        let lines = conversation.unread.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let why = format!(
+            "lines {lines} of this session's conversation file ({}) could not be read: what they held (messages, the plan, \
+             a compaction) is left out of the conversation",
+            path.display()
+        );
+        eprintln!("Polybius's harness: {why}.");
+        out.emit(&json!({ "type": "system", "subtype": "harness_error", "error": why, "session_id": config.session }));
+        conversation.push(Message::user(format!("(Polybius's harness: {why}. Ask about what is missing if it matters.)")));
+        conversation.told_unread();
+    }
     super::conversation::prune(&config.conversations, &path, KEPT);
     let (send, inbox) = mpsc::unbounded_channel();
     let told = std::fs::read_to_string(&config.system).unwrap_or_default();

@@ -1720,6 +1720,9 @@ impl Task {
                         self.at.place.0
                     );
                 }
+                Wake::Happened(Some(Happening::Fault { why })) => {
+                    tracing::error!("{}'s session in channel {}: {why}", self.me.username, self.at.place.0);
+                }
                 Wake::Happened(Some(Happening::Spent(spent))) => {
                     crate::usage::spent(&self.state.db, self.me.id, self.at.place, &spent).await;
                 }

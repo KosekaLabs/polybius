@@ -340,6 +340,10 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
             Some("status") => {
                 vec![HarnessEvent::CompactingEnded { error: event["compact_error"].as_str().map(str::to_owned) }]
             }
+            // Something that went wrong in Polybius's own harness and ends nothing: for the server's log.
+            Some("harness_error") => {
+                vec![HarnessEvent::Fault { text: event["error"].as_str().unwrap_or("something went wrong").to_owned() }]
+            }
             // What a request that summarised the conversation took (Polybius's own harness), counted as any.
             Some("compact_usage") => spent_of(event).map(HarnessEvent::Spent).into_iter().collect(),
             Some("compact_boundary") => {
