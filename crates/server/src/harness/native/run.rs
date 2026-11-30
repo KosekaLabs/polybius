@@ -12,8 +12,12 @@
 //!   text, or what went wrong, with the turn's usage and the model's window).
 //! - **Its loop:** the model is asked (`model`), its tool uses run one after the other (`tools`: Polybius's own here,
 //!   in the container, and the server's workspace tools over their socket), their results given back, until it answers
-//!   without one. A command that ends in the background is told to it: in the turn under way,
-//!   else in a turn of its own (as Claude Code does).
+//!   without one, or has used `MOST_STEPS` tools in the turn (the turn then ends, saying so). A command that ends in the
+//!   background is told to it: in the turn under way, else in a turn of its own (as Claude Code does).
+//! - **Its context:** each request's usage, as its provider reports it, says how full the window is; for a model whose
+//!   window its catalog does not say, the window is taken to be `model::GUESSED_WINDOW`, and the conversation's size is
+//!   estimated before each request (and stands for the usage when the provider reports none), so Polybius rolls the
+//!   session over before it overflows, and a request that would not fit is not sent but told as an overflow.
 //! - **Its conversation** is kept in the place's folder as it goes (`conversation`), and a resumed session loads it.
 //! - **Its model** is reached through Polybius's gateway: before each request, the server says where and with which
 //!   token over the workspace tools' socket (`harness::native::gate`), so the session survives a restart of the server,
@@ -42,6 +46,9 @@ use super::{
 
 /// How many conversations of a place are kept besides the one under way.
 const KEPT: usize = 5;
+
+/// The most tool uses in one turn: past them, the turn ends, saying so.
+const MOST_STEPS: usize = 200;
 
 /// What comes to the loop: a message sent in, news of the shell, or the input's end.
 #[derive(Debug)]
@@ -102,11 +109,23 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
     super::conversation::prune(&config.conversations, &path, KEPT);
     let (send, inbox) = mpsc::unbounded_channel();
     let told = std::fs::read_to_string(&config.system).unwrap_or_default();
-    let system = prompt::system(&config.permissions, &told, config.memory.as_deref(), &config.instructions);
     let tmp = config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
     let workspace = config.workspace.clone().map(|w| tools::workspace::Workspace { socket: w.socket, flags: w.flags });
-    let (mut tools, mut heard) =
-        Tools::new(&config.session, &tmp, config.home.clone(), &config.permissions, config.approvals.clone(), workspace);
+    // (A plan approved earlier in the session is still approved: its mode is kept with its conversation.)
+    let mode = match conversation.mode.as_deref() {
+        Some("accept-edits") if config.permissions == "plan" => "accept-edits",
+        _ => config.permissions.as_str(),
+    };
+    let system = prompt::system(mode, &told, config.memory.as_deref(), &config.instructions);
+    let (mut tools, mut heard) = Tools::new(
+        &config.session,
+        &tmp,
+        config.home.clone(),
+        mode,
+        super::permissions::Caller::Native,
+        config.approvals.clone(),
+        workspace,
+    );
     tools.todos = conversation.todos.clone();
     {
         let send = send.clone();
@@ -252,10 +271,11 @@ impl Agent {
         let mut last = Usage::default();
         let mut window = None;
         let mut steps = 0u32;
+        let mut tool_steps = 0usize;
         loop {
             self.take_waiting();
             let specs = self.tools.specs();
-            let (answer, endpoint) = match self.ask(&specs).await {
+            let (mut answer, endpoint) = match self.ask(&specs).await {
                 Ok(asked) => asked,
                 Err(why) => {
                     self.result(&why, true, &used, &last, window, steps, started);
@@ -263,7 +283,11 @@ impl Agent {
                 }
             };
             steps += 1;
-            window = endpoint.window.or(window);
+            // (A window the catalog does not say is guessed; a usage the provider does not report, estimated.)
+            window = Some(endpoint.window.unwrap_or(model::GUESSED_WINDOW));
+            if answer.usage == Usage::default() {
+                answer.usage.input = model::estimate(&self.system, &specs, &self.conversation.messages);
+            }
             used.add(&answer.usage);
             last = answer.usage;
             self.model.clone_from(&endpoint.model);
@@ -284,6 +308,7 @@ impl Agent {
                 return;
             }
             let mut results = Vec::new();
+            tool_steps += uses.len();
             for (id, name, input) in uses {
                 // (A workspace tool by the name Claude Code gives it; the plan's tool by its own.)
                 let prefix = tools::workspace::prefix();
@@ -294,6 +319,12 @@ impl Agent {
                 };
                 if name.strip_prefix(&prefix) == Some("todo_write") && !outcome.is_error {
                     self.conversation.set_todos(self.tools.todos.clone());
+                }
+                // (Its plan approved, the mode it switched to is kept, for a session that goes on later.)
+                if self.conversation.mode.as_deref() != Some(self.tools.mode.as_str())
+                    && self.tools.mode != self.config.permissions
+                {
+                    self.conversation.set_mode(&self.tools.mode);
                 }
                 let outcome = self.stamped(outcome);
                 self.out.emit(&json!({
@@ -310,6 +341,15 @@ impl Agent {
                 results.push(Block::ToolResult { id, text: outcome.text, is_error: outcome.is_error, images: outcome.images });
             }
             self.conversation.push(Message { role: Role::User, content: results });
+            if tool_steps >= MOST_STEPS {
+                let text = format!(
+                    "This turn used {tool_steps} tools, more than the {MOST_STEPS} a turn may: it ends here, its last step \
+                     done. Say where the work stands, and go on in the next turn."
+                );
+                self.conversation.push(Message::user(format!("(Polybius ended your turn: {text})")));
+                self.result(&text, false, &used, &last, window, steps, started);
+                return;
+            }
         }
     }
 
@@ -324,40 +364,73 @@ impl Agent {
         outcome
     }
 
-    /// Asks the model, with the conversation as it is: tried again while it fails for a reason that passes.
+    /// Asks the model, with the conversation as it is: tried again while it fails for a reason that passes (`ATTEMPTS`
+    /// times, waiting `MOST_WAIT` in all at most), with a token asked anew once when the gateway refuses it, and once
+    /// more with the conversation mended when the provider refuses what it holds (see `model::mend`); a conversation
+    /// that does not fit, or cannot be mended, is told so that Polybius rolls the session over.
     async fn ask(&mut self, specs: &[model::ToolSpec]) -> Result<(model::Answer, Endpoint), String> {
-        let mut token_asked = false;
-        let mut last = String::new();
-        for attempt in 1..=model::ATTEMPTS {
-            let endpoint = match self.endpoint().await {
-                Ok(endpoint) => endpoint,
-                Err(why) => return Err(why),
-            };
-            match model::ask(&self.client, &endpoint, &self.system, specs, &self.conversation.messages).await {
-                Ok(answer) => return Ok((answer, endpoint)),
-                Err(Failure::Final(why)) => return Err(why),
-                Err(Failure::Token(why)) if token_asked => return Err(why),
-                Err(Failure::Token(_)) => token_asked = true,
-                Err(Failure::Passing { why, after }) => {
-                    last = why;
-                    if attempt < model::ATTEMPTS {
-                        tokio::time::sleep(model::backoff(attempt, after)).await;
-                    }
+        let mut fresh = false;
+        let mut mended = false;
+        let mut waited = std::time::Duration::ZERO;
+        let mut attempt = 0;
+        let last = loop {
+            attempt += 1;
+            let endpoint = self.endpoint(fresh).await?;
+            // (A model whose window is not known: what would not fit the one guessed is not sent.)
+            if endpoint.window.is_none() {
+                let estimated = model::estimate(&self.system, specs, &self.conversation.messages);
+                if estimated > model::GUESSED_WINDOW {
+                    return Err(format!(
+                        "{}: the conversation holds about {estimated} tokens, more than the {} this model is taken to \
+                         read (its catalog does not say its window).",
+                        model::OVERFLOW,
+                        model::GUESSED_WINDOW
+                    ));
                 }
             }
-        }
-        Err(format!("{last} (tried {} times)", model::ATTEMPTS))
+            match model::ask(&self.client, &endpoint, &self.system, specs, &self.conversation.messages).await {
+                Ok(answer) => return Ok((answer, endpoint)),
+                Err(Failure::Overflow(why)) => return Err(format!("{}: {why}", model::OVERFLOW)),
+                Err(Failure::Final { why, status: Some(400) }) if !mended => {
+                    if !model::mend(&mut self.conversation.messages, &why) {
+                        return Err(why);
+                    }
+                    mended = true;
+                    self.conversation.rewrite();
+                }
+                Err(Failure::Final { why, status: Some(400) }) => {
+                    return Err(format!("{}: {why}", model::UNREADABLE));
+                }
+                Err(Failure::Final { why, .. }) => return Err(why),
+                Err(Failure::Token(why)) if fresh => return Err(why),
+                Err(Failure::Token(_)) => fresh = true,
+                Err(Failure::Passing { why, after }) => {
+                    if attempt >= model::ATTEMPTS {
+                        break why;
+                    }
+                    let wait = model::backoff(attempt, after);
+                    if waited + wait > model::MOST_WAIT {
+                        break why;
+                    }
+                    tokio::time::sleep(wait).await;
+                    waited += wait;
+                }
+            }
+        };
+        Err(format!("{last} (tried {attempt} times, over {} s)", waited.as_secs()))
     }
 
-    /// Where the model is reached now: the configuration's (in the tests), else as the server says.
-    async fn endpoint(&self) -> Result<Endpoint, String> {
+    /// Where the model is reached now: the configuration's (in the tests), else as the server says (a token made anew
+    /// when `fresh`).
+    async fn endpoint(&self, fresh: bool) -> Result<Endpoint, String> {
         if let Some(fixed) = &self.config.endpoint {
             return Ok(fixed.clone());
         }
         let Some(workspace) = &self.tools.workspace else {
             return Err("Polybius's harness has no way to its model here (no workspace socket).".into());
         };
-        let answer = workspace.ask(json!({ "gate": "model" }), Some(std::time::Duration::from_secs(30))).await?;
+        let asked = json!({ "gate": "model", "fresh": fresh });
+        let answer = workspace.ask(asked, Some(std::time::Duration::from_secs(30))).await?;
         if answer["ok"] != true {
             return Err(answer["text"].as_str().unwrap_or("Polybius gave no model to work with.").to_owned());
         }

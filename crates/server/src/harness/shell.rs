@@ -5,7 +5,9 @@
 //! machine) is browsing; one only reading (`cat`, `head`, `sed -n`, `git log`…) is reading; one writing files (its
 //! output into a file, `tee`, `sed -i`, `cp`, `mv`, `mkdir`, a heredoc into a file, a script given to Python, Node, Perl
 //! or Ruby that writes files and runs nothing) is editing, as the harness's own tools that write a file are; anything
-//! else (a build, a test, a loop) is executing. A guess from the words alone, never run: when in doubt, executing.
+//! else (a build, a test, a loop) is executing. A guess from the words alone, never run: when in doubt, executing. It
+//! labels steps, nothing more: what the permission modes let through is judged apart, strictly
+//! (`harness::native::commands`).
 
 use polybius_protocol::ToolUse;
 
@@ -38,14 +40,6 @@ pub fn used(command: &str) -> ToolUse {
         Some(Part::Reading) => ToolUse::Reading,
         _ => ToolUse::Executing,
     }
-}
-
-/// Whether a command only reads and searches (each of its commands changes nothing, reads, filters or searches), as a
-/// permission mode that lets reading through takes it (see `harness::native::permissions`).
-pub fn read_only(command: &str) -> bool {
-    let (line, script) = heredocs(command);
-    let parts: Vec<Part> = commands(&line).iter().map(|words| part(words, &script)).collect();
-    !parts.is_empty() && parts.iter().all(|p| *p <= Part::Searching)
 }
 
 /// The command without its heredocs' bodies, and those bodies (one after the other).

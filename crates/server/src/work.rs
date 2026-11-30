@@ -1787,12 +1787,14 @@ async fn set_up_with(
     // A resident session's sockets are in a folder of its own, which its container sees whole: the server back from a
     // restart opens them again there (see `keeper`).
     let sockets = resident.then(|| state.layout.session_sockets(job.seat()));
-    // Outside bypass, what the mode would ask about is asked in the conversation (see `approvals`).
+    // The mode the work is in, which a plan approved switches (see `approvals::SessionMode`); outside bypass, what the
+    // mode would ask about is asked in the conversation (see `approvals`).
+    let mode = crate::approvals::SessionMode::new(permissions);
     let desk = if permissions == "bypass" {
         None
     } else {
         let at = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: me.clone() };
-        crate::approvals::Desk::open_in(state, at, sockets.as_deref())
+        crate::approvals::Desk::open_in(state, at, sockets.as_deref(), mode.clone())
             .inspect_err(|problem| {
                 tracing::warn!("The agent cannot ask the conversation, so what it asks is refused: {problem}")
             })
@@ -1852,7 +1854,7 @@ async fn set_up_with(
     let tools = crate::agent_tools::Tools::open_in(state, caller, sockets.as_deref())
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok()
-        .map(|tools| tools.reading_server(reads_server).remembering(memory.is_some()));
+        .map(|tools| tools.reading_server(reads_server).remembering(memory.is_some()).following_mode(mode));
     let here = match &tools {
         Some(_) => crate::agent_tools::address(state, channel, thread_root, me.id).await,
         None => None,

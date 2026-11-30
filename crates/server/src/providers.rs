@@ -483,7 +483,7 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
     let label = m["display_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or(&id).trim().to_owned();
     let count = |v: &Value| v.as_u64().filter(|n| *n > 0);
     let words = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
-    let mut facts = crate::harness::setting::ModelFacts::default();
+    let mut facts = crate::harness::setting::ModelFacts { read: crate::harness::setting::FACTS, ..Default::default() };
     match (kind, style) {
         (ZEN, _) => {
             // (Its own API, where it is: the one it recommends if Polybius speaks it, else either it speaks.)
@@ -500,13 +500,34 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
             facts.window = count(&m["limit"]["context"]);
             facts.output = count(&m["limit"]["output"]);
             facts.images = words(&m["modalities"]["input"]).iter().any(|i| i.starts_with("image"));
-            facts.efforts = words(&m["capabilities"]["reasoning"]["effort"]);
+            let reasoning = &m["capabilities"]["reasoning"];
+            facts.efforts = words(&reasoning["effort"]);
+            // (Through Anthropic's API: adaptively for a model that sets its effort itself (Claude 4.6 on, whose list
+            // of efforts goes to `max`, or that takes no budget), with a budget for one before; through OpenAI's, its
+            // thoughts given back in the field its catalog names.)
+            if reasoning["supported"] == true {
+                if api == "messages" {
+                    let budget = reasoning["budget"].is_object();
+                    let adaptive = !facts.efforts.is_empty() && (!budget || facts.efforts.iter().any(|e| e == "max"));
+                    facts.thinking = Some(if adaptive { "adaptive" } else { "budget" }.to_owned());
+                }
+                facts.reasoning_field = apis[api]["compatibility"]["reasoning_field"].as_str().map(str::to_owned);
+            }
         }
         (_, Style::Anthropic) => {
             facts.window = count(&m["max_input_tokens"]);
             facts.output = count(&m["max_tokens"]);
             facts.images = true;
             facts.efforts = crate::agents::EFFORTS.iter().map(|(e, _)| (*e).to_owned()).collect();
+            // (What its capabilities say of its thinking: adaptive, else with a budget.)
+            let thinking = &m["capabilities"]["thinking"];
+            facts.thinking = if thinking["types"]["adaptive"]["supported"] == true {
+                Some("adaptive".to_owned())
+            } else if thinking["types"]["enabled"]["supported"] == true || thinking["supported"] == true {
+                Some("budget".to_owned())
+            } else {
+                None
+            };
         }
         _ => {
             facts.window = count(&m["context_length"]).or_else(|| count(&m["context_window"]));

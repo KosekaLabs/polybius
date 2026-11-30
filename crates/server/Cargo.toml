@@ -34,6 +34,9 @@ getrandom = "0.4.3"
 # The first page of a PDF sent, drawn for its miniature (`files::page`).
 hayro = { version = "0.9.0", features = ["embed-fonts"] }
 hkdf = "0.12.4"
+# Pictures made to fit before they go to a model (`harness::native::tools::images`): PNG and JPEG alone, both already
+# built for the miniatures of PDFs.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Each person's time, in their time zone (its rules bundled, so a server without them still has them).
 jiff = { version = "1.0.1", features = ["tzdb-bundle-always"] }
 libc = "0.2.191"

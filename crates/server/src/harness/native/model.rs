@@ -11,10 +11,17 @@
 //!   written). Thinking blocks are given back as they came; the prompt is cached (`cache_control`, the top-level form,
 //!   which puts the cache's mark on the last block).
 //!
-//! A request that fails for a reason that passes (429, 5xx, Anthropic's `overloaded_error`, the connection, a stream
-//! cut short) is tried again after a while that grows (or the time `retry-after` says), up to `ATTEMPTS`; any other
-//! failure ends the turn with the provider's own words (so a context that no longer fits reads as such, see
-//! `rollover::overflowed`).
+//! - **Thinking:** an Anthropic model thinks as its catalog says it can (`Endpoint::thinking`): adaptively for those that
+//!   decide how much themselves (Claude 4.6 on), its thoughts summarized, or with a budget for those before; an
+//!   OpenAI-compatible model is given back its thoughts in the field its catalog names (`reasoning_field`, Zen's
+//!   `compatibility.reasoning_field`), and no other is (a server that does not know the field may refuse it).
+//! - **Failures:** a request that fails for a reason that passes (429, 5xx, Anthropic's `overloaded_error`, the
+//!   connection, a stream cut short, an error inside the stream of the same kinds) is tried again after a while that
+//!   grows (or the time `retry-after` says), up to `ATTEMPTS` and two minutes of waiting in all (`MOST_WAIT`); a
+//!   context that no longer fits the model's window, whatever words or code its provider says it with (`overflow`), is
+//!   told as Claude Code tells it (`OVERFLOW`), so Polybius rolls the session over; a request refused for what the
+//!   stored conversation holds (a picture the model does not take, tool uses' ids its API does not accept) is mended and
+//!   tried once more (`mend`); any other failure ends the turn with the provider's own words.
 
 use std::time::Duration;
 
@@ -49,6 +56,15 @@ pub struct Endpoint {
     pub output: Option<u64>,
     #[serde(default)]
     pub images: bool,
+    /// How an Anthropic model thinks, as its catalog says (`adaptive`, `budget`; none: it is not asked to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// The field an OpenAI-compatible model is given its thoughts back in, when its catalog names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+    /// Whether the most it may write is sent as `max_completion_tokens` (OpenAI's own API), not `max_tokens`.
+    #[serde(default)]
+    pub completion_tokens: bool,
 }
 
 /// A tool, as the model is offered it.
@@ -94,19 +110,183 @@ pub enum Failure {
         why: String,
         after: Option<Duration>,
     },
-    /// The token was refused: asked again of the server, then tried again once.
+    /// The token was refused: asked anew of the server, then tried again once.
     Token(String),
-    Final(String),
+    /// The conversation no longer fits the model's window (see `overflow`).
+    Overflow(String),
+    /// Refused for good: with the status, when an HTTP one said it (a 400 may be mended, see `mend`).
+    Final {
+        why: String,
+        status: Option<u16>,
+    },
 }
 
-/// How many times a request is tried, at most, while it fails for a reason that passes.
+/// How many times a request is tried, at most, while it fails for a reason that passes, and the longest it waits in all
+/// meanwhile (what `retry-after` says included).
 pub const ATTEMPTS: u32 = 8;
+pub const MOST_WAIT: Duration = Duration::from_secs(120);
 
 /// How long to wait before the attempt after `attempt` (counting from 1): 2, 4, 8… seconds, a minute at most, or what
 /// the provider said.
 pub fn backoff(attempt: u32, said: Option<Duration>) -> Duration {
     let grown = Duration::from_secs(2u64.saturating_pow(attempt.min(6))).min(Duration::from_secs(60));
-    said.map_or(grown, |said| said.min(Duration::from_secs(300)))
+    said.map_or(grown, |said| said.min(MOST_WAIT))
+}
+
+/// How a turn that ran out of room is told, as Claude Code tells it, so Polybius rolls the session over (see
+/// `rollover::overflowed`); and how one whose conversation its model refused even mended is told, for the same.
+pub const OVERFLOW: &str = "Prompt is too long";
+pub const UNREADABLE: &str = "The conversation can no longer be read by this model";
+
+/// The window a model is taken to have when its catalog does not say it, in tokens: the smallest of today's models
+/// that work with tools take as much.
+pub const GUESSED_WINDOW: u64 = 128_000;
+
+/// Whether a provider's error says the conversation no longer fits the model's window: by its code or type
+/// (OpenAI's `context_length_exceeded`, Anthropic's `request_too_large`, others' alike), or its words (Anthropic's
+/// "prompt is too long", OpenAI's "maximum context length", and the other providers' own, the Asian ones' among them).
+pub fn overflow(code: &str, words: &str) -> bool {
+    const CODES: [&str; 6] = [
+        "context_length_exceeded",
+        "request_too_large",
+        "context_window_exceeded",
+        "model_context_window_exceeded",
+        "string_above_max_length",
+        "tokens_limit_reached",
+    ];
+    const WORDS: [&str; 14] = [
+        "prompt is too long",
+        "maximum context length",
+        "context length",
+        "context window",
+        "context_length_exceeded",
+        "exceeds the maximum number of tokens",
+        "exceed context limit",
+        "too many tokens",
+        "token limit",
+        "input is too long",
+        "input length",
+        "prompt exceeds max length",
+        "range of input length",
+        "request too large",
+    ];
+    let (code, words) = (code.to_lowercase(), words.to_lowercase());
+    CODES.iter().any(|c| code.contains(c)) || WORDS.iter().any(|w| words.contains(w))
+}
+
+/// What a provider's error says: its code (or type) and its words, from an answer's body or a stream's event.
+fn error_parts(error: &Value) -> (String, String) {
+    let error = if error["error"].is_object() { &error["error"] } else { error };
+    let code = [&error["code"], &error["type"], &error["status"]]
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned).or_else(|| v.as_u64().map(|n| n.to_string())))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = error["message"].as_str().or_else(|| error.as_str()).unwrap_or("the model failed").to_owned();
+    (code, words)
+}
+
+/// How an error inside an answer's stream is taken, as its HTTP status would be: for a while if it says the provider is
+/// busy or failed on its side (a rate limit, overloaded, a server error), a context that does not fit as such, anything
+/// else for good.
+fn stream_failure(error: &Value) -> Failure {
+    let (code, words) = error_parts(error);
+    let why = format!("API Error: {words}");
+    if overflow(&code, &words) {
+        return Failure::Overflow(why);
+    }
+    let lower = code.to_lowercase();
+    let passing = [
+        "rate_limit",
+        "overloaded",
+        "server_error",
+        "api_error",
+        "internal",
+        "unavailable",
+        "timeout",
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "529",
+    ];
+    if passing.iter().any(|p| lower.contains(p)) || words.to_lowercase().contains("overloaded") {
+        return Failure::Passing { why, after: None };
+    }
+    Failure::Final { why, status: None }
+}
+
+/// Mends the conversation for a request its provider refused (a 400, its words `why`) for what the conversation holds,
+/// if it can: a picture the model does not take, each replaced by a note; tool uses' ids its API does not accept, each
+/// written anew in a form every API takes (nine letters and digits, the same for a use and its result). Whether it
+/// changed anything (then the request is tried once more).
+pub fn mend(messages: &mut [Message], why: &str) -> bool {
+    let lower = why.to_lowercase();
+    let mut changed = false;
+    if lower.contains("image") || lower.contains("picture") || lower.contains("vision") {
+        for message in messages.iter_mut() {
+            for block in &mut message.content {
+                if let Block::ToolResult { text, images, .. } = block
+                    && !images.is_empty()
+                {
+                    images.clear();
+                    text.push_str("\n\n(A picture was here, which this model refused.)");
+                    changed = true;
+                }
+            }
+        }
+    }
+    if lower.contains("tool") && (lower.contains("id") || lower.contains("pattern")) {
+        for message in messages.iter_mut() {
+            for block in &mut message.content {
+                if let Block::ToolUse { id, .. } | Block::ToolResult { id, .. } = block {
+                    let fresh = portable_id(id);
+                    if *id != fresh {
+                        *id = fresh;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// A tool use's id in a form every API takes: nine letters and digits, from the id it had (so a use and its result stay
+/// paired).
+fn portable_id(id: &str) -> String {
+    if id.len() == 9 && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return id.to_owned();
+    }
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(id.as_bytes());
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    hash.iter().take(9).map(|b| LETTERS[usize::from(*b) % LETTERS.len()] as char).collect()
+}
+
+/// About how many tokens a request holds: its text's characters by four, a picture's as Anthropic counts one at its
+/// most (about 1600), for a model whose window is known only so (see `run`'s use).
+pub fn estimate(system: &str, tools: &[ToolSpec], messages: &[Message]) -> u64 {
+    let mut chars = system.len();
+    let mut pictures = 0u64;
+    for tool in tools {
+        chars += tool.name.len() + tool.description.len() + tool.schema.to_string().len();
+    }
+    for message in messages {
+        for block in &message.content {
+            chars += match block {
+                Block::Text { text } | Block::Thinking { text, .. } => text.len(),
+                Block::Redacted { data } => data.len(),
+                Block::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
+                Block::ToolResult { text, images, .. } => {
+                    pictures += images.len() as u64;
+                    text.len()
+                }
+            };
+        }
+    }
+    (chars as u64).div_ceil(4) + pictures * 1600
 }
 
 /// The client the requests go through: no limit on a whole answer (a model may write for long), but one on the silence
@@ -149,14 +329,19 @@ pub async fn ask(
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .map(Duration::from_secs_f64);
         let text = response.text().await.unwrap_or_default();
         let why = format!("API Error: {status} {}", error_words(&text));
+        let (code, words) = serde_json::from_str::<Value>(&text).map(|v| error_parts(&v)).unwrap_or_default();
+        if status.as_u16() == 413 || (status.is_client_error() && overflow(&code, &format!("{words} {text}"))) {
+            return Err(Failure::Overflow(why));
+        }
         return Err(match status.as_u16() {
             401 => Failure::Token(why),
             408 | 409 | 429 | 500..=599 => Failure::Passing { why, after },
-            _ => Failure::Final(why),
+            other => Failure::Final { why, status: Some(other) },
         });
     }
     let mut reader = match endpoint.api {
@@ -296,8 +481,11 @@ pub fn openai_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
                 if !calls.is_empty() {
                     said["tool_calls"] = Value::Array(calls);
                 }
-                if !thought.is_empty() {
-                    said["reasoning_content"] = Value::String(thought.join("\n\n"));
+                // (Only in the field its catalog names: another server may refuse a field it does not know.)
+                if let Some(field) = &endpoint.reasoning_field
+                    && !thought.is_empty()
+                {
+                    said[field.as_str()] = Value::String(thought.join("\n\n"));
                 }
                 out.push(said);
             }
@@ -352,7 +540,10 @@ pub fn openai_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
         body["reasoning_effort"] = Value::String(effort.clone());
     }
     if let Some(output) = endpoint.output {
-        body["max_tokens"] = json!(output.min(OPENAI_OUTPUT));
+        // (OpenAI's own API takes `max_completion_tokens`, and refuses `max_tokens` for its reasoning models; the
+        // servers compatible with it take `max_tokens`.)
+        let field = if endpoint.completion_tokens { "max_completion_tokens" } else { "max_tokens" };
+        body[field] = json!(output.min(OPENAI_OUTPUT));
     }
     body
 }
@@ -363,6 +554,9 @@ const OPENAI_OUTPUT: u64 = 64_000;
 fn openai_image(image: &Image) -> Value {
     json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", image.media_type, image.data) } })
 }
+
+/// The most tool calls an answer may hold (beyond, its index is taken as a fault).
+const MOST_CALLS: usize = 128;
 
 /// A streamed answer of OpenAI's API, as it comes.
 #[derive(Default)]
@@ -378,9 +572,8 @@ struct OpenAiStream {
 
 impl OpenAiStream {
     fn event(&mut self, event: &Value) -> Result<(), Failure> {
-        if event["error"].is_object() {
-            let why = event["error"]["message"].as_str().unwrap_or("the model failed").to_owned();
-            return Err(Failure::Passing { why: format!("API Error: {why}"), after: None });
+        if event["error"].is_object() || event["error"].is_string() {
+            return Err(stream_failure(&event["error"]));
         }
         if let Some(id) = event["id"].as_str().filter(|_| self.id.is_empty()) {
             self.id = id.to_owned();
@@ -406,15 +599,26 @@ impl OpenAiStream {
             self.thought.push_str(thought);
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
-            let index = call["index"].as_u64().map_or(self.calls.len(), |i| usize::try_from(i).unwrap_or(0));
+            let index = call["index"].as_u64().map_or(self.calls.len(), |i| usize::try_from(i).unwrap_or(usize::MAX));
+            if index >= MOST_CALLS {
+                return Err(Failure::Final {
+                    why: format!("API Error: the model's answer named tool call {index}, more than the {MOST_CALLS} taken"),
+                    status: None,
+                });
+            }
             while self.calls.len() <= index {
                 self.calls.push(Default::default());
             }
             let held = &mut self.calls[index];
-            if let Some(id) = call["id"].as_str() {
+            // (Its id and its name come once; some servers repeat them with each part, which is not taken twice.)
+            if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty())
+                && held.0.is_empty()
+            {
                 held.0.push_str(id);
             }
-            if let Some(name) = call["function"]["name"].as_str() {
+            if let Some(name) = call["function"]["name"].as_str().filter(|name| !name.is_empty())
+                && held.1.is_empty()
+            {
                 held.1.push_str(name);
             }
             if let Some(arguments) = call["function"]["arguments"].as_str() {
@@ -491,9 +695,10 @@ pub fn anthropic_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
             json!({ "role": role, "content": blocks })
         })
         .collect();
+    let max_tokens = endpoint.output.map_or(ANTHROPIC_OUTPUT, |o| o.min(ANTHROPIC_OUTPUT));
     let mut body = json!({
         "model": endpoint.model,
-        "max_tokens": endpoint.output.map_or(ANTHROPIC_OUTPUT, |o| o.min(ANTHROPIC_OUTPUT)),
+        "max_tokens": max_tokens,
         "stream": true,
         "system": [{ "type": "text", "text": system }],
         "messages": out,
@@ -506,6 +711,15 @@ pub fn anthropic_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
     }
     if let Some(effort) = &endpoint.effort {
         body["output_config"] = json!({ "effort": effort });
+    }
+    // Its thinking, as its catalog says it thinks: adaptively (it decides how much, its thoughts summarized, as they
+    // are omitted unless asked), or with a budget (half of what it may write, 1024 tokens at least, always less).
+    match endpoint.thinking.as_deref() {
+        Some("adaptive") => body["thinking"] = json!({ "type": "adaptive", "display": "summarized" }),
+        Some("budget") if max_tokens > 2048 => {
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": (max_tokens / 2).clamp(1024, 32_000) });
+        }
+        _ => {}
     }
     body
 }
@@ -615,14 +829,7 @@ impl AnthropicStream {
                     self.usage.input = n(&usage["input_tokens"]);
                 }
             }
-            "error" => {
-                let error = &event["error"];
-                let why = format!("API Error: {}", error["message"].as_str().unwrap_or("the model failed"));
-                return Err(match error["type"].as_str() {
-                    Some("overloaded_error" | "api_error" | "rate_limit_error") => Failure::Passing { why, after: None },
-                    _ => Failure::Final(why),
-                });
-            }
+            "error" => return Err(stream_failure(&event["error"])),
             _ => {}
         }
         Ok(())
@@ -633,7 +840,10 @@ impl AnthropicStream {
             return Err(Failure::Passing { why: "the model's answer ended before it was whole".into(), after: None });
         };
         if stop == "refusal" {
-            return Err(Failure::Final("API Error: the model declined to answer this request (refusal)".into()));
+            return Err(Failure::Final {
+                why: "API Error: the model declined to answer this request (refusal)".into(),
+                status: None,
+            });
         }
         let content = self
             .blocks
@@ -762,7 +972,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_conversation_in_openai_messages() {
-        let at = endpoint("http://x/v1", Api::OpenAi);
+        let at = Endpoint { reasoning_field: Some("reasoning_content".into()), ..endpoint("http://x/v1", Api::OpenAi) };
         let picture = Image { media_type: "image/png".into(), data: "AAAA".into() };
         let messages = [
             Message::user("Look."),
@@ -794,6 +1004,9 @@ pub(crate) mod tests {
         assert_eq!(said[3]["role"], "tool");
         assert!(said[3]["content"].as_str().unwrap().contains("cannot see"));
         assert_eq!(said[4], json!({ "role": "user", "content": "Also b." }));
+        // A model whose catalog names no field for its thoughts is not given them back.
+        let plain = openai_body(&Endpoint { reasoning_field: None, ..at.clone() }, "S", &[], &messages);
+        assert!(plain["messages"][2].get("reasoning_content").is_none());
         // A model that reads pictures is shown it, after the results.
         let body = openai_body(&Endpoint { images: true, ..at }, "S", &[], &messages);
         let said = body["messages"].as_array().unwrap();
@@ -874,8 +1087,8 @@ pub(crate) mod tests {
         let (url, _) = fake_model(vec![Err(400), Err(401), Err(429)]).await;
         let at = endpoint(&url, Api::OpenAi);
         let asked = || ask_once(&at);
-        let Err(Failure::Final(why)) = asked().await else { panic!() };
-        assert_eq!(why, "API Error: 400 Bad Request failed with 400");
+        let Err(Failure::Final { why, status }) = asked().await else { panic!() };
+        assert_eq!((why.as_str(), status), ("API Error: 400 Bad Request failed with 400", Some(400)));
         assert!(matches!(asked().await, Err(Failure::Token(_))));
         assert!(matches!(asked().await, Err(Failure::Passing { .. })));
         // Nothing there: for a while.
@@ -884,6 +1097,7 @@ pub(crate) mod tests {
         assert_eq!(backoff(1, None), Duration::from_secs(2));
         assert_eq!(backoff(9, None), Duration::from_secs(60));
         assert_eq!(backoff(1, Some(Duration::from_secs(7))), Duration::from_secs(7));
+        assert_eq!(backoff(1, Some(Duration::from_secs(900))), MOST_WAIT);
         // A tool call written ill is kept as written, for the tool to say so.
         assert_eq!(parsed_input("{\"a\":"), json!({ super::super::tools::INVALID: "{\"a\":" }));
     }
@@ -906,6 +1120,92 @@ pub(crate) mod tests {
         assert_eq!(answer.message.text(), "Hm.");
         assert_eq!(answer.message.tool_uses(), [("u1", "Bash", &json!({ "command": "ls" }))]);
         assert_eq!(answer.usage.output, 3);
+    }
+
+    #[test]
+    fn errors_in_a_stream_and_overflows_are_told_apart() {
+        let busy = json!({ "type": "overloaded_error", "message": "Overloaded" });
+        assert!(matches!(stream_failure(&busy), Failure::Passing { .. }));
+        assert!(matches!(stream_failure(&json!({ "code": 429, "message": "slow down" })), Failure::Passing { .. }));
+        assert!(matches!(stream_failure(&json!({ "type": "invalid_request_error", "message": "bad" })), Failure::Final { .. }));
+        let full = json!({ "code": "context_length_exceeded", "message": "This model's context is full." });
+        assert!(matches!(stream_failure(&full), Failure::Overflow(_)));
+        let long =
+            json!({ "type": "invalid_request_error", "message": "prompt is too long: 1050000 tokens > 1000000 maximum" });
+        assert!(matches!(stream_failure(&long), Failure::Overflow(_)));
+        // In the events of either API.
+        let mut stream = OpenAiStream::default();
+        assert!(matches!(
+            stream.event(&json!({ "error": { "message": "Internal error", "type": "server_error" } })),
+            Err(Failure::Passing { .. })
+        ));
+        let mut stream = AnthropicStream::default();
+        assert!(matches!(
+            stream.event(&json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "nope" } })),
+            Err(Failure::Final { .. })
+        ));
+        assert!(overflow("", "Range of input length should be [1, 98304]") && overflow("1261", "Prompt exceeds max length"));
+        assert!(!overflow("invalid_request_error", "messages: roles must alternate"));
+    }
+
+    #[test]
+    fn a_tool_calls_parts_take_its_id_and_name_once() {
+        let mut stream = OpenAiStream::default();
+        let part = |args: &str| json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_1", "function": { "name": "Read", "arguments": args } }] } }] });
+        stream.event(&part("{\"a\":")).unwrap();
+        stream.event(&part("1}")).unwrap();
+        stream.event(&json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })).unwrap();
+        let answer = stream.finish().unwrap();
+        assert_eq!(answer.message.tool_uses(), [("call_1", "Read", &json!({ "a": 1 }))]);
+        let mut stream = OpenAiStream::default();
+        let far = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 100_000, "id": "x" }] } }] });
+        assert!(matches!(stream.event(&far), Err(Failure::Final { .. })));
+    }
+
+    #[test]
+    fn thinking_and_tokens_as_each_catalog_says() {
+        let anthropic = Endpoint { thinking: Some("adaptive".into()), ..endpoint("http://x/v1", Api::Anthropic) };
+        let body = anthropic_body(&anthropic, "S", &[], &[Message::user("Hi.")]);
+        assert_eq!(body["thinking"], json!({ "type": "adaptive", "display": "summarized" }));
+        let older = Endpoint { thinking: Some("budget".into()), output: Some(32_000), ..anthropic.clone() };
+        assert_eq!(anthropic_body(&older, "S", &[], &[])["thinking"], json!({ "type": "enabled", "budget_tokens": 16_000 }));
+        assert!(anthropic_body(&Endpoint { thinking: None, ..anthropic }, "S", &[], &[])["thinking"].is_null());
+        // OpenAI's own API: `max_completion_tokens`; the others: `max_tokens`.
+        let openai = Endpoint { output: Some(8000), completion_tokens: true, ..endpoint("http://x/v1", Api::OpenAi) };
+        let body = openai_body(&openai, "S", &[], &[]);
+        assert_eq!((body["max_completion_tokens"].as_u64(), body["max_tokens"].as_u64()), (Some(8000), None));
+        let other = Endpoint { completion_tokens: false, ..openai };
+        assert_eq!(openai_body(&other, "S", &[], &[])["max_tokens"], 8000);
+    }
+
+    #[test]
+    fn a_conversation_refused_for_what_it_holds_is_mended() {
+        let picture = Image { media_type: "image/png".into(), data: "AAAA".into() };
+        let mut messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![Block::ToolUse { id: "toolu_01:x/y".into(), name: "Read".into(), input: json!({}) }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![Block::ToolResult {
+                    id: "toolu_01:x/y".into(),
+                    text: "p".into(),
+                    is_error: false,
+                    images: vec![picture],
+                }],
+            },
+        ];
+        assert!(mend(&mut messages, "API Error: 400 This model does not support image input"));
+        let Block::ToolResult { images, text, .. } = &messages[1].content[0] else { panic!() };
+        assert!(images.is_empty() && text.contains("picture was here"));
+        assert!(mend(&mut messages, "API Error: 400 messages.0.content.0.tool_use.id: String should match pattern"));
+        let (used, answered) = (&messages[0].tool_uses()[0].0.to_owned(), &messages[1].content[0]);
+        assert!(used.len() == 9 && used.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(matches!(answered, Block::ToolResult { id, .. } if id == used), "the pair kept");
+        assert!(!mend(&mut messages, "API Error: 400 roles must alternate"));
+        // An estimate: by characters, and pictures.
+        assert_eq!(estimate("abcd", &[], &[Message::user("efgh")]), 2);
     }
 
     async fn ask_once(at: &Endpoint) -> Result<Answer, Failure> {

@@ -32,7 +32,9 @@ pub struct Choice {
 
 /// What is known of a model of an API, as its provider lists it: the API it speaks (`openai`, `anthropic`; none: its
 /// provider's), where (a provider whose models are at several addresses, OpenCode Zen's), its window and the most it
-/// writes at once (in tokens), whether it reads pictures, and the efforts it offers.
+/// writes at once (in tokens), whether it reads pictures, the efforts it offers, how it thinks (an Anthropic model:
+/// `adaptive`, `budget`), the field its thoughts are given back in (an OpenAI-compatible model's, `reasoning_content`),
+/// and which reading of the catalogs this is (`read`: facts kept by an older one are read again, see `FACTS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,7 +49,17 @@ pub struct ModelFacts {
     pub images: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+    #[serde(default)]
+    pub read: u32,
 }
+
+/// Which reading of the providers' catalogs the facts kept now come from: raised when Polybius reads more of them, so
+/// the facts of a model chosen before are read again before its agent's next request (see `harness::native::target`).
+pub const FACTS: u32 = 1;
 
 impl Choice {
     /// The harness it names: Claude Code unless it names another Polybius knows.

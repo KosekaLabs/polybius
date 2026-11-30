@@ -511,7 +511,8 @@ pub fn overflowed(said: &str) -> bool {
         "context_length_exceeded",
     ];
     let said = said.to_lowercase();
-    FULL.iter().any(|full| said.contains(full))
+    // (And Polybius's own harness's words for a conversation its model refuses even mended: a fresh one is needed.)
+    FULL.iter().any(|full| said.contains(full)) || said.contains(&crate::harness::native::model::UNREADABLE.to_lowercase())
 }
 
 /// A turn of `seat`'s session failed for want of room: the session rolls over once its turn ends, as by the safety net

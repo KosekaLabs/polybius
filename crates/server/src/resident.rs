@@ -86,6 +86,20 @@ pub const LIMITS: Limits = Limits {
     warm_for: Duration::from_secs(4 * 60 * 60),
 };
 
+impl Limits {
+    /// The limits of a session of the harness `kind`, with the admin's `limit` for its agent: every session's
+    /// (`LIMITS`), but no ping to keep its context warm for Polybius's own harness, those pings being tuned to Claude
+    /// Code's cache (kept an hour after each request, read again at a tenth of its price), which a provider's API need
+    /// not have, nor price that way.
+    pub fn of(kind: crate::harness::Kind, limit: Option<Duration>) -> Limits {
+        let warm_for = match kind {
+            crate::harness::Kind::ClaudeCode => LIMITS.warm_for,
+            crate::harness::Kind::Polybius => Duration::ZERO,
+        };
+        Limits { limit, warm_for, ..LIMITS }
+    }
+}
+
 /// What a session's event means to us.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Happening {
@@ -390,6 +404,12 @@ struct Session {
     /// Its harness runs under the supervisor that drains it (see `drain`): where a drain's folders go, as its container
     /// shows them and on the server (see `supervised`).
     drains_to: Mutex<Option<(PathBuf, PathBuf)>>,
+    /// Where its happenings go (for what it is told apart from its output: `relayed`).
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
+    /// Its background tasks as its harness last listed them, and the commands of Polybius's own tools its harness left
+    /// running through the workspace tools' relay (see `relayed`): both count.
+    listed: Mutex<Vec<crate::harness::BackgroundTask>>,
+    relayed: Mutex<Vec<crate::harness::BackgroundTask>>,
 }
 
 impl Session {
@@ -407,6 +427,13 @@ impl Session {
 
     fn tools(&self) -> std::sync::MutexGuard<'_, OwnTools> {
         self.tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Its harness's events with the commands its relay left running counted in (see `relayed`).
+    fn with_relayed(&self, said: Vec<HarnessEvent>) -> Vec<HarnessEvent> {
+        let relayed = self.relayed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let mut listed = self.listed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        counted_in(said, &relayed, &mut listed)
     }
 
     /// Whether something of it is seen at work beside its turn's words: a tool use of its own under way, or a subagent.
@@ -701,7 +728,8 @@ pub fn spawn(
         let _ = child.start_kill();
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
-    let session = new_session(seat, asker, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()));
+    let session =
+        new_session(seat, asker, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()), events.clone());
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
         let session = session.clone();
@@ -727,7 +755,15 @@ pub fn spawn(
 }
 
 /// A session's state and ways in, as `spawn` and `spawn_kept` make it.
-fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol>, input: Input, state: State) -> Arc<Session> {
+fn new_session(
+    seat: Seat,
+    asker: Id,
+    limits: Limits,
+    protocol: Box<dyn Protocol>,
+    input: Input,
+    state: State,
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
+) -> Arc<Session> {
     let kept = matches!(input, Input::Kept(_));
     let keeper = match &input {
         Input::Kept(input) => input.pid(),
@@ -754,6 +790,9 @@ fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol
         tools: Mutex::new(OwnTools::default()),
         protocol: Mutex::new(protocol),
         drains_to: Mutex::new(None),
+        events,
+        listed: Mutex::new(Vec::new()),
+        relayed: Mutex::new(Vec::new()),
     })
 }
 
@@ -793,7 +832,7 @@ pub(crate) async fn attach(
         return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
     }
     let input = link.input();
-    let session = new_session(seat, asker, limits, protocol, Input::Kept(input.clone()), state);
+    let session = new_session(seat, asker, limits, protocol, Input::Kept(input.clone()), state, events.clone());
     if adopted {
         session.phase.send_replace(Phase::Began);
     }
@@ -1153,6 +1192,52 @@ pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
 fn take(session: &Session, seat: Seat, line: &str, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
     session.state().last = Instant::now();
     let said = session.protocol().read(line);
+    let said = session.with_relayed(said);
+    take_events(session, seat, said, events);
+}
+
+/// The commands of Polybius's own tools that a harness of a subscription left running through the workspace tools'
+/// relay, in the session of `seat`, as the relay lists them when they change (see `agent_tools::OwnTools`): counted
+/// with the harness's own background tasks, so the session is at work while they run, and a rollover or a retirement
+/// waits for them as it waits for the harness's own.
+pub fn relayed(seat: Seat, tasks: Vec<crate::harness::BackgroundTask>) {
+    let Some(session) = find(seat) else { return };
+    *session.relayed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tasks;
+    let listed = session.listed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let said = session.with_relayed(vec![HarnessEvent::Tasks(listed)]);
+    take_events(&session, seat, said, &session.events.clone());
+}
+
+/// A harness's events (`said`) with the commands its relay left running (`relayed`) counted in: its list of background
+/// tasks theirs and the relay's, and running while any of them is. The harness's own last list is kept in `listed`, for
+/// when the relay's changes (its events then being that list again).
+fn counted_in(
+    said: Vec<HarnessEvent>,
+    relayed: &[crate::harness::BackgroundTask],
+    listed: &mut Vec<crate::harness::BackgroundTask>,
+) -> Vec<HarnessEvent> {
+    let mut out = Vec::with_capacity(said.len() + 1);
+    for event in said {
+        match event {
+            HarnessEvent::Tasks(tasks) => {
+                let running = !tasks.is_empty() || !relayed.is_empty();
+                listed.clone_from(&tasks);
+                // (Whether any runs goes once, before the list, as the harness says it.)
+                out.retain(|e| !matches!(e, HarnessEvent::Background { .. }));
+                out.push(HarnessEvent::Background { running });
+                out.push(HarnessEvent::Tasks(tasks.into_iter().chain(relayed.iter().cloned()).collect()));
+            }
+            HarnessEvent::Background { running } => {
+                out.push(HarnessEvent::Background { running: running || !relayed.is_empty() });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// What a session's harness and its relay said, as one session's events.
+fn take_events(session: &Session, seat: Seat, said: Vec<HarnessEvent>, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
     for event in &said {
         crate::subagents::took(seat, event);
         session.tools().took(event);
@@ -1349,6 +1434,34 @@ pub(crate) mod tests {
 
     pub(crate) fn state(place: Seat) -> Option<State> {
         find(place).map(|session| *session.state())
+    }
+
+    #[test]
+    fn the_commands_a_relay_left_running_count_with_the_harnesss_own() {
+        use crate::harness::BackgroundTask;
+        let task = |id: &str| BackgroundTask { id: id.into(), kind: "local_bash".into(), description: id.into() };
+        let mut listed = Vec::new();
+        // The harness says none run, but the relay's does: the session is still at work, and lists it.
+        let said = vec![HarnessEvent::Background { running: false }, HarnessEvent::Tasks(Vec::new())];
+        let out = counted_in(said, &[task("r1")], &mut listed);
+        assert_eq!(out, [HarnessEvent::Background { running: true }, HarnessEvent::Tasks(vec![task("r1")])]);
+        // The harness's own are kept, and come again when the relay's list changes.
+        let said = vec![HarnessEvent::Background { running: true }, HarnessEvent::Tasks(vec![task("b1")])];
+        counted_in(said, &[], &mut listed);
+        assert_eq!(listed, [task("b1")]);
+        let again = counted_in(vec![HarnessEvent::Tasks(listed.clone())], &[task("r2")], &mut listed);
+        assert_eq!(again, [HarnessEvent::Background { running: true }, HarnessEvent::Tasks(vec![task("b1"), task("r2")])]);
+        // None anywhere: none run.
+        let none = counted_in(vec![HarnessEvent::Tasks(Vec::new())], &[], &mut listed);
+        assert_eq!(none, [HarnessEvent::Background { running: false }, HarnessEvent::Tasks(Vec::new())]);
+        // No ping keeps Polybius's own harness's cache warm.
+        let native = Limits::of(crate::harness::Kind::Polybius, None);
+        let mut state = State::new(Instant::now());
+        state.background = true;
+        state.began = true;
+        let later = Instant::now() + LIMITS.warm_after + Duration::from_secs(1);
+        assert!(!warm_due(&state, later, &native));
+        assert!(warm_due(&state, later, &Limits::of(crate::harness::Kind::ClaudeCode, None)));
     }
 
     #[test]

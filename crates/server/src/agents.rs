@@ -2198,19 +2198,24 @@ mod tests {
             if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer zen-key-0000wxyz") {
                 return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "error": "no" })));
             }
+            // (Its models' addresses on its own site, as Zen's are.)
+            let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+            let at = |path: &str| format!("http://{host}{path}");
             let list = json!({ "object": "list", "data": [
                 { "id": "kimi-k3.1-pro", "name": "Kimi K3.1 Pro",
                   "modalities": { "input": ["text", "image/png"], "output": ["text"] },
                   "capabilities": { "reasoning": { "supported": true, "effort": ["low", "high", "max"] } },
                   "limit": { "context": 1_048_576, "output": 1_048_576 },
-                  "api": { "chat-completions": { "base_url": "https://zen.example/inference/openai/v1" } },
+                  "api": { "chat-completions": { "base_url": at("/inference/openai/v1"),
+                      "compatibility": { "reasoning_field": "reasoning_content" } } },
                   "recommended_api": "chat-completions" },
                 { "id": "claude-opus-5-5", "name": "Claude Opus 5.5",
                   "limit": { "context": 1_000_000, "output": 128_000 },
-                  "api": { "messages": { "base_url": "https://zen.example/inference/anthropic/v1/" } },
+                  "capabilities": { "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh"] } },
+                  "api": { "messages": { "base_url": at("/inference/anthropic/v1/") } },
                   "recommended_api": "messages" },
                 // (Only through an API Polybius does not speak yet: not offered.)
-                { "id": "gpt-5.5", "api": { "responses": { "base_url": "https://zen.example/inference/openai/v1" } },
+                { "id": "gpt-5.5", "api": { "responses": { "base_url": at("/inference/openai/v1") } },
                   "recommended_api": "responses" },
             ] });
             (axum::http::StatusCode::OK, Json(list))
@@ -2247,7 +2252,9 @@ mod tests {
         choose_with(&state, claude, &code, Some("kimi-k3.1-pro"), None, None).await.unwrap();
         let facts = choice().await.facts.unwrap();
         assert_eq!(facts.api.as_deref(), Some("openai"));
-        assert_eq!(facts.endpoint.as_deref(), Some("https://zen.example/inference/openai/v1"));
+        let site = zen.trim_end_matches("/v1").to_owned();
+        assert_eq!(facts.endpoint, Some(format!("{site}/inference/openai/v1")));
+        assert_eq!((facts.reasoning_field.as_deref(), facts.thinking.as_deref()), (Some("reasoning_content"), None));
         assert_eq!((facts.window, facts.images), (Some(1_048_576), true));
         assert_eq!(facts.efforts, ["low", "high", "max"]);
         assert!(matches!(choose_with(&state, claude, &code, None, Some("xhigh"), None).await, Err(ApiError::BadRequest(_))));
@@ -2257,20 +2264,22 @@ mod tests {
         choose_with(&state, claude, &code, Some("claude-opus-5-5"), None, None).await.unwrap();
         let now = choice().await;
         let facts = now.facts.clone().unwrap();
-        assert_eq!((facts.api.as_deref(), facts.endpoint.as_deref()), (Some("anthropic"), Some("https://zen.example/inference/anthropic/v1")));
+        assert_eq!((facts.api.as_deref(), facts.endpoint), (Some("anthropic"), Some(format!("{site}/inference/anthropic/v1"))));
+        assert_eq!(facts.thinking.as_deref(), Some("adaptive"), "an Anthropic model that sets its own effort thinks adaptively");
         assert_eq!(now.effort, None);
         // What the harness is given: through the gateway, its token for that model and address alone.
         crate::gateway::tests::started();
         let calls = crate::agent_tools::Calls::default();
-        let answer = crate::harness::native::gate(&state, claude.id, &calls).await;
+        let answer = crate::harness::native::gate(&state, claude.id, &calls, false).await;
         assert_eq!(answer["ok"], true, "{answer}");
         let endpoint = &answer["endpoint"];
         assert_eq!((endpoint["api"].as_str(), endpoint["model"].as_str()), (Some("anthropic"), Some("claude-opus-5-5")));
+        assert_eq!(endpoint["thinking"], "adaptive");
         assert!(endpoint["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
         let token = endpoint["token"].as_str().unwrap().to_owned();
         assert!(token.starts_with("polybius-") && !answer.to_string().contains("zen-key"));
         // (The same token while the model is the same.)
-        assert_eq!(crate::harness::native::gate(&state, claude.id, &calls).await["endpoint"]["token"], token.as_str());
+        assert_eq!(crate::harness::native::gate(&state, claude.id, &calls, false).await["endpoint"]["token"], token.as_str());
         // Another kind: its key and model go; the key is never shown back.
         set_provider(&state, ada, claude, Some("anthropic"), None, None).await.unwrap();
         let now = choice().await;
