@@ -179,6 +179,24 @@ async fn set_key(state: &AppState, id: Id, key: Option<&str>) -> ApiResult<()> {
     Ok(())
 }
 
+/// A client for a provider's API: it follows no redirect, so a key goes to the address it was given for and nowhere
+/// else (reqwest drops `Authorization` on a redirect to another site, never `x-api-key`).
+pub fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+}
+
+/// Whether two addresses are on the same site: the same scheme, host and port.
+pub fn same_origin(one: &str, other: &str) -> bool {
+    match (reqwest::Url::parse(one), reqwest::Url::parse(other)) {
+        (Ok(one), Ok(other)) => {
+            one.scheme() == other.scheme()
+                && one.host_str() == other.host_str()
+                && one.port_or_known_default() == other.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
 /// The headers that carry a provider's key, in its API's way.
 pub fn authorization(style: Style, key: &str) -> [(&'static str, String); 1] {
     match style {
@@ -204,7 +222,7 @@ pub struct Listed {
 /// their efforts; Anthropic's their window and the most they write; OpenRouter's their window and whether they read
 /// pictures.
 pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> Result<Vec<Listed>, String> {
-    let client = reqwest::Client::builder().timeout(LISTING).build().map_err(|e| e.to_string())?;
+    let client = client().timeout(LISTING).build().map_err(|e| e.to_string())?;
     // (Anthropic's list comes by pages, of 20 unless asked for more.)
     let all = if style == Style::Anthropic { "?limit=1000" } else { "" };
     let mut request = client.get(format!("{url}/models{all}"));
@@ -299,7 +317,8 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
 
 /// Sets the agent `agent`'s own provider up, as a head `me` gives it in the agent's setup (`own`: the one it has, if
 /// any): its kind, its address (empty: the kind's own, or none yet for a kind without one) and its key (empty: none),
-/// each only if given. A new kind takes the kind's address and needs its key given anew. Answers the provider's id.
+/// each only if given. A new kind takes the kind's address and needs its key given anew, as does an address on another
+/// site (a key is for its site alone). Answers the provider's id.
 pub async fn set_own(
     state: &AppState,
     me: &User,
@@ -348,7 +367,9 @@ pub async fn set_own(
             rows.next().await?.ok_or(ApiError::Internal)?.get(0)?
         }
     };
-    if key.is_some() || changed_kind {
+    // (An address given where there was none yet is the one the key was given for.)
+    let moved = own.as_ref().is_some_and(|own| !own.url.is_empty() && !same_origin(&own.url, &url));
+    if key.is_some() || changed_kind || moved {
         set_key(state, id, key.as_deref()).await?;
     }
     Ok(id)
@@ -527,6 +548,38 @@ pub(crate) mod tests {
         format!("http://{at}/v1")
     }
 
+    /// A stand-in for a provider that sends every request elsewhere (`307`), to a server that notes whether anything
+    /// reached it: the provider's address, and that note.
+    pub(crate) async fn redirecting() -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let reached = Arc::new(AtomicBool::new(false));
+        let noted = reached.clone();
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = elsewhere.local_addr().unwrap();
+        let app = Router::new().fallback(move || {
+            noted.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { "stolen" }
+        });
+        tokio::spawn(async move { axum::serve(elsewhere, app).await });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let app = Router::new().fallback(move |uri: axum::http::Uri| async move {
+            (axum::http::StatusCode::TEMPORARY_REDIRECT, [("location", format!("http://{there}{}", uri.path()))])
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{at}/v1"), reached)
+    }
+
+    #[tokio::test]
+    async fn a_key_never_follows_a_redirect() {
+        let (url, reached) = redirecting().await;
+        for style in [Style::Anthropic, Style::OpenAi] {
+            let listed = catalog("anthropic", style, &url, Some("sk-secret-0000a1b2")).await;
+            assert_eq!(listed.unwrap_err(), "it answered 307 Temporary Redirect");
+        }
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn an_agents_own_key_is_sealed_and_its_models_listed_with_it() {
         let (state, data, users) = crate::agent_tools::tests::workspace("providers").await;
@@ -547,6 +600,14 @@ pub(crate) mod tests {
         assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-x", "qwen3:8b"]);
         // (Without its key, the provider's refusal is said.)
         assert!(catalog(&stored.kind, stored.kind().style, &stored.url, None).await.is_err());
+        // Another address on the same site keeps the key; one on another site needs it given anew.
+        let elsewhere = upstream.replace("/v1", "/api/v1");
+        set_own(&state, ada, claude, Some(stored), None, Some(&elsewhere), None).await.unwrap();
+        let stored = own(&state, claude.id).await.unwrap().unwrap();
+        assert_eq!((stored.url.as_str(), stored.hint.as_deref()), (elsewhere.as_str(), Some("…a1b2")));
+        set_own(&state, ada, claude, Some(stored), None, Some("https://example.com/v1"), None).await.unwrap();
+        let stored = own(&state, claude.id).await.unwrap().unwrap();
+        assert_eq!((stored.sealed.as_deref(), stored.hint.as_deref()), (None, None), "the key does not follow the address");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

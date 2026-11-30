@@ -1820,7 +1820,9 @@ async fn anthropic(key: &str, model: &str, effort: Option<&str>, system: &str, p
     if let Some(effort) = effort {
         request["output_config"] = json!({ "effort": effort });
     }
-    let response = reqwest::Client::new()
+    // (No redirect is followed: the key goes only to Anthropic's address, see `providers::client`.)
+    let client = crate::providers::client().build().map_err(|e| e.to_string())?;
+    let response = client
         .post(ANTHROPIC_URL)
         .header("x-api-key", key)
         .header("anthropic-version", ANTHROPIC_VERSION)
@@ -1856,7 +1858,8 @@ async fn openai(url: &str, key: Option<&str>, model: &str, system: &str, prompt:
             { "role": "user", "content": prompt },
         ],
     });
-    let mut call = reqwest::Client::new().post(format!("{url}/chat/completions")).json(&request).timeout(ANSWER_TIMEOUT);
+    let client = crate::providers::client().build().map_err(|e| e.to_string())?;
+    let mut call = client.post(format!("{url}/chat/completions")).json(&request).timeout(ANSWER_TIMEOUT);
     if let Some(key) = key {
         call = call.bearer_auth(key);
     }
