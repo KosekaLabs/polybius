@@ -286,6 +286,8 @@ let stopped = false
 // nothing of a request cut short by one (Chromium and Gecko keep quiet; WebKit says it "cannot load … due to access
 // control checks").
 let serverSaid = () => ""
+// (How much of it was looked at for panics: what the server said between two steps counts for the next.)
+let serverHeard = 0
 
 // The lines of what the server said that tell of a panic (each with its message, the line after it).
 function panicsIn(said) {
@@ -301,11 +303,13 @@ async function test(page, name, body) {
 		console.log(`skipped ${name}`)
 		return
 	}
-	const heard = serverSaid().length
+	const heard = serverHeard
 	try {
 		await body()
 		await sleep(300)
-		const panics = panicsIn(serverSaid().slice(heard))
+		const said = serverSaid()
+		serverHeard = said.length
+		const panics = panicsIn(said.slice(heard))
 		if (panics.length) throw new Error(`the server panicked:\n${panics.join("\n")}`)
 		page.healthy()
 		assert.equal(await page.eval(`!!document.querySelector(".crash")`), false, "the crash notice shows")
@@ -710,10 +714,14 @@ async function steps(page) {
 	let channelId = null
 	await test(page, "a channel is made from the sidebar, and opens with its message box", async () => {
 		// The sidebar's + is never made again while the page settles (one's profile and powers refreshed): made again
-		// under the mouse, between its press and its release, it loses the click.
-		await page.eval(`(() => { window.remadeButtons = 0; new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
+		// under the mouse, between its press and its release, it loses the click. (Not when only measuring, as the
+		// speed comparison does: the live version measured may still have that fault.)
+		const watched = !ONLY
+		if (watched) {
+			await page.eval(`(() => { window.remadeButtons = 0; window.e2eRemade = new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
 			if (n.nodeType === 1 && c.target.closest?.(".side-heading, nav") && (n.matches('button[aria-label="New channel"]') || n.querySelector('.side-heading button[aria-label="New channel"]'))) window.remadeButtons++ })
-			.observe(document.body, {childList: true, subtree: true}); return true })()`)
+			window.e2eRemade.observe(document.body, {childList: true, subtree: true}); return true })()`)
+		}
 		await page.click('button[aria-label="New channel"]')
 		await page.click('input[placeholder="Website redesign"]')
 		await page.send("Input.insertText", {text: channel})
@@ -728,7 +736,9 @@ async function steps(page) {
 		const {said} = await api(page, "GET", "/api/workspace")
 		channelId = said?.channels?.find((c) => c.display_name === channel)?.id
 		assert.ok(channelId, "the server has no such channel")
-		assert.equal(await page.eval("window.remadeButtons"), 0, "the sidebar's New channel button was made again while the page settled")
+		if (watched) {
+			assert.equal(await page.eval("(window.e2eRemade.disconnect(), window.remadeButtons)"), 0, "the sidebar's New channel button was made again while the page settled")
+		}
 	})
 
 	await test(page, "a message is written and sent", async () => {
@@ -2053,6 +2063,12 @@ try {
 	if (!checks && !stopped && !error.message.startsWith("the server ")) unready = true
 	console.error(`FAIL ${error.stack || error.message}`)
 } finally {
+	// (What the server said after the last step looked: a panic then fails the run too.)
+	const panics = panicsIn(serverSaid().slice(serverHeard))
+	if (panics.length) {
+		failures++
+		console.error(`FAIL the server panicked after the steps:\n  ${panics.join("\n  ")}`)
+	}
 	for (const cleanup of cleanups.reverse()) {
 		try {
 			cleanup()
