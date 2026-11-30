@@ -320,30 +320,42 @@ async function test(page, name, body) {
 
 // ---- The blur gradients -----------------------------------------------------------------------------------------------
 
-// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (the
-// same everywhere, never a tint alone, never a blur that starts too low to be seen): each field shown grows from no
-// blur at its near edge to the full blur (`--blur-radius`, the same in every field) at its ramp's end (`--blur-ramp`,
-// else the whole field), and stays full from there to its far edge, its tint full from the ramp's end too; a ramp is
-// at least 16 px (or the whole field). And no rule of the app's styles makes a blur gradient of its own (a backdrop
-// filter under a mask) outside blur.js's classes. Each problem in words; none: an empty list.
+// What is wrong with the blur gradients shown in the page, measured against blur.js's one method (the same everywhere,
+// never a tint alone, never a blur that starts too low to be seen): each field shown is drawn in one pass, one layer
+// that is the glass's full blur (`--blur`, the same in every field) under the tint (`--tint`), or that blur alone where a
+// field has no tint, over the field's whole length from its near edge to its far edge, masked to fade in from clear at
+// its near edge to opaque at its ramp's end (`--blur-ramp` stretched to `--blur-fade` ramps, else the whole field), and
+// opaque from there to its far edge; a ramp is at least 16 px (or the whole field). And no rule of the app's styles makes
+// a blur gradient of its own (a backdrop filter under a mask) outside blur.js's classes. Each problem in words; none: an
+// empty list.
 const BLUR_PROBLEMS = `((within) => {
 	const problems = []
 	const px = (value) => parseFloat(value)
 	const root = getComputedStyle(document.documentElement)
 	const cap = px(root.getPropertyValue("--blur-radius"))
 	if (!(cap > 0)) problems.push("no --blur-radius")
+	// (The glass's blur and the tint as the browser gives them back, and the blur alone.)
+	const probe = document.createElement("div")
+	probe.style.cssText = "position:fixed;left:-99px;top:0;width:1px;height:1px;background-color:var(--tint);backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur)"
+	document.body.append(probe)
+	const tint = getComputedStyle(probe).backgroundColor
+	const full = getComputedStyle(probe).backdropFilter || getComputedStyle(probe).webkitBackdropFilter
+	probe.style.backdropFilter = probe.style.webkitBackdropFilter = "blur(var(--blur-radius))"
+	const plain = getComputedStyle(probe).backdropFilter || getComputedStyle(probe).webkitBackdropFilter
+	probe.remove()
+	if (!full || full === "none" || !full.includes("saturate")) problems.push("no --blur with its saturation: " + full)
+	const clear = (c) => !c || c === "transparent" || /^rgba\\([^)]*,\\s*0\\)$/.test(c) || /\\/\\s*0\\)$/.test(c)
 	const name = (e) => e.className && typeof e.className === "string" ? "." + e.className.trim().split(/\\s+/).join(".") : e.tagName
 	const fields = [...(within || document).querySelectorAll("[data-blur]")].filter((f) => f.getClientRects().length && getComputedStyle(f).display !== "none" && getComputedStyle(f).visibility !== "hidden")
 	for (const field of fields) {
 		const style = getComputedStyle(field)
-		const vertical = /top|bottom/.test(field.dataset.blur)
+		const direction = field.dataset.blur.trim()
+		const vertical = /top|bottom/.test(direction)
 		const size = vertical ? field.clientHeight : field.clientWidth
 		if (!size) continue
-		// (Its ramp as blur.js lays it: --blur-ramp, stretched to where ¼ d², --blur-gain times the curve, is full.)
-		const gain = px(style.getPropertyValue("--blur-gain")) || 1
-		const power = px(style.getPropertyValue("--blur-curve")) || 1
-		const stretch = gain > 0 && gain < 1 ? Math.pow(gain, -1 / Math.max(power, 1)) : 1
-		const ramp = Math.min((px(style.getPropertyValue("--blur-ramp")) > 0 ? px(style.getPropertyValue("--blur-ramp")) : size) * stretch, size)
+		// (Its ramp as blur.js lays it: --blur-ramp, stretched to --blur-fade ramps, within the field.)
+		const fade = px(style.getPropertyValue("--blur-fade")) || 1
+		const ramp = Math.min(px(style.getPropertyValue("--blur-ramp")) > 0 ? px(style.getPropertyValue("--blur-ramp")) * fade : size, size)
 		const what = name(field) + " (" + size + " px, ramp " + ramp + " px)"
 		if (!field.classList.contains("fog-field")) { problems.push(what + ": not set up by blur.js"); continue }
 		if (px(style.getPropertyValue("--blur-radius")) !== cap) problems.push(what + ": a full blur of its own")
@@ -352,31 +364,31 @@ const BLUR_PROBLEMS = `((within) => {
 			if (style[own] && style[own] !== "none") problems.push(what + ": the field itself has a " + own)
 		}
 		if (px(style.opacity) < 1) problems.push(what + ": the field itself is see-through")
-		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer") && !l.classList.contains("fog-tint") && l.style.display !== "none")
-		// (A layer's box may start past the near edge, where it begins to show: its mask's stops count from there.)
-		const near = {"to top": "bottom", "to bottom": "top", "to left": "right", "to right": "left"}[field.dataset.blur.trim()] || "bottom"
-		const parts = layers.map((l) => {
-			const radius = px(/blur\\(([\\d.]+)px\\)/.exec(l.style.backdropFilter || l.style.webkitBackdropFilter || "")?.[1])
-			const stops = /transparent ([\\d.]+)px, (?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(l.style.maskImage || l.style.webkitMaskImage || "")
-			const offset = px(getComputedStyle(l)[near]) || 0
-			return {radius, from: stops ? offset + px(stops[1]) : NaN, to: stops ? offset + px(stops[2]) : NaN}
-		})
-		if (parts.some((p) => !(p.radius > 0) || !(p.to > p.from))) { problems.push(what + ": a layer that is not a step of the ramp"); continue }
-		// The blur at a distance from the near edge: the layers' radii added as blurs add up, each by how far in it is.
-		const at = (d) => Math.sqrt(parts.reduce((sum, p) => sum + (p.radius * Math.min(1, Math.max(0, (d - p.from) / (p.to - p.from)))) ** 2, 0))
-		const start = at(0), end = at(ramp), far = at(size), half = at(ramp / 2)
-		if (start > 0.05) problems.push(what + ": blurred at its near edge already (" + start.toFixed(2) + " px)")
-		if (end < cap * 0.97) problems.push(what + ": only " + end.toFixed(2) + " px of blur at its ramp's end, not " + cap)
-		if (far < cap * 0.97) problems.push(what + ": only " + far.toFixed(2) + " px of blur at its far edge, not " + cap)
-		// (Halfway up a ramp, the blur its curve gives there: half the full blur on an even ramp, a quarter on a square.)
-		const curve = px(style.getPropertyValue("--blur-curve")) || 1
-		const expected = cap * Math.pow(0.5, curve)
-		if (Math.abs(half - expected) > cap * 0.15) problems.push(what + ": " + half.toFixed(2) + " px halfway up its ramp, not " + expected.toFixed(2) + " as its curve says")
-		const tint = [...field.children].find((l) => l.classList.contains("fog-tint"))
-		if (tint && getComputedStyle(tint).display !== "none") {
-			const full = /(?:#000|rgb\\(0, 0, 0\\)) ([\\d.]+)px/.exec(tint.style.maskImage || tint.style.webkitMaskImage || "")
-			if (!full || Math.abs(px(full[1]) - ramp) > 1) problems.push(what + ": its tint does not come in with its blur")
-		}
+		// One pass: one layer, shown.
+		const layers = [...field.children].filter((l) => l.classList.contains("fog-layer"))
+		if (layers.length !== 1) { problems.push(what + ": drawn in " + layers.length + " layers, not in one pass"); continue }
+		const layer = layers[0]
+		const ls = getComputedStyle(layer)
+		if (ls.display === "none" || ls.visibility === "hidden") { problems.push(what + ": its layer is not shown"); continue }
+		if (px(ls.opacity) < 1) problems.push(what + ": its layer is see-through")
+		if (ls.filter && ls.filter !== "none") problems.push(what + ": its layer has a filter")
+		// The glass's full blur under the tint, or that blur alone.
+		const bf = ls.backdropFilter || ls.webkitBackdropFilter || "none"
+		const tinted = bf === full && ls.backgroundColor === tint
+		const untinted = bf === plain && clear(ls.backgroundColor)
+		if (!tinted && !untinted) problems.push(what + ": its layer is " + bf + " over " + ls.backgroundColor + ", not the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")")
+		// From the field's near edge to its far edge.
+		const f = field.getBoundingClientRect(), l = layer.getBoundingClientRect()
+		const ends = vertical ? [[l.top, f.top], [l.bottom, f.bottom]] : [[l.left, f.left], [l.right, f.right]]
+		if (ends.some(([a, b]) => Math.abs(a - b) > 0.5)) problems.push(what + ": its layer does not reach from the field's near edge to its far edge")
+		// Faded in along the ramp, in the field's direction: clear at the near edge, opaque from the ramp's end.
+		const mask = layer.style.maskImage || layer.style.webkitMaskImage || ""
+		// (A browser may leave out the default direction, to bottom, and write the colours its own way.)
+		const stops = /^linear-gradient\\((?:(to (?:top|bottom|left|right)), )?(?:transparent|rgba\\(0, 0, 0, 0\\)) 0px, (?:#000|black|rgb\\(0, 0, 0\\)) ([\\d.]+)px\\)$/.exec(mask)
+		const shown = ls.maskImage || ls.webkitMaskImage || "none"
+		if (!stops || shown === "none") problems.push(what + ": its layer does not fade in along a ramp (" + mask + ")")
+		else if ((stops[1] || "to bottom") !== direction) problems.push(what + ": its layer fades in " + (stops[1] || "to bottom") + ", not " + direction)
+		else if (Math.abs(px(stops[2]) - ramp) > 1) problems.push(what + ": its layer is opaque at " + stops[2] + " px, not at its ramp's end")
 	}
 	// No blur gradient made by hand: a backdrop filter under a mask, outside blur.js's classes. (The keyboard's pull is
 	// a glow, made see-through at each move: a field's layers under it would blur nothing. The whiteboard's own styles,
@@ -629,6 +641,64 @@ async function steps(page) {
 				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hello from the browser test")`,
 			"the message in the conversation"
 		)
+	})
+
+	// The sidebar docked on a computer has no blur behind it (nothing passes there, and that blur made every key in
+	// the message box slow to show in Firefox): its glass paints the window's wash as the blur shows it. It looks the
+	// same: the sidebar as drawn, against the same sidebar with its blur forced back, in a light theme, a dark one and
+	// two of colour, differs only by the levels a blur of a soft wash moves (8 at most, more than 4 almost nowhere). (Gecko
+	// leaves backdrop filters out of its pictures: there, this compares the painted wash with the wash as it is.)
+	await test(page, "the docked sidebar's glass looks as its blur would, with no blur behind it", async () => {
+		const glass = `getComputedStyle(document.querySelector(".sidebar-pane"), "::before")`
+		assert.equal(await page.eval(`${glass}.backdropFilter || ${glass}.webkitBackdropFilter || "none"`), "none", "a blur behind the docked sidebar")
+		const live = ".sidebar-pane.layered::before { background-color: var(--glass) !important; background-image: var(--glass-sheen) !important; background-attachment: scroll !important; backdrop-filter: var(--blur) !important; -webkit-backdrop-filter: var(--blur) !important }"
+		const shot = async () => "data:image/png;base64," + (await page.send("Page.captureScreenshot", {format: "png"})).data
+		// (Each picture's pixels inside the sidebar, its rounded corners and edge left out, compared in the page: the
+		// largest difference of a channel, and the share of pixels more than 4 levels apart.)
+		const compare = `(async ([a, b]) => {
+			const load = (src) => new Promise((done, fail) => { const i = new Image(); i.onload = () => done(i); i.onerror = fail; i.src = src })
+			const [ia, ib] = await Promise.all([load(a), load(b)])
+			const scale = ia.width / innerWidth
+			const r = document.querySelector(".sidebar-pane").getBoundingClientRect()
+			const inset = 30
+			const [x, y, w, h] = [r.left + inset, r.top + inset, r.width - 2 * inset, r.height - 2 * inset].map((v) => Math.round(v * scale))
+			const canvas = document.createElement("canvas")
+			canvas.width = w
+			canvas.height = h
+			const c = canvas.getContext("2d", {willReadFrequently: true})
+			c.drawImage(ia, -x, -y)
+			const pa = c.getImageData(0, 0, w, h).data
+			c.clearRect(0, 0, w, h)
+			c.drawImage(ib, -x, -y)
+			const pb = c.getImageData(0, 0, w, h).data
+			let max = 0, apart = 0
+			for (let i = 0; i < pa.length; i += 4) {
+				const d = Math.max(Math.abs(pa[i] - pb[i]), Math.abs(pa[i + 1] - pb[i + 1]), Math.abs(pa[i + 2] - pb[i + 2]))
+				if (d > max) max = d
+				if (d > 4) apart++
+			}
+			return {max, apart: apart / (w * h)}
+		})`
+		const root = `document.documentElement`
+		const was = await page.eval(`[${root}.getAttribute("data-theme"), ${root}.getAttribute("data-mode")]`)
+		const wrong = []
+		try {
+			await page.eval(`document.activeElement?.blur()`)
+			for (const [theme, mode] of [["mono", "light"], ["mono", "dark"], ["clay", "light"], ["tide", "dark"]]) {
+				await page.eval(`(() => { ${root}.dataset.theme = ${JSON.stringify(theme)}; ${root}.dataset.mode = ${JSON.stringify(mode)}; document.getElementById("e2e-live-glass")?.remove() })()`)
+				await sleep(800)
+				const painted = await shot()
+				await page.eval(`(() => { const s = document.createElement("style"); s.id = "e2e-live-glass"; s.textContent = ${JSON.stringify(live)}; document.head.append(s) })()`)
+				await sleep(800)
+				const blurred = await shot()
+				const {max, apart} = await page.eval(`${compare}(${JSON.stringify([painted, blurred])})`)
+				if (max > 8 || apart > 0.005) wrong.push(`${theme} ${mode}: ${max} levels apart at most, ${(apart * 100).toFixed(2)} % of its pixels more than 4`)
+			}
+		} finally {
+			await page.eval(`(() => { document.getElementById("e2e-live-glass")?.remove(); const [t, m] = ${JSON.stringify(was)};
+				t === null ? ${root}.removeAttribute("data-theme") : ${root}.setAttribute("data-theme", t); m === null ? ${root}.removeAttribute("data-mode") : ${root}.setAttribute("data-mode", m) })()`)
+		}
+		assert.deepEqual(wrong, [], "the docked sidebar's painted glass strays from its blur")
 	})
 
 	// The person's other page (another tab, as another device would be) shows what this one writes, live, and empties
