@@ -624,7 +624,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let subagents = right(
         tr("Subagents at once"),
         tr(
-            "From 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.",
+            "From 1, with no upper limit, for all its work together (never below one: each task is reviewed by a subagent before it is closed). It is told at each turn, and Polybius refuses more; a lower number stops none already running.",
         ),
         crate::subagents::limit_stepper(store, id),
     );

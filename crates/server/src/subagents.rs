@@ -61,16 +61,15 @@ struct Ledger {
     descriptions: HashMap<String, String>,
     /// When each was first seen (ms).
     seen_at: HashMap<String, i64>,
-    /// Each agent's subagents that ran to their end, the latest last (at most `FINISHED_KEPT`): when each began and
-    /// ended, and what it was started for. A task is closed only once one ran since it began (see `tasks`).
+    /// Each agent's subagents that ran to their end, the latest last (at most `FINISHED_KEPT`): when each began, and
+    /// what it was started for. A task is closed only once one ran since it began (see `tasks`).
     finished: HashMap<Id, std::collections::VecDeque<Finished>>,
 }
 
-/// A subagent that ran to its end: when it began and ended (ms), and what it was started for.
+/// A subagent that ran to its end: when it began (ms), and what it was started for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
     pub began: i64,
-    pub ended: i64,
     pub description: String,
 }
 
@@ -105,7 +104,7 @@ impl Ledger {
             && stage != Stage::Asked
         {
             let kept = self.finished.entry(seat.agent).or_default();
-            kept.push_back(Finished { began, ended: crate::db::now(), description });
+            kept.push_back(Finished { began, description });
             while kept.len() > FINISHED_KEPT {
                 kept.pop_front();
             }
@@ -269,9 +268,7 @@ pub fn finished_since(agent: Id, since: i64) -> Option<Finished> {
 /// Says that `agent` ran a subagent to its end (in tests, which have no harness).
 #[cfg(test)]
 pub fn finished_now(agent: Id, began: i64, description: &str) {
-    let mut ledger = ledger();
-    let ended = crate::db::now();
-    ledger.finished.entry(agent).or_default().push_back(Finished { began, ended, description: description.to_owned() });
+    ledger().finished.entry(agent).or_default().push_back(Finished { began, description: description.to_owned() });
 }
 
 /// Lets the subagent of the tool use `id` (in `seat`) start if fewer than `limit` of its agent's are at work, counting
@@ -342,10 +339,6 @@ pub async fn decide(state: &AppState, agent: Id, place: Option<Place>, request: 
     // (Only its own count: each agent's limit is for its subagents, whatever other agents run in the same place.)
     match admit(Seat::new(place, agent), request["tool_use_id"].as_str(), limit) {
         Ok(()) => json!({ "ok": true }),
-        Err(_) if limit == 0 => json!({
-            "ok": false,
-            "text": "You may not start subagents here (the admin's setting): do this yourself.",
-        }),
         Err(running) => json!({
             "ok": false,
             "text": format!(
