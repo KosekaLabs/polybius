@@ -670,14 +670,14 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let context = right(
         tr("Context window"),
         tr(
-            "With Claude Code, whose own compaction is off, Polybius rolls each session over before its context is full: the agent is told to save what matters and write a handoff, then a fresh session starts with its memory and that handoff. Polybius's own harness compacts its context instead, as it fills, and its session goes on.",
+            "The context its model works in. Its harness compacts each session before it is full: the older part of the conversation is replaced with a summary that keeps the requests still open, and the session goes on.",
         ),
         crate::context_window::window_menu(store, id),
     );
     let idle = right(
-        tr("Rollover once idle, or compaction"),
+        tr("Compaction"),
         tr(
-            "With Claude Code, past this context, a session whose turn ends with nothing left running rolls over by itself; Polybius's own harness compacts its context at this mark instead. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
+            "Past this context, its sessions are compacted: its harness compacts as it reaches it, and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
         ),
         crate::context_window::idle_stepper(store, id),
     );

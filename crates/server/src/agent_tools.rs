@@ -614,9 +614,9 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
-    // (And Polybius's own harness, for the requests open for its session, as it compacts its conversation.)
+    // (And either harness, for the requests open for its session, as it compacts its context: see `context`.)
     if request.as_ref().is_some_and(|r| r["gate"] == "requests") {
-        let answer = crate::harness::native::requests(state, caller).await;
+        let answer = crate::context::requests(state, caller).await;
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
@@ -1718,10 +1718,9 @@ pub fn every_tool() -> Value {
 /// `rollover`, for an agent whose memory is its own file.
 const ROLLOVER_OWN_FILE: &str = "Ends this session once your turn ends, and starts a fresh one here: on the next \
     input, or at once when work is in progress (`go_on`). The fresh session reads your memory file, gets the handoff \
-    you give here, and reads the last messages if it needs them. With Claude Code (its compaction is off), Polybius \
-    tells you when your context nears full, and rolls over by itself just before; Polybius's own harness compacts your \
-    context itself instead, and rolls over only when a request does not fit even compacted. Save what matters in your \
-    memory file first, and give your handoff here. Subagents of this session still running have ten \
+    you give here, and reads the last messages if it needs them. Your harness compacts your context as it fills, and \
+    Polybius rolls over by itself only when a request does not fit even compacted. Save what matters in your memory \
+    file first, and give your handoff here. Subagents of this session still running have ten \
     minutes after the turn ends to finish, then stop.";
 
 /// `rollover`'s handoff, for an agent whose memory is its own file.
@@ -2136,10 +2135,9 @@ fn workspace_listing() -> Value {
             "name": "rollover",
             "description": "Ends this session once your turn ends, and starts a fresh one here: on the next input, or \
                 at once when work is in progress (`go_on`). The fresh session gets your memory's core, your latest \
-                handoff for this place, and reads the last messages if it needs them. With Claude Code (its compaction is \
-                off), Polybius tells you when your context nears full, and rolls over by itself just before; \
-                Polybius's own harness compacts your context itself instead, and rolls over only when a request does \
-                not fit even compacted. Save what matters with your memory tools first. Subagents of this session still \
+                handoff for this place, and reads the last messages if it needs them. Your harness compacts your \
+                context as it fills, and Polybius rolls over by itself only when a request does not fit even \
+                compacted. Save what matters with your memory tools first. Subagents of this session still \
                 running have ten minutes after the turn ends to finish, then stop.",
             "inputSchema": {
                 "type": "object",

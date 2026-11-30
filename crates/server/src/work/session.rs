@@ -860,6 +860,7 @@ async fn start_with(
     // Its context is measured from its first request (see `rollover`); a fresh session after a rollover is given the
     // handoff first.
     crate::rollover::begin(state, at, &id, model, harness.kind().compacts()).await;
+    crate::context::began(at, &id, harness.kind());
     let seeded = !resuming && crate::rollover::take_seed(at);
     let prompt = if seeded {
         let seed = crate::rollover::seed(state, me, asker, at.place).await;
@@ -889,7 +890,7 @@ async fn start_with(
         effort,
         desk: desk.as_ref(),
         tools: tools.as_ref(),
-        compact_at: Some(crate::rollover::idle_setting(state, me.id).await),
+        compact_at: Some(crate::context::mark(state, me.id).await),
     };
     let launch = harness.launch(&spec)?;
     let command = contained(&bwrap, &launch, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at.place, true);
@@ -1485,6 +1486,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
     // Its context is measured anew from its next request (see `rollover`).
     if let Some(session) = crate::jobs::session(&state.db, at.place, me.id).await {
         crate::rollover::begin(state, at, &session.id, agent.backend.chosen().0, harness.kind().compacts()).await;
+        crate::context::began(at, &session.id, harness.kind());
     }
     // It was to roll over: it still does, once its turn ends (what the agent asked of `rollover` survives the restart).
     if let Some(go_on) = record.rolling {
@@ -1708,15 +1710,10 @@ impl Task {
                 // Its context, measured: the notice, or the safety net, once each (see `rollover`).
                 Wake::Happened(Some(Happening::Context { tokens })) => self.measured(tokens).await,
                 Wake::Happened(Some(Happening::Window { tokens })) => crate::rollover::reported(self.at, tokens),
-                // Its harness compacted its context (its step said so meanwhile): the server's log keeps it, and what
-                // the session was told of its size starts anew (see `rollover::compacted`).
+                // Its harness compacted its context (its step said so meanwhile): counted and logged (see
+                // `context::compacted`).
                 Wake::Happened(Some(Happening::Compacted { trigger, before_tokens })) => {
-                    crate::rollover::compacted(self.at);
-                    tracing::info!(
-                        "{}'s session in channel {} compacted its context ({trigger}, about {before_tokens} tokens before)",
-                        self.me.username,
-                        self.at.place.0
-                    );
+                    crate::context::compacted(&self.state, self.at, &trigger, before_tokens).await;
                 }
                 // Its compaction failed: it goes on as it was (its harness tries again), the server's log keeps why.
                 Wake::Happened(Some(Happening::CompactFailed { why })) => {
@@ -2060,8 +2057,8 @@ impl Task {
             let (state, at) = (self.state.clone(), self.at);
             tokio::spawn(async move { crate::updates::start_after_turn(&state, at, is_error || stopped).await });
         }
-        // A turn that failed for want of room (its harness said so, or it failed with its context near full) would fail
-        // again in this session, Claude Code's compaction being off: it rolls over, and the next input starts a fresh
+        // A turn that failed for want of room (its harness said so, even compacted, or it failed with its context near
+        // full) would fail again in this session: it rolls over, and the next input starts a fresh
         // one. When its harness said so, what the turn was asked runs again there at once, given the handoff (once for
         // each request; not when a restart comes, after which it runs again anyway): no failure is said for it.
         let overflowed = is_error && !stopped && crate::rollover::overflowed(&text);
@@ -2123,6 +2120,44 @@ impl Task {
             && let Some(job) = job
         {
             job.step(if pending > 0 { "Working on the next message" } else { "Waiting for its background tasks" });
+        }
+        // Idle past its agent's mark, its harness is asked to compact its context now, while nobody waits on it (see
+        // `context::idle_compaction`): each turn would read it all again.
+        if idle && !is_error && !stopped && !full {
+            self.compact_if_due().await;
+        }
+    }
+
+    /// Asks the session to compact its context, if its harness is one Polybius asks and its context was measured past
+    /// its agent's mark (see `context::idle_compaction`): as a turn of Polybius's own that answers nothing, and only if
+    /// nothing is being sent in meanwhile.
+    async fn compact_if_due(&self) {
+        let Some((tokens, mark)) = crate::rollover::measure(self.at) else { return };
+        let lock = place_lock(self.at);
+        let Ok(_held) = lock.try_lock() else { return };
+        let Some(command) = crate::context::idle_compaction(self.at, tokens, mark) else { return };
+        {
+            let mut shared = self.handle.shared();
+            shared.pending += 1;
+            shared.asks.push_back(Ask::Note);
+        }
+        match resident::compact(self.at, &command).await {
+            Ok(()) => tracing::info!(
+                "The agent's session in channel {} is idle past its mark ({} tokens): it is asked to compact",
+                self.at.place.0,
+                tokens.unwrap_or_default()
+            ),
+            Err(problem) => {
+                if problem != Refused::Busy {
+                    tracing::warn!("The agent's session in channel {} could not be asked to compact: {problem}", self.at.place.0);
+                }
+                crate::context::unasked(self.at);
+                let mut shared = self.handle.shared();
+                shared.pending = shared.pending.saturating_sub(1);
+                if matches!(shared.asks.back(), Some(Ask::Note)) {
+                    shared.asks.pop_back();
+                }
+            }
         }
     }
 

@@ -60,10 +60,9 @@ pub const CONTINUING: &str = "Each place where you are asked (a channel's thread
      of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
      you read with `read`, your own answers included as they were posted (when someone stopped your work, it failed, or it \
      was cut short, Polybius says so in a notice of its own, never in your name, as it says where your changes went); \
-     without your workspace tools, it brings what was said since instead. Carry on from where you left off. With Claude \
-     Code, Polybius manages your context: when it nears full you are told to save what matters and write a handoff, \
-     then to call `rollover` (it rolls over by itself just before full). Polybius's own harness compacts your context \
-     itself instead, and your session goes on. `session` shows how full it is.";
+     without your workspace tools, it brings what was said since instead. Carry on from where you left off. Your harness \
+     compacts your context as it fills, and your session goes on: after each compaction, Polybius gives you back the \
+     requests still open for you. `session` shows how full it is.";
 
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;
@@ -621,19 +620,14 @@ pub async fn follow(
                         job.step(&step(kind));
                     }
                     HarnessEvent::ToolDone { .. } => job.tools(&event),
-                    // Its context compacted by its harness: a step while it runs, and the server's log once done.
+                    // Its context compacted by its harness: a step while it runs, then counted and logged (see `context`).
                     HarnessEvent::Compacting => {
                         job.tools(&event);
                         job.step(COMPACTING);
                     }
                     HarnessEvent::Compacted { ref trigger, before_tokens } => {
                         job.tools(&event);
-                        crate::rollover::compacted(job.seat());
-                        tracing::info!(
-                            "An agent's work in channel {} compacted its context ({trigger}, about {before_tokens} tokens \
-                             before)",
-                            job.seat().place.0
-                        );
+                        crate::context::compacted(&job.state, job.seat(), trigger, before_tokens).await;
                     }
                     HarnessEvent::Fault { ref text } => {
                         tracing::error!("An agent's work in channel {}: {text}", job.seat().place.0);

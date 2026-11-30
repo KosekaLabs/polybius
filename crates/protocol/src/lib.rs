@@ -738,7 +738,7 @@ pub const MAX_SESSION_HOURS: u32 = 24;
 /// How large an agent's context window is (`GET` and `PUT /api/agents/{id}/context-window`, the heads only): a number
 /// of tokens, from `MIN_CONTEXT_WINDOW` to `MAX_CONTEXT_WINDOW`, or none for automatic (what its harness says for its
 /// model, else what its model's name says). `automatic` is only said, never taken: what automatic means for it now.
-/// Polybius rolls its sessions over before the window is full (see the server's `rollover`).
+/// Its harness compacts its sessions before the window is full (see the server's `context`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextWindow {
     pub tokens: Option<u64>,
@@ -751,18 +751,19 @@ pub const MIN_CONTEXT_WINDOW: u64 = 100_000;
 pub const MAX_CONTEXT_WINDOW: u64 = 1_000_000;
 pub const CONTEXT_WINDOW_STEP: u64 = 50_000;
 
-/// Where an agent's sessions roll over once idle (`GET` and `PUT /api/agents/{id}/idle-rollover`, the heads only): past
-/// this many tokens of context, a session whose turn ends with nothing left running rolls over by itself (each turn
-/// reads the whole context again, so a smaller one costs less). From `MIN_IDLE_ROLLOVER` to `MAX_IDLE_ROLLOVER`, by
-/// thousands of tokens; `DEFAULT_IDLE_ROLLOVER` until a head sets it.
+/// Past how many tokens of context an agent's sessions are compacted (`GET` and `PUT /api/agents/{id}/idle-compact`, the
+/// heads only): each turn reads the whole context again, so a smaller one costs less. Polybius's own harness compacts
+/// at it by itself, Claude Code's automatic compaction is set to it, and a Claude Code session whose turn ends with
+/// nothing left running past it is asked to compact then, while nobody waits on it. From `MIN_IDLE_COMPACT` to
+/// `MAX_IDLE_COMPACT`, by thousands of tokens; `DEFAULT_IDLE_COMPACT` until a head sets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdleRollover {
+pub struct IdleCompact {
     pub tokens: u64,
 }
 
-pub const MIN_IDLE_ROLLOVER: u64 = 100_000;
-pub const MAX_IDLE_ROLLOVER: u64 = 1_000_000;
-pub const DEFAULT_IDLE_ROLLOVER: u64 = 250_000;
+pub const MIN_IDLE_COMPACT: u64 = 100_000;
+pub const MAX_IDLE_COMPACT: u64 = 1_000_000;
+pub const DEFAULT_IDLE_COMPACT: u64 = 250_000;
 
 /// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
 /// only field a `PUT` takes), where that stands now, and the busy file the server's command line named (a path on the

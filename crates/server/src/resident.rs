@@ -898,6 +898,13 @@ pub async fn warm(seat: Seat, text: &str) -> Result<(), Refused> {
     refused
 }
 
+/// Asks a place's session to compact its context now, with its harness's command for it (`command`, written as it is,
+/// unstamped: see `context::idle_compaction`): only while no turn runs and no message waits (else `Refused::Busy`), and
+/// never into a session ending.
+pub async fn compact(seat: Seat, command: &str) -> Result<(), Refused> {
+    write_as(seat, command, Kind::Command).await
+}
+
 /// A ping to keep a place's session warm, asked for (`Happening::Warm`), is not sent: it is due again at the next look.
 pub fn cool(seat: Seat) {
     if let Some(session) = find(seat) {
@@ -954,16 +961,20 @@ enum Kind {
     IntoTurn,
     /// A ping to keep it warm, only while it is still due (see `warm`).
     Warm,
+    /// A command to its harness, written as it is, only while nothing runs or waits (see `compact`).
+    Command,
 }
 
 /// Writes one message to a place's session, as its harness reads it, of its kind (see `Kind`).
 async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
-    let ours = kind != Kind::Message;
+    let ours = !matches!(kind, Kind::Message | Kind::Command);
     let turn_only = kind == Kind::IntoTurn;
     let Some(session) = find(seat) else { return Err(Refused::Gone) };
     let limits = session.limits();
-    // (Stamped with the server's time, as everything put into an agent's context.)
-    let line = session.protocol().input(&crate::whereabouts::as_written(text));
+    // (Stamped with the server's time, as everything put into an agent's context; a command is not, or it would not be
+    // read as one.)
+    let stamped = if kind == Kind::Command { text.to_owned() } else { crate::whereabouts::as_written(text) };
+    let line = session.protocol().input(&stamped);
     // (A write that hangs, its session no longer reading, is cut off in time, so neither waits for long.)
     let Ok(mut stdin) = tokio::time::timeout(limits.write, session.stdin.lock()).await else {
         return Err(Refused::Failed("another message is still being written".into()));
@@ -987,6 +998,9 @@ async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
             return Err(Refused::NoTurn);
         }
         if kind == Kind::Warm && (state.running || state.pending > 0 || state.warm != Warm::Due) {
+            return Err(Refused::Busy);
+        }
+        if kind == Kind::Command && (state.running || state.pending > 0) {
             return Err(Refused::Busy);
         }
         // (Counted before it is written, so a quick answer finds it counted. Anything else that goes in makes the turn

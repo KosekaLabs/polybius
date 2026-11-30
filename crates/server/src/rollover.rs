@@ -1,20 +1,15 @@
-//! An agent's context window, and how Polybius rolls a session over before it is full. This governs the harnesses that
-//! do not compact their context themselves (`harness::Kind::compacts`): Claude Code, whose own compaction is turned
-//! off (`DISABLE_AUTO_COMPACT`, which also turns off its compaction when a request is too long and while idle), so
-//! Polybius is the one mechanism there, built on the agent's memory (see `memory`).
-//!
-//! A harness that compacts (Polybius's own, `harness::native::compact`) is never told the notice, never rolled over by
-//! the safety net nor once idle: its session goes on for as long as its agent works, and the head's idle mark for the
-//! agent is the mark it compacts at instead (`SessionSpec::compact_at`). Only the fallback holds for it: a turn whose
-//! request did not fit even compacted (`overflowed`) rolls the session over (`force`), as for any harness. Its context
-//! is measured all the same (its status, its usage), and each compaction it reports (`compacted`) sets what it was told
-//! back, as a fresh session's.
+//! How Polybius rolls a session over, for a harness that does not compact its context itself (`harness::Kind::compacts`):
+//! none does any more. Claude Code compacts its own context, as Polybius's own harness does (`harness::native::compact`),
+//! each at the head's mark for the agent and as its window fills (see `context`, which holds the window, the mark and
+//! the compactions): such a session is never told the notice, never rolled over by the safety net nor once idle, and
+//! goes on for as long as its agent works. Only the fallback holds: a turn whose request did not fit even compacted
+//! (`overflowed`) rolls the session over (`force`), as for any harness. Its context is measured all the same (its
+//! status, its usage), and each compaction it reports (`compacted`) sets what it was told back, as a fresh session's.
 //!
 //! - **Measured.** Each request of a session's own (never its subagents') reports its usage in the harness's stream
 //!   (`HarnessEvent::Usage`; for Claude Code, its input, cache read and cache creation tokens). The latest is kept for
 //!   the place's session (one harness session id: a resident process that resumes it carries on the same count).
-//! - **The window** is the heads' setting for the agent (`agent_context_window_<id>`, in tokens), or automatic: what the
-//!   harness says for its model at a turn's end, else what the model's name says (`by_model`).
+//! - **The window** is the heads' setting for the agent, or automatic (see `context`).
 //! - **The notice.** Once the context passes `notice_at` (the window less 128,000 tokens, for windows of 400,000 and
 //!   more; less a fifth below), the session is told once, in Polybius's voice, to save what matters with its memory
 //!   tools, write a short handoff (an episode under the key `handoff`, kept for the place), and call `rollover`. It goes
@@ -30,7 +25,7 @@
 //!   there starts a fresh session, seeded with the memory's core (written for every session) and the handoff (`seed`);
 //!   or at once, when the agent said work is in progress (`go_on`), as a piece of work of its own that carries it on.
 //! - **Idle, past its agent's mark** (each turn reads the whole context again, so a long one costs on every message):
-//!   once the context passes the mark a head set for the agent (`idle_setting`, 100,000 to 1,000,000 tokens by
+//!   once the context passes the mark a head set for the agent (`context::mark`, 100,000 to 1,000,000 tokens by
 //!   thousands, 250,000 until set; or the notice, if that comes first),
 //!   the session is told once to keep its handoff current, and the first turn that then ends with nothing left running
 //!   (no message waiting, no background task, no subagent) rolls it over by itself (`Rolling::Idle`): the next message
@@ -51,13 +46,8 @@ use std::{
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
-use axum::{
-    Json,
-    extract::{Path, State},
-};
 use polybius_protocol::{
-    Channel, ContextWindow, DEFAULT_IDLE_ROLLOVER, Id, IdleRollover, MAX_CONTEXT_WINDOW, MAX_IDLE_ROLLOVER, MIN_CONTEXT_WINDOW,
-    MIN_IDLE_ROLLOVER, User,
+    Channel, Id, User,
     memory::{Memory, MemoryKind, MemoryStatus},
 };
 use serde_json::{Value, json};
@@ -65,15 +55,10 @@ use serde_json::{Value, json};
 use crate::{
     AppState,
     agent_tools::Caller,
-    auth::CurrentUser,
-    error::{ApiError, ApiResult},
+    context::{by_model, tokens_in_words},
     jobs::{Place, Seat},
 };
 
-/// A context window of a million tokens, as the current Claude models have.
-pub const LONG_WINDOW: u64 = 1_000_000;
-/// The window of a model Polybius does not know.
-pub const DEFAULT_WINDOW: u64 = 200_000;
 /// From this window on, the notice comes `NOTICE_MARGIN` before it is full; below, a fifth before.
 const LARGE_WINDOW: u64 = 400_000;
 /// How long before a large window is full the notice comes, in tokens.
@@ -81,9 +66,9 @@ pub const NOTICE_MARGIN: u64 = 128_000;
 /// How long before the window is full Polybius rolls over by itself, in tokens.
 pub const SAFETY_MARGIN: u64 = 16_000;
 /// Past this context, a session rolls over by itself once a turn ends with nothing left running (`Rolling::Idle`),
-/// unless a head set another for its agent (`idle_setting`).
+/// unless a head set another for its agent (`context::mark`).
 #[cfg(test)]
-const IDLE_AT: u64 = DEFAULT_IDLE_ROLLOVER;
+const IDLE_AT: u64 = polybius_protocol::DEFAULT_IDLE_COMPACT;
 
 /// Where a session idle at a turn's end rolls over: its agent's mark (`idle`), or the notice if it comes first.
 pub fn idle_at(window: u64, idle: u64) -> u64 {
@@ -98,53 +83,6 @@ pub fn notice_at(window: u64) -> u64 {
 /// Where Polybius rolls over by itself: the window less `SAFETY_MARGIN` (never before the notice).
 pub fn safety_at(window: u64) -> u64 {
     window.saturating_sub(SAFETY_MARGIN).max(notice_at(window))
-}
-
-/// The window a model's name says: a million tokens for the current Claude models (Fable, Mythos; Opus and Sonnet from
-/// 4.6; Haiku from 5; an alias such as `opus`; none, which is Claude Code's default; any `[1m]`), else 200,000.
-pub fn by_model(model: Option<&str>) -> u64 {
-    let Some(model) = model.map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty()) else { return LONG_WINDOW };
-    if model.contains("[1m]") {
-        return LONG_WINDOW;
-    }
-    let name = match model.find("claude-") {
-        Some(at) => &model[at + "claude-".len()..],
-        None => model.as_str(),
-    };
-    if ["opus", "sonnet", "haiku", "fable", "mythos", "best", "default", "opusplan"].contains(&name) {
-        return LONG_WINDOW;
-    }
-    // A family, then its version: `opus-4-6`, `sonnet-5`, `haiku-4-5-20251001` (a date is no minor version).
-    let version = |rest: &str| -> (u64, u64) {
-        let mut parts = rest.split('-').map(|p| p.parse::<u64>().ok());
-        let major = parts.next().flatten().unwrap_or(0);
-        let minor = parts.next().flatten().filter(|m| *m < 100).unwrap_or(0);
-        (major, minor)
-    };
-    let long = if name.starts_with("fable") || name.starts_with("mythos") {
-        true
-    } else if let Some(rest) = name.strip_prefix("opus-").or_else(|| name.strip_prefix("sonnet-")) {
-        version(rest) >= (4, 6)
-    } else if let Some(rest) = name.strip_prefix("haiku-") {
-        version(rest) >= (5, 0)
-    } else {
-        false
-    };
-    if long { LONG_WINDOW } else { DEFAULT_WINDOW }
-}
-
-/// A number of tokens as the agent reads it, rounded to the thousand: `873,000`.
-fn tokens_in_words(tokens: u64) -> String {
-    let rounded = (tokens + 500) / 1000 * 1000;
-    let digits = rounded.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// What the notice says of the work left running as a session rolls over.
@@ -195,132 +133,31 @@ pub fn urgent_words(tokens: u64, window: u64) -> String {
     )
 }
 
-// The setting.
+// The settings (see `context`), as the sessions measured here take them.
 
-fn key(agent: Id) -> String {
-    format!("agent_context_window_{agent}")
+/// The window Claude Code said last for a session of the agent `agent`'s, if any (see `context::view`).
+pub fn reported_for(agent: Id) -> Option<u64> {
+    trackers().values().filter(|t| t.agent == agent).filter_map(|t| t.reported.map(|r| (t.began_at, r))).max().map(|(_, r)| r)
 }
 
-/// The heads' setting for the agent `agent`: a number of tokens, or none for automatic.
-pub async fn setting(state: &AppState, agent: Id) -> Option<u64> {
-    let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
-    kept.and_then(|k| k.trim().parse::<u64>().ok()).filter(|t| (MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(t))
-}
-
-fn idle_key(agent: Id) -> String {
-    format!("agent_idle_rollover_{agent}")
-}
-
-/// Where the agent `agent`'s sessions roll over once idle: the heads' setting, else `DEFAULT_IDLE_ROLLOVER`.
-pub async fn idle_setting(state: &AppState, agent: Id) -> u64 {
-    let kept = crate::db::setting(&state.db, &idle_key(agent)).await.ok().flatten();
-    kept.and_then(|k| k.trim().parse::<u64>().ok())
-        .filter(|t| (MIN_IDLE_ROLLOVER..=MAX_IDLE_ROLLOVER).contains(t))
-        .unwrap_or(DEFAULT_IDLE_ROLLOVER)
-}
-
-/// `GET /api/agents/{id}/idle-rollover`: where an agent's sessions roll over once idle (a head only).
-pub async fn view_idle(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<IdleRollover>> {
-    let agent = agent_for(&state, &me, id).await?;
-    Ok(Json(IdleRollover { tokens: idle_setting(&state, agent.id).await }))
-}
-
-/// `PUT /api/agents/{id}/idle-rollover`: a head sets where an agent's sessions roll over once idle, in thousands of
-/// tokens. It applies at once, to the sessions running too.
-pub async fn edit_idle(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-    Json(form): Json<IdleRollover>,
-) -> ApiResult<Json<IdleRollover>> {
-    let agent = agent_for(&state, &me, id).await?;
-    if !(MIN_IDLE_ROLLOVER..=MAX_IDLE_ROLLOVER).contains(&form.tokens) || form.tokens % 1_000 != 0 {
-        return Err(ApiError::BadRequest(
-            format!(
-                "Sessions roll over once idle from {} to {} tokens, by thousands.",
-                tokens_in_words(MIN_IDLE_ROLLOVER),
-                tokens_in_words(MAX_IDLE_ROLLOVER)
-            )
-            .into(),
-        ));
-    }
-    crate::db::set_setting(&state.db, &idle_key(agent.id), Some(&form.tokens.to_string())).await?;
-    for tracker in trackers().values_mut().filter(|t| t.agent == agent.id) {
-        tracker.idle = form.tokens;
-    }
-    tracing::info!("{} set where {}'s sessions roll over once idle to {} tokens", me.username, agent.username, form.tokens);
-    Ok(Json(IdleRollover { tokens: form.tokens }))
-}
-
-/// What automatic means for the agent `agent` now: what its harness said last for a session of its, else what the
-/// model it is configured with says.
-async fn automatic(state: &AppState, agent: &User) -> u64 {
-    let reported =
-        trackers().values().filter(|t| t.agent == agent.id).filter_map(|t| t.reported.map(|r| (t.began_at, r))).max();
-    if let Some((_, reported)) = reported {
-        return reported;
-    }
-    let model = match crate::agents::config_of(&state.db, agent).await {
-        Some(config) => match config.backend {
-            crate::agents::Backend::ClaudeCode { model, .. } => model,
-            crate::agents::Backend::Anthropic { model, .. } | crate::agents::Backend::OpenAi { model, .. } => Some(model),
-        },
-        _ => None,
-    };
-    by_model(model.as_deref())
-}
-
-/// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
-    crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
-    crate::auth::user_by_id(&state.db, id)
-        .await?
-        .filter(|u| u.is_agent)
-        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
-}
-
-/// `GET /api/agents/{id}/context-window`: how large an agent's context window is (a head only).
-pub async fn view(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<ContextWindow>> {
-    let agent = agent_for(&state, &me, id).await?;
-    Ok(Json(ContextWindow { tokens: setting(&state, agent.id).await, automatic: automatic(&state, &agent).await }))
-}
-
-/// `PUT /api/agents/{id}/context-window`: a head sets how large an agent's context window is, or automatic. It applies
-/// at once, to the sessions running too.
-pub async fn edit(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-    Json(form): Json<ContextWindow>,
-) -> ApiResult<Json<ContextWindow>> {
-    let agent = agent_for(&state, &me, id).await?;
-    if form.tokens.is_some_and(|t| !(MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(&t)) {
-        return Err(ApiError::BadRequest(
-            format!(
-                "A context window is from {} to {} tokens, or automatic.",
-                tokens_in_words(MIN_CONTEXT_WINDOW),
-                tokens_in_words(MAX_CONTEXT_WINDOW)
-            )
-            .into(),
-        ));
-    }
-    let kept = form.tokens.map(|t| t.to_string());
-    crate::db::set_setting(&state.db, &key(agent.id), kept.as_deref()).await?;
-    let tokens = setting(&state, agent.id).await;
-    for tracker in trackers().values_mut().filter(|t| t.agent == agent.id) {
+/// A head set the agent `agent`'s window (none: automatic): its sessions running take it at once.
+pub fn window_set(agent: Id, tokens: Option<u64>) {
+    for tracker in trackers().values_mut().filter(|t| t.agent == agent) {
         tracker.setting = tokens;
     }
-    let said = tokens.map_or_else(|| "automatic".to_owned(), |t| format!("{} tokens", tokens_in_words(t)));
-    tracing::info!("{} set the context window of {} to {said}", me.username, agent.username);
-    Ok(Json(ContextWindow { tokens, automatic: automatic(&state, &agent).await }))
+}
+
+/// A head set the agent `agent`'s compaction mark: its sessions running take it at once.
+pub fn mark_set(agent: Id, tokens: u64) {
+    for tracker in trackers().values_mut().filter(|t| t.agent == agent) {
+        tracker.idle = tokens;
+    }
+}
+
+/// The context `seat`'s session was last measured at (none: not since it began or was compacted), and its agent's
+/// compaction mark (see `context::idle_compaction`).
+pub fn measure(seat: Seat) -> Option<(Option<u64>, u64)> {
+    trackers().get(&seat).map(|t| (t.tokens, t.idle))
 }
 
 // The sessions' context.
@@ -361,7 +198,7 @@ struct Tracker {
     session: String,
     agent: Id,
     setting: Option<u64>,
-    /// Where it rolls over once idle (its agent's, see `idle_setting`).
+    /// Where it rolls over once idle, or is compacted (its agent's mark, see `context::mark`).
     idle: u64,
     model: Option<String>,
     /// The window the harness said.
@@ -417,8 +254,8 @@ fn notes() -> MutexGuard<'static, HashMap<Seat, String>> {
 /// (`compacts`). The same session resumed goes on with what was measured and told; another starts anew.
 pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&str>, compacts: bool) {
     let agent = seat.agent;
-    let setting = setting(state, agent).await;
-    let idle = idle_setting(state, agent).await;
+    let setting = crate::context::setting(state, agent).await;
+    let idle = crate::context::mark(state, agent).await;
     let polybius_memory = crate::memory::session::polybius(state, agent).await;
     let mut all = trackers();
     match all.get_mut(&seat) {
@@ -675,10 +512,14 @@ pub fn status(seat: Seat) -> Option<Value> {
             "window_from": source.id(),
             // (The mark its harness compacts at, as it reckons it: see `compact::Marks`.)
             "compacts_at": crate::harness::native::compact::Marks::new(window, Some(tracker.idle)).mark,
-            "compaction": "Polybius's harness compacts your conversation itself as it fills (at the mark above): no \
-                           rollover is due, unless a request does not fit even compacted.",
+            "compaction": "Your harness compacts your conversation itself as it fills, at the mark above at the latest, \
+                           and Polybius has Claude Code compacted when a turn of yours ends past it with nothing left \
+                           running: no rollover is due, unless a request does not fit even compacted.",
         });
         shown["tokens"] = tracker.tokens.map_or_else(|| json!("not measured since the session began or was compacted"), |t| json!(t));
+        if let (Some(shown), Some(Value::Object(compactions))) = (shown.as_object_mut(), crate::context::compactions(seat)) {
+            shown.extend(compactions);
+        }
         return Some(shown);
     }
     let mut shown = json!({
@@ -855,27 +696,6 @@ mod tests {
         assert_eq!(safety_at(10_000), notice_at(10_000));
     }
 
-    #[test]
-    fn a_models_name_says_its_window() {
-        for long in [
-            None,
-            Some("claude-opus-5-5"),
-            Some("claude-opus-4-6"),
-            Some("claude-sonnet-4-6"),
-            Some("claude-sonnet-5"),
-            Some("claude-haiku-5-5"),
-            Some("claude-fable-5-1"),
-            Some("opus"),
-            Some("sonnet[1m]"),
-            Some("us.anthropic.claude-sonnet-5-5"),
-        ] {
-            assert_eq!(by_model(long), LONG_WINDOW, "{long:?}");
-        }
-        for short in [Some("claude-haiku-4-5"), Some("claude-opus-4-5-20251101"), Some("claude-3-5-sonnet"), Some("llama")] {
-            assert_eq!(by_model(short), DEFAULT_WINDOW, "{short:?}");
-        }
-    }
-
     #[tokio::test]
     async fn the_notice_comes_once_then_the_safety_net() {
         let (state, data, _users) = crate::agent_tools::tests::workspace("rollover-notice").await;
@@ -913,7 +733,7 @@ mod tests {
         // What the harness says beats the name; the heads' setting beats both.
         reported(place, 400_000);
         assert_eq!(status(place).unwrap()["rolls_over_at"], 384_000);
-        crate::db::set_setting(&state.db, &key(agent), Some("300000")).await.unwrap();
+        crate::db::set_setting(&state.db, &format!("agent_context_window_{agent}"), Some("300000")).await.unwrap();
         begin(&state, place, "s2", None, false).await;
         assert_eq!(status(place).unwrap()["window"], 300_000);
         assert_eq!(status(place).unwrap()["notice"], "given");
@@ -937,12 +757,12 @@ mod tests {
         assert!(!idle(place));
         assert_eq!(rolling(place), None);
         // (The mark its harness compacts at: the idle mark, or the window less the room it keeps when that is lower.)
-        const { assert!(DEFAULT_IDLE_ROLLOVER > 262_144 - 36_000) };
+        const { assert!(polybius_protocol::DEFAULT_IDLE_COMPACT > 262_144 - 36_000) };
         assert_eq!(status(place).unwrap()["compacts_at"], 262_144 - 36_000);
         let large = Seat::new((77_043, None), agent);
         begin(&state, large, "n2", Some("kimi-k3.1-pro"), true).await;
         reported(large, 1_000_000);
-        assert_eq!(status(large).unwrap()["compacts_at"], DEFAULT_IDLE_ROLLOVER);
+        assert_eq!(status(large).unwrap()["compacts_at"], polybius_protocol::DEFAULT_IDLE_COMPACT);
         // Its harness says a request did not fit even compacted: the fallback holds.
         assert!(overflowed("Prompt is too long: API Error: 413 (and it could not be compacted: the model wrote no summary)"));
         assert!(force(place));
@@ -1049,50 +869,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_head_sets_the_window_and_it_is_checked() {
-        let (state, data, users) = crate::agent_tools::tests::workspace("rollover-setting").await;
-        let (head, member, agent) = (&users[0], &users[1], &users[3]);
-        let get = |who: &User, id: Id| view(State(state.clone()), CurrentUser(who.clone()), Path(id));
-        let got = get(head, agent.id).await.unwrap().0;
-        assert_eq!(got.tokens, None);
-        assert!(got.automatic == LONG_WINDOW || got.automatic == DEFAULT_WINDOW);
-        assert!(matches!(get(member, agent.id).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(get(head, member.id).await, Err(ApiError::NotFound(_))));
-        let set = |who: &User, tokens: Option<u64>| {
-            edit(State(state.clone()), CurrentUser(who.clone()), Path(agent.id), Json(ContextWindow { tokens, automatic: 0 }))
-        };
-        assert!(matches!(set(member, Some(500_000)).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(set(head, Some(50_000)).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(set(head, Some(2_000_000)).await, Err(ApiError::BadRequest(_))));
-        assert_eq!(set(head, Some(370_000)).await.unwrap().0.tokens, Some(370_000));
-        assert_eq!(set(head, Some(500_000)).await.unwrap().0.tokens, Some(500_000));
-        assert_eq!(setting(&state, agent.id).await, Some(500_000));
-        assert_eq!(set(head, None).await.unwrap().0.tokens, None);
-        assert_eq!(setting(&state, agent.id).await, None);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn a_head_sets_where_an_agent_rolls_over_once_idle() {
+    async fn a_session_running_takes_its_agents_mark_at_once() {
         let (state, data, users) = crate::agent_tools::tests::workspace("rollover-idle-setting").await;
-        let (head, member, agent) = (&users[0], &users[1], &users[3]);
-        let get = |who: &User| view_idle(State(state.clone()), CurrentUser(who.clone()), Path(agent.id));
-        assert_eq!(get(head).await.unwrap().0.tokens, DEFAULT_IDLE_ROLLOVER);
-        assert!(matches!(get(member).await, Err(ApiError::Forbidden(_))));
-        let set = |who: &User, tokens: u64| {
-            edit_idle(State(state.clone()), CurrentUser(who.clone()), Path(agent.id), Json(IdleRollover { tokens }))
-        };
-        assert!(matches!(set(member, 300_000).await, Err(ApiError::Forbidden(_))));
-        for wrong in [99_000, 1_001_000, 300_500] {
-            assert!(matches!(set(head, wrong).await, Err(ApiError::BadRequest(_))), "{wrong}");
-        }
-        // A session running takes it at once.
+        let (head, agent) = (&users[0], &users[3]);
         let place = Seat::new((77_031, None), agent.id);
         begin(&state, place, "s1", Some("claude-opus-5-5"), false).await;
-        assert_eq!(set(head, 123_000).await.unwrap().0.tokens, 123_000);
-        assert_eq!(idle_setting(&state, agent.id).await, 123_000);
+        let form = axum::Json(polybius_protocol::IdleCompact { tokens: 123_000 });
+        let path = axum::extract::Path(agent.id);
+        let set = crate::context::edit_mark(axum::extract::State(state.clone()), crate::auth::CurrentUser(head.clone()), path, form);
+        assert_eq!(set.await.unwrap().0.tokens, 123_000);
+        assert_eq!(measure(place), Some((None, 123_000)));
         assert!(matches!(measured(place, 124_000), Due::Notice(_)));
+        assert_eq!(measure(place), Some((Some(124_000), 123_000)));
         assert!(idle(place));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

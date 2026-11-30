@@ -2217,6 +2217,7 @@ pub async fn work(
         // Its context is measured (see `rollover`): a notice that came in its last run goes first; a fresh session after
         // a rollover is given the handoff first.
         crate::rollover::begin(state, job.seat(), &id, model, harness.kind().compacts()).await;
+        crate::context::began(job.seat(), &id, harness.kind());
         let context = crate::rollover::take_note(job.seat()).filter(|_| resuming);
         let prompt = crate::rollover::with_note(context.as_deref(), &prompt);
         let prompt = if !resuming && crate::rollover::take_seed(job.seat()) {
@@ -2248,7 +2249,7 @@ pub async fn work(
             effort,
             desk,
             tools,
-            compact_at: Some(crate::rollover::idle_setting(state, me.id).await),
+            compact_at: Some(crate::context::mark(state, me.id).await),
         };
         let launch = harness.launch(&spec)?;
         let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, desk, tools, job.place(), false);
@@ -2285,8 +2286,8 @@ pub async fn work(
         if run.began {
             crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
         }
-        // Failed for want of room, as its harness said: every next run of this session would too (Claude Code's
-        // compaction is off). It rolls over, and runs again at once in a fresh one, given the handoff (once).
+        // Failed for want of room, as its harness said, even compacted: every next run of this session would too. It
+        // rolls over, and runs again at once in a fresh one, given the handoff (once).
         if run.began && run.overflowed() && !anew {
             tracing::warn!("The agent's session {id} in channel {} is full: it rolls over, and runs again", channel.id);
             crate::rollover::force(job.seat());
@@ -4595,7 +4596,7 @@ pub(crate) mod tests {
             effort: None,
             desk: None,
             tools: None,
-            compact_at: None,
+            compact_at: resident.then_some(250_000),
         };
         // Run once: its prompt on its input; a new session takes the id Polybius chose.
         let once = code.launch(&spec(false, false)).unwrap();
@@ -4634,16 +4635,16 @@ pub(crate) mod tests {
                 "--resume"
             ]
         );
-        // Its folder in the agent's home, no updates and no compaction of its own; nothing waits on a person here.
-        let env: Vec<(&str, String)> = once.env.iter().map(|(k, v)| (*k, v.to_string_lossy().into_owned())).collect();
+        // Its folder in the agent's home and no updates; nothing waits on a person here. It compacts by itself, at the
+        // head's mark when Polybius gives one.
+        let env = |launch: &crate::harness::Launch| -> Vec<(&str, String)> {
+            launch.env.iter().map(|(k, v)| (*k, v.to_string_lossy().into_owned())).collect()
+        };
         assert_eq!(
-            env,
-            [
-                ("CLAUDE_CONFIG_DIR", "/home/claude/.claude".to_owned()),
-                ("DISABLE_AUTOUPDATER", "1".to_owned()),
-                ("DISABLE_AUTO_COMPACT", "1".to_owned())
-            ]
+            env(&once),
+            [("CLAUDE_CONFIG_DIR", "/home/claude/.claude".to_owned()), ("DISABLE_AUTOUPDATER", "1".to_owned())]
         );
+        assert_eq!(env(&resident).last(), Some(&("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "250000".to_owned())));
         // In the container, its program comes last, its command line after it.
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let command =

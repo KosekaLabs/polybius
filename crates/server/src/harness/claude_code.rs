@@ -7,7 +7,12 @@
 //!   Polybius chose (`--session-id`). Its permission mode is Polybius's (see `agents::PERMISSIONS`); what the mode would
 //!   ask about is asked through Polybius's prompt tool, or refused (`approval_arguments`). Its MCP servers are the
 //!   approvals relay and the workspace tools, nothing else (`--strict-mcp-config`); what Polybius tells the agent comes
-//!   after Claude Code's own system prompt. Its own compaction is off: Polybius rolls sessions over (see `rollover`).
+//!   after Claude Code's own system prompt.
+//! - **It compacts its own context** (see `context`): by itself as it fills, at the head's mark for the agent at the
+//!   latest (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, from `SessionSpec::compact_at`: Claude Code compacts a little before
+//!   that window is full), and when Polybius asks it, idle past the mark, with a `/compact` message (which it takes
+//!   headless too, as a turn that answers nothing: `Kind::compact_command`). As a compaction ends, its `SessionStart`
+//!   hook for one (`settings`) gives it back the requests open for its session.
 //! - **Read** line by line (`Stream`): every turn starts with a `system`/`init` and ends with a `result`, one turn at a
 //!   time; its tool uses come in `assistant` messages and their results in `user` ones (a subagent's carry the
 //!   `parent_tool_use_id` of the use that started it); its background tasks in `system` events
@@ -19,7 +24,8 @@
 //!   request's `message_id` and its `usage` as an assistant message gives it), which Claude Code never writes.
 //! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
 //!   subagent (`settings`, see `subagents`), the one that sends what would block it to the background (see
-//!   `bash_gate`), and the one that stamps each tool's result with the server's time.
+//!   `bash_gate`), the one that stamps each tool's result with the server's time, and the one that gives a compacted
+//!   session back its open requests (see `context::session_context`).
 
 use std::{
     ffi::OsString,
@@ -30,6 +36,10 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{BackgroundTask, Harness, HarnessEvent, Kind, Launch, Protocol, SessionSpec, SubagentEvent, ToolKind};
+
+/// Claude Code's setting for the window its automatic compaction works in, in tokens: it compacts a little before
+/// that much context (see `context::mark`).
+pub const AUTO_COMPACT_WINDOW: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
 /// The names Claude Code has given its subagent tool.
 const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
@@ -68,15 +78,12 @@ impl ClaudeCode {
         asked. Text you write outside a tool call reaches no one.";
 
     /// What Claude Code adds to the container, beside its command line: its program's folder, read only, and its
-    /// environment (its folder in the agent's home, no updates, no compaction of its own, and how long a tool's call may
-    /// wait for a person: a request to approve, or a terminal's read).
+    /// environment (its folder in the agent's home, no updates, and how long a tool's call may wait for a person: a
+    /// request to approve, or a terminal's read).
     pub fn container(&self, view: &crate::work::view::View, desk: bool, tools: bool) -> Launch {
         let mut env: Vec<(&'static str, OsString)> = vec![
             ("CLAUDE_CONFIG_DIR", view.config().as_os_str().to_owned()),
             ("DISABLE_AUTOUPDATER", "1".into()),
-            // Claude Code's own compaction is off (automatic, when a request is too long, and while idle): Polybius
-            // rolls its sessions over instead, before their context is full (see `rollover`).
-            ("DISABLE_AUTO_COMPACT", "1".into()),
         ];
         // (A request to approve waits as long as it may; a workspace tool may wait for the admin: the longer of the two.)
         let longest = match (desk, tools) {
@@ -109,6 +116,11 @@ impl Harness for ClaudeCode {
 
     fn launch(&self, spec: &SessionSpec<'_>) -> Result<Launch, String> {
         let mut launch = self.container(spec.view, spec.desk.is_some(), spec.tools.is_some());
+        // It compacts its context by itself at the head's mark at the latest (Claude Code takes it as the window it
+        // compacts in, from 100,000 to 1,000,000 tokens, as the mark is: see `context`).
+        if let Some(mark) = spec.compact_at {
+            launch.env.push((AUTO_COMPACT_WINDOW, mark.to_string().into()));
+        }
         // What the agent is told goes in a file, never on the command line: Linux refuses to start a program one of
         // whose arguments passes 128 KiB, and the manual alone comes near it. Written whole, then named, so that a
         // session still running keeps the one it read.
@@ -240,7 +252,8 @@ pub fn allowed_tools() -> String {
 /// The settings Polybius gives Claude Code (over the agent's own, read only): the hook that asks before each subagent
 /// (`polybius subagent-gate SOCKET`, see `subagents::gate`), the one that sends a shell command that would block the
 /// agent to the background (`polybius bash-gate SOCKET`, see `bash_gate`), and the one that stamps each tool's result with the
-/// server's time (`polybius tool-time`, see `whereabouts::tool_time`).
+/// server's time (`polybius tool-time`, see `whereabouts::tool_time`), and the one that gives a session back the requests
+/// open for it once its context is compacted (`polybius session-context SOCKET`, see `context::session_context`).
 pub fn settings() -> String {
     let command = format!("{} subagent-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER);
     let hook = json!({ "type": "command", "command": command, "timeout": 30 });
@@ -251,12 +264,18 @@ pub fn settings() -> String {
         "command": format!("{} bash-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER),
         "timeout": 10,
     });
+    let context = json!({
+        "type": "command",
+        "command": format!("{} session-context {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER),
+        "timeout": 15,
+    });
     let settings = json!({ "hooks": {
         "PreToolUse": [
             { "matcher": SUBAGENT_TOOLS.join("|"), "hooks": [hook] },
             { "matcher": SHELL_TOOL, "hooks": [bash] },
         ],
         "PostToolUse": [{ "matcher": "*", "hooks": [time] }],
+        "SessionStart": [{ "matcher": "compact", "hooks": [context] }],
     } });
     format!("{settings}\n")
 }
@@ -562,6 +581,54 @@ pub(crate) mod tests {
         let asked =
             r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":5000}}"#;
         assert_eq!(read(asked), [HarnessEvent::Compacted { trigger: "manual".into(), before_tokens: 5000 }]);
+    }
+
+    /// A `/compact` asked of a resident session (as Claude Code 2.1.318 wrote it headless, recorded, cut short): its
+    /// compaction begins (its hook runs) and ends, a new `init`, the boundary, the summary (no echo), the echo of the
+    /// command's output (the one message it took), and a turn that answers nothing.
+    #[test]
+    fn a_compaction_asked_in_events() {
+        assert_eq!(Kind::ClaudeCode.compact_command("Keep the requests."), Some("/compact Keep the requests.".into()));
+        assert_eq!(Kind::Polybius.compact_command("Keep the requests."), None);
+        let lines = [
+            r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s"}"#,
+            r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart:compact","session_id":"s"}"#,
+            r#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#,
+            r#"{"type":"system","subtype":"init","cwd":"/workspace","session_id":"s","tools":["Bash"]}"#,
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"manual","pre_tokens":24171,"post_tokens":6507,"duration_ms":4004}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation."},"isReplay":false,"session_id":"s"}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"},"isReplay":true,"session_id":"s"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"s"}"#,
+        ];
+        let events: Vec<HarnessEvent> = lines.iter().flat_map(|line| read(line)).collect();
+        assert_eq!(
+            events,
+            [
+                HarnessEvent::Compacting,
+                HarnessEvent::Other,
+                HarnessEvent::CompactingEnded { error: None },
+                HarnessEvent::Began,
+                HarnessEvent::Compacted { trigger: "manual".into(), before_tokens: 24_171 },
+                HarnessEvent::Other,
+                HarnessEvent::Taken,
+                HarnessEvent::Result { text: String::new(), is_error: false },
+            ]
+        );
+    }
+
+    /// The hook that gives a compacted session back its open requests, beside the others.
+    #[test]
+    fn the_settings_give_a_compacted_session_its_requests() {
+        let settings: Value = serde_json::from_str(&settings()).unwrap();
+        let starts = settings["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["matcher"], "compact");
+        assert_eq!(
+            starts[0]["hooks"][0]["command"],
+            format!("{} session-context {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER)
+        );
+        assert_eq!(starts[0]["hooks"][0]["type"], "command");
+        assert_eq!(settings["hooks"]["PreToolUse"].as_array().map(Vec::len), Some(2));
     }
 
     // Lines as Claude Code wrote them (recorded on the server, cut short).

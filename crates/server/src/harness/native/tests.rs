@@ -874,7 +874,7 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     crate::pending::accept(&state.db, 4, (1, None), ada.id, claude.id).await;
     crate::pending::accept(&state.db, 5, (3, Some(1)), ada.id, 99).await;
     let caller = crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) };
-    let answer = super::requests(&state, &caller).await;
+    let answer = crate::context::requests(&state, &caller).await;
     assert_eq!(answer["ok"], true);
     let listed = answer["requests"].as_array().unwrap();
     assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 3]);
@@ -887,10 +887,10 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     assert_eq!(over["requests"], answer["requests"]);
     // Answered, a request is no longer open.
     crate::pending::answered(&state.db, claude.id, &[2]).await;
-    let answer = super::requests(&state, &crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
+    let answer = crate::context::requests(&state, &crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
     assert_eq!(answer["requests"].as_array().unwrap().len(), 1);
     // No place, no request.
-    assert_eq!(super::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], json!([]));
+    assert_eq!(crate::context::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], json!([]));
     drop(tools);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
