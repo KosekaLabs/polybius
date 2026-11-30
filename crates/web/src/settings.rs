@@ -1244,14 +1244,13 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     "claude-code" => tr("Claude Code (a subscription)").to_owned(),
                     _ => label.to_owned(),
                 };
-                let ready = setup
+                let choices = setup
                     .harnesses
                     .iter()
-                    .filter(|h| h.ready)
                     .map(|h| polybius_protocol::Choice { id: h.id.clone(), label: named(&h.id, &h.label) })
                     .collect();
                 let list = chips(
-                    ready,
+                    choices,
                     Some(setup.harness.clone()),
                     |id| EditAgent { harness: Some(id), ..EditAgent::default() },
                     tr("Harness"),
