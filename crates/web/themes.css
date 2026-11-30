@@ -75,15 +75,9 @@
 	--blur-radius: 4px;
 	--blur-saturate: 1.25;
 	--blur: blur(var(--blur-radius)) saturate(var(--blur-saturate));
-	--blur-step: 1.6px;
-	/* How the blur grows along a ramp: as the square of the distance (slowly at first, then faster), so the eye sees it
-	   come in evenly, with no line where it starts. 1 would grow it evenly (`--blur-step` apart). On a curve, the steps
-	   double from `--blur-first`: 0.5, 1, 2 and 4 px, four layers. */
-	--blur-curve: 2;
-	/* And at a quarter of that square: at a distance d along the ramp, ¼ d² of the full blur, which is full
-	   at 2 ramps (blur.js). */
-	--blur-gain: 0.25;
-	--blur-first: 0.5px;
+	/* How far a blur gradient's fade reaches, in ramps (blur.js): from sharp at the ramp's start to the full blur and
+	   tint at twice its length, so the ramp's own length is where it is half in. */
+	--blur-fade: 2;
 	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
 	--echo-ramp: 64px;
 	--scroll-edge: 10px;
@@ -205,16 +199,6 @@
 		radial-gradient(60% 40% at 100% 35%, var(--wash-b-seen), transparent 70%),
 		radial-gradient(80% 45% at 20% 100%, var(--wash-c-seen), transparent 70%),
 		radial-gradient(55% 35% at 100% 100%, var(--wash-d-seen), transparent 70%);
-}
-
-/* Firefox (and the browsers made from it, Zen among them) draws backdrop blurs slowly: a field's stack of layers was
-   drawn again at every key typed, every move of the caret and every frame of a scroll, and typing lagged on a computer
-   (2026-11-25). There, each layer takes a larger step of blur, so a field is two or three layers rather than five
-   or six: the same reach and the same full blur, in coarser steps. */
-@supports (-moz-appearance: none) {
-	:root {
-		--blur-step: 4px;
-	}
 }
 
 :root.keyboard {
