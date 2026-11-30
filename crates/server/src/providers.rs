@@ -8,9 +8,10 @@
 //! sent back: a browser sees only its last four characters (`key_hint`).
 //!
 //! No key enters an agent's container: its harness reaches the provider through Polybius's gateway (see `gateway`),
-//! which adds the key, and counts what each agent used (`provider_usage` in `accounts.db`, by day). The models a
-//! provider lists are asked of its API (`GET <url>/models`), with its key, from the server, with what each says of
-//! itself (`catalog`: OpenCode Zen's say which API each speaks, and where).
+//! which adds the key, and counts what each agent used (`provider_usage` in `accounts.db`, by day: kept for the usage
+//! limits per agent to come, which nothing reads yet). The models a provider lists are asked of its API (`GET
+//! <url>/models`), with its key, from the server, with what each says of itself (`catalog`: OpenCode Zen's say which
+//! API each speaks, and where).
 
 use std::time::Duration;
 
