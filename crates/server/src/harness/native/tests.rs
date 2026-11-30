@@ -926,3 +926,74 @@ async fn a_conversation_too_long_for_one_summary_is_summarised_in_parts() {
     assert_eq!(asked.len(), parts.len() + 2);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// A review, through Polybius's harness, which has no subagents of its own yet: its `Agent` tool starts a reviewer, the
+/// same model with a fresh context and only the tools that read, whose steps are told as a subagent's and whose
+/// findings come back as the tool's result; Polybius counts it as a subagent that ran to its end, the review a task
+/// needs before it is closed.
+#[tokio::test]
+async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subagents() {
+    let folder = folder("review");
+    let file = folder.join("home/change.rs");
+    std::fs::write(&file, "fn changed() {}\n").unwrap();
+    let path = file.to_str().unwrap();
+    let ask = json!({ "description": "Review the change", "prompt": format!("Check {path}: does it build?") });
+    let answers = vec![
+        Ok(openai_events("A review first.", &[("r1", super::tools::REVIEW, ask)])),
+        // The reviewer: it reads, tries to write and to remove the file (both refused), then answers.
+        Ok(openai_events(
+            "",
+            &[
+                ("v1", own("file_read").as_str(), json!({ "file_path": path })),
+                ("v2", own("file_write").as_str(), json!({ "file_path": path, "content": "broken" })),
+                ("v3", own("shell").as_str(), json!({ "command": format!("rm {path}") })),
+            ],
+        )),
+        Ok(openai_events("Nothing wrong: `changed` is fine.", &[])),
+        Ok(openai_events("Reviewed: nothing wrong.", &[])),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(config(&folder, &url, "bypass", false), "Close the task.").await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn changed() {}\n", "the reviewer changed nothing");
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 4);
+    // The reviewer's conversation is its own: its system prompt, the prompt it was given, and only the tools that read.
+    let reviewer = &asked[1].1;
+    let messages = reviewer["messages"].as_array().unwrap();
+    assert!(messages[0]["content"].as_str().unwrap().starts_with("# You review"));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["content"], format!("Check {path}: does it build?"));
+    let mut tools: Vec<&str> =
+        reviewer["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    tools.sort_unstable();
+    let mut reading: Vec<String> = super::tools::REVIEWING.iter().map(|t| own(t)).collect();
+    reading.sort();
+    assert_eq!(tools, reading);
+    let refusals = asked[2].1["messages"].as_array().unwrap().clone();
+    let said: Vec<&str> = refusals.iter().filter_map(|m| m["content"].as_str()).collect();
+    assert!(said.iter().any(|s| s.contains("There is no tool") && s.contains("file_write")), "it cannot write: {said:?}");
+    assert!(said.iter().any(|s| s.contains("plan mode")), "nor run a command that changes anything: {said:?}");
+    // Its findings come back to the agent, as the tool's result.
+    let back = asked[3].1["messages"].as_array().unwrap().clone();
+    assert!(back.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("Nothing wrong: `changed` is fine."))));
+    // Polybius reads it as a subagent's: the agent's tool use, the reviewer's own steps (not the agent's), its end.
+    let events = written.events();
+    let description = "Review the change".to_owned();
+    assert!(events.contains(&HarnessEvent::Tool { id: Some("r1".into()), kind: ToolKind::Subagent { description }, own: true }));
+    assert!(events.contains(&HarnessEvent::Tool { id: Some("v1".into()), kind: ToolKind::Read { path: path.into() }, own: false }));
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.subagent)));
+    assert!(events.contains(&HarnessEvent::ToolDone { id: Some("r1".into()) }));
+    // Let in by the gate, as the harness asks it, it counts as a review once its result is told.
+    let (state, data, users) = crate::agent_tools::tests::workspace("native-review").await;
+    let place = (9_931, None);
+    let seat = crate::jobs::Seat::new(place, users[3].id);
+    let gate = crate::subagents::decide(&state, users[3].id, Some(place), &json!({ "tool_use_id": "r1" })).await;
+    assert_eq!(gate["ok"], true);
+    for event in &events {
+        crate::subagents::took(seat, event);
+    }
+    let review = crate::subagents::review_for(seat, 0, 7).expect("counted as a review");
+    assert_eq!(review.description, "Review the change");
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+}
