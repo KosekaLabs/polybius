@@ -1239,6 +1239,24 @@ async function steps(page) {
 			await page.key("Enter", "Enter", 13)
 			await page.until(`${sent(cut)}.length === 1`, "it sent when asked", 30_000)
 			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+			// Failing once it has started (its encoder, say), it says why, never that the recording was interrupted; what
+			// it recorded stays in the box.
+			await page.eval(`(() => { const start = MediaRecorder.prototype.start
+				MediaRecorder.prototype.start = function (...given) { window.e2eRecorder = this; return start.apply(this, given) } })()`)
+			await page.click(".pbx-record")
+			await page.until(`!!window.e2eRecorder && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+			await sleep(1500)
+			await page.eval(`window.e2eRecorder.fail(new DOMException("The encoder failed", "EncodingError"))`)
+			await page.until(`document.querySelector(".toast")?.textContent.includes("cannot record sound here")`, "the person told why")
+			assert.ok(!(await page.eval(`document.querySelector(".toast").textContent.includes("interrupted")`)), "not said as interrupted")
+			await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "what it recorded in the box", 30_000)
+			const failed = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+			await page.click(".toast-close")
+			await page.until(`!document.querySelector(".toast")`, "the notice closed")
+			await page.click(".pbx-editor")
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${sent(failed)}.length === 1`, "it sent when asked", 30_000)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
 			// Recorded, stopped: the voice message in the box is an Ogg file, which the server reads (its length, measured
 			// from its sound, even where the browser says another) and transcribes.
 			await page.click(".pbx-record")
