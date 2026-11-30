@@ -927,6 +927,33 @@ async fn a_conversation_too_long_for_one_summary_is_summarised_in_parts() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// Lines of its conversation's file it cannot read are told to Polybius and to the model, at the head of the next
+/// message it takes in (never as a message of their own), and only once.
+#[tokio::test]
+async fn lines_it_could_not_read_are_told_at_the_head_of_the_next_message() {
+    let folder = folder("unread-told");
+    let answers = vec![Ok(openai_events("Hello.", &[])), Ok(openai_events("Noted.", &[])), Ok(openai_events("Again.", &[]))];
+    let (url, seen) = fake_model(answers).await;
+    once(config(&folder, &url, "bypass", false), "Hi.").await;
+    let path = Conversation::file(&folder.join("conversations"), "s-1");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"{not a line\n").unwrap();
+    drop(file);
+    let written = once(config(&folder, &url, "bypass", true), "Go on.").await;
+    assert!(written.lines().iter().any(|l| l["subtype"] == "harness_error"));
+    let asked = seen.lock().unwrap().clone();
+    let messages = asked[1].1["messages"].as_array().unwrap().clone();
+    let users: Vec<&str> = messages.iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).collect();
+    assert_eq!(users.len(), 2, "{users:?}");
+    assert!(users[1].starts_with("(Polybius's harness: lines ") && users[1].ends_with("matters.)\n\nGo on."), "{}", users[1]);
+    // Told once: the session taken up again says nothing more of them.
+    once(config(&folder, &url, "bypass", true), "Once more.").await;
+    let asked = seen.lock().unwrap().clone();
+    let last = asked[2].1["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).next_back().unwrap().to_owned();
+    assert_eq!(last, "Once more.");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// A review, through Polybius's harness, which has no subagents of its own yet: its `Agent` tool starts a reviewer, the
 /// same model with a fresh context and only the tools that read, whose steps are told as a subagent's and whose
 /// findings come back as the tool's result; Polybius counts it as a subagent that ran to its end, the review a task

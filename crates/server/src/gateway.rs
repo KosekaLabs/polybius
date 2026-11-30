@@ -148,7 +148,9 @@ pub async fn start() -> Result<SocketAddr, String> {
 }
 
 /// The gateway's client to the providers: it follows no redirect, so a key reaches only its provider's address (see
-/// `providers::client`); a redirect is passed back as it came.
+/// `providers::client`). A redirect comes back to the harness as the provider's answer, its status and body, without
+/// its `Location` (not among the headers passed back, `PASSED_BACK`): nothing follows it, and the harness reads it as
+/// the provider's error. Nothing of it is counted (only an answer that succeeded is).
 fn client() -> reqwest::Result<reqwest::Client> {
     crate::providers::client().connect_timeout(Duration::from_secs(15)).build()
 }
