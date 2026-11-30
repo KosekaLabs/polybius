@@ -1270,7 +1270,7 @@ async function steps(page) {
 			await page.eval(`${sent(id)}[0].setAttribute("data-e2e", "ogg")`)
 			await page.click('[data-e2e="ogg"] .voice-chip-play')
 			await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play")
-			await sleep(500)
+			await page.until(`parseFloat(document.querySelector('[data-e2e="ogg"]').style.getPropertyValue("--played")) > 0.1`, "it to have played a little")
 		} finally {
 			// (The browser's own recorder again, for the steps after.)
 			await page.eval(`sessionStorage.removeItem("e2e-no-recorder")`)
