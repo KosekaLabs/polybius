@@ -17,6 +17,9 @@
 //!   `agent_tools::Calls`), for that agent, its provider and its model only; the key never enters the container. So a
 //!   session kept through a restart of the server is given a new token as it goes on, and a model changed in the
 //!   agent's setup is used from its next request.
+//! - **The requests open** for the agent in the session's place, as Polybius keeps them until each is answered
+//!   (`pending`), are told to the harness as it compacts the conversation (`{"gate":"requests"}`, answered by
+//!   `requests`), so that its summary lists every one, whatever the model kept of them.
 //! - **The agent's provider** is its own (made in its setup, see `agents`): a provider of `providers`, kept for the
 //!   agent, with its key sealed; the model chosen from what the provider lists, with what is known of it (the API it
 //!   speaks, where, its window: `setting::ModelFacts`).
@@ -131,7 +134,7 @@ impl Harness for Native {
             approvals: spec.desk.map(|_| crate::approvals::SOCKET_IN_CONTAINER.into()),
             endpoint: None,
             tmp: None,
-            compact_at: None,
+            compact_at: spec.compact_at,
         };
         let written = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let config_file = own.join("config.json");
@@ -353,8 +356,44 @@ pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls
         thinking: facts.thinking.clone().filter(|_| style == Style::Anthropic),
         reasoning_field: facts.reasoning_field.clone().filter(|_| style == Style::OpenAi),
         completion_tokens: target.provider.kind == "openai" && style == Style::OpenAi,
+        limit: None,
+        tools_barred: false,
     };
     json!({ "ok": true, "endpoint": endpoint })
+}
+
+/// What the server answers the harness over the workspace tools' socket (`{"gate":"requests"}`), for the session of
+/// `caller` (its agent, its place): the requests it took that are not answered yet (see `pending`), oldest first, each
+/// with its message's id, its place as the tools name it, who asked (`@username`), and since when (the server's time,
+/// as everything put into an agent's context is stamped).
+pub async fn requests(state: &AppState, caller: &crate::agent_tools::Caller) -> Value {
+    let Some(place) = caller.place else { return json!({ "ok": true, "requests": [] }) };
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let channel = crate::chat::channel_by_id(&state.db, place.0).await.ok().flatten();
+    let name = match &channel {
+        Some(channel) => crate::agent_tools::place_name(state, channel, caller.agent.id).await,
+        None => None,
+    };
+    let name = name.unwrap_or_else(|| format!("channel {}", place.0));
+    let place_words = match place.1 {
+        Some(thread) => format!("{name}, thread {thread}"),
+        None => name,
+    };
+    let zone = jiff::tz::TimeZone::system();
+    let listed: Vec<Value> = crate::pending::of(&state.db, caller.agent.id, place)
+        .await
+        .into_iter()
+        .map(|pending| {
+            let asker = users.iter().find(|u| u.id == pending.asker).map_or_else(|| format!("user {}", pending.asker), |u| format!("@{}", u.username));
+            json!({
+                "message": pending.message,
+                "place": place_words,
+                "asker": asker,
+                "since": crate::whereabouts::in_zone(pending.at, &zone),
+            })
+        })
+        .collect();
+    json!({ "ok": true, "requests": listed })
 }
 
 /// The command line that runs the harness, as `main` dispatches it: `agent run CONFIG`.

@@ -614,6 +614,12 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
+    // (And Polybius's own harness, for the requests open for its session, as it compacts its conversation.)
+    if request.as_ref().is_some_and(|r| r["gate"] == "requests") {
+        let answer = crate::harness::native::requests(state, caller).await;
+        let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+        return;
+    }
     // (And the relay, for the session's permission mode as it is now, which it runs Polybius's own tools in.)
     if request.as_ref().is_some_and(|r| r["gate"] == "mode") {
         let answer = match calls.mode() {

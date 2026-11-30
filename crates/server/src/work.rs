@@ -2055,6 +2055,7 @@ pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), St
         effort: Some("high"),
         desk: None,
         tools: None,
+        compact_at: None,
     };
     let launch = crate::harness::claude_code::ClaudeCode::at(program).launch(&spec)?;
     let status = std::process::Command::new(&launch.program)
@@ -2215,7 +2216,7 @@ pub async fn work(
         let prompt = if resuming { crate::speaking::with_note(&noted, &prompt) } else { prompt };
         // Its context is measured (see `rollover`): a notice that came in its last run goes first; a fresh session after
         // a rollover is given the handoff first.
-        crate::rollover::begin(state, job.seat(), &id, model).await;
+        crate::rollover::begin(state, job.seat(), &id, model, harness.kind().compacts()).await;
         let context = crate::rollover::take_note(job.seat()).filter(|_| resuming);
         let prompt = crate::rollover::with_note(context.as_deref(), &prompt);
         let prompt = if !resuming && crate::rollover::take_seed(job.seat()) {
@@ -2247,6 +2248,7 @@ pub async fn work(
             effort,
             desk,
             tools,
+            compact_at: Some(crate::rollover::idle_setting(state, me.id).await),
         };
         let launch = harness.launch(&spec)?;
         let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, desk, tools, job.place(), false);
@@ -4363,6 +4365,7 @@ pub(crate) mod tests {
             effort: None,
             desk: None,
             tools: None,
+            compact_at: None,
         };
         // Run once: its prompt on its input; a new session takes the id Polybius chose.
         let once = code.launch(&spec(false, false)).unwrap();

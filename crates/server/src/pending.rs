@@ -86,6 +86,26 @@ pub async fn all(db: &Db) -> Vec<Pending> {
             (),
         )
         .await;
+    read_rows(rows).await
+}
+
+/// The requests kept for the agent `agent` in `place` (its session there took them, and has not answered them yet),
+/// oldest first.
+pub async fn of(db: &Db, agent: Id, place: Place) -> Vec<Pending> {
+    let conn = db.conn().await;
+    let rows = conn
+        .query(
+            "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id FROM agent_pending
+             WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3
+             ORDER BY created_at, message_id",
+            (agent, place.0, place.1.unwrap_or(0)),
+        )
+        .await;
+    read_rows(rows).await
+}
+
+/// The requests in `rows` (as `all` and `of` select them).
+async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {
     let mut rows = match rows {
         Ok(rows) => rows,
         Err(e) => {

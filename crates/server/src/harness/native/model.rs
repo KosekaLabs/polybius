@@ -18,10 +18,14 @@
 //! - **Failures:** a request that fails for a reason that passes (429, 5xx, Anthropic's `overloaded_error`, the
 //!   connection, a stream cut short, an error inside the stream of the same kinds) is tried again after a while that
 //!   grows (or the time `retry-after` says), up to `ATTEMPTS` and two minutes of waiting in all (`MOST_WAIT`); a
-//!   context that no longer fits the model's window, whatever words or code its provider says it with (`overflow`), is
-//!   told as such (`Failure::Overflow`), so the harness compacts the conversation and tries again (see `compact`); a request refused for what the
-//!   stored conversation holds (a picture the model does not take, tool uses' ids its API does not accept) is mended and
-//!   tried once more (`mend`); any other failure ends the turn with the provider's own words.
+//!   context that no longer fits the model's window, whatever words or code its provider says it with (`overflow`;
+//!   never a rate limit, a 429 or a server's error, whatever their words), is told as such (`Failure::Overflow`), so
+//!   the harness compacts the conversation and tries again (see `compact`), and learns the window from the words when
+//!   they say it (`stated_window`); a request refused for what the stored conversation holds (a picture the model does
+//!   not take, tool uses' ids its API does not accept) is mended and tried once more (`mend`); any other failure ends
+//!   the turn with the provider's own words.
+//! - **What it may write:** each request asks for no more than the room its window has left (`Endpoint::limit`, see
+//!   `compact::Marks::room`), nor more than the model's most (`most_output`), in both APIs.
 
 use std::time::Duration;
 
@@ -65,6 +69,15 @@ pub struct Endpoint {
     /// Whether the most it may write is sent as `max_completion_tokens` (OpenAI's own API), not `max_tokens`.
     #[serde(default)]
     pub completion_tokens: bool,
+    /// The most this one request may write, when less than the model's most: the room its window has left beside the
+    /// conversation (see `compact::Marks::room`). Never told by the server: the harness sets it before each request.
+    #[serde(skip)]
+    pub limit: Option<u64>,
+    /// Whether the model may use none of the tools it is shown (a request that summarises the conversation, see
+    /// `compact`). OpenAI's API is told so (`tool_choice` `none`); Anthropic's is not, as a `tool_choice` changed would
+    /// cost the conversation's cache, which is the reason the tools are shown at all: the request says it in words.
+    #[serde(skip)]
+    pub tools_barred: bool,
 }
 
 /// A tool, as the model is offered it.
@@ -170,8 +183,45 @@ pub fn overflow(code: &str, words: &str) -> bool {
         "range of input length",
         "request too large",
     ];
+    // (A rate limit counts tokens too, by the minute: it passes, and is never taken for a window too small.)
+    const LIMITS: [&str; 4] = ["rate limit", "rate_limit", "per minute", "per day"];
     let (code, words) = (code.to_lowercase(), words.to_lowercase());
+    if LIMITS.iter().any(|l| code.contains(l) || words.contains(l)) {
+        return false;
+    }
     CODES.iter().any(|c| code.contains(c)) || WORDS.iter().any(|w| words.contains(w))
+}
+
+/// The window a provider's words say the model has, when they say it, in tokens: OpenAI's (and most servers') "maximum
+/// context length is 131072 tokens", Anthropic's "prompt is too long: 210000 tokens > 200000 maximum", and the like
+/// ("context window of …", "context length of …").
+pub fn stated_window(words: &str) -> Option<u64> {
+    let words = words.to_lowercase();
+    // A number written at the start of `text`, its digits grouped or not ("131,072", "131_072").
+    let number = |text: &str| -> Option<u64> {
+        let text = text.trim_start();
+        let digits: String =
+            text.chars().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '_').filter(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok().filter(|n| *n >= 1000)
+    };
+    const BEFORE: [&str; 5] =
+        ["maximum context length is", "context window of", "context length of", "context window is", "context limit of"];
+    for before in BEFORE {
+        if let Some(found) = words.find(before).and_then(|at| number(&words[at + before.len()..])) {
+            return Some(found);
+        }
+    }
+    // Anthropic's: "… tokens > N maximum".
+    let at = words.find(" maximum")?;
+    let before = words[..at].rfind('>')?;
+    number(&words[before + 1..at])
+}
+
+/// Whether a provider refused a request for the most it asked the model to write (a server whose model writes less
+/// than asked): the harness then asks it with no such most (see `run`).
+pub fn output_refused(words: &str) -> bool {
+    let words = words.to_lowercase();
+    ["max_tokens", "max_completion_tokens", "max_output_tokens", "maximum output"].iter().any(|w| words.contains(w))
 }
 
 /// What a provider's error says: its code (or type) and its words, from an answer's body or a stream's event.
@@ -192,9 +242,7 @@ fn error_parts(error: &Value) -> (String, String) {
 fn stream_failure(error: &Value) -> Failure {
     let (code, words) = error_parts(error);
     let why = format!("API Error: {words}");
-    if overflow(&code, &words) {
-        return Failure::Overflow(why);
-    }
+    // (A rate limit or a busy provider first: their words may speak of tokens, and they pass.)
     let lower = code.to_lowercase();
     let passing = [
         "rate_limit",
@@ -213,6 +261,9 @@ fn stream_failure(error: &Value) -> Failure {
     ];
     if passing.iter().any(|p| lower.contains(p)) || words.to_lowercase().contains("overloaded") {
         return Failure::Passing { why, after: None };
+    }
+    if overflow(&code, &words) {
+        return Failure::Overflow(why);
     }
     Failure::Final { why, status: None }
 }
@@ -335,7 +386,9 @@ pub async fn ask(
         let text = response.text().await.unwrap_or_default();
         let why = format!("API Error: {status} {}", error_words(&text));
         let (code, words) = serde_json::from_str::<Value>(&text).map(|v| error_parts(&v)).unwrap_or_default();
-        if status.as_u16() == 413 || (status.is_client_error() && overflow(&code, &format!("{words} {text}"))) {
+        // (Never a 429, whatever its words: a rate limit passes. A server's error is no client's.)
+        let refused = status.is_client_error() && status.as_u16() != 429;
+        if status.as_u16() == 413 || (refused && overflow(&code, &format!("{words} {text}"))) {
             return Err(Failure::Overflow(why));
         }
         return Err(match status.as_u16() {
@@ -535,15 +588,20 @@ pub fn openai_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
             .map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.schema } }))
             .collect();
         body["tools"] = Value::Array(functions);
+        if endpoint.tools_barred {
+            body["tool_choice"] = json!("none");
+        }
     }
     if let Some(effort) = &endpoint.effort {
         body["reasoning_effort"] = Value::String(effort.clone());
     }
-    if let Some(output) = endpoint.output {
+    // The most it may write: what its catalog says, or the room its window has left, whichever is less (none when
+    // neither is known: the server's own default).
+    if endpoint.output.is_some() || endpoint.limit.is_some() {
         // (OpenAI's own API takes `max_completion_tokens`, and refuses `max_tokens` for its reasoning models; the
         // servers compatible with it take `max_tokens`.)
         let field = if endpoint.completion_tokens { "max_completion_tokens" } else { "max_tokens" };
-        body[field] = json!(output.min(OPENAI_OUTPUT));
+        body[field] = json!(asked_output(endpoint));
     }
     body
 }
@@ -560,6 +618,13 @@ pub fn most_output(endpoint: &Endpoint) -> u64 {
         Api::Anthropic => ANTHROPIC_OUTPUT,
     };
     endpoint.output.map_or(ceiling, |output| output.min(ceiling))
+}
+
+/// The most one request asks the model to write: its most (`most_output`), or less, the room its window has left
+/// (`Endpoint::limit`).
+pub fn asked_output(endpoint: &Endpoint) -> u64 {
+    let most = most_output(endpoint);
+    endpoint.limit.map_or(most, |limit| limit.clamp(1, most))
 }
 
 fn openai_image(image: &Image) -> Value {
@@ -706,7 +771,7 @@ pub fn anthropic_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
             json!({ "role": role, "content": blocks })
         })
         .collect();
-    let max_tokens = most_output(endpoint);
+    let max_tokens = asked_output(endpoint);
     let mut body = json!({
         "model": endpoint.model,
         "max_tokens": max_tokens,
@@ -1217,6 +1282,62 @@ pub(crate) mod tests {
         assert!(!mend(&mut messages, "API Error: 400 roles must alternate"));
         // An estimate: by characters, and pictures.
         assert_eq!(estimate("abcd", &[], &[Message::user("efgh")]), 2);
+    }
+
+    /// A 429 or a server's error is never an overflow, whatever its words say of tokens; a rate limit in a stream
+    /// neither.
+    #[tokio::test]
+    async fn a_rate_limit_is_never_an_overflow() {
+        let limited = || async {
+            let words = json!({ "error": { "type": "rate_limit_error", "message": "This request would exceed the rate limit: too many tokens per minute (context length counted)" } });
+            (axum::http::StatusCode::TOO_MANY_REQUESTS, Json(words))
+        };
+        let failing = || async {
+            let words = json!({ "error": { "message": "maximum context length exceeded while the server restarted" } });
+            (axum::http::StatusCode::BAD_GATEWAY, Json(words))
+        };
+        let app = Router::new().route("/v1/chat/completions", post(limited)).route("/v2/chat/completions", post(failing));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let asked = ask_once(&endpoint(&format!("http://{at}/v1"), Api::OpenAi)).await;
+        assert!(matches!(asked, Err(Failure::Passing { .. })), "{asked:?}");
+        let asked = ask_once(&endpoint(&format!("http://{at}/v2"), Api::OpenAi)).await;
+        assert!(matches!(asked, Err(Failure::Passing { .. })), "{asked:?}");
+        let streamed = json!({ "type": "rate_limit_error", "message": "Number of request tokens has exceeded your per-minute rate limit" });
+        assert!(matches!(stream_failure(&streamed), Failure::Passing { .. }));
+        assert!(!overflow("", "Too many tokens per minute: rate limit reached"));
+    }
+
+    #[test]
+    fn a_window_is_learnt_from_the_words_that_say_it() {
+        let openai = "This model's maximum context length is 131,072 tokens. However, your messages resulted in 140000 tokens.";
+        assert_eq!(stated_window(openai), Some(131_072));
+        assert_eq!(stated_window("API Error: prompt is too long: 210000 tokens > 200000 maximum"), Some(200_000));
+        assert_eq!(stated_window("Input exceeds the context window of 32768 tokens"), Some(32_768));
+        assert_eq!(stated_window("API Error: the context is full"), None);
+        assert!(output_refused("Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"));
+        assert!(!output_refused("messages: roles must alternate"));
+    }
+
+    #[test]
+    fn a_request_asks_for_no_more_than_the_room_left() {
+        // OpenAI's: the room left is asked for even when the catalog says no most; tools shown, none to be used.
+        let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema: json!({ "type": "object" }) }];
+        let roomy = Endpoint { limit: Some(12_000), tools_barred: true, ..endpoint("http://x/v1", Api::OpenAi) };
+        let body = openai_body(&roomy, "S", &tools, &[Message::user("Hi.")]);
+        assert_eq!((body["max_tokens"].as_u64(), body["tool_choice"].as_str()), (Some(12_000), Some("none")));
+        let most = Endpoint { output: Some(8_000), ..roomy.clone() };
+        assert_eq!(openai_body(&most, "S", &tools, &[])["max_tokens"], 8_000);
+        let neither = Endpoint { limit: None, tools_barred: false, ..roomy };
+        let body = openai_body(&neither, "S", &tools, &[]);
+        assert!(body.get("max_tokens").is_none() && body.get("tool_choice").is_none());
+        // Anthropic's: its `max_tokens` the room left; no `tool_choice` ever (the cache would be lost).
+        let anthropic = Endpoint { limit: Some(20_000), tools_barred: true, ..endpoint("http://x/v1", Api::Anthropic) };
+        let body = anthropic_body(&anthropic, "S", &tools, &[Message::user("Hi.")]);
+        assert_eq!(body["max_tokens"], 20_000);
+        assert!(body.get("tool_choice").is_none());
+        assert_eq!(anthropic_body(&Endpoint { limit: None, ..anthropic }, "S", &tools, &[])["max_tokens"], 64_000);
     }
 
     async fn ask_once(at: &Endpoint) -> Result<Answer, Failure> {

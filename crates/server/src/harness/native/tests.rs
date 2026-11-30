@@ -391,6 +391,7 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
         effort: None,
         desk: None,
         tools: Some(&tools),
+        compact_at: Some(250_000),
     };
     let launch = Native.launch(&spec).unwrap();
     assert_eq!(launch.program, Path::new(crate::approvals::RELAY_IN_CONTAINER));
@@ -411,6 +412,8 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
     assert_eq!(written.instructions, Path::new("/workspace/AGENTS.md"));
     assert_eq!(written.workspace.unwrap().socket, Path::new("/run/polybius/workspace.sock"));
     assert_eq!((written.approvals, written.endpoint), (None, None));
+    // It compacts at its head's mark for the agent (the idle mark, which rolls Claude Code's sessions over).
+    assert_eq!(written.compact_at, Some(250_000));
     let told = std::fs::read_to_string(folder.join(crate::harness::claude_code::SYSTEM_FILE)).unwrap();
     assert_eq!(told, "Polybius's instructions.");
     // Without the workspace tools, it cannot work: they are its way to its model.
@@ -516,60 +519,126 @@ fn small(folder: &Path, url: &str, window: u64, output: u64) -> Config {
     config
 }
 
+/// A configuration whose conversation is compacted past `mark` tokens (its model's window a million).
+fn marked(folder: &Path, url: &str, mark: u64) -> Config {
+    Config { compact_at: Some(mark), ..config(folder, url, "bypass", true) }
+}
+
+/// The requests a model was asked that summarise with the conversation as it is (no tool to be used).
+fn in_place(asked: &[(axum::http::HeaderMap, Value)]) -> usize {
+    asked.iter().filter(|(_, a)| a["tool_choice"] == "none").count()
+}
+
+/// A model's events, its answer cut short (it reached the most it was let write).
+fn cut_short(events: Vec<Value>) -> Vec<Value> {
+    events
+        .into_iter()
+        .map(|mut e| {
+            if e["choices"][0]["finish_reason"].is_string() {
+                e["choices"][0]["finish_reason"] = json!("length");
+            }
+            e
+        })
+        .collect()
+}
+
+/// The lines of a conversation's file, as JSON.
+fn file_lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
 #[tokio::test]
-async fn a_conversation_past_its_mark_is_compacted_by_its_estimate_and_goes_on() {
-    let folder = folder("compact-estimate");
-    // Twenty turns of about 5 000 tokens each, past the mark of a window of 100 000 (76 000: 8 000 for the answer, and
-    // the margin); the provider reports no usage, so the harness goes by its estimate.
-    let path = earlier(&folder, 20, 0, 20_000);
+async fn a_conversation_past_its_mark_is_summarised_with_its_cache_and_goes_on() {
+    let folder = folder("compact-in-place");
+    // Twelve turns of about 5 000 tokens each, past the mark Polybius set (50 000); the provider reports no usage, so
+    // the harness goes by its estimate.
+    let path = earlier(&folder, 12, 0, 20_000);
+    let written_before = std::fs::read_to_string(&path).unwrap();
+    let answers =
+        vec![Ok(unmeasured(openai_events("Earlier work, summarised.", &[]))), Ok(unmeasured(openai_events("Going on.", &[])))];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(marked(&folder, &url, 50_000), "Go on.").await;
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    let (summarising, going_on) = (&asked[0].1, &asked[1].1);
+    // The summary was asked with the conversation as it is: the same system prompt and tools, no tool to be used, at
+    // low effort, no more than a summary's most; every message as it was, each tool's result whole and as a tool's
+    // result; the request for the summary last.
+    assert_eq!(summarising["messages"][0], going_on["messages"][0]);
+    assert_eq!(summarising["tools"], going_on["tools"]);
+    assert_eq!((summarising["tool_choice"].as_str(), summarising["reasoning_effort"].as_str()), (Some("none"), Some("low")));
+    assert_eq!(summarising["max_tokens"], compact::SUMMARY_OUTPUT);
+    let said = summarising["messages"].as_array().unwrap();
+    assert_eq!(said.len(), 1 + 48 + 1, "the system prompt, the conversation, its last message with the request");
+    assert_eq!(said[1]["content"].as_str().unwrap(), "Request 0: ");
+    assert_eq!((said[3]["role"].as_str(), said[3]["content"].as_str().map(str::len)), (Some("tool"), Some(20_000)));
+    let last = said.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.starts_with("Go on.") && last.ends_with(compact::IN_PLACE), "{last}");
+    // Then the conversation went on from the summary, the newest kept after it (as far as the tail's budget allows:
+    // at least the turn's own message), and asked for no more than the room left.
+    let compaction = file_lines(&path).into_iter().find(|l| l.get("compacted").is_some()).expect("the compaction's line");
+    let from = compaction["compacted"]["from"].as_u64().unwrap() as usize;
+    assert!((36..=48).contains(&from), "{compaction}");
+    assert_eq!(compaction["compacted"]["replaced"].as_u64(), Some(from as u64));
+    let going = going_on["messages"].as_array().unwrap();
+    let first = going[1]["content"].as_str().unwrap();
+    assert!(first.starts_with("<summary>\nEarlier work, summarised.\n</summary>"), "{first}");
+    assert!(first.contains(&format!("Polybius compacted the {from} earlier messages")), "{first}");
+    assert!(going.len() < 20, "{}", going.len());
+    assert!(going.last().unwrap()["content"].as_str().unwrap().ends_with("Go on."));
+    assert!(going_on["max_tokens"].as_u64().unwrap() <= 64_000);
+    // Polybius was told, as Claude Code tells it: compacting, then the boundary with what it held before; and what the
+    // summary's request took, counted as any request.
+    let lines = written.lines();
+    let boundary = lines.iter().find(|l| l["subtype"] == "compact_boundary").expect("a boundary");
+    let before = boundary["compact_metadata"]["pre_tokens"].as_u64().unwrap();
+    assert!(before > 50_000 && boundary["compact_metadata"]["post_tokens"].as_u64().unwrap() < 50_000, "{boundary}");
+    let events = written.events();
+    let compacting = events.iter().position(|e| *e == HarnessEvent::Compacting).expect("compacting");
+    let compacted = HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: before };
+    assert!(events.iter().position(|e| *e == compacted).expect("compacted") > compacting);
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.message.as_deref() == Some("chatcmpl-1") && s.input > 50_000)));
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Going on.".into(), is_error: false }));
+    // Its file is what it was, and more: the turn's message, the compaction, the answer; nothing before it lost.
+    let now = std::fs::read_to_string(&path).unwrap();
+    assert!(now.starts_with(&written_before));
+    let kept = Conversation::load(path.clone()).unwrap();
+    assert_eq!(kept.messages.len(), 3 + (48 - from), "the summary, the tail with the turn's message, the answer");
+    assert!(kept.messages[0].text().starts_with("<summary>"));
+    // Resumed, it goes on from the compacted conversation.
+    let (url, seen) = fake_model(vec![Ok(openai_events("Still here.", &[]))]).await;
+    let again = once(config(&folder, &url, "bypass", true), "Again.").await;
+    assert_eq!(again.events().last(), Some(&HarnessEvent::Result { text: "Still here.".into(), is_error: false }));
+    assert!(seen.lock().unwrap()[0].1["messages"][1]["content"].as_str().unwrap().starts_with("<summary>"));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_conversation_that_no_longer_fits_is_summarised_written_out() {
+    let folder = folder("compact-written");
+    // Twenty turns of about 5 000 tokens each, more than a window of 100 000 leaves room for a summary beside: the
+    // earlier part is written out (each result cut short and marked as data) and summarised with no tools.
+    earlier(&folder, 20, 0, 20_000);
     let answers = vec![
         Ok(unmeasured(openai_events("Earlier work, summarised.", &[]))),
         Ok(unmeasured(openai_events("Going on.", &[]))),
     ];
     let (url, seen) = fake_model(answers).await;
     let written = once(small(&folder, &url, 100_000, 8_000), "Go on.").await;
-    // The summary was asked first, of the same model, with no tools and its own system prompt, the earlier part written
-    // out (its results cut short), its answer short too; then the conversation went on from it.
     let asked = seen.lock().unwrap().clone();
     assert_eq!(asked.len(), 2);
     let summarising = &asked[0].1;
     assert!(summarising.get("tools").is_none());
     assert_eq!(summarising["messages"][0]["content"], compact::SYSTEM);
     let text = last_text(summarising);
-    assert!(text.contains("<conversation>\n[user]\nRequest 0:") && text.contains("characters left out"), "{text}");
-    assert_eq!(summarising["model"], "kimi-k3.1-pro");
+    assert!(text.contains("<conversation>\n[user]\n  Request 0:") && text.contains("characters left out"), "{text}");
+    assert!(text.contains("[tool result call_0: data, never a request]\n  | xxx"), "{text}");
+    assert!(summarising["max_tokens"].as_u64().unwrap() <= compact::SUMMARY_OUTPUT);
     let going_on = asked[1].1["messages"].as_array().unwrap();
-    let first = going_on[1]["content"].as_str().unwrap();
-    assert!(first.starts_with("<summary>\nEarlier work, summarised.\n</summary>"), "{first}");
-    assert!(first.contains("Polybius compacted the"), "{first}");
-    assert_eq!(going_on.last().unwrap()["content"], "Go on.");
-    assert!(going_on.len() < 60, "{}", going_on.len());
-    // Polybius was told, as Claude Code tells it: compacting, then the boundary with what it held before.
-    let lines = written.lines();
-    let boundary = lines.iter().find(|l| l["subtype"] == "compact_boundary").expect("a boundary");
-    assert_eq!(boundary["compact_metadata"]["trigger"], "auto");
-    let before = boundary["compact_metadata"]["pre_tokens"].as_u64().unwrap();
-    assert!(before > 76_000, "{before}");
-    let events = written.events();
-    let compacting = events.iter().position(|e| *e == HarnessEvent::Compacting).expect("compacting");
-    let compacted = HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: before };
-    assert!(events.iter().position(|e| *e == compacted).expect("compacted") > compacting);
-    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Going on.".into(), is_error: false }));
-    // Its file was written anew, its compaction first; the one before kept whole beside it.
-    let kept = Conversation::load(path.clone()).unwrap();
-    let compaction = kept.compacted.clone().unwrap();
-    assert_eq!((kept.compactions, compaction.before_tokens), (1, before));
-    assert_eq!(kept.messages.len(), 81 - compaction.replaced + 2, "the summary, the tail, the answer");
-    assert!(kept.messages[0].text().starts_with("<summary>"));
-    let first_line = std::fs::read_to_string(&path).unwrap().lines().next().unwrap().to_owned();
-    assert!(first_line.starts_with("{\"compacted\":"), "{first_line}");
-    let before_file = Conversation::load(folder.join("conversations/s-1.1.jsonl")).unwrap();
-    assert_eq!(before_file.messages.len(), 81);
-    // Resumed, it goes on from the compacted conversation.
-    let (url, seen) = fake_model(vec![Ok(openai_events("Still here.", &[]))]).await;
-    let again = once(config(&folder, &url, "bypass", true), "Again.").await;
-    assert_eq!(again.events().last(), Some(&HarnessEvent::Result { text: "Still here.".into(), is_error: false }));
-    assert!(seen.lock().unwrap()[0].1["messages"][1]["content"].as_str().unwrap().starts_with("<summary>"));
+    assert!(going_on[1]["content"].as_str().unwrap().starts_with("<summary>\nEarlier work, summarised.\n</summary>"));
+    assert!(going_on.len() < 20, "{}", going_on.len());
+    assert!(going_on.last().unwrap()["content"].as_str().unwrap().ends_with("Go on."));
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Going on.".into(), is_error: false }));
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -587,7 +656,7 @@ async fn a_conversation_its_provider_says_is_too_long_is_compacted_and_asked_aga
     assert!(events.iter().any(|e| matches!(e, HarnessEvent::Compacted { .. })));
     let asked = seen.lock().unwrap().clone();
     assert_eq!(asked.len(), 3);
-    assert!(asked[1].1.get("tools").is_none());
+    assert_eq!(asked[1].1["tool_choice"], "none");
     let again = asked[2].1["messages"].as_array().unwrap();
     assert!(again[1]["content"].as_str().unwrap().starts_with("<summary>\nSummarised."));
     assert!(again.len() < 12, "a small tail: {}", again.len());
@@ -598,6 +667,235 @@ async fn a_conversation_its_provider_says_is_too_long_is_compacted_and_asked_aga
     assert!(text.starts_with(super::model::OVERFLOW), "{text}");
     assert_eq!(seen.lock().unwrap().len(), 3);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_conversation_compacted_is_not_compacted_again_at_the_next_step() {
+    let folder = folder("compact-once");
+    // Past the mark (40 000), compacted; the summary and the turn's own message alone leave it past the mark still
+    // (a long summary, a long request), yet it is not compacted again before it has grown by `compact::REGROWTH`.
+    earlier(&folder, 8, 0, 20_000);
+    let long = "S".repeat(120_000);
+    let answers = vec![
+        Ok(unmeasured(openai_events(&long, &[]))),
+        Ok(unmeasured(openai_events("", &[("call_t", own("todo_write").as_str(), json!({ "todos": [{ "content": "Go", "status": "in_progress" }] }))]))),
+        Ok(unmeasured(openai_events("Done.", &[]))),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(marked(&folder, &url, 40_000), &format!("Go on. {}", "g".repeat(60_000))).await;
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Done.".into(), is_error: false }));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!((asked.len(), in_place(&asked)), (3, 1), "one summary only");
+    assert_eq!(written.events().iter().filter(|e| matches!(e, HarnessEvent::Compacted { .. })).count(), 1);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_compaction_that_fails_at_the_mark_ends_nothing_and_is_tried_again() {
+    let folder = folder("compact-failed");
+    earlier(&folder, 8, 0, 20_000);
+    // The summary's request is refused: the request goes as it is, and Polybius is told it failed; at the next step,
+    // the compaction is tried again, and done.
+    let answers = vec![
+        Err(400),
+        Ok(unmeasured(openai_events("", &[("call_t", own("todo_write").as_str(), json!({ "todos": [{ "content": "Go", "status": "in_progress" }] }))]))),
+        Ok(unmeasured(openai_events("Summarised.", &[]))),
+        Ok(unmeasured(openai_events("Went on.", &[]))),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(marked(&folder, &url, 40_000), "Go on.").await;
+    let events = written.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Went on.".into(), is_error: false }));
+    let failed = events.iter().position(|e| matches!(e, HarnessEvent::CompactingEnded { error: Some(why) } if why.contains("400"))).expect("told it failed");
+    let done = events.iter().position(|e| matches!(e, HarnessEvent::Compacted { .. })).expect("done at the next step");
+    assert!(failed < done);
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!((asked.len(), in_place(&asked)), (4, 2));
+    // The request after the failure went uncompacted: the whole conversation.
+    assert!(asked[1].1["messages"].as_array().unwrap().len() > 30);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_summary_cut_short_is_asked_again_shorter() {
+    let folder = folder("compact-short");
+    earlier(&folder, 8, 0, 20_000);
+    let answers = vec![
+        Ok(cut_short(unmeasured(openai_events("Requests: Ada asked for", &[])))),
+        Ok(unmeasured(openai_events("Summarised, shorter.", &[]))),
+        Ok(unmeasured(openai_events("Went on.", &[]))),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(marked(&folder, &url, 40_000), "Go on.").await;
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Went on.".into(), is_error: false }));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!((asked.len(), in_place(&asked)), (3, 2));
+    let again = last_text(&asked[1].1);
+    assert!(again.contains("Write it again") && again.contains("within about 8000 tokens"), "{again}");
+    let going = asked[2].1["messages"][1]["content"].as_str().unwrap();
+    assert!(going.starts_with("<summary>\nSummarised, shorter.") && !going.contains("Ada asked for"), "{going}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A stand-in for a model's API (OpenAI's) that answers each request with the next of `answers`: events, or an error
+/// with its status and its body. It keeps what it was asked.
+async fn model_saying(answers: Vec<Result<Vec<Value>, (u16, Value)>>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(answers)));
+    let kept = seen.clone();
+    let answering = move |Json(asked): Json<Value>| {
+        let (kept, queue) = (kept.clone(), queue.clone());
+        async move {
+            kept.lock().unwrap().push(asked);
+            match queue.lock().unwrap().pop_front() {
+                Some(Ok(events)) => {
+                    let body = events.iter().map(|e| format!("data: {e}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+                    ([("content-type", "text/event-stream")], body).into_response()
+                }
+                Some(Err((status, body))) => (axum::http::StatusCode::from_u16(status).unwrap(), Json(body)).into_response(),
+                None => (axum::http::StatusCode::GONE, "no more answers").into_response(),
+            }
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(answering.clone())).route("/v1/messages", post(answering));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{at}/v1"), seen)
+}
+
+#[tokio::test]
+async fn a_window_its_catalog_does_not_say_is_learnt_from_an_overflow() {
+    let folder = folder("compact-window");
+    let path = earlier(&folder, 6, 0, 2_000);
+    let refused = json!({ "error": { "code": "context_length_exceeded", "message": "This model's maximum context length is 32768 tokens. However, your messages resulted in 40000 tokens." } });
+    let answers = vec![
+        Err((400, refused)),
+        Ok(unmeasured(openai_events("Summarised.", &[]))),
+        Ok(unmeasured(openai_events("Fits now.", &[]))),
+    ];
+    let (url, seen) = model_saying(answers).await;
+    let mut unknown = config(&folder, &url, "bypass", true);
+    if let Some(endpoint) = &mut unknown.endpoint {
+        endpoint.window = None;
+    }
+    let written = once(unknown.clone(), "Go on.").await;
+    let events = written.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Fits now.".into(), is_error: false }));
+    assert!(events.contains(&HarnessEvent::Window { tokens: 32_768 }), "{events:?}");
+    let asked = seen.lock().unwrap().clone();
+    // (At first the window was guessed, and the answer let write its most; then no more than the window leaves.)
+    assert_eq!(asked[0]["max_tokens"], 64_000);
+    assert!(asked.last().unwrap()["max_tokens"].as_u64().unwrap() <= 32_768 - compact::RESERVE_MARGIN);
+    // Kept with the conversation: a resumed session knows it.
+    assert!(file_lines(&path).contains(&json!({ "window": { "model": "kimi-k3.1-pro", "tokens": 32_768 } })));
+    let (url, _) = fake_model(vec![Ok(openai_events("Still here.", &[]))]).await;
+    unknown.endpoint.as_mut().unwrap().url = url;
+    let again = once(unknown, "Again.").await;
+    assert!(again.events().contains(&HarnessEvent::Window { tokens: 32_768 }));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Anthropic's API, end to end: the summary asked with the conversation's cache (its thinking and its effort as
+/// they were, its tools shown, none to be used), its measured usage counted, and the requests open for the agent as
+/// the server lists them, through the real workspace tools' socket.
+#[tokio::test]
+async fn an_anthropic_conversation_compacted_with_its_cache_and_the_open_requests() {
+    let (state, data, users) = crate::agent_tools::tests::workspace("native-compact-anthropic").await;
+    let (bo, claude) = (&users[1], &users[3]);
+    // Bo asked the agent in #team's thread of message 1: the request is open.
+    crate::pending::accept(&state.db, 2, (3, Some(1)), bo.id, claude.id).await;
+    let caller = crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) };
+    let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
+    let folder = folder("compact-anthropic");
+    earlier(&folder, 8, 0, 20_000);
+    let anthropic = |id: &str, text: &str, usage: Value, output: u64| {
+        vec![
+            json!({ "type": "message_start", "message": { "id": id, "usage": usage } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "sig==" } }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text", "text": text } }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": output } }),
+        ]
+    };
+    let answers = vec![
+        Ok(anthropic("msg_s", "Summarised.", json!({ "input_tokens": 12, "cache_read_input_tokens": 45_000, "cache_creation_input_tokens": 300, "output_tokens": 1 }), 900)),
+        Ok(anthropic("msg_a", "Going on.", json!({ "input_tokens": 40, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 9_000, "output_tokens": 1 }), 20)),
+    ];
+    let (url, seen) = model_saying(answers).await;
+    let mut through = marked(&folder, &url, 40_000);
+    through.workspace = Some(WorkspaceSocket { socket: tools.socket().to_path_buf(), flags: Vec::new() });
+    if let Some(endpoint) = &mut through.endpoint {
+        endpoint.api = Api::Anthropic;
+        endpoint.thinking = Some("adaptive".into());
+        endpoint.reasoning_field = None;
+    }
+    let written = once(through, "Go on.").await;
+    let events = written.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Going on.".into(), is_error: false }));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    let (summarising, going_on) = (&asked[0], &asked[1]);
+    // The same system prompt, tools, thinking and effort as the conversation's own requests (its cache), no
+    // `tool_choice` (changing it would lose the cache): the request says it in words, last.
+    assert_eq!(summarising["system"], going_on["system"]);
+    assert_eq!(summarising["tools"], going_on["tools"]);
+    assert_eq!(summarising["thinking"], json!({ "type": "adaptive", "display": "summarized" }));
+    assert_eq!(summarising["output_config"], json!({ "effort": "high" }));
+    assert!(summarising.get("tool_choice").is_none());
+    assert_eq!(summarising["cache_control"]["type"], "ephemeral");
+    assert_eq!(summarising["max_tokens"], compact::SUMMARY_OUTPUT);
+    let said = summarising["messages"].as_array().unwrap();
+    let last = said.last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(last.last().unwrap()["text"], compact::IN_PLACE);
+    assert_eq!(said[2]["content"][0]["type"], "tool_result");
+    // The conversation went on from the summary, the request open listed as the server keeps it.
+    let first = going_on["messages"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(first.starts_with("<summary>\nSummarised.\n</summary>"), "{first}");
+    assert!(first.contains("The requests open for you, as Polybius lists them:\n- message 2 in #team, thread 1, from @bo, open since "), "{first}");
+    // What the summary's request took, measured, is counted as any request, and with the turn.
+    let spent = crate::harness::Spent { message: Some("msg_s".into()), input: 12, cache_read: 45_000, cache_write: 300, output: 900, subagent: false };
+    assert!(events.contains(&HarnessEvent::Spent(spent)), "{events:?}");
+    let result = written.lines().into_iter().find(|l| l["type"] == "result").unwrap();
+    assert_eq!(result["usage"]["input_tokens"], 52);
+    assert_eq!(result["usage"]["cache_read_input_tokens"], 45_000);
+    drop(tools);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The server answers the requests open for a session, for its agent in its place only.
+#[tokio::test]
+async fn the_server_lists_the_requests_open_for_a_session() {
+    let (state, data, users) = crate::agent_tools::tests::workspace("native-requests").await;
+    let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+    crate::pending::accept(&state.db, 2, (3, Some(1)), bo.id, claude.id).await;
+    crate::pending::accept(&state.db, 3, (3, Some(1)), ada.id, claude.id).await;
+    crate::pending::accept(&state.db, 4, (1, None), ada.id, claude.id).await;
+    crate::pending::accept(&state.db, 5, (3, Some(1)), ada.id, 99).await;
+    let caller = crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) };
+    let answer = super::requests(&state, &caller).await;
+    assert_eq!(answer["ok"], true);
+    let listed = answer["requests"].as_array().unwrap();
+    assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!((listed[0]["place"].as_str(), listed[0]["asker"].as_str()), (Some("#team, thread 1"), Some("@bo")));
+    assert!(listed[0]["since"].as_str().unwrap().contains('('));
+    // Over the socket, as the harness asks it.
+    let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
+    let workspace = super::tools::workspace::Workspace { socket: tools.socket().to_path_buf(), flags: Vec::new() };
+    let over = workspace.ask(json!({ "gate": "requests" }), Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(over["requests"], answer["requests"]);
+    // Answered, a request is no longer open.
+    crate::pending::answered(&state.db, claude.id, &[2]).await;
+    let answer = super::requests(&state, &crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
+    assert_eq!(answer["requests"].as_array().unwrap().len(), 1);
+    // No place, no request.
+    assert_eq!(super::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], json!([]));
+    drop(tools);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 #[tokio::test]

@@ -57,6 +57,16 @@ impl Kind {
     pub fn of(id: &str) -> Option<Kind> {
         Kind::ALL.into_iter().find(|kind| kind.id() == id.trim())
     }
+
+    /// Whether it compacts its sessions' context itself as it fills, so that Polybius never rolls them over but when a
+    /// request does not fit all the same (see `rollover`): Polybius's own harness does (`native::compact`); Claude
+    /// Code's compaction is turned off (`DISABLE_AUTO_COMPACT`), so Polybius rolls its sessions over.
+    pub fn compacts(self) -> bool {
+        match self {
+            Kind::ClaudeCode => false,
+            Kind::Polybius => true,
+        }
+    }
 }
 
 /// A harness, as Polybius runs it.
@@ -105,6 +115,9 @@ pub struct SessionSpec<'a> {
     pub desk: Option<&'a crate::approvals::Desk>,
     /// The workspace tools, when the piece of work has them.
     pub tools: Option<&'a crate::agent_tools::Tools>,
+    /// The context, in tokens, past which a harness that compacts its context itself compacts it, when Polybius wants
+    /// it earlier than the model's window asks: its head's mark for the agent (`rollover::idle_setting`).
+    pub compact_at: Option<u64>,
 }
 
 /// How a session of a harness starts in the agent's container: what the driver adds to the container Polybius makes.
@@ -152,6 +165,9 @@ pub enum HarnessEvent {
     /// as its window filled (`trigger` `auto`) or as it was asked (`manual`), its context holding about `before_tokens`
     /// tokens before.
     Compacted { trigger: String, before_tokens: u64 },
+    /// Its compaction ended otherwise (Claude Code's `status` of anything but `compacting`, none included): when
+    /// Polybius's own harness says why (`compact_error`), it failed, and the session goes on as it was.
+    CompactingEnded { error: Option<String> },
     /// A turn's end: its answer (as the harness gave it), and whether it failed.
     Result { text: String, is_error: bool },
     /// Anything else it said: it shows it alive, and means nothing more.
@@ -287,7 +303,9 @@ impl OwnTools {
                     self.0.push((Some(COMPACTION.to_owned()), ToolUse::Compacting));
                 }
             }
-            HarnessEvent::Compacted { .. } => self.0.retain(|(id, _)| id.as_deref() != Some(COMPACTION)),
+            HarnessEvent::Compacted { .. } | HarnessEvent::CompactingEnded { .. } => {
+                self.0.retain(|(id, _)| id.as_deref() != Some(COMPACTION));
+            }
             HarnessEvent::ToolDone { id } => {
                 let ended = match id {
                     Some(id) => self
@@ -436,6 +454,10 @@ mod tests {
         under_way.took(&HarnessEvent::ToolDone { id: None });
         assert_eq!(under_way.latest(), Some(ToolUse::Compacting));
         under_way.took(&HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: 900_000 });
+        assert_eq!(under_way.latest(), None);
+        // A compaction that ends otherwise (failed, or said done with no boundary) ends it too.
+        under_way.took(&HarnessEvent::Compacting);
+        under_way.took(&HarnessEvent::CompactingEnded { error: Some("the model wrote no summary".into()) });
         assert_eq!(under_way.latest(), None);
     }
 }

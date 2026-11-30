@@ -13,7 +13,10 @@
 //!   `parent_tool_use_id` of the use that started it); its background tasks in `system` events
 //!   (`background_tasks_changed`, `task_started`, `task_notification`, `task_updated`); the context of each request in
 //!   its `usage`, and its model's window in the `result`'s `modelUsage`; its context's compaction in a `status` of
-//!   `compacting` as it begins and a `compact_boundary` once done (Polybius's own harness writes both too).
+//!   `compacting` as it begins, a `compact_boundary` once done, and any other `status` (none included) as it ends
+//!   otherwise. Polybius's own harness writes these too, a failed compaction's `status` saying why
+//!   (`compact_error`), and what each request that summarised its conversation took (`compact_usage`, with the
+//!   request's `message_id` and its `usage` as an assistant message gives it), which Claude Code never writes.
 //! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
 //!   subagent (`settings`, see `subagents`), the one that sends what would block it to the background (see
 //!   `bash_gate`), and the one that stamps each tool's result with the server's time.
@@ -333,6 +336,12 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
             Some("init") => vec![HarnessEvent::Began],
             // Its context's compaction: as it begins, and once done (by itself, or asked), with what it held before.
             Some("status") if event["status"] == "compacting" => vec![HarnessEvent::Compacting],
+            // (Any other status ends it, none included: a compaction never shows as under way for good.)
+            Some("status") => {
+                vec![HarnessEvent::CompactingEnded { error: event["compact_error"].as_str().map(str::to_owned) }]
+            }
+            // What a request that summarised the conversation took (Polybius's own harness), counted as any.
+            Some("compact_usage") => spent_of(event).map(HarnessEvent::Spent).into_iter().collect(),
             Some("compact_boundary") => {
                 let metadata = &event["compact_metadata"];
                 vec![HarnessEvent::Compacted {
@@ -431,16 +440,19 @@ fn context_of(event: &Value) -> Option<u64> {
 }
 
 /// What one of its requests took, its own or a subagent's: the usage its assistant message reports (each content
-/// block of one message comes as an event of its own, with the message's id and usage: see `usage`).
+/// block of one message comes as an event of its own, with the message's id and usage: see `usage`); or the usage a
+/// `compact_usage` line gives, with its request's `message_id`.
 fn spent_of(event: &Value) -> Option<crate::harness::Spent> {
-    let message = &event["message"];
-    let usage = &message["usage"];
+    let (usage, id) = match event["type"].as_str() {
+        Some("system") => (&event["usage"], &event["message_id"]),
+        _ => (&event["message"]["usage"], &event["message"]["id"]),
+    };
     if !usage.is_object() {
         return None;
     }
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     Some(crate::harness::Spent {
-        message: message["id"].as_str().map(str::to_owned),
+        message: id.as_str().map(str::to_owned),
         input: count("input_tokens"),
         cache_read: count("cache_read_input_tokens"),
         cache_write: count("cache_creation_input_tokens"),
@@ -511,7 +523,28 @@ pub(crate) mod tests {
             read(r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s","uuid":"u1"}"#),
             [HarnessEvent::Compacting]
         );
-        assert_eq!(read(r#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#), [HarnessEvent::Other]);
+        // Any other status ends it: none (Claude Code's own, once done), or none with why it failed.
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#),
+            [HarnessEvent::CompactingEnded { error: None }]
+        );
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"status","status":null,"compact_error":"the model wrote no summary"}"#),
+            [HarnessEvent::CompactingEnded { error: Some("the model wrote no summary".into()) }]
+        );
+        // What a request that summarised took is counted as any request.
+        let usage = r#"{"type":"system","subtype":"compact_usage","message_id":"msg_9","usage":{"input_tokens":12,"cache_read_input_tokens":90000,"cache_creation_input_tokens":40,"output_tokens":3000}}"#;
+        assert_eq!(
+            read(usage),
+            [HarnessEvent::Spent(crate::harness::Spent {
+                message: Some("msg_9".into()),
+                input: 12,
+                cache_read: 90_000,
+                cache_write: 40,
+                output: 3000,
+                subagent: false,
+            })]
+        );
         let boundary = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","uuid":"u2","compact_metadata":{"trigger":"auto","pre_tokens":167204}}"#;
         assert_eq!(read(boundary), [HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: 167_204 }]);
         let asked =
