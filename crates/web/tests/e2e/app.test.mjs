@@ -1265,15 +1265,22 @@ async function steps(page) {
 				"its transcript",
 				30_000
 			)
+			// It plays, and the page is loaded again while it does: the place it had reached is kept all the same (sent
+			// as the page hides and goes, in requests that outlive it; one cut off is no error of the app's).
+			await page.eval(`${sent(id)}[0].setAttribute("data-e2e", "ogg")`)
+			await page.click('[data-e2e="ogg"] .voice-chip-play')
+			await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play")
+			await sleep(500)
 		} finally {
 			// (The browser's own recorder again, for the steps after.)
 			await page.eval(`sessionStorage.removeItem("e2e-no-recorder")`)
 			await reload()
 		}
-		// It plays. (Once the page is back: a reload just after a voice message played cuts off the request that keeps
-		// its place, which WebKit takes for a crash.)
 		const sent = shown(`.voice-chip[data-voice="${id}"]`)
 		await page.until(`${sent}.length === 1`, "the voice message, the page loaded again", 30_000)
+		const kept = await page.eval(`fetch("/api/channels/${channelId}/voice-positions", {headers: {"x-polybius": "1"}}).then((r) => r.json())`)
+		assert.ok(kept.some((p) => String(p.attachment_id) === String(id) && p.position_ms > 0), `its place kept through the reload: ${JSON.stringify(kept)}`)
+		// And it plays on.
 		await page.eval(`${sent}[0].setAttribute("data-e2e", "ogg")`)
 		await page.click('[data-e2e="ogg"] .voice-chip-play')
 		await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play")

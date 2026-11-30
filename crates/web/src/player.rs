@@ -5,7 +5,8 @@
 //!
 //! Each voice message remembers, for its listener alone, where they stopped (`voice_positions` on the server): saved
 //! when it is paused or stopped, every few seconds while it plays, when the knob is dragged, and as the page is hidden
-//! or goes; read again with its conversation's as it shows. Played to its end, it starts over.
+//! or goes, each time in a request that outlives the page (`place_request`); read again with its conversation's as it
+//! shows. Played to its end, it starts over.
 //!
 //! A voice message shown is fetched at once, before anyone presses play (`preload`), and decoded ahead
 //! (`public/audio/voice.js`'s `prepare`): play then starts at once, without waiting for the network.
@@ -313,8 +314,25 @@ fn to_ms(seconds: f64) -> i64 {
     if seconds.is_finite() && seconds > 0.0 { (seconds * 1000.0).round() as i64 } else { 0 }
 }
 
-fn place_path(attachment: Id) -> String {
-    format!("/api/attachments/{attachment}/position")
+/// A request that keeps a place on the server and outlives the page (`keepalive`): a place asked to be kept just
+/// before the page goes (reloaded, closed, ended by a phone in the background) is never cut off with it. A request
+/// cut off all the same, as a browser may, is no error of the app's: WebKit took one a reload cancelled for a crash.
+/// Its answer, or its failure, is awaited by who sends it.
+fn place_request(attachment: Id, ms: i64) -> Option<js_sys::Promise> {
+    let form = VoicePosition { attachment_id: attachment, position_ms: ms };
+    let (window, body, headers) = (web_sys::window()?, serde_json::to_string(&form).ok()?, web_sys::Headers::new().ok()?);
+    let _ = headers.set("content-type", "application/json");
+    let _ = headers.set(api::FROM_POLYBIUS.0, api::FROM_POLYBIUS.1);
+    if let Some(key) = crate::live::device_key() {
+        let _ = headers.set(polybius_protocol::DEVICE_HEADER, &key);
+    }
+    let init = web_sys::RequestInit::new();
+    init.set_method("PUT");
+    // (web-sys has no setter for it: RequestInit is a plain object.)
+    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("keepalive"), &JsValue::TRUE);
+    init.set_headers(&headers);
+    init.set_body(&JsValue::from_str(&body));
+    Some(window.fetch_with_str_and_init(&api::ws_path(&format!("/api/attachments/{attachment}/position")), &init))
 }
 
 /// Saves a place, after those asked before it (one asked again before its turn goes once, as last asked).
@@ -330,29 +348,21 @@ fn save(attachment: Id, ms: i64) {
     spawn_local(async {
         while let Some((attachment, ms)) = QUEUE.with_borrow_mut(VecDeque::pop_front) {
             // (A message deleted meanwhile, or the server out of reach: the place is simply not kept.)
-            let _ =
-                api::put::<()>(&place_path(attachment), &VoicePosition { attachment_id: attachment, position_ms: ms }).await;
+            if let Some(request) = place_request(attachment, ms) {
+                let _ = JsFuture::from(request).await;
+            }
         }
         SAVING.set(false);
     });
 }
 
-/// Saves a place as the page goes, in a request that outlives it.
+/// Saves a place as the page goes, at once, beside any still on their way (the page will not wait for them).
 fn save_as_page_goes(attachment: Id, ms: i64) {
-    let form = VoicePosition { attachment_id: attachment, position_ms: ms };
-    let (Some(window), Ok(body), Ok(headers)) = (web_sys::window(), serde_json::to_string(&form), web_sys::Headers::new())
-    else {
-        return;
-    };
-    let _ = headers.set("content-type", "application/json");
-    let _ = headers.set(api::FROM_POLYBIUS.0, api::FROM_POLYBIUS.1);
-    let init = web_sys::RequestInit::new();
-    init.set_method("PUT");
-    // (web-sys has no setter for it: RequestInit is a plain object.)
-    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("keepalive"), &JsValue::TRUE);
-    init.set_headers(&headers);
-    init.set_body(&JsValue::from_str(&body));
-    let _ = window.fetch_with_str_and_init(&place_path(attachment), &init);
+    if let Some(request) = place_request(attachment, ms) {
+        spawn_local(async move {
+            let _ = JsFuture::from(request).await;
+        });
+    }
 }
 
 /// Listens to one of the voice player's events for the page's life.
@@ -485,7 +495,8 @@ impl Player {
     }
 
     /// When the page is hidden, the place of what plays is saved (a phone may end the page in the background); when it
-    /// goes, it is saved in a request that outlives it, with the places set with the knob not saved yet. Back in
+    /// goes, it is saved again at once, with the places set with the knob not saved yet, beside any save still on its
+    /// way (every one outlives the page: `place_request`). Back in
     /// front, the places of the voice messages shown are read again (they may have moved on another device).
     fn watch_page(self) {
         let Some(window) = web_sys::window() else { return };
