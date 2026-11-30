@@ -471,7 +471,7 @@ mod tests {
     /// (after the count), and the sentence of each refusal written as a literal (`ApiError::Forbidden("…"`), outside
     /// tests and comments.
     fn server_keys_in(source: &str) -> Vec<String> {
-        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let code = without_tests(source);
         let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         let calls = [
             ("words(", 1),
@@ -483,6 +483,104 @@ mod tests {
             ("ApiError::Conflict(", 1),
         ];
         keys_of(&code, &calls)
+    }
+
+    /// `source` without what is only for its tests: each item, statement or block after a `#[cfg(test)]` attribute
+    /// (the test module, as any helper the tests alone use, wherever it is in the file), so that what follows it is
+    /// still read.
+    fn without_tests(source: &str) -> String {
+        const ATTRIBUTE: &str = "#[cfg(test)]";
+        let mut kept = String::with_capacity(source.len());
+        let mut rest = source;
+        while let Some(at) = rest.find(ATTRIBUTE) {
+            kept.push_str(&rest[..at]);
+            let item = &rest[at + ATTRIBUTE.len()..];
+            rest = &item[item_length(item)..];
+        }
+        kept.push_str(rest);
+        kept
+    }
+
+    /// How long the item at the start of `code` is, in bytes: up to its `;` or the `}` of its body (its other
+    /// attributes, strings, characters and comments read as Rust reads them, so a brace or a quote in them counts for
+    /// nothing), or up to the end of the block holding it, if that comes first.
+    fn item_length(code: &str) -> usize {
+        let bytes = code.as_bytes();
+        let mut depth = 0usize;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    i = code[i..].find('\n').map_or(bytes.len(), |end| i + end);
+                    continue;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i = code[i + 2..].find("*/").map_or(bytes.len(), |end| i + 2 + end + 2);
+                    continue;
+                }
+                b'"' => {
+                    i = string_end(bytes, i + 1, 0);
+                    continue;
+                }
+                // A raw string (`r"…"`, `r#"…"#`, `br"…"`), not a word ending in r.
+                b'r' if starts_word(bytes, i) || (i > 0 && bytes[i - 1] == b'b' && starts_word(bytes, i - 1)) => {
+                    let hashes = bytes[i + 1..].iter().take_while(|c| **c == b'#').count();
+                    if bytes.get(i + 1 + hashes) == Some(&b'"') {
+                        i = string_end(bytes, i + 2 + hashes, hashes);
+                        continue;
+                    }
+                }
+                // A character (`'{'`, `'\''`, `'é'`), not a lifetime (`'a`).
+                b'\'' => {
+                    let after = &code[i + 1..];
+                    let mut chars = after.char_indices();
+                    let length = match chars.next() {
+                        Some((_, '\\')) => after.get(2..).and_then(|escaped| escaped.find('\'')).map(|end| end + 3),
+                        Some((_, c)) => chars.next().filter(|(_, n)| *n == '\'').map(|_| c.len_utf8() + 1),
+                        None => None,
+                    };
+                    i += 1 + length.unwrap_or(0);
+                    continue;
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth == 0 => return i,
+                b')' | b']' => depth -= 1,
+                b'}' => {
+                    depth -= 1;
+                    // A body's end ends the item, unless the statement goes on after it (`}.unwrap();`, `} else {`).
+                    let next = code[i + 1..].trim_start();
+                    if depth == 0 && ![".", "?", ";", "else"].iter().any(|goes_on| next.starts_with(goes_on)) {
+                        return i + 1;
+                    }
+                }
+                b';' if depth == 0 => return i + 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        bytes.len()
+    }
+
+    /// Whether the byte at `i` starts a word (none of a word's characters before it).
+    fn starts_word(bytes: &[u8], i: usize) -> bool {
+        !bytes[..i].last().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    }
+
+    /// Where the string whose text starts at `from` ends, just after its closing quote (and `hashes` `#`, for a raw
+    /// string, whose backslashes escape nothing).
+    fn string_end(bytes: &[u8], from: usize, hashes: usize) -> usize {
+        let mut i = from;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if hashes == 0 => i += 1,
+                b'"' if bytes[i + 1..].iter().take(hashes).filter(|c| **c == b'#').count() == hashes => {
+                    return i + 1 + hashes;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        bytes.len()
     }
 
     /// The literals given to each of `calls` (a call, and how many literals it takes: one right after the
@@ -686,12 +784,23 @@ mod tests {
             let e = ApiError::Conflict(format!("{x} moved."));
             #[cfg(test)]
             let e = words("Only in a test.");
+            #[cfg(test)]
+            pub fn helper<'a>(x: &'a str) -> Words {
+                let (brace, quote) = ('}', '\'');
+                words("Only for the tests, \"}\" {x}.") // a brace in a comment: }
+            }
+            let f = words("After a helper for the tests.");
+            #[cfg(test)]
+            mod tests {
+                fn t() { let _ = words("In the test module."); }
+            }
         "#;
         assert_eq!(
             server_keys_in(source),
             [
                 "{who} stopped {agent}.",
                 "Said {where}.",
+                "After a helper for the tests.",
                 "{n} commit",
                 "{n} commits",
                 "Only its author can edit it.",

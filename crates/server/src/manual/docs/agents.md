@@ -32,7 +32,7 @@ A head may set an agent to wake up on its own, every so often (from 5 minutes to
 
 ## Subagents and background work
 
-An agent may run subagents (helpers in its own session) up to the number the heads set (0 to 10, for all its work together); Polybius refuses more. Shown beside its name in the sidebar. Long commands go to the background; jobs and watches outlive its sessions and wake it when they end.
+An agent may run subagents (helpers in its own session) up to the number the heads set (at least one, with no upper limit, 4 until set, for all its work together); Polybius refuses more. Shown beside its name in the sidebar. Long commands go to the background; jobs and watches outlive its sessions and wake it when they end.
 
 ## Stopping an agent
 

@@ -27,7 +27,8 @@ import http from "node:http"
 import {EnginePage, Unsupported, engineOf} from "./engines.mjs"
 
 const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
-// The engine the person's page runs in: Chromium (the default), or Gecko (`firefox`, through Playwright: engines.mjs).
+// The engine the person's page runs in: Chromium (the default), or Gecko (`firefox`) or WebKit (`webkit`), through
+// Playwright (engines.mjs).
 // The other people, and the sign-up's passkey, stay in Chromium.
 const ENGINE = process.env.POLYBIUS_E2E_ENGINE || "chromium"
 const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E_ONLY) : null
@@ -1419,9 +1420,9 @@ async function steps(page) {
 		await page.until(`document.querySelector(".file-preview").hidden`, "the preview gone on Escape")
 	})
 
-	// The app stays quick in a conversation with many messages: a key typed in the box, the caret moved, the
-	// conversation scrolled, each shows on screen within a budget (from the key or the scroll to the frame that
-	// shows it, the median of many), and scrolling makes the page lay nothing out again. The budgets hold on this
+	// The app stays quick in a conversation with many messages: a key typed in the box, the caret moved, a letter
+	// erased, the conversation scrolled, each shows on screen within a budget (from the key or the scroll to the frame
+	// that shows it, the median of many), and scrolling makes the page lay nothing out again. The budgets hold on this
 	// machine's software drawing, which is slower than a computer's graphics card: a blur laid where nothing passes
 	// under it, or a pane's blurs made to work out another's afresh, took each frame from about 25 ms to about 100. A
 	// slow moment of a busy machine is measured again (three times at most) before it fails.
@@ -1461,7 +1462,16 @@ async function steps(page) {
 			return {ms: median(times), layouts: (await layouts()) - before}
 		}
 		const BUDGET = {typing: 60, caret: 60, erasing: 60, scroll: 80}
-		// (`POLYBIUS_E2E_PROFILE`, a folder: where a CPU profile of the first round's keys goes, to see what each takes.)
+		// The profile mode, to find what makes a key slow: with `POLYBIUS_E2E_PROFILE` naming a folder, the first
+		// attempt's keys (typed, the caret moved, erased) are recorded there, in Chromium only (another engine has no
+		// profiler: it refuses the step), as three files:
+		//   keys.cpuprofile    the JavaScript's CPU profile (open it in Chromium's DevTools, Performance);
+		//   keys.trace.json    the browser's trace of the same keys: styles, layouts, paints (DevTools reads it too);
+		//   keys.reads.txt     the 40 places that read a size or a style most often (each read may force a layout).
+		// For instance, with this step alone:
+		//   POLYBIUS_E2E_PROFILE=/tmp/keys POLYBIUS_E2E_ONLY='^(the first account|a channel is made|the app stays quick)' \
+		//     node crates/web/tests/e2e/app.test.mjs
+		// (The profiler slows the keys it records: their times are not the step's measure then.)
 		const profile = process.env.POLYBIUS_E2E_PROFILE
 		let said = ""
 		for (let attempt = 1; attempt <= 3; attempt++) {
