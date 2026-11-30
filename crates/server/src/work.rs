@@ -3363,6 +3363,26 @@ pub(crate) mod tests {
         unmerged::after_change(&state, channel.id, &claude).await;
         assert!(told_of("deleted your branch").await.is_empty());
         assert!(unmerged::told(&state, &claude, &admin, here).await.is_none());
+        // A preview's work kept on a branch of its own, once on its preview branch (`design/…`), has its home: no longer
+        // listed, though never on dev, and the agent told where it went.
+        let git_dir = repo.to_string_lossy().into_owned();
+        let dev_tree = git_in(&repo, &["--git-dir", &git_dir, "rev-parse", "dev^{tree}"]);
+        let preview = git_in(&repo, &["--git-dir", &git_dir, "commit-tree", &dev_tree, "-p", "dev", "-m", "a preview's"]);
+        git_in(&repo, &["--git-dir", &git_dir, "update-ref", "refs/heads/claude/kept-9", &preview]);
+        let kept = unmerged::Unmerged {
+            channel: channel.id,
+            branch: "claude/kept-9".into(),
+            why: "kept".into(),
+            files: vec![],
+            place: Some(here),
+        };
+        unmerged::record(&state, &kept).await;
+        assert!(unmerged::told(&state, &claude, &admin, here).await.is_some_and(|t| t.contains("claude/kept-9")));
+        git_in(&repo, &["--git-dir", &git_dir, "update-ref", "refs/heads/design/look", &preview]);
+        unmerged::after_change(&state, channel.id, &admin).await;
+        assert!(unmerged::told(&state, &claude, &admin, here).await.is_none());
+        let filed = told_of("into design/look").await;
+        assert!(filed[0].words.starts_with("Ada brought your branch claude/kept-9 into design/look in #polybius"), "{filed:?}");
         // (A branch of no agent's, deleted: no one to tell.)
         git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "update-ref", "-d", &format!("refs/heads/{other}")]);
         unmerged::after_change(&state, channel.id, &admin).await;
@@ -4170,6 +4190,89 @@ pub(crate) mod tests {
         assert_eq!(at(&last, "ws-a").await.as_deref(), Some(ours.as_str()), "the last kept wins the name");
         let beside = format!("ws-a@{}", &theirs[..8]);
         assert_eq!(at(&last, &beside).await.as_deref(), Some(theirs.as_str()), "the other is kept beside it");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A lane gone on in one session (through a worktree in the agent's home, which every session's container shows at
+    /// the same path) while another session's copy still has it at an older commit: whichever closes last, the newer
+    /// commit keeps the lane's name, and a worktree that has it out gets its index moved with it. A lane kept beside
+    /// another before and since held by it is folded back into it.
+    #[tokio::test]
+    async fn a_lane_comes_back_at_its_newest_commit_whichever_session_closed_last() {
+        let (state, data) = landing_workspace("lanes-newest").await;
+        // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
+        ready_folders(&state.layout).unwrap();
+        let (channel, _, _, _) = channel_with(&state, "lanes-newest", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let own = async |thread: Id| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        };
+        let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
+        let at = async |copy: &Copy, lane: &str| git(copy, &["rev-parse", &format!("refs/heads/{lane}")]).await.ok();
+        let lanes_of = async |copy: &Copy| {
+            let listed = git(copy, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]).await.unwrap();
+            listed.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let commit_on = async |copy: &Copy, lane: &str, file: &str| {
+            git(copy, &["checkout", "--quiet", lane]).await.unwrap();
+            std::fs::write(copy.path.join(file), "x\n").unwrap();
+            git(copy, &["add", file]).await.unwrap();
+            git(copy, &["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", file]).await.unwrap();
+            git(copy, &["checkout", "--quiet", "dev"]).await.unwrap();
+        };
+        // A worktree's records in a copy, for the worktree in the agent's home that has `lane` out.
+        let worktree = |copy: &Copy, lane: &str| {
+            let records = copy.path.join(".git/worktrees/wt-t22");
+            std::fs::create_dir_all(&records).unwrap();
+            std::fs::write(records.join("gitdir"), "/home/claude/tmp/wt-t22/.git\n").unwrap();
+            std::fs::write(records.join("HEAD"), format!("ref: refs/heads/{lane}\n")).unwrap();
+            std::fs::write(records.join("commondir"), "../..\n").unwrap();
+        };
+        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+            assert!(problem.contains("namespace"), "{problem}");
+            eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+            return;
+        }
+        // Both sessions have the lane, with the worktree's records; the conversation's goes on in it, and closes first.
+        let first = own(7).await;
+        git(&first, &["branch", "ws-t22"]).await.unwrap();
+        worktree(&first, "ws-t22");
+        lanes::keep(&state, &first).await;
+        std::fs::remove_dir_all(&first.path).unwrap();
+        let (talk, wake) = (own(9).await, own(11).await);
+        assert!(lanes::told(std::slice::from_ref(&talk)).is_some());
+        let old = at(&wake, "ws-t22").await.unwrap();
+        commit_on(&talk, "ws-t22", "t22.md").await;
+        let new = at(&talk, "ws-t22").await.unwrap();
+        lanes::keep(&state, &talk).await;
+        std::fs::remove_dir_all(&talk.path).unwrap();
+        // The wake-up's closes last, its lane still at the older commit: the newer keeps the name, none is set aside.
+        assert_eq!(at(&wake, "ws-t22").await.as_deref(), Some(old.as_str()));
+        lanes::keep(&state, &wake).await;
+        std::fs::remove_dir_all(&wake.path).unwrap();
+        let next = own(13).await;
+        assert_eq!(at(&next, "ws-t22").await.as_deref(), Some(new.as_str()), "the newest commit keeps the name");
+        assert_eq!(lanes_of(&next).await, ["dev", "ws-t22"], "nothing set aside");
+        // The worktree that has it out holds the newer commit's files in its index.
+        let index = git(&next, &["--git-dir", ".git/worktrees/wt-t22", "ls-files"]).await.unwrap();
+        assert!(index.lines().any(|f| f == "t22.md"), "{index}");
+        // Lanes kept as the older keeping kept them (the name at the older commit, the newer beside it) are folded back
+        // as they come back: the name moved on, the one beside it gone, and the session told.
+        git(&next, &["update-ref", "refs/heads/ws-t22", &old]).await.unwrap();
+        let aside = format!("ws-t22@{}", &new[..8]);
+        git(&next, &["branch", &aside, &new]).await.unwrap();
+        let bundle = state.layout.agent().join("lanes").join(channel.id.to_string()).join("lanes.bundle");
+        std::fs::remove_file(&bundle).unwrap();
+        let bundle = bundle.to_string_lossy().into_owned();
+        git(&next, &["bundle", "create", "--quiet", &bundle, "refs/heads/ws-t22", &format!("refs/heads/{aside}")]).await.unwrap();
+        std::fs::remove_dir_all(&next.path).unwrap();
+        let last = own(15).await;
+        assert_eq!(at(&last, "ws-t22").await.as_deref(), Some(new.as_str()));
+        assert_eq!(lanes_of(&last).await, ["dev", "ws-t22"]);
+        let told = lanes::told(std::slice::from_ref(&last)).unwrap();
+        assert!(told.contains("ws-t22 (moved on to") && !told.contains(&aside), "{told}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
