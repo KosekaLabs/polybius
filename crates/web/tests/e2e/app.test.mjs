@@ -605,7 +605,12 @@ async function steps(page) {
 		// by its preferences; WebKit has its own made-up ones ("Mock audio device", "Mock video device") under Playwright,
 		// but refuses them to a page not granted them.)
 		const media = {"media.navigator.streams.fake": true, "media.navigator.permission.disabled": true}
-		const browser = await engineOf(ENGINE).launch(ENGINE === "firefox" ? {firefoxUserPrefs: media} : {})
+		// (Never on the graphics card, as Chromium is not (`--disable-gpu`): the card is the trainings', and a browser
+		// drawing on it slows them. Mesa's own renderer on the processor, chosen over NVIDIA's for EGL; Gecko's software
+		// WebRender.)
+		const software = {...process.env, LIBGL_ALWAYS_SOFTWARE: "1", __EGL_VENDOR_LIBRARY_FILENAMES: "/usr/share/glvnd/egl_vendor.d/50_mesa.json"}
+		const prefs = {...media, "gfx.webrender.software": true, "layers.acceleration.disabled": true}
+		const browser = await engineOf(ENGINE).launch(ENGINE === "firefox" ? {firefoxUserPrefs: prefs, env: software} : {env: software})
 		cleanups.unshift(() => browser.close().catch(() => {}))
 		page = await EnginePage.open(browser, cookies, site, ENGINE === "webkit" ? {permissions: ["camera", "microphone"]} : {})
 		await page.until(`!!document.querySelector("aside, nav")`, `the app in ${ENGINE}`, LOAD_MS)
