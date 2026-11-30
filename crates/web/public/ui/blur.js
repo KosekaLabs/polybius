@@ -155,9 +155,12 @@ class Ramp {
 			setMask(layer, `linear-gradient(${this.direction}, transparent 0px, #000 ${(part.to - part.from).toFixed(2)}px)`)
 		})
 
-		// The tint comes in along the same slope: full where the blur reaches its cap, at the ramp's end.
+		// The tint comes in along the same slope: full where the blur reaches its cap, at the ramp's end. (Its mask is
+		// kept on the field too, for a tint's colour carried past the field's layers: styles.css, `.menu-blur`.)
 		this.tint.style.display = reach > 0 ? "" : "none"
-		setMask(this.tint, `linear-gradient(${this.direction}, transparent 0px, #000 ${ramp.toFixed(2)}px)`)
+		const tintMask = `linear-gradient(${this.direction}, transparent 0px, #000 ${ramp.toFixed(2)}px)`
+		setMask(this.tint, tintMask)
+		this.field.style.setProperty("--fog-tint-mask", tintMask)
 	}
 }
 
@@ -175,6 +178,7 @@ function edgeBlur(element, direction) {
 		unwatch()
 		ramp.layers.forEach((layer) => layer.remove())
 		ramp.tint.remove()
+		element.style.removeProperty("--fog-tint-mask")
 		element.classList.remove("fog-field")
 	}
 }

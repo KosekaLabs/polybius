@@ -163,6 +163,48 @@
 	--diff-del: color-mix(in srgb, rgb(var(--record)) 13%, transparent);
 	--diff-del-strong: color-mix(in srgb, rgb(var(--record)) 22%, transparent);
 	--swatch-bg: rgb(var(--bg));
+
+	/* The window's wash (styles.css, `body`): the background, under four soft glows of the palette, fixed to the window. */
+	--wash:
+		radial-gradient(75% 45% at 0% 0%, var(--wash-a), transparent 70%),
+		radial-gradient(60% 40% at 100% 35%, var(--wash-b), transparent 70%),
+		radial-gradient(80% 45% at 20% 100%, var(--wash-c), transparent 70%),
+		radial-gradient(55% 35% at 100% 100%, var(--wash-d), transparent 70%);
+	/* The same wash as the glass's blur shows it, for what paints it rather than blurring it (styles.css,
+	   `.sidebar-pane::before`, `.menu-blur::before`): a blur of the wash, already soft, is the wash itself, and only its saturation
+	   (`--blur-saturate`) shows. That is a filter's saturate() worked out on each colour (each channel moved away from
+	   the colour's luminance, 0.213 r + 0.715 g + 0.072 b, by that factor), the same on every stop of a gradient and
+	   on what lies under it, so the colours saturated give the very picture the filter does. */
+	--bg-seen: rgb(
+		from rgb(var(--bg)) calc(var(--blur-saturate) * r + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * g + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * b + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+	);
+	--wash-a-seen: rgb(
+		from var(--wash-a) calc(var(--blur-saturate) * r + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * g + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * b + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b)) / alpha
+	);
+	--wash-b-seen: rgb(
+		from var(--wash-b) calc(var(--blur-saturate) * r + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * g + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * b + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b)) / alpha
+	);
+	--wash-c-seen: rgb(
+		from var(--wash-c) calc(var(--blur-saturate) * r + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * g + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * b + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b)) / alpha
+	);
+	--wash-d-seen: rgb(
+		from var(--wash-d) calc(var(--blur-saturate) * r + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * g + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b))
+			calc(var(--blur-saturate) * b + (1 - var(--blur-saturate)) * (0.213 * r + 0.715 * g + 0.072 * b)) / alpha
+	);
+	--wash-seen:
+		radial-gradient(75% 45% at 0% 0%, var(--wash-a-seen), transparent 70%),
+		radial-gradient(60% 40% at 100% 35%, var(--wash-b-seen), transparent 70%),
+		radial-gradient(80% 45% at 20% 100%, var(--wash-c-seen), transparent 70%),
+		radial-gradient(55% 35% at 100% 100%, var(--wash-d-seen), transparent 70%);
 }
 
 /* Firefox (and the browsers made from it, Zen among them) draws backdrop blurs slowly: a field's stack of layers was

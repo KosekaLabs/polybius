@@ -631,6 +631,64 @@ async function steps(page) {
 		)
 	})
 
+	// The sidebar docked on a computer has no blur behind it (nothing passes there, and that blur made every key in
+	// the message box slow to show in Firefox): its glass paints the window's wash as the blur shows it. It looks the
+	// same: the sidebar as drawn, against the same sidebar with its blur forced back, in a light theme, a dark one and
+	// two of colour, differs only by the levels a blur of a soft wash moves (8 at most, more than 4 almost nowhere). (Gecko
+	// leaves backdrop filters out of its pictures: there, this compares the painted wash with the wash as it is.)
+	await test(page, "the docked sidebar's glass looks as its blur would, with no blur behind it", async () => {
+		const glass = `getComputedStyle(document.querySelector(".sidebar-pane"), "::before")`
+		assert.equal(await page.eval(`${glass}.backdropFilter || ${glass}.webkitBackdropFilter || "none"`), "none", "a blur behind the docked sidebar")
+		const live = ".sidebar-pane.layered::before { background-color: var(--glass) !important; background-image: var(--glass-sheen) !important; background-attachment: scroll !important; backdrop-filter: var(--blur) !important; -webkit-backdrop-filter: var(--blur) !important }"
+		const shot = async () => "data:image/png;base64," + (await page.send("Page.captureScreenshot", {format: "png"})).data
+		// (Each picture's pixels inside the sidebar, its rounded corners and edge left out, compared in the page: the
+		// largest difference of a channel, and the share of pixels more than 4 levels apart.)
+		const compare = `(async ([a, b]) => {
+			const load = (src) => new Promise((done, fail) => { const i = new Image(); i.onload = () => done(i); i.onerror = fail; i.src = src })
+			const [ia, ib] = await Promise.all([load(a), load(b)])
+			const scale = ia.width / innerWidth
+			const r = document.querySelector(".sidebar-pane").getBoundingClientRect()
+			const inset = 30
+			const [x, y, w, h] = [r.left + inset, r.top + inset, r.width - 2 * inset, r.height - 2 * inset].map((v) => Math.round(v * scale))
+			const canvas = document.createElement("canvas")
+			canvas.width = w
+			canvas.height = h
+			const c = canvas.getContext("2d", {willReadFrequently: true})
+			c.drawImage(ia, -x, -y)
+			const pa = c.getImageData(0, 0, w, h).data
+			c.clearRect(0, 0, w, h)
+			c.drawImage(ib, -x, -y)
+			const pb = c.getImageData(0, 0, w, h).data
+			let max = 0, apart = 0
+			for (let i = 0; i < pa.length; i += 4) {
+				const d = Math.max(Math.abs(pa[i] - pb[i]), Math.abs(pa[i + 1] - pb[i + 1]), Math.abs(pa[i + 2] - pb[i + 2]))
+				if (d > max) max = d
+				if (d > 4) apart++
+			}
+			return {max, apart: apart / (w * h)}
+		})`
+		const root = `document.documentElement`
+		const was = await page.eval(`[${root}.getAttribute("data-theme"), ${root}.getAttribute("data-mode")]`)
+		const wrong = []
+		try {
+			await page.eval(`document.activeElement?.blur()`)
+			for (const [theme, mode] of [["mono", "light"], ["mono", "dark"], ["clay", "light"], ["tide", "dark"]]) {
+				await page.eval(`(() => { ${root}.dataset.theme = ${JSON.stringify(theme)}; ${root}.dataset.mode = ${JSON.stringify(mode)}; document.getElementById("e2e-live-glass")?.remove() })()`)
+				await sleep(800)
+				const painted = await shot()
+				await page.eval(`(() => { const s = document.createElement("style"); s.id = "e2e-live-glass"; s.textContent = ${JSON.stringify(live)}; document.head.append(s) })()`)
+				await sleep(800)
+				const blurred = await shot()
+				const {max, apart} = await page.eval(`${compare}(${JSON.stringify([painted, blurred])})`)
+				if (max > 8 || apart > 0.005) wrong.push(`${theme} ${mode}: ${max} levels apart at most, ${(apart * 100).toFixed(2)} % of its pixels more than 4`)
+			}
+		} finally {
+			await page.eval(`(() => { document.getElementById("e2e-live-glass")?.remove(); const [t, m] = ${JSON.stringify(was)};
+				t === null ? ${root}.removeAttribute("data-theme") : ${root}.setAttribute("data-theme", t); m === null ? ${root}.removeAttribute("data-mode") : ${root}.setAttribute("data-mode", m) })()`)
+		}
+		assert.deepEqual(wrong, [], "the docked sidebar's painted glass strays from its blur")
+	})
+
 	// The person's other page (another tab, as another device would be) shows what this one writes, live, and empties
 	// as it is emptied here; it takes no old copy of its own over it once it comes back.
 	await test(page, "the message box follows on the person's other page", async () => {
