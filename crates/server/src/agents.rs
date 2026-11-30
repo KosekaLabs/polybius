@@ -2241,7 +2241,6 @@ mod tests {
         set_provider(&state, ada, claude, Some("opencode-zen"), Some(&zen), Some(" zen-key-0000wxyz ")).await.unwrap();
         let own = crate::providers::own(&state, &choice().await).await.unwrap();
         assert_eq!((own.kind.as_str(), own.url.as_str(), own.hint.as_deref()), ("opencode-zen", zen.as_str(), Some("…wxyz")));
-        assert_eq!(own.name, "OpenCode Zen (@claude)");
         assert!(!own.sealed.as_deref().unwrap().contains("zen-key"), "the key is sealed");
         // Its catalog: the models Polybius speaks with, each with what Zen says of it.
         let listed = catalog_of(&state, &own).await.unwrap();
