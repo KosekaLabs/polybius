@@ -19,7 +19,7 @@
 //!   connection, a stream cut short, an error inside the stream of the same kinds) is tried again after a while that
 //!   grows (or the time `retry-after` says), up to `ATTEMPTS` and two minutes of waiting in all (`MOST_WAIT`); a
 //!   context that no longer fits the model's window, whatever words or code its provider says it with (`overflow`), is
-//!   told as Claude Code tells it (`OVERFLOW`), so Polybius rolls the session over; a request refused for what the
+//!   told as such (`Failure::Overflow`), so the harness compacts the conversation and tries again (see `compact`); a request refused for what the
 //!   stored conversation holds (a picture the model does not take, tool uses' ids its API does not accept) is mended and
 //!   tried once more (`mend`); any other failure ends the turn with the provider's own words.
 
@@ -133,8 +133,8 @@ pub fn backoff(attempt: u32, said: Option<Duration>) -> Duration {
     said.map_or(grown, |said| said.min(MOST_WAIT))
 }
 
-/// How a turn that ran out of room is told, as Claude Code tells it, so Polybius rolls the session over (see
-/// `rollover::overflowed`); and how one whose conversation its model refused even mended is told, for the same.
+/// How a turn whose conversation did not fit its model's window even compacted (see `compact`) is told, as Claude Code
+/// tells it (see `rollover::overflowed`); and how one whose conversation its model refused even mended is told, alike.
 pub const OVERFLOW: &str = "Prompt is too long";
 pub const UNREADABLE: &str = "The conversation can no longer be read by this model";
 
@@ -551,6 +551,17 @@ pub fn openai_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
 /// The most a model of OpenAI's API is asked to write in one answer, when it may write more.
 const OPENAI_OUTPUT: u64 = 64_000;
 
+/// The most a model is asked to write in one answer, or may write when it is not asked (an OpenAI-compatible model
+/// whose catalog says no most is taken to write as much as the most any is asked): what its window must keep room for
+/// besides the conversation (see `compact::Marks`).
+pub fn most_output(endpoint: &Endpoint) -> u64 {
+    let ceiling = match endpoint.api {
+        Api::OpenAi => OPENAI_OUTPUT,
+        Api::Anthropic => ANTHROPIC_OUTPUT,
+    };
+    endpoint.output.map_or(ceiling, |output| output.min(ceiling))
+}
+
 fn openai_image(image: &Image) -> Value {
     json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", image.media_type, image.data) } })
 }
@@ -695,7 +706,7 @@ pub fn anthropic_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
             json!({ "role": role, "content": blocks })
         })
         .collect();
-    let max_tokens = endpoint.output.map_or(ANTHROPIC_OUTPUT, |o| o.min(ANTHROPIC_OUTPUT));
+    let max_tokens = most_output(endpoint);
     let mut body = json!({
         "model": endpoint.model,
         "max_tokens": max_tokens,

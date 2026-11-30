@@ -14,11 +14,17 @@
 //!   in the container, and the server's workspace tools over their socket), their results given back, until it answers
 //!   without one, or has used `MOST_STEPS` tools in the turn (the turn then ends, saying so). A command that ends in the
 //!   background is told to it: in the turn under way, else in a turn of its own (as Claude Code does).
-//! - **Its context:** each request's usage, as its provider reports it, says how full the window is; for a model whose
-//!   window its catalog does not say, the window is taken to be `model::GUESSED_WINDOW`, and the conversation's size is
-//!   estimated before each request (and stands for the usage when the provider reports none), so Polybius rolls the
-//!   session over before it overflows, and a request that would not fit is not sent but told as an overflow.
-//! - **Its conversation** is kept in the place's folder as it goes (`conversation`), and a resumed session loads it.
+//! - **Its context:** before each request, the conversation is measured (the context its provider reported for the last
+//!   request, with what was added since estimated; else all of it estimated, `model::estimate`), against the model's
+//!   window (as its catalog says it, else taken to be `model::GUESSED_WINDOW`): past the mark that leaves room for an
+//!   answer, it is compacted first (`compact`: its older messages replaced by their summary, its newest kept as they
+//!   were), and once more, with fewer kept, when the provider says it does not fit after all; so a session never needs
+//!   to be started anew for want of room. Polybius is told each compaction as Claude Code tells its own
+//!   (`compact_boundary`, after a `status` of `compacting` while it runs), and each request's usage as before, with the
+//!   window in each turn's result. Only a compaction that fails ends the turn with an error (with Claude Code's words
+//!   for a conversation too long, `model::OVERFLOW`, when even compacted it did not fit).
+//! - **Its conversation** is kept in the place's folder as it goes (`conversation`), and a resumed session loads it
+//!   (compacted, as it was last written).
 //! - **Its model** is reached through Polybius's gateway: before each request, the server says where and with which
 //!   token over the workspace tools' socket (`harness::native::gate`), so the session survives a restart of the server,
 //!   and follows a model changed in its setup.
@@ -38,7 +44,8 @@ use tokio::{
 
 use super::{
     Config,
-    conversation::{Block, Conversation, Message, Role},
+    compact::{self, Marks, Tail},
+    conversation::{self, Block, Compaction, Conversation, Message, Role},
     model::{self, Endpoint, Failure, Usage},
     prompt,
     tools::{self, Outcome, Tools, shell::ShellNews},
@@ -138,8 +145,20 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
         });
     }
     tokio::spawn(read_input(input, config.resident, send));
-    let mut agent =
-        Agent { config, conversation, tools, system, out, inbox, closed: false, client: model::client(), model: String::new() };
+    let mut agent = Agent {
+        config,
+        conversation,
+        tools,
+        system,
+        out,
+        inbox,
+        closed: false,
+        client: model::client(),
+        model: String::new(),
+        measured: None,
+        turn_from: 0,
+        compacting_spent: Usage::default(),
+    };
     agent.serve().await;
 }
 
@@ -183,6 +202,14 @@ struct Agent {
     client: reqwest::Client,
     /// The model the last request went to.
     model: String,
+    /// The context its provider reported for the last request with its answer, in tokens, and how many of the
+    /// conversation's messages it held (see `context`): none before the first, for a provider that reports none, and
+    /// once the messages changed otherwise (mended, compacted).
+    measured: Option<(u64, usize)>,
+    /// Where the turn under way began in the conversation: the tail of a compaction keeps its last messages.
+    turn_from: usize,
+    /// What the requests that summarised the conversation took, since the turn last counted it.
+    compacting_spent: Usage,
 }
 
 impl Agent {
@@ -266,6 +293,7 @@ impl Agent {
             "tools": names,
             "permissionMode": self.tools.mode,
         }));
+        self.turn_from = self.conversation.messages.len();
         self.take(first);
         let mut used = Usage::default();
         let mut last = Usage::default();
@@ -275,7 +303,10 @@ impl Agent {
         loop {
             self.take_waiting();
             let specs = self.tools.specs();
-            let (mut answer, endpoint) = match self.ask(&specs).await {
+            let asked = self.ask(&specs).await;
+            // (What summarising the conversation took counts with the turn's requests.)
+            used.add(&std::mem::take(&mut self.compacting_spent));
+            let (mut answer, endpoint) = match asked {
                 Ok(asked) => asked,
                 Err(why) => {
                     self.result(&why, true, &used, &last, window, steps, started);
@@ -285,13 +316,16 @@ impl Agent {
             steps += 1;
             // (A window the catalog does not say is guessed; a usage the provider does not report, estimated.)
             window = Some(endpoint.window.unwrap_or(model::GUESSED_WINDOW));
-            if answer.usage == Usage::default() {
+            let reported = answer.usage != Usage::default();
+            if !reported {
                 answer.usage.input = model::estimate(&self.system, &specs, &self.conversation.messages);
             }
             used.add(&answer.usage);
             last = answer.usage;
             self.model.clone_from(&endpoint.model);
             self.conversation.push(answer.message.clone());
+            let held = answer.usage.input + answer.usage.cache_read + answer.usage.cache_write + answer.usage.output;
+            self.measured = reported.then_some((held, self.conversation.messages.len()));
             self.assistant(&answer);
             let uses: Vec<(String, String, Value)> = answer
                 .message
@@ -364,38 +398,50 @@ impl Agent {
         outcome
     }
 
-    /// Asks the model, with the conversation as it is: tried again while it fails for a reason that passes (`ATTEMPTS`
-    /// times, waiting `MOST_WAIT` in all at most), with a token asked anew once when the gateway refuses it, and once
-    /// more with the conversation mended when the provider refuses what it holds (see `model::mend`); a conversation
-    /// that does not fit, or cannot be mended, is told so that Polybius rolls the session over.
+    /// Asks the model, with the conversation as it is: compacted first when it is past its mark (see `compact`), tried
+    /// again while it fails for a reason that passes (`model::ATTEMPTS` times, waiting `model::MOST_WAIT` in all at
+    /// most), with a token asked anew once when the gateway refuses it, once more with the conversation mended when the
+    /// provider refuses what it holds (see `model::mend`), and once more compacted with a smaller tail when the provider
+    /// says it does not fit after all. Why it failed otherwise: a conversation that cannot be compacted, that does not fit
+    /// even compacted, or that cannot be mended, among the rest.
     async fn ask(&mut self, specs: &[model::ToolSpec]) -> Result<(model::Answer, Endpoint), String> {
         let mut fresh = false;
         let mut mended = false;
-        let mut waited = std::time::Duration::ZERO;
-        let mut attempt = 0;
+        // (Compacted at the mark once at most, and once for an overflow.)
+        let mut weighed = false;
+        let mut overflowed = false;
+        let mut retries = Retries::default();
         let last = loop {
-            attempt += 1;
+            retries.attempt();
             let endpoint = self.endpoint(fresh).await?;
-            // (A model whose window is not known: what would not fit the one guessed is not sent.)
-            if endpoint.window.is_none() {
-                let estimated = model::estimate(&self.system, specs, &self.conversation.messages);
-                if estimated > model::GUESSED_WINDOW {
-                    return Err(format!(
-                        "{}: the conversation holds about {estimated} tokens, more than the {} this model is taken to \
-                         read (its catalog does not say its window).",
-                        model::OVERFLOW,
-                        model::GUESSED_WINDOW
-                    ));
+            if !weighed {
+                weighed = true;
+                let marks = Marks::of(&endpoint, self.config.compact_at);
+                if self.context(specs) > marks.mark {
+                    self.compact(&endpoint, specs, Tail::Normal)
+                        .await
+                        .map_err(|why| format!("The conversation could not be compacted to fit its model's window: {why}"))?;
                 }
             }
             match model::ask(&self.client, &endpoint, &self.system, specs, &self.conversation.messages).await {
                 Ok(answer) => return Ok((answer, endpoint)),
+                Err(Failure::Overflow(why)) if !overflowed => {
+                    overflowed = true;
+                    match self.compact(&endpoint, specs, Tail::Small).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(format!("{}: {why}", model::OVERFLOW)),
+                        Err(failed) => {
+                            return Err(format!("{}: {why} (and it could not be compacted: {failed})", model::OVERFLOW));
+                        }
+                    }
+                }
                 Err(Failure::Overflow(why)) => return Err(format!("{}: {why}", model::OVERFLOW)),
                 Err(Failure::Final { why, status: Some(400) }) if !mended => {
                     if !model::mend(&mut self.conversation.messages, &why) {
                         return Err(why);
                     }
                     mended = true;
+                    self.measured = None;
                     self.conversation.rewrite();
                 }
                 Err(Failure::Final { why, status: Some(400) }) => {
@@ -405,19 +451,152 @@ impl Agent {
                 Err(Failure::Token(why)) if fresh => return Err(why),
                 Err(Failure::Token(_)) => fresh = true,
                 Err(Failure::Passing { why, after }) => {
-                    if attempt >= model::ATTEMPTS {
+                    if !retries.wait(after).await {
                         break why;
                     }
-                    let wait = model::backoff(attempt, after);
-                    if waited + wait > model::MOST_WAIT {
-                        break why;
-                    }
-                    tokio::time::sleep(wait).await;
-                    waited += wait;
                 }
             }
         };
-        Err(format!("{last} (tried {attempt} times, over {} s)", waited.as_secs()))
+        Err(retries.told(&last))
+    }
+
+    /// About how many tokens the conversation holds now, with the system prompt and the tools (`specs`): what its
+    /// provider reported for the last request with its answer, and what was added since (the tools' results, messages
+    /// sent in) estimated; else all of it estimated (see `measured`).
+    fn context(&self, specs: &[model::ToolSpec]) -> u64 {
+        let messages = &self.conversation.messages;
+        match self.measured {
+            Some((held, upto)) if upto <= messages.len() => held + model::estimate("", &[], &messages[upto..]),
+            _ => model::estimate(&self.system, specs, messages),
+        }
+    }
+
+    /// Compacts the conversation for the model at `endpoint` (see `compact`), its tail as `tail` says: the messages
+    /// before the tail summarised, the conversation the summary then the tail, written anew, and Polybius told (a
+    /// `status` of `compacting` as it begins, `compact_boundary` once done, as Claude Code tells its own). Whether it
+    /// was compacted: not when there is nothing before the tail, nor, at the mark, when what is before it is too little
+    /// to be worth it (`compact::LEAST_REPLACED`). Why it could not be, when it failed (the conversation is then as it
+    /// was).
+    async fn compact(&mut self, endpoint: &Endpoint, specs: &[model::ToolSpec], tail: Tail) -> Result<bool, String> {
+        let before = self.context(specs);
+        let marks = Marks::of(endpoint, self.config.compact_at);
+        let messages = &self.conversation.messages;
+        let budget = marks.tail(model::estimate(&self.system, specs, &[]), model::estimate("", &[], messages), tail);
+        let Some(at) = compact::cut(messages, budget, compact::keep_from(messages, self.turn_from, tail)) else {
+            return Ok(false);
+        };
+        let older = messages[..at].to_vec();
+        if tail == Tail::Normal && older.iter().map(compact::size).sum::<u64>() < compact::LEAST_REPLACED {
+            return Ok(false);
+        }
+        self.out
+            .emit(&json!({ "type": "system", "subtype": "status", "status": "compacting", "session_id": self.config.session }));
+        let summary = self.summarise(&older, endpoint).await?;
+        // (The requests open for the agent go here, verbatim, once the server lists them: see `summary_message`.)
+        let open_requests = None;
+        let first =
+            compact::summary_message(&summary, at, &crate::whereabouts::server_now(), &self.conversation.todos, open_requests);
+        let compacted: Vec<Message> = std::iter::once(first).chain(self.conversation.messages[at..].iter().cloned()).collect();
+        let compaction = Compaction { at: crate::db::now(), replaced: at, before_tokens: before };
+        self.conversation.compacted(compacted, compaction)?;
+        conversation::prune(&self.config.conversations, self.conversation.path(), KEPT);
+        // (The turn under way begins after the summary, or with it, when some of it went into the summary.)
+        self.turn_from = self.turn_from.checked_sub(at).map_or(1, |from| from + 1);
+        self.measured = None;
+        self.out.emit(&json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "session_id": self.config.session,
+            "compact_metadata": { "trigger": "auto", "pre_tokens": before },
+        }));
+        Ok(true)
+    }
+
+    /// The summary of `older`, the messages before the tail, by the model at `endpoint`: in one request when they fit
+    /// its window, else in parts, then the parts' summaries together (see `summarise_in`). When the provider says a
+    /// request does not fit after all (the parts are measured by an estimate), the parts are made smaller, twice at
+    /// most.
+    async fn summarise(&mut self, older: &[Message], endpoint: &Endpoint) -> Result<String, String> {
+        let marks = Marks::of(&compact::summarising(endpoint), None);
+        let mut budget = marks.mark.saturating_sub(compact::overhead()).max(compact::RESULT_CHARS as u64);
+        let mut halved = 0;
+        loop {
+            match self.summarise_in(older, budget).await {
+                Ok(summary) => return Ok(summary),
+                Err(Failure::Overflow(_)) if halved < 2 => {
+                    halved += 1;
+                    budget /= 2;
+                }
+                Err(
+                    Failure::Passing { why, .. } | Failure::Token(why) | Failure::Overflow(why) | Failure::Final { why, .. },
+                ) => {
+                    return Err(why);
+                }
+            }
+        }
+    }
+
+    /// The summary of `older` in parts of at most `budget` tokens (`compact::chunks`): one part summarised whole; more,
+    /// each summarised, then their summaries made one, in groups that fit while they do not all fit one request.
+    async fn summarise_in(&mut self, older: &[Message], budget: u64) -> Result<String, Failure> {
+        let parts = compact::chunks(older, budget);
+        if let [whole] = parts.as_slice() {
+            return self.summary_of(compact::whole(whole)).await;
+        }
+        let mut summaries = Vec::with_capacity(parts.len());
+        for (n, part) in parts.iter().enumerate() {
+            summaries.push(self.summary_of(compact::part(n + 1, parts.len(), part)).await?);
+        }
+        loop {
+            let groups = compact::groups(&summaries, budget);
+            if groups.len() <= 1 {
+                return self.summary_of(compact::merge(&summaries)).await;
+            }
+            if groups.len() >= summaries.len() {
+                let why = "the summaries of the conversation's parts are each too long to be made one".to_owned();
+                return Err(Failure::Final { why, status: None });
+            }
+            let mut fewer = Vec::with_capacity(groups.len());
+            for group in groups {
+                fewer.push(self.summary_of(compact::merge(&group)).await?);
+            }
+            summaries = fewer;
+        }
+    }
+
+    /// One summary, asked with `text` (see `compact::SYSTEM`) of the model as the server says it now, with no tools and
+    /// no thinking (`compact::summarising`): tried again while it fails for a reason that passes, with a token asked
+    /// anew once when the gateway refuses it. What it took counts with the turn (`compacting_spent`).
+    async fn summary_of(&mut self, text: String) -> Result<String, Failure> {
+        let messages = [Message::user(text)];
+        let mut fresh = false;
+        let mut retries = Retries::default();
+        loop {
+            retries.attempt();
+            let endpoint = self.endpoint(fresh).await.map_err(|why| Failure::Final { why, status: None })?;
+            let asked = compact::summarising(&endpoint);
+            match model::ask(&self.client, &asked, compact::SYSTEM, &[], &messages).await {
+                Ok(answer) => {
+                    self.compacting_spent.add(&answer.usage);
+                    let mut summary = answer.message.text().trim().to_owned();
+                    if summary.is_empty() {
+                        return Err(Failure::Final { why: "the model wrote no summary".into(), status: None });
+                    }
+                    if answer.truncated {
+                        summary
+                            .push_str("\n\n(The summary was cut short here: it reached the most the model may write at once.)");
+                    }
+                    return Ok(summary);
+                }
+                Err(Failure::Token(_)) if !fresh => fresh = true,
+                Err(Failure::Passing { why, after }) => {
+                    if !retries.wait(after).await {
+                        return Err(Failure::Final { why: retries.told(&why), status: None });
+                    }
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
     }
 
     /// Where the model is reached now: the configuration's (in the tests), else as the server says (a token made anew
@@ -513,5 +692,40 @@ impl Agent {
             } });
         }
         self.out.emit(&event);
+    }
+}
+
+/// How a request is tried again while it fails for a reason that passes: `model::ATTEMPTS` times at most, waiting
+/// between them as `model::backoff` says, `model::MOST_WAIT` in all at most.
+#[derive(Default)]
+struct Retries {
+    tried: u32,
+    waited: std::time::Duration,
+}
+
+impl Retries {
+    /// It is tried (once more).
+    fn attempt(&mut self) {
+        self.tried += 1;
+    }
+
+    /// Waits before it is tried again, after it failed for a reason that passes (the provider said to wait `after`):
+    /// whether it is to be tried again (not once it was tried enough, or waited enough).
+    async fn wait(&mut self, after: Option<std::time::Duration>) -> bool {
+        if self.tried >= model::ATTEMPTS {
+            return false;
+        }
+        let wait = model::backoff(self.tried, after);
+        if self.waited + wait > model::MOST_WAIT {
+            return false;
+        }
+        tokio::time::sleep(wait).await;
+        self.waited += wait;
+        true
+    }
+
+    /// Why it failed in the end (`last`), with how often and how long it was tried.
+    fn told(&self, last: &str) -> String {
+        format!("{last} (tried {} times, over {} s)", self.tried, self.waited.as_secs())
     }
 }
