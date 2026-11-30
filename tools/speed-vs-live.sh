@@ -1,13 +1,18 @@
 #!/bin/bash
 # Speed against the live version: the browser test's speed step (a key typed, the caret moved, a conversation
-# scrolled) run on this commit's build and on the live version's, in turns, on the same machine at the same time, so
-# a busy machine weighs on both alike. Fails when this commit is noticeably slower: a median more than SLOWER percent
-# (20 if not given) above the live one's, and by more than SLACK ms (5), on any of the three.
+# scrolled, a letter erased) run on this commit's build and on the live version's, in turns, on the same machine at
+# the same time, so a busy machine weighs on both alike. Fails when this commit is noticeably slower: a median more
+# than SLOWER percent (20 if not given) above the live one's, and by more than SLACK ms (5), on any of the four (a
+# letter erased only when the live version measures it too: older ones do not).
 # tools/speed-vs-live.sh: run from anywhere, after this commit's server and web builds (as tools/ci.sh makes them).
 # The live version is POLYBIUS_LIVE_COMMIT, else the commit the live program says it runs (`$POLYBIUS_LIVE --version`:
-# the installed program by default), built once in a worktree of its own under $CI_LOGS/live (kept for the next round) with the same commands.
+# the installed program by default), built once in a worktree of its own under $CI_LOGS/live (kept for the next
+# round) with the same commands, gently, as tools/ci.sh builds: at the lowest priority, two jobs at a time
+# (CARGO_BUILD_JOBS, unless given).
 set -u
 cd "$(dirname "$0")/.." || exit 2
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+renice -n 19 -p $$ >/dev/null
 REPO=$PWD
 SLOWER=${SLOWER:-20}
 SLACK=${SLACK:-5}
@@ -50,28 +55,30 @@ if [ ! -f "$BUILT" ]; then
 	touch "$BUILT"
 fi
 
-# One round of the speed step on a build: its three medians, as "typing caret scroll".
+# One round of the speed step on a build: its four medians, as "typing caret scroll erasing" (erasing 99999 when the
+# build does not measure it).
 measure() { # measure SERVER WEB
 	local out
 	out=$(POLYBIUS_E2E_ONLY='^(the first account|a channel is made|the app stays quick)' POLYBIUS_SERVER="$1" POLYBIUS_WEB="$2" \
 		node "$REPO/crates/web/tests/e2e/app.test.mjs" 2>&1)
 	# (The best of its attempts: a slow moment of a busy machine is measured again, as the step itself does.)
-	echo "$out" | grep -oE 'speed: typing=[0-9]+ caret=[0-9]+ scroll=[0-9]+' | tr -c '0-9\n' ' ' |
-		awk '{ for (i = 1; i <= 3; i++) if (NR == 1 || $i < m[i]) m[i] = $i } END { if (NR) print m[1], m[2], m[3] }'
+	echo "$out" | grep -oE 'speed: typing=[0-9]+ caret=[0-9]+ scroll=[0-9]+( erasing=[0-9]+)?' | tr -c '0-9\n' ' ' |
+		awk '{ if (NF < 4) $4 = 99999; for (i = 1; i <= 4; i++) if (NR == 1 || $i < m[i]) m[i] = $i }
+			END { if (NR) print m[1], m[2], m[3], m[4] }'
 }
 
-best() { # best "a b c" "a b c": the lower of each
-	read -r a1 b1 c1 <<<"$1"
-	read -r a2 b2 c2 <<<"$2"
-	echo "$((a1 < a2 ? a1 : a2)) $((b1 < b2 ? b1 : b2)) $((c1 < c2 ? c1 : c2))"
+best() { # best "a b c d" "a b c d": the lower of each
+	read -r a1 b1 c1 d1 <<<"$1"
+	read -r a2 b2 c2 d2 <<<"$2"
+	echo "$((a1 < a2 ? a1 : a2)) $((b1 < b2 ? b1 : b2)) $((c1 < c2 ? c1 : c2)) $((d1 < d2 ? d1 : d2))"
 }
 
-THIS="99999 99999 99999"
-THEN="99999 99999 99999"
+THIS="99999 99999 99999 99999"
+THEN="99999 99999 99999 99999"
 for round in $(seq 1 "$ROUNDS"); do
 	live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
 	this=$(measure "$REPO/target/debug/polybius" "$REPO/crates/web/dist")
-	echo "round $round: live ${live:-none}, this ${this:-none} (typing caret scroll, ms)"
+	echo "round $round: live ${live:-none}, this ${this:-none} (typing caret scroll erasing, ms)"
 	[ -n "$live" ] && THEN=$(best "$THEN" "$live")
 	[ -n "$this" ] && THIS=$(best "$THIS" "$this")
 done
@@ -81,8 +88,12 @@ if [[ "$THEN" == 99999* || "$THIS" == 99999* ]]; then
 	exit 1
 fi
 
-read -r lt lc ls <<<"$THEN"
-read -r tt tc ts <<<"$THIS"
+read -r lt lc ls le <<<"$THEN"
+read -r tt tc ts te <<<"$THIS"
+if [ "$te" -eq 99999 ]; then
+	echo "Not measured: this commit's speed step did not say how long a letter erased takes."
+	exit 1
+fi
 slow=()
 check() { # check NAME LIVE THIS
 	local limit=$(($2 * (100 + SLOWER) / 100))
@@ -91,7 +102,13 @@ check() { # check NAME LIVE THIS
 check "a key typed" "$lt" "$tt"
 check "the caret moved" "$lc" "$tc"
 check "a scroll" "$ls" "$ts"
-echo "measured: a key typed $tt ms (live $lt), the caret moved $tc ms (live $lc), a scroll $ts ms (live $ls)"
+if [ "$le" -eq 99999 ]; then
+	erased="a letter erased $te ms (the live version does not measure it)"
+else
+	check "a letter erased" "$le" "$te"
+	erased="a letter erased $te ms (live $le)"
+fi
+echo "measured: a key typed $tt ms (live $lt), the caret moved $tc ms (live $lc), a scroll $ts ms (live $ls), $erased"
 if [ ${#slow[@]} -gt 0 ]; then
 	printf 'Slower than the live version by more than %s %%: %s\n' "$SLOWER" "$(IFS=';'; echo "${slow[*]}")"
 	exit 1

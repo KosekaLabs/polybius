@@ -879,8 +879,8 @@
 			transform var(--keyboard-slide) var(--keyboard-curve);
 	}
 
-	/* On a phone, a view that scrolls down to the window's bottom without a message box (the settings, the server's
-	   stats) passes under a blur there too, short, over the home indicator (and as tall as a bar of buttons more). */
+	/* On a phone, the server's stats, which scroll down to the window's bottom without a message box, pass under a
+	   blur there too, short, over the home indicator (and as tall as a bar of buttons more). */
 	.menu-blur.edge-blur {
 		--blur-ramp: var(--header-ramp);
 		bottom: 0;

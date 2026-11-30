@@ -5,10 +5,13 @@
 //! workspace's heads may set the order, and a channel's leads in that channel's list (`Act::RankTasks`).
 //!
 //! A task is open, under way (an agent started it) or waiting (on a person, a card, another agent: what it waits for is
-//! said). It leaves its list done (its work landed) or dropped (no longer wanted), and is kept with how it ended. An
-//! agent closes a task as done only once a subagent of its own reviewed the work since the task began (its code read,
-//! every test an agent can run run: the browser tests, the rehearsal): Polybius checks that one ran to its end since
-//! then (`subagents::finished_since`), and the review's findings go into the log with the task's end.
+//! said). It leaves its list done (its work landed) or dropped (no longer wanted), and is kept with how it ended. A
+//! task may also be patched: a temporary solution landed while its final one is still to come. It then stays in its
+//! list, marked patched, until the final solution is done; an agent patches only once someone who may decide on the
+//! task (whoever asked for it, a head, the channel's lead) agreed to it, in a message of their own (`patch`). An agent
+//! closes a task as done only once a subagent of its own reviewed the work since the task began (its code read, every
+//! test an agent can run run: the browser tests, the rehearsal): Polybius checks that one ran to its end since then
+//! (`subagents::finished_since`), and the review's findings go into the log with the task's end.
 //!
 //! Who may do what, by Polybius's rules (each workspace's instructions may say more):
 //! - see a list: a channel's, those who may see the channel (its members, the heads); the workspace's, everyone;

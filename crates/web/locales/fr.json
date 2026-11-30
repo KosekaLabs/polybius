@@ -772,7 +772,7 @@
 	"Forgotten: {reason}": "Oublié : {reason}",
 	"Free": "Libre",
 	"Fri": "ven.",
-	"From 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.": "De 0 à 10, pour tout son travail à la fois. Il en est informé à chaque tour, et Polybius en refuse davantage ; un nombre plus bas n’arrête aucun de ceux qui tournent déjà.",
+	"From 1, with no upper limit, for all its work together (never below one: each task is reviewed by a subagent before it is closed). It is told at each turn, and Polybius refuses more; a lower number stops none already running.": "À partir de 1, sans limite haute, pour tout son travail à la fois (jamais moins d’un : chaque tâche est relue par un sous-agent avant d’être close). Il en est informé à chaque tour, et Polybius en refuse davantage ; un nombre plus bas n’arrête aucun de ceux qui tournent déjà.",
 	"From 5 minutes to a week (10,080 minutes).": "De 5 minutes à une semaine (10 080 minutes).",
 	"Fullest disk": "Disque le plus plein",
 	"Git could not merge it.": "Git n’a pas pu le fusionner.",
@@ -2440,5 +2440,11 @@
 	"The agreement is a message of whoever asked for the task (`agreed`): ask them first, in the conversation.": "L’accord est un message de qui a demandé la tâche (`agreed`) : demandez-le d’abord, dans la conversation.",
 	"This task has left its list already: it is kept as it was.": "Cette tâche a déjà quitté sa liste : elle est gardée telle qu’elle était.",
 	"Start the task first (`start`): a patch is work on it.": "Commencez d’abord la tâche (`start`) : une solution provisoire est du travail sur elle.",
-	"The message it was asked in is one its asker sees (`message`), in their conversation.": "Le message où elle a été demandée est un message que voit qui l’a demandée (`message`), dans sa conversation."
+	"The message it was asked in is one its asker sees (`message`), in their conversation.": "Le message où elle a été demandée est un message que voit qui l’a demandée (`message`), dans sa conversation.",
+	"There is no terminal on this server.": "Il n’y a pas de terminal sur ce serveur.",
+	"This terminal is no longer there.": "Ce terminal n’est plus là.",
+	"This command is too long to run.": "Cette commande est trop longue pour être lancée.",
+	"There is nothing to run.": "Il n’y a rien à lancer.",
+	"This request did not come from Polybius itself.": "Cette requête ne vient pas de Polybius lui-même.",
+	"You are not in this workspace.": "Vous n’êtes pas dans cet espace de travail."
 }
