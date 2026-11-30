@@ -895,9 +895,10 @@ impl Store {
     }
 
     /// Fetches the latest messages of the conversation open and merges them with what is shown. If more were missed
-    /// than a page holds, the page replaces what was shown (older messages load on demand), so no gap is left.
+    /// than a page holds, the page replaces what was shown (older messages load on demand), so no gap is left. What is
+    /// shown is looked at once the page has come, not when it was asked for: a link followed meanwhile (the live
+    /// connection opening as the page loads asks for one) may have shown the conversation from further back.
     fn refresh_conversation(self, id: Id) {
-        let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
         self.load_reads(id);
         // (Shown from further back, it is read on to its latest page by page: `load_newer`.)
         if self.conversation.more_after.get_untracked() {
@@ -906,7 +907,9 @@ impl Store {
         spawn_local(async move {
             if let Ok(messages) = page((id, None), None).await
                 && self.current.get_untracked() == Some(id)
+                && !self.conversation.more_after.get_untracked()
             {
+                let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
                 let oldest_fetched = messages.first().map(|m| m.id);
                 let gap = messages.len() == PAGE && matches!((newest_shown, oldest_fetched), (Some(n), Some(o)) if o > n);
                 if gap {
