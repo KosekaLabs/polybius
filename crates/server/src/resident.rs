@@ -122,6 +122,8 @@ pub enum Happening {
     Compacted { trigger: String, before_tokens: u64 },
     /// Its harness's compaction failed, for the reason it gave (see `HarnessEvent::CompactingEnded`).
     CompactFailed { why: String },
+    /// Its harness said something went wrong that ends nothing (see `HarnessEvent::Fault`).
+    Fault { why: String },
     /// A request to the model, its own or a subagent's, and what it took (see `usage`).
     Spent(crate::harness::Spent),
     /// Its limit is near and it is at work: it is to be told to round things up, its limit coming at `ends_at` (a time,
@@ -1079,6 +1081,7 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         | Happening::Window { .. }
         | Happening::Compacted { .. }
         | Happening::CompactFailed { .. }
+        | Happening::Fault { .. }
         | Happening::Spent(_)
         | Happening::Nearing { .. }
         | Happening::Reached
@@ -1187,6 +1190,7 @@ pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
             HarnessEvent::Compacting => Happening::Step(crate::jobs::COMPACTING.to_owned()),
             HarnessEvent::Compacted { trigger, before_tokens } => Happening::Compacted { trigger, before_tokens },
             HarnessEvent::CompactingEnded { error: Some(why) } => Happening::CompactFailed { why },
+            HarnessEvent::Fault { text } => Happening::Fault { why: text },
             HarnessEvent::Spent(spent) => Happening::Spent(spent),
             HarnessEvent::Result { text, is_error } => Happening::Result { text: text.trim().to_owned(), is_error },
             HarnessEvent::ToolDone { .. }
@@ -1527,6 +1531,9 @@ pub(crate) mod tests {
         let failed = r#"{"type": "system", "subtype": "status", "status": null, "compact_error": "the model wrote no summary"}"#;
         assert_eq!(parse(failed), vec![Happening::CompactFailed { why: "the model wrote no summary".into() }]);
         assert_eq!(parse(r#"{"type": "system", "subtype": "status", "status": null}"#), vec![Happening::Other]);
+        // Something gone wrong in Polybius's own harness that ends nothing: for the server's log.
+        let fault = r#"{"type": "system", "subtype": "harness_error", "error": "lines 3 of its file could not be read"}"#;
+        assert_eq!(parse(fault), vec![Happening::Fault { why: "lines 3 of its file could not be read".into() }]);
         assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#), vec![Happening::Turn]);
         assert_eq!(parse("not an event"), Vec::new());
     }
