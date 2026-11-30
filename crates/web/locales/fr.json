@@ -2309,7 +2309,7 @@
 	"The voice message could not be uploaded ({problem}). It stays in the message box and on this device, and is tried again when Polybius opens next.": "Le message vocal n’a pas pu être envoyé au serveur ({problem}). Il reste dans la zone de message et sur cet appareil, et sera réessayé à la prochaine ouverture de Polybius.",
 	"Suggestions": "Suggestions",
 	"Suggest as I write": "Suggérer pendant que j’écris",
-	"Grey words after the caret: your next word, as you write it most, counted on the server from your own messages and drafts. Tab or → takes it, a tap on a phone.": "Des mots en gris après le curseur : votre mot suivant, tel que vous l’écrivez le plus souvent, compté sur le serveur à partir de vos propres messages et brouillons. Tab ou → le prend, un toucher sur un téléphone.",
+	"Grey words after the caret: the rest of the word under way, or your next word, as you write it most, counted on the server from your own messages and drafts. After some text, Tab or → takes them; a tap on them too.": "Des mots en gris après le curseur : la fin du mot en cours, ou votre mot suivant, tel que vous l’écrivez le plus souvent, compté sur le serveur à partir de vos propres messages et brouillons. Après du texte, Tab ou → les prend ; un toucher aussi.",
 	"An agent has no suggestions.": "Un agent n’a pas de suggestions.",
 	"Checks every {minutes} min.": "Vérifie toutes les {minutes} min.",
 	"Installs updates by itself, restarting once no call is under way.": "Installe les mises à jour de lui-même, en redémarrant une fois qu’aucun appel n’est en cours.",
