@@ -401,8 +401,7 @@ pub enum WritingTo {
 /// The kind of tool use of its own an agent has under way, in one word beside its name (`Reading…`), whatever harness
 /// it works through: reading (a file, or a workspace tool that looks something up), editing a file, executing a command,
 /// searching (files, or its tools), browsing the web, delegating to a subagent, planning, remembering (its memory
-/// tools), writing a message (its tools that write one), regrouping (rolling over: its session ending, its context nearly full,
-/// a fresh one to follow), compacting (its harness replacing its context's older part by a summary, to go on in less
+/// tools), writing a message (its tools that write one), compacting (its harness replacing its context's older part by a summary, to go on in less
 /// room), or anything else, working. Between its turns, a job of its running in the background shows
 /// too: building (a build, a check or a test suite) or running (any other command). A kind an older client does not
 /// know reads as working.
@@ -419,7 +418,6 @@ pub enum ToolUse {
     Remembering,
     Memorizing,
     Writing,
-    Rolling,
     Compacting,
     Building,
     Running,
@@ -442,7 +440,6 @@ impl ToolUse {
             ToolUse::Remembering => "remembering",
             ToolUse::Memorizing => "memorizing",
             ToolUse::Writing => "writing",
-            ToolUse::Rolling => "rolling",
             ToolUse::Compacting => "compacting",
             ToolUse::Building => "building",
             ToolUse::Running => "running",
@@ -1056,10 +1053,6 @@ pub struct Space {
     /// where its own `HEAD` points: an imported project keeps its own.
     #[serde(default = "dev_branch")]
     pub default_branch: String,
-    /// Whether the agent reads only the channels of the person asking (the heads' requests read all): only their
-    /// repositories are given to it, listed and read. Off, it reads every channel, whoever asks.
-    #[serde(default)]
-    pub agent_reads_own_channels: bool,
     /// Whether the server has an archive (an admin chose its folder): the Repo pane then offers to archive files and
     /// folders.
     #[serde(default)]
@@ -1070,15 +1063,13 @@ fn dev_branch() -> String {
     "dev".to_owned()
 }
 
-/// What `PATCH /api/space` takes: a head renames the space, sets the branch new repositories start on, or what the
-/// agent reads, each if given.
+/// What `PATCH /api/space` takes: a head renames the space, or sets the branch new repositories start on, each if
+/// given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditSpace {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_reads_own_channels: Option<bool>,
 }
 
 /// The workspace's instructions for agents (`AGENTS.md`), as its heads edit them in its settings (`GET` and `PUT

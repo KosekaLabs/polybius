@@ -1,6 +1,6 @@
 //! `polybius agent run CONFIG`: Polybius's own harness, as it runs in the agent's container in place of Claude Code.
 //! It speaks Claude Code's stream-json on its input and output (see `harness::claude_code`), so everything Polybius
-//! does with a session (resident sessions and their turns, Stop, safe points, the context and its rollover, the usage,
+//! does with a session (resident sessions and their turns, Stop, safe points, the context and its compaction, the usage,
 //! the steps people see) works the same:
 //!
 //! - **Its input:** a resident session's messages, one JSON line each (`{"type":"user","message":{…}}`), taken as they

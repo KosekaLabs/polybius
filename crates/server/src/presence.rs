@@ -650,7 +650,10 @@ fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
         .into_iter()
         .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting))
         .filter(|(seat, _)| ours(seat));
-    let activity = crate::resident::activity().into_iter().filter(|(seat, ..)| ours(seat)).collect();
+    let jobs: Vec<(crate::jobs::Seat, bool)> = jobs.collect();
+    // (An agent's session is its own, wherever it is asked: what it does counts here when it works here.)
+    let here_agents: HashSet<Id> = jobs.iter().map(|(seat, _)| seat.agent).collect();
+    let activity = crate::resident::activity().into_iter().filter(|(agent, ..)| here_agents.contains(agent)).collect();
     let using_tools = crate::jobs::using_tools().into_iter().filter(|(seat, _)| ours(seat)).collect();
     let mut agents = at_work_among(activity, jobs, using_tools);
     for (agent, doing) in crate::agent_jobs::background(here.id) {
@@ -659,17 +662,17 @@ fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
     agents
 }
 
-/// `agents_at_work`, from what each live session is doing (`resident::activity`), the pieces of work under way (each
-/// one's seat, and whether it waits its turn) and the tool uses of the work outside live sessions.
+/// `agents_at_work`, from what each agent's live session is doing (`resident::activity`), the pieces of work under way
+/// (each one's seat, and whether it waits its turn) and the tool uses of the work outside live sessions.
 pub(crate) fn at_work_among(
-    activity: Vec<(crate::jobs::Seat, bool, Option<ToolUse>, usize)>,
+    activity: Vec<(Id, bool, Option<ToolUse>, usize)>,
     jobs: impl IntoIterator<Item = (crate::jobs::Seat, bool)>,
     using_tools: Vec<(crate::jobs::Seat, ToolUse)>,
 ) -> HashMap<Id, AtWork> {
     use crate::jobs::Seat;
     type Session = (bool, Option<ToolUse>, usize);
-    let sessions: HashMap<Seat, Session> =
-        activity.into_iter().map(|(seat, turn, tool, tasks)| (seat, (turn, tool, tasks))).collect();
+    let sessions: HashMap<Id, Session> =
+        activity.into_iter().map(|(agent, turn, tool, tasks)| (agent, (turn, tool, tasks))).collect();
     let using_tools: HashMap<Seat, ToolUse> = using_tools.into_iter().collect();
     // Each agent's seat once, in order (an agent and a place: other agents in the same place are apart), and whether a
     // piece of work of its there is not waiting.
@@ -680,21 +683,28 @@ pub(crate) fn at_work_among(
     let mut seats: Vec<(Seat, bool)> = seats.into_iter().collect();
     seats.sort_unstable_by_key(|(seat, _)| (seat.place, seat.agent));
     let mut agents: HashMap<Id, AtWork> = HashMap::new();
+    // (Its subagents counted once, however many places it works in.)
+    let mut counted: HashSet<Id> = HashSet::new();
     for (place, working) in seats {
         let entry = agents.entry(place.agent).or_default();
-        match sessions.get(&place) {
+        let first = counted.insert(place.agent);
+        match sessions.get(&place.agent) {
             Some((turn, tool, tasks)) => {
                 // (A turn runs, or a message waits for one, whether its work waits for a slot or not. Never by its
                 // piece of work's waiting alone: a live session holds its work between turns while its background tasks
                 // run, and a wait it once had stayed marked, showing the agent at work for good.)
                 entry.thinking |= *turn;
                 entry.tool = entry.tool.or(tool.filter(|_| working));
-                entry.tasks += u32::try_from(*tasks).unwrap_or(u32::MAX);
+                if first {
+                    entry.tasks += u32::try_from(*tasks).unwrap_or(u32::MAX);
+                }
             }
             None => {
                 entry.thinking = true;
                 entry.tool = entry.tool.or(using_tools.get(&place).copied().filter(|_| working));
-                entry.tasks += u32::try_from(crate::subagents::at_work_in(place)).unwrap_or(u32::MAX);
+                if first {
+                    entry.tasks += u32::try_from(crate::subagents::at_work_of(place.agent)).unwrap_or(u32::MAX);
+                }
             }
         }
     }

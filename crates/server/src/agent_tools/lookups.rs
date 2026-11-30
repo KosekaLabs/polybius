@@ -571,7 +571,7 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
     let now = now();
     let setting = crate::session_limit::limit(state, agent).await;
     let as_ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
-    let (kind, started, limit, rounding_up) = match seat.and_then(crate::resident::life) {
+    let (kind, started, limit, rounding_up) = match seat.and_then(|seat| crate::resident::life(seat.agent)) {
         Some((age, limit, warned)) => ("a session that stays between messages", Some(now - as_ms(age)), limit, warned),
         None => {
             let job = place.and_then(|p| {
@@ -581,6 +581,35 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         }
     };
     let mut answer = json!({ "kind": kind, "limit": crate::session_limit::in_words(limit) });
+    // Its one session's requests open, whatever place (each with its message, which a call names as `for`), and the
+    // one it works on now.
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+    let mut open = Vec::new();
+    for pending in crate::pending::of_agent(&state.db, agent).await {
+        let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await.ok().flatten();
+        let name = match &channel {
+            Some(channel) => super::place_name(state, channel, agent).await,
+            None => None,
+        };
+        let mut shown = json!({
+            "message": pending.message,
+            "place": name.unwrap_or_else(|| format!("#{}", pending.place.0)),
+            "asker": named(pending.asker),
+            "since": time(pending.at, false),
+        });
+        if let Some(thread) = pending.place.1 {
+            shown["thread"] = json!(thread);
+        }
+        open.push(shown);
+    }
+    answer["requests_open"] = json!(open);
+    if let Some(focus) = crate::resident::focus(agent) {
+        answer["working_on"] = match focus.request {
+            Some(message) => json!({ "message": message, "asker": named(focus.asker) }),
+            None => json!({ "asker": named(focus.asker), "note": "Polybius's own words (a wake-up, a job's end)" }),
+        };
+    }
     if let Some(started) = started {
         answer["started"] = json!(time(started, false));
         if let Some(limit) = limit {
@@ -596,15 +625,22 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         span(as_ms(crate::resident::LIMITS.overtime))
     ));
     answer["subagents"] = json!({
-        "here": seat.map_or(0, crate::subagents::at_work_in),
         "in_all": crate::subagents::at_work_of(agent),
         "at_most": crate::subagents::limit(state, agent).await,
     });
-    answer["background_tasks"] = json!(seat.is_some_and(crate::resident::in_background));
-    // How full its context is, against which window, and where it is noticed and rolled over (see `rollover`).
-    if let Some(context) = seat.and_then(crate::rollover::status) {
-        answer["context"] = context;
+    answer["background_tasks"] = json!(seat.is_some_and(|seat| crate::resident::in_background(seat.agent)));
+    // (Held by its keeper, it lives on through Polybius's restarts, its subagents and background tasks too. One its
+    // keeper did not take runs as the server's child, and ends with it: why, as the last keeper said.)
+    if crate::resident::is_kept(agent) {
+        answer["lives_through_restarts"] = json!(true);
+    } else if crate::resident::is_live(agent) && crate::keeper::enabled() {
+        answer["lives_through_restarts"] = json!(false);
+        if let Some(problem) = crate::keeper::last_problem() {
+            answer["no_keeper"] = json!(problem);
+        }
     }
+    // How full its context is, against which window, and where its harness compacts it (see `context`).
+    answer["context"] = crate::context::status(state, &caller.agent).await;
     // When it next wakes up on its own (see `wakeups`), if its wake-ups are on.
     answer["next_wake_up"] = match crate::wakeups::next(state, agent).await {
         Some((at, minutes)) => json!(format!("{}, {}", time(at, false), crate::wakeups::every(minutes))),
@@ -639,7 +675,7 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
             "places": places,
             "note": "What your requests to your models took, yours and your subagents', by day (UTC) and where. Each \
                      turn reads your whole context again (mostly from the cache): a long session costs more on every \
-                     turn, so roll over when a handoff would do, and keep wake-ups short.",
+                     turn, and your harness compacts it as it fills: keep wake-ups short.",
         });
     }
     if let polybius_protocol::UpdateState::Running { step, .. } = crate::deploy::phase() {
@@ -1088,7 +1124,7 @@ mod tests {
         let got = call(&state, &working, &calls, "session", &json!({})).await.unwrap();
         assert!(got["started"].is_string() && got["ends_at"].is_string(), "{got}");
         assert!(["3 hours", "2 hours 59 minutes"].contains(&got["left"].as_str().unwrap()), "{got}");
-        assert_eq!((got["rounding_up"].as_bool(), got["subagents"]["here"].as_i64()), (Some(false), Some(0)));
+        assert_eq!((got["rounding_up"].as_bool(), got["subagents"]["in_all"].as_i64()), (Some(false), Some(0)));
         drop(job);
         // Its branches not merged: none here.
         let got = call(&state, &bo, &calls, "unmerged", &json!({})).await.unwrap();

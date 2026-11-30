@@ -758,23 +758,6 @@ fn space_card(store: Store) -> View {
             }
         });
     };
-    // Whether the agent reads only the channels of the person asking: shown at once, saved, put back if refused.
-    let reads_own = move |on: bool| {
-        if store.space.with_untracked(|s| s.agent_reads_own_channels) == on {
-            return;
-        }
-        store.space.update(|s| s.agent_reads_own_channels = on);
-        let form = EditSpace { agent_reads_own_channels: Some(on), ..EditSpace::default() };
-        spawn_local(async move {
-            match api::patch::<Space>("/api/space", &form).await {
-                Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
-                Err(e) => {
-                    store.space.update(|s| s.agent_reads_own_channels = !on);
-                    store.fail(e);
-                }
-            }
-        });
-    };
     let create_invite = move |_| {
         spawn_local(async move {
             match api::post::<Invite>("/api/invites", &()).await {
@@ -807,15 +790,6 @@ fn space_card(store: Store) -> View {
             form(class="flex items-center gap-1", on:submit=set_branch) {
                 input(class="field min-w-0 flex-1", aria-label=tr("Default branch"), maxlength="100", autocapitalize="off", autocomplete="off", "spellcheck"="false", bind:value=branch)
                 button(r#type="submit", class="btn btn-primary h-11", disabled=move || !branch.with(|b| saved_branch.with(|s| b.trim() != s && !b.trim().is_empty()))) { (tr("Save")) }
-            }
-        }
-        div(class="space-y-1/2") {
-            div(class="setting-row") {
-                span(class="label mb-0") { (tr("The agent reads only the channels of the person asking")) }
-                (crate::ui::switch(move || store.space.with(|s| s.agent_reads_own_channels), reads_own, tr("The agent reads only the channels of the person asking")))
-            }
-            p(class="hint") {
-                (tr("On, the agent is given only the channels its asker is in: their repositories, messages and members. Your own requests and its scheduled looks reach every channel. Off, it reads every channel, whoever asks."))
             }
         }
         div {

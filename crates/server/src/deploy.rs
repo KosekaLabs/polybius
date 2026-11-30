@@ -582,8 +582,8 @@ pub async fn start(
     tell_agents(&format!(
         "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
          then Polybius restarts, once the work under way ends. Once it is back, it carries on the work the restart cut \
-         short, and wakes every other agent once in its wake-ups' thread, in a fresh session (keep your handoff \
-         current before you end).",
+         short, and wakes every other agent once in its wake-ups' thread (keep your memory current before you \
+         end).",
         by,
         time_now()
     ))
@@ -1684,9 +1684,10 @@ pub(crate) mod tests {
         let staged = stage(&build.join("polybius"), &build.join("site"), &exe, &web, commit).unwrap();
         let in_place = || (std::fs::read_to_string(&exe).unwrap(), std::fs::read_to_string(web.join("index.html")).unwrap());
         // The agent is at work in a conversation, with a task in the background.
-        let place = crate::jobs::Seat::new((9111, None), 7);
+        let place: polybius_protocol::Id = 9111;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        resident::spawn_with(place, 7, fake_claude("restart"), sender, QUICK).unwrap();
+        let focus = crate::jobs::Context::new((9111, None), 7, None);
+        resident::spawn_with(place, focus, fake_claude("restart"), sender, QUICK).unwrap();
         resident::send(place, "go on in the background").await.unwrap();
         let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let watching = {
@@ -1701,7 +1702,7 @@ pub(crate) mod tests {
                 }
             })
         };
-        let wait = crate::work::tests::quick_wait(|at| at.0 == 9111, Duration::from_secs(20));
+        let wait = crate::work::tests::quick_wait(|agent| agent == 9111, Duration::from_secs(20));
         let mut told = Vec::new();
         let mut at_restart = None;
         let mut installed = None;

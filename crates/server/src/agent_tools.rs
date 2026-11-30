@@ -1,10 +1,10 @@
 //! The agent's own tools in the workspace: who is in it (`parties`), its channels (`channels`), reading its
 //! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
-//! tell someone what needs them. It also checks what a party may see and change (`may`), reaches its other sessions
-//! (`sessions`, `tell`), runs long commands apart from its session and waits for paths to change without polling
-//! (`job`, `jobs`, `watch`, `watches`, see `agent_jobs`), updates Polybius (`update`), reads one of the server's
-//! terminals when an admin lets it (`terminal`), and browses the web in tabs of its own (`browser_open` and
+//! tell someone what needs them. It also checks what a party may see and change (`may`), runs long commands apart from
+//! its session and waits for paths to change without polling (`job`, `jobs`, `watch`, `watches`, see `agent_jobs`),
+//! updates Polybius (`update`), reads one of the server's terminals when an admin lets it (`terminal`), and browses the
+//! web in tabs of its own (`browser_open` and
 //! the rest, see `browsing`). It looks up for itself whatever Polybius tells it on its
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
 //! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what its commits
@@ -20,9 +20,12 @@
 //! agent's folder, and is answered there. What a call may do is checked here, never taken from the container: the socket stands for its piece of work, and so for
 //! who asked it (the head who turned them on, for a scheduled wake-up).
 //!
-//! - The agent writes to any party (in its direct conversation with them), and in a channel only if the asker is in it
-//!   (the agent joins it, as a mention would have it). At most 10 messages a minute in a piece of work (posted or
-//!   sent), none empty, each recorded with who asked.
+//! - The agent writes to any party (in its direct conversation with them), and in a channel only if it is in it (its
+//!   access to a channel is its own membership) and the asker too. At most 10 messages a minute in a piece of work
+//!   (posted or sent), none empty, each recorded with who asked.
+//! - Each call of its one session is for a request (`for_request`): the one it names (`for`), else the one open, else
+//!   the one it works on now; a call that acts for someone is refused while several people's requests are open and it
+//!   names none.
 //! - The agent reads only where it is a party (its own direct conversations, the channels it is in), and only what the
 //!   asker can see too (a member, the other party of that direct conversation, or a head): what it reads goes back
 //!   to them. The same holds for the drafts it sees.
@@ -59,7 +62,7 @@ mod drafting;
 mod history;
 mod lookups;
 mod own;
-mod sessions;
+mod wake;
 mod tasking;
 mod terminal_read;
 mod unpack;
@@ -68,8 +71,7 @@ mod voice;
 #[cfg(test)]
 pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
-pub(crate) use sessions::{wake, wake_kept};
-pub use sessions::{Told, told_back};
+pub(crate) use wake::{wake, wake_kept};
 /// The longest a workspace tool's call may take before Claude Code gives up on it (it is told to wait that long, and a
 /// minute more): what takes longer goes to the background (`job`, `shell`'s own).
 pub const LONGEST_CALL: Duration = Duration::from_secs(3 * 60);
@@ -115,24 +117,29 @@ impl Caller {
     }
 }
 
-/// Whom a piece of work is for now, shared by what serves it (its tools): a resident session's
-/// changes with each person whose message it takes (see `work::session`).
+/// The request a piece of work is on now, shared by what serves it (its tools): whom it is for, and where it was
+/// asked. An agent's session changes it with each request it takes, whatever place that is in (see `work::session`).
 #[derive(Clone)]
-pub struct Following(Arc<Mutex<User>>);
+pub struct Following(Arc<Mutex<(User, Option<Place>)>>);
 
 impl Following {
     pub fn new(asker: &User) -> Self {
-        Following(Arc::new(Mutex::new(asker.clone())))
+        Following(Arc::new(Mutex::new((asker.clone(), None))))
     }
 
     /// Whom it is for now.
     pub fn now(&self) -> User {
-        held(&self.0).clone()
+        held(&self.0).0.clone()
     }
 
-    /// It is for `asker` from now on.
-    pub fn set(&self, asker: &User) {
-        *held(&self.0) = asker.clone();
+    /// Where the request it is on now was asked, once a request set it.
+    pub fn place(&self) -> Option<Place> {
+        held(&self.0).1
+    }
+
+    /// It is on `asker`'s request in `place` from now on.
+    pub fn set(&self, asker: &User, place: Place) {
+        *held(&self.0) = (asker.clone(), Some(place));
     }
 }
 
@@ -266,6 +273,12 @@ impl Calls {
         std::mem::take(&mut *held(&self.wrote)).contains(&at)
     }
 
+    /// A turn ended: the places where the agent posted or sent a message during it (its answers there). Forgotten, for
+    /// the next turn.
+    pub fn wrote(&self) -> Vec<Place> {
+        std::mem::take(&mut *held(&self.wrote))
+    }
+
     /// A turn of `agent`'s ended: it no longer types where it left a draft, not even for the few seconds after its last
     /// change (the draft stays, to finish or send later).
     pub fn rest(&self, state: &AppState, agent: Id) {
@@ -309,9 +322,9 @@ impl Tools {
                     if !crate::approvals::ours(&stream) {
                         continue;
                     }
-                    // (Each call is for whom the work is for at that moment.)
+                    // (Each call is for the request the work is on at that moment: whose, and where.)
                     let (state, calls) = (state.clone(), calls.clone());
-                    let caller = Caller { asker: asker.now(), ..caller.clone() };
+                    let caller = Caller { asker: asker.now(), place: asker.place().or(caller.place), ..caller.clone() };
                     tokio::spawn(async move { serve(&state, &caller, &calls, stream).await });
                 }
             }
@@ -412,6 +425,11 @@ impl Tools {
         self.calls.wrote_in(at)
     }
 
+    /// A turn ended: the places where the agent sent a message during it (see `Calls::wrote`).
+    pub fn wrote(&self) -> Vec<Place> {
+        self.calls.wrote()
+    }
+
     /// A turn ended: the agent no longer types where it left a draft (see `Calls::rest`).
     pub fn rested(&self) {
         self.calls.rest(&self.state, self.agent);
@@ -455,9 +473,16 @@ const MEMORY_ONLY_FLAG: &str = "--memory-only";
 
 /// What the agent is told about the tools (`asker`: who asked the work; `here`: how the tools name the place it was
 /// asked in, where it answers through its draft, if they can).
-pub fn told(asker: &User, here: Option<&str>) -> String {
+pub fn told(asker: &User, here: Option<&str>, one_session: bool) -> String {
     let asker = &asker.display_name;
     let answer = match here {
+        // (The agent's one session: each request where it was asked.)
+        Some(_) if one_session => "Answer each request that way, in the place it was asked (its notice names it, with \
+            the arguments that reach it): as soon as you start writing your answer, write it as your draft there, add \
+            to it as you go and attach what helps, then send it. What you send is all anyone sees: text you write \
+            outside a tool call reaches no one, so once it is sent, end your turn without more words. If you sent a short \
+            acknowledgment there first, send your answer there too once the work is done."
+            .to_owned(),
         Some(here) => format!(
             "Answer this request that way, here ({here}): as soon as you start writing your answer, write it as your \
              draft, add to it as you go and attach what helps, then send it. What you send is all anyone sees: text you \
@@ -491,9 +516,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          on its own, you can also look up: `seen` says who has read up to a message, \
          `downloads` who viewed or downloaded a file you sent, `presence` whether a party is online, idle or offline, \
          `profile` what anyone's profile shows (their role, bio, devices, commits, time connected, channels), \
-         `session` how long your session has left and how many subagents run, `sessions` your other sessions under way \
-         and their subagents (`tell` sends a message into one, waking it if idle), `unmerged` your work not on a main \
-         branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
+         `session` how long your session has left, how full its context is and how many subagents run, `unmerged` your \
+         work not on a main branch yet, `notices` what Polybius told you lately (a notice you missed, say), `edits` what changed in an edited \
          message, and when, `transcribe` a voice message heard again (in a language you name, when its transcript \
          looks cut short), `unpack` an archive's files (a ZIP or a TAR, a message's or yours) into your home, `edit` and `delete` a message of yours (a slip, a status that changed, one posted in the wrong \
          place), and `requests` your requests and what became of them (approved, denied or still \
@@ -501,7 +525,7 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          The workspace and each channel keep a log, which Polybius writes as things happen: one Markdown file a day \
          (UTC), each entry under its moment, never in git (the workspace's in its own folder, a channel's in its data \
          folder's `logs/`). In it: agents' work beginning and ending (for whom, how it went), what Polybius said, \
-         commits coming in, cards decided, updates and restarts, rollovers, wake-ups, transcriptions, people joining, \
+         commits coming in, cards decided, updates and restarts, compactions, wake-ups, transcriptions, people joining, \
          settings changed and every error (the workspace's error log); and what agents and people wrote there, a \
          project's history included. Read a log only with `logs`, by time (a place, from when, until when, a kind), \
          never as files by line; write a channel's with `log` when something that matters there is decided or done \
@@ -549,7 +573,7 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     };
     // (The hook before each subagent asks here too: see `subagents`.)
     if let Some(request) = request.as_ref().filter(|r| r["gate"] == "subagent") {
-        let answer = crate::subagents::decide(state, caller.agent.id, caller.place, request).await;
+        let answer = crate::subagents::decide(state, caller.agent.id, request).await;
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
@@ -593,7 +617,7 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
                             description: task["description"].as_str().unwrap_or_default().chars().take(200).collect(),
                         })
                         .collect();
-                    crate::resident::relayed(seat, tasks);
+                    crate::resident::relayed(seat.agent, tasks);
                     true
                 }
             }
@@ -610,7 +634,11 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     }
     let tool = request.as_ref().and_then(|r| r["tool"].as_str()).unwrap_or_default().to_owned();
     let answer = match request {
-        Some(request) => call(state, caller, calls, &tool, &request["arguments"]).await,
+        // (Each call is for a request of the agent's: the one it names, else the one open, else what it works on.)
+        Some(request) => match for_request(state, caller, calls, &tool, &request["arguments"]).await {
+            Ok(caller) => call(state, &caller, calls, &tool, &request["arguments"]).await,
+            Err(problem) => Err(problem),
+        },
         None => Err("The call was too large or could not be read.".to_owned()),
     };
     let answer = match answer {
@@ -623,6 +651,73 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         }
     };
     let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+}
+
+/// The tools that act in someone's name or change what lasts: with several people's requests open and none named
+/// (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
+const FOR_SOMEONE: [&str; 13] = [
+    "update", "terminal", "server_list", "server_read", "server_run", "log", "archive", "release", "remember", "task", "job",
+    "watch", "location",
+];
+
+/// The request a call of the agent's session is for, as its caller (whose rights, in which place): the one its `for`
+/// names (a request of the agent's open, or answered in the last day: then never to write in someone's name); without
+/// it, the one request open if there is only one; otherwise what the session works on now (its focus, as `Following`
+/// has it), but for a tool that acts for someone (`FOR_SOMEONE`), refused while several people's requests are open.
+async fn for_request(
+    state: &AppState,
+    caller: &Caller,
+    calls: &Calls,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Caller, String> {
+    if caller.place.is_none() || calls.importing() {
+        return Ok(caller.clone());
+    }
+    let agent = caller.agent.id;
+    let open = crate::pending::of_agent(&state.db, agent).await;
+    let in_name = matches!(tool, "post" | "send") && arguments["in_their_name"] == true;
+    let request = match arguments.get("for").and_then(Value::as_i64) {
+        Some(id) => match open.iter().find(|p| p.message == id) {
+            Some(found) => Some(found.clone()),
+            None => {
+                let lately = crate::pending::answered_lately(agent).into_iter().map(|(p, _)| p).find(|p| p.message == id);
+                let Some(lately) = lately else {
+                    return Err(format!(
+                        "Message {id} is no request of yours, open or answered in the last day: `for` names the message \
+                         of a request you were asked (each notice names it)."
+                    ));
+                };
+                if in_name {
+                    return Err(format!(
+                        "Your request of message {id} is answered: in someone's name, write only for a request still open."
+                    ));
+                }
+                Some(lately)
+            }
+        },
+        None if open.len() == 1 => open.first().cloned(),
+        None => {
+            let mut whose: Vec<(Place, Id)> = open.iter().map(|p| (p.place, p.asker)).collect();
+            whose.sort_unstable();
+            whose.dedup();
+            if whose.len() > 1 && (FOR_SOMEONE.contains(&tool) || in_name) {
+                let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+                let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+                let listed: Vec<String> =
+                    open.iter().map(|p| format!("message {} (asked by {} in channel {})", p.message, named(p.asker), p.place.0)).collect();
+                return Err(format!(
+                    "Several people's requests are open: say which one this call is for with `for`, the message of its \
+                     request ({}).",
+                    listed.join(", ")
+                ));
+            }
+            None
+        }
+    };
+    let Some(request) = request else { return Ok(caller.clone()) };
+    let asker = crate::auth::user_by_id(&state.db, request.asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
+    Ok(Caller { asker, place: Some(request.place), ..caller.clone() })
 }
 
 /// Does what a tool is called for, for `caller`: what it answers, or why it cannot.
@@ -653,10 +748,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "presence" => lookups::presence(state, caller, arguments).await,
         "profile" => lookups::profile(state, arguments).await,
         "may" => lookups::may(state, caller, arguments).await,
-        "sessions" => sessions::sessions(state, caller).await,
-        "tell" => sessions::tell(state, caller, arguments).await,
         "session" => lookups::session(state, caller).await,
-        "rollover" => crate::rollover::tool(state, caller, arguments).await,
         "unmerged" => lookups::unmerged(state, caller).await,
         "commits" => lookups::commits(state, arguments).await,
         "notices" => lookups::notices(state, caller, arguments).await,
@@ -884,8 +976,9 @@ async fn may_write_for(state: &AppState, caller: &Caller, place: &Target) -> Res
     }
 }
 
-/// Where the agent writes to `place`: the conversation (its direct one with a party, opened the first time; a channel,
-/// which it joins if it is not in it), how it is named, and the thread `thread` names in it.
+/// Where the agent writes to `place`: the conversation (its direct one with a party, opened the first time; a channel it
+/// is in: its access to a channel is its own membership, which the heads and the channel's leads give), how it is
+/// named, and the thread `thread` names in it.
 async fn enter(
     state: &AppState,
     agent: &User,
@@ -899,8 +992,13 @@ async fn enter(
             (direct, format!("@{}", party.username))
         }
         Target::Channel(channel) => {
-            let said = format!("#{}", channel.name);
-            (crate::chat::add_member(state, channel, agent.id).await.map_err(failed)?, said)
+            if !channel.members.contains(&agent.id) {
+                return Err(format!(
+                    "You are not in #{}: you write only in the channels you are in (its leads or a head add you).",
+                    channel.name
+                ));
+            }
+            (channel.clone(), format!("#{}", channel.name))
         }
     };
     let thread_root = thread_in(state, &channel, thread).await?;
@@ -1019,7 +1117,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
                     once they have ended."
             .into());
     }
-    if caller.seat().is_some_and(crate::resident::in_background) {
+    if caller.seat().is_some_and(|seat| crate::resident::in_background(seat.agent)) {
         return Err(format!(
             "Not now: your subagents or background commands are still running here, and the restart would wait for them. \
              Wait until they finish, or say so to {}.",
@@ -1035,7 +1133,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         return Ok(json!({
             "updating": "once this turn ends",
             "next": "Once this turn ends, your commits of it come in and the update starts from them; then Polybius \
-                     restarts into it. Say that it is coming, keep your handoff current, and end your turn now. If it \
+                     restarts into it. Say that it is coming, keep your memory current, and end your turn now. If it \
                      cannot start, your next input here says why; once Polybius is back, it wakes you to carry on.",
         }));
     }
@@ -1049,7 +1147,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
     Ok(json!({
         "updating_to": commit.chars().take(7).collect::<String>(),
         "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
-                 handoff current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
+                 memory current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
                  that it is live and carry on your work.",
     }))
 }
@@ -1495,15 +1593,15 @@ fn edited_since(shown: &Value, id: Id, count: i64) -> Value {
     short
 }
 
-/// The files of the messages the agent reads, given to it in the inbox of its place (see `inbox`): none outside a
-/// piece of work, or when they could not be given (it is told only their names then).
+/// The files of the messages the agent reads, given to it in its inbox (see `inbox`): none outside a piece of work, or
+/// when they could not be given (it is told only their names then).
 async fn given(state: &AppState, caller: &Caller, messages: &[Message]) -> Option<crate::inbox::Inbox> {
-    let place = caller.place?;
+    caller.place?;
     if messages.iter().all(|m| m.attachments.iter().all(|a| a.kind == AttachmentKind::Voice)) {
         return None;
     }
     let shown = crate::work::view::home(&state.layout, &caller.agent.username).join("inbox");
-    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, place, &shown);
+    let mut inbox = crate::inbox::Inbox::of_agent(&state.layout, &shown);
     inbox.replan(messages);
     match inbox.fill(state).await {
         Ok(()) => Some(inbox),
@@ -1633,6 +1731,10 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
+        // (Every workspace tool may name the request it is for: see `for_request`.)
+        for tool in tools.iter_mut() {
+            tool["inputSchema"]["properties"]["for"] = json!({ "type": "integer", "description": FOR });
+        }
         // Polybius's own tools for files, commands and the web first, run in the container (see `harness::native::tools`).
         let own = crate::harness::native::tools::listing();
         tools.splice(0..0, own);
@@ -1643,32 +1745,21 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
         }
         if offered == Offered::WithMemory {
             tools.extend(crate::memory::tools::listing());
-        } else if let Some(rollover) = tools.iter_mut().find(|t| t["name"] == "rollover") {
-            // Its memory is its own file: no memory tools to save with, and its handoff goes in `rollover` itself.
-            rollover["description"] = json!(ROLLOVER_OWN_FILE);
-            rollover["inputSchema"]["properties"]["handoff"]["description"] = json!(HANDOFF_OWN_FILE);
         }
     }
     listed
 }
+
+/// What a workspace tool's `for` is.
+const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
+    place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
+    that acts for someone needs it.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
 pub fn every_tool() -> Value {
     listing(true, Offered::WithMemory)
 }
-
-/// `rollover`, for an agent whose memory is its own file.
-const ROLLOVER_OWN_FILE: &str = "Ends this session once your turn ends, and starts a fresh one here: on the next \
-    input, or at once when work is in progress (`go_on`). The fresh session reads your memory file, gets the handoff \
-    you give here, and reads the last messages if it needs them. Your harness compacts your context as it fills, and \
-    Polybius rolls over by itself only when a request does not fit even compacted. Save what matters in your memory \
-    file first, and give your handoff here. Subagents of this session still running have ten \
-    minutes after the turn ends to finish, then stop.";
-
-/// `rollover`'s handoff, for an agent whose memory is its own file.
-const HANDOFF_OWN_FILE: &str = "Your handoff for the fresh session, plainly: where the work stands, what is next, \
-    what to read first (Polybius keeps it for this place). Not given: the latest one given here before, if any.";
 
 /// The workspace tools, as the MCP server lists them.
 fn workspace_listing() -> Value {
@@ -1870,7 +1961,7 @@ fn workspace_listing() -> Value {
                 moment, outside git: the workspace's in the workspace's folder, a channel's in its data folder's \
                 `logs/`. Polybius writes in them what happened: `work` (an agent's work beginning and ending, for whom, \
                 how it went), `notice` (what Polybius said in a conversation), `commits` (commits coming in), `card` \
-                (cards decided), `server` (updates, starts), `session` (rollovers), `wake-up`, `voice` (transcriptions), \
+                (cards decided), `server` (updates, starts), `session` (compactions), `wake-up`, `voice` (transcriptions), \
                 `people` (joining, channels made), `settings`, `task` (tasks added, moved, done, dropped) and `error` \
                 (what went wrong: the workspace's error log); and `note`, what agents and people wrote (`log`), the project's history included. Gives the entries \
                 from `from` to `to`, oldest first, each with its moment, kind, who and where (the newest `last` if \
@@ -2031,63 +2122,14 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "session",
-            "description": "Where your session stands: whether it stays between messages or is a piece of work run \
-                once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
-                twenty minutes before to round things up), your subagents running (here, in all, and the most you may \
-                run), your background tasks, how full your context is (its tokens, its window, where you are noticed \
-                and where Polybius rolls over by itself, and whether a rollover is due), when you next wake up on your \
-                own (your scheduled wake-ups), and an update or restart under way.",
+            "description": "Where your one session stands: the requests open in it, whatever place (each with its \
+                message, to name as `for`, its place, who asked and since when) and the one your tools act for now; \
+                whether it stays between messages or is a piece of work run once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
+                twenty minutes before to round things up), your subagents running (in all, and the most you may \
+                run), your background tasks, how full your context is (its tokens, its window, where your harness \
+                compacts it, and how often it did), when you next wake up on your own (your scheduled wake-ups), and \
+                an update or restart under way.",
             "inputSchema": { "type": "object", "properties": {} },
-        },
-        {
-            "name": "sessions",
-            "description": "Your sessions under way, this one first: each place where a session of yours lives between \
-                messages, or a piece of work of yours runs once; for each, whom it last worked for, whether it is at \
-                work (and its step) or idle, its subagents (what each was started for, and whether it runs in the \
-                background) and its commands running in the background (what each is for, since when). Reach one with \
-                `tell`, and through it the subagents it holds.",
-            "inputSchema": { "type": "object", "properties": {} },
-        },
-        {
-            "name": "tell",
-            "description": "Sends a message into another session of yours (the one in a place: a conversation, or a \
-                thread in it): into its turn under way, or waking it if it is idle; where none lives, a session starts \
-                there for it. For your sessions to work together: to ask one to save its subagents' state before an \
-                update, to pass something on to the subagents it holds, to hand work over. It reads it as Polybius's \
-                notice, saying which session sent it, and answers with `tell` if it needs to. You are told when the \
-                turn that takes your message ends (and whether that session is idle then), or if it closes before. \
-                With `wake` false, it goes quietly: into its turn under way, else with its next input, starting no \
-                turn (for what needs no answer now).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "to": { "type": "string", "description": format!("Where the session is: {place}.") },
-                    "thread": thread,
-                    "text": { "type": "string", "description": "The message, plainly." },
-                    "wake": { "type": "boolean", "description": "false: start no turn for it (it waits for that \
-                        session's next input, or goes into its turn under way). true if not given." },
-                },
-                "required": ["to", "text"],
-            },
-        },
-        {
-            "name": "rollover",
-            "description": "Ends this session once your turn ends, and starts a fresh one here: on the next input, or \
-                at once when work is in progress (`go_on`). The fresh session gets your memory's core, your latest \
-                handoff for this place, and reads the last messages if it needs them. Your harness compacts your \
-                context as it fills, and Polybius rolls over by itself only when a request does not fit even \
-                compacted. Save what matters with your memory tools first. Subagents of this session still \
-                running have ten minutes after the turn ends to finish, then stop.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "handoff": { "type": "string", "description": "Your handoff for the fresh session, plainly: where \
-                        the work stands, what is next, what to read first (kept as an episode for this place, as \
-                        `remember` with the key `handoff` does). Not given: the latest you wrote." },
-                    "go_on": { "type": "boolean", "description": "true: work is in progress, named in the handoff: the \
-                        fresh session starts at once and carries it on. Not given: it starts with the next input here." },
-                },
-            },
         },
         {
             "name": "unmerged",
@@ -2288,7 +2330,7 @@ fn workspace_listing() -> Value {
                 title, text (cut short past 600 characters: `task` for one whole), who asked and when, the message it \
                 came from, its state (open, under way, waiting and on what) and the agent on it; with `closed`, the \
                 latest done or dropped instead, with how each ended. Each list says whether that person may set its \
-                order (`may_rank`). Look at it before you start work, and after a rollover: the first open task is next.",
+                order (`may_rank`). Look at it before you start work, and after a compaction: the first open task is next.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2321,10 +2363,10 @@ fn workspace_listing() -> Value {
         {
             "name": "job",
             "description": "Starts a long command as a job: it runs in your container as this session does (the same \
-                folders and rights), at the lowest priority, apart from this session, so it lives on when the session \
-                ends, rolls over or is cut, and through Polybius's restarts. Its output goes to a log in your files \
-                (`~/tmp/jobs/<number>.log`). When it ends, Polybius tells the session here its exit code and the log's \
-                last lines, waking it if idle, or starting one here: no need to poll it or keep a background command \
+                folders and rights), at the lowest priority, apart from this session, so it lives on when the session's \
+                process ends or is cut, and through Polybius's restarts. Its output goes to a log in your files \
+                (`~/tmp/jobs/<number>.log`). When it ends, Polybius tells your session its exit code and the log's \
+                last lines, in the place you started it from, waking it if idle: no need to poll it or keep a background command \
                 alive. It runs 24 hours at most unless you say (`hours`, 7 days at most). Use it for what outlasts a \
                 turn (a training chain, a long build or test run); follow the project's rules for the graphics card.",
             "inputSchema": {
@@ -2354,8 +2396,8 @@ fn workspace_listing() -> Value {
         {
             "name": "watch",
             "description": "Waits for a path your container shows (a file or a folder: in your copies, the data \
-                folders, your home) to appear, change, disappear, or contain a text, and tells the session here once \
-                it does, waking it if idle or starting one: instead of polling it with a background command. Polybius \
+                folders, your home) to appear, change, disappear, or contain a text, and tells your session once it \
+                does, in the place you set it from, waking it if idle: instead of polling it with a background command. Polybius \
                 looks every few seconds; a watch fires once, and ends unfired after 24 hours unless you say (`hours`, \
                 7 days at most), and you are told then too. What already holds is said at once, and nothing is set.",
             "inputSchema": {
@@ -2451,7 +2493,7 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
 /// - **Commands left running:** as one ends, the server is told at once (`{"gate":"ended"}`), which tells the session
 ///   (in its turn under way, or in a turn of its own, as Claude Code's own background commands are told), even if the
 ///   agent calls nothing more; and the list of those running goes to the server as it changes (`{"gate":"background"}`),
-///   so the session counts as at work in the background, and a rollover or a retirement waits for them. Only when the
+///   so the session counts as at work in the background, and a retirement waits for them. Only when the
 ///   server cannot tell the session (a piece of work run once) is the end told with the next call's answer.
 struct OwnTools {
     runtime: tokio::runtime::Runtime,
@@ -2623,6 +2665,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn each_call_of_the_session_is_for_a_request_of_the_agents() {
+        let (state, data, users) = workspace("for-requests").await;
+        let calls = Calls::default();
+        let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
+        // Its session works for Cy now (its focus), in #team.
+        let working = Caller { place: Some((3, None)), ..caller(&users, 2) };
+        let call = |tool: &'static str, arguments: Value| {
+            let (state, working, calls) = (&state, working.clone(), &calls);
+            async move { for_request(state, &working, calls, tool, &arguments).await }
+        };
+        // No request open: as it is.
+        assert_eq!(call("task", json!({})).await.unwrap().asker.id, users[2].id);
+        // One open: that one's person and place.
+        crate::pending::accept(&state.db, 101, (3, Some(5)), ada.id, agent.id).await;
+        let got = call("post", json!({})).await.unwrap();
+        assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))));
+        // Two people's open: what acts for someone needs `for`; anything else goes on with its focus.
+        crate::pending::accept(&state.db, 102, (3, None), bo.id, agent.id).await;
+        assert!(call("task", json!({})).await.err().unwrap_or_default().contains("say which one this call is for"));
+        assert!(call("post", json!({ "in_their_name": true })).await.is_err());
+        assert_eq!(call("read", json!({})).await.unwrap().asker.id, users[2].id);
+        let got = call("task", json!({ "for": 102 })).await.unwrap();
+        assert_eq!((got.asker.id, got.place), (bo.id, Some((3, None))));
+        // A message that is no request of its: refused.
+        assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
+        // Answered, a request may still be named, but never to write in someone's name.
+        crate::pending::answered(&state.db, agent.id, &[101]).await;
+        assert_eq!(call("task", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
+        assert!(call("post", json!({ "for": 101, "in_their_name": true })).await.err().unwrap_or_default().contains("is answered"));
+        // Every workspace tool may name it.
+        let listed = listing(false, Offered::WithMemory);
+        assert!(listed["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "post").all(|t| t["inputSchema"]["properties"]["for"].is_object()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn channels_are_found_by_slug_display_name_or_id() {
         let (state, data, _) = workspace("find-channel").await;
         state
@@ -2761,9 +2840,6 @@ pub(crate) mod tests {
                 "profile",
                 "may",
                 "session",
-                "sessions",
-                "tell",
-                "rollover",
                 "unmerged",
                 "commits",
                 "notices",
@@ -2803,21 +2879,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[64..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[61..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[67..], ["remember", "recall", "forget", "memory_core"]);
-        // `rollover` speaks of the memory tools only to an agent that has them.
-        let rollover = |listed: Value| -> String {
-            let tools = listed["tools"].as_array().unwrap().clone();
-            let found = tools.into_iter().find(|t| t["name"] == "rollover").unwrap();
-            format!("{} {}", found["description"], found["inputSchema"]["properties"]["handoff"]["description"])
-        };
-        let (theirs, own) = (rollover(listing(false, Offered::WithMemory)), rollover(listing(false, Offered::Workspace)));
-        assert!(theirs.contains("memory tools") && theirs.contains("`remember`"), "{theirs}");
-        assert!(!own.contains("memory tools") && !own.contains("`remember`") && own.contains("memory file"), "{own}");
+        assert_eq!(named(listing(true, Offered::WithMemory))[64..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -2891,17 +2958,21 @@ pub(crate) mod tests {
         assert_eq!(may, [true, false, false, true]);
         // Not while its own background tasks run (the restart would wait for them): it is told to wait, or to say so.
         let place = crate::jobs::Seat::new((9301, None), ada.agent.id);
+        let _turn = crate::resident::tests::agent_turn(ada.agent.id).await;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        crate::resident::spawn_with(place, users[0].id, fake_claude("update"), sender, QUICK).unwrap();
-        crate::resident::send(place, "hold it").await.unwrap();
+        let focus = crate::jobs::Context::new(place.place, users[0].id, None);
+        crate::resident::spawn_with(place.agent, focus, fake_claude("update"), sender, QUICK).unwrap();
+        crate::resident::send(place.agent, "hold it").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Background { running: true }) {}
         let busy = Caller { place: Some(place.place), ..ada.clone() };
         let refused = update(&busy).await;
         assert!(refused.starts_with("Not now: your subagents") && refused.ends_with("say so to Ada."), "{refused}");
-        // Elsewhere, or once they are done, it goes on as before.
+        // (Its one session's tasks, wherever it is asked.)
         let elsewhere = Caller { place: Some((9302, None)), ..ada.clone() };
+        assert!(update(&elsewhere).await.starts_with("Not now: your subagents"));
+        // Once they are done, it goes on as before.
+        crate::resident::close(place.agent).await;
         assert!(update(&elsewhere).await.starts_with(stops_at_the_source));
-        crate::resident::close(place).await;
         let _ = std::fs::remove_dir_all(folder("update"));
         // Asked for once its turn ends, it waits for it: nothing starts now, and the turn's end starts it (here, it
         // stops at the source, which the session hears with its next input). A turn that failed drops it.
@@ -2920,8 +2991,9 @@ pub(crate) mod tests {
         // Taken back from the agent: no more, for anyone.
         crate::updates::grant(&state, users[3].id, false, None).await.unwrap();
         assert!(update(&ada).await.starts_with("You may not update Polybius"));
-        assert!(told(&users[0], None).contains("`update` updates Polybius"));
-        assert!(told(&users[0], None).contains("`version` says which version runs"));
+        assert!(told(&users[0], None, false).contains("`update` updates Polybius"));
+        assert!(told(&users[0], None, false).contains("`version` says which version runs"));
+        assert!(told(&users[0], Some("`to` @ada"), true).contains("Answer each request that way, in the place it was asked"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3044,10 +3116,11 @@ pub(crate) mod tests {
         call(&state, &bo, &calls, "post", &json!({ "to": "#team", "text": "Me too.", "thread": 2 })).await.unwrap();
         let thread = crate::chat::messages_in(&state.db, 3, Some(1), None).await.unwrap();
         assert_eq!(thread.last().unwrap().body, "Me too.");
-        // The agent writes where it chooses: it joins a channel it is not in, whoever asked (it is autonomous).
-        call(&state, &bo, &calls, "post", &post("#design", "Done.")).await.unwrap();
+        // Never in a channel it is not in, whoever asked: its access to a channel is its own membership.
+        let refused = call(&state, &bo, &calls, "post", &post("#design", "Done.")).await.unwrap_err();
+        assert!(refused.contains("You are not in #design"), "{refused}");
         let design = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
-        assert!(design.members.contains(&users[3].id));
+        assert!(!design.members.contains(&users[3].id));
         // Never empty, nor to itself, nor anywhere unknown.
         assert!(call(&state, &bo, &calls, "post", &post("@cy", "  ")).await.is_err());
         let bare = call(&state, &bo, &calls, "post", &post("@cy", "Live since 00:04.")).await.unwrap_err();
@@ -3259,7 +3332,7 @@ pub(crate) mod tests {
             async move { call(&state, &caller, &Calls::default(), "read", &arguments).await }
         };
         let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
-        let inbox = state.layout.session_inbox(place).join(looked.id.to_string()).join("plan.png");
+        let inbox = state.layout.agent_inbox().join(looked.id.to_string()).join("plan.png");
         // (Told where its container shows it.)
         let shown = crate::work::view::home(&state.layout, &users[3].username).join(format!("inbox/{}/plan.png", looked.id));
         assert_eq!((got["new"].as_bool(), got["older"].as_bool()), (Some(true), Some(false)));

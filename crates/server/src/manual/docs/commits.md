@@ -14,7 +14,7 @@ A commit may credit someone else with the work, the person whose idea or request
 
 ## Held commits
 
-Anything else (a commit attributed to someone who did not ask, made for someone who may not change that channel, or naming no party of the workspace) does not land: the commits go onto a branch of their own, are not told as pushed, and Polybius puts them to the heads on a card where the work was asked (and in each head's own conversation with the agent, if no head is in that one), naming each commit (short hash, subject, author) and who asked. Only a head decides, whatever the mode, and the card waits until one does: approved, the commits come in as they would have; denied, they stay on their branch, which the agent is told to leave.
+Anything else (a commit attributed to someone who did not ask, made for someone who may not change that channel, or naming no party of the workspace) does not land: the commits go onto a branch of their own, are not told as pushed, and Polybius puts them to the heads on a card where the work was asked (and in each head's own conversation with the agent, if no head is in that one), naming each commit (short hash, subject, author) and who asked. Only a head decides, and the card waits until one does: approved, the commits come in as they would have; denied, they stay on their branch, which the agent is told to leave.
 
 ## Signing
 

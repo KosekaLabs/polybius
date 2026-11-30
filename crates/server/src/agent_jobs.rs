@@ -3,10 +3,10 @@
 //!
 //! - A job (`job`) is a long command the agent starts from a session: it runs in the same container as that session's
 //!   work (its view, its rights, the graphics cards if it has them; see `work::job_jail`), at the lowest priority, held by a
-//!   keeper of its own apart from the server (see `keeper`), so it lives on when the session ends, rolls over or is cut,
+//!   keeper of its own apart from the server (see `keeper`), so it lives on when the session's process ends or is cut,
 //!   and through the server's restarts. Its output goes to a log in the agent's own files (`~/tmp/jobs/<id>.log`). When
-//!   it ends, the session in the place it was started from is told (its exit code and the log's last lines), woken if
-//!   it is idle, or started there if none lives there. It runs 24 hours at most unless the agent says otherwise (7 days
+//!   it ends, the agent's session is told (its exit code and the log's last lines), as in the place it was started
+//!   from, woken if it is idle. It runs 24 hours at most unless the agent says otherwise (7 days
 //!   at most), and the agent stops it (`jobs`), or the admin does, with all of the agent's work.
 //! - A watch (`watch`) waits for a path its container shows to appear, change, disappear or contain a text; when it
 //!   does, the session in the place it was set from is told, as for a job. It is looked at every few seconds by the
@@ -506,8 +506,8 @@ pub(crate) async fn job(
         "job": id,
         "log": spec.log,
         "stops_at": crate::agent_tools::time(ends_at, false),
-        "note": "It runs apart from this session, and lives on if the session ends. When it ends, Polybius tells the \
-            session here (its exit code and its log's last lines), waking it, or starting one. `jobs` lists your jobs, \
+        "note": "It runs apart from this session, and lives on if the session's process ends. When it ends, Polybius \
+            tells your session (its exit code and its log's last lines), in the place you started it from, waking it. `jobs` lists your jobs, \
             and stops one.",
     }))
 }
@@ -644,7 +644,7 @@ async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'stati
     let (Some(agent), Some(asker)) = (user(standing.agent).await, user(standing.asker).await) else { return };
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
     if wake && let Some(channel) = channel {
-        let told = crate::agent_tools::wake(state, &agent, &asker, &channel, standing.place.1, text.clone(), kind, None);
+        let told = crate::agent_tools::wake(state, &agent, &asker, &channel, standing.place.1, text.clone(), kind);
         match told.await {
             Ok(_) => return,
             Err(problem) => tracing::info!("{} could not be woken for its {kind}: {problem}", agent.username),
@@ -711,35 +711,9 @@ pub(crate) async fn watch(
         "path": path,
         "until": until.name(),
         "ends_at": crate::agent_tools::time(ends_at, false),
-        "note": "Polybius looks every few seconds, and tells the session here once it happens (waking it, or starting \
-            one); it fires once. `watches` lists your watches, and stops one.",
+        "note": "Polybius looks every few seconds, and tells your session once it happens, in the place you set it from \
+            (waking it); it fires once. `watches` lists your watches, and stops one.",
     }))
-}
-
-/// A watch Polybius sets for the agent, in `place`, for `asker`: for a path on the server (`host`, in the folder bound
-/// `root`, which its container shows as `shown`) to appear, telling `note` then; for `hours` at most. Answers its
-/// number. (Its watches' limit does not hold for these.)
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn watch_for(
-    state: &AppState,
-    agent: Id,
-    place: Place,
-    asker: Id,
-    shown: PathBuf,
-    host: PathBuf,
-    root: PathBuf,
-    note: String,
-    hours: f64,
-) -> Result<i64, String> {
-    let spec = WatchSpec { path: shown, host, root, until: Until::Appears, text: None, note: Some(note), baseline: None };
-    let ends_at = crate::db::now() + hours_ms(hours.clamp(0.0, HOURS_MAX));
-    let spec = Spec::Watch(spec);
-    let id = insert(state, agent, place, asker, &spec, ends_at).await?;
-    let standing =
-        Standing { id, agent, place, asker, spec, started_at: crate::db::now(), ends_at, ended_at: None, outcome: None };
-    live().insert((agent, id), Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
-    poll_watches();
-    Ok(id)
 }
 
 /// What happened to a watch's path, if what it waits for did (`seen`: the path as last looked at, for a text, so a

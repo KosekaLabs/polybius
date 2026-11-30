@@ -4,6 +4,6 @@ With no arguments, it answers the contents: `pages`, each with `topic` (its name
 
 A topic or a section that does not exist is refused, listing those that do.
 
-The documentation says how Polybius works for the people who use it. How you work in it as an agent (places, sessions, commits, memory) is in your own instructions, and your workspace's rules in its `AGENTS.md`.
+The documentation says how Polybius works for the people who use it. How you work in it as an agent (places, your session, commits, memory) is in your own instructions, and your workspace's rules in its `AGENTS.md`.
 
 Example: someone asks how to roll back an update: `docs` with `words` "rollback" → the paragraph in `updates`; then `docs` with `topic` "updates" and `section` "Rolling back" for the whole of it.

@@ -27,7 +27,7 @@ use polybius_protocol::{Channel, Id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::jobs::{Place, Seat};
+use crate::jobs::Place;
 
 /// The data folder, unless `POLYBIUS_DATA` says otherwise (and Polybius is not installed: see `program::default_data`).
 pub const DEFAULT_DATA: &str = "data";
@@ -563,7 +563,8 @@ impl Layout {
     // The agent's copies of the channels' repositories.
 
     /// Where the agent's copy of `channel` is, in the channel's folder: its shared one (`session` none), `copies/<agent>`,
-    /// or a resident session's own, for that session's place, `copies/<agent>@<channel>-<thread>`.
+    /// or its session's own, named after the place that session's process began in, `copies/<agent>@<channel>-<thread>`
+    /// (removed as that process closes, its lanes kept for the next: see `lanes`).
     pub fn copy_of(&self, channel: &Channel, session: Option<Place>) -> PathBuf {
         match session {
             None => self.channel_copies(channel).join(self.agent_name()),
@@ -592,8 +593,8 @@ impl Layout {
         self.channels().join(channel_folder(channel.id)).join("copies")
     }
 
-    /// A resident session's own copies on disk, for its place, each to be removed whole once the session closes: each
-    /// channel's `copies/<agent>@<channel>-<thread>` that is there (a real folder).
+    /// A session's own copies on disk, for the place its process began in, each to be removed whole once that process
+    /// closes: each channel's `copies/<agent>@<channel>-<thread>` that is there (a real folder).
     pub fn session_own_copies(&self, place: Place) -> Vec<PathBuf> {
         let real = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
         let own = format!("{}@{}", self.agent_name(), place_name(place));
@@ -671,9 +672,14 @@ impl Layout {
         self.agent().join("sessions")
     }
 
-    /// A place's own Claude Code sessions.
+    /// A place's own Claude Code sessions (for a piece of work run once there).
     pub fn session(&self, place: Place) -> PathBuf {
         self.sessions().join(place_name(place))
+    }
+
+    /// The agent's one session's own Claude Code folders (its conversation, among them), whichever place it is asked in.
+    pub fn agent_session(&self) -> PathBuf {
+        self.agent().join("session")
     }
 
     /// The places' own inboxes, outside the agent's home.
@@ -681,9 +687,9 @@ impl Layout {
         self.agent().join("inbox")
     }
 
-    /// A place's own inbox, given read only to the work there.
-    pub fn session_inbox(&self, place: Place) -> PathBuf {
-        self.session_inboxes().join(place_name(place))
+    /// The agent's inbox, given read only to its session: the files of what it reads, whichever place they are in.
+    pub fn agent_inbox(&self) -> PathBuf {
+        self.session_inboxes().join("session")
     }
 
     /// The server's settings for Claude Code, outside the agent's reach (read only in its containers).
@@ -701,12 +707,12 @@ impl Layout {
         self.home.join("run").join("build.lock")
     }
 
-    /// A resident session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace tools',
-    /// its approvals' and its keeper's, at fixed names, so the server back from a restart opens them again where the
-    /// session reaches them. Named after its seat, `session-<agent>-<channel>-<thread, or 0>` (each agent's session in a
-    /// place apart; see `keeper::seat_named`).
-    pub fn session_sockets(&self, seat: Seat) -> PathBuf {
-        self.request_sockets().join(format!("session-{}-{}", seat.agent, place_name(seat.place)))
+    /// The agent's session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace
+    /// tools', its approvals' and its keeper's, at fixed names, so the server back from a restart opens them again where
+    /// the session reaches them. Named after its agent, `session-<agent>` (see `keeper::agent_named`; a place's session
+    /// before an agent had one was `session-<agent>-<channel>-<thread, or 0>`).
+    pub fn session_sockets(&self, agent: Id) -> PathBuf {
+        self.request_sockets().join(format!("session-{agent}"))
     }
 
     /// The server's private folder of the sockets each piece of work asks it through (approvals, workspace tools).
@@ -895,11 +901,13 @@ pub(crate) mod tests {
             (layout.sessions(), w("agents/claude/sessions")),
             (layout.session((1, None)), w("agents/claude/sessions/1-0")),
             (layout.session_inboxes(), w("agents/claude/inbox")),
-            (layout.session_inbox((4, Some(9))), w("agents/claude/inbox/4-9")),
             (layout.claude_settings(), w("agents/claude/claude-settings.json")),
             (layout.build_slot(), h("build-slot")),
             (layout.build_lock(), h("run/build.lock")),
             (layout.request_sockets(), h("run/agent")),
+            (layout.session_sockets(5), h("run/agent/session-5")),
+            (layout.agent_session(), w("agents/claude/session")),
+            (layout.agent_inbox(), w("agents/claude/inbox/session")),
             (layout.job_sockets(), h("run/jobs")),
         ] {
             assert_eq!(path, expected);
@@ -972,7 +980,7 @@ pub(crate) mod tests {
             (aria.cache_of(&design), w(&c(7, "/copies/aria@cache"))),
             (aria.sessions(), w("agents/aria/sessions")),
             (aria.session((1, None)), w("agents/aria/sessions/1-0")),
-            (aria.session_inbox((4, Some(9))), w("agents/aria/inbox/4-9")),
+            (aria.agent_inbox(), w("agents/aria/inbox/session")),
             (aria.claude_settings(), w("agents/aria/claude-settings.json")),
             // (What is the workspace's is the same for every agent: the build slot is shared.)
             (aria.database(), first.database()),
@@ -1030,7 +1038,7 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(layout.copy_build_folders(), found, "the same, whichever agent asks");
-        // A resident session's own copies are found by its place, for its agent alone.
+        // A session's own copies are found by the place its process began in, for its agent alone.
         assert_eq!(aria.session_own_copies((4, None)), vec![aria.copy_of(&design, Some((4, None)))]);
         assert!(layout.session_own_copies((4, None)).is_empty());
         std::fs::remove_dir_all(&data).unwrap();

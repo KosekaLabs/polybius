@@ -1,4 +1,4 @@
-Use it before you answer from memory, and whenever your core leaves something out: what was decided about a project, what someone prefers, how something is done here, what you did last time, a handoff.
+Use it before you answer from memory, and whenever your core leaves something out: what was decided about a project, what someone prefers, how something is done here, what you did last time.
 
 `query` is words to look for, ranked best first (BM25); without it, the latest. `kind` keeps one kind (`fact`, `episode`, `skill`), `about` what is about one party (`@username`), `since` what was written from a time on (UTC, `2026-11-16` or `2026-11-16 14:00`). `limit` is how many: 10 by default, 50 at most.
 

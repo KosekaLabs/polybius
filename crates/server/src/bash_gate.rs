@@ -36,7 +36,6 @@ use crate::{
     auth::CurrentUser,
     error::{ApiError, ApiResult},
     harness::BackgroundTask,
-    jobs::Seat,
 };
 
 /// The longest a foreground command runs, unless a head set another for the agent: 30 seconds.
@@ -98,13 +97,13 @@ pub async fn edit(
     Ok(Json(BashCeiling { seconds: ceiling_seconds(&state, agent.id).await }))
 }
 
-/// What the agent is told as a turn begins in `seat`: the commands of its own that still run there in the background
-/// (what each is for, and for how long), so it keeps track of them and stops what is dead; and, once, those its last
-/// session there had running when it ended, cut with it.
-pub fn still_running(seat: Seat) -> Option<String> {
+/// What the agent `agent` is told as a turn begins: the commands of its own that still run in the background (what
+/// each is for, and for how long), so it keeps track of them and stops what is dead; and, once, those its session's
+/// last process had running when it ended, cut with it.
+pub fn still_running(agent: Id) -> Option<String> {
     let now = crate::db::now();
-    let running = still_running_at(&crate::subagents::tasks_in(seat), now);
-    let cut = cut_told(&take_cut(seat), now);
+    let running = still_running_at(&crate::subagents::tasks_of(agent), now);
+    let cut = cut_told(&take_cut(agent), now);
     let told: Vec<String> = [running, cut].into_iter().flatten().collect();
     (!told.is_empty()).then(|| told.join("\n\n"))
 }
@@ -133,7 +132,7 @@ fn listed(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String> {
 fn still_running_at(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String> {
     listed(tasks, now).map(|listed| {
         format!(
-            "Still running in the background here: {listed}. You are told when each ends; stop what is dead or no \
+            "Still running in the background: {listed}. You are told when each ends; stop what is dead or no \
              longer needed."
         )
     })
@@ -142,31 +141,32 @@ fn still_running_at(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String>
 fn cut_told(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String> {
     listed(tasks, now).map(|listed| {
         format!(
-            "Your last session here ended while these commands ran in the background, and they were cut with it (for \
-             how long they had run): {listed}. Start again what is still needed: a `job` outlives a session."
+            "Your session's last process ended while these commands ran in the background, and they were cut with it \
+             (for how long they had run): {listed}. Start again what is still needed: a `job` outlives a session."
         )
     })
 }
 
-/// The commands each place's last session had running in the background when it ended, with when each began: told
-/// once, as its next turn begins there. (Kept in memory: a restart takes its sessions back whole, see `keeper`.)
-type Cut = HashMap<Seat, Vec<(BackgroundTask, i64)>>;
+/// The commands each agent's session had running in the background when its process ended, with when each began: told
+/// once, as its next turn begins. (Kept in memory: a restart takes its sessions back whole, see `keeper`.)
+type Cut = HashMap<Id, Vec<(BackgroundTask, i64)>>;
 static CUT: LazyLock<Mutex<Cut>> = LazyLock::new(Mutex::default);
 
 fn cut_kept() -> std::sync::MutexGuard<'static, Cut> {
     CUT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The session in `seat` ended with these background tasks listed: its commands among them were cut with it.
-pub fn cut(seat: Seat, tasks: Vec<(BackgroundTask, i64)>) {
+/// The agent `agent`'s session's process ended with these background tasks listed: its commands among them were cut
+/// with it.
+pub fn cut(agent: Id, tasks: Vec<(BackgroundTask, i64)>) {
     let commands: Vec<_> = tasks.into_iter().filter(|(task, _)| task.kind != "local_agent").collect();
     if !commands.is_empty() {
-        cut_kept().entry(seat).or_default().extend(commands);
+        cut_kept().entry(agent).or_default().extend(commands);
     }
 }
 
-fn take_cut(seat: Seat) -> Vec<(BackgroundTask, i64)> {
-    cut_kept().remove(&seat).unwrap_or_default()
+fn take_cut(agent: Id) -> Vec<(BackgroundTask, i64)> {
+    cut_kept().remove(&agent).unwrap_or_default()
 }
 
 /// How long a command running in the background may print nothing before the agent is told: 15 minutes.
@@ -722,26 +722,26 @@ mod tests {
         )
         .unwrap();
         assert!(
-            told.starts_with("Still running in the background here: \"Run the tests\" (12 minutes), \"a command\" (3 hours).")
+            told.starts_with("Still running in the background: \"Run the tests\" (12 minutes), \"a command\" (3 hours).")
         );
     }
 
     #[test]
-    fn commands_cut_with_a_session_are_told_once_in_its_place() {
+    fn commands_cut_with_a_session_are_told_once() {
         let task = |id: &str, kind: &str| BackgroundTask {
             id: id.to_owned(),
             kind: kind.to_owned(),
             description: format!("Do {id}"),
         };
-        let seat = Seat::new((9_911, None), 77);
-        let other = Seat::new((9_912, None), 77);
+        let seat: Id = 9_911_077;
+        let other: Id = 9_912_077;
         let now = crate::db::now();
         cut(seat, vec![(task("b1", "local_bash"), now - 5 * 60_000), (task("a1", "local_agent"), now)]);
         cut(other, vec![(task("a2", "local_agent"), now)]);
         let told = still_running(seat).unwrap();
-        assert!(told.starts_with("Your last session here ended while these commands ran in the background"), "{told}");
+        assert!(told.starts_with("Your session's last process ended while these commands ran in the background"), "{told}");
         assert!(told.contains("\"Do b1\" (5 minutes)") && !told.contains("a1"), "{told}");
-        // Once, and only where it ran; a subagent is not a command.
+        // Once, and only to its own agent; a subagent is not a command.
         assert_eq!(still_running(seat), None);
         assert_eq!(still_running(other), None);
     }

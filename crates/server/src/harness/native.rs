@@ -17,8 +17,8 @@
 //!   `agent_tools::Calls`), for that agent, its provider and its model only; the key never enters the container. So a
 //!   session kept through a restart of the server is given a new token as it goes on, and a model changed in the
 //!   agent's setup is used from its next request.
-//! - **The requests open** for the agent in the session's place, as Polybius keeps them until each is answered
-//!   (`pending`), are told to the harness as it compacts the conversation (`{"gate":"requests"}`, answered by
+//! - **The requests open** for the agent, whatever place (its one session's), as Polybius keeps them until each is
+//!   answered (`pending`), are told to the harness as it compacts the conversation (`{"gate":"requests"}`, answered by
 //!   `context::requests`), so that its summary lists every one, whatever the model kept of them.
 //! - **The agent's provider** is its own (made in its setup, see `agents`): a provider of `providers`, kept for the
 //!   agent, with its key sealed; the model chosen from what the provider lists, with what is known of it (the API it
