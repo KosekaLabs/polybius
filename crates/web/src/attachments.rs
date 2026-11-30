@@ -1653,7 +1653,8 @@ fn microphone_problem(problem: &JsValue) -> String {
         }
         "NotFoundError" | "OverconstrainedError" => "No microphone was found on this device.",
         "NotReadableError" | "AbortError" => "The microphone is busy elsewhere (a call, another app): free it and try again.",
-        "NotSupportedError" | "InvalidStateError" | "TypeError" => "This browser cannot record sound here.",
+        // (A browser with no recorder at all, `MediaRecorder` missing, says so with a ReferenceError.)
+        "NotSupportedError" | "InvalidStateError" | "TypeError" | "ReferenceError" => "This browser cannot record sound here.",
         _ => "The microphone could not start. Try again.",
     };
     tr(said).to_owned()
