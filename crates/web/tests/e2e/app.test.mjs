@@ -651,6 +651,19 @@ async function steps(page) {
 	await test(page, "the docked sidebar's glass looks as its blur would, with no blur behind it", async () => {
 		const glass = `getComputedStyle(document.querySelector(".sidebar-pane"), "::before")`
 		assert.equal(await page.eval(`${glass}.backdropFilter || ${glass}.webkitBackdropFilter || "none"`), "none", "a blur behind the docked sidebar")
+		// (Its wash is a background fixed to the window, which holds only while nothing holding it, the sidebar
+		// included, is transformed: under a transform it would scroll with the sidebar, and no longer meet the window's.)
+		const transformed = await page.eval(`(() => {
+			const moved = []
+			for (let e = document.querySelector(".sidebar-pane"); e; e = e.parentElement) {
+				const s = getComputedStyle(e)
+				const set = (v) => !!v && v !== "none"
+				if (set(s.transform) || set(s.translate) || set(s.scale) || set(s.rotate) || set(s.perspective) || /transform|translate|scale|rotate|perspective/.test(s.willChange))
+					moved.push(e.tagName.toLowerCase() + (typeof e.className === "string" && e.className.trim() ? "." + e.className.trim().split(/\\s+/).join(".") : ""))
+			}
+			return moved
+		})()`)
+		assert.deepEqual(transformed, [], "the docked sidebar's painted glass is held by a transformed element")
 		const live = ".sidebar-pane.layered::before { background-color: var(--glass) !important; background-image: var(--glass-sheen) !important; background-attachment: scroll !important; backdrop-filter: var(--blur) !important; -webkit-backdrop-filter: var(--blur) !important }"
 		const shot = async () => "data:image/png;base64," + (await page.send("Page.captureScreenshot", {format: "png"})).data
 		// (Each picture's pixels inside the sidebar, its rounded corners and edge left out, compared in the page: the
