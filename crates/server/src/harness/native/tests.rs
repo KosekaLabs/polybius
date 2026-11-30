@@ -1011,16 +1011,19 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
     assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.subagent)));
     assert!(events.contains(&HarnessEvent::ToolDone { id: Some("r1".into()), is_error: false }));
     // Let in by the gate, as the harness asks it, it counts as a review once its result is told.
-    let (state, data, users) = crate::agent_tools::tests::workspace("native-review").await;
-    let place = (9_931, None);
-    let seat = crate::jobs::Seat::new(place, users[3].id);
-    let gate = crate::subagents::decide(&state, users[3].id, Some(place), &json!({ "tool_use_id": "r1" })).await;
+    let (state, data, _) = crate::agent_tools::tests::workspace("native-review").await;
+    // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
+    // have the same ids, in workspaces of their own.)
+    let (place, agent) = ((9_931, None), 9_931);
+    let seat = crate::jobs::Seat::new(place, agent);
+    let gate = crate::subagents::decide(&state, agent, Some(place), &json!({ "tool_use_id": "r1" })).await;
     assert_eq!(gate["ok"], true);
     for event in &events {
         crate::subagents::took(seat, event);
     }
     let review = crate::subagents::review_for(seat, 0, 7).expect("counted as a review");
     assert_eq!(review.description, "Review the change");
+    crate::subagents::ended(seat);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
 }
@@ -1039,18 +1042,21 @@ async fn a_review_that_fails_counts_as_no_review() {
     let written = once(config(&folder, &url, "bypass", false), "Close the task.").await;
     let events = written.events();
     assert!(events.contains(&HarnessEvent::ToolDone { id: Some("r2".into()), is_error: true }), "{events:?}");
-    let (state, data, users) = crate::agent_tools::tests::workspace("native-review-failed").await;
-    let place = (9_932, None);
-    let seat = crate::jobs::Seat::new(place, users[3].id);
-    let gate = crate::subagents::decide(&state, users[3].id, Some(place), &json!({ "tool_use_id": "r2" })).await;
+    let (state, data, _) = crate::agent_tools::tests::workspace("native-review-failed").await;
+    // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
+    // have the same ids, in workspaces of their own.)
+    let (place, agent) = ((9_932, None), 9_932);
+    let seat = crate::jobs::Seat::new(place, agent);
+    let gate = crate::subagents::decide(&state, agent, Some(place), &json!({ "tool_use_id": "r2" })).await;
     assert_eq!(gate["ok"], true);
     for event in &events {
         crate::subagents::took(seat, event);
     }
     assert_eq!(crate::subagents::review_for(seat, 0, 7), None, "a failed review is no review");
     // Nor does it hold a seat against the limit any more.
-    let gate = crate::subagents::decide(&state, users[3].id, Some(place), &json!({ "tool_use_id": "r3" })).await;
+    let gate = crate::subagents::decide(&state, agent, Some(place), &json!({ "tool_use_id": "r3" })).await;
     assert_eq!(gate["ok"], true);
+    crate::subagents::ended(seat);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&folder);

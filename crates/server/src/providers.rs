@@ -705,7 +705,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// The providers kept, as (id, agent, workspace, kind, its key opened).
+    /// The providers kept, as (id, agent, workspace, kind, its key opened: "(unopenable)" for one that cannot be).
     async fn kept(state: &AppState) -> Vec<(Id, Option<Id>, Option<Id>, String, Option<String>)> {
         let conn = state.accounts.conn().await;
         let mut rows =
@@ -713,7 +713,9 @@ pub(crate) mod tests {
         let mut found = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
             let id: Id = row.get(0).unwrap();
-            let key = row.get::<Option<String>>(4).unwrap().map(|s| crate::secrets::open(&state.layout, &purpose(id), &s).unwrap());
+            let key = row.get::<Option<String>>(4).unwrap().map(|s| {
+                crate::secrets::open(&state.layout, &purpose(id), &s).unwrap_or_else(|_| "(unopenable)".to_owned())
+            });
             found.push((id, row.get(1).unwrap(), row.get(2).unwrap(), row.get(3).unwrap(), key));
         }
         found

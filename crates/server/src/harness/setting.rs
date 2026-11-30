@@ -220,7 +220,7 @@ mod tests {
         let opencode = r#"{"harness":"opencode","provider":"4","model":"qwen3:8b","permissions":"plan"}"#;
         crate::db::set_setting(db, &key(claude.id), Some(opencode)).await.unwrap();
         let read = of(db, Some(claude.id)).await;
-        assert_eq!(read, Choice { permissions: Some("plan".into()), ..Choice::default() });
+        assert_eq!(read, Choice { permissions: Some("plan".into()), provider_before: Some("4".into()), ..Choice::default() });
         migrate(db).await;
         let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
         assert_eq!(kept, r#"{"permissions":"plan","provider":"4"}"#, "the provider it named stays until settled");

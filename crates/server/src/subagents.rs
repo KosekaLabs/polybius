@@ -610,6 +610,14 @@ mod tests {
             ))
         };
         let kept = |ledger: &Ledger| ledger.finished.get(&7).map_or(0, std::collections::VecDeque::len);
+        // (Each its own description: two begun in the same millisecond for the same thing are one, kept once.)
+        let uses = |ids: &[&str]| {
+            let blocks: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({ "type": "tool_use", "id": id, "name": "Agent", "input": { "description": format!("Subagent {id}") } }))
+                .collect();
+            json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "content": blocks } })
+        };
         // In the foreground: its tool's error ends it, unfinished; its result ends it, finished.
         ledger.saw(here, &uses(&["a", "b"]));
         ledger.uses.insert("a".into(), (here, Stage::Running));
