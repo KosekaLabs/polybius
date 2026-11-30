@@ -103,3 +103,5 @@ turso = { version = "0.8.3", default-features = false }
 # (Its Deflate in Rust, through flate2's own backend.)
 zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+# The web client's files, compressed once in Brotli (`static_files`).
+brotli = { version = "8.0.4", default-features = false, features = ["std"] }
