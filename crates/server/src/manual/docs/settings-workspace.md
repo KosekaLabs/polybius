@@ -1,10 +1,10 @@
 # Workspace settings
 
-The workspace's own settings, for its heads: its name, icon and default branch, inviting people, how its channels' code is published, its people and agents (each one's own settings are in its profile), the suggestions' model, and its archived channels. They open from the gear at the end of the workspace's pill, at the top of the sidebar, which only those who may change one of them (the heads) see. A channel's own settings are in that channel (see `repositories` and `conversations`); one's own are personal (`settings-personal`); the server's are in the Server view (`settings-server`).
+The workspace's own settings, for its heads: its name, icon and default branch, inviting people, how its channels' code is published, its people and agents (each one's own settings are in its profile), and its archived channels. They open from the gear at the end of the workspace's pill, at the top of the sidebar, which only those who may change one of them (the heads) see. A channel's own settings are in that channel (see `repositories` and `conversations`); one's own are personal (`settings-personal`); the server's are in the Server view (`settings-server`).
 
 ## Where they are
 
-The workspace's pill, at the top of the sidebar, holds its icon and name (to switch workspaces), search, and for a head a gear: it opens the workspace's settings in the stage, and closes them when pressed again. The cards, each shown only to whoever may change it: Workspace, Publishing, Parties, Suggestions (once the server has a model provider), Archived channels.
+The workspace's pill, at the top of the sidebar, holds its icon and name (to switch workspaces), search, and for a head a gear: it opens the workspace's settings in the stage, and closes them when pressed again. The cards, each shown only to whoever may change it: Workspace, Publishing, Parties, Archived channels.
 
 ## Workspace
 
@@ -66,14 +66,6 @@ Only the heads see them, at the end of a person's profile. People change their o
 - **Handle**, with its **Save**: changes how the person is mentioned (`@handle`); every message that mentions them shows the new one, and the old one stays theirs for 30 days.
 
 Taking someone out of a channel is done in that channel's settings.
-
-## Suggestions
-
-Suggestions in the message box, written by a model as people write. It is no party: it shows nowhere and posts nothing.
-
-- **Suggest as people write**: on for the workspace. Grey words after the caret say how a message might go on: Tab or → takes them, a tap on a phone. Each person can turn them off for themselves (`settings-personal`).
-- **Provider** and **Model**: which of the server's model providers writes them, and its model (a small, quick model without thinking: it answers as each pause in typing comes). Add a model provider first (Server, Admin, Providers).
-- What is written in the box, the conversation's latest messages and the person's own recent ones are sent to it. A provider on the server (Ollama, llama.cpp) keeps every word on the server.
 
 ## Archived channels
 

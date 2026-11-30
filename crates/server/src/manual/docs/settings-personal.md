@@ -56,7 +56,11 @@ Polybius's own keyboard, for every field on a phone or a tablet, unless a keyboa
 
 ## Suggestions
 
-**Suggest as I write**: grey words after the caret say how one's message might go on; Tab or → takes them, a tap on a phone. Shown only when the heads turned suggestions on for the workspace (see `settings-workspace`), and each person may turn them off for themselves here.
+**Suggest as I write**: on for everyone until one turns it off here. Grey words after the caret: the rest of the word under way, or, after a space, the next word, as one writes it most. Tab or → takes them, Ctrl+→ (⌥→ on a Mac) a word, Escape puts them away, a click or a tap takes them; typing what they say keeps the rest.
+
+- **What they come from**: one's own words alone: one's messages and one's voice messages' transcripts, one's drafts not sent yet in every place, and what the box holds. Never an agent's words, nor a message an agent wrote in one's name, nor cards (pushes, pull requests); code, links and quoted lines are not counted, nor numbers suggested.
+- **How**: no model writes them. Polybius counts which words follow which in what one wrote (runs of up to three words), in each conversation and everywhere: the next word is the one that most often came after the last two written, else the last one; a word begun is finished as one most often finishes it. The conversation's own words come first, then everywhere one wrote; equal counts go to the first in alphabetical order, so the same words always bring the same suggestion. A word shows with the capitals one gives it, at a sentence's start and elsewhere.
+- **Where**: everything is computed on the server, never on the device, and nothing leaves it; no one else sees them. A message edited or deleted changes them at once; a person with very many messages has their newest words counted.
 
 ## Devices
 

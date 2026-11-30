@@ -26,7 +26,7 @@ The server's workspaces: each has its own people, channels and agent, and its he
 
 ## Providers
 
-Where agents working through OpenCode, and the suggestions, get their models: an API, or a server on this machine.
+Where agents working through OpenCode get their models: an API, or a server on this machine.
 
 - **Add a provider**: its Name, its Kind (choose its kind), its Address (with `/v1`) and its API key, if it needs one. **Every workspace**: shared by the installation's workspaces (only an admin changes it).
 - Each provider: its usage over the last 30 days, **Replace the key**, **Remove**.
