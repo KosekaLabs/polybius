@@ -87,6 +87,7 @@ export class EnginePage {
 		this.held = []
 		this.nodes = new Map()
 		this.routes = []
+		this.scripts = 0
 		tab.on("console", (m) => {
 			const text = m.text()
 			this.console.push(`${m.type()}: ${text}`)
@@ -106,6 +107,7 @@ export class EnginePage {
 		switch (method) {
 			case "Runtime.enable":
 			case "Performance.enable":
+			case "Page.enable":
 				return {}
 			case "Runtime.evaluate": {
 				try {
@@ -142,6 +144,9 @@ export class EnginePage {
 				} else if (params.type === "mouseWheel") await tab.mouse.wheel(params.deltaX || 0, params.deltaY || 0)
 				return {}
 			}
+			case "Page.addScriptToEvaluateOnNewDocument":
+				await this.context.addInitScript(params.source)
+				return {identifier: String(++this.scripts)}
 			case "Page.reload":
 				await tab.reload()
 				return {}
