@@ -1154,7 +1154,9 @@ async function steps(page) {
 		}
 		// Turns them on or off with the switch in one's settings, and comes back to the conversation.
 		const switchTo = async (on) => {
-			await page.click(".settings-button")
+			// (One's own settings, the gear of one's pill: the workspace's pill has a gear too.)
+			await mark("button", "Settings", "settings")
+			await page.click('[data-e2e="settings"]')
 			await page.until(heading("Settings"), "the settings")
 			await mark(".settings-page [role=switch]", "Suggestions", "suggestions")
 			if ((await page.eval(`document.querySelector('[data-e2e="suggestions"]').getAttribute("aria-checked")`)) !== String(on)) {
