@@ -89,11 +89,7 @@
 		font-family: var(--font-sans);
 		-webkit-tap-highlight-color: transparent;
 		background-color: rgb(var(--bg));
-		background-image:
-			radial-gradient(75% 45% at 0% 0%, var(--wash-a), transparent 70%),
-			radial-gradient(60% 40% at 100% 35%, var(--wash-b), transparent 70%),
-			radial-gradient(80% 45% at 20% 100%, var(--wash-c), transparent 70%),
-			radial-gradient(55% 35% at 100% 100%, var(--wash-d), transparent 70%);
+		background-image: var(--wash);
 		background-attachment: fixed;
 	}
 
@@ -422,6 +418,28 @@
 	.sidebar-pane::before,
 	.sidebar-pane > * {
 		transition: opacity var(--slow) var(--ease);
+	}
+
+	/* The sidebar docked on a computer: nothing passes behind it, only the window's wash lies there (the stage's blurs
+	   stop at its edge, their tint painted past it: .menu-blur), so its glass paints the wash as its blur would show it (themes.css, `--wash-seen`:
+	   the same glows, fixed to the window as the window's own are, saturated as the blur saturates them) under the
+	   glass, rather than blurring it. The look is the same, and the browser no longer works out a large blur behind
+	   the sidebar whenever something changes in front of it or inside it: in Firefox that blur alone made each key
+	   typed in the message box take 140 to 200 ms to show, on a machine drawing in software. Where the sidebar slides
+	   over the conversation (a phone, a narrow window) or follows a finger, the blur stays. So it does where a browser
+	   does not work out colours (relative colours) or does not fix a background to the window (iOS, which takes a fixed
+	   background as one that scrolls with its element, and alone knows -webkit-touch-callout). */
+	@media (min-width: 768px) {
+		@supports (color: rgb(from red r g b)) and (not (-webkit-touch-callout: none)) {
+			.sidebar-pane.layered:not([data-dragging])::before {
+				background-color: var(--bg-seen);
+				/* (The glass's sheen and colour over it, as over the blur; then the wash's four glows, fixed.) */
+				background-image: var(--glass-sheen), linear-gradient(var(--glass), var(--glass)), var(--wash-seen);
+				background-attachment: scroll, scroll, fixed, fixed, fixed, fixed;
+				-webkit-backdrop-filter: none;
+				backdrop-filter: none;
+			}
+		}
 	}
 
 	/* The sidebar's edge, on a computer: the gap beside it, which a drag widens or narrows the sidebar from (or the arrow
@@ -789,9 +807,9 @@
 	}
 
 	/* The blurs a conversation's messages pass under: below the header, and behind the composer (blur.js paints them).
-	   They reach past the main area, under the sidebar and the thread, to the window's edges: their tint and
-	   saturation, ending at the main area's edge, drew a line in the gap beside the sidebar (over its shadow, down to
-	   the window's bottom). They follow the main area as it widens or narrows, in step with it. */
+	   The field reaches past the main area to the window's edges: their tint, ending at the main area's edge, drew a
+	   line in the gap beside the sidebar (over its shadow, down to the window's bottom). They follow the main area as
+	   it widens or narrows, in step with it. */
 	.menu-blur {
 		position: absolute;
 		left: calc(-1 * var(--reach-left, 0px));
@@ -802,16 +820,63 @@
 			right 0.42s var(--ease-out);
 	}
 
-	/* Only their tint reaches past the main area: their blur layers stop at its edges, where what passes under them
-	   ends (a blur over the window's wash alone changes nothing). Under the sidebar, a blur layer of theirs made the
-	   sidebar's own blurs work it out afresh at every keystroke and every frame of a scroll: the message box and the
-	   conversation lagged. The layers follow the main area as the field does, in step with it. */
-	.menu-blur > .fog-layer:not(.fog-tint) {
-		left: var(--reach-left, 0px);
-		right: var(--reach-right, 0px);
+	/* Their layer (its blur, its saturation and its tint) reaches as far as the panes beside the main area: the gap
+	   beside the sidebar (and beside a thread) is blurred and tinted as the main area is, with no line at its edge,
+	   but nothing of theirs is drawn under the sidebar, whose glass paints the wash it would see
+	   (.sidebar-pane::before). Under the sidebar, a blur of theirs made the sidebar's own blurs work it out afresh at
+	   every keystroke and every frame of a scroll, and was itself worked out afresh over the whole window's width: the
+	   message box and the conversation lagged. The layer follows the main area as the field does, in step with it. */
+	.menu-blur > .fog-layer {
+		left: max(0px, var(--reach-left, 0px) - var(--space));
+		right: max(0px, var(--reach-right, 0px) - var(--space));
 		transition:
 			left 0.42s var(--ease-out),
 			right 0.42s var(--ease-out);
+	}
+
+	/* Past the panes, to the window's edges (around the sidebar, above it and below it, and as much beside a thread),
+	   all that lies under the field is the window's wash, which a blur leaves as it is: there the field is painted
+	   rather than worked out, the tint over the wash as the layer's saturation shows it (themes.css, `--wash-seen`,
+	   fixed to the window as the window's own wash is), under the same mask (blur.js keeps it on the field,
+	   --fog-mask). Where a browser cannot paint that wash (.sidebar-pane::before says which), the tint's colour
+	   alone, over the wash as it is. */
+	.menu-blur::before,
+	.menu-blur::after {
+		content: "";
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		background-color: var(--tint);
+		/* (Clear until blur.js has set the field up.) */
+		-webkit-mask-image: var(--fog-mask, linear-gradient(transparent, transparent));
+		mask-image: var(--fog-mask, linear-gradient(transparent, transparent));
+		pointer-events: none;
+		transition: width 0.42s var(--ease-out);
+	}
+
+	@supports (color: rgb(from red r g b)) and (not (-webkit-touch-callout: none)) {
+		.menu-blur::before,
+		.menu-blur::after {
+			background-color: var(--bg-seen);
+			background-image: linear-gradient(var(--tint), var(--tint)), var(--wash-seen);
+			background-attachment: scroll, fixed, fixed, fixed, fixed;
+		}
+	}
+
+	.menu-blur::before {
+		left: 0;
+		width: max(0px, var(--reach-left, 0px) - var(--space));
+	}
+
+	.menu-blur::after {
+		right: 0;
+		width: max(0px, var(--reach-right, 0px) - var(--space));
+	}
+
+	:root[data-resizing] .menu-blur > .fog-layer,
+	:root[data-resizing] .menu-blur::before,
+	:root[data-resizing] .menu-blur::after {
+		transition: none;
 	}
 
 	/* Something unread in another conversation, on a phone (chat.rs): a soft glow of the theme's accent from the
@@ -969,8 +1034,9 @@
 		transition: transform var(--keyboard-slide) var(--keyboard-curve);
 	}
 
-	/* The layers blur.js builds. A field holds stacked blur layers and a tint; a band is a field placed over the top or
-	   the bottom of a scroller, without the tint. */
+	/* What blur.js builds. A field holds one layer: the glass's full blur under the tint, over the field's whole box,
+	   which blur.js masks to fade in along the ramp. A band is a field placed over the top or the bottom of a
+	   scroller, without the tint: its layer blurs only (so do a few other fields', with nothing floating over them). */
 	.fog-field {
 		pointer-events: none;
 	}
@@ -980,12 +1046,9 @@
 		inset: 0;
 		border-radius: inherit;
 		pointer-events: none;
-	}
-
-	.fog-tint {
 		background-color: var(--tint);
-		-webkit-backdrop-filter: saturate(var(--blur-saturate));
-		backdrop-filter: saturate(var(--blur-saturate));
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
 	}
 
 	.fog-band {
@@ -994,8 +1057,10 @@
 		pointer-events: none;
 	}
 
-	.fog-band .fog-tint {
-		display: none;
+	.fog-band > .fog-layer {
+		background-color: transparent;
+		-webkit-backdrop-filter: blur(var(--blur-radius));
+		backdrop-filter: blur(var(--blur-radius));
 	}
 
 	/* data-scroll-edges="soft" (blur.js): a menu's text fades out over a line and more where it goes on beyond an edge,
@@ -1816,9 +1881,9 @@
 	}
 
 	/* The header's buttons each keep a layer of their own, pressed or not. On an iPhone, a strip of full blur once
-	   showed under the header's last button, down to the blur's end, with a hard edge (2026-11-21): the blur's
-	   layers drawn there without their gradient, most likely as WebKit redrew them when the button's layer came and
-	   went with its press (the :active scale). With the layers never changing, there is nothing to redraw. */
+	   showed under the header's last button, down to the blur's end, with a hard edge (2026-11-21): the blur drawn
+	   there without its mask, most likely as WebKit redrew it when the button's layer came and went with its press
+	   (the :active scale). With the buttons' layers never changing, there is nothing to redraw. */
 	.main-head .btn {
 		will-change: transform;
 	}
@@ -6787,8 +6852,10 @@
 		animation: none;
 	}
 
-	.terminal-tabs-blur .fog-tint {
-		display: none;
+	.terminal-tabs-blur > .fog-layer {
+		background-color: transparent;
+		-webkit-backdrop-filter: blur(var(--blur-radius));
+		backdrop-filter: blur(var(--blur-radius));
 	}
 
 	.terminal-tab {
@@ -7602,8 +7669,10 @@
 		pointer-events: none;
 	}
 
-	.note-fog .fog-tint {
-		display: none;
+	.note-fog > .fog-layer {
+		background-color: transparent;
+		-webkit-backdrop-filter: blur(var(--blur-radius));
+		backdrop-filter: blur(var(--blur-radius));
 	}
 
 	/* The last line: the day, in small capitals, level with the menu's button at the card's corner. */
