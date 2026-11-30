@@ -61,6 +61,45 @@ const UNHOLD = () => {
 	for (const go of hold.waiting.values()) go()
 }
 
+// Run in each new page before its own scripts: the addresses of the page's `fetch` requests under way
+// (`window.e2eUnderWay`, each address as many times as it is under way), told to the test as the page goes, whoever
+// makes it go (the step, or the app itself: a new language, say), through `e2eLeaving`. The page's own word, as
+// Playwright is not told of every request in every engine: WebKit shows it none that goes by the page's service worker.
+const UNDER_WAY = `(() => {
+	const open = window.fetch, underWay = (window.e2eUnderWay = [])
+	window.fetch = function (input, init) {
+		const url = new URL(input instanceof Request ? input.url : String(input), location.href).href
+		underWay.push(url)
+		const done = () => underWay.splice(underWay.indexOf(url), 1)
+		const answer = open.call(this, input, init)
+		answer.then(done, done)
+		return answer
+	}
+	// (Kept in the tab's session as the page goes, a word to the test then being lost, and told by the next page: those
+	// under way as it starts to go, when they are not cut short yet, and those begun since; those the test was told of
+	// already, as the step left the page, are not kept again.)
+	const less = (all, some) => {
+		const taken = [...some]
+		return all.filter((url) => (taken.includes(url) ? (taken.splice(taken.indexOf(url), 1), false) : true))
+	}
+	let going = []
+	addEventListener("beforeunload", () => (going = underWay.slice()))
+	addEventListener("pagehide", () => {
+		const left = less([...going, ...less(underWay, going)], window.e2eTold || [])
+		if (left.length) sessionStorage.setItem("e2e-left-behind", JSON.stringify(left))
+	})
+	const was = sessionStorage.getItem("e2e-left-behind")
+	if (was) {
+		sessionStorage.removeItem("e2e-left-behind")
+		window.e2eLeaving?.(JSON.parse(was))
+	}
+})()`
+
+// How long after the page went a request it left behind may still be heard of, in milliseconds: WebKit says it at
+// times well after. And how long a request cut short waits to be found left behind, told by the next page.
+const LEFT_BEHIND_MS = 60_000
+const TOLD_WITHIN_MS = 5_000
+
 export class EnginePage {
 	// A page of `browser` (Playwright's), signed in with `cookies` (as Chromium's `Storage.getCookies` gives them), at
 	// 1280 by 800 as the Chromium pass's window; `options`, more of its context's (Playwright's `newContext`).
@@ -69,8 +108,11 @@ export class EnginePage {
 		await context.addCookies(
 			cookies.map((c) => ({name: c.name, value: c.value, domain: c.domain, path: c.path || "/", httpOnly: !!c.httpOnly, secure: !!c.secure, sameSite: c.sameSite === "Strict" ? "Strict" : c.sameSite === "None" ? "None" : "Lax"}))
 		)
+		let page = null
+		await context.exposeFunction("e2eLeaving", (urls) => page?.left(urls))
+		await context.addInitScript(UNDER_WAY)
 		const tab = await context.newPage()
-		const page = new EnginePage(tab, context)
+		page = new EnginePage(tab, context)
 		await tab.goto(site)
 		// (Until the app has done loading, its workspace's data in and its address settled: a click while it starts,
 		// on a busy machine, was lost.)
@@ -83,8 +125,10 @@ export class EnginePage {
 		this.context = context
 		this.engine = context.browser()?.browserType().name() || "other"
 		this.crashes = []
-		// (The requests under way, and the addresses of those under way when the step last left the page.)
-		this.underWay = new Set()
+		// (Requests cut short, as WebKit said, that no page has said it left behind yet: each its address, its words
+		// and when.)
+		this.unexplained = []
+		// (The requests the pages that went left behind: each its address, and when.)
 		this.leftBehind = []
 		this.console = []
 		this.held = []
@@ -96,31 +140,60 @@ export class EnginePage {
 			this.console.push(`${m.type()}: ${text}`)
 			if (text.includes("Polybius stopped")) this.crashes.push(text)
 		})
-		// (The browser's own word that a size observer's notices waited for the next frame is no error of the app's:
-		// Chromium's pass never hears it, and WebKit says it where Gecko and Chromium keep quiet.)
-		// (Nor is WebKit's word for a request the page left behind as it went: a reload or a new address cuts the old
-		// page's requests short, and WebKit says each "cannot load … due to access control checks", as an error of the
-		// page, where Gecko and Chromium keep quiet, at times long after. Only for a request that was under way when the
-		// step left the page, each once: any other request cut short is the app's or the server's failure.)
-		tab.on("request", (r) => this.underWay.add(r))
-		tab.on("requestfinished", (r) => this.underWay.delete(r))
-		tab.on("requestfailed", (r) => this.underWay.delete(r))
 		tab.on("pageerror", (e) => {
+			// (The browser's own word that a size observer's notices waited for the next frame is no error of the
+			// app's: Chromium's pass never hears it, and WebKit says it where Gecko and Chromium keep quiet.)
 			if (/^ResizeObserver loop/.test(e.message)) return this.console.push(`note: ${e.message}`)
-			const cut = /^Fetch API cannot load (\S+) due to access control checks/.exec(e.message)
-			const behind = cut ? this.leftBehind.indexOf(cut[1]) : -1
-			if (behind >= 0) {
-				this.leftBehind.splice(behind, 1)
-				return this.console.push(`note (the page left behind): ${e.message}`)
-			}
-			this.crashes.push(e.stack || e.message)
+			// (Nor is WebKit's word for a request a page left behind as it went: a reload or a new address cuts the
+			// old page's requests short, and WebKit says each "cannot load … due to access control checks", as an error
+			// of the page, where Gecko and Chromium keep quiet, at times long after. Only for a request that was under
+			// way as a page went, in the minute after, each once: any other request cut short is the app's or the
+			// server's failure. Its words are read whole, from the stack's first line or, with no stack, from its name
+			// and message put together again: Playwright cuts WebKit's at its first colon, the address's ("http:"), and
+			// drops the slash after it.)
+			const said = e.stack ? String(e.stack).split("\n")[0] : `${e.name}:/${e.message}`
+			const cut = /^Fetch API cannot load (\S+) due to access control checks/.exec(said)
+			if (cut && !this.excuse(cut[1], said)) this.unexplained.push({url: cut[1], said: e.stack || said, at: Date.now()})
+			else if (!cut) this.crashes.push(e.stack || e.message)
 		})
 	}
 
-	// The page about to be left: the requests under way are its, left behind.
-	leave() {
-		this.leftBehind = [...this.underWay].map((r) => r.url())
-		this.underWay.clear()
+	// The requests `urls` a page left behind as it went; those already said cut short are excused.
+	left(urls) {
+		const at = Date.now()
+		for (const url of urls) {
+			const cut = this.unexplained.findIndex((u) => u.url === url)
+			if (cut >= 0) this.console.push(`note (a page left it behind): ${this.unexplained.splice(cut, 1)[0].said.split("\n")[0]}`)
+			else this.leftBehind.push({url, at})
+		}
+	}
+
+	// Whether the request to `url`, cut short (WebKit's words `said`), was left behind by a page, each once.
+	excuse(url, said) {
+		this.leftBehind = this.leftBehind.filter((b) => Date.now() - b.at < LEFT_BEHIND_MS)
+		const behind = this.leftBehind.findIndex((b) => b.url === url)
+		if (behind < 0) return false
+		this.leftBehind.splice(behind, 1)
+		this.console.push(`note (a page left it behind): ${said}`)
+		return true
+	}
+
+	// The crashes heard: a request cut short that no page said it left behind, in the moments it had to, is one.
+	get crashes() {
+		const late = this.unexplained.filter((u) => Date.now() - u.at >= TOLD_WITHIN_MS)
+		this.unexplained = this.unexplained.filter((u) => !late.includes(u))
+		this.heard.push(...late.map((u) => u.said))
+		return this.heard
+	}
+
+	set crashes(crashes) {
+		this.heard = crashes
+	}
+
+	// The page about to be left by the step: the requests under way are its, left behind (told here, before it goes,
+	// rather than by the page as it goes, which might come late).
+	async leave() {
+		this.left(await this.tab.evaluate("(window.e2eTold = [...(window.e2eUnderWay || [])])").catch(() => []))
 	}
 
 	// The DevTools methods the steps use, done in this engine.
@@ -170,11 +243,11 @@ export class EnginePage {
 				await this.context.addInitScript(params.source)
 				return {identifier: String(++this.scripts)}
 			case "Page.reload":
-				this.leave()
+				await this.leave()
 				await tab.reload()
 				return {}
 			case "Page.navigate":
-				this.leave()
+				await this.leave()
 				await tab.goto(params.url)
 				return {}
 			case "Page.captureScreenshot":
