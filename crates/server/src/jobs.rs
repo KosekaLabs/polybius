@@ -627,11 +627,21 @@ pub async fn follow(
                     }
                     HarnessEvent::Compacted { ref trigger, before_tokens } => {
                         job.tools(&event);
+                        crate::rollover::compacted(job.seat());
                         tracing::info!(
                             "An agent's work in channel {} compacted its context ({trigger}, about {before_tokens} tokens \
                              before)",
                             job.seat().place.0
                         );
+                    }
+                    HarnessEvent::CompactingEnded { ref error } => {
+                        job.tools(&event);
+                        if let Some(why) = error {
+                            tracing::warn!(
+                                "An agent's work in channel {} could not compact its context: {why}",
+                                job.seat().place.0
+                            );
+                        }
                     }
                     // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
                     // own); the safety net rolls it over once it ends.

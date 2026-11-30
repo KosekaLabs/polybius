@@ -859,7 +859,7 @@ async fn start_with(
     };
     // Its context is measured from its first request (see `rollover`); a fresh session after a rollover is given the
     // handoff first.
-    crate::rollover::begin(state, at, &id, model).await;
+    crate::rollover::begin(state, at, &id, model, harness.kind().compacts()).await;
     let seeded = !resuming && crate::rollover::take_seed(at);
     let prompt = if seeded {
         let seed = crate::rollover::seed(state, me, asker, at.place).await;
@@ -889,6 +889,7 @@ async fn start_with(
         effort,
         desk: desk.as_ref(),
         tools: tools.as_ref(),
+        compact_at: Some(crate::rollover::idle_setting(state, me.id).await),
     };
     let launch = harness.launch(&spec)?;
     let command = contained(&bwrap, &launch, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at.place, true);
@@ -1477,7 +1478,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
     }
     // Its context is measured anew from its next request (see `rollover`).
     if let Some(session) = crate::jobs::session(&state.db, at.place, me.id).await {
-        crate::rollover::begin(state, at, &session.id, agent.backend.chosen().0).await;
+        crate::rollover::begin(state, at, &session.id, agent.backend.chosen().0, harness.kind().compacts()).await;
     }
     // It was to roll over: it still does, once its turn ends (what the agent asked of `rollover` survives the restart).
     if let Some(go_on) = record.rolling {
@@ -1701,10 +1702,20 @@ impl Task {
                 // Its context, measured: the notice, or the safety net, once each (see `rollover`).
                 Wake::Happened(Some(Happening::Context { tokens })) => self.measured(tokens).await,
                 Wake::Happened(Some(Happening::Window { tokens })) => crate::rollover::reported(self.at, tokens),
-                // Its harness compacted its context (its step said so meanwhile): the server's log keeps it.
+                // Its harness compacted its context (its step said so meanwhile): the server's log keeps it, and what
+                // the session was told of its size starts anew (see `rollover::compacted`).
                 Wake::Happened(Some(Happening::Compacted { trigger, before_tokens })) => {
+                    crate::rollover::compacted(self.at);
                     tracing::info!(
                         "{}'s session in channel {} compacted its context ({trigger}, about {before_tokens} tokens before)",
+                        self.me.username,
+                        self.at.place.0
+                    );
+                }
+                // Its compaction failed: it goes on as it was (its harness tries again), the server's log keeps why.
+                Wake::Happened(Some(Happening::CompactFailed { why })) => {
+                    tracing::warn!(
+                        "{}'s session in channel {} could not compact its context: {why}",
                         self.me.username,
                         self.at.place.0
                     );
@@ -2772,7 +2783,7 @@ mod tests {
         let (sender, mut events) = mpsc::unbounded_channel();
         let patient = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
         resident::spawn_with(place, ada.id, fake_claude("context"), sender, patient).unwrap();
-        crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5"), false).await;
         let task = task_for(&state, agent, ada, &direct, place, true);
         // Its notice, measured while no turn runs: nothing goes in, no turn begins; the next input carries it.
         task.measured(880_000).await;
@@ -2820,7 +2831,7 @@ mod tests {
         let place = Seat::new((9431, None), agent.id);
         // A session resumed after a restart: kept, but not measured yet (none of its requests has succeeded).
         crate::jobs::keep(&state.db, place.place, agent.id, "s1", 0, 0).await;
-        crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5"), false).await;
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(place, ada.id, fake_claude("overflow"), sender, QUICK).unwrap();
         resident::send(place, "hello").await.unwrap();
@@ -2852,19 +2863,19 @@ mod tests {
         assert!(crate::jobs::session(&state.db, place.place, agent.id).await.is_none());
         assert!(crate::rollover::take_seed(place));
         // The same request finding no room again, in the fresh session, is said: it does not run again and again.
-        crate::rollover::begin(&state, place, "s2", Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s2", Some("claude-opus-5-5"), false).await;
         asked(&task, 4001);
         task.answered(None, "Prompt is too long".into(), true, false).await;
         let fault = crate::faults::showing_at(&state, (direct.id, place.place.1)).expect("its error bar");
         assert!(posted().await.is_empty() && fault.text.contains("could not do it just now"), "{fault:?}");
         assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced), "it rolls over all the same");
         // A turn that failed otherwise with its context near full rolls over too (and is said, as any failure).
-        crate::rollover::begin(&state, place, "s3", Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s3", Some("claude-opus-5-5"), false).await;
         let _ = crate::rollover::measured(place, 900_000);
         task.answered(None, "it broke".into(), true, false).await;
         assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced));
         // One that failed otherwise, with room left, does not.
-        crate::rollover::begin(&state, place, "s4", Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s4", Some("claude-opus-5-5"), false).await;
         let _ = crate::rollover::measured(place, 100_000);
         task.answered(None, "it broke".into(), true, false).await;
         assert_eq!(crate::rollover::rolling(place), None);
@@ -2880,7 +2891,7 @@ mod tests {
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
         let place = Seat::new((direct.id, Some(9471)), agent.id);
-        crate::rollover::begin(&state, place, "s1", None).await;
+        crate::rollover::begin(&state, place, "s1", None, false).await;
         assert!(matches!(crate::rollover::measured(place, 250_000), crate::rollover::Due::Notice(_)));
         let mut task = task_for(&state, agent, ada, &direct, place, true);
         // A turn that leaves a background task running: it goes on as it is.
@@ -2905,7 +2916,7 @@ mod tests {
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
         let place = Seat::new((direct.id, Some(9461)), agent.id);
         crate::jobs::keep(&state.db, place.place, agent.id, "s1", 0, 0).await;
-        crate::rollover::begin(&state, place, "s1", None).await;
+        crate::rollover::begin(&state, place, "s1", None, false).await;
         // The agent calls `rollover` with its handoff (no session stays here: it rolls over once its work ends).
         let caller = crate::agent_tools::Caller { place: Some(place.place), ..crate::agent_tools::tests::caller(&users, 0) };
         let earlier = crate::memory::tools::call(

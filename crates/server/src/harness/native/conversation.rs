@@ -1,16 +1,24 @@
 //! The conversation of a session of Polybius's harness: its messages in a form of its own, whatever API its model
 //! speaks (see `model`), so a session goes on when its model or its provider changes. Kept as it grows, one JSON line
-//! for each message (and for each change of its plan, see `tools::todo`, and of its permission mode, its plan approved),
-//! in the place's own folder outside the agent's (`harness::native`, bound into the container): a process killed
-//! mid-step (a Stop, a restart) leaves the conversation as it was after its last whole line, and a resumed session loads
-//! it, mended (`Conversation::load`: a torn last line cut off, every tool use left unanswered answered as interrupted).
-//! When the conversation grows too long for its model's window, the harness compacts it (see `compact`): the file is
-//! written anew, whole, its older messages replaced by their summary (`Conversation::compacted`), the file before kept
-//! beside it as `<session>.<n>.jsonl`, so nothing the agent said or was told is lost to the people who look into it.
+//! for each message (and for each change of its plan, see `tools::todo`, of its permission mode, its plan approved,
+//! and of a model's window learnt, see `run`), in the place's own folder outside the agent's (`harness::native`, bound
+//! into the container): a process killed mid-step (a Stop, a restart) leaves the conversation as it was after its last
+//! whole line, and a resumed session loads it, mended (`Conversation::load`: a torn last line cut off, every tool use
+//! left unanswered answered as interrupted).
+//!
+//! The file is only ever added to, never written anew: what changes the conversation otherwise is a line of its own,
+//! which `load` replays in order. A compaction (see `compact`) is a line holding the summary and where the newest
+//! messages kept as they were begin (`Compaction`): from it on, the conversation is the summary, then those; a
+//! conversation mended (`Mended`) says from which message on it is as the line holds it. So nothing the agent said or
+//! was told is ever lost to the people who look into the file, and a process killed while it compacts leaves the
+//! conversation whole, the one before or the one after. The lines that matter so are written through to the disk
+//! (`sync_all`) before the conversation goes on.
 //! The file is the agent's own, as Claude Code's transcripts are its own: it is the conversation the agent had, read and
-//! written by its harness in its container, never by Polybius, which keeps what it needs of a session apart.
+//! written by its harness in its container, never by Polybius, which keeps what it needs of a session apart. A session
+//! running holds a lock on its file, so that another's harness pruning the folder never takes it (`prune`).
 
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -118,19 +126,56 @@ enum Line {
     Mode {
         mode: String,
     },
-    /// The conversation was compacted: the first line of the file written anew (see `Conversation::compacted`).
+    /// The conversation was compacted (see `Compaction`).
     Compacted {
         compacted: Compaction,
     },
+    /// The conversation was mended (see `Mended`).
+    Mended {
+        mended: Mended,
+    },
+    /// A model's window, as its provider said it (see `Conversation::windows`).
+    Window {
+        window: Window,
+    },
 }
 
-/// A compaction of a conversation, as its file's first line keeps it: when (in milliseconds since the epoch), how many
-/// of its messages were replaced by their summary, and about how many tokens the conversation held before.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A compaction of a conversation, as its line keeps it: when (in milliseconds since the epoch), how many of its
+/// messages were replaced by their summary, about how many tokens the conversation held before, the summary's message
+/// (as the model reads it, see `compact::summary_message`), and the messages kept as they were after it: the messages
+/// that opened the turn under way (`opening`, kept here whole, as they come before the cut) and the conversation's own
+/// from `from` on (an index into its messages as they were when it was compacted).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Compaction {
     pub at: i64,
     pub replaced: usize,
     pub before_tokens: u64,
+    pub summary: String,
+    pub from: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening: Vec<Message>,
+}
+
+impl Compaction {
+    /// The conversation `messages` after it: the summary, the opening messages, then those from `from` on.
+    fn apply(&self, messages: &mut Vec<Message>) {
+        let tail = messages.split_off(self.from.min(messages.len()));
+        *messages = std::iter::once(Message::user(self.summary.clone())).chain(self.opening.iter().cloned()).chain(tail).collect();
+    }
+}
+
+/// A conversation mended (see `mended`, `model::mend`): its messages from `from` on are `messages`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mended {
+    pub from: usize,
+    pub messages: Vec<Message>,
+}
+
+/// A model's window, in tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub model: String,
+    pub tokens: u64,
 }
 
 /// A session's conversation, kept in its file.
@@ -141,10 +186,11 @@ pub struct Conversation {
     pub todos: Value,
     /// The permission mode it switched to in the session, if it did (its plan approved).
     pub mode: Option<String>,
-    /// Its last compaction, if it was compacted, and how many its file tells of (its first line's, as each file written
-    /// anew starts with the one that made it).
-    pub compacted: Option<Compaction>,
-    pub compactions: usize,
+    /// The windows its models' providers said they have, by model, when they said it (an overflow's words, see
+    /// `model::stated_window`): kept for the session, as the catalog may not say it, or say it wrong.
+    pub windows: BTreeMap<String, u64>,
+    /// Its file, opened and locked while the session runs (see `prune`).
+    _lock: Option<std::fs::File>,
 }
 
 /// What a tool use left without its result is answered, when a session goes on after its process was stopped mid-step.
@@ -162,26 +208,28 @@ impl Conversation {
         if path.exists() {
             let _ = std::fs::rename(&path, path.with_extension("jsonl.before"));
         }
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path);
         Conversation::empty(path)
     }
 
-    /// A conversation with nothing in it yet, kept in `path`.
+    /// A conversation with nothing in it yet, kept in `path` (its file locked, when it can be opened).
     fn empty(path: PathBuf) -> Conversation {
+        let lock = std::fs::File::open(&path).ok().filter(|file| file.try_lock_shared().is_ok());
         Conversation {
             path,
             messages: Vec::new(),
             todos: Value::Array(Vec::new()),
             mode: None,
-            compacted: None,
-            compactions: 0,
+            windows: BTreeMap::new(),
+            _lock: lock,
         }
     }
 
-    /// The conversation kept in `path`, if there is one: its lines read, and made whole for a model to read it again.
-    /// A last line cut short (the process killed as it wrote it) is cut off the file, so what is written next starts a
-    /// line of its own; and every tool use left without its result, wherever it is (the session stopped mid-step, then
-    /// went on), is answered as interrupted right after it, as both APIs ask (a result with no use before it goes), the
-    /// file written anew when anything was mended.
+    /// The conversation kept in `path`, if there is one: its lines replayed in order (a compaction, a mending, each
+    /// from where it says), and made whole for a model to read it again. A last line cut short (the process killed as
+    /// it wrote it) is cut off the file, so what is written next starts a line of its own; and every tool use left
+    /// without its result, wherever it is (the session stopped mid-step, then went on), is answered as interrupted
+    /// right after it, as both APIs ask (a result with no use before it goes), the mending kept as a line of its own.
     pub fn load(path: PathBuf) -> Option<Conversation> {
         let bytes = std::fs::read(&path).ok()?;
         let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |end| end + 1);
@@ -197,102 +245,40 @@ impl Conversation {
                 Ok(Line::Message { message }) => conversation.messages.push(message),
                 Ok(Line::Todos { todos }) => conversation.todos = todos,
                 Ok(Line::Mode { mode }) => conversation.mode = Some(mode),
-                Ok(Line::Compacted { compacted }) => {
-                    conversation.compacted = Some(compacted);
-                    conversation.compactions += 1;
+                Ok(Line::Compacted { compacted }) => compacted.apply(&mut conversation.messages),
+                Ok(Line::Mended { mended }) => {
+                    conversation.messages.truncate(mended.from);
+                    conversation.messages.extend(mended.messages);
+                }
+                Ok(Line::Window { window }) => {
+                    conversation.windows.insert(window.model, window.tokens);
                 }
                 Err(_) => {}
             }
         }
+        let before = conversation.messages.clone();
         if mended(&mut conversation.messages) {
-            conversation.rewrite();
+            conversation.mended_from(&before);
         }
         Some(conversation)
     }
 
-    /// Writes the file anew, whole, from what it holds (then names it, so a failure leaves the one before): after its
-    /// messages were mended.
-    pub fn rewrite(&self) {
-        let partial = self.written_aside(&self.messages, self.compacted.as_ref());
-        if let Err(e) = partial.and_then(|partial| std::fs::rename(&partial, &self.path)) {
-            eprintln!("The conversation could not be written anew in {}: {e}", self.path.display());
-        }
+    /// Keeps the conversation as it is now, mended from what it was (`before`): a line that says from which message
+    /// on it differs, and what it holds from there.
+    pub fn mended_from(&self, before: &[Message]) {
+        let from = before.iter().zip(&self.messages).take_while(|(was, is)| was == is).count();
+        let mended = Mended { from, messages: self.messages[from..].to_vec() };
+        self.keep_synced(&Line::Mended { mended });
     }
 
-    /// The conversation compacted: its messages are `messages` from now on (the summary of those before, then the
-    /// newest as they were, see `compact`), and its file is written anew with them, whole, its first line saying so
-    /// (`compaction`), its plan and its mode after them as before. The file before is kept beside it, as
-    /// `<session>.<n>.jsonl` (`n` one more than the last kept so, see `prune` for how many are kept), by a second name
-    /// given to it before the new one takes its place, so that at every moment the session's file is whole, the one
-    /// before or the one after. Where the file before was kept, or why the conversation could not be written anew (it
-    /// is then left as it was, in the file and in memory).
-    pub fn compacted(&mut self, messages: Vec<Message>, compaction: Compaction) -> Result<PathBuf, String> {
-        let partial = self
-            .written_aside(&messages, Some(&compaction))
-            .map_err(|e| format!("the compacted conversation could not be written in {}: {e}", self.path.display()))?;
-        let kept = self.next_kept();
-        // (A second name for the file before; where the folder takes none, a copy.)
-        let set_aside = std::fs::hard_link(&self.path, &kept).or_else(|_| std::fs::copy(&self.path, &kept).map(|_| ()));
-        if let Err(e) = set_aside
-            && self.path.exists()
-        {
-            let _ = std::fs::remove_file(&partial);
-            return Err(format!("the conversation before could not be kept as {}: {e}", kept.display()));
-        }
-        if let Err(e) = std::fs::rename(&partial, &self.path) {
-            let _ = std::fs::remove_file(&partial);
-            return Err(format!("the compacted conversation could not take the place of {}: {e}", self.path.display()));
-        }
-        self.messages = messages;
-        self.compacted = Some(compaction);
-        self.compactions += 1;
-        Ok(kept)
-    }
-
-    /// The name the file is kept by as it is compacted: `<session>.<n>.jsonl`, `n` one more than the largest kept so.
-    fn next_kept(&self) -> PathBuf {
-        let folder = self.path.parent().unwrap_or(Path::new("."));
-        let session = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let prefix = format!("{session}.");
-        let last = std::fs::read_dir(folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name.strip_prefix(&prefix)?.strip_suffix(".jsonl")?.parse::<u64>().ok()
-            })
-            .max()
-            .unwrap_or(0);
-        folder.join(format!("{session}.{}.jsonl", last + 1))
-    }
-
-    /// The file as it would be with `messages` (after the line of its last compaction, if any), written whole beside
-    /// it (`<session>.jsonl.part`), for it to be named in its place: where it was written.
-    fn written_aside(&self, messages: &[Message], compaction: Option<&Compaction>) -> std::io::Result<PathBuf> {
-        let mut lines: Vec<Line> = compaction.map(|c| Line::Compacted { compacted: c.clone() }).into_iter().collect();
-        lines.extend(messages.iter().map(|m| Line::Message { message: m.clone() }));
-        if self.todos.as_array().is_none_or(|t| !t.is_empty()) {
-            lines.push(Line::Todos { todos: self.todos.clone() });
-        }
-        if let Some(mode) = &self.mode {
-            lines.push(Line::Mode { mode: mode.clone() });
-        }
-        let mut text = String::new();
-        for line in &lines {
-            if let Ok(json) = serde_json::to_string(line) {
-                text.push_str(&json);
-                text.push('\n');
-            }
-        }
-        let partial = self.path.with_extension("jsonl.part");
-        std::fs::write(&partial, text)?;
-        Ok(partial)
-    }
-
-    /// The file it is kept in.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The conversation compacted (see `compact`): `compaction` says what replaces what, and its line is added to the
+    /// file, written through to the disk, before the conversation in memory changes. Why it could not be kept, if it
+    /// could not (the conversation is then as it was, in the file and in memory).
+    pub fn compacted(&mut self, compaction: Compaction) -> Result<(), String> {
+        self.write(&Line::Compacted { compacted: compaction.clone() }, true)
+            .map_err(|e| format!("the compacted conversation could not be kept in {}: {e}", self.path.display()))?;
+        compaction.apply(&mut self.messages);
+        Ok(())
     }
 
     /// Adds a message, and keeps it.
@@ -313,19 +299,39 @@ impl Conversation {
         self.todos = todos;
     }
 
+    /// Keeps the window `model`'s provider said it has.
+    pub fn set_window(&mut self, model: &str, tokens: u64) {
+        if self.windows.get(model) != Some(&tokens) {
+            self.keep(&Line::Window { window: Window { model: model.to_owned(), tokens } });
+            self.windows.insert(model.to_owned(), tokens);
+        }
+    }
+
     /// Writes one line at the file's end, whole (a failure is said on the error output: the conversation goes on in
     /// memory).
     fn keep(&self, line: &Line) {
-        let Ok(mut text) = serde_json::to_string(line) else { return };
-        text.push('\n');
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut file| file.write_all(text.as_bytes()));
-        if let Err(e) = written {
+        if let Err(e) = self.write(line, false) {
             eprintln!("The conversation could not be kept in {}: {e}", self.path.display());
         }
+    }
+
+    /// The same, written through to the disk.
+    fn keep_synced(&self, line: &Line) {
+        if let Err(e) = self.write(line, true) {
+            eprintln!("The conversation could not be kept in {}: {e}", self.path.display());
+        }
+    }
+
+    /// Writes one line at the file's end, whole, and through to the disk when `synced`.
+    fn write(&self, line: &Line, synced: bool) -> std::io::Result<()> {
+        let mut text = serde_json::to_string(line).map_err(std::io::Error::other)?;
+        text.push('\n');
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        file.write_all(text.as_bytes())?;
+        if synced {
+            file.sync_all()?;
+        }
+        Ok(())
     }
 }
 
@@ -387,9 +393,14 @@ fn mended(messages: &mut Vec<Message>) -> bool {
     changed
 }
 
-/// Removes the conversations in `folder` but the `kept` newest (and `current`), each with what was set aside of it: the
-/// files a compacted conversation was kept by before (`<session>.<n>.jsonl`) count among them, so a session that goes
-/// on for long keeps its latest few.
+/// How long a conversation's file is kept at least since it last changed, whatever else: a session kept for later (not
+/// running, so not locked) goes on from it.
+const PRUNED_AFTER: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
+
+/// Removes the conversations in `folder` but the `kept` newest (and `current`), each with what was set aside of it
+/// (`.jsonl.before`). Never one that a session running holds (the folder is the place's, and several agents may work
+/// there, each its own sessions: a running one holds a lock on its file, see `Conversation::empty`), nor one changed in
+/// the last `PRUNED_AFTER`.
 pub fn prune(folder: &Path, current: &Path, kept: usize) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -399,7 +410,14 @@ pub fn prune(folder: &Path, current: &Path, kept: usize) {
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
         .collect();
     found.sort_by_key(|(changed, _)| std::cmp::Reverse(*changed));
-    for (_, path) in found.into_iter().skip(kept) {
+    for (changed, path) in found.into_iter().skip(kept) {
+        if changed.elapsed().is_ok_and(|age| age < PRUNED_AFTER) {
+            continue;
+        }
+        let free = std::fs::File::open(&path).is_ok_and(|file| file.try_lock().is_ok());
+        if !free {
+            continue;
+        }
         let _ = std::fs::remove_file(path.with_extension("jsonl.before"));
         let _ = std::fs::remove_file(path);
     }
@@ -411,11 +429,16 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_conversation_is_kept_line_by_line_and_loaded_whole() {
-        let folder = std::env::temp_dir().join(format!("polybius-conversation-{}", std::process::id()));
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("polybius-conversation-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_conversation_is_kept_line_by_line_and_loaded_whole() {
+        let folder = folder("lines");
         let path = Conversation::file(&folder, "s1");
         let mut conversation = Conversation::new(path.clone());
         conversation.push(Message::user("List the files."));
@@ -438,7 +461,7 @@ mod tests {
         assert_eq!((id.as_str(), *is_error), ("t1", true));
         // The torn line is cut off the file, and the answer kept: loaded again, nothing more is added.
         assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
-        assert_eq!(Conversation::load(path.clone()).unwrap().messages.len(), 3);
+        assert_eq!(Conversation::load(path.clone()).unwrap().messages, loaded.messages);
         // What is added after a torn line starts a line of its own.
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"todos\":[").unwrap();
         let mut again = Conversation::load(path.clone()).unwrap();
@@ -446,7 +469,7 @@ mod tests {
         assert_eq!(Conversation::load(path.clone()).unwrap().messages.len(), 4);
         assert!(Conversation::load(folder.join("none.jsonl")).is_none());
         // A tool use left unanswered in the middle of the history is answered right after it; a result that answers
-        // nothing goes.
+        // nothing goes. The mending is a line of its own: every line before it stays.
         let middle = Conversation::file(&folder, "s2");
         let mut broken = Conversation::new(middle.clone());
         broken.push(Message::user("A."));
@@ -458,38 +481,34 @@ mod tests {
             content: vec![Block::ToolResult { id: "stray".into(), text: "x".into(), is_error: false, images: Vec::new() }],
         });
         broken.push(Message::user("B."));
+        let lines = std::fs::read_to_string(&middle).unwrap().lines().count();
         let mended = Conversation::load(middle.clone()).unwrap();
         let Block::ToolResult { id, text, .. } = &mended.messages[2].content[0] else { panic!("{:?}", mended.messages) };
         assert_eq!((id.as_str(), text.as_str()), ("t1", INTERRUPTED));
         assert_eq!(mended.messages[2].content[1], Block::Text { text: "Meanwhile.".into() });
         assert_eq!(mended.messages.len(), 5, "the stray result's message is gone");
-        assert_eq!(Conversation::load(middle).unwrap().messages, mended.messages, "written anew, whole");
-        // The mode it switched to is kept.
+        let text = std::fs::read_to_string(&middle).unwrap();
+        assert_eq!(text.lines().count(), lines + 1);
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["mended"]["from"], 2);
+        assert_eq!(Conversation::load(middle).unwrap().messages, mended.messages, "nothing more to mend");
+        // The mode it switched to, and a window learnt, are kept.
         let mut switched = Conversation::load(path.clone()).unwrap();
         switched.set_mode("accept-edits");
-        assert_eq!(Conversation::load(path.clone()).unwrap().mode.as_deref(), Some("accept-edits"));
+        switched.set_window("kimi-k3.1-pro", 131_072);
+        let reloaded = Conversation::load(path.clone()).unwrap();
+        assert_eq!(reloaded.mode.as_deref(), Some("accept-edits"));
+        assert_eq!(reloaded.windows.get("kimi-k3.1-pro"), Some(&131_072));
         // A new one with the same id sets the old one aside.
+        drop((loaded, again, switched, reloaded));
         let fresh = Conversation::new(path.clone());
         assert!(fresh.messages.is_empty() && path.with_extension("jsonl.before").exists());
-        // Only the newest are kept.
-        for n in 0..4 {
-            std::fs::write(folder.join(format!("old{n}.jsonl")), "").unwrap();
-        }
-        prune(&folder, &path, 2);
-        let left = std::fs::read_dir(&folder)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-            .count();
-        assert_eq!(left, 2, "two kept besides the current one");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
-    fn a_compacted_conversation_is_written_anew_the_one_before_kept() {
-        let folder = std::env::temp_dir().join(format!("polybius-compacted-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
+    fn a_compaction_is_a_line_added_and_nothing_before_it_is_lost() {
+        let folder = folder("compacted");
         let path = Conversation::file(&folder, "s1");
         let mut conversation = Conversation::new(path.clone());
         for n in 0..4 {
@@ -499,31 +518,72 @@ mod tests {
         conversation.set_todos(json!([{ "content": "Ship", "status": "pending" }]));
         conversation.set_mode("accept-edits");
         let before = conversation.messages.clone();
-        let summary = Message::user("<summary>Requests 0 to 2, done.</summary>");
-        let compacted: Vec<Message> = std::iter::once(summary.clone()).chain(before[6..].iter().cloned()).collect();
-        let compaction = Compaction { at: 1_700_000_000_000, replaced: 6, before_tokens: 90_000 };
-        let kept = conversation.compacted(compacted.clone(), compaction.clone()).unwrap();
-        assert_eq!(kept, folder.join("s1.1.jsonl"));
-        assert_eq!((conversation.messages.clone(), conversation.compactions), (compacted.clone(), 1));
-        // The file begins with its compaction, then its messages, its plan and its mode as before.
-        let text = std::fs::read_to_string(&path).unwrap();
-        let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        assert_eq!(first, json!({ "compacted": { "at": 1_700_000_000_000_i64, "replaced": 6, "before_tokens": 90_000 } }));
-        let loaded = Conversation::load(path.clone()).unwrap();
-        assert_eq!(loaded.messages, compacted);
-        assert_eq!((loaded.compacted.as_ref(), loaded.compactions), (Some(&compaction), 1));
+        let written = std::fs::read_to_string(&path).unwrap();
+        // The turn under way opened with request 3, kept after the summary; the newest from its answer on.
+        let compaction = Compaction {
+            at: 1_700_000_000_000,
+            replaced: 6,
+            before_tokens: 90_000,
+            summary: "<summary>Requests 0 to 2, done.</summary>".into(),
+            from: 7,
+            opening: vec![before[6].clone()],
+        };
+        conversation.compacted(compaction.clone()).unwrap();
+        let expected = vec![Message::user(compaction.summary.clone()), before[6].clone(), before[7].clone()];
+        assert_eq!(conversation.messages, expected);
+        // The file is what it was, and one line more: nothing before is lost.
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.starts_with(&written));
+        let last: Value = serde_json::from_str(now.lines().last().unwrap()).unwrap();
+        assert_eq!(last["compacted"]["from"], 7);
+        assert_eq!(last["compacted"]["summary"], "<summary>Requests 0 to 2, done.</summary>");
+        // Loaded, it is rebuilt from that line; what came after goes on from there; the plan and the mode stay.
+        let mut loaded = Conversation::load(path.clone()).unwrap();
+        assert_eq!(loaded.messages, expected);
         assert_eq!((loaded.todos[0]["content"].as_str(), loaded.mode.as_deref()), (Some("Ship"), Some("accept-edits")));
-        // The one before is kept whole, beside it.
-        assert_eq!(Conversation::load(kept.clone()).unwrap().messages, before);
-        // Written anew (mended), its compaction stays; compacted again, the next one before is kept by the next number.
-        loaded.rewrite();
-        let mut again = Conversation::load(path.clone()).unwrap();
-        assert_eq!(again.compacted, Some(compaction.clone()));
-        again.push(Message::user("Request 4."));
-        let second = again.compacted(vec![Message::user("<summary>All of it.</summary>")], compaction).unwrap();
-        assert_eq!(second, folder.join("s1.2.jsonl"));
-        assert_eq!(Conversation::load(second).unwrap().messages.len(), compacted.len() + 1);
-        assert_eq!(Conversation::load(path).unwrap().messages.len(), 1);
+        loaded.push(Message::user("Request 4."));
+        // Compacted again: from the last such line on.
+        let again = Compaction { summary: "<summary>All of it.</summary>".into(), from: 3, opening: Vec::new(), ..compaction };
+        loaded.compacted(again).unwrap();
+        let loaded = Conversation::load(path.clone()).unwrap();
+        assert_eq!(loaded.messages, vec![Message::user("<summary>All of it.</summary>"), Message::user("Request 4.")]);
+        // A torn line after it is cut off, and the compacted conversation loads as it was.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"compacted\":{\"at\":").unwrap();
+        assert_eq!(Conversation::load(path.clone()).unwrap().messages, loaded.messages);
+        // Every message ever said is still in the file.
+        let text = std::fs::read_to_string(&path).unwrap();
+        for n in 0..5 {
+            assert!(text.contains(&format!("Request {n}.")), "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_and_never_a_running_sessions_file() {
+        let folder = folder("prune");
+        let current = Conversation::file(&folder, "now");
+        let _now = Conversation::new(current.clone());
+        let old = std::time::SystemTime::now() - PRUNED_AFTER - std::time::Duration::from_secs(3600);
+        let aged = |name: &str, back: u64| {
+            let path = folder.join(format!("{name}.jsonl"));
+            std::fs::write(&path, "").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(old - std::time::Duration::from_secs(back)).unwrap();
+            path
+        };
+        let paths: Vec<PathBuf> = (0..4).map(|n| aged(&format!("old{n}"), n)).collect();
+        // Another agent's session runs on the oldest: it holds it.
+        let running = Conversation::load(paths[3].clone()).unwrap();
+        // One changed lately is kept, however many are newer.
+        let recent = folder.join("recent.jsonl");
+        std::fs::write(&recent, "").unwrap();
+        prune(&folder, &current, 2);
+        let left: Vec<bool> = paths.iter().map(|p| p.exists()).collect();
+        assert_eq!(left, [true, false, false, true], "the newest kept, the running one kept");
+        assert!(recent.exists() && current.exists());
+        drop(running);
+        prune(&folder, &current, 2);
+        assert!(!paths[3].exists(), "once it no longer runs, it goes");
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
