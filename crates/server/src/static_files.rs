@@ -621,7 +621,7 @@ mod tests {
     async fn a_compression_outlives_the_request_that_began_it() {
         let folder = scratch("given-up");
         let file = folder.join("app.js");
-        let script: String = (0..400_000).map(|i| format!("let given{i} = {};\n", i * 7919 % 100_003)).collect();
+        let script: String = (0u64..400_000).map(|i| format!("let given{i} = {};\n", i * 7919 % 100_003)).collect();
         let length = script.len();
         let response = Response::builder()
             .header(header::CONTENT_TYPE, "application/javascript")
