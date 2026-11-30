@@ -1680,7 +1680,11 @@ async function steps(page) {
 	// that shows it, the median of many), and scrolling makes the page lay nothing out again. The budgets hold on this
 	// machine's software drawing, which is slower than a computer's graphics card: a blur laid where nothing passes
 	// under it, or a pane's blurs made to work out another's afresh, took each frame from about 25 ms to about 100. A
-	// slow moment of a busy machine is measured again (three times at most) before it fails.
+	// slow moment of a busy machine is measured again (three times at most) before it fails. WebKit's drawing on the
+	// processor (a GL emulator, as the browsers under test keep off the trainings' card) is slower than Chromium's
+	// and Gecko's: its budgets are its own, about one and a half times its best on a quiet machine (Amon,
+	// 2026-11-30). What guards each engine against slowing down is the comparison with the live version, made in all
+	// three (`tools/speed-vs-live.sh`).
 	await test(page, "the app stays quick: typing, moving the caret and scrolling a long conversation", async () => {
 		const bodies = ["A short line.", "A longer message with **bold** words and `code`, going on for a while so that it wraps over two lines at least on a wide screen.", "- a list\n- of things\n- three", "```rust\nfn main() {\n    println!(\"hi\");\n}\n```", "> a quote\n\nand an answer"]
 		for (let i = 0; i < 60; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `${i}: ${bodies[i % bodies.length]}`, thread_root: null})
@@ -1716,7 +1720,7 @@ async function steps(page) {
 			}
 			return {ms: median(times), layouts: (await layouts()) - before}
 		}
-		const BUDGET = {typing: 60, caret: 60, erasing: 60, scroll: 80}
+		const BUDGET = ENGINE === "webkit" ? {typing: 100, caret: 100, erasing: 100, scroll: 200} : {typing: 60, caret: 60, erasing: 60, scroll: 80}
 		// The profile mode, to find what makes a key slow: with `POLYBIUS_E2E_PROFILE` naming a folder, the first
 		// attempt's keys (typed, the caret moved, erased) are recorded there, in Chromium only (another engine has no
 		// profiler: it refuses the step), as three files:
