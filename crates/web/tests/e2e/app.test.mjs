@@ -17,7 +17,7 @@
 
 import assert from "node:assert/strict"
 import {spawn, execFileSync} from "node:child_process"
-import {existsSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
+import {existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
 import {tmpdir, networkInterfaces} from "node:os"
 import {join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
@@ -293,6 +293,42 @@ let serverHeard = 0
 function panicsIn(said) {
 	const lines = said.split("\n")
 	return lines.flatMap((line, i) => (/ panicked at /.test(line) ? [`${line.trim()} ${(lines[i + 1] || "").trim()}`] : []))
+}
+
+// How busy the machine's processors are, all of them together, over `ms` (0 to 1; null where it cannot be read).
+async function busy(ms) {
+	const read = () => {
+		try {
+			const [, ...n] = readFileSync("/proc/stat", "utf8").split("\n")[0].trim().split(/\s+/).map(Number)
+			return {total: n.reduce((a, b) => a + b, 0), idle: n[3] + n[4]}
+		} catch {
+			return null
+		}
+	}
+	const before = read()
+	await sleep(ms)
+	const after = read()
+	if (!before || !after || after.total === before.total) return null
+	return 1 - (after.idle - before.idle) / (after.total - before.total)
+}
+
+// Waits until the machine is quiet: under a quarter of its processors busy, twice running over three seconds,
+// whatever else uses them (a build, a training's checks); it says when it waits and how long it did.
+async function quiet() {
+	const started = Date.now()
+	let calm = 0
+	let told = false
+	while (calm < 2) {
+		const now = await busy(3000)
+		if (now === null) return
+		if (now < 0.25) calm++
+		else {
+			calm = 0
+			if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy)`)
+			told = true
+		}
+	}
+	if (told) console.log(`  quiet after ${Math.round((Date.now() - started) / 1000)} s`)
 }
 
 async function test(page, name, body) {
@@ -1761,6 +1797,8 @@ async function steps(page) {
 		const profile = process.env.POLYBIUS_E2E_PROFILE
 		let said = ""
 		for (let attempt = 1; attempt <= 3; attempt++) {
+			// (WebKit's measure, drawn on the processor here, swings with what else uses it: it waits for a quiet machine.)
+			if (ENGINE === "webkit") await quiet()
 			await page.click(".pbx-editor")
 			if (profile && attempt === 1) {
 				await page.send("Profiler.enable", {})
