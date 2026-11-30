@@ -436,7 +436,6 @@ pub(crate) mod tests {
         let at = started();
         let provider = crate::providers::Stored {
             id: 3,
-            name: "Local".into(),
             kind: "openai-compatible".into(),
             url,
             sealed: None,

@@ -88,7 +88,6 @@ const LISTING: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub struct Stored {
     pub id: Id,
-    pub name: String,
     pub kind: String,
     pub url: String,
     pub sealed: Option<String>,
@@ -116,13 +115,13 @@ fn purpose(id: Id) -> String {
     format!("provider:{id}")
 }
 
-/// Every provider the workspace may use (the shared ones, and its own), the shared ones first, then by name.
+/// Every provider the workspace may use (the shared ones, and its own), the shared ones first, then in the order they were made.
 pub async fn all(state: &AppState) -> ApiResult<Vec<Stored>> {
     let conn = state.accounts.conn().await;
     let mut rows = conn
         .query(
-            "SELECT id, name, kind, url, key_sealed, key_hint, workspace_id IS NULL AS shared FROM providers
-             WHERE workspace_id IS NULL OR workspace_id = ?1 ORDER BY shared DESC, name, id",
+            "SELECT id, kind, url, key_sealed, key_hint, workspace_id IS NULL AS shared FROM providers
+             WHERE workspace_id IS NULL OR workspace_id = ?1 ORDER BY shared DESC, id",
             [state.workspace.id],
         )
         .await?;
@@ -130,12 +129,11 @@ pub async fn all(state: &AppState) -> ApiResult<Vec<Stored>> {
     while let Some(row) = rows.next().await? {
         found.push(Stored {
             id: row.get(0)?,
-            name: row.get(1)?,
-            kind: row.get(2)?,
-            url: row.get(3)?,
-            sealed: row.get(4)?,
-            hint: row.get(5)?,
-            shared: row.get::<i64>(6)? != 0,
+            kind: row.get(1)?,
+            url: row.get(2)?,
+            sealed: row.get(3)?,
+            hint: row.get(4)?,
+            shared: row.get::<i64>(5)? != 0,
         });
     }
     Ok(found)
