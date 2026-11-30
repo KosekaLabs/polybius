@@ -24,7 +24,7 @@ The sizes, counts and times Polybius holds to, in one place: messages, files, na
 
 ## Agents
 
-- Subagents at once: 0 to 10, as the heads set (4 until set).
+- Subagents at once: at least one, with no upper limit, as the heads set (4 until set).
 - Session limit: 1, 2, 3, 6, 12 or 24 hours, or unlimited; told to round up near it, closed 10 minutes after it.
 - Foreground commands: 10 seconds to 10 minutes, as the heads set; longer ones go to the background.
 - Context: rolled over before full; when idle past 100K to 1M tokens (250K until set).
@@ -36,6 +36,7 @@ The sizes, counts and times Polybius holds to, in one place: messages, files, na
 - `unpack`: archives up to 2 GB; 20,000 files and 4 GB unpacked. `transcribe`: an hour of a file at a time, files up to 2 GB.
 - The browser: 12 tabs an agent; a page's text 12,000 characters at a time; a screenshot 1,280 pixels wide and up to 4,000 high.
 - Memory: a memory's text 4,000 characters (a skill's 16,000); a session's core about 1,500 tokens.
+- Tasks: a title 200 characters, a task's text 16,000, a note (what landed, a patch's final solution, why it was dropped, what the review found) 8,000; a list shows its latest 50 closed tasks. `tasks` shows each task's text up to 600 characters (`task` shows it whole).
 
 ## Server
 

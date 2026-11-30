@@ -87,8 +87,9 @@ function layersFor(reach, ramp, curve, step, cap) {
 }
 
 // A field's ramp: `--blur-ramp` where it has one (a registered length, so read in px), within the field; else the
-// whole field. The blur grows along it as `--blur-gain` times the distance's power `curve` (½ the square: the blur at
-// a distance d, in ramps, is ¼ d² of the full one), so it is full a little past `--blur-ramp`: where that reaches 1.
+// whole field. The blur grows along it as `--blur-gain` times the distance's power `curve` (with the gain 0.25 and the
+// curve 2, a quarter of the square: the blur at a distance d, in ramps, is ¼ d² of the full one), so it is full past
+// `--blur-ramp`, where that reaches 1 (at 2 ramps).
 function rampOf(style, reach, curve) {
 	const ramp = token(style, "--blur-ramp", 0)
 	const gain = token(style, "--blur-gain", 1)

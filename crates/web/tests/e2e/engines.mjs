@@ -1,20 +1,18 @@
-// The browser test's page in another engine than Chromium: Gecko (Firefox), through Playwright, which drives it over
-// its own protocol. The steps speak Chromium's DevTools protocol to their page (`page.send`); this page answers the part
-// of it they use, in Playwright's words, so the same steps run in Gecko. What has no counterpart there (a virtual
-// passkey, touch, the profiler and the trace, the layout counter, a phone's screen) is refused with `Unsupported`, and
-// the steps that need it say so and leave it out in that engine.
+// The browser test's page in another engine than Chromium: Gecko (Firefox) or WebKit, through Playwright, which drives
+// each over its own protocol. The steps speak Chromium's DevTools protocol to their page (`page.send`); this page
+// answers the part of it they use, in Playwright's words, so the same steps run in Gecko and WebKit. What has no
+// counterpart there (a virtual passkey, touch, the profiler and the trace, the layout counter, a phone's screen) is
+// refused with `Unsupported`, and the steps that need it say so and leave it out in that engine.
 //
-//   POLYBIUS_E2E_ENGINE=firefox POLYBIUS_PLAYWRIGHT=<folder holding node_modules/playwright-core>
+//   POLYBIUS_E2E_ENGINE=firefox|webkit POLYBIUS_PLAYWRIGHT=<folder holding node_modules/playwright-core>
 //
 // Playwright is not a dependency of Polybius: it is looked for where `POLYBIUS_PLAYWRIGHT` says, with its browsers
-// where `PLAYWRIGHT_BROWSERS_PATH` says (`npx playwright-core install firefox` puts them there).
+// where `PLAYWRIGHT_BROWSERS_PATH` says (`npx playwright-core install firefox webkit` puts them there).
 
 import {createRequire} from "node:module"
 import {join} from "node:path"
 
 export class Unsupported extends Error {}
-
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
 // Playwright's module for `engine` ("firefox", "webkit").
 export function engineOf(engine) {
@@ -58,7 +56,6 @@ export class EnginePage {
 		this.crashes = []
 		this.console = []
 		this.held = []
-		this.target = null
 		this.nodes = new Map()
 		this.routes = []
 		tab.on("console", (m) => {
@@ -169,14 +166,3 @@ export class EnginePage {
 		await this.context.close().catch(() => {})
 	}
 }
-
-// What a step that needs only Chromium says in another engine.
-export async function onlyIn(page, what) {
-	if (page instanceof EnginePage) {
-		console.log(`  (left out in ${page.engine}: ${what})`)
-		return true
-	}
-	return false
-}
-
-export {sleep}
