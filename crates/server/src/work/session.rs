@@ -1290,6 +1290,12 @@ pub(super) async fn release_all(among: fn(Place) -> bool, within: Duration, told
     places.len()
 }
 
+/// The reviews counted for tasks in the session at `seat` (see `subagents::review_for`, `unreview`), written into its
+/// kept record at once, if a keeper holds it: a crash before its next change never makes a review count again.
+pub(crate) async fn reviews_kept(state: &AppState, seat: Seat) {
+    kept::subagents(&state.db, seat.agent, seat.place, crate::subagents::snapshot(seat)).await;
+}
+
 /// The messages sessions taken back after a restart were given and had not answered yet: they answer them, so they do
 /// not run again (see `pending`).
 static TAKEN_BACK: LazyLock<Mutex<std::collections::HashSet<Id>>> = LazyLock::new(Default::default);

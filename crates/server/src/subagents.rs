@@ -67,8 +67,8 @@ struct Ledger {
     descriptions: HashMap<String, String>,
     /// When each was first seen (ms).
     seen_at: HashMap<String, i64>,
-    /// Each agent's subagents that ran to their end, the latest last (at most `FINISHED_KEPT`): where each ran, when
-    /// it began, what it was started for, and the task it was counted for as its review, if it was. A task is closed
+    /// Each agent's subagents that ran to their end, by when each began, the latest last (at most `FINISHED_KEPT`):
+    /// where each ran, when it began, what it was started for, and the task it was counted for as its review, if it was. A task is closed
     /// only once one ran since it began, in the place it is closed from, counted for no other (see `review_for`).
     finished: HashMap<Id, std::collections::VecDeque<Finished>>,
 }
@@ -117,12 +117,15 @@ impl Ledger {
         }
     }
 
-    /// Keeps a subagent that ran to its end, among its agent's latest (at most `FINISHED_KEPT`).
+    /// Keeps a subagent that ran to its end, among its agent's latest (at most `FINISHED_KEPT`), in its place by when
+    /// it began (one that began earlier may end later, and several sessions' come back from a restart one after the
+    /// other): the earliest begun goes first.
     fn keep_finished(&mut self, finished: Finished) {
         let kept = self.finished.entry(finished.seat.agent).or_default();
         let same = |f: &Finished| f.seat == finished.seat && f.began == finished.began && f.description == finished.description;
         if !kept.iter().any(same) {
-            kept.push_back(finished);
+            let at = kept.partition_point(|f| f.began <= finished.began);
+            kept.insert(at, finished);
             while kept.len() > FINISHED_KEPT {
                 kept.pop_front();
             }
@@ -293,9 +296,11 @@ pub fn ended(seat: Seat) {
     }
 }
 
-/// The review the task `task` needs before it is closed from `seat` (see `tasks`): the latest of the agent's subagents
-/// that ran there to its end, began at `since` or later (when the task began), and was counted for no other task;
-/// counted for this one from now on (see `unreview` should the task not close after all). None if there is none.
+/// The review the task `task` needs before it is closed from `seat` (see `tasks`): the latest begun of the agent's
+/// subagents that ran there to its end, began at `since` or later (when the task began), and was counted for no other
+/// task; counted for this one from now on (see `unreview` should the task not close after all), which the caller writes
+/// into the session's kept record at once (`work::reviews_kept`), so a crash never makes it count again. None if there
+/// is none.
 pub fn review_for(seat: Seat, since: i64, task: Id) -> Option<Finished> {
     let mut ledger = ledger();
     let found = ledger
@@ -719,6 +724,22 @@ mod tests {
         restore(seat, &kept);
         assert_eq!(review_for(seat, 0, 2).map(|f| f.reviewed), Some(Some(2)));
         assert!(review_for(seat, 0, 3).is_none());
+        // Several sessions' come back one after the other: they are kept by when each began, the latest begun counted
+        // first, the earliest dropped first.
+        let other = Seat::new((9_902, None), claude.id);
+        let earlier = json!({ "finished": [{ "began": 10, "description": "earlier" }] });
+        let later = json!({ "finished": [{ "began": 30, "description": "later" }, { "began": 20, "description": "between" }] });
+        ledger().finished.remove(&claude.id);
+        restore(other, &later);
+        restore(seat, &earlier);
+        let began: Vec<i64> = ledger().finished[&claude.id].iter().map(|f| f.began).collect();
+        assert_eq!(began, [10, 20, 30]);
+        assert_eq!(review_for(other, 0, 4).map(|f| f.description), Some("later".into()));
+        for n in 0..FINISHED_KEPT {
+            finished(other, 100 + i64::try_from(n).unwrap(), "more");
+        }
+        assert!(review_for(seat, 0, 5).is_none(), "the earliest begun dropped first");
+        ledger().finished.remove(&claude.id);
         // (A snapshot from before: those at work alone.)
         restore(seat, &json!([{ "id": "old1", "stage": "running", "began": 5 }]));
         assert_eq!(at_work_in(seat), 1);
