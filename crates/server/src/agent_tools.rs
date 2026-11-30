@@ -21,9 +21,12 @@
 //! call may do is checked here, never taken from the container: the socket stands for its piece of work, and so for
 //! who asked it (the head who turned them on, for a scheduled wake-up).
 //!
-//! - The agent writes to any party (in its direct conversation with them), and in a channel only if the asker is in it
-//!   (the agent joins it, as a mention would have it). At most 10 messages a minute in a piece of work (posted or
-//!   sent), none empty, each recorded with who asked.
+//! - The agent writes to any party (in its direct conversation with them), and in a channel only if it is in it (its
+//!   access to a channel is its own membership) and the asker too. At most 10 messages a minute in a piece of work
+//!   (posted or sent), none empty, each recorded with who asked.
+//! - Each call of its one session is for a request (`for_request`): the one it names (`for`), else the one open, else
+//!   the one it works on now; a call that acts for someone is refused while several people's requests are open and it
+//!   names none.
 //! - The agent reads only where it is a party (its own direct conversations, the channels it is in), and only what the
 //!   asker can see too (a member, the other party of that direct conversation, or a head): what it reads goes back
 //!   to them. The same holds for the drafts it sees.
@@ -525,9 +528,16 @@ const MEMORY_ONLY_FLAG: &str = "--memory-only";
 
 /// What the agent is told about the tools (`asker`: who asked the work; `here`: how the tools name the place it was
 /// asked in, where it answers through its draft, if they can).
-pub fn told(asker: &User, here: Option<&str>) -> String {
+pub fn told(asker: &User, here: Option<&str>, one_session: bool) -> String {
     let asker = &asker.display_name;
     let answer = match here {
+        // (The agent's one session: each request where it was asked.)
+        Some(_) if one_session => "Answer each request that way, in the place it was asked (its notice names it, with \
+            the arguments that reach it): as soon as you start writing your answer, write it as your draft there, add \
+            to it as you go and attach what helps, then send it. What you send is all anyone sees: text you write \
+            outside a tool call reaches no one, so once it is sent, end your turn without more words. If you sent a short \
+            acknowledgment there first, send your answer there too once the work is done."
+            .to_owned(),
         Some(here) => format!(
             "Answer this request that way, here ({here}): as soon as you start writing your answer, write it as your \
              draft, add to it as you go and attach what helps, then send it. What you send is all anyone sees: text you \
@@ -682,7 +692,11 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     }
     let tool = request.as_ref().and_then(|r| r["tool"].as_str()).unwrap_or_default().to_owned();
     let answer = match request {
-        Some(request) => call(state, caller, calls, &tool, &request["arguments"]).await,
+        // (Each call is for a request of the agent's: the one it names, else the one open, else what it works on.)
+        Some(request) => match for_request(state, caller, calls, &tool, &request["arguments"]).await {
+            Ok(caller) => call(state, &caller, calls, &tool, &request["arguments"]).await,
+            Err(problem) => Err(problem),
+        },
         None => Err("The call was too large or could not be read.".to_owned()),
     };
     let answer = match answer {
@@ -695,6 +709,73 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         }
     };
     let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+}
+
+/// The tools that act in someone's name or change what lasts: with several people's requests open and none named
+/// (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
+const FOR_SOMEONE: [&str; 13] = [
+    "update", "terminal", "server_list", "server_read", "server_run", "log", "archive", "release", "remember", "task", "job",
+    "watch", "location",
+];
+
+/// The request a call of the agent's session is for, as its caller (whose rights, in which place): the one its `for`
+/// names (a request of the agent's open, or answered in the last day: then never to write in someone's name); without
+/// it, the one request open if there is only one; otherwise what the session works on now (its focus, as `Following`
+/// has it), but for a tool that acts for someone (`FOR_SOMEONE`), refused while several people's requests are open.
+async fn for_request(
+    state: &AppState,
+    caller: &Caller,
+    calls: &Calls,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Caller, String> {
+    if caller.place.is_none() || calls.importing() {
+        return Ok(caller.clone());
+    }
+    let agent = caller.agent.id;
+    let open = crate::pending::of_agent(&state.db, agent).await;
+    let in_name = matches!(tool, "post" | "send") && arguments["in_their_name"] == true;
+    let request = match arguments.get("for").and_then(Value::as_i64) {
+        Some(id) => match open.iter().find(|p| p.message == id) {
+            Some(found) => Some(found.clone()),
+            None => {
+                let lately = crate::pending::answered_lately(agent).into_iter().map(|(p, _)| p).find(|p| p.message == id);
+                let Some(lately) = lately else {
+                    return Err(format!(
+                        "Message {id} is no request of yours, open or answered in the last day: `for` names the message \
+                         of a request you were asked (each notice names it)."
+                    ));
+                };
+                if in_name {
+                    return Err(format!(
+                        "Your request of message {id} is answered: in someone's name, write only for a request still open."
+                    ));
+                }
+                Some(lately)
+            }
+        },
+        None if open.len() == 1 => open.first().cloned(),
+        None => {
+            let mut whose: Vec<(Place, Id)> = open.iter().map(|p| (p.place, p.asker)).collect();
+            whose.sort_unstable();
+            whose.dedup();
+            if whose.len() > 1 && (FOR_SOMEONE.contains(&tool) || in_name) {
+                let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+                let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+                let listed: Vec<String> =
+                    open.iter().map(|p| format!("message {} (asked by {} in channel {})", p.message, named(p.asker), p.place.0)).collect();
+                return Err(format!(
+                    "Several people's requests are open: say which one this call is for with `for`, the message of its \
+                     request ({}).",
+                    listed.join(", ")
+                ));
+            }
+            None
+        }
+    };
+    let Some(request) = request else { return Ok(caller.clone()) };
+    let asker = crate::auth::user_by_id(&state.db, request.asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
+    Ok(Caller { asker, place: Some(request.place), ..caller.clone() })
 }
 
 /// Does what a tool is called for, for `caller`: what it answers, or why it cannot.
@@ -953,8 +1034,9 @@ async fn may_write_for(state: &AppState, caller: &Caller, place: &Target) -> Res
     }
 }
 
-/// Where the agent writes to `place`: the conversation (its direct one with a party, opened the first time; a channel,
-/// which it joins if it is not in it), how it is named, and the thread `thread` names in it.
+/// Where the agent writes to `place`: the conversation (its direct one with a party, opened the first time; a channel it
+/// is in: its access to a channel is its own membership, which the heads and the channel's leads give), how it is
+/// named, and the thread `thread` names in it.
 async fn enter(
     state: &AppState,
     agent: &User,
@@ -968,8 +1050,13 @@ async fn enter(
             (direct, format!("@{}", party.username))
         }
         Target::Channel(channel) => {
-            let said = format!("#{}", channel.name);
-            (crate::chat::add_member(state, channel, agent.id).await.map_err(failed)?, said)
+            if !channel.members.contains(&agent.id) {
+                return Err(format!(
+                    "You are not in #{}: you write only in the channels you are in (its leads or a head add you).",
+                    channel.name
+                ));
+            }
+            (channel.clone(), format!("#{}", channel.name))
         }
     };
     let thread_root = thread_in(state, &channel, thread).await?;
@@ -1702,6 +1789,10 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
+        // (Every workspace tool may name the request it is for: see `for_request`.)
+        for tool in tools.iter_mut() {
+            tool["inputSchema"]["properties"]["for"] = json!({ "type": "integer", "description": FOR });
+        }
         // Polybius's own tools for files, commands and the web first, run in the container (see `harness::native::tools`).
         let own = crate::harness::native::tools::listing();
         tools.splice(0..0, own);
@@ -1716,6 +1807,11 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     }
     listed
 }
+
+/// What a workspace tool's `for` is.
+const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
+    place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
+    that acts for someone needs it.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
@@ -2664,6 +2760,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn each_call_of_the_session_is_for_a_request_of_the_agents() {
+        let (state, data, users) = workspace("for-requests").await;
+        let calls = Calls::default();
+        let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
+        // Its session works for Cy now (its focus), in #team.
+        let working = Caller { place: Some((3, None)), ..caller(&users, 2) };
+        let call = |tool: &'static str, arguments: Value| {
+            let (state, working, calls) = (&state, working.clone(), &calls);
+            async move { for_request(state, &working, calls, tool, &arguments).await }
+        };
+        // No request open: as it is.
+        assert_eq!(call("task", json!({})).await.unwrap().asker.id, users[2].id);
+        // One open: that one's person and place.
+        crate::pending::accept(&state.db, 101, (3, Some(5)), ada.id, agent.id).await;
+        let got = call("post", json!({})).await.unwrap();
+        assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))));
+        // Two people's open: what acts for someone needs `for`; anything else goes on with its focus.
+        crate::pending::accept(&state.db, 102, (3, None), bo.id, agent.id).await;
+        assert!(call("task", json!({})).await.err().unwrap_or_default().contains("say which one this call is for"));
+        assert!(call("post", json!({ "in_their_name": true })).await.is_err());
+        assert_eq!(call("read", json!({})).await.unwrap().asker.id, users[2].id);
+        let got = call("task", json!({ "for": 102 })).await.unwrap();
+        assert_eq!((got.asker.id, got.place), (bo.id, Some((3, None))));
+        // A message that is no request of its: refused.
+        assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
+        // Answered, a request may still be named, but never to write in someone's name.
+        crate::pending::answered(&state.db, agent.id, &[101]).await;
+        assert_eq!(call("task", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
+        assert!(call("post", json!({ "for": 101, "in_their_name": true })).await.err().unwrap_or_default().contains("is answered"));
+        // Every workspace tool may name it.
+        let listed = listing(false, Offered::WithMemory);
+        assert!(listed["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "post").all(|t| t["inputSchema"]["properties"]["for"].is_object()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn channels_are_found_by_slug_display_name_or_id() {
         let (state, data, _) = workspace("find-channel").await;
         state
@@ -2979,8 +3112,9 @@ pub(crate) mod tests {
         // Taken back from the agent: no more, for anyone.
         crate::updates::grant(&state, users[3].id, false, None).await.unwrap();
         assert!(update(&ada).await.starts_with("You may not update Polybius"));
-        assert!(told(&users[0], None).contains("`update` updates Polybius"));
-        assert!(told(&users[0], None).contains("`version` says which version runs"));
+        assert!(told(&users[0], None, false).contains("`update` updates Polybius"));
+        assert!(told(&users[0], None, false).contains("`version` says which version runs"));
+        assert!(told(&users[0], Some("`to` @ada"), true).contains("Answer each request that way, in the place it was asked"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3103,10 +3237,11 @@ pub(crate) mod tests {
         call(&state, &bo, &calls, "post", &json!({ "to": "#team", "text": "Me too.", "thread": 2 })).await.unwrap();
         let thread = crate::chat::messages_in(&state.db, 3, Some(1), None).await.unwrap();
         assert_eq!(thread.last().unwrap().body, "Me too.");
-        // The agent writes where it chooses: it joins a channel it is not in, whoever asked (it is autonomous).
-        call(&state, &bo, &calls, "post", &post("#design", "Done.")).await.unwrap();
+        // Never in a channel it is not in, whoever asked: its access to a channel is its own membership.
+        let refused = call(&state, &bo, &calls, "post", &post("#design", "Done.")).await.unwrap_err();
+        assert!(refused.contains("You are not in #design"), "{refused}");
         let design = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
-        assert!(design.members.contains(&users[3].id));
+        assert!(!design.members.contains(&users[3].id));
         // Never empty, nor to itself, nor anywhere unknown.
         assert!(call(&state, &bo, &calls, "post", &post("@cy", "  ")).await.is_err());
         let bare = call(&state, &bo, &calls, "post", &post("@cy", "Live since 00:04.")).await.unwrap_err();

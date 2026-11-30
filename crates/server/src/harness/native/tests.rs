@@ -878,9 +878,11 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     let caller = crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) };
     let answer = super::requests(&state, &caller).await;
     assert_eq!(answer["ok"], true);
+    // (The agent's one session's, whatever place; never another agent's.)
     let listed = answer["requests"].as_array().unwrap();
-    assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 3, 4]);
     assert_eq!((listed[0]["place"].as_str(), listed[0]["asker"].as_str()), (Some("#team, thread 1"), Some("@bo")));
+    assert_eq!(listed[2]["place"].as_str(), Some("#general"));
     assert!(listed[0]["since"].as_str().unwrap().contains('('));
     // Over the socket, as the harness asks it.
     let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
@@ -890,9 +892,9 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     // Answered, a request is no longer open.
     crate::pending::answered(&state.db, claude.id, &[2]).await;
     let answer = super::requests(&state, &crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
-    assert_eq!(answer["requests"].as_array().unwrap().len(), 1);
-    // No place, no request.
-    assert_eq!(super::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], json!([]));
+    assert_eq!(answer["requests"].as_array().unwrap().len(), 2);
+    // From wherever the session is asked: the same.
+    assert_eq!(super::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], answer["requests"]);
     drop(tools);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
