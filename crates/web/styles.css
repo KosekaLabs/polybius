@@ -435,6 +435,10 @@
 				background-color: var(--bg-seen);
 				/* (The glass's sheen and colour over it, as over the blur; then the wash's four glows, fixed.) */
 				background-image: var(--glass-sheen), linear-gradient(var(--glass), var(--glass)), var(--wash-seen);
+				/* (Fixed to the window only while nothing holding the sidebar, it included, is transformed: under a
+				   transform a fixed background scrolls with its element, and the wash painted here would no longer meet
+				   the window's own. Docked, nothing is; the browser test checks it. A drag, which moves the sidebar,
+				   takes the live blur back: data-dragging.) */
 				background-attachment: scroll, scroll, fixed, fixed, fixed, fixed;
 				-webkit-backdrop-filter: none;
 				backdrop-filter: none;
