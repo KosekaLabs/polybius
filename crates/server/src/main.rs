@@ -773,10 +773,9 @@ async fn stop_signal() {
 #[mabe::main]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The MCP servers Claude Code runs in the agent's container (its permission prompt tool, its workspace tools), its
-    // hooks, and Polybius's own harness: nothing else of the server runs there.
+    // The MCP server Claude Code runs in the agent's container (its workspace tools), its hooks, and Polybius's own
+    // harness: nothing else of the server runs there.
     match args.first().map(String::as_str) {
-        Some("mcp-approve") => return approvals::relay(args.get(1)),
         Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2..).unwrap_or_default()),
         // The hook Claude Code runs before each subagent, which asks the server whether it may start.
         Some("subagent-gate") => return subagents::gate(args.get(1)),

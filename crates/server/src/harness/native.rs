@@ -62,8 +62,6 @@ pub struct Config {
     pub resuming: bool,
     /// Whether it is kept between messages, or runs once.
     pub resident: bool,
-    /// Its permission mode (`agents::PERMISSIONS`).
-    pub permissions: String,
     /// The folder of its conversations; what Polybius tells the agent; its memory; the workspace's instructions; its
     /// home.
     pub conversations: PathBuf,
@@ -73,8 +71,6 @@ pub struct Config {
     pub home: PathBuf,
     /// The workspace tools' socket and the relay's flags (what it offers).
     pub workspace: Option<WorkspaceSocket>,
-    /// The approvals' socket, when what the mode does not allow can be asked about.
-    pub approvals: Option<PathBuf>,
     /// The model, when it is fixed (the tests), else asked of the server before each request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<model::Endpoint>,
@@ -124,14 +120,12 @@ impl Harness for Native {
             session: spec.session.to_owned(),
             resuming: spec.resuming,
             resident: spec.resident,
-            permissions: spec.permissions.to_owned(),
             conversations: CONVERSATIONS_SHOWN.into(),
             system: super::claude_code::SYSTEM_SHOWN.into(),
             memory: memory.as_ref().map(|_| MEMORY_SHOWN.into()),
             instructions: Path::new(crate::work::view::WORKSPACE).join(crate::work::INSTRUCTIONS),
             home: spec.view.home().to_path_buf(),
             workspace: Some(workspace),
-            approvals: spec.desk.map(|_| crate::approvals::SOCKET_IN_CONTAINER.into()),
             endpoint: None,
             tmp: None,
             compact_at: spec.compact_at,

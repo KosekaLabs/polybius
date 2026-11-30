@@ -34,6 +34,8 @@ const ERRORS: &[&str] = &[
     "{agent}'s session said nothing for {silence} with nothing of it at work, so it was taken as stuck and closed.",
     "{agent}'s session ended before it could answer.",
     "{agent} proposed a new {file}, but {why}, so it was not put to the heads.",
+    "{agent} proposed a new {file}, but {why}, so it was not put to anyone.",
+    "{agent} proposed a new {file}, but no channel's repository is called {name}, so it was not put to anyone.",
     "{agent} proposed a new conduct for the agents, but {why}, so it was not put to the heads.",
     "{agent}'s changes to #{channel} could not come in yet ({problem}); they are kept for next time.",
 ];

@@ -52,7 +52,7 @@
 //! | `archive.rs` delete | `DeleteChannel` | heads |
 //! | `parties.rs` an agent's name and picture; `agents.rs` view, edit, archiving; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `usage.rs`; `limits.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
 //! | `jobs.rs` stop, work, stop an agent; `running.rs` view, stop | `StopAgentWork` | heads |
-//! | `approvals.rs` decide (instructions, held commits, requests for heads), `post`, `hold_commits`; `work.rs` the prompt | `DecideForHeads` | heads |
+//! | `approvals.rs` decide (the workspace's instructions, held commits), `propose`, `hold_commits`; `work.rs` the prompt | `DecideForHeads` | heads |
 //! | `profiles.rs`; `agent_tools.rs` channels and `read`; `work.rs` copies and the asker's channels; `archive.rs` archived reading; `drafting.rs`; `work/unmerged.rs`; `agent_access.rs` mounts; `approvals.rs` decide outside one's channels; `updates.rs` the announcing channel | `ReachEveryChannel` | heads |
 //! | `chat.rs` edit, picture | `EditChannel` | its leads, heads |
 //! | `chat.rs` invite, remove someone else | `ManageChannelMembers` | its leads, heads (only a head removes a head) |
@@ -60,6 +60,7 @@
 //! | `archive.rs` archive | `ArchiveChannel` | its leads, heads |
 //! | `chat.rs` delete someone's message (pushes included); `files.rs` correct someone's transcript; `pulls.rs` edit someone's pull request | `Moderate` | its leads, heads |
 //! | `tasks.rs` place a task at a rank, move one, order a list; edit or drop someone else's task | `RankTasks` | its leads, heads (the workspace's list: heads) |
+//! | `approvals.rs` decide a proposal for the channel's `AGENTS.md`, `propose_for_channel` | `DecideChannelInstructions` | its leads, heads |
 //! | `agents.rs` `wake_up` (whom a scheduled wake-up is for) | (the head who turned them on, else the first head) | |
 //! | `cli.rs` the person a command acts as | (the first head) | |
 
@@ -203,6 +204,7 @@ pub enum Act {
     ArchiveChannel,
     Moderate,
     RankTasks,
+    DecideChannelInstructions,
 }
 
 impl Act {
@@ -229,7 +231,8 @@ impl Act {
             EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
             | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
             | SetMirror => Scope::Workspace,
-            EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate | RankTasks => Scope::Channel,
+            EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate | RankTasks
+            | DecideChannelInstructions => Scope::Channel,
         }
     }
 
@@ -274,6 +277,7 @@ impl Act {
             ArchiveChannel => words("archive this channel"),
             Moderate => words("change or delete what someone else wrote here"),
             RankTasks => words("change the tasks' order"),
+            DecideChannelInstructions => words("decide what this channel's AGENTS.md says"),
         }
     }
 }
@@ -413,8 +417,15 @@ mod tests {
         Act::ReachEveryChannel,
         Act::SetMirror,
     ];
-    const CHANNEL: [Act; 6] =
-        [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate, Act::RankTasks];
+    const CHANNEL: [Act; 7] = [
+        Act::EditChannel,
+        Act::ManageChannelMembers,
+        Act::GrantLead,
+        Act::ArchiveChannel,
+        Act::Moderate,
+        Act::RankTasks,
+        Act::DecideChannelInstructions,
+    ];
 
     #[test]
     fn each_act_has_its_scope() {

@@ -70,7 +70,7 @@ Only the admins see this: what each agent reaches of the server beyond its conta
 
 - **Graphics cards**: the server's cards in its container (CUDA, Vulkan, wgpu), shared with whatever else runs on them.
 - **Read the server**: it lists folders, reads text files and runs programs that only read, on the whole server beyond its container, as the server's user. Never a file of secrets, and secret-looking values are hidden. For an admin's requests.
-- **Read terminals without asking**: its terminal tool then reads an admin's terminal at once, with no card, secret-looking values hidden. For an admin's requests.
+- **Read terminals**: its terminal tool reads the server's terminals, a snapshot at a time, secret-looking values hidden, with no card. Off, it cannot read them.
 - **Anyone may ask it to read the server**: it reads the server and the terminals for anyone's requests, not only an admin's.
 - **Server reads**: its latest reads of the server, each with what, for whom and how it went.
 - **Server folders**: folders of the server mounted in its container, each read only or read and write, and for whose requests it may write there.

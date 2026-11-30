@@ -1345,59 +1345,6 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     }
                 }
             };
-            let permissions = if setup.permission_modes.is_empty() {
-                view! {}
-            } else {
-                let list = chips(
-                    setup.permission_modes.clone(),
-                    Some(setup.permissions.clone()),
-                    |id| EditAgent { permissions: Some(id), ..EditAgent::default() },
-                    tr("Permissions"),
-                );
-                let hint = match setup.permissions.as_str() {
-                    "plan" => {
-                        tr("It reads and proposes a plan, and carries it out once the plan is approved in the conversation.")
-                    }
-                    "accept-edits" => {
-                        tr("It changes files, which Polybius commits; its commands are approved in the conversation first.")
-                    }
-                    "auto" if through_api => tr("It works on its own: what is hard to undo is approved in the conversation first."),
-                    "auto" => tr(
-                        "It works on its own: Claude Code's check refuses what looks risky, and what is hard to undo is approved in the conversation first.",
-                    ),
-                    _ => tr("It does whatever the work needs, unchecked: its container on the server is the only limit."),
-                };
-                view! {
-                    div {
-                        span(class="label") { (tr("Permissions")) }
-                        div(class="flex flex-wrap gap-1/2") { (list) }
-                        p(class="hint") { (hint) }
-                    }
-                }
-            };
-            // Outside bypass, who approves what it asks in the conversation.
-            let approvals = if setup.approval_choices.is_empty() || setup.permissions == "bypass" {
-                view! {}
-            } else {
-                let list = chips(
-                    setup.approval_choices.clone(),
-                    Some(setup.approvals.clone()),
-                    |id| EditAgent { approvals: Some(id), ..EditAgent::default() },
-                    tr("Approvals"),
-                );
-                let hint = if setup.approvals == "heads" {
-                    tr("What it asks to do appears in the conversation, and only a head can approve it.")
-                } else {
-                    tr("What it asks to do appears in the conversation, for anyone there (or a head) to approve.")
-                };
-                view! {
-                    div {
-                        span(class="label") { (tr("Approvals")) }
-                        div(class="flex flex-wrap gap-1/2") { (list) }
-                        p(class="hint") { (hint) }
-                    }
-                }
-            };
             // (Its Claude account is the server's: an admin signs it in or out.)
             let account = if !store.may_untracked(Act::SignInAgent) {
                 view! {}
@@ -1437,8 +1384,6 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     (models)
                 }
                 (efforts)
-                (permissions)
-                (approvals)
             }
         }
     };

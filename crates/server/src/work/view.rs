@@ -284,7 +284,13 @@ impl View {
 
     /// Where the agent proposes a new version of the workspace's instructions, in the container.
     pub fn proposal(&self) -> PathBuf {
-        self.home.join("proposals").join(super::INSTRUCTIONS)
+        self.proposals().join(super::INSTRUCTIONS)
+    }
+
+    /// The folder of its proposals, in its home, where a channel's proposal goes under the repository's name (see
+    /// `instructions::offer`).
+    pub fn proposals(&self) -> PathBuf {
+        self.home.join("proposals")
     }
 
     /// What is hidden in the server folders bound: an empty folder in its place.

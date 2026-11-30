@@ -1,7 +1,7 @@
 //! The conversation of a session of Polybius's harness: its messages in a form of its own, whatever API its model
 //! speaks (see `model`), so a session goes on when its model or its provider changes. Kept as it grows, one JSON line
-//! for each message (and for each change of its plan, see `tools::todo`, of its permission mode, its plan approved,
-//! and of a model's window learnt, see `run`), in the place's own folder outside the agent's (`harness::native`, bound
+//! for each message (and for each change of its plan, see `tools::todo`, and of a model's window learnt, see `run`;
+//! a line of a permission mode, from when agents had them, is read and left aside), in the place's own folder outside the agent's (`harness::native`, bound
 //! into the container): a process killed mid-step (a Stop, a restart) leaves the conversation as it was after its last
 //! whole line, and a resumed session loads it, mended (`Conversation::load`: a torn last line cut off, every tool use
 //! left unanswered answered as interrupted).
@@ -122,8 +122,9 @@ enum Line {
     Todos {
         todos: Value,
     },
-    /// The permission mode it switched to (plan approved: accept edits).
+    /// The permission mode it switched to, from when agents had modes: read, and left aside.
     Mode {
+        #[allow(dead_code)]
         mode: String,
     },
     /// The conversation was compacted (see `Compaction`).
@@ -189,8 +190,6 @@ pub struct Conversation {
     pub messages: Vec<Message>,
     /// The agent's plan, as its todo tool last set it.
     pub todos: Value,
-    /// The permission mode it switched to in the session, if it did (its plan approved).
-    pub mode: Option<String>,
     /// The windows its models' providers said they have, by model, when they said it (an overflow's words, see
     /// `model::stated_window`): kept for the session, as the catalog may not say it, or say it wrong.
     pub windows: BTreeMap<String, u64>,
@@ -227,7 +226,6 @@ impl Conversation {
             path,
             messages: Vec::new(),
             todos: Value::Array(Vec::new()),
-            mode: None,
             windows: BTreeMap::new(),
             unread: Vec::new(),
             _lock: lock,
@@ -260,7 +258,7 @@ impl Conversation {
             match serde_json::from_slice::<Line>(line) {
                 Ok(Line::Message { message }) => conversation.messages.push(message),
                 Ok(Line::Todos { todos }) => conversation.todos = todos,
-                Ok(Line::Mode { mode }) => conversation.mode = Some(mode),
+                Ok(Line::Mode { .. }) => {}
                 Ok(Line::Compacted { compacted }) => compacted.apply(&mut conversation.messages),
                 Ok(Line::Mended { mended }) => {
                     conversation.messages.truncate(mended.from);
@@ -311,12 +309,6 @@ impl Conversation {
     pub fn push(&mut self, message: Message) {
         self.keep(&Line::Message { message: message.clone() });
         self.messages.push(message);
-    }
-
-    /// Keeps the permission mode it switched to.
-    pub fn set_mode(&mut self, mode: &str) {
-        self.keep(&Line::Mode { mode: mode.to_owned() });
-        self.mode = Some(mode.to_owned());
     }
 
     /// Sets the agent's plan, and keeps it.
@@ -539,12 +531,12 @@ mod tests {
         let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(last["mended"]["from"], 2);
         assert_eq!(Conversation::load(middle).unwrap().messages, mended.messages, "nothing more to mend");
-        // The mode it switched to, and a window learnt, are kept.
+        // A window learnt is kept; a mode it switched to, from when agents had modes, is left aside.
         let mut switched = Conversation::load(path.clone()).unwrap();
-        switched.set_mode("accept-edits");
+        switched.keep(&Line::Mode { mode: "accept-edits".into() });
         switched.set_window("kimi-k3.1-pro", 131_072);
         let reloaded = Conversation::load(path.clone()).unwrap();
-        assert_eq!(reloaded.mode.as_deref(), Some("accept-edits"));
+        assert!(reloaded.unread.is_empty());
         assert_eq!(reloaded.windows.get("kimi-k3.1-pro"), Some(&131_072));
         // A new one with the same id sets the old one aside.
         drop((loaded, again, switched, reloaded));
@@ -563,7 +555,6 @@ mod tests {
             conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}.") }] });
         }
         conversation.set_todos(json!([{ "content": "Ship", "status": "pending" }]));
-        conversation.set_mode("accept-edits");
         let before = conversation.messages.clone();
         let written = std::fs::read_to_string(&path).unwrap();
         // The turn under way opened with request 3, kept after the summary; the newest from its answer on.
@@ -584,10 +575,10 @@ mod tests {
         let last: Value = serde_json::from_str(now.lines().last().unwrap()).unwrap();
         assert_eq!(last["compacted"]["from"], 7);
         assert_eq!(last["compacted"]["summary"], "<summary>Requests 0 to 2, done.</summary>");
-        // Loaded, it is rebuilt from that line; what came after goes on from there; the plan and the mode stay.
+        // Loaded, it is rebuilt from that line; what came after goes on from there; the plan stays.
         let mut loaded = Conversation::load(path.clone()).unwrap();
         assert_eq!(loaded.messages, expected);
-        assert_eq!((loaded.todos[0]["content"].as_str(), loaded.mode.as_deref()), (Some("Ship"), Some("accept-edits")));
+        assert_eq!(loaded.todos[0]["content"].as_str(), Some("Ship"));
         loaded.push(Message::user("Request 4."));
         // Compacted again: from the last such line on.
         let again = Compaction { summary: "<summary>All of it.</summary>".into(), from: 3, opening: Vec::new(), ..compaction };
