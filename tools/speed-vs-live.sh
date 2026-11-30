@@ -14,6 +14,8 @@ cd "$(dirname "$0")/.." || exit 2
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 renice -n 19 -p $$ >/dev/null
 REPO=$PWD
+# This commit's server, as tools/ci.sh built it (wherever cargo put it).
+THIS_SERVER=${POLYBIUS_SERVER:-${CARGO_TARGET_DIR:-$REPO/target}/debug/polybius}
 SLOWER=${SLOWER:-20}
 SLACK=${SLACK:-5}
 ROUNDS=${ROUNDS:-3}
@@ -48,10 +50,10 @@ if [ ! -f "$BUILT" ]; then
 	git worktree prune
 	git worktree add --detach "$TREE" "$LIVE" >/dev/null || exit 1
 	# (A target folder of its own, kept between rounds, so that each live version builds only what changed.)
-	export CARGO_TARGET_DIR="$CI/live/target"
-	(cd "$TREE" && cargo build -p polybius-server) || { echo "The live version's server did not build."; exit 1; }
-	(cd "$TREE/crates/web" && trunk build) || { echo "The live version's web client did not build."; exit 1; }
-	unset CARGO_TARGET_DIR
+	(cd "$TREE" && CARGO_TARGET_DIR="$CI/live/target" cargo build -p polybius-server) ||
+		{ echo "The live version's server did not build."; exit 1; }
+	(cd "$TREE/crates/web" && CARGO_TARGET_DIR="$CI/live/target" trunk build) ||
+		{ echo "The live version's web client did not build."; exit 1; }
 	touch "$BUILT"
 fi
 
@@ -77,7 +79,7 @@ THIS="99999 99999 99999 99999"
 THEN="99999 99999 99999 99999"
 for round in $(seq 1 "$ROUNDS"); do
 	live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
-	this=$(measure "$REPO/target/debug/polybius" "$REPO/crates/web/dist")
+	this=$(measure "$THIS_SERVER" "$REPO/crates/web/dist")
 	echo "round $round: live ${live:-none}, this ${this:-none} (typing caret scroll erasing, ms)"
 	[ -n "$live" ] && THEN=$(best "$THEN" "$live")
 	[ -n "$this" ] && THIS=$(best "$THIS" "$this")
