@@ -2449,5 +2449,6 @@
 	"This model offers no effort {effort}.": "Ce modèle n’offre pas d’effort {effort}.",
 	"How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, sessions and rights.": "Le nom par lequel on le mentionne, en @identifiant : lettres minuscules, chiffres, points, tirets et tirets bas. Il a ses propres dossiers, sa mémoire, ses sessions et ses droits.",
 	"Once it is made, set up its provider, its key and its model in its setup.": "Une fois créé, réglez son fournisseur, sa clé et son modèle dans sa configuration.",
-	"Once it is made, sign it in to its own Claude account in its setup.": "Une fois créé, connectez-le à son propre compte Claude dans sa configuration."
+	"Once it is made, sign it in to its own Claude account in its setup.": "Une fois créé, connectez-le à son propre compte Claude dans sa configuration.",
+	"my provider could not be read on this server (it is said in its log)": "mon fournisseur n’a pas pu être lu sur ce serveur (son journal dit pourquoi)"
 }

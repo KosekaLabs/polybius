@@ -353,7 +353,7 @@ pub async fn driver(
         (Kind::ClaudeCode, crate::agents::Backend::ClaudeCode { bin, .. }) => Ok(Box::new(claude_code::ClaudeCode::find(bin)?)),
         (Kind::ClaudeCode, _) => Err("not Claude Code".into()),
         (Kind::Polybius, _) => {
-            native::target(state, &choice).await?;
+            native::target(state, me, &choice).await?;
             Ok(Box::new(native::Native))
         }
     }

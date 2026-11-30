@@ -259,6 +259,12 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     "
     DROP TABLE suggestion_usage;
     ",
+    // 9: each model provider is one agent's own (see `providers::own`): the agent it is for. Those of before, which the
+    // agents' settings named (several agents sometimes one), are given to them as the server starts (`providers::settle`).
+    "
+    ALTER TABLE providers ADD COLUMN agent_id INTEGER;
+    CREATE INDEX providers_by_agent ON providers(agent_id);
+    ",
 ];
 
 /// The powers over the server, kept here.

@@ -248,12 +248,10 @@ async fn the_model_is_reached_through_the_gateway_and_the_workspace_tools_throug
     let (url, seen) = fake_model(answers).await;
     // The agent works through Polybius's harness, with its own provider (an OpenAI-compatible server, its key).
     crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("polybius".into())).await.unwrap();
-    let id =
-        crate::providers::set_own(&state, ada, claude, None, Some("openai-compatible"), Some(&url), Some("sk-real-0000abcd"))
-            .await
-            .unwrap();
+    crate::providers::set_own(&state, ada, claude, None, Some("openai-compatible"), Some(&url), Some("sk-real-0000abcd"))
+        .await
+        .unwrap();
     crate::harness::setting::change(&state.db, "claude", |c| {
-        c.provider = Some(id.to_string());
         c.model = Some("kimi-k3.1-pro".into());
         c.facts = Some(crate::harness::setting::ModelFacts { window: Some(262_144), ..Default::default() });
     })
