@@ -29,7 +29,6 @@ use axum::{
 };
 use polybius_protocol::{PREVIEW_COOKIE, Preview, PreviewBuild, PreviewState, Previews, User, access::Act, words::words};
 use serde::{Deserialize, Serialize};
-use tower::ServiceExt;
 use tower_http::services::ServeDir;
 
 use crate::{
@@ -39,6 +38,7 @@ use crate::{
     deploy,
     error::{ApiError, ApiResult},
     layout::Layout,
+    static_files,
 };
 
 /// The branches that are previews start so; the rest of their name is the preview's.
@@ -122,22 +122,20 @@ pub fn site(
     web: PathBuf,
     previews: PathBuf,
 ) -> impl tower::Service<Request, Response = Response, Error = std::convert::Infallible, Future: Send> + Clone + Send {
-    let official = ServeDir::new(web).append_index_html_on_directories(true);
+    let official = ServeDir::new(&web).append_index_html_on_directories(true);
     tower::service_fn(move |mut request: Request| {
-        let (official, previews) = (official.clone(), previews.clone());
+        let (official, web, previews) = (official.clone(), web.clone(), previews.clone());
         async move {
             let Some(folder) = chosen(request.headers()).and_then(|name| built_folder(&previews, &name)) else {
-                let Ok(served) = official.oneshot(request).await;
-                return Ok(served.map(axum::body::Body::new));
+                return Ok(static_files::serve(official, &web, request).await);
             };
             // (What the browser kept of the official client says nothing of the preview's.)
             for condition in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_MATCH, header::IF_UNMODIFIED_SINCE] {
                 request.headers_mut().remove(condition);
             }
             let hashed = crate::hashed_name(request.uri().path());
-            let served = ServeDir::new(folder).append_index_html_on_directories(true).oneshot(request).await;
-            let Ok(served) = served;
-            let mut response = served.map(axum::body::Body::new);
+            let files = ServeDir::new(&folder).append_index_html_on_directories(true);
+            let mut response = static_files::serve(files, &folder, request).await;
             if !hashed {
                 let headers = response.headers_mut();
                 headers.remove(header::ETAG);
@@ -382,6 +380,7 @@ async fn build(state: &AppState, name: &str, commit: &str, by: &str) -> Result<(
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
+    use tower::ServiceExt;
 
     use super::*;
 

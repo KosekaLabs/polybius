@@ -255,7 +255,10 @@
 				history.pushState = (state, unused, url) => history.replaceState(state, unused, url)
 			})()
 		</script>
-		<link data-trunk rel="rust" data-wasm-opt="s" />
+		<!-- (No integrity digest on the client's script and WebAssembly: WebKit reuses a preload only for a request that
+		     names the same digest, and the loader's own request names none, so it fetched the WebAssembly twice. They come
+		     from this very server, named by their hash.) -->
+		<link data-trunk rel="rust" data-wasm-opt="s" data-integrity="none" />
 	</head>
 	<!-- What shows while the app loads (taken away as it starts, main.rs): Polybius's mark alone in the middle of the page,
 	     as large as an app's icon on a phone's home screen, larger on a computer. The app's own "Connecting…" (app.rs)
