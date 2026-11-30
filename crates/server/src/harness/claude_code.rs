@@ -12,7 +12,11 @@
 //!   time; its tool uses come in `assistant` messages and their results in `user` ones (a subagent's carry the
 //!   `parent_tool_use_id` of the use that started it); its background tasks in `system` events
 //!   (`background_tasks_changed`, `task_started`, `task_notification`, `task_updated`); the context of each request in
-//!   its `usage`, and its model's window in the `result`'s `modelUsage`.
+//!   its `usage`, and its model's window in the `result`'s `modelUsage`; its context's compaction in a `status` of
+//!   `compacting` as it begins, a `compact_boundary` once done, and any other `status` (none included) as it ends
+//!   otherwise. Polybius's own harness writes these too, a failed compaction's `status` saying why
+//!   (`compact_error`), and what each request that summarised its conversation took (`compact_usage`, with the
+//!   request's `message_id` and its `usage` as an assistant message gives it), which Claude Code never writes.
 //! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
 //!   subagent (`settings`, see `subagents`), the one that sends what would block it to the background (see
 //!   `bash_gate`), and the one that stamps each tool's result with the server's time.
@@ -120,8 +124,14 @@ impl Harness for ClaudeCode {
     }
 
     fn protocol(&self, resident: bool) -> Box<dyn Protocol> {
-        Box::new(Stream { resident })
+        stream(resident)
     }
+}
+
+/// Claude Code's stream-json, as Polybius speaks it with one of its processes (`resident`: a session kept between
+/// messages): Polybius's own harness speaks it too (see `native`).
+pub fn stream(resident: bool) -> Box<dyn Protocol> {
+    Box::new(Stream { resident })
 }
 
 /// The file in the place's folder that holds what the agent is told (its system prompt, after Claude Code's own), and
@@ -150,7 +160,7 @@ fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
     // What the mode would ask about is asked in the conversation, or refused when nobody can be asked.
     add(&["--permission-mode", mode(spec.permissions)]);
     args.extend(approval_arguments(spec.desk));
-    args.extend(mcp_arguments(spec.desk, spec.tools));
+    args.extend(mcp_arguments(spec.desk, spec.tools, spec.permissions));
     args.extend(["--strict-mcp-config", "--append-system-prompt-file", SYSTEM_SHOWN].map(str::to_owned));
     if let Some(model) = spec.model {
         args.extend(["--model".to_owned(), model.to_owned()]);
@@ -193,9 +203,14 @@ pub fn approval_arguments(desk: Option<&crate::approvals::Desk>) -> Vec<String> 
     arguments.into_iter().map(str::to_owned).collect()
 }
 
-/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode), and the
+/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode: Polybius's
+/// own tools among them, which the relay runs in Polybius's mode `permissions`, asking through the desk if any), and the
 /// approvals relay with a desk.
-pub fn mcp_arguments(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools::Tools>) -> Vec<String> {
+pub fn mcp_arguments(
+    desk: Option<&crate::approvals::Desk>,
+    tools: Option<&crate::agent_tools::Tools>,
+    permissions: &str,
+) -> Vec<String> {
     let mut servers = serde_json::Map::new();
     let mut arguments = Vec::new();
     if desk.is_some() {
@@ -203,7 +218,11 @@ pub fn mcp_arguments(desk: Option<&crate::approvals::Desk>, tools: Option<&crate
         servers.insert(name.to_owned(), server);
     }
     if let Some(tools) = tools {
-        let (name, server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
+        let (name, mut server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
+        if let Some(args) = server["args"].as_array_mut() {
+            let flags = crate::agent_tools::own_tools_flags(permissions, desk.is_some());
+            args.extend(flags.into_iter().map(Value::String));
+        }
         servers.insert(name.to_owned(), server);
         arguments.extend(["--allowedTools".to_owned(), allowed_tools()]);
     }
@@ -306,7 +325,9 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
             let taken = echo.then_some(HarnessEvent::Taken);
             // Its own tools' results (a subagent's are its own).
             let done: Vec<HarnessEvent> = if own {
-                blocks("tool_result").map(|b| HarnessEvent::ToolDone { id: id(&b["tool_use_id"]) }).collect()
+                blocks("tool_result")
+                    .map(|b| HarnessEvent::ToolDone { id: id(&b["tool_use_id"]), is_error: b["is_error"] == true })
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -315,6 +336,25 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
         }
         Some("system") => match event["subtype"].as_str() {
             Some("init") => vec![HarnessEvent::Began],
+            // Its context's compaction: as it begins, and once done (by itself, or asked), with what it held before.
+            Some("status") if event["status"] == "compacting" => vec![HarnessEvent::Compacting],
+            // (Any other status ends it, none included: a compaction never shows as under way for good.)
+            Some("status") => {
+                vec![HarnessEvent::CompactingEnded { error: event["compact_error"].as_str().map(str::to_owned) }]
+            }
+            // Something that went wrong in Polybius's own harness and ends nothing: for the server's log.
+            Some("harness_error") => {
+                vec![HarnessEvent::Fault { text: event["error"].as_str().unwrap_or("something went wrong").to_owned() }]
+            }
+            // What a request that summarised the conversation took (Polybius's own harness), counted as any.
+            Some("compact_usage") => spent_of(event).map(HarnessEvent::Spent).into_iter().collect(),
+            Some("compact_boundary") => {
+                let metadata = &event["compact_metadata"];
+                vec![HarnessEvent::Compacted {
+                    trigger: metadata["trigger"].as_str().unwrap_or("auto").to_owned(),
+                    before_tokens: metadata["pre_tokens"].as_u64().unwrap_or(0),
+                }]
+            }
             // It lists the tasks that run: an empty list means none.
             Some("background_tasks_changed") => {
                 let tasks: Vec<BackgroundTask> = event["tasks"]
@@ -340,14 +380,20 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
                     background: event["is_backgrounded"] == true,
                 })]
             }
+            // (A task that ran to its end says `completed`; one that failed or was stopped says otherwise.)
             Some("task_notification") => {
                 vec![HarnessEvent::Subagent(SubagentEvent::Ended {
                     id: id(&event["tool_use_id"]),
                     task: id(&event["task_id"]),
+                    failed: event["status"].as_str().is_some_and(|status| status != "completed"),
                 })]
             }
             Some("task_updated") if event["patch"]["status"].as_str().is_some_and(|s| s != "running" && s != "pending") => {
-                vec![HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: id(&event["task_id"]) })]
+                vec![HarnessEvent::Subagent(SubagentEvent::Ended {
+                    id: None,
+                    task: id(&event["task_id"]),
+                    failed: event["patch"]["status"] != "completed",
+                })]
             }
             _ => vec![HarnessEvent::Other],
         },
@@ -381,6 +427,10 @@ pub fn tool(name: &str, input: &Value) -> ToolKind {
         "Skill" => ToolKind::Skill { name: text("skill") },
         "ToolSearch" => ToolKind::ToolSearch,
         other => match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+            // (Polybius's own tools for files and commands read as their kind, whichever harness calls them.)
+            Some((server, tool)) if server == crate::agent_tools::SERVER && super::native::tools::is_own(tool) => {
+                super::native::tools::kind(tool, input).unwrap_or(ToolKind::Other { name: other.to_owned() })
+            }
             Some((server, tool)) => ToolKind::Mcp { server: server.to_owned(), tool: tool.to_owned() },
             None => ToolKind::Other { name: other.to_owned() },
         },
@@ -402,16 +452,19 @@ fn context_of(event: &Value) -> Option<u64> {
 }
 
 /// What one of its requests took, its own or a subagent's: the usage its assistant message reports (each content
-/// block of one message comes as an event of its own, with the message's id and usage: see `usage`).
+/// block of one message comes as an event of its own, with the message's id and usage: see `usage`); or the usage a
+/// `compact_usage` line gives, with its request's `message_id`.
 fn spent_of(event: &Value) -> Option<crate::harness::Spent> {
-    let message = &event["message"];
-    let usage = &message["usage"];
+    let (usage, id) = match event["type"].as_str() {
+        Some("system") => (&event["usage"], &event["message_id"]),
+        _ => (&event["message"]["usage"], &event["message"]["id"]),
+    };
     if !usage.is_object() {
         return None;
     }
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     Some(crate::harness::Spent {
-        message: message["id"].as_str().map(str::to_owned),
+        message: id.as_str().map(str::to_owned),
         input: count("input_tokens"),
         cache_read: count("cache_read_input_tokens"),
         cache_write: count("cache_creation_input_tokens"),
@@ -475,6 +528,42 @@ pub(crate) mod tests {
         assert_eq!(window_of(&json!({"type": "result", "modelUsage": {}})), None);
     }
 
+    /// Its compaction, in the shapes of the Agent SDK's `status` and `compact_boundary` messages.
+    #[test]
+    fn a_compaction_in_events() {
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s","uuid":"u1"}"#),
+            [HarnessEvent::Compacting]
+        );
+        // Any other status ends it: none (Claude Code's own, once done), or none with why it failed.
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#),
+            [HarnessEvent::CompactingEnded { error: None }]
+        );
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"status","status":null,"compact_error":"the model wrote no summary"}"#),
+            [HarnessEvent::CompactingEnded { error: Some("the model wrote no summary".into()) }]
+        );
+        // What a request that summarised took is counted as any request.
+        let usage = r#"{"type":"system","subtype":"compact_usage","message_id":"msg_9","usage":{"input_tokens":12,"cache_read_input_tokens":90000,"cache_creation_input_tokens":40,"output_tokens":3000}}"#;
+        assert_eq!(
+            read(usage),
+            [HarnessEvent::Spent(crate::harness::Spent {
+                message: Some("msg_9".into()),
+                input: 12,
+                cache_read: 90_000,
+                cache_write: 40,
+                output: 3000,
+                subagent: false,
+            })]
+        );
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","uuid":"u2","compact_metadata":{"trigger":"auto","pre_tokens":167204}}"#;
+        assert_eq!(read(boundary), [HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: 167_204 }]);
+        let asked =
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":5000}}"#;
+        assert_eq!(read(asked), [HarnessEvent::Compacted { trigger: "manual".into(), before_tokens: 5000 }]);
+    }
+
     // Lines as Claude Code wrote them (recorded on the server, cut short).
 
     #[test]
@@ -528,8 +617,13 @@ pub(crate) mod tests {
         let results = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"[package]"},{"tool_use_id":"toolu_2","type":"tool_result","content":"ok"}]},"parent_tool_use_id":null,"session_id":"s"}"#;
         assert_eq!(
             read(results),
-            [HarnessEvent::ToolDone { id: Some("toolu_1".into()) }, HarnessEvent::ToolDone { id: Some("toolu_2".into()) }]
+            [
+                HarnessEvent::ToolDone { id: Some("toolu_1".into()), is_error: false },
+                HarnessEvent::ToolDone { id: Some("toolu_2".into()), is_error: false }
+            ]
         );
+        let failed = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_3","type":"tool_result","content":"refused","is_error":true}]},"parent_tool_use_id":null,"session_id":"s"}"#;
+        assert_eq!(read(failed), [HarnessEvent::ToolDone { id: Some("toolu_3".into()), is_error: true }]);
         // A subagent's tool uses are steps, not the session's own; its results are not counted, nor is its context the
         // session's, but what its requests take is spent all the same.
         let theirs = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_9","name":"Grep","input":{"pattern":"TURN"}}],"usage":{"input_tokens":5}},"parent_tool_use_id":"toolu_a1"}"#;
@@ -581,10 +675,27 @@ pub(crate) mod tests {
         let ended = r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_a1","status":"completed","summary":"Done"}"#;
         assert_eq!(
             read(ended),
-            [HarnessEvent::Subagent(SubagentEvent::Ended { id: Some("toolu_a1".into()), task: Some("a1".into()) })]
+            [HarnessEvent::Subagent(SubagentEvent::Ended {
+                id: Some("toolu_a1".into()),
+                task: Some("a1".into()),
+                failed: false
+            })]
+        );
+        let stopped = r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_a1","status":"failed","summary":"Error"}"#;
+        assert_eq!(
+            read(stopped),
+            [HarnessEvent::Subagent(SubagentEvent::Ended { id: Some("toolu_a1".into()), task: Some("a1".into()), failed: true })]
         );
         let over = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"failed"}}"#;
-        assert_eq!(read(over), [HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: Some("a1".into()) })]);
+        assert_eq!(
+            read(over),
+            [HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: Some("a1".into()), failed: true })]
+        );
+        let done = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"completed"}}"#;
+        assert_eq!(
+            read(done),
+            [HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: Some("a1".into()), failed: false })]
+        );
         let still = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"running"}}"#;
         assert_eq!(read(still), [HarnessEvent::Other]);
         let asked = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"List the files","prompt":"ls /","run_in_background":true}}]},"parent_tool_use_id":null}"#;

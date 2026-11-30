@@ -129,14 +129,14 @@ mod tests {
 
     #[test]
     fn where_it_stands() {
-        let t = |stands| Transcription { on: true, stands, busy_file: "/data/alone.active".into() };
+        let t = |stands| Transcription { on: true, stands, busy_file: "/data/busy.marker".into() };
         assert!(standing(&t(Standing::Off)).starts_with("Off: voice messages arrive without"));
         assert_eq!(
             standing(&t(Standing::Downloading { done: 809_000_000, total: 1_618_000_000 })),
             "Downloading the model… 50 % of 1.5 GB."
         );
         assert_eq!(standing(&t(Standing::Ready { card: 0, held: 2400 })), "Ready on graphics card 0, holding 2400 MiB of it.");
-        assert!(standing(&t(Standing::Busy)).contains("/data/alone.active"));
+        assert!(standing(&t(Standing::Busy)).contains("/data/busy.marker"));
         assert!(under_way(&t(Standing::Loading { card: 0 })) && !under_way(&t(Standing::Ready { card: 0, held: 1 })));
     }
 }

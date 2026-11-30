@@ -67,9 +67,9 @@ pub fn clean_display_name(raw: &str) -> ApiResult<String> {
 /// Copies `id`'s account, as the installation's accounts keep it now, into every workspace they are in and tells everyone
 /// there it changed; returns it as the workspace `state` has it.
 pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
-    state.install.mirror(id).await?;
+    state.install().mirror(id).await?;
     // (A workspace the installation does not serve, the command line's: its own copy too.)
-    if state.install.by_id(state.workspace.id).is_none() {
+    if state.install().by_id(state.workspace.id).is_none() {
         crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await?;
         if let Some(user) = user_by_id(&state.db, id).await? {
             state.live.send_all(Event::UserUpdated(user));

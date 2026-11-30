@@ -1,7 +1,7 @@
 //! A team's own words stay out of Polybius's code: the words in the repository's `.internal-words` (a file its
 //! published copy leaves out, see `.internal`) and in `POLYBIUS_INTERNAL_WORDS` (separated by commas) are in no file of
-//! its crates, as a whole word, whatever its case. Where neither is given (in a copy of the published code), the texts
-//! given to every installation are still checked for what would name a team anywhere (see `conduct`'s tests).
+//! its crates or its tools, as a whole word, whatever its case. Where neither is given (in a copy of the published code),
+//! the texts given to every installation are still checked for what would name a team anywhere (see `conduct`'s tests).
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,7 @@ fn the_code_holds_no_internal_word() {
     if words.is_empty() {
         return;
     }
-    let listed = std::process::Command::new("git").arg("-C").arg(top()).args(["ls-files", "-z", "crates"]).output();
+    let listed = std::process::Command::new("git").arg("-C").arg(top()).args(["ls-files", "-z", "crates", "tools"]).output();
     let Ok(listed) = listed.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()) else {
         eprintln!("git could not list the files: not checked");
         return;

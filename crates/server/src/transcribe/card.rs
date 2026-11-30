@@ -564,7 +564,7 @@ mod tests {
     fn a_busy_file_naming_an_ended_process_is_no_longer_busy() {
         let dir = std::env::temp_dir().join(format!("polybius-busy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("alone.active");
+        let file = dir.join("busy.marker");
         let name = file.to_string_lossy().into_owned();
         assert!(!busy(""));
         assert!(!busy(&name), "not there");

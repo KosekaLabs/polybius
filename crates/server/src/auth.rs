@@ -181,7 +181,7 @@ where
 
 /// `GET /api/session`: who is signed in (as this workspace knows them), the powers they hold, and their workspaces.
 pub async fn me(State(state): State<AppState>, access: crate::access::Access) -> ApiResult<Json<Session>> {
-    let workspaces = crate::workspaces::entries_for(&state.install, access.me.id).await?;
+    let workspaces = crate::workspaces::entries_for(&state.install(), access.me.id).await?;
     Ok(Json(Session { me: access.me, powers: access.standing.powers, workspaces }))
 }
 
@@ -229,7 +229,7 @@ pub async fn sign_up(
         };
         // (The invite's workspace answers from here on.)
         let state =
-            state.install.by_id(workspace).ok_or_else(|| ApiError::NotFound("This workspace does not exist.".into()))?;
+            state.install().by_id(workspace).ok_or_else(|| ApiError::NotFound("This workspace does not exist.".into()))?;
         crate::signing::check_sign_up(&form)?;
         let language =
             polybius_protocol::clean_language(&form.language).map_err(|problem| ApiError::BadRequest(problem.into()))?;
@@ -336,7 +336,7 @@ async fn create_account(
     };
     crate::accounts::mirror_parties(&state.accounts, &state.db, workspace, Some(id)).await?;
     if first {
-        state.install.mirror_grants().await?;
+        state.install().mirror_grants().await?;
     }
     user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)
 }

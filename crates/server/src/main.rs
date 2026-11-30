@@ -155,8 +155,15 @@ pub struct AppState {
     pub accounts: Db,
     /// Which workspace this is (see `workspaces`).
     pub workspace: std::sync::Arc<workspaces::Here>,
+    /// The installation, with every workspace it serves (see `install`).
+    pub link: workspaces::InstallLink,
+}
+
+impl AppState {
     /// The installation, with every workspace it serves.
-    pub install: std::sync::Arc<workspaces::Installation>,
+    pub fn install(&self) -> std::sync::Arc<workspaces::Installation> {
+        self.link.get()
+    }
 }
 
 /// The origin (`scheme://host[:port]`) of a URL.
@@ -369,9 +376,6 @@ fn api() -> Router<AppState> {
         .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/previews", get(previews::view))
         .route("/previews/{name}", post(previews::build_now).delete(previews::remove))
-        .route("/providers", get(providers::list).post(providers::create))
-        .route("/providers/{id}", put(providers::edit).delete(providers::remove))
-        .route("/providers/{id}/models", get(providers::models))
         .route("/suggestions", get(suggest::view).put(suggest::edit))
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
@@ -385,6 +389,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}", patch(agents::rename_route))
         .route("/agents/{id}/remove", post(agents::remove_route))
         .route("/agents/{id}/setup", get(agents::view_agent).put(agents::edit_setup))
+        .route("/agents/{id}/models", get(agents::models))
         .route("/agents/{id}/sign-in", post(agents::sign_in_agent).delete(agents::cancel_agent_sign_in))
         .route("/agents/{id}/sign-in/code", post(agents::sign_in_agent_code))
         .route("/agents/{id}/sign-out", post(agents::sign_out_agent))
@@ -573,7 +578,7 @@ pub async fn open_in(
         writes: std::sync::Arc::default(),
         accounts,
         workspace: std::sync::Arc::new(workspaces::Here::of(row)),
-        install: install.clone(),
+        link: workspaces::InstallLink::new(install),
     };
     // What always holds of roles and powers: a head, a lead in each channel.
     access::settle(&state).await.context("Could not settle the workspace's roles.")?;
@@ -600,7 +605,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     deploy::recover(&layout);
     // The installation's first workspace (the one its accounts adopted), then every other it has.
     let state = open_workspace(layout.clone()).await?;
-    let install = state.install.clone();
+    let install = state.install();
     workspaces::open_others(&install, &state.layout).await;
     // (A change of a workspace's instructions the server stopped in the middle of is finished first.)
     for workspace in install.all() {
@@ -608,6 +613,15 @@ pub async fn serve(layout: Layout) -> Result<()> {
     }
     // (The agents' conduct, once kept apart, is at the head of each workspace's instructions.)
     conduct::into_instructions(&install).await.context("Could not move the agents' conduct into the workspaces' instructions.")?;
+    // (Each model provider is one agent's own: those of before are given to the agents that named them, once, and those
+    // of agents removed go.)
+    let providers::Settled { given, removed, failed } = providers::settle(&install).await;
+    if given > 0 || removed > 0 {
+        tracing::info!("{given} agents were given their own model provider, and {removed} providers were removed");
+    }
+    if failed > 0 {
+        tracing::warn!("The model providers of {failed} workspaces could not all be settled (the next start tries again)");
+    }
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;
@@ -633,7 +647,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     transcribe::start(&state);
     // The gateway the agents' harnesses reach their model providers through, on the loopback (see `gateway`).
     if let Err(e) = gateway::start().await {
-        tracing::error!("Agents cannot work through OpenCode: {e}");
+        tracing::error!("Agents cannot work through Polybius's own harness: {e}");
     }
     updates::start(&state).await;
     call_relay::start(&state).await;
@@ -758,8 +772,8 @@ async fn stop_signal() {
 #[mabe::main]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The MCP servers Claude Code runs in the agent's container (its permission prompt tool, its workspace tools):
-    // nothing else of the server runs there.
+    // The MCP servers Claude Code runs in the agent's container (its permission prompt tool, its workspace tools), its
+    // hooks, and Polybius's own harness: nothing else of the server runs there.
     match args.first().map(String::as_str) {
         Some("mcp-approve") => return approvals::relay(args.get(1)),
         Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2..).unwrap_or_default()),
@@ -774,6 +788,8 @@ fn main() -> Result<()> {
         // What runs a resident session's harness in its container, and keeps its background commands going through a
         // rollover (see `drain`).
         Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
+        // Polybius's own harness, in the agent's container (see `harness::native`).
+        Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),
         // One voice message transcribed on the graphics card, in a process of its own (see `transcribe`).
         Some("whisper-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}

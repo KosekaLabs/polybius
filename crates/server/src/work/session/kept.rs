@@ -94,6 +94,9 @@ pub(in crate::work) struct KeptTools {
     pub memory: bool,
     /// What runs its jobs (see `agent_jobs`), if anything does.
     pub jail: Option<crate::agent_jobs::Jail>,
+    /// The permission mode its session was in (see `approvals::SessionMode`), its plan approved or not.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session in `place`.
@@ -109,6 +112,35 @@ pub(in crate::work) async fn keep(db: &Db, agent: Id, place: Place, record: &Rec
         .await;
     if let Err(e) = kept {
         tracing::warn!("Could not keep agent {agent}'s session in channel {} for a restart: {e}", place.0);
+    }
+}
+
+/// Writes the subagents of the agent `agent`'s session in `place` anew into its record, if it has one: what the ledger
+/// has of them now (`subagents::snapshot`), each review counted for a task with it. The rest of the record as it was.
+pub(in crate::work) async fn subagents(db: &Db, agent: Id, place: Place, subagents: Value) {
+    let conn = db.conn().await;
+    let thread = place.1.unwrap_or(0);
+    let written = async {
+        let mut rows = conn
+            .query(
+                "SELECT record FROM agent_kept_sessions WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
+                (agent, place.0, thread),
+            )
+            .await?;
+        let Some(row) = rows.next().await? else { return Ok(()) };
+        let mut record: Value = serde_json::from_str(&row.get::<String>(0)?).unwrap_or(Value::Null);
+        drop(rows);
+        let Some(fields) = record.as_object_mut() else { return Ok(()) };
+        fields.insert("subagents".into(), subagents);
+        conn.execute(
+            "UPDATE agent_kept_sessions SET record = ?4, updated_at = ?5 WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
+            (agent, place.0, thread, record.to_string(), crate::db::now()),
+        )
+        .await?;
+        Ok::<_, turso::Error>(())
+    };
+    if let Err(e) = written.await {
+        tracing::warn!("Could not keep the subagents of agent {agent}'s session in channel {} for a restart: {e}", place.0);
     }
 }
 
@@ -200,9 +232,14 @@ mod tests {
         keep(&state.db, agent, (5, Some(6)), &record).await;
         keep(&state.db, agent, (7, None), &record).await;
         forget(&state.db, agent, (7, None)).await;
+        // Its subagents written anew alone (a review counted for a task), the rest as it was; none for a session not kept.
+        let reviewed = serde_json::json!({ "uses": [], "finished": [{ "began": 5, "description": "Review", "reviewed": 9 }] });
+        subagents(&state.db, agent, (5, Some(6)), reviewed.clone()).await;
+        subagents(&state.db, agent, (8, None), reviewed.clone()).await;
         let taken = take(&state.db, agent).await;
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].0, (5, Some(6)));
+        assert_eq!(taken[0].1.subagents, reviewed);
         assert_eq!((taken[0].1.asks.clone(), taken[0].1.copies.clone()), (record.asks.clone(), record.copies.clone()));
         assert!(take(&state.db, agent).await.is_empty(), "taken once");
         drop(state);

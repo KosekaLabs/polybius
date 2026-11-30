@@ -1051,11 +1051,18 @@ pub(crate) fn voice_player(attachment: Attachment, (channel, author): (Id, Id), 
     view! { (html()) }
 }
 
-/// The callbacks the recorder calls, kept alive as long as the recording.
-type RecorderCallbacks = (Closure<dyn FnMut(web_sys::BlobEvent)>, Closure<dyn FnMut()>);
+/// The callbacks the recorder calls, kept alive as long as the recording: its pieces, its stop, its start and its
+/// errors. (Its pieces come as a `BlobEvent`, or, from record.js where the browser has no such class, as an event with
+/// the same `data`: taken as it comes, never checked.)
+type RecorderCallbacks =
+    (Closure<dyn FnMut(web_sys::BlobEvent)>, Closure<dyn FnMut()>, Closure<dyn FnMut()>, Closure<dyn FnMut(web_sys::Event)>);
 
 /// How long each piece of a recording is, in milliseconds.
 const PIECE_MS: i32 = 1_000;
+
+/// The longest the recorder may take to say it started (`start`), in milliseconds: record.js opens its audio first (a
+/// moment, a second at most where the browser is slow to run it). One that says nothing by then is taken as started.
+const START_MS: u32 = 5_000;
 
 /// How a recording ends: sent, kept in its place's draft (its message box went away), thrown away, or cut by the device
 /// with nobody asking (a call, another app taking the microphone): what it holds is kept in its draft, never sent.
@@ -1206,13 +1213,26 @@ fn close_stream(stream: &web_sys::MediaStream) {
     }
 }
 
-/// The type the browser records in, known once recording started (Chrome reports none before), else the recorded
-/// data's own, else WebM (what Chrome and Firefox record).
+/// The type the browser records in (WebM, MP4, or Ogg from record.js), known once recording started (Chrome reports
+/// none before), else the recorded data's own, else WebM (what Chrome and Firefox record).
 fn recorded_type(recorder: &web_sys::MediaRecorder, sample: Option<&web_sys::Blob>) -> String {
     Some(recorder.mime_type())
         .filter(|m| !m.is_empty())
         .or_else(|| sample.map(web_sys::Blob::type_).filter(|m| !m.is_empty()))
         .unwrap_or_else(|| "audio/webm".to_owned())
+}
+
+/// What a voice message is called, by the type it was recorded in: MP4 (Safari's), Ogg (record.js's, in a browser
+/// with no recorder of its own) or WebM (Chrome's, Firefox's).
+pub(crate) fn voice_name(mime: &str) -> &'static str {
+    let mime = mime.to_ascii_lowercase();
+    if mime.contains("mp4") {
+        "voice.m4a"
+    } else if mime.contains("ogg") {
+        "voice.ogg"
+    } else {
+        "voice.webm"
+    }
 }
 
 /// How long a recording has run, counting only the time it was not paused.
@@ -1441,6 +1461,8 @@ impl Recorder {
         let chunks: Rc<RefCell<Vec<web_sys::Blob>>> = Rc::default();
         // (Until someone ends it: a recorder that stops with nobody asking was cut.)
         let end = Rc::new(Cell::new(End::Cut));
+        // What the recorder said went wrong (`error`) once it had started: its stop then says why, not "interrupted".
+        let failed: Rc<RefCell<Option<JsValue>>> = Rc::default();
         let clock = Rc::new(RefCell::new(Clock { banked: 0.0, since: Some(js_sys::Date::now()) }));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let id = js_sys::Date::now() as u64;
@@ -1468,6 +1490,7 @@ impl Recorder {
         };
         let on_stop = {
             let chunks = Rc::clone(&chunks);
+            let failed = Rc::clone(&failed);
             let end = Rc::clone(&end);
             let clock = Rc::clone(&clock);
             let recorder = recorder.clone();
@@ -1494,12 +1517,15 @@ impl Recorder {
                     // (`Recording::stop` did not run: the microphone is still to close.)
                     close_stream(&stream);
                     crate::player::microphone(false);
-                    let said = if chunks.borrow().is_empty() {
-                        tr("The recording was interrupted before anything was recorded.")
-                    } else {
-                        tr("The recording was interrupted. What was recorded until then is kept.")
+                    // (A recorder that failed says why: record.js unable to go on in this browser, say.)
+                    let said = match failed.borrow_mut().take() {
+                        Some(problem) => microphone_problem(&problem),
+                        None if chunks.borrow().is_empty() => {
+                            tr("The recording was interrupted before anything was recorded.").to_owned()
+                        }
+                        None => tr("The recording was interrupted. What was recorded until then is kept.").to_owned(),
                     };
-                    store.notice.set(Some(said.to_owned()));
+                    store.notice.set(Some(said));
                     if chunks.borrow().is_empty() {
                         pieces.forget();
                         return;
@@ -1526,12 +1552,58 @@ impl Recorder {
                 }
             })
         };
+        // Its start, or what went wrong before it: a recorder that fails then never started, and says why.
+        let (said_started, started) = futures_channel::oneshot::channel::<Result<(), JsValue>>();
+        let said_started = Rc::new(RefCell::new(Some(said_started)));
+        let on_start = {
+            let said = Rc::clone(&said_started);
+            Closure::<dyn FnMut()>::new(move || {
+                if let Some(said) = said.borrow_mut().take() {
+                    let _ = said.send(Ok(()));
+                }
+            })
+        };
+        let on_error = {
+            let said = Rc::clone(&said_started);
+            let failed = Rc::clone(&failed);
+            Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+                let problem = recorder_problem(&event);
+                web_sys::console::warn_2(&JsValue::from_str("The recorder failed:"), &event);
+                let before_start = said.borrow_mut().take().map(|said| {
+                    let why = problem.clone().unwrap_or_else(|| event.clone().into());
+                    said.send(Err(why)).is_ok()
+                });
+                // (Once it started, said by its stop, which comes next, if it says what went wrong.)
+                if before_start != Some(true) {
+                    *failed.borrow_mut() = problem;
+                }
+            })
+        };
         recorder.set_ondataavailable(Some(on_data.as_ref().unchecked_ref()));
         recorder.set_onstop(Some(on_stop.as_ref().unchecked_ref()));
+        recorder.set_onstart(Some(on_start.as_ref().unchecked_ref()));
+        recorder.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        let unhook = |recorder: &web_sys::MediaRecorder| {
+            recorder.set_ondataavailable(None);
+            recorder.set_onstop(None);
+            recorder.set_onstart(None);
+            recorder.set_onerror(None);
+        };
         if let Err(e) = recorder.start_with_time_slice(PIECE_MS) {
+            unhook(&recorder);
             release(&stream);
             return Err(e);
         }
+        // The recording counts from its start, as the recorder says it (at once for a browser's own; record.js once its
+        // audio runs): until then it shows as starting, so nothing said before it is lost unseen.
+        let waited = futures_util::future::select(started, gloo_timers::future::TimeoutFuture::new(START_MS)).await;
+        if let futures_util::future::Either::Left((Ok(Err(problem)), _)) = waited {
+            unhook(&recorder);
+            let _ = recorder.stop();
+            release(&stream);
+            return Err(problem);
+        }
+        clock.borrow_mut().since = Some(js_sys::Date::now());
         let elapsed = self.elapsed;
         let ticking = Rc::clone(&clock);
         let ticker = Interval::new(250, move || {
@@ -1540,7 +1612,7 @@ impl Recorder {
             }
         });
         RECORDING.with_borrow_mut(|recording| recording.push(stream.id()));
-        Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop) })
+        Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop, on_start, on_error) })
     }
 
     /// Pauses the recording (the microphone stays open), or resumes it.
@@ -1640,8 +1712,17 @@ pub fn recording_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
     view! { span(class=move || if on.get() { "rec-mark on" } else { "rec-mark" }, aria-hidden="true") }
 }
 
-/// What the person is told when recording cannot start, by what the browser said (`problem`, a `DOMException` or
-/// another error): each cause its own sentence, so a phone that refuses says why. Logged whole for the console.
+/// What a recorder's `error` says went wrong (its `error`, a `DOMException`), if it says (a browser's own may give a
+/// bare event).
+fn recorder_problem(event: &web_sys::Event) -> Option<JsValue> {
+    let problem = js_sys::Reflect::get(event, &JsValue::from_str("error")).ok()?;
+    let name = js_sys::Reflect::get(&problem, &JsValue::from_str("name")).ok().and_then(|n| n.as_string());
+    name.is_some_and(|n| !n.is_empty()).then_some(problem)
+}
+
+/// What the person is told when recording cannot start, or a recorder fails, by what the browser said (`problem`, a
+/// `DOMException` or another error): each cause its own sentence, so a phone that refuses says why. Logged whole for
+/// the console.
 fn microphone_problem(problem: &JsValue) -> String {
     let name = js_sys::Reflect::get(problem, &JsValue::from_str("name")).ok().and_then(|n| n.as_string()).unwrap_or_default();
     web_sys::console::warn_2(&JsValue::from_str("The microphone could not start:"), problem);
@@ -1653,8 +1734,12 @@ fn microphone_problem(problem: &JsValue) -> String {
         }
         "NotFoundError" | "OverconstrainedError" => "No microphone was found on this device.",
         "NotReadableError" | "AbortError" => "The microphone is busy elsewhere (a call, another app): free it and try again.",
-        // (A browser with no recorder at all, `MediaRecorder` missing, says so with a ReferenceError.)
-        "NotSupportedError" | "InvalidStateError" | "TypeError" | "ReferenceError" => "This browser cannot record sound here.",
+        // (A browser with no recorder at all, `MediaRecorder` missing and no Opus encoder for record.js to stand in
+        // with, says so with a ReferenceError; record.js says what this browser cannot do for it, its audio or its
+        // encoder, with a NotSupportedError or the encoder's EncodingError.)
+        "NotSupportedError" | "InvalidStateError" | "TypeError" | "ReferenceError" | "EncodingError" => {
+            "This browser cannot record sound here."
+        }
         _ => "The microphone could not start. Try again.",
     };
     tr(said).to_owned()
@@ -1674,6 +1759,15 @@ mod tests {
             duration_ms: Some(76_000),
             transcript: transcript.map(Into::into),
         }
+    }
+
+    #[test]
+    fn a_voice_recording_is_named_by_its_type() {
+        assert_eq!(voice_name("audio/mp4"), "voice.m4a");
+        assert_eq!(voice_name("audio/webm;codecs=opus"), "voice.webm");
+        assert_eq!(voice_name("audio/ogg; codecs=opus"), "voice.ogg");
+        assert_eq!(voice_name("Audio/Ogg"), "voice.ogg");
+        assert_eq!(voice_name(""), "voice.webm");
     }
 
     #[test]
