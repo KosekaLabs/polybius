@@ -24,9 +24,6 @@ export function engineOf(engine) {
 	return kind
 }
 
-// How long after the page is left a request it left behind may still be heard of, in milliseconds.
-const LEAVING_MS = 5000
-
 // A key's DevTools modifiers (Alt 1, Control 2, Meta 4, Shift 8) as Playwright's key names.
 const MODIFIERS = [
 	[1, "Alt"],
@@ -86,7 +83,9 @@ export class EnginePage {
 		this.context = context
 		this.engine = context.browser()?.browserType().name() || "other"
 		this.crashes = []
-		this.leftAt = 0
+		// (The requests under way, and the addresses of those under way when the step last left the page.)
+		this.underWay = new Set()
+		this.leftBehind = []
 		this.console = []
 		this.held = []
 		this.nodes = new Map()
@@ -101,14 +100,27 @@ export class EnginePage {
 		// Chromium's pass never hears it, and WebKit says it where Gecko and Chromium keep quiet.)
 		// (Nor is WebKit's word for a request the page left behind as it went: a reload or a new address cuts the old
 		// page's requests short, and WebKit says each "cannot load … due to access control checks", as an error of the
-		// page, where Gecko and Chromium keep quiet. Only in the moments after the step leaves the page.)
+		// page, where Gecko and Chromium keep quiet, at times long after. Only for a request that was under way when the
+		// step left the page, each once: any other request cut short is the app's or the server's failure.)
+		tab.on("request", (r) => this.underWay.add(r))
+		tab.on("requestfinished", (r) => this.underWay.delete(r))
+		tab.on("requestfailed", (r) => this.underWay.delete(r))
 		tab.on("pageerror", (e) => {
 			if (/^ResizeObserver loop/.test(e.message)) return this.console.push(`note: ${e.message}`)
-			if (/^Fetch API cannot load .* due to access control checks/.test(e.message) && Date.now() - this.leftAt < LEAVING_MS) {
+			const cut = /^Fetch API cannot load (\S+) due to access control checks/.exec(e.message)
+			const behind = cut ? this.leftBehind.indexOf(cut[1]) : -1
+			if (behind >= 0) {
+				this.leftBehind.splice(behind, 1)
 				return this.console.push(`note (the page left behind): ${e.message}`)
 			}
 			this.crashes.push(e.stack || e.message)
 		})
+	}
+
+	// The page about to be left: the requests under way are its, left behind.
+	leave() {
+		this.leftBehind = [...this.underWay].map((r) => r.url())
+		this.underWay.clear()
 	}
 
 	// The DevTools methods the steps use, done in this engine.
@@ -158,14 +170,12 @@ export class EnginePage {
 				await this.context.addInitScript(params.source)
 				return {identifier: String(++this.scripts)}
 			case "Page.reload":
-				this.leftAt = Date.now()
+				this.leave()
 				await tab.reload()
-				this.leftAt = Date.now()
 				return {}
 			case "Page.navigate":
-				this.leftAt = Date.now()
+				this.leave()
 				await tab.goto(params.url)
-				this.leftAt = Date.now()
 				return {}
 			case "Page.captureScreenshot":
 				return {data: (await tab.screenshot()).toString("base64")}
