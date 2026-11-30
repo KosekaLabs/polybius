@@ -62,6 +62,13 @@ const KEPT: usize = 5;
 /// The most tool uses in one turn: past them, the turn ends, saying so.
 const MOST_STEPS: usize = 200;
 
+/// The most tool uses of one review (see `Agent::review`): past them, the reviewer is asked for its findings.
+const REVIEW_STEPS: usize = 60;
+
+/// What a reviewer is asked when it must answer now (its tools used up, or its context near its mark).
+const REVIEW_NOW: &str = "Stop looking now: write your findings with what you read and ran so far, and say what you \
+                          could not check.";
+
 /// What comes to the loop: a message sent in, news of the shell, or the input's end.
 #[derive(Debug)]
 enum Incoming {
@@ -385,6 +392,7 @@ impl Agent {
                 let outcome = match name.strip_prefix(&prefix) {
                     Some(tool) => self.tools.run(tool, &input).await,
                     None if name == tools::PLAN => self.tools.run(&name, &input).await,
+                    None if name == tools::REVIEW => self.review(&id, &input).await,
                     None => Outcome::error(format!("There is no tool {name}: use one of those you are given.")),
                 };
                 if name.strip_prefix(&prefix) == Some("todo_write") && !outcome.is_error {
@@ -865,6 +873,11 @@ impl Agent {
 
     /// Tells Polybius the model's answer, as Claude Code's `assistant` message.
     fn assistant(&self, answer: &model::Answer) {
+        self.assistant_in(answer, None);
+    }
+
+    /// The same, for the subagent the tool use `parent` started, when it is one's (a reviewer's: see `review`).
+    fn assistant_in(&self, answer: &model::Answer, parent: Option<&str>) {
         let content: Vec<Value> = answer
             .message
             .content
@@ -893,9 +906,126 @@ impl Agent {
                     "output_tokens": usage.output,
                 },
             },
-            "parent_tool_use_id": null,
+            "parent_tool_use_id": parent,
             "session_id": self.config.session,
         }));
+    }
+
+    /// The review the model asked for with its reviewer's tool (`tools::REVIEW`), as the tool's result: its findings.
+    /// Polybius is asked first, as Claude Code's hook asks it before a subagent (`{"gate":"subagent"}`), so it counts
+    /// against the agent's limit and, once its result is told, as a subagent that ran to its end: the review a task
+    /// needs before it is closed (see `tasks`).
+    async fn review(&mut self, id: &str, input: &Value) -> Outcome {
+        let Ok(prompt) = tools::text_arg(input, "prompt") else {
+            return Outcome::error("`prompt` is missing: say what the task asked, what you changed and what to check.");
+        };
+        if let Some(workspace) = &self.tools.workspace {
+            let asked = workspace.ask(json!({ "gate": "subagent", "tool_use_id": id }), Some(std::time::Duration::from_secs(20)));
+            match asked.await {
+                Ok(answer) if answer["ok"] == false => {
+                    return Outcome::error(answer["text"].as_str().unwrap_or("Polybius refused this review."));
+                }
+                Ok(_) => {}
+                Err(why) => eprintln!("Polybius could not be asked about this review ({why}): it starts."),
+            }
+        }
+        match self.reviewed(id, &prompt).await {
+            Ok(found) => Outcome::ok(format!("The reviewer's findings:\n\n{found}")),
+            Err(why) => Outcome::error(format!("The review could not be done: {why}")),
+        }
+    }
+
+    /// A review, its own short loop: the same model through the same gateway, a fresh conversation that begins with
+    /// `prompt`, and only the tools that read (`tools::REVIEWING`, in plan mode with nobody to ask, so a command that
+    /// would change anything is refused); each of its steps told to Polybius as the subagent of the tool use `parent`'s.
+    /// It ends when the reviewer answers without a tool, or once it used `REVIEW_STEPS` tools or neared its mark: then
+    /// it is asked for its findings (its tools still listed, as Anthropic's API wants them beside their uses, but each
+    /// use answered that none is left), twice at most. Its findings, or why it could not be done.
+    async fn reviewed(&mut self, parent: &str, prompt: &str) -> Result<String, String> {
+        let tmp = self.config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let session = format!("{}-review-{parent}", self.config.session);
+        let caller = super::permissions::Caller::Native;
+        let (mut reviewing, _news) = Tools::new(&session, &tmp, self.config.home.clone(), "plan", caller, None, None);
+        let prefix = tools::workspace::prefix();
+        let specs: Vec<model::ToolSpec> = reviewing
+            .specs()
+            .into_iter()
+            .filter(|spec| spec.name.strip_prefix(&prefix).is_some_and(|name| tools::REVIEWING.contains(&name)))
+            .collect();
+        let system = prompt::reviewer();
+        let mut messages = vec![Message::user(prompt)];
+        let (mut used, mut mark, mut told_now) = (0, None, 0);
+        loop {
+            let context = model::estimate(&system, &specs, &messages);
+            let now = used >= REVIEW_STEPS || mark.is_some_and(|mark: u64| context * 4 > mark * 3);
+            if now {
+                messages.push(Message::user(REVIEW_NOW));
+                told_now += 1;
+            }
+            let (answer, endpoint) = self.review_ask(&system, &specs, &messages).await?;
+            mark = Some(self.marks(&endpoint).mark);
+            self.assistant_in(&answer, Some(parent));
+            messages.push(answer.message.clone());
+            let uses: Vec<(String, String, Value)> = answer
+                .message
+                .tool_uses()
+                .into_iter()
+                .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
+                .collect();
+            let found = answer.message.text();
+            if uses.is_empty() || told_now >= 2 {
+                return if found.trim().is_empty() { Err("the reviewer wrote no findings".into()) } else { Ok(found) };
+            }
+            let mut results = Vec::new();
+            for (id, name, input) in uses {
+                used += 1;
+                let outcome = match name.strip_prefix(&prefix) {
+                    _ if now => Outcome::error(REVIEW_NOW),
+                    Some(tool) if tools::REVIEWING.contains(&tool) => reviewing.run(tool, &input).await,
+                    _ => Outcome::error(format!("There is no tool {name}: you only read (file_read, file_glob, file_grep, shell).")),
+                };
+                self.out.emit(&json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": outcome.text,
+                        "is_error": outcome.is_error,
+                    }] },
+                    "parent_tool_use_id": parent,
+                    "session_id": self.config.session,
+                }));
+                results.push(Block::ToolResult { id, text: outcome.text, is_error: outcome.is_error, images: outcome.images });
+            }
+            messages.push(Message { role: Role::User, content: results });
+        }
+    }
+
+    /// Asks the model for a reviewer (see `reviewed`): tried again while it fails for a reason that passes, with a token
+    /// asked anew once when the gateway refuses it; its answer and where it was asked, or why it failed.
+    async fn review_ask(
+        &mut self,
+        system: &str,
+        specs: &[model::ToolSpec],
+        messages: &[Message],
+    ) -> Result<(model::Answer, Endpoint), String> {
+        let mut fresh = false;
+        let mut retries = Retries::default();
+        loop {
+            retries.attempt();
+            let mut endpoint = self.endpoint(fresh).await?;
+            endpoint.limit = self.room(&endpoint, model::estimate(system, specs, messages));
+            match model::ask(&self.client, &endpoint, system, specs, messages).await {
+                Ok(answer) => return Ok((answer, endpoint)),
+                Err(Failure::Token(_)) if !fresh => fresh = true,
+                Err(Failure::Passing { why, after }) => {
+                    if !retries.wait(after).await {
+                        return Err(retries.told(&why));
+                    }
+                }
+                Err(Failure::Token(why) | Failure::Overflow(why) | Failure::Final { why, .. }) => return Err(why),
+            }
+        }
     }
 
     /// Tells Polybius the turn ended, as Claude Code's `result`: its last text or what went wrong, what the turn took,

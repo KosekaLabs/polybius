@@ -69,6 +69,35 @@ pub fn is_own(name: &str) -> bool {
 /// The tool that puts a plan to the people, in plan mode: Polybius's harness's own, as Claude Code has its own.
 pub const PLAN: &str = "ExitPlanMode";
 
+/// The tool that starts a reviewer (see `run`): Polybius's harness's own, by the name Claude Code gives its subagents'
+/// tool, so Polybius counts it as one of the agent's subagents (its limit, and the review a task needs before it is
+/// closed, see `tasks`).
+pub const REVIEW: &str = "Agent";
+
+/// The tools a reviewer is given: those that only read (its commands too: its mode is plan, and nobody is asked).
+pub const REVIEWING: [&str; 4] = ["file_read", "file_glob", "file_grep", "shell"];
+
+/// The reviewer's tool, as the model is offered it.
+fn review_spec() -> ToolSpec {
+    ToolSpec {
+        name: REVIEW.into(),
+        description: "Starts a reviewer: the same model, with a fresh context (it knows only what you write in \
+                      `prompt`) and tools that only read (files, searches, commands that change nothing). It works on \
+                      its own until it answers, and its findings come back to you. Run one before you close a task as \
+                      done: say what the task asked, what you changed (the commits, the files) and what to check, and it \
+                      reads the work and looks for what is wrong. Polybius counts it as one of your subagents."
+            .into(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "description": { "type": "string", "description": "What it reviews, in a few words, as people see it." },
+                "prompt": { "type": "string", "description": "All the reviewer needs: the task, the work, what to check." },
+            },
+            "required": ["description", "prompt"],
+        }),
+    }
+}
+
 /// Polybius's own tools, as the workspace tools' relay lists them (MCP's `tools/list`: a name, a description, an
 /// input's schema).
 pub fn listing() -> Vec<Value> {
@@ -265,8 +294,8 @@ impl Tools {
     }
 
     /// Every tool, as Polybius's harness offers them to its model: the workspace tools (Polybius's own among them, see
-    /// `listing`) by the name Claude Code gives them (`mcp__polybius-workspace__<tool>`), and in plan mode the tool to
-    /// put the plan to the people.
+    /// `listing`) by the name Claude Code gives them (`mcp__polybius-workspace__<tool>`), the reviewer's (`REVIEW`), and
+    /// in plan mode the tool to put the plan to the people.
     pub fn specs(&self) -> Vec<ToolSpec> {
         let listed = match &self.workspace {
             Some(workspace) => workspace.listing(),
@@ -284,6 +313,9 @@ impl Tools {
                 })
             })
             .collect();
+        if self.caller == permissions::Caller::Native {
+            specs.push(review_spec());
+        }
         if self.mode == "plan" {
             specs.push(ToolSpec {
                 name: PLAN.into(),

@@ -7,6 +7,11 @@
 //! when the server says so. The server counts the subagents at work from what the harness says as it works (`HarnessEvent`: the
 //! subagent tool's uses and results, and its background tasks' starts and ends): each the gate let in, or that runs in the
 //! background, until it ends. A limit lowered stops none of those already running; it only refuses new ones.
+//!
+//! It keeps too, for each agent, its latest subagents that ran to their end, where and when each began: the review a
+//! task needs before it is closed (`review_for`, see `tasks`), kept through a restart with the subagents of the sessions
+//! carried on (`snapshot`, `restore`). Polybius's own harness, which has no subagents yet, runs its reviewer through the
+//! same gate and tells it as a subagent (see `harness::native`), so it counts the same.
 
 use std::{
     collections::HashMap,
@@ -61,16 +66,20 @@ struct Ledger {
     descriptions: HashMap<String, String>,
     /// When each was first seen (ms).
     seen_at: HashMap<String, i64>,
-    /// Each agent's subagents that ran to their end, the latest last (at most `FINISHED_KEPT`): when each began, and
-    /// what it was started for. A task is closed only once one ran since it began (see `tasks`).
+    /// Each agent's subagents that ran to their end, the latest last (at most `FINISHED_KEPT`): where each ran, when
+    /// it began, what it was started for, and the task it was counted for as its review, if it was. A task is closed
+    /// only once one ran since it began, in the place it is closed from, counted for no other (see `review_for`).
     finished: HashMap<Id, std::collections::VecDeque<Finished>>,
 }
 
-/// A subagent that ran to its end: when it began (ms), and what it was started for.
+/// A subagent that ran to its end: its seat (its agent and place), when it began (ms), what it was started for, and the
+/// task it reviewed, once counted for one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
+    pub seat: Seat,
     pub began: i64,
     pub description: String,
+    pub reviewed: Option<Id>,
 }
 
 /// How many of an agent's finished subagents are kept.
@@ -103,8 +112,16 @@ impl Ledger {
         if let (true, Some((seat, stage)), Some(began)) = (finished, used, began)
             && stage != Stage::Asked
         {
-            let kept = self.finished.entry(seat.agent).or_default();
-            kept.push_back(Finished { began, description });
+            self.keep_finished(Finished { seat, began, description, reviewed: None });
+        }
+    }
+
+    /// Keeps a subagent that ran to its end, among its agent's latest (at most `FINISHED_KEPT`).
+    fn keep_finished(&mut self, finished: Finished) {
+        let kept = self.finished.entry(finished.seat.agent).or_default();
+        let same = |f: &Finished| f.seat == finished.seat && f.began == finished.began && f.description == finished.description;
+        if !kept.iter().any(same) {
+            kept.push_back(finished);
             while kept.len() > FINISHED_KEPT {
                 kept.pop_front();
             }
@@ -195,10 +212,18 @@ pub fn tasks_of(agent: Id) -> Vec<(Seat, BackgroundTask, i64)> {
         .collect()
 }
 
-/// The subagents at work in `seat`, as the ledger has them, for a session its keeper holds through a restart (see
-/// `restore`).
+/// The subagents at work in `seat`, and those that ran there to their end (the reviews a task may still need, see
+/// `review_for`), as the ledger has them, for a session its keeper holds through a restart (see `restore`).
 pub fn snapshot(seat: Seat) -> Value {
     let ledger = ledger();
+    let finished: Vec<Value> = ledger
+        .finished
+        .get(&seat.agent)
+        .into_iter()
+        .flatten()
+        .filter(|f| f.seat == seat)
+        .map(|f| json!({ "began": f.began, "description": f.description, "reviewed": f.reviewed }))
+        .collect();
     let uses: Vec<Value> = ledger
         .uses
         .iter()
@@ -219,14 +244,21 @@ pub fn snapshot(seat: Seat) -> Value {
             })
         })
         .collect();
-    Value::Array(uses)
+    json!({ "uses": uses, "finished": finished })
 }
 
-/// Puts back the subagents at work in `seat` as `snapshot` kept them: the server back from a restart counts them, and
-/// knows when they end.
+/// Puts back the subagents at work in `seat` as `snapshot` kept them, and those that ran there to their end: the
+/// server back from a restart counts them, knows when they end, and still has the reviews they gave. (A snapshot from
+/// before the finished were kept is the list of those at work alone.)
 pub fn restore(seat: Seat, kept: &Value) {
     let mut ledger = ledger();
-    for kept in kept.as_array().into_iter().flatten() {
+    let uses = kept.as_array().or_else(|| kept["uses"].as_array());
+    for finished in kept["finished"].as_array().into_iter().flatten() {
+        let Some(began) = finished["began"].as_i64() else { continue };
+        let description = finished["description"].as_str().unwrap_or_default().to_owned();
+        ledger.keep_finished(Finished { seat, began, description, reviewed: finished["reviewed"].as_i64() });
+    }
+    for kept in uses.into_iter().flatten() {
         let Some(id) = kept["id"].as_str() else { continue };
         let stage = match kept["stage"].as_str() {
             Some("background") => Stage::Background,
@@ -259,16 +291,33 @@ pub fn ended(seat: Seat) {
     }
 }
 
-/// The latest of `agent`'s subagents that began at `since` or later and ran to its end, if any: the review a task needs
-/// before it is closed (see `tasks`).
-pub fn finished_since(agent: Id, since: i64) -> Option<Finished> {
-    ledger().finished.get(&agent)?.iter().rev().find(|f| f.began >= since).cloned()
+/// The review the task `task` needs before it is closed from `seat` (see `tasks`): the latest of the agent's subagents
+/// that ran there to its end, began at `since` or later (when the task began), and was counted for no other task;
+/// counted for this one from now on (see `unreview` should the task not close after all). None if there is none.
+pub fn review_for(seat: Seat, since: i64, task: Id) -> Option<Finished> {
+    let mut ledger = ledger();
+    let found = ledger
+        .finished
+        .get_mut(&seat.agent)?
+        .iter_mut()
+        .rev()
+        .find(|f| f.seat == seat && f.began >= since && f.reviewed.is_none_or(|t| t == task))?;
+    found.reviewed = Some(task);
+    Some(found.clone())
 }
 
-/// Says that `agent` ran a subagent to its end (in tests, which have no harness).
+/// The task `task` did not close after all: the review counted for it may count for it, or another, again.
+pub fn unreview(agent: Id, task: Id) {
+    let mut ledger = ledger();
+    for finished in ledger.finished.get_mut(&agent).into_iter().flatten().filter(|f| f.reviewed == Some(task)) {
+        finished.reviewed = None;
+    }
+}
+
+/// Says that a subagent ran to its end in `seat`, from `began` (in tests, which have no harness).
 #[cfg(test)]
-pub fn finished_now(agent: Id, began: i64, description: &str) {
-    ledger().finished.entry(agent).or_default().push_back(Finished { began, description: description.to_owned() });
+pub fn finished(seat: Seat, began: i64, description: &str) {
+    ledger().keep_finished(Finished { seat, began, description: description.to_owned(), reviewed: None });
 }
 
 /// Lets the subagent of the tool use `id` (in `seat`) start if fewer than `limit` of its agent's are at work, counting
@@ -617,10 +666,26 @@ mod tests {
         saw(seat, &result("g1"));
         assert_eq!(decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g2" })).await["ok"], true);
         ended(seat);
-        // The one that ran to its end counts as a review since it began (a task's, see `tasks`); the one cut with its
-        // session does not.
-        assert!(finished_since(claude.id, 0).is_some());
-        assert!(finished_since(claude.id, crate::db::now() + 60_000).is_none());
+        // The one that ran to its end counts as a review since it began (a task's, see `tasks`), in its place, for one
+        // task; the one cut with its session does not.
+        assert!(review_for(seat, crate::db::now() + 60_000, 1).is_none());
+        assert!(review_for(Seat::new((9_909, None), claude.id), 0, 1).is_none(), "another place's");
+        assert!(review_for(seat, 0, 1).is_some());
+        assert!(review_for(seat, 0, 1).is_some(), "the same task may ask again");
+        assert!(review_for(seat, 0, 2).is_none(), "counted for one task only");
+        unreview(claude.id, 1);
+        assert!(review_for(seat, 0, 2).is_some(), "free again once its task did not close");
+        // Kept through a restart with its session's subagents.
+        let kept = snapshot(seat);
+        ledger().finished.remove(&claude.id);
+        assert!(review_for(seat, 0, 2).is_none());
+        restore(seat, &kept);
+        assert_eq!(review_for(seat, 0, 2).map(|f| f.reviewed), Some(Some(2)));
+        assert!(review_for(seat, 0, 3).is_none());
+        // (A snapshot from before: those at work alone.)
+        restore(seat, &json!([{ "id": "old1", "stage": "running", "began": 5 }]));
+        assert_eq!(at_work_in(seat), 1);
+        ended(seat);
         // Never below one: none is refused, and a none kept from before reads as one.
         let none = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 0 })).await;
         assert!(matches!(none, Err(ApiError::BadRequest(_))));

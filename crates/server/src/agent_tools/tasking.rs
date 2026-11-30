@@ -215,7 +215,7 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
                 agent,
                 &list,
                 &task,
-                tasks::Closing { outcome, note: &note, review: review.as_deref() },
+                tasks::Closing { outcome, note: &note, review: review.as_deref(), place: caller.place },
             )
             .await
             .map_err(said)?;
