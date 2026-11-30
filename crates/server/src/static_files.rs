@@ -7,9 +7,11 @@
 //! changed, its length): a new build of the client brings new files, compressed anew, in place of the old. Two requests
 //! for a file not compressed yet wait for the same compression (a page's preload of its WebAssembly, and the load
 //! itself, ask for it together). At most [`AT_ONCE`] files are compressed at once: while they are, another file is
-//! served as it is (compressed for a later request). What is kept is held to [`KEPT`] bytes, those being compressed
-//! counted at their length, the files used least lately dropped first. The official client's files are compressed in
-//! Brotli as the server starts (see [`warm`]), before anyone asks.
+//! served as it is (compressed for a later request). A compression, once begun, runs to its end whatever becomes of the
+//! request that began it (a browser that went away): it holds its turn until it is done, and keeps what it made for the
+//! next request. What is kept is held to [`KEPT`] bytes, those being compressed counted at their length, the files used
+//! least lately dropped first. The official client's files are compressed in Brotli as the server starts (see
+//! [`warm`], which waits for a turn for each), before anyone asks.
 //!
 //! The rest of the server's answers (its API) are still compressed as they go, by the layer in `main`: an answer
 //! compressed here says so (`Content-Encoding`), and that layer leaves it alone.
@@ -30,7 +32,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::Response,
 };
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tower::ServiceExt;
 use tower_http::services::ServeDir;
 
@@ -148,7 +150,7 @@ type Key = (PathBuf, Encoding);
 
 static KEPT_FILES: LazyLock<Mutex<HashMap<Key, Arc<Entry>>>> = LazyLock::new(Default::default);
 /// The compressions under way (see [`AT_ONCE`]).
-static COMPRESSIONS: Semaphore = Semaphore::const_new(AT_ONCE);
+static COMPRESSIONS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(AT_ONCE)));
 
 /// The file an address's path names in `folder`, as the file server resolves it: decoded, `.` left out; none for a path
 /// it refuses (`..`, a root, one that is not UTF-8 once decoded).
@@ -224,11 +226,29 @@ fn trim() {
 /// Serves `request` from `folder` with `files` (a `ServeDir` of it), the file compressed once and kept when the
 /// browser takes Brotli or gzip.
 pub async fn serve(files: ServeDir, folder: &Path, request: Request) -> Response {
-    serve_with(files, folder, request, &COMPRESSIONS).await
+    serve_with(files, folder, request, Turn::Free(&COMPRESSIONS)).await
 }
 
-/// [`serve`], compressing under `compressions`.
-async fn serve_with(files: ServeDir, folder: &Path, request: Request, compressions: &Semaphore) -> Response {
+/// How a request gets its turn to compress a file (see [`AT_ONCE`]), from `compressions`.
+#[derive(Clone, Copy)]
+enum Turn<'a> {
+    /// Only if one is free now: else its file is served as it is (a browser's).
+    Free(&'a Arc<Semaphore>),
+    /// Waiting for one (the files compressed as the server starts, see [`warm`]).
+    Wait(&'a Arc<Semaphore>),
+}
+
+impl Turn<'_> {
+    async fn take(self) -> Option<OwnedSemaphorePermit> {
+        match self {
+            Turn::Free(compressions) => compressions.clone().try_acquire_owned().ok(),
+            Turn::Wait(compressions) => compressions.clone().acquire_owned().await.ok(),
+        }
+    }
+}
+
+/// [`serve`], compressing as `turn` says.
+async fn serve_with(files: ServeDir, folder: &Path, request: Request, turn: Turn<'_>) -> Response {
     let encoding = (request.method() == Method::GET && !request.headers().contains_key(header::RANGE))
         .then(|| chosen(request.headers()))
         .flatten();
@@ -236,11 +256,11 @@ async fn serve_with(files: ServeDir, folder: &Path, request: Request, compressio
     let Ok(served) = files.oneshot(request).await;
     let response = served.map(Body::new);
     let (Some(encoding), Some(file)) = (encoding, file) else { return response };
-    compressed(response, file, encoding, compressions).await
+    compressed(response, file, encoding, turn).await
 }
 
 /// `response`, the whole file `file` the file server gave, in `encoding` if it is worth it.
-async fn compressed(response: Response, file: PathBuf, encoding: Encoding, compressions: &Semaphore) -> Response {
+async fn compressed(response: Response, file: PathBuf, encoding: Encoding, turn: Turn<'_>) -> Response {
     let headers = response.headers();
     if response.status() != StatusCode::OK || headers.contains_key(header::CONTENT_ENCODING) || !compressible(headers) {
         return response;
@@ -254,23 +274,30 @@ async fn compressed(response: Response, file: PathBuf, encoding: Encoding, compr
     let entry = entry((file, encoding), &changed, length);
     let (mut parts, body) = response.into_parts();
     parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
-    // (The first to ask reads the file and compresses it, if fewer than `AT_ONCE` are being compressed; the others wait
-    // for it, and leave their own file unread.)
+    // (The first to ask reads the file and compresses it, if it gets a turn; the others wait for it, and leave their own
+    // file unread. The compression itself holds the turn, and fills the entry once done, even if this request went
+    // away meanwhile: then the entry is filled for the next.)
     let mut unread = Some(body);
     let mut read: Option<Bytes> = None;
-    let (unread_now, read_now) = (&mut unread, &mut read);
-    let compressing = &entry.compressing;
+    let (unread_now, read_now, mine) = (&mut unread, &mut read, entry.clone());
     let kept = entry
         .bytes
         .get_or_try_init(|| async move {
-            let Ok(_turn) = compressions.try_acquire() else { return Err(Unpacked::Busy) };
-            let _compressing = Compressing::now(compressing);
+            let Some(turn) = turn.take().await else { return Err(Unpacked::Busy) };
+            let compressing = Compressing::now(mine);
             let body = unread_now.take().expect("only the first to ask compresses");
             let bytes = axum::body::to_bytes(body, LONGEST as usize).await.map_err(|_| Unpacked::Failed)?;
             *read_now = Some(bytes.clone());
-            let packed = tokio::task::spawn_blocking(move || encoding.compress(&bytes)).await;
-            let packed = packed.map_err(|_| Unpacked::Failed)?.map_err(|_| Unpacked::Failed)?;
-            Ok((packed.len() < length as usize).then(|| Bytes::from(packed)))
+            let packed = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                let kept = encoding.compress(&bytes).ok().map(|packed| (packed.len() < length as usize).then(|| Bytes::from(packed)));
+                // (Refused while this request still waits for it: it fills the entry itself.)
+                if let Some(kept) = &kept {
+                    let _ = compressing.0.bytes.set(kept.clone());
+                }
+                kept
+            });
+            packed.await.ok().flatten().ok_or(Unpacked::Failed)
         })
         .await;
     let body = match (kept, unread, read) {
@@ -293,20 +320,20 @@ async fn compressed(response: Response, file: PathBuf, encoding: Encoding, compr
     Response::from_parts(parts, body)
 }
 
-/// An entry marked as being compressed, until this is dropped (its compression done, failed, or given up with its
-/// request).
-struct Compressing<'a>(&'a AtomicBool);
+/// An entry marked as being compressed, until this is dropped (its compression done or failed, or its file's reading
+/// given up with its request).
+struct Compressing(Arc<Entry>);
 
-impl<'a> Compressing<'a> {
-    fn now(flag: &'a AtomicBool) -> Compressing<'a> {
-        flag.store(true, Ordering::Relaxed);
-        Compressing(flag)
+impl Compressing {
+    fn now(entry: Arc<Entry>) -> Compressing {
+        entry.compressing.store(true, Ordering::Relaxed);
+        Compressing(entry)
     }
 }
 
-impl Drop for Compressing<'_> {
+impl Drop for Compressing {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.compressing.store(false, Ordering::Relaxed);
     }
 }
 
@@ -318,8 +345,14 @@ enum Unpacked {
     Failed,
 }
 
-/// Compresses the official client's files in Brotli now, so that the first browser to load it gets them at once.
+/// Compresses the official client's files in Brotli now, so that the first browser to load it gets them at once: each
+/// waits for a turn (see [`AT_ONCE`]), so none is left out for the browsers' compressions.
 pub fn warm(web: PathBuf) {
+    warm_with(web, COMPRESSIONS.clone());
+}
+
+/// [`warm`], compressing under `compressions`.
+fn warm_with(web: PathBuf, compressions: Arc<Semaphore>) {
     tokio::spawn(async move {
         let files = ServeDir::new(&web);
         let mut folders = vec![web.clone()];
@@ -344,7 +377,7 @@ pub fn warm(web: PathBuf) {
             else {
                 continue;
             };
-            let response = serve(files.clone(), &web, request).await;
+            let response = serve_with(files.clone(), &web, request, Turn::Wait(&compressions)).await;
             // (Read to its end, so that an answer not compressed leaves no file open.)
             let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
         }
@@ -383,7 +416,7 @@ fn service_with(
     let files = ServeDir::new(&folder);
     tower::service_fn(move |request: Request| {
         let (files, folder, compressions) = (files.clone(), folder.clone(), compressions.clone());
-        async move { Ok(serve_with(files, &folder, request, &compressions).await) }
+        async move { Ok(serve_with(files, &folder, request, Turn::Free(&compressions)).await) }
     })
 }
 
@@ -580,6 +613,60 @@ mod tests {
         let ranged = site.clone().oneshot(ranged).await.unwrap();
         assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(body(ranged).await, b"<p>hello</");
+    }
+
+    /// A request that goes away while its file is compressed neither frees its turn early nor drops the work: the
+    /// compression runs to its end, holding its turn, and keeps what it made for the next request.
+    #[tokio::test]
+    async fn a_compression_outlives_the_request_that_began_it() {
+        let folder = scratch("given-up");
+        let file = folder.join("app.js");
+        let script: String = (0..400_000).map(|i| format!("let given{i} = {};\n", i * 7919 % 100_003)).collect();
+        let length = script.len();
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, "application/javascript")
+            .header(header::CONTENT_LENGTH, length)
+            .header(header::LAST_MODIFIED, "Mon, 30 Nov 2026 12:00:00 GMT")
+            .body(Body::from(script.clone()))
+            .unwrap();
+        let compressions = Arc::new(Semaphore::new(1));
+        let mut request = Box::pin(compressed(response, file.clone(), Encoding::Brotli, Turn::Free(&compressions)));
+        // (Its file read at once, its compression begun: then the browser goes away.)
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut context).is_pending());
+        drop(request);
+        let entry = KEPT_FILES.lock().unwrap()[&(file, Encoding::Brotli)].clone();
+        assert!(compressions.available_permits() == 0 || entry.bytes.get().is_some(), "its turn is held while it runs");
+        for _ in 0..500 {
+            if let Some(kept) = entry.bytes.get() {
+                assert_eq!(unbrotli(kept.as_ref().unwrap()), script.as_bytes());
+                assert_eq!(compressions.available_permits(), 1, "its turn given back once done");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the compression was dropped with its request");
+    }
+
+    /// As the server starts, a file waits for a turn while others are compressed, rather than being left out.
+    #[tokio::test]
+    async fn the_client_compressed_as_the_server_starts_waits_for_a_turn() {
+        let folder = scratch("warm-waits");
+        std::fs::write(folder.join("app.css"), "b { color: blue }\n".repeat(400)).unwrap();
+        let compressions = Arc::new(Semaphore::new(0));
+        warm_with(folder.clone(), compressions.clone());
+        let key = (folder.join("app.css"), Encoding::Brotli);
+        let ready = || KEPT_FILES.lock().unwrap().get(&key).is_some_and(|e| e.bytes.get().is_some_and(Option::is_some));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!ready(), "no turn yet");
+        compressions.add_permits(1);
+        for _ in 0..200 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the file was left out while no turn was free");
     }
 
     #[tokio::test]

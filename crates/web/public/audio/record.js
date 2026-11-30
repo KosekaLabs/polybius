@@ -8,6 +8,10 @@
 // Each piece the recorder gives (`dataavailable`, every `timeslice`) holds whole pages only, so its pieces put end to
 // end, in order, are the recording's file so far, as a browser's own recorder's are; the last one ends the stream.
 //
+// Its audio takes a moment to open (a context to run, its worklet to load), begun at once as `start` is called: the
+// start event comes once the sound is taken, and the app counts the recording from then (attachments.rs, `begin`), so
+// nothing said before it shows as recorded is lost.
+//
 // What the app relies on behaves as a browser's own recorder: `start(timeslice)`, `pause`, `resume`, `requestData`,
 // `stop`, `state`, `mimeType` ("audio/ogg; codecs=opus"), the events dataavailable (a `BlobEvent`, or an event with its
 // `data` where there is no such class), start, pause, resume, stop and error, each also as an `on…` property, and
@@ -77,10 +81,12 @@ function preSkipOf(description) {
 const text = (words) => new TextEncoder().encode(words)
 
 // Writes one Opus stream into Ogg pages. `headers()` first (the OpusHead and OpusTags pages), then each packet as it
-// comes (`packet`, which answers the bytes of the pages it closed, if any), and `flush()` for the pages of what is left;
-// `flush(end)` closes the stream: its last page marked, its granule position the end of the sound (`end`, in samples
-// after the pre-skip) where that is short of what the packets decode to (the encoder's padding, cut off). A granule
-// position counts the samples the packets ended so far decode to, the pre-skip's included (RFC 7845, 4).
+// comes (`packet`, which answers the bytes of the pages it closed, if any), and `flush()` for the pages of what is left
+// but the last packet, held back for the end; `flush(end)` closes the stream: its last page marked, its granule position
+// the end of the sound (`end`, in samples after the pre-skip) where that is short of what the packets decode to (the
+// encoder's padding, cut off). A granule position counts the samples the packets ended so far decode to, the
+// pre-skip's included (RFC 7845, 4), and never goes back: so the last page always holds a packet (the one held back,
+// if no other came), whose samples it can cut.
 class OggOpusWriter {
 	constructor({serial = 0, preSkip = PRE_SKIP, channels = 1, inputRate = RATE, vendor = "Polybius"} = {}) {
 		this.serial = serial >>> 0
@@ -117,22 +123,28 @@ class OggOpusWriter {
 		return concat([this.pages([{data: head, samples: 0}], 0x02), this.pages([{data: tags, samples: 0}], 0)])
 	}
 
-	// One packet more; answers the bytes of the pages it closed (none, mostly).
+	// One packet more; answers the bytes of the pages it closed (none, mostly): those waiting go into a page before it
+	// once they hold a second of sound, or it would take them past 255 segments. (So one always waits after it.)
 	packet(data) {
 		if (this.ended) throw new Error("the stream has ended")
-		this.waiting.push({data, samples: opusSamples(data)})
+		const segments = (p) => Math.floor(p.data.length / 255) + 1
+		const packet = {data, samples: opusSamples(data)}
 		const samples = this.waiting.reduce((n, p) => n + p.samples, 0)
-		const segments = this.waiting.reduce((n, p) => n + Math.floor(p.data.length / 255) + 1, 0)
-		return samples >= PAGE_SAMPLES || segments >= 255 ? this.flush() : new Uint8Array(0)
+		const taken = this.waiting.reduce((n, p) => n + segments(p), 0)
+		const full = this.waiting.length > 0 && (samples >= PAGE_SAMPLES || taken + segments(packet) > 255)
+		const pages = full ? this.pages(this.waiting.splice(0), 0) : new Uint8Array(0)
+		this.waiting.push(packet)
+		return pages
 	}
 
-	// The pages of the packets waiting; with `end` (a number of samples, or true), the stream's last.
+	// The pages of the packets waiting but the last (held back for the stream's last page); with `end` (a number of
+	// samples, or true), the stream's last, with them all.
 	flush(end) {
 		const last = end !== undefined && end !== false
 		if (this.ended) throw new Error("the stream has ended")
-		if (!this.waiting.length && !last) return new Uint8Array(0)
+		if (this.waiting.length < 2 && !last) return new Uint8Array(0)
 		const packets = this.waiting
-		this.waiting = []
+		this.waiting = last ? [] : [packets.pop()]
 		if (last) this.ended = true
 		const most = typeof end === "number" ? this.preSkip + Math.max(0, Math.round(end)) : Infinity
 		return this.pages(packets, last ? 0x04 : 0, most)
@@ -318,9 +330,10 @@ class OggRecorder extends EventTarget {
 	}
 
 	// The microphone into the encoder: an audio context at 48 kHz (where the browser makes one), the stream's sound
-	// mixed down to one channel by the worklet (or a script processor), handed over in blocks.
+	// mixed down to one channel by the worklet (or a script processor), handed over in blocks. The context is made and
+	// set running at once, as `start` is called, and its worklet loaded meanwhile: the recording starts (`start`) as
+	// soon as both are, the sound taken from then on.
 	async open() {
-		if ((await supported()) === false) throw new DOMException("This browser cannot encode Opus", "NotSupportedError")
 		const Context = globalThis.AudioContext || globalThis.webkitAudioContext
 		if (!Context) throw new DOMException("This browser has no Web Audio", "NotSupportedError")
 		let context
@@ -330,6 +343,9 @@ class OggRecorder extends EventTarget {
 			context = new Context()
 		}
 		this.context = context
+		const running = context.state === "running" ? Promise.resolve() : context.resume().catch(() => {})
+		const worklet = context.audioWorklet && typeof AudioWorkletNode === "function" ? this.worklet(context) : Promise.resolve(false)
+		if ((await supported()) === false) throw new DOMException("This browser cannot encode Opus", "NotSupportedError")
 		const config = {...ENCODER, sampleRate: context.sampleRate}
 		if (context.sampleRate !== RATE && !(await AudioEncoder.isConfigSupported(config).catch(() => ({}))).supported) {
 			throw new DOMException(`Opus cannot be encoded from ${context.sampleRate} Hz here`, "NotSupportedError")
@@ -339,7 +355,7 @@ class OggRecorder extends EventTarget {
 		this.encoder.configure(config)
 		this.source = context.createMediaStreamSource(this.stream)
 		const take = (block) => this.take(block)
-		if (context.audioWorklet && typeof AudioWorkletNode === "function" && (await this.worklet(context))) {
+		if (await worklet) {
 			const shape = {numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1]}
 			this.node = new AudioWorkletNode(context, "polybius-capture", shape)
 			this.node.port.onmessage = (event) => take(event.data)
@@ -360,8 +376,8 @@ class OggRecorder extends EventTarget {
 		this.node.connect(context.destination)
 		// (A context the browser will not run, with no sound out to run it by or no press to let it, would record
 		// nothing: said as an error instead.)
-		if (context.state !== "running") await Promise.race([context.resume().catch(() => {}), sleep(1000)])
-		if (context.state !== "running") throw new DOMException("The browser does not run Web Audio here", "NotReadableError")
+		if (context.state !== "running") await Promise.race([running, sleep(1000)])
+		if (context.state !== "running") throw new DOMException("The browser does not run Web Audio here", "NotSupportedError")
 		// The device taking the microphone back ends the track: the recording ends with it.
 		this.ended = () => this.state !== "inactive" && this.stop()
 		for (const track of this.stream.getAudioTracks()) track.addEventListener("ended", this.ended)
@@ -438,6 +454,7 @@ class OggRecorder extends EventTarget {
 		clearInterval(this.slicer)
 		clearInterval(this.watcher)
 		const before = this.pending
+		// (Whatever fails on the way is said, and stop comes all the same.)
 		this.pending = this.ready
 			.then(() => before)
 			.then(async () => {
@@ -449,7 +466,14 @@ class OggRecorder extends EventTarget {
 					this.bytes.push(this.writer.flush((this.fed * RATE) / this.rate))
 				}
 				this.hand(true)
-				this.close()
+			})
+			.catch((problem) => this.fail(problem))
+			.finally(() => {
+				try {
+					this.close()
+				} catch {
+					// (Closed already, or unable to: nothing more to free.)
+				}
 				this.fire(new Event("stop"))
 			})
 	}

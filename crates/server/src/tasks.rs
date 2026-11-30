@@ -842,7 +842,8 @@ pub async fn close(
             };
             let since = task.started_at.unwrap_or(task.created_at);
             let seat = place.map(|place| crate::jobs::Seat::new(place, agent.id));
-            let Some(finished) = seat.and_then(|seat| crate::subagents::review_for(seat, since, task.id)) else {
+            let Some((seat, finished)) = seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat, since, task.id)?)))
+            else {
                 return Err(ApiError::Conflict(
                     "No subagent of yours has reviewed this task's work since it began, here, for this task alone: \
                      before closing it, run one that reviews the work and runs every test an agent can run (the \
@@ -850,13 +851,15 @@ pub async fn close(
                         .into(),
                 ));
             };
-            Some((agent.id, finished, review))
+            crate::work::reviews_kept(state, seat).await;
+            Some((agent.id, seat, finished, review))
         }
         _ => None,
     };
     let taken = take_out(state, person, list, task, outcome, &note).await;
-    if let (Err(_), Some((agent, ..))) = (&taken, &reviewed) {
+    if let (Err(_), Some((agent, seat, ..))) = (&taken, &reviewed) {
         crate::subagents::unreview(*agent, task.id);
+        crate::work::reviews_kept(state, *seat).await;
     }
     let closed = taken?;
     let mut said = match outcome {
@@ -866,7 +869,7 @@ pub async fn close(
     if !note.is_empty() {
         said.push_str(&format!("\n\n{note}"));
     }
-    if let Some((_, finished, review)) = reviewed {
+    if let Some((_, _, finished, review)) = reviewed {
         let ran = if finished.description.is_empty() { String::new() } else { format!(" ({})", finished.description) };
         said.push_str(&format!("\n\nReviewed by a subagent{ran}: {review}"));
     }
