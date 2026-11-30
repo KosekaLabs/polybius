@@ -4,6 +4,6 @@ Without arguments it answers `watches`: those waiting and those ended in the las
 
 `stop` with a watch's number stops it: it answers `stopped`, and it never fires.
 
-Watches of all your sessions are listed, wherever they were set; each tells its own place when it fires. A watch lives on through rollovers and Polybius's restarts.
+Watches of all your sessions are listed, wherever they were set; each tells its own place when it fires. A watch lives on through compactions and Polybius's restarts.
 
 Example: `watches` → watch 7 on `~/tmp/export.zip`, waiting until it appears, ends at 21:00 UTC; watch 6 fired at 18:12 UTC.

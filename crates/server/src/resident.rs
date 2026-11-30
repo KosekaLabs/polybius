@@ -21,7 +21,6 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
     process::Stdio,
     sync::{
         Arc, LazyLock, Mutex,
@@ -113,9 +112,9 @@ pub enum Happening {
     Result { text: String, is_error: bool },
     /// Its background tasks changed: whether any are still running.
     Background { running: bool },
-    /// A request of its own (not a subagent's) reported its context: how many tokens it held (see `rollover`).
+    /// A request of its own (not a subagent's) reported its context: how many tokens it held (see `context`).
     Context { tokens: u64 },
-    /// A turn's end said the window its model works in, in tokens (see `rollover`).
+    /// A turn's end said the window its model works in, in tokens (see `context`).
     Window { tokens: u64 },
     /// Its harness compacted its context (see `HarnessEvent::Compacted`): by itself or asked (`trigger`), from about
     /// `before_tokens` tokens. (As it begins, it shows as a step, `jobs::COMPACTING`.)
@@ -222,9 +221,6 @@ pub enum Why {
     Retired,
     /// It was stopped, and killed.
     Stopped,
-    /// It rolled over (its context nearly full, see `rollover`): once its turn ended, with its overtime at most for its
-    /// background tasks.
-    Rolled,
     /// The server let it go for a restart, its keeper holding it on (see `keeper`): it did not close, and the server
     /// back from the restart takes it again.
     Released,
@@ -328,19 +324,6 @@ impl Output {
         }
     }
 
-    /// Lets its process go on as it is, never killed for it (it is drained, see `drain`): its own child waited for in the
-    /// background, or its keeper left to hold it.
-    fn let_go(self) {
-        match self {
-            Output::Pipe { mut child, .. } => {
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-            }
-            Output::Kept { .. } => {}
-        }
-    }
-
     /// Kills its process.
     fn kill(&mut self) {
         match self {
@@ -385,12 +368,7 @@ struct Session {
     /// It renews itself once idle (taken back from another version, see `renew_when_idle`): it closes then, as a
     /// retiring one does, but takes messages until then.
     renewing: AtomicBool,
-    /// It is asked to roll over: to end once its turn ends, its background tasks having its overtime at most.
-    rolling: AtomicBool,
-    /// When it was first found rolling with no turn under way: its overtime runs from then.
-    wrapped: Mutex<Option<Instant>>,
-    /// A message waits for it to close, to start a fresh session (see `awaited`): ending, it shows at work, and rolling
-    /// over it closes as soon as its turn ends, its background tasks ending with it.
+    /// A message waits for it to close, to start its next process (see `awaited`): ending, it shows at work.
     awaited: AtomicBool,
     stop: Notify,
     /// The server lets it go, its keeper holding it on (see `release`).
@@ -408,9 +386,6 @@ struct Session {
     tools: Mutex<OwnTools>,
     /// Its harness's protocol: what goes in on its input, what its output means.
     protocol: Mutex<Box<dyn Protocol>>,
-    /// Its harness runs under the supervisor that drains it (see `drain`): where a drain's folders go, as its container
-    /// shows them and on the server (see `supervised`).
-    drains_to: Mutex<Option<(PathBuf, PathBuf)>>,
     /// Where its happenings go (for what it is told apart from its output: `relayed`).
     events: mpsc::UnboundedSender<(Id, Happening)>,
     /// Its background tasks as its harness last listed them, and the commands of Polybius's own tools its harness left
@@ -456,45 +431,15 @@ impl Session {
     /// Whether it should close now, and why.
     fn closing(&self, state: &State, now: Instant) -> Option<Why> {
         match closing(state, now, &self.limits(), self.working()) {
-            None | Some(Why::Idle) if self.rolling.load(Ordering::SeqCst) => self.rolled(state, now),
             None if self.ends_when_idle() && state.idle() => Some(Why::Retired),
             why => why,
         }
     }
 
-    /// Whether a session asked to roll over closes now: once its turn has ended, at once if it has nothing else to do,
-    /// else once its overtime is over (its background tasks end with it then).
-    fn rolled(&self, state: &State, now: Instant) -> Option<Why> {
-        // (Its background commands go on through the rollover, drained, once no subagent of its runs: it need not
-        // wait for them.)
-        if !state.running && state.pending == 0 && self.drains() && crate::subagents::at_work_of(self.agent) == 0 {
-            return Some(Why::Rolled);
-        }
-        let mut wrapped = self.wrapped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        rolled(state, &mut wrapped, now, self.limits().overtime, self.awaited.load(Ordering::SeqCst))
-    }
-
-    /// Where it would be drained (see `drain`), with the background commands it has running: none if it is not
-    /// supervised, or has none.
-    fn drain_of(&self) -> Option<((PathBuf, PathBuf), Vec<crate::harness::BackgroundTask>)> {
-        let to = self.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
-        let commands: Vec<crate::harness::BackgroundTask> = crate::subagents::tasks_of(self.agent)
-            .into_iter()
-            .map(|(task, _)| task)
-            .filter(|t| t.kind == "local_bash")
-            .collect();
-        (!commands.is_empty()).then_some((to, commands))
-    }
-
-    /// Whether, closing now, it would be drained.
-    fn drains(&self) -> bool {
-        self.drain_of().is_some()
-    }
-
     /// Whether a ping to keep its context warm is due now (see `warm_due`): marked as asked for if so. Never while it
-    /// ends (rolling over, retiring or renewing itself) or before its session began.
+    /// ends (retiring or renewing itself) or before its session began.
     fn warm_now(&self, now: Instant) -> bool {
-        if self.rolling.load(Ordering::SeqCst) || self.ends_when_idle() || *self.phase.borrow() != Phase::Began {
+        if self.ends_when_idle() || *self.phase.borrow() != Phase::Began {
             return false;
         }
         let limits = self.limits();
@@ -626,41 +571,6 @@ pub async fn adopt(
     attach(agent, focus, protocol, events, limits, socket, state, true).await
 }
 
-/// A session's background commands that went on through its rollover (see `drain`): where their outputs and marks go
-/// (as its container showed it, and on the server), and what each was.
-#[derive(Debug, Clone)]
-pub struct Drained {
-    pub shown: PathBuf,
-    pub host: PathBuf,
-    pub commands: Vec<crate::harness::BackgroundTask>,
-    /// The keeper that holds it on, if one does.
-    pub keeper: Option<u32>,
-}
-
-/// The sessions drained as they rolled over, by agent, until their next session takes them (see `take_drained`).
-static DRAINED: LazyLock<Mutex<HashMap<Id, Drained>>> = LazyLock::new(Default::default);
-
-/// The agent's session runs under the supervisor that drains it (see `drain`): its drains' folders go in `shown` (as its
-/// container shows it), which is `host` on the server.
-pub fn supervised(agent: Id, shown: PathBuf, host: PathBuf) {
-    if let Some(session) = find(agent) {
-        *session.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((shown, host));
-    }
-}
-
-/// Where the agent's live session would be drained to, if it is supervised (see `supervised`).
-pub fn drains_to(agent: Id) -> Option<(PathBuf, PathBuf)> {
-    find(agent).and_then(|session| session.drains_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
-}
-
-/// What the agent's last session left running as it was drained, if it was (taken: once).
-pub fn take_drained(agent: Id) -> Option<Drained> {
-    DRAINED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&agent)
-}
-
-/// How long a drained session's commands may go on, at most.
-pub const DRAIN_HOURS: f64 = 24.0;
-
 /// The request the agent's live session works on now (its focus: where, and for whom).
 pub fn focus(agent: Id) -> Option<Context> {
     find(agent).map(|session| *session.focus.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
@@ -680,14 +590,7 @@ pub fn activity() -> Vec<(Id, bool, Option<ToolUse>, usize)> {
         .into_iter()
         .map(|(agent, session)| {
             let state = *session.state();
-            // (Rolling over, from its call to its close: said so, rather than its latest tool use.)
-            let tool = if session.rolling.load(Ordering::SeqCst) {
-                Some(ToolUse::Rolling)
-            } else if state.running {
-                session.tools().latest()
-            } else {
-                None
-            };
+            let tool = if state.running { session.tools().latest() } else { None };
             // (A ping to keep it warm is not work: the agent does not show at work for it. A message waiting for it to
             // close, to start a fresh one, is.)
             let awaited = session.awaited.load(Ordering::SeqCst);
@@ -784,8 +687,6 @@ fn new_session(
         state: Mutex::new(state),
         retiring: AtomicBool::new(false),
         renewing: AtomicBool::new(false),
-        rolling: AtomicBool::new(false),
-        wrapped: Mutex::new(None),
         awaited: AtomicBool::new(false),
         stop: Notify::new(),
         release: Notify::new(),
@@ -796,7 +697,6 @@ fn new_session(
         stderr: Mutex::new(Vec::new()),
         tools: Mutex::new(OwnTools::default()),
         protocol: Mutex::new(protocol),
-        drains_to: Mutex::new(None),
         events,
         listed: Mutex::new(Vec::new()),
         relayed: Mutex::new(Vec::new()),
@@ -870,7 +770,7 @@ pub fn spawn_with(
 }
 
 /// Sends a message to the agent's session, as its harness reads one. A session about to close (idle too long, stuck,
-/// retiring, rolling over, or near its limit) takes none: the message goes to a new session.
+/// retiring, or near its limit) takes none: the message goes to a new session.
 pub async fn send(agent: Id, text: &str) -> Result<(), Refused> {
     write(agent, text, false, false).await
 }
@@ -908,14 +808,14 @@ pub fn cool(agent: Id) {
     }
 }
 
-/// Whether the agent's session is ending (rolling over, or retiring): it takes no more work, and closes once it has
-/// finished what it was doing.
+/// Whether the agent's session is ending (retiring): it takes no more work, and closes once it has finished what it was
+/// doing.
 pub fn ending(agent: Id) -> bool {
-    find(agent).is_some_and(|session| session.rolling.load(Ordering::SeqCst) || session.retiring.load(Ordering::SeqCst))
+    find(agent).is_some_and(|session| session.retiring.load(Ordering::SeqCst))
 }
 
-/// A message waits for a place's ending session to close (it took none, see `ending`), to start a fresh one: the
-/// session shows at work meanwhile, and one rolling over closes as soon as its turn ends (see `rolled`).
+/// A message waits for the agent's ending session to close (it took none, see `ending`), to start its next process:
+/// the session shows at work meanwhile.
 pub fn awaited(agent: Id) {
     if let Some(session) = find(agent) {
         session.awaited.store(true, Ordering::SeqCst);
@@ -923,17 +823,8 @@ pub fn awaited(agent: Id) {
     }
 }
 
-/// Asks the agent's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
-/// background tasks have its overtime, unless a message waits for it to close). Returns whether one was live.
-pub fn roll(agent: Id) -> bool {
-    let Some(session) = find(agent) else { return false };
-    session.rolling.store(true, Ordering::SeqCst);
-    session.check.notify_one();
-    true
-}
-
 /// Writes one message to the agent's session, as its harness reads it: a message (refused near its limit, while it
-/// retires, or while it rolls over), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
+/// retires), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
 async fn write(agent: Id, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
     let kind = match (ours, turn_only) {
         (false, _) => Kind::Message,
@@ -946,7 +837,7 @@ async fn write(agent: Id, text: &str, ours: bool, turn_only: bool) -> Result<(),
 /// What is written into a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// A message: refused near its limit, while it retires, or while it rolls over.
+    /// A message: refused near its limit, or while it retires.
     Message,
     /// Polybius's own word, which goes in even then.
     Ours,
@@ -979,7 +870,7 @@ async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
         let last_call = limits
             .limit
             .is_some_and(|limit| now.saturating_duration_since(state.spawned) >= limit.saturating_sub(limits.last_call));
-        let ending = session.retiring.load(Ordering::SeqCst) || session.rolling.load(Ordering::SeqCst);
+        let ending = session.retiring.load(Ordering::SeqCst);
         if closing || (!ours && (last_call || ending)) {
             return Err(Refused::Ending);
         }
@@ -1133,20 +1024,6 @@ pub fn closing(state: &State, now: Instant, limits: &Limits, working: bool) -> O
     None
 }
 
-/// Whether a session asked to roll over closes now (see `Session::rolled`): at once if it has nothing to do, else once
-/// `overtime` has passed since it was first seen with no turn under way (`wrapped`, set then), or as soon as its turn
-/// has ended when a message waits for it to close (`awaited`: someone waits, which outweighs its background tasks). A
-/// message counted as waiting does not hold that clock back: one its harness never said it took would otherwise keep a
-/// session with background tasks from ever rolling over (it takes no more messages meanwhile, so none should be
-/// waiting).
-fn rolled(state: &State, wrapped: &mut Option<Instant>, now: Instant, overtime: Duration, awaited: bool) -> Option<Why> {
-    if wrapped.is_none() && !state.running {
-        *wrapped = Some(now);
-    }
-    let over = wrapped.is_some_and(|since| now.saturating_duration_since(since) >= overtime);
-    (state.idle() || over || (awaited && !state.running)).then_some(Why::Rolled)
-}
-
 /// What a session's limit asks of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Due {
@@ -1213,7 +1090,7 @@ fn take(session: &Session, agent: Id, line: &str, events: &mpsc::UnboundedSender
 
 /// The commands of Polybius's own tools that a harness of a subscription left running through the workspace tools'
 /// relay, in the session of `agent`, as the relay lists them when they change (see `agent_tools::OwnTools`): counted
-/// with the harness's own background tasks, so the session is at work while they run, and a rollover or a retirement
+/// with the harness's own background tasks, so the session is at work while they run, and a retirement
 /// waits for them as it waits for the harness's own.
 pub fn relayed(agent: Id, tasks: Vec<crate::harness::BackgroundTask>) {
     let Some(session) = find(agent) else { return };
@@ -1268,8 +1145,8 @@ fn take_events(session: &Session, agent: Id, said: Vec<HarnessEvent>, events: &m
             apply(&mut state, &happening, Instant::now());
             (state.idle(), first)
         };
-        // (A retiring session, or one rolling over, that has nothing left to do closes now.)
-        if idle && (session.ends_when_idle() || session.rolling.load(Ordering::SeqCst)) {
+        // (A retiring session that has nothing left to do closes now.)
+        if idle && session.ends_when_idle() {
             session.check.notify_one();
         }
         if first {
@@ -1339,7 +1216,7 @@ async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc:
             break (Some(why), session.stdin.lock().await.take());
         }
         let Ok(mut stdin) = session.stdin.try_lock() else {
-            if matches!(why, Why::Limit | Why::Silent | Why::Rolled) {
+            if matches!(why, Why::Limit | Why::Silent) {
                 output.kill();
                 break (Some(why), session.stdin.lock().await.take());
             }
@@ -1351,38 +1228,6 @@ async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc:
             break (Some(why), stdin.take());
         }
     };
-    // Rolled over with commands still running in the background: drained, the harness goes and they go on (see `drain`),
-    // its container let go as it is.
-    let mut stdin = stdin;
-    if why == Some(Why::Rolled)
-        && let Some(((shown, host), commands)) = session.drain_of()
-        && let Some(input) = stdin.as_mut()
-    {
-        let name = format!("{agent}-{}", crate::db::now());
-        let (shown, host) = (shown.join(&name), host.join(&name));
-        let ids: Vec<String> = commands.iter().map(|c| c.id.clone()).collect();
-        if input.send(crate::drain::line(&shown, &ids, DRAIN_HOURS).as_bytes()).await.is_ok() {
-            tracing::info!(
-                "Agent {agent}'s session rolled over with {} command(s) running: drained, they go on",
-                commands.len()
-            );
-            output.let_go();
-            DRAINED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(agent, Drained { shown, host, commands, keeper: session.keeper });
-            {
-                let mut live = live();
-                if live.get(&agent).is_some_and(|s| Arc::ptr_eq(s, &session)) {
-                    live.remove(&agent);
-                }
-            }
-            crate::subagents::ended(agent);
-            session.phase.send_replace(Phase::Closed);
-            let _ = events.send((agent, Happening::Closed { why }));
-            return;
-        }
-    }
     // Closing its input asks it to end. It has a while to answer what it was given and exit, its output still read;
     // then it is killed.
     if let Some(stdin) = stdin {
@@ -1657,31 +1502,6 @@ pub(crate) mod tests {
         // Then two messages, each answered: nothing is left.
         let seen = follow(2, &[INIT, ECHO, DONE, INIT, ECHO, DONE]);
         assert_eq!(seen[5], (0, false, false));
-    }
-
-    #[test]
-    fn a_session_rolling_over_closes_after_its_overtime_even_with_a_message_counted_as_waiting() {
-        let start = Instant::now();
-        let overtime = LIMITS.overtime;
-        let mut wrapped = None;
-        // Its turn under way: it waits for it, its overtime not yet begun.
-        let turn = State { running: true, background: true, ..State::new(start) };
-        assert_eq!(rolled(&turn, &mut wrapped, start, overtime, false), None);
-        assert_eq!(wrapped, None);
-        // Its turn over, its background tasks running and a message counted as waiting that it never said it took (as
-        // Claude's wake-ups' session had): its overtime runs all the same, and it closes at its end.
-        let waiting = State { pending: 1, background: true, ..State::new(start) };
-        let ended = start + Duration::from_secs(60);
-        assert_eq!(rolled(&waiting, &mut wrapped, ended, overtime, false), None);
-        assert_eq!(wrapped, Some(ended));
-        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime / 2, overtime, false), None);
-        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime, overtime, false), Some(Why::Rolled));
-        // With nothing to do, at once.
-        assert_eq!(rolled(&State::new(start), &mut None, start, overtime, false), Some(Why::Rolled));
-        // A message waiting for it to close: once its turn ends, at once, its background tasks ending with it.
-        let background = State { background: true, ..State::new(start) };
-        assert_eq!(rolled(&turn, &mut None, start, overtime, true), None);
-        assert_eq!(rolled(&background, &mut None, start, overtime, true), Some(Why::Rolled));
     }
 
     #[test]
@@ -2014,7 +1834,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_notice_goes_only_into_a_turn_and_a_rollover_closes_once_it_ends() {
+    async fn a_note_goes_only_into_a_turn_and_the_context_is_measured() {
         let place = 9013007;
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("roll"), sender, QUICK).unwrap();
@@ -2031,32 +1851,8 @@ pub(crate) mod tests {
         assert_eq!(next(&mut events).await, Happening::Taken, "taken into the turn under way");
         assert_eq!(next(&mut events).await, Happening::Window { tokens: 1_000_000 });
         assert_eq!(next(&mut events).await, Happening::Result { text: "Saved.".into(), is_error: false });
-        // Asked to roll over while a background task of its runs: it takes no more messages, and closes once its
-        // overtime is over (the task ends with it).
-        send(place, "hold").await.unwrap();
-        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
-        assert!(in_background(place));
-        assert!(!ending(place));
-        assert!(roll(place));
-        assert!(ending(place), "it takes no more work, wake-ups included (see `session::message`)");
-        assert_eq!(send(place, "anyone?").await, Err(Refused::Ending));
-        assert!(tell(place, "Polybius's own word still goes in.").await.is_ok());
-        let closed = loop {
-            if let Happening::Closed { why } = next(&mut events).await {
-                break why;
-            }
-        };
-        assert_eq!(closed, Some(Why::Rolled));
+        close(place).await;
         assert!(!is_live(place));
-        // One with nothing to do closes at once.
-        let idle = 9014007;
-        let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(idle, asked(idle, 7), fake_claude("roll"), sender, QUICK).unwrap();
-        send(idle, "hello").await.unwrap();
-        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
-        assert!(roll(idle));
-        assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Rolled) });
-        assert!(!roll(idle), "no session there any more");
         let _ = std::fs::remove_dir_all(folder("roll"));
     }
 

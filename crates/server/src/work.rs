@@ -91,23 +91,11 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
     }
 }
 
-/// The places of the agent `agent`'s live sessions (those that stay between messages).
-pub fn live_sessions_of(agent: Id) -> Vec<crate::jobs::Place> {
-    session::places_of(agent)
-}
-
-/// Sends a message from another of the agent's sessions (in `from`, told when the turn that takes it ends), or Polybius's
-/// own word (none), into its live session in `at`, waking it if idle (see `session::message`), logged as `kind`
-/// (`session` for another session's message, `job` or `watch` for the agent's jobs and watches, see `agent_jobs`).
-/// Answers whether it went in.
-pub async fn message_session_as(
-    at: crate::jobs::Place,
-    agent: Id,
-    text: &str,
-    kind: &str,
-    from: Option<crate::jobs::Place>,
-) -> bool {
-    session::message(crate::jobs::Seat::new(at, agent), text, kind, from).await
+/// Sends Polybius's own word into the agent's live session in `at`, waking it if idle (see `session::message`), logged
+/// as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether
+/// it went in.
+pub async fn message_session_as(at: crate::jobs::Place, agent: Id, text: &str, kind: &str) -> bool {
+    session::message(crate::jobs::Seat::new(at, agent), text, kind).await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
@@ -115,12 +103,6 @@ pub async fn message_session_as(
 /// Answers how many sessions it reaches.
 pub async fn tell_every_session(text: &str) -> usize {
     session::tell_all(text).await
-}
-
-/// Asks the live session in `at` to roll over (its agent called `rollover`, see `crate::rollover`): it takes no more
-/// messages, and closes once its turn ends. Answers whether one was live.
-pub fn roll_session(at: crate::jobs::Seat) -> bool {
-    session::roll(at)
 }
 
 /// The workspace's instructions for agents, at its root.
@@ -1422,8 +1404,7 @@ fn contained(
     if let Some(agent_tools) = agent_tools {
         agent_tools.bind(&mut command);
     }
-    // A resident session's harness runs under this program's supervisor, which keeps the commands it left running in
-    // the background going through a rollover (see `drain`).
+    // A resident session's harness runs under this program's supervisor (see `drain`).
     if resident && program.is_some() {
         command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
     }
@@ -2155,8 +2136,6 @@ pub async fn work(
     // Its last turn there ended with text outside a tool call: what it is given now says so first, if the session goes on
     // (a new one has no such turn behind it).
     let noted = crate::speaking::take(job.seat().agent);
-    // Whether it runs again in a fresh session already, its run having failed for want of room.
-    let mut anew = false;
     let run = loop {
         let (id, resuming) = match &session {
             Some(session) => (session.id.clone(), true),
@@ -2214,18 +2193,6 @@ pub async fn work(
             }
         };
         let prompt = if resuming { crate::speaking::with_note(&noted, &prompt) } else { prompt };
-        // Its context is measured (see `rollover`): a notice that came in its last run goes first; a fresh session after
-        // a rollover is given the handoff first.
-        crate::rollover::begin(state, job.seat(), &id, model, harness.kind().compacts()).await;
-        let context = crate::rollover::take_note(job.seat()).filter(|_| resuming);
-        let prompt = crate::rollover::with_note(context.as_deref(), &prompt);
-        let prompt = if !resuming && crate::rollover::take_seed(job.seat()) {
-            let seed = crate::rollover::seed(state, me, &asker, job.place()).await;
-            crate::told::log(state, me.id, asker.id, job.place(), "note", &seed).await;
-            format!("{seed}\n\n{prompt}")
-        } else {
-            prompt
-        };
         // The lanes that came back into its copies, if any (see `lanes`).
         let prompt = match lanes::told(&copies) {
             Some(lanes) => {
@@ -2248,7 +2215,7 @@ pub async fn work(
             effort,
             desk,
             tools,
-            compact_at: Some(crate::rollover::idle_setting(state, me.id).await),
+            compact_at: Some(crate::context::idle_setting(state, me.id).await),
         };
         let launch = harness.launch(&spec)?;
         let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, desk, tools, job.place(), false);
@@ -2285,42 +2252,11 @@ pub async fn work(
         if run.began {
             crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
         }
-        // Failed for want of room, as its harness said: every next run of this session would too (Claude Code's
-        // compaction is off). It rolls over, and runs again at once in a fresh one, given the handoff (once).
-        if run.began && run.overflowed() && !anew {
-            tracing::warn!("The agent's session {id} in channel {} is full: it rolls over, and runs again", channel.id);
-            crate::rollover::force(job.seat());
-            crate::rollover::rolled(state, job.seat()).await;
-            anew = true;
-            session = None;
-            continue;
-        }
         break Some(run);
     };
     // What still waits for an answer then is told it stays open: its card waits on (see `approvals`).
     if let Some(desk) = desk {
         desk.close();
-    }
-    // Failed for want of room (its harness said so, or it failed with its context near full): it rolls over too.
-    let failed = |run: &crate::jobs::Run| run.stopped_by().is_none() && run.answer(&limit_words).is_err();
-    if run.as_ref().is_some_and(|run| run.began && failed(run) && (run.overflowed() || crate::rollover::near_full(job.seat())))
-    {
-        crate::rollover::force(job.seat());
-    }
-    // Its context past `rollover::idle_at`, a piece of work that ended well leaves nothing running: it rolls over too.
-    if run.as_ref().is_some_and(|run| run.began && !failed(run)) {
-        crate::rollover::idle(job.seat());
-    }
-    // Its context nearly full (it asked, or the safety net), or idle past its mark: the next piece of work here starts a
-    // fresh session, or one carries the work on at once (see `rollover`).
-    if run.as_ref().is_some_and(|run| run.began) && crate::rollover::rolling(job.seat()).is_some() {
-        let rolled = crate::rollover::rolled(state, job.seat()).await;
-        if rolled == Some(crate::rollover::Rolling::Asked { go_on: true })
-            && run.as_ref().is_some_and(|r| r.stopped_by().is_none())
-        {
-            let (state, me, asker, channel) = (state.clone(), me.clone(), asker.clone(), channel.clone());
-            tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, job.place()));
-        }
     }
     let Some(run) = run else {
         // (Cut short by a restart: it stays under way, and is carried on once the server is back.)

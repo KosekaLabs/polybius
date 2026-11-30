@@ -1,4 +1,4 @@
-Use it for a command that outlasts a turn: a training chain, a long build or test run, a large download, an import. It runs apart from your session, so it lives on when the session ends, rolls over or is cut, and through Polybius's restarts; and you need not keep a background command alive or poll it.
+Use it for a command that outlasts a turn: a training chain, a long build or test run, a large download, an import. It runs apart from your session, so it lives on when the session's process ends or is cut, and through Polybius's restarts; and you need not keep a background command alive or poll it.
 
 `command` is run by bash, in your container as this session runs (the same folders and rights), at the lowest priority. `for` says what it is for, in a few words: it is said back when it ends, and in `jobs`. `folder` is where it runs (as your container shows it: `/workspace` if not given). `hours` is how long it may run before it is stopped: 24 by default, 168 (7 days) at most.
 

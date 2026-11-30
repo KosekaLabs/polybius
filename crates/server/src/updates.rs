@@ -859,7 +859,7 @@ pub(crate) fn wake_seat(state: &AppState, agent: User, asker: User, seat: crate:
     let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
         let (channel_id, thread) = seat.place;
         let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await else { return };
-        match crate::agent_tools::wake(&state, &agent, &asker, &channel, thread, said, "note", None).await {
+        match crate::agent_tools::wake(&state, &agent, &asker, &channel, thread, said, "note").await {
             Ok(how) => tracing::info!("{} is told of its update: {how}", agent.username),
             Err(why) => tracing::warn!("{} could not be told of its update: {why}", agent.username),
         }

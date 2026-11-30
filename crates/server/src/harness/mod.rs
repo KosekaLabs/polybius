@@ -58,15 +58,6 @@ impl Kind {
         Kind::ALL.into_iter().find(|kind| kind.id() == id.trim())
     }
 
-    /// Whether it compacts its sessions' context itself as it fills, so that Polybius never rolls them over but when a
-    /// request does not fit all the same (see `rollover`): Polybius's own harness does (`native::compact`); Claude
-    /// Code's compaction is turned off (`DISABLE_AUTO_COMPACT`), so Polybius rolls its sessions over.
-    pub fn compacts(self) -> bool {
-        match self {
-            Kind::ClaudeCode => false,
-            Kind::Polybius => true,
-        }
-    }
 }
 
 /// A harness, as Polybius runs it.
@@ -116,7 +107,7 @@ pub struct SessionSpec<'a> {
     /// The workspace tools, when the piece of work has them.
     pub tools: Option<&'a crate::agent_tools::Tools>,
     /// The context, in tokens, past which a harness that compacts its context itself compacts it, when Polybius wants
-    /// it earlier than the model's window asks: its head's mark for the agent (`rollover::idle_setting`).
+    /// it earlier than the model's window asks: its head's mark for the agent (`context::idle_setting`).
     pub compact_at: Option<u64>,
 }
 
@@ -151,13 +142,13 @@ pub enum HarnessEvent {
     /// Its background tasks changed: whether any still runs.
     Background { running: bool },
     /// Its background tasks, as its harness lists them when they change (its subagents' and its commands'), for its
-    /// `sessions` tool (see `subagents::tasks_in`).
+    /// `session` tool (see `subagents::tasks_of`).
     Tasks(Vec<BackgroundTask>),
-    /// A request of its own (never a subagent's) reported the context it held, in tokens (see `rollover`).
+    /// A request of its own (never a subagent's) reported the context it held, in tokens (see `context`).
     Usage { context: u64 },
     /// A request to the model, its own or a subagent's, and the tokens it took (see `usage`).
     Spent(Spent),
-    /// A turn's end said the window its model works in, in tokens (see `rollover`).
+    /// A turn's end said the window its model works in, in tokens (see `context`).
     Window { tokens: u64 },
     /// It began to compact its context (Claude Code's `status` of `compacting`): its older messages are being replaced
     /// by their summary, so that its conversation goes on in less room.
@@ -274,13 +265,13 @@ impl ToolKind {
 /// The kind of use a workspace tool is (see `agent_tools`), by its name.
 fn workspace_tool(tool: &str) -> ToolUse {
     match tool {
-        "draft" | "attach" | "send" | "post" | "tell" | "edit" | "delete" => ToolUse::Writing,
+        "draft" | "attach" | "send" | "post" | "edit" | "delete" => ToolUse::Writing,
         "remember" | "forget" => ToolUse::Memorizing,
         tool if crate::memory::tools::TOOLS.contains(&tool) => ToolUse::Remembering,
         "update" | "server_run" | "job" => ToolUse::Executing,
         "search" => ToolUse::Searching,
         tool if tool.starts_with("browser_") => ToolUse::Browsing,
-        "rollover" | "watch" => ToolUse::Working,
+        "watch" => ToolUse::Working,
         // (The rest look something up: who is here, a conversation, the drafts, a party's rights, its sessions, a
         // terminal, the server's files.)
         _ => ToolUse::Reading,
@@ -398,7 +389,7 @@ mod tests {
         assert_eq!(used("TodoWrite"), ToolUse::Planning);
         // The workspace tools, by what they do.
         let workspace = |tool: &str| used(&format!("mcp__{}__{tool}", crate::agent_tools::SERVER));
-        for tool in ["draft", "attach", "send", "post", "tell", "edit", "delete"] {
+        for tool in ["draft", "attach", "send", "post", "edit", "delete"] {
             assert_eq!(workspace(tool), ToolUse::Writing, "{tool}");
         }
         for tool in ["recall", "memory_core"] {
@@ -410,7 +401,7 @@ mod tests {
         for tool in ["read", "notices", "edits", "seen", "profile", "parties", "channels", "presence", "session"] {
             assert_eq!(workspace(tool), ToolUse::Reading, "{tool}");
         }
-        for tool in ["unmerged", "requests", "may", "sessions", "downloads", "terminal", "server_read"] {
+        for tool in ["unmerged", "requests", "may", "session", "downloads", "terminal", "server_read"] {
             assert_eq!(workspace(tool), ToolUse::Reading, "{tool}");
         }
         assert_eq!((workspace("update"), workspace("server_run")), (ToolUse::Executing, ToolUse::Executing));

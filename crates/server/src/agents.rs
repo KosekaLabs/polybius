@@ -1343,12 +1343,6 @@ pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pendin
     carry_kept(state, pending, true).await;
 }
 
-/// Runs a request kept again in its place's next session, a fresh one, as it was asked: its turn failed for want of
-/// room, and the session rolled over (see `rollover`), so it begins anew rather than goes on.
-pub(crate) async fn carry_anew(state: AppState, pending: crate::pending::Pending) {
-    carry_kept(state, pending, false).await;
-}
-
 /// `carry_again` (`again`: a restart cut its work short) or `carry_anew`.
 async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bool) {
     if configured().is_none() {
@@ -1436,31 +1430,14 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
     let why = if told.is_some() { "Woken" } else { "Woken on its schedule" };
     let entry = crate::logbook::Entry::new(crate::logbook::kind::WAKE, &agent.display_name, format!("{why}, for {}.", head.display_name));
     crate::logbook::write_in(state, &channel, Some(root), entry).await;
-    let handoff = if crate::memory::session::polybius(state, agent.id).await {
-        "`remember` kind `episode`, key `handoff`"
-    } else {
-        "your memory file, and `rollover`'s `handoff` if you call it"
-    };
-    // Each wake-up (scheduled, or after a restart) is a short session of its own, from the memory and the thread's
-    // handoff, rather than one that grows from wake-up to wake-up and is read again whole each time (one waiting on its
-    // background tasks goes on).
-    crate::rollover::fresh(state, crate::jobs::Seat::new(place, agent.id)).await;
-    let fresh = if crate::jobs::session(&state.db, place, agent.id).await.is_none() {
-        format!(
-            " Each wake-up starts a fresh session here, from your memory and this thread's handoff: if what you did or \
-             found matters to the next one, keep that handoff current ({handoff}) before you end."
-        )
-    } else {
-        String::new()
-    };
     let standing = match told {
-        Some(told) => format!("{told} (With the rights of {head}, a head of the workspace.){fresh}", head = head.display_name),
+        Some(told) => format!("{told} (With the rights of {head}, a head of the workspace.)", head = head.display_name),
         None => format!(
             "No one has written: this is your scheduled wake-up, {every}, set up by {head}, a head of the workspace, with \
              their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
              follow what is under way and act on what needs it. Say something only with your workspace tools (send \
              here, or post where it belongs, to whoever should know); nothing you write otherwise is posted. If nothing \
-             needs a person, send nothing and answer only the word quiet.{fresh}",
+             needs a person, send nothing and answer only the word quiet.",
             head = head.display_name,
             instructions = crate::work::INSTRUCTIONS,
         ),
@@ -1472,7 +1449,7 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
     // wake-up, or any other session of the agent's, reaches it there. With nothing left running, it closes at once.
     if crate::resident::enabled() {
         let run =
-            crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", None, job, true).await;
+            crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", job, true).await;
         if let Err(problem) = &run {
             state.live.send(crate::chat::audience(&channel), thinking(false));
             tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);

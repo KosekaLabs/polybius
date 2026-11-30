@@ -644,7 +644,7 @@ async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'stati
     let (Some(agent), Some(asker)) = (user(standing.agent).await, user(standing.asker).await) else { return };
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
     if wake && let Some(channel) = channel {
-        let told = crate::agent_tools::wake(state, &agent, &asker, &channel, standing.place.1, text.clone(), kind, None);
+        let told = crate::agent_tools::wake(state, &agent, &asker, &channel, standing.place.1, text.clone(), kind);
         match told.await {
             Ok(_) => return,
             Err(problem) => tracing::info!("{} could not be woken for its {kind}: {problem}", agent.username),
@@ -714,32 +714,6 @@ pub(crate) async fn watch(
         "note": "Polybius looks every few seconds, and tells the session here once it happens (waking it, or starting \
             one); it fires once. `watches` lists your watches, and stops one.",
     }))
-}
-
-/// A watch Polybius sets for the agent, in `place`, for `asker`: for a path on the server (`host`, in the folder bound
-/// `root`, which its container shows as `shown`) to appear, telling `note` then; for `hours` at most. Answers its
-/// number. (Its watches' limit does not hold for these.)
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn watch_for(
-    state: &AppState,
-    agent: Id,
-    place: Place,
-    asker: Id,
-    shown: PathBuf,
-    host: PathBuf,
-    root: PathBuf,
-    note: String,
-    hours: f64,
-) -> Result<i64, String> {
-    let spec = WatchSpec { path: shown, host, root, until: Until::Appears, text: None, note: Some(note), baseline: None };
-    let ends_at = crate::db::now() + hours_ms(hours.clamp(0.0, HOURS_MAX));
-    let spec = Spec::Watch(spec);
-    let id = insert(state, agent, place, asker, &spec, ends_at).await?;
-    let standing =
-        Standing { id, agent, place, asker, spec, started_at: crate::db::now(), ends_at, ended_at: None, outcome: None };
-    live().insert((agent, id), Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
-    poll_watches();
-    Ok(id)
 }
 
 /// What happened to a watch's path, if what it waits for did (`seen`: the path as last looked at, for a text, so a

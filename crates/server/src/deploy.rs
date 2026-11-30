@@ -582,8 +582,8 @@ pub async fn start(
     tell_agents(&format!(
         "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
          then Polybius restarts, once the work under way ends. Once it is back, it carries on the work the restart cut \
-         short, and wakes every other agent once in its wake-ups' thread, in a fresh session (keep your handoff \
-         current before you end).",
+         short, and wakes every other agent once in its wake-ups' thread (keep your memory current before you \
+         end).",
         by,
         time_now()
     ))

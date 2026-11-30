@@ -56,7 +56,7 @@ async fn running_of(state: &AppState, agent: Id) -> Vec<Running> {
         place: String::new(),
         since,
     });
-    // (And those that went on through a rollover, drained: see `drain`.)
+    // (And those that went on through a rollover before sessions stopped rolling over, drained: see `drain`.)
     let agent_state = crate::agents::state_for(state, agent).await;
     let drains = agent_state.layout.agent_tmp().join(crate::drain::FOLDER);
     let drained = crate::drain::still_running(&drains, crate::db::now()).into_iter().map(|(noted, id, what)| Running {
