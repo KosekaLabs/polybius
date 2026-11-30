@@ -780,11 +780,12 @@ fn form_of(model: &Model, around: &Around<'_>, key: &str, at_start: bool) -> Str
             }
         }
     }
-    let pick = |there: fn(&(u32, u32)) -> u32| {
+    // A form's count where the word stands (a sentence's start, or within it), then elsewhere.
+    type Count = fn(&(u32, u32)) -> u32;
+    let pick = |there: Count| {
         forms.iter().filter(|(_, n)| there(n) > 0).max_by(|a, b| there(a.1).cmp(&there(b.1)).then_with(|| b.0.cmp(a.0)))
     };
-    let (here, other): (fn(&(u32, u32)) -> u32, fn(&(u32, u32)) -> u32) =
-        if at_start { (|n| n.0, |n| n.1) } else { (|n| n.1, |n| n.0) };
+    let (here, other): (Count, Count) = if at_start { (|n| n.0, |n| n.1) } else { (|n| n.1, |n| n.0) };
     if let Some((form, _)) = pick(here) {
         return form.clone();
     }
