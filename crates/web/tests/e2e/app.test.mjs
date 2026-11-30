@@ -1105,6 +1105,103 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
 	})
 
+	// (A browser with no recorder of its own but WebCodecs, as WebKit on Linux: record.js stands in, recording Ogg
+	// Opus. Chromium and Gecko are made to lack theirs for it, from the page's start, so every engine with WebCodecs
+	// runs it; WebKit has none anyway.)
+	await test(page, "a voice message records in Ogg Opus where the browser has no recorder of its own", async () => {
+		const ours = `typeof MediaRecorder === "function" && !/\\[native code\\]/.test(String(MediaRecorder))`
+		const fallback = `typeof AudioEncoder === "function" && typeof AudioData === "function"`
+		if (!(await page.eval(fallback))) throw new Unsupported("no WebCodecs audio encoder")
+		// (Gecko headless, here, has no sound out: its audio context never runs, so nothing could be taken.)
+		const runs = await page.eval(`(async () => { const c = new AudioContext(); await Promise.race([c.resume(), new Promise((d) => setTimeout(d, 1000))]);
+			const state = c.state; await c.close(); return state === "running" })()`)
+		if (!runs) throw new Unsupported("Web Audio does not run in this browser here")
+		// (Chromium runs a script on each new page only with its Page domain on.)
+		await page.send("Page.enable")
+		await page.send("Page.addScriptToEvaluateOnNewDocument", {source: `if (sessionStorage.getItem("e2e-no-recorder")) delete window.MediaRecorder`})
+		await page.eval(`sessionStorage.setItem("e2e-no-recorder", "1")`)
+		// (The voice message recorded and sent, to play.)
+		let id = null
+		// (A reload is waited for until the page is a new one: Chromium's answers as soon as it starts.)
+		const reload = async () => {
+			await page.eval(`window.e2eOld = true`)
+			await page.send("Page.reload")
+			await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", 30_000)
+		}
+		try {
+			await reload()
+			assert.equal(await page.eval(ours), true, "record.js stands in as MediaRecorder")
+			assert.equal(await page.eval(`MediaRecorder.isTypeSupported("audio/ogg; codecs=opus")`), true)
+			const chip = ".pbx-editor .pbx-chip[data-voice]"
+			const sent = (voice) => shown(`.voice-chip[data-voice="${voice}"]`)
+			// The device taking the microphone back: what was recorded stays in the box, as with the browser's own.
+			// (First, before anything plays: in WebKit, the microphone asked for just after a voice message played did not
+			// come within the step's wait.)
+			await page.eval(`(() => {
+				const devices = navigator.mediaDevices
+				const open = devices.getUserMedia.bind(devices)
+				devices.getUserMedia = async (asked) => (window.e2eMicrophone = await open(asked))
+			})()`)
+			await page.click(".pbx-record")
+			await page.until(`!!window.e2eMicrophone && !!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+			await sleep(1500)
+			await page.eval(`window.e2eMicrophone.getTracks().forEach((track) => track.stop())`)
+			await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "what it recorded in the box", 30_000)
+			await page.until(`document.querySelector(".toast")?.textContent.includes("interrupted")`, "the person told")
+			const cut = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+			const cutKept = await page.eval(`fetch("/api/attachments/${cut}", {headers: {"x-polybius": "1"}}).then((r) => r.json())`)
+			assert.equal(cutKept.name, "voice.ogg", "what was cut off is an Ogg file too")
+			await page.click(".toast-close")
+			await page.until(`!document.querySelector(".toast")`, "the notice closed")
+			await page.click(".pbx-editor")
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${sent(cut)}.length === 1`, "it sent when asked", 30_000)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+			// Recorded, stopped: the voice message in the box is an Ogg file, which the server reads (its length, measured
+			// from its sound, even where the browser says another) and transcribes.
+			await page.click(".pbx-record")
+			await page.until(`!!document.querySelector(".pbx-chip, .pbx-rec:not([hidden])")`, "the recording to start")
+			await sleep(2500)
+			await page.click(".pbx-rec:not([hidden]), .pbx-record")
+			await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "the voice message in the box", 30_000)
+			id = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+			const kept = await page.eval(`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json())`)
+			assert.equal(kept.name, "voice.ogg")
+			assert.match(kept.mime, /^audio\/ogg/)
+			const measured = await page.eval(`(async () => {
+				const file = await fetch("/api/files/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.arrayBuffer())
+				const head = String.fromCharCode(...new Uint8Array(file, 0, 4))
+				const again = await fetch("/api/uploads?name=again.ogg&kind=voice&duration_ms=60000", {method: "POST", body: file,
+					headers: {"content-type": "audio/ogg", "x-polybius": "1"}}).then((r) => r.json())
+				return {head, ms: again.duration_ms}
+			})()`)
+			assert.equal(measured.head, "OggS", "the file is Ogg")
+			assert.ok(measured.ms > 1000 && measured.ms < 4000, `its length measured from its sound (${measured.ms} ms)`)
+			await page.click(".pbx-editor")
+			await page.key("Enter", "Enter", 13)
+			await page.until(`${sent(id)}.length === 1`, "the voice message in the conversation", 30_000)
+			await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the message box emptied")
+			await page.until(
+				`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json()).then((a) => a.transcript === ${JSON.stringify(HEARD)})`,
+				"its transcript",
+				30_000
+			)
+		} finally {
+			// (The browser's own recorder again, for the steps after.)
+			await page.eval(`sessionStorage.removeItem("e2e-no-recorder")`)
+			await reload()
+		}
+		// It plays. (Once the page is back: a reload just after a voice message played cuts off the request that keeps
+		// its place, which WebKit takes for a crash.)
+		const sent = shown(`.voice-chip[data-voice="${id}"]`)
+		await page.until(`${sent}.length === 1`, "the voice message, the page loaded again", 30_000)
+		await page.eval(`${sent}[0].setAttribute("data-e2e", "ogg")`)
+		await page.click('[data-e2e="ogg"] .voice-chip-play')
+		await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play")
+		await page.click('[data-e2e="ogg"] .voice-chip-play')
+		await page.until(`!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to pause")
+	})
+
 	// (On a computer, a voice message started with the record key, from anywhere on the page, is picked in the box
 	// while it records and stays picked once it is in: Delete throws it away at once.)
 	await test(page, "the record key records a voice message, picked from start to end", async () => {
