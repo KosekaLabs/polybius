@@ -1126,14 +1126,39 @@ async function steps(page) {
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
 	})
 
+	// Marks the element `selector` shown whose words (or label) are `words` as `data-e2e="name"`, to click it.
+	const mark = (selector, words, name) =>
+		page.until(
+			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
+				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
+				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
+			`"${words}" to show`
+		)
+
+	// Whether a heading of the page reads `words`.
+	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
+
 	// (What the person wrote comes back grey as they write it again: the rest of the word under way, then the next word,
-	// followed as typed and taken with Tab; none once they turn them off.)
+	// followed as typed and taken with Tab; none once they turn them off in their settings, and back once on again.)
 	await test(page, "suggestions show in the box, followed as typed and taken with Tab", async () => {
 		for (let i = 0; i < 2; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "Shall we meet at noon tomorrow?", thread_root: null})
 		const ghost = `document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent`
+		const editor = `document.querySelector(".pbx-editor")`
 		const empty = async () => {
-			for (let i = 0; i < 60 && (await page.eval(`document.querySelector(".pbx-editor").textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
-			await page.until(`document.querySelector(".pbx-editor").textContent === ""`, "the box emptied")
+			for (let i = 0; i < 60 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
+			await page.until(`${editor}.textContent === ""`, "the box emptied")
+		}
+		// Turns them on or off with the switch in one's settings, and comes back to the conversation.
+		const switchTo = async (on) => {
+			await page.click(".settings-button")
+			await page.until(heading("Settings"), "the settings")
+			await mark(".settings-page [role=switch]", "Suggestions", "suggestions")
+			if ((await page.eval(`document.querySelector('[data-e2e="suggestions"]').getAttribute("aria-checked")`)) !== String(on)) {
+				await page.click('[data-e2e="suggestions"]')
+			}
+			await page.until(`document.querySelector('[data-e2e="suggestions"]')?.getAttribute("aria-checked") === "${on}"`, `the switch ${on ? "on" : "off"}`)
+			await page.click(".settings-page header button")
+			await page.until(`!!${editor} && !${editor}.closest(".view-layer.away, [inert]") && !document.querySelector(".settings-page")?.closest(".view-layer:not(.away)")`, "the conversation again")
 		}
 		// (The box may still hold the space a voice message left: the words follow it, and are typed after it.)
 		await page.click(".pbx-editor")
@@ -1141,22 +1166,33 @@ async function steps(page) {
 		await page.send("Input.insertText", {text: "Shall we me"})
 		await page.until(`${ghost} === "et"`, "the rest of the word under way")
 		await page.key("Tab", "Tab", 9)
-		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === "Shall we meet"`, "the word taken")
+		await page.until(`${editor}.textContent.trim() === "Shall we meet"`, "the word taken")
 		await page.until(`${ghost} === " at"`, "the next word, after a space")
 		await page.send("Input.insertText", {text: " a"})
 		await page.until(`${ghost} === "t"`, "the rest of it, as typed")
 		await page.key("Tab", "Tab", 9)
-		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === "Shall we meet at"`, "the suggestion taken")
+		await page.until(`${editor}.textContent.trim() === "Shall we meet at"`, "the suggestion taken")
 		await empty()
-		// Turned off, nothing is suggested.
-		await api(page, "PUT", "/api/suggestions", {off_for_me: true})
+		// Turned off in the settings: no words show, and none are asked of the server.
+		await switchTo(false)
 		try {
+			await page.eval(`performance.clearResourceTimings()`)
+			await page.click(".pbx-editor")
 			await page.send("Input.insertText", {text: "Shall we me"})
-			await sleep(1500)
-			assert.ok(await page.eval(`!document.querySelector(".pbx-ghost:not([hidden])")`), "no suggestion once off")
+			const typed = await page.eval(`performance.now()`)
+			const asked = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/suggest")).length`
+			// (The box asks once typing pauses: with twice that pause gone by, it would have.)
+			await page.until(`${asked} > 0 || !!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${typed} > 1000`, "the box's pause gone by")
+			assert.equal(await page.eval(asked), 0, "a suggestion asked of the server once off")
+			assert.ok(await page.eval(`!document.querySelector(".pbx-ghost:not([hidden])")`), "a suggestion shown once off")
+			await empty()
 		} finally {
-			await api(page, "PUT", "/api/suggestions", {off_for_me: false})
+			// On again: the words come back.
+			await switchTo(true)
 		}
+		await page.click(".pbx-editor")
+		await page.send("Input.insertText", {text: "Shall we me"})
+		await page.until(`${ghost} === "et"`, "the words back once on again")
 		await empty()
 	})
 
@@ -1258,14 +1294,6 @@ async function steps(page) {
 
 	// The element shown (not in a view kept hidden) whose words are `words` (else whose name is), the first among those
 	// `selector` finds, marked `data-e2e="<name>"` to be clicked.
-	const mark = (selector, words, name) =>
-		page.until(
-			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
-				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
-				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
-			`"${words}" to show`
-		)
-
 	await test(page, "a note is made, written and kept", async () => {
 		await mark("button, [role=tab], [role=radio]", "Repo", "files")
 		await page.click('[data-e2e="files"]')
@@ -1545,9 +1573,6 @@ async function steps(page) {
 		await page.until(`(() => { const e = ${scroller}; return e.scrollHeight - e.scrollTop - e.clientHeight < 4 })()`, "the conversation at its end")
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
-
-	// Whether a heading of the page reads `words`.
-	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
 
 	await test(page, "the settings change the mode and the language", async () => {
 		// The stage's two blurs keep the conversation's heights in the settings, and the settings draw none of their own.
