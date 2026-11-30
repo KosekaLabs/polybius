@@ -120,8 +120,14 @@ impl Harness for ClaudeCode {
     }
 
     fn protocol(&self, resident: bool) -> Box<dyn Protocol> {
-        Box::new(Stream { resident })
+        stream(resident)
     }
+}
+
+/// Claude Code's stream-json, as Polybius speaks it with one of its processes (`resident`: a session kept between
+/// messages): Polybius's own harness speaks it too (see `native`).
+pub fn stream(resident: bool) -> Box<dyn Protocol> {
+    Box::new(Stream { resident })
 }
 
 /// The file in the place's folder that holds what the agent is told (its system prompt, after Claude Code's own), and

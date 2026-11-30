@@ -382,6 +382,7 @@ fn new_agent(store: Store) -> View {
     let busy = create_signal(false);
     // (The handle follows the name until it is typed itself.)
     let typed = create_signal(false);
+    let harness = create_signal("polybius".to_owned());
     let suggest = move |name: &str| -> String {
         let mut out = String::new();
         for c in name.trim().to_lowercase().chars() {
@@ -401,7 +402,7 @@ fn new_agent(store: Store) -> View {
     });
     let make = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        let form = NewAgent { name: name.get_clone(), username: handle.get_clone(), harness: None };
+        let form = NewAgent { name: name.get_clone(), username: handle.get_clone(), harness: Some(harness.get_clone()) };
         busy.set(true);
         spawn_local(async move {
             let made = api::post::<User>("/api/agents", &form).await;
@@ -422,6 +423,14 @@ fn new_agent(store: Store) -> View {
         });
     };
     let ready = move || !busy.get() && name.with(|n| !n.trim().is_empty()) && handle.with(|h| h.trim().chars().count() >= 2);
+    // What it works through: an API (Polybius's own harness), or a subscription (Claude Code).
+    let harnesses = move || {
+        let options = vec![
+            ("polybius".to_owned(), tr("Polybius (an API)").to_owned()),
+            ("claude-code".to_owned(), tr("Claude Code (a subscription)").to_owned()),
+        ];
+        crate::ui::choice(options, move || Some(harness.get_clone()), move |id| harness.set(id), "", tr("Harness"), tr("Harness"))
+    };
     view! {
         (if open.get() {
             view! {
@@ -437,7 +446,16 @@ fn new_agent(store: Store) -> View {
                             input(class="field", maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle, on:input=move |_| typed.set(true))
                         }
                     }
-                    p(class="hint") { (tr("How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, sessions and rights; sign it in to its own Claude account in its setup once it is made.")) }
+                    p(class="hint") { (tr("How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, sessions and rights.")) }
+                    div {
+                        span(class="label") { (tr("Harness")) }
+                        div(class="flex flex-wrap gap-1/2") { (harnesses()) }
+                        p(class="hint") { (move || if harness.with(|h| h == "polybius") {
+                            tr("Once it is made, set up its provider, its key and its model in its setup.")
+                        } else {
+                            tr("Once it is made, sign it in to its own Claude account in its setup.")
+                        }) }
+                    }
                     div(class="flex justify-end gap-1/2") {
                         button(r#type="button", class="btn", on:click=move |_| open.set(false)) { (tr("Cancel")) }
                         button(r#type="submit", class="btn btn-primary", disabled=move || !ready()) {

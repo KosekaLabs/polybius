@@ -1,0 +1,409 @@
+//! The harness as a whole: its process against a scripted model (in this process, and as a resident session of its
+//! own, through Polybius's resident machinery), its permissions through an approvals socket, the workspace tools and
+//! the model reached through the real gateway, and its driver's launch.
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+
+use super::{
+    Config, Native, WorkspaceSocket,
+    conversation::Conversation,
+    model::{
+        Api, Endpoint,
+        tests::{fake_model, openai_events},
+    },
+    run::{Out, run},
+};
+use crate::harness::{Harness, HarnessEvent, SessionSpec, ToolKind};
+
+/// A writer the tests read back.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Written {
+    /// The lines written, as JSON.
+    fn lines(&self) -> Vec<Value> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    /// What Polybius reads of them, through Claude Code's protocol.
+    fn events(&self) -> Vec<HarnessEvent> {
+        self.lines().iter().flat_map(crate::harness::claude_code::events).collect()
+    }
+}
+
+/// A folder of the test's own, made anew.
+fn folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("polybius-native-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("conversations")).unwrap();
+    std::fs::create_dir_all(folder.join("home")).unwrap();
+    std::fs::write(folder.join("system-prompt.md"), "# Polybius's manual for agents\n\nBe useful.").unwrap();
+    folder
+}
+
+/// A configuration in `folder`, with the model fixed at `url`.
+fn config(folder: &Path, url: &str, mode: &str, resuming: bool) -> Config {
+    Config {
+        session: "s-1".into(),
+        resuming,
+        resident: false,
+        permissions: mode.into(),
+        conversations: folder.join("conversations"),
+        system: folder.join("system-prompt.md"),
+        memory: None,
+        instructions: folder.join("AGENTS.md"),
+        home: folder.join("home"),
+        workspace: None,
+        approvals: None,
+        endpoint: Some(Endpoint {
+            url: url.into(),
+            token: "polybius-t".into(),
+            api: Api::OpenAi,
+            model: "kimi-k3.1-pro".into(),
+            effort: Some("high".into()),
+            window: Some(1_048_576),
+            output: None,
+            images: false,
+        }),
+        tmp: Some(folder.join("tmp")),
+    }
+}
+
+/// Runs one piece of work run once, asked `asked`: what it wrote.
+async fn once(config: Config, asked: &str) -> Written {
+    let (mut input, reading) = tokio::io::duplex(64 * 1024);
+    input.write_all(asked.as_bytes()).await.unwrap();
+    drop(input);
+    let written = Written::default();
+    let out = Out::new(Box::new(written.clone()));
+    tokio::time::timeout(Duration::from_secs(30), run(config, reading, out)).await.expect("in time");
+    written
+}
+
+#[tokio::test]
+async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
+    let folder = folder("turn");
+    let file = folder.join("home/notes.md");
+    let path = file.to_str().unwrap();
+    let answers = vec![
+        Ok(openai_events(
+            "I write it, then look.",
+            &[
+                ("call_1", "Write", json!({ "file_path": path, "content": "hello\n" })),
+                ("call_2", "Bash", json!({ "command": format!("cat {path}") })),
+            ],
+        )),
+        Ok(openai_events("Done: notes.md holds hello.", &[])),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(config(&folder, &url, "bypass", false), "Write notes.").await;
+    let events = written.events();
+    // A turn: its beginning, the message taken, both tool uses and their ends, what the requests held, its window, its
+    // answer.
+    assert_eq!(events.first(), Some(&HarnessEvent::Began));
+    assert!(events.contains(&HarnessEvent::Taken));
+    assert!(events.contains(&HarnessEvent::Tool {
+        id: Some("call_1".into()),
+        kind: ToolKind::Write { path: path.into() },
+        own: true
+    }));
+    let done = events.iter().filter(|e| matches!(e, HarnessEvent::ToolDone { .. })).count();
+    assert_eq!(done, 2);
+    assert!(events.contains(&HarnessEvent::Usage { context: 1200 }));
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.cache_read == 1000 && s.output == 30)));
+    assert!(events.contains(&HarnessEvent::Window { tokens: 1_048_576 }));
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "Done: notes.md holds hello.".into(), is_error: false }));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello\n");
+    // The model was given the system prompt (the harness's words, Polybius's), the tools, the results with the server's
+    // time, and its thought back.
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    let system = asked[0].1["messages"][0]["content"].as_str().unwrap().to_owned();
+    assert!(system.starts_with("# How you work") && system.contains("Be useful."), "{system}");
+    let names: Vec<&str> =
+        asked[0].1["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    for name in ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "KillShell", "WebFetch", "TodoWrite"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    let second = asked[1].1["messages"].as_array().unwrap().clone();
+    assert_eq!(second[1]["content"], "Write notes.");
+    assert_eq!(second[2]["reasoning_content"], "Let me see.");
+    let looked = second[4]["content"].as_str().unwrap();
+    assert!(looked.contains("hello") && looked.contains("the server's time"), "{looked}");
+    // Kept, then carried on: the conversation as it was, and the new message after it.
+    let kept = Conversation::load(Conversation::file(&folder.join("conversations"), "s-1")).unwrap();
+    assert_eq!(kept.messages.len(), 4);
+    let (url, seen) = fake_model(vec![Ok(openai_events("Still here.", &[]))]).await;
+    let again = once(config(&folder, &url, "bypass", true), "Again.").await;
+    assert_eq!(again.events().last(), Some(&HarnessEvent::Result { text: "Still here.".into(), is_error: false }));
+    let asked = seen.lock().unwrap()[0].1["messages"].as_array().unwrap().clone();
+    assert_eq!(asked.len(), 7, "the system, the first turn's five, and the new message");
+    assert_eq!(asked[6]["content"], "Again.");
+    // A session it does not have: said as Claude Code says it, so Polybius starts anew.
+    let mut lost = config(&folder, &url, "bypass", true);
+    lost.session = "s-none".into();
+    let events = once(lost, "x").await.events();
+    assert_eq!(events, [HarnessEvent::Result { text: "No conversation found with session ID: s-none".into(), is_error: true }]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_failing_model_is_tried_again_then_its_words_end_the_turn() {
+    let folder = folder("failing");
+    let (url, seen) = fake_model(vec![Err(503), Ok(openai_events("Back.", &[])), Err(400)]).await;
+    let written = once(config(&folder, &url, "bypass", false), "Hi.").await;
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Back.".into(), is_error: false }));
+    assert_eq!(seen.lock().unwrap().len(), 2, "tried again after a 503");
+    let written = once(config(&folder, &url, "bypass", true), "Again.").await;
+    let Some(HarnessEvent::Result { text, is_error: true }) = written.events().last().cloned() else { panic!() };
+    assert!(text.contains("400"), "{text}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// An approvals socket that answers every request as `allow` says, keeping what it was asked.
+fn approvals(folder: &Path, allow: bool) -> (PathBuf, Arc<Mutex<Vec<Value>>>) {
+    let socket = folder.join("approve.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line).unwrap();
+            kept.lock().unwrap().push(serde_json::from_str::<Value>(&line).unwrap());
+            let answer = if allow { json!({ "allow": true }) } else { json!({ "allow": false, "message": "Bo said no." }) };
+            writeln!(&stream, "{answer}").unwrap();
+        }
+    });
+    (socket, asked)
+}
+
+#[tokio::test]
+async fn what_the_mode_does_not_allow_is_asked_or_refused() {
+    let folder = folder("asked");
+    let (socket, asked) = approvals(&folder, false);
+    let answers = vec![
+        Ok(openai_events(
+            "",
+            &[("c1", "Bash", json!({ "command": "cargo build" })), ("c2", "Bash", json!({ "command": "ls" }))],
+        )),
+        Ok(openai_events("I could not build.", &[])),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let mut asking = config(&folder, &url, "accept-edits", false);
+    asking.approvals = Some(socket);
+    once(asking, "Build it.").await;
+    // The build was asked about (as Claude Code's card is), and refused with the people's words; the listing went.
+    assert_eq!(asked.lock().unwrap().clone(), [json!({ "tool_name": "Bash", "input": { "command": "cargo build" } })]);
+    let results = seen.lock().unwrap()[1].1["messages"].as_array().unwrap().clone();
+    assert!(results[3]["content"].as_str().unwrap().starts_with("Error: Bo said no."), "{:?}", results[3]);
+    assert!(!results[4]["content"].as_str().unwrap().starts_with("Error"), "{:?}", results[4]);
+    // In plan mode, nothing is changed: a write is refused without asking, the plan's tool is offered.
+    let (url, seen) = fake_model(vec![
+        Ok(openai_events("", &[("c1", "Write", json!({ "file_path": folder.join("x").to_str().unwrap(), "content": "x" }))])),
+        Ok(openai_events("Planned.", &[])),
+    ])
+    .await;
+    once(config(&folder, &url, "plan", false), "Change it.").await;
+    let second = seen.lock().unwrap()[1].1.clone();
+    assert!(second["messages"][3]["content"].as_str().unwrap().contains("plan mode"));
+    assert!(second["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "ExitPlanMode"));
+    assert!(!folder.join("x").exists());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn the_model_is_reached_through_the_gateway_and_the_workspace_tools_through_their_socket() {
+    let (state, data, users) = crate::agent_tools::tests::workspace("native-gate").await;
+    let (ada, claude) = (&users[0], &users[3]);
+    crate::gateway::tests::started();
+    let post = format!("{}parties", super::tools::workspace::prefix());
+    let answers = vec![Ok(openai_events("", &[("c1", post.as_str(), json!({}))])), Ok(openai_events("Ada is here.", &[]))];
+    let (url, seen) = fake_model(answers).await;
+    // The agent works through Polybius's harness, with its own provider (an OpenAI-compatible server, its key).
+    crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("polybius".into())).await.unwrap();
+    let id =
+        crate::providers::set_own(&state, ada, claude, None, Some("openai-compatible"), Some(&url), Some("sk-real-0000abcd"))
+            .await
+            .unwrap();
+    crate::harness::setting::change(&state.db, "claude", |c| {
+        c.provider = Some(id.to_string());
+        c.model = Some("kimi-k3.1-pro".into());
+        c.facts = Some(crate::harness::setting::ModelFacts { window: Some(262_144), ..Default::default() });
+    })
+    .await
+    .unwrap();
+    let tools = crate::agent_tools::Tools::open(&state, crate::agent_tools::tests::caller(&users, 0)).unwrap();
+    let folder = folder("gate");
+    let mut through = config(&folder, "", "bypass", false);
+    through.endpoint = None;
+    through.workspace = Some(WorkspaceSocket { socket: tools.socket().to_path_buf(), flags: Vec::new() });
+    let written = once(through, "Who is here?").await;
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Ada is here.".into(), is_error: false }));
+    assert!(written.events().contains(&HarnessEvent::Window { tokens: 262_144 }));
+    // The provider got its key, never the token; the tool's answer went back to the model.
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked[0].0["authorization"], "Bearer sk-real-0000abcd");
+    assert_eq!(asked[0].1["model"], "kimi-k3.1-pro");
+    let names: Vec<String> =
+        asked[0].1["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect();
+    assert!(names.contains(&post));
+    assert!(asked[1].1["messages"][3]["content"].as_str().unwrap().contains("Ada"));
+    // Set to Claude Code, its harness's way to the model is closed.
+    crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("claude-code".into())).await.unwrap();
+    let calls = crate::agent_tools::Calls::default();
+    let refused = super::gate(&state, claude.id, &calls).await;
+    assert_eq!(refused["ok"], false);
+    drop(tools);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A stand-in for the harness's process in its container: this test binary, run again with
+/// `POLYBIUS_NATIVE_CONFIG` set, runs `polybius agent run` on that configuration.
+#[test]
+fn native_harness_process() {
+    let Some(config) = std::env::var_os("POLYBIUS_NATIVE_CONFIG") else { return };
+    super::run::main(Some(&config.to_string_lossy().into_owned())).unwrap();
+    std::process::exit(0);
+}
+
+#[tokio::test]
+async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
+    use crate::resident::{self, Happening};
+    let (state, data, users) = crate::agent_tools::tests::workspace("native-resident").await;
+    let folder = folder("resident");
+    let answers = vec![
+        Ok(openai_events("", &[("c1", "Read", json!({ "file_path": folder.join("system-prompt.md").to_str().unwrap() }))])),
+        Ok(openai_events("It says to be useful.", &[])),
+    ];
+    let (url, _) = fake_model(answers).await;
+    let mut resident_config = config(&folder, &url, "bypass", false);
+    resident_config.resident = true;
+    let path = folder.join("config.json");
+    std::fs::write(&path, serde_json::to_string(&resident_config).unwrap()).unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["harness::native::tests::native_harness_process", "--exact", "--test-threads=1", "-q"]);
+    command.env("POLYBIUS_NATIVE_CONFIG", &path);
+    let place: crate::jobs::Place = (91, None);
+    let seat = crate::jobs::Seat::new(place, users[3].id);
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    resident::spawn(seat, users[0].id, command, Native.protocol(true), sender, resident::LIMITS).unwrap();
+    resident::send(seat, "What does it say?").await.unwrap();
+    let mut said = Vec::new();
+    loop {
+        let (_, happened) =
+            tokio::time::timeout(Duration::from_secs(30), events.recv()).await.expect("in time").expect("an event");
+        let ended = matches!(happened, Happening::Result { .. });
+        said.push(happened);
+        if ended {
+            break;
+        }
+    }
+    assert_eq!(said[0], Happening::Turn);
+    assert!(said.contains(&Happening::Taken));
+    assert!(said.iter().any(|h| matches!(h, Happening::Step(step) if step.starts_with("Reading"))), "{said:?}");
+    assert!(said.contains(&Happening::Context { tokens: 1200 }));
+    assert!(said.contains(&Happening::Window { tokens: 1_048_576 }));
+    assert_eq!(said.last(), Some(&Happening::Result { text: "It says to be useful.".into(), is_error: false }));
+    resident::close(seat).await;
+    while !matches!(
+        tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap().1,
+        Happening::Closed { .. }
+    ) {}
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
+    let (state, data, users) = crate::agent_tools::tests::workspace("native-driver").await;
+    let layout = state.layout.clone();
+    let place: crate::jobs::Place = (1, None);
+    let folder = layout.session(place);
+    let tools = crate::agent_tools::Tools::open(&state, crate::agent_tools::tests::caller(&users, 0)).unwrap();
+    let view = crate::work::tests::bare_view(&layout);
+    let spec = SessionSpec {
+        view: &view,
+        folder: &folder,
+        session: "polybius-session-1",
+        resuming: true,
+        resident: true,
+        permissions: "auto",
+        system: "Polybius's instructions.",
+        model: Some("kimi-k3.1-pro"),
+        effort: None,
+        desk: None,
+        tools: Some(&tools),
+    };
+    let launch = Native.launch(&spec).unwrap();
+    assert_eq!(launch.program, Path::new(crate::approvals::RELAY_IN_CONTAINER));
+    assert_eq!(launch.args, ["agent", "run", super::CONFIG_SHOWN]);
+    assert!(launch.env.is_empty(), "no token, no key in its environment");
+    let own = folder.join(super::FOLDER);
+    assert_eq!(launch.mounts.len(), 3);
+    assert!(launch.mounts.iter().any(|m| m.host == own.join("conversations") && m.rw));
+    assert!(launch.mounts.iter().all(|m| m.rw == (m.container == Path::new(super::CONVERSATIONS_SHOWN))));
+    let written: Config = serde_json::from_str(&std::fs::read_to_string(own.join("config.json")).unwrap()).unwrap();
+    assert_eq!((written.session.as_str(), written.resuming, written.resident), ("polybius-session-1", true, true));
+    assert_eq!(written.permissions, "auto");
+    assert_eq!(written.memory.as_deref(), Some(Path::new("/home/claude/.claude/CLAUDE.md")));
+    assert_eq!(written.instructions, Path::new("/workspace/AGENTS.md"));
+    assert_eq!(written.workspace.unwrap().socket, Path::new("/run/polybius/workspace.sock"));
+    assert_eq!((written.approvals, written.endpoint), (None, None));
+    let told = std::fs::read_to_string(folder.join(crate::harness::claude_code::SYSTEM_FILE)).unwrap();
+    assert_eq!(told, "Polybius's instructions.");
+    // Without the workspace tools, it cannot work: they are its way to its model.
+    assert!(Native.launch(&SessionSpec { tools: None, ..spec }).is_err());
+    // A model's answer reads as Claude Code's.
+    let mut protocol = Native.protocol(true);
+    let line = json!({ "type": "result", "is_error": false, "result": "ok" }).to_string();
+    assert_eq!(protocol.read(&line), [HarnessEvent::Result { text: "ok".into(), is_error: false }]);
+    drop(tools);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn a_piece_of_work_run_once_through_polybius() {
+    let (state, data, users) = crate::agent_tools::tests::workspace("native-once").await;
+    let folder = folder("once");
+    let (url, _) = fake_model(vec![Ok(openai_events("Done once.", &[]))]).await;
+    let path = folder.join("config.json");
+    std::fs::write(&path, serde_json::to_string(&config(&folder, &url, "bypass", false)).unwrap()).unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["harness::native::tests::native_harness_process", "--exact", "--test-threads=1", "-q"]);
+    command.env("POLYBIUS_NATIVE_CONFIG", &path);
+    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = command.spawn().unwrap();
+    let job = crate::jobs::Job::unseen(&state, (2, None), users[3].id, users[0].id);
+    let run = crate::jobs::follow(child, crate::harness::Kind::Polybius, Native.protocol(false), "Once", &job, None).await;
+    assert!(run.began);
+    assert_eq!(run.answer("an hour").unwrap(), "Done once.");
+    drop(job);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&folder);
+}

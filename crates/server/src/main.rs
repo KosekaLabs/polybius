@@ -384,6 +384,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}", patch(agents::rename_route))
         .route("/agents/{id}/remove", post(agents::remove_route))
         .route("/agents/{id}/setup", get(agents::view_agent).put(agents::edit_setup))
+        .route("/agents/{id}/models", get(agents::models))
         .route("/agents/{id}/sign-in", post(agents::sign_in_agent).delete(agents::cancel_agent_sign_in))
         .route("/agents/{id}/sign-in/code", post(agents::sign_in_agent_code))
         .route("/agents/{id}/sign-out", post(agents::sign_out_agent))
@@ -630,7 +631,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     transcribe::start(&state);
     // The gateway the agents' harnesses reach their model providers through, on the loopback (see `gateway`).
     if let Err(e) = gateway::start().await {
-        tracing::error!("Agents cannot work through OpenCode: {e}");
+        tracing::error!("Agents cannot work through Polybius's own harness: {e}");
     }
     updates::start(&state).await;
     call_relay::start(&state).await;
@@ -755,8 +756,8 @@ async fn stop_signal() {
 #[mabe::main]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The MCP servers Claude Code runs in the agent's container (its permission prompt tool, its workspace tools):
-    // nothing else of the server runs there.
+    // The MCP servers Claude Code runs in the agent's container (its permission prompt tool, its workspace tools), its
+    // hooks, and Polybius's own harness: nothing else of the server runs there.
     match args.first().map(String::as_str) {
         Some("mcp-approve") => return approvals::relay(args.get(1)),
         Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2..).unwrap_or_default()),
@@ -771,6 +772,8 @@ fn main() -> Result<()> {
         // What runs a resident session's harness in its container, and keeps its background commands going through a
         // rollover (see `drain`).
         Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
+        // Polybius's own harness, in the agent's container (see `harness::native`).
+        Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),
         // One voice message transcribed on the graphics card, in a process of its own (see `transcribe`).
         Some("whisper-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}

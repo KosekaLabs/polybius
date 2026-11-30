@@ -771,11 +771,11 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
     if bubblewrap().is_none() {
         return Some("the server has no bubblewrap to contain me, so I may not run anything on it".into());
     }
-    // Through OpenCode, its program, provider and model, not Claude's sign-in.
+    // Through Polybius's own harness, its provider and model, not Claude's sign-in.
     let me = crate::harness::setting::agent_id(&state.db, &agent.username).await;
     let choice = crate::harness::setting::of(&state.db, me).await;
-    if choice.kind() == crate::harness::Kind::OpenCode {
-        return crate::harness::opencode::unable(state, me, &choice).await;
+    if choice.kind() == crate::harness::Kind::Polybius {
+        return crate::harness::native::unable(state, me, &choice).await;
     }
     if !signed_in(bin, &state.layout, &agent.username).await {
         return Some("I am not signed in to Claude on my own yet: the admin does it in the settings (Agent)".into());
@@ -1351,7 +1351,7 @@ fn contained(
     drop(bind);
     // Its view: the workspace, its home, the build slot, the server folders the admin mounted.
     command.args(view.args());
-    // What the harness adds over it (OpenCode's configuration and data, over the agent's home).
+    // What the harness adds over it (Polybius's own harness: its configuration, what it is told, its conversations).
     for bind in &harness.mounts {
         command.args(bind.args());
     }
@@ -2255,17 +2255,10 @@ pub async fn work(
         job.step("Starting");
         let name = harness.kind().name();
         let child = command.spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
-        // What it is asked goes in as the harness reads it (for a run once, as it is); what the harness asks itself is
-        // decided as the relay's requests are.
+        // What it is asked goes in as the harness reads it (for a run once, as it is).
         let protocol = harness.protocol(false);
-        let answers = crate::harness::Answers {
-            state: state.clone(),
-            agent: me.id,
-            place: job.place(),
-            desk: desk.map(crate::approvals::Desk::asking),
-        };
         let followed = tokio::select! {
-            run = crate::jobs::follow(child, harness.kind(), protocol, &prompt, Some(answers), job, limit) => Some(run),
+            run = crate::jobs::follow(child, harness.kind(), protocol, &prompt, job, limit) => Some(run),
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };

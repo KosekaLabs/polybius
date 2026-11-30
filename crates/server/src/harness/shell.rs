@@ -40,6 +40,14 @@ pub fn used(command: &str) -> ToolUse {
     }
 }
 
+/// Whether a command only reads and searches (each of its commands changes nothing, reads, filters or searches), as a
+/// permission mode that lets reading through takes it (see `harness::native::permissions`).
+pub fn read_only(command: &str) -> bool {
+    let (line, script) = heredocs(command);
+    let parts: Vec<Part> = commands(&line).iter().map(|words| part(words, &script)).collect();
+    !parts.is_empty() && parts.iter().all(|p| *p <= Part::Searching)
+}
+
 /// The command without its heredocs' bodies, and those bodies (one after the other).
 fn heredocs(command: &str) -> (String, String) {
     static OPENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {

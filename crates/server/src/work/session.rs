@@ -1698,16 +1698,6 @@ impl Task {
                 Wake::Happened(Some(Happening::Spent(spent))) => {
                     crate::usage::spent(&self.state.db, self.me.id, self.at.place, &spent).await;
                 }
-                // Its harness asks to be allowed something, over its own protocol: decided as the relay's requests are
-                // (or by the subagents' limit), then answered, the session going on meanwhile.
-                Wake::Happened(Some(Happening::Ask(asked))) => {
-                    let (state, agent, at) = (self.state.clone(), self.me.id, self.at);
-                    let desk = self.desk.as_ref().map(crate::approvals::Desk::asking);
-                    tokio::spawn(async move {
-                        let allowed = crate::harness::decide(&state, agent, at.place, desk.as_ref(), &asked).await;
-                        resident::answer(at, &asked.id, allowed).await;
-                    });
-                }
                 // Waiting on its background work, its context is about to leave its model's cache: a ping keeps it.
                 Wake::Happened(Some(Happening::Warm)) => self.warm().await,
                 Wake::Happened(Some(Happening::Other)) => {}

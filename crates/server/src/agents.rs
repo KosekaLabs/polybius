@@ -405,8 +405,9 @@ fn permission_mode(typed: &str) -> Option<&'static str> {
     }
 }
 
-/// What a head sees of the agent `agent`: what it answers through, its model and effort and their choices, and whether it
-/// can work in the workspace. None without an agent configured.
+/// What a head sees of the agent `agent`: what it answers through, its harness, its model and effort and their
+/// choices (through Polybius's own harness, its own provider: its kind, its address, a hint of its key; the models are
+/// listed apart, see `models`), and whether it can work in the workspace. None without an agent configured.
 pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetup>> {
     let Some(config) = config_of(&state.db, agent).await else { return Ok(None) };
     let first = is_first(&state.db, agent.id).await;
@@ -419,43 +420,58 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
     let choices =
         |list: &[(&str, &str)]| list.iter().map(|(id, label)| Choice { id: (*id).into(), label: (*label).into() }).collect();
     let problem = crate::work::unable(&own, &config).await;
-    // (Only Claude Code works in the workspace, so only it has permissions.)
+    // (Only an agent that works in the workspace has a harness, and permissions.)
     let works_with_tools = matches!(config.backend, Backend::ClaudeCode { .. });
-    // (The harnesses are for an agent that works in the workspace: OpenCode can be chosen once there is a provider.)
     let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
     let harness = choice.kind();
-    let providers = crate::providers::choices(state).await;
     let harnesses = Kind::ALL
         .into_iter()
         .filter(|_| works_with_tools)
-        .map(|kind| HarnessChoice {
-            id: kind.id().to_owned(),
-            label: kind.name().to_owned(),
-            ready: kind.ready() && (kind != Kind::OpenCode || !providers.is_empty()),
-        })
+        .map(|kind| HarnessChoice { id: kind.id().to_owned(), label: kind.name().to_owned(), ready: true })
         .collect();
-    // Through OpenCode, its provider's models (listed by the provider, on the page); no effort of Claude's.
-    let opencode = harness == Kind::OpenCode;
+    // Through Polybius's harness: its own provider, the model chosen of those it lists, the efforts that model offers.
+    let api = harness == Kind::Polybius;
+    let provider = if api { crate::providers::own(state, &choice).await } else { None };
+    let efforts: Vec<Choice> = if api {
+        let offered = choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default();
+        offered.iter().map(|id| effort_choice(id)).collect()
+    } else if claude {
+        choices(&EFFORTS)
+    } else {
+        Vec::new()
+    };
     let (signed_in, can_sign_in) = match &config.backend {
-        Backend::ClaudeCode { bin, .. } => {
+        Backend::ClaudeCode { bin, .. } if !api => {
             let signed = crate::work::signed_in(bin, &own.layout, &agent.username).await;
             (signed, !signed && crate::work::claude_with_folder(bin, &own.layout, &agent.username, &[]).is_ok())
         }
         _ => (true, false),
     };
+    let kinds = crate::providers::KINDS
+        .iter()
+        .map(|k| polybius_protocol::ProviderKind {
+            id: k.id.into(),
+            label: k.label.into(),
+            url: k.url.map(str::to_owned),
+            needs_key: k.needs_key,
+        })
+        .collect();
     Ok(Some(AgentSetup {
         name: config.name.clone(),
         username: config.username.clone(),
-        backend: kind_name(&config.backend).to_owned(),
+        // (Through Polybius's harness, its answers come from an API, whatever the server's configuration says.)
+        backend: if api { "an API, through Polybius's own harness" } else { kind_name(&config.backend) }.to_owned(),
         harness: harness.id().to_owned(),
         harnesses,
-        provider: choice.provider.clone().filter(|_| opencode),
-        providers: if works_with_tools { providers } else { Vec::new() },
-        // (Through OpenCode, only the model chosen for it: the environment's is a Claude model.)
-        model: if opencode { choice.model.clone() } else { model },
-        effort: effort.filter(|_| !opencode),
-        models: if claude && !opencode { choices(&MODELS) } else { Vec::new() },
-        efforts: if claude && !opencode { choices(&EFFORTS) } else { Vec::new() },
+        provider_kind: provider.as_ref().map(|p| p.kind.clone()),
+        provider_kinds: if api { kinds } else { Vec::new() },
+        provider_url: provider.as_ref().map(|p| p.url.clone()),
+        key_hint: provider.as_ref().and_then(|p| p.hint.clone()),
+        // (Through Polybius's harness, only the model chosen for it: the environment's is a Claude model.)
+        model: if api { choice.model.clone() } else { model },
+        effort: if api { choice.effort.clone() } else { effort },
+        models: if claude && !api { choices(&MODELS) } else { Vec::new() },
+        efforts,
         permissions: permissions_of(&state.db, agent.id).await.to_owned(),
         permission_modes: if works_with_tools { choices(&PERMISSIONS) } else { Vec::new() },
         approvals: crate::approvals::approvals_in(&state.db).await.to_owned(),
@@ -467,6 +483,46 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         id: agent.id,
         first,
     }))
+}
+
+/// An effort a model offers, as people read it (Claude's words where they are the same, else its own).
+fn effort_choice(id: &str) -> Choice {
+    let label = EFFORTS.iter().find(|(e, _)| *e == id).map_or_else(|| id.to_owned(), |(_, label)| (*label).to_owned());
+    Choice { id: id.to_owned(), label }
+}
+
+/// `GET /api/agents/{id}/models` (a head): the models the agent's own provider lists (through Polybius's harness),
+/// asked of its API with its key, or why they could not be.
+pub async fn models(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<polybius_protocol::ProviderModels>> {
+    let agent = for_head(&state, &me, id).await?;
+    let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
+    let Some(provider) = crate::providers::own(&state, &choice).await else {
+        let problem = Some("Set its provider up first.".to_owned());
+        return Ok(Json(polybius_protocol::ProviderModels { models: Vec::new(), problem }));
+    };
+    Ok(Json(match catalog_of(&state, &provider).await {
+        Ok(models) => {
+            let models = models.into_iter().map(|m| Choice { id: m.id, label: m.label }).collect();
+            polybius_protocol::ProviderModels { models, problem: None }
+        }
+        Err(problem) => polybius_protocol::ProviderModels { models: Vec::new(), problem: Some(problem) },
+    }))
+}
+
+/// The models `provider` lists, with what it says of each.
+async fn catalog_of(state: &AppState, provider: &crate::providers::Stored) -> Result<Vec<crate::providers::Listed>, String> {
+    if provider.url.is_empty() {
+        return Err("give its address first".into());
+    }
+    let key = provider.key(&state.layout).map_err(|e| {
+        tracing::error!("Provider {}'s key could not be opened: {e}", provider.id);
+        "its key cannot be opened on this server: give it again".to_owned()
+    })?;
+    crate::providers::catalog(&provider.kind, provider.kind().style, &provider.url, key.as_deref()).await
 }
 
 /// The agent's setup, as a request answers it.
@@ -543,9 +599,10 @@ pub async fn sign_out_agent(
 }
 
 /// Sets the agent `agent`'s model, effort and permission mode, each if given (empty: back to the default), in its
-/// harness's setting (see `harness::setting`). A Claude backend takes a Claude model (one of `MODELS`, or another by
-/// its full name) and one of `EFFORTS`; another backend, any model it names. Only Claude Code, which works in the
-/// workspace, takes a permission mode (one of `PERMISSIONS`).
+/// harness's setting (see `harness::setting`). Claude Code on a Claude backend takes a Claude model (one of `MODELS`,
+/// or another by its full name) and one of `EFFORTS`; Polybius's harness, a model its provider lists (with what it says
+/// of it) or another by its name there, and an effort that model offers; another backend, any model it names. Only an
+/// agent that works in the workspace takes a permission mode (one of `PERMISSIONS`).
 pub async fn choose(
     state: &AppState,
     agent: &User,
@@ -556,28 +613,63 @@ pub async fn choose(
     let config = config_of(&state.db, agent)
         .await
         .ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
-    // (Through OpenCode, a model of its provider's, by its name there, and no effort of Claude's.)
-    let opencode = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind() == Kind::OpenCode;
-    let claude = !matches!(config.backend, Backend::OpenAi { .. }) && !opencode;
-    if let Some(model) = model.map(str::trim) {
-        let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
+    choose_with(state, agent, &config.backend, model, effort, permissions).await
+}
+
+/// `choose`, for an agent answering through `backend`.
+async fn choose_with(
+    state: &AppState,
+    agent: &User,
+    backend: &Backend,
+    model: Option<&str>,
+    effort: Option<&str>,
+    permissions: Option<&str>,
+) -> ApiResult<()> {
+    let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
+    let api = choice.kind() == Kind::Polybius;
+    let claude = !matches!(backend, Backend::OpenAi { .. }) && !api;
+    let model = model.map(str::trim);
+    if let Some(model) = model {
+        let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-@".contains(c));
         let fits = !claude || MODELS.iter().any(|(id, _)| *id == model) || model.starts_with("claude-");
         if !model.is_empty() && !(sane && fits) {
             return Err(ApiError::BadRequest(words("{model} is not a model the agent can use.").with("model", model)));
         }
     }
+    // Through Polybius's harness, what its provider says of the model (none if it does not list it).
+    let facts = match (api, model) {
+        (true, Some(model)) if !model.is_empty() => {
+            let provider = crate::providers::own(state, &choice)
+                .await
+                .ok_or_else(|| ApiError::BadRequest("Set the agent's provider up first.".into()))?;
+            let listed = catalog_of(state, &provider).await.unwrap_or_default();
+            Some(listed.into_iter().find(|m| m.id == model).map(|m| m.facts).unwrap_or_default())
+        }
+        _ => None,
+    };
     if let Some(effort) = effort.map(str::trim)
         && !effort.is_empty()
-        && !(claude && EFFORTS.iter().any(|(id, _)| *id == effort))
     {
-        return Err(ApiError::BadRequest("The effort is low, medium, high, xhigh (extra) or max.".into()));
+        let offered: Vec<String> = match (&facts, api) {
+            (Some(facts), _) => facts.efforts.clone(),
+            (None, true) => choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default(),
+            (None, false) if claude => EFFORTS.iter().map(|(e, _)| (*e).to_owned()).collect(),
+            (None, false) => Vec::new(),
+        };
+        if !offered.iter().any(|e| e == effort) {
+            return Err(ApiError::BadRequest(if api {
+                words("This model offers no effort {effort}.").with("effort", effort)
+            } else {
+                "The effort is low, medium, high, xhigh (extra) or max.".into()
+            }));
+        }
     }
     let mode = match permissions.map(str::trim) {
         Some(permissions) => {
             let mode = if permissions.is_empty() { Some("") } else { permission_mode(permissions) };
-            let Some(mode) = mode.filter(|_| matches!(config.backend, Backend::ClaudeCode { .. })) else {
+            let Some(mode) = mode.filter(|_| matches!(backend, Backend::ClaudeCode { .. })) else {
                 return Err(ApiError::BadRequest(
-                    "The permission mode is plan, accept-edits, auto or bypass (and only Claude Code has one).".into(),
+                    "The permission mode is plan, accept-edits, auto or bypass (and only an agent at work has one).".into(),
                 ));
             };
             Some(mode)
@@ -589,7 +681,15 @@ pub async fn choose(
     }
     crate::harness::setting::change(&state.db, &agent.username, |choice| {
         if let Some(model) = model {
-            choice.model = Some(model.trim().to_owned());
+            choice.model = Some(model.to_owned());
+            // (A model of an API with the effort it offers, if the one before is among them.)
+            if let Some(facts) = &facts
+                && choice.effort.as_ref().is_some_and(|e| !facts.efforts.contains(e))
+                && effort.is_none()
+            {
+                choice.effort = None;
+            }
+            choice.facts = facts;
         }
         if let Some(effort) = effort {
             choice.effort = Some(effort.trim().to_owned());
@@ -601,48 +701,57 @@ pub async fn choose(
     .await
 }
 
-/// Sets the harness the agent `agent` works through (one of `harness::Kind::ALL` that Polybius can run), in its harness's
-/// setting. Only an agent that works in the workspace (on Claude Code) has one. OpenCode needs a provider: the first
-/// one, if the agent has none yet. A new harness starts with its own default model and effort (a model is its
-/// provider's), and its sessions anew (one harness cannot carry on another's).
+/// Sets the harness the agent `agent` works through (one of `harness::Kind::ALL`), in its harness's setting. Only an
+/// agent that works in the workspace (on Claude Code's backend) has one. A new harness starts with its own default
+/// model and effort (through Polybius's, a model of its own provider's, set up next), and its sessions anew (one
+/// harness cannot carry on another's).
 pub async fn choose_harness(state: &AppState, agent: &User, harness: &str) -> ApiResult<()> {
     let config = config_of(&state.db, agent)
         .await
         .ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
     let kind = harness_for(&config.backend, harness)?;
-    let first = crate::providers::all(state).await?.into_iter().next().map(|p| p.id.to_string());
-    if kind == Kind::OpenCode && first.is_none() {
-        return Err(ApiError::BadRequest("OpenCode needs a provider: add one in Providers first.".into()));
-    }
     crate::harness::setting::change(&state.db, &agent.username, |choice| {
         if choice.kind() != kind {
             choice.model = None;
             choice.effort = None;
-        }
-        if kind == Kind::OpenCode && choice.provider.is_none() {
-            choice.provider = first;
+            choice.facts = None;
         }
         choice.harness = Some(kind.id().to_owned());
     })
     .await
 }
 
-/// Sets the provider of the agent `agent`'s model, for OpenCode (a provider's id; empty: none).
-pub async fn choose_provider(state: &AppState, agent: &User, provider: &str) -> ApiResult<()> {
-    let provider = provider.trim();
-    if !provider.is_empty() && crate::providers::named(state, Some(provider)).await.is_none() {
-        return Err(ApiError::BadRequest("There is no such provider.".into()));
+/// Sets the agent `agent`'s own provider up, through Polybius's harness (as a head `me` gives it): its kind, its
+/// address and its key, each only if given (see `providers::set_own`). Another kind takes another model.
+pub async fn set_provider(
+    state: &AppState,
+    me: &User,
+    agent: &User,
+    kind: Option<&str>,
+    url: Option<&str>,
+    key: Option<&str>,
+) -> ApiResult<()> {
+    let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
+    if choice.kind() != Kind::Polybius {
+        return Err(ApiError::BadRequest("Only an agent working through an API (Polybius) has a provider.".into()));
     }
+    let own = crate::providers::own(state, &choice).await;
+    let before = own.as_ref().map(|p| p.kind.clone());
+    let id = crate::providers::set_own(state, me, agent, own, kind, url, key).await?;
+    let after = crate::providers::get(state, id).await?.map(|p| p.kind);
+    tracing::info!("{} set up {}'s provider ({})", me.username, agent.username, after.as_deref().unwrap_or("?"));
     crate::harness::setting::change(&state.db, &agent.username, |choice| {
-        if choice.provider.as_deref() != Some(provider) {
+        if before != after {
             choice.model = None;
+            choice.effort = None;
+            choice.facts = None;
         }
-        choice.provider = Some(provider.to_owned());
+        choice.provider = Some(id.to_string());
     })
     .await
 }
 
-/// The harness `harness` names, if an agent answering through `backend` can work through it now.
+/// The harness `harness` names, if an agent answering through `backend` can work through it.
 fn harness_for(backend: &Backend, harness: &str) -> ApiResult<Kind> {
     if !matches!(backend, Backend::ClaudeCode { .. }) {
         return Err(ApiError::BadRequest("The agent answers through an API: it works through no harness.".into()));
@@ -650,20 +759,20 @@ fn harness_for(backend: &Backend, harness: &str) -> ApiResult<Kind> {
     let Some(kind) = Kind::of(harness) else {
         return Err(ApiError::BadRequest(words("{harness} is not a harness Polybius knows.").with("harness", harness.trim())));
     };
-    if !kind.ready() {
-        return Err(ApiError::BadRequest(words("{harness} is not available yet.").with("harness", kind.name())));
-    }
     Ok(kind)
 }
 
-/// A head's choices for the agent `agent`: its provider, its harness, its model, how hard it thinks, what it may do on its own and
-/// who approves what it asks (the last for every agent of the workspace).
-async fn edit_agent(state: &AppState, agent: &User, form: &EditAgent) -> ApiResult<Json<AgentSetup>> {
-    if let Some(provider) = form.provider.as_deref() {
-        choose_provider(state, agent, provider).await?;
-    }
+/// A head's (`me`) choices for the agent `agent`: its harness, its provider (through Polybius's harness), its model,
+/// how hard it thinks, what it may do on its own and who approves what it asks (the last for every agent of the
+/// workspace).
+async fn edit_agent(state: &AppState, me: &User, agent: &User, form: &EditAgent) -> ApiResult<Json<AgentSetup>> {
     if let Some(harness) = form.harness.as_deref() {
         choose_harness(state, agent, harness).await?;
+    }
+    if form.provider_kind.is_some() || form.provider_url.is_some() || form.key.is_some() {
+        let given = |v: &Option<String>| v.as_deref().map(str::to_owned);
+        let (kind, url, key) = (given(&form.provider_kind), given(&form.provider_url), given(&form.key));
+        set_provider(state, me, agent, kind.as_deref(), url.as_deref(), key.as_deref()).await?;
     }
     choose(state, agent, form.model.as_deref(), form.effort.as_deref(), form.permissions.as_deref()).await?;
     if let Some(approvals) = form.approvals.as_deref() {
@@ -691,7 +800,7 @@ pub async fn edit_setup(
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = for_head(&state, &me, id).await?;
-    edit_agent(&state, &agent, &form).await
+    edit_agent(&state, &me, &agent, &form).await
 }
 
 // Making, renaming and removing agents (the heads).
@@ -845,7 +954,7 @@ pub async fn rename(state: &AppState, me: &User, agent: &User, form: &polybius_p
 
 /// Removes an agent made in the settings (a head; the first agent is the server's configuration's): its work is stopped
 /// and its sessions closed (what they did comes in onto branches of their own), its memory erased if asked (else kept,
-/// by its id), and it is no longer a party: its handle is free again, and its messages keep their author.
+/// by its id), its own provider removed, and it is no longer a party: its handle is free again, and its messages keep their author.
 pub async fn remove(state: &AppState, me: &User, agent: &User, erase_memory: bool) -> ApiResult<()> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     if is_first(&state.db, agent.id).await {
@@ -857,6 +966,11 @@ pub async fn remove(state: &AppState, me: &User, agent: &User, erase_memory: boo
     crate::work::end_agent_work(agent.id, &me.display_name, std::time::Duration::from_secs(60)).await;
     if erase_memory {
         crate::memory::erase_all(&state.db, agent.id).await?;
+    }
+    // Its own provider goes with it (its key with it).
+    let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
+    if let Some(own) = crate::providers::own(state, &choice).await {
+        crate::providers::remove_own(state, &own).await;
     }
     {
         let _gate = state.writes.lock().await;
@@ -2077,11 +2191,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// A stand-in for OpenCode Zen's catalog on the loopback (its models' list, as Zen gives it), answering only with
+    /// the key `zen-key-0000wxyz`.
+    async fn fake_zen() -> String {
+        async fn listing(headers: axum::http::HeaderMap) -> (axum::http::StatusCode, Json<Value>) {
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer zen-key-0000wxyz") {
+                return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "error": "no" })));
+            }
+            let list = json!({ "object": "list", "data": [
+                { "id": "kimi-k3.1-pro", "name": "Kimi K3.1 Pro",
+                  "modalities": { "input": ["text", "image/png"], "output": ["text"] },
+                  "capabilities": { "reasoning": { "supported": true, "effort": ["low", "high", "max"] } },
+                  "limit": { "context": 1_048_576, "output": 1_048_576 },
+                  "api": { "chat-completions": { "base_url": "https://zen.example/inference/openai/v1" } },
+                  "recommended_api": "chat-completions" },
+                { "id": "claude-opus-5-5", "name": "Claude Opus 5.5",
+                  "limit": { "context": 1_000_000, "output": 128_000 },
+                  "api": { "messages": { "base_url": "https://zen.example/inference/anthropic/v1/" } },
+                  "recommended_api": "messages" },
+                // (Only through an API Polybius does not speak yet: not offered.)
+                { "id": "gpt-5.5", "api": { "responses": { "base_url": "https://zen.example/inference/openai/v1" } },
+                  "recommended_api": "responses" },
+            ] });
+            (axum::http::StatusCode::OK, Json(list))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/v1/models", axum::routing::get(listing));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{at}/v1")
+    }
+
+    #[tokio::test]
+    async fn an_agent_working_through_an_api_has_its_own_provider_and_a_model_of_its_catalog() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("agent-api-setup").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let code = Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
+        let zen = fake_zen().await;
+        let choice = || async { crate::harness::setting::of(&state.db, Some(claude.id)).await };
+        // A provider is only for an agent working through an API.
+        let given = set_provider(&state, ada, claude, Some("opencode-zen"), Some(&zen), Some("zen-key-0000wxyz")).await;
+        assert!(matches!(given, Err(ApiError::BadRequest(_))));
+        crate::harness::setting::change(&state.db, "claude", |c| c.harness = Some("polybius".into())).await.unwrap();
+        set_provider(&state, ada, claude, Some("opencode-zen"), Some(&zen), Some(" zen-key-0000wxyz ")).await.unwrap();
+        let own = crate::providers::own(&state, &choice().await).await.unwrap();
+        assert_eq!((own.kind.as_str(), own.url.as_str(), own.hint.as_deref()), ("opencode-zen", zen.as_str(), Some("…wxyz")));
+        assert_eq!(own.name, "OpenCode Zen (@claude)");
+        assert!(!own.sealed.as_deref().unwrap().contains("zen-key"), "the key is sealed");
+        // Its catalog: the models Polybius speaks with, each with what Zen says of it.
+        let listed = catalog_of(&state, &own).await.unwrap();
+        assert_eq!(listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-opus-5-5", "kimi-k3.1-pro"]);
+        let Json(models) = models(State(state.clone()), CurrentUser(ada.clone()), Path(claude.id)).await.unwrap();
+        assert_eq!((models.models.len(), models.problem), (2, None));
+        // A model chosen with what is known of it; an effort it offers, not another.
+        choose_with(&state, claude, &code, Some("kimi-k3.1-pro"), None, None).await.unwrap();
+        let facts = choice().await.facts.unwrap();
+        assert_eq!(facts.api.as_deref(), Some("openai"));
+        assert_eq!(facts.endpoint.as_deref(), Some("https://zen.example/inference/openai/v1"));
+        assert_eq!((facts.window, facts.images), (Some(1_048_576), true));
+        assert_eq!(facts.efforts, ["low", "high", "max"]);
+        assert!(matches!(choose_with(&state, claude, &code, None, Some("xhigh"), None).await, Err(ApiError::BadRequest(_))));
+        choose_with(&state, claude, &code, None, Some("max"), None).await.unwrap();
+        assert_eq!(choice().await.effort.as_deref(), Some("max"));
+        // Another model: its own API and address; the effort it does not offer goes.
+        choose_with(&state, claude, &code, Some("claude-opus-5-5"), None, None).await.unwrap();
+        let now = choice().await;
+        let facts = now.facts.clone().unwrap();
+        assert_eq!((facts.api.as_deref(), facts.endpoint.as_deref()), (Some("anthropic"), Some("https://zen.example/inference/anthropic/v1")));
+        assert_eq!(now.effort, None);
+        // What the harness is given: through the gateway, its token for that model and address alone.
+        crate::gateway::tests::started();
+        let calls = crate::agent_tools::Calls::default();
+        let answer = crate::harness::native::gate(&state, claude.id, &calls).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        let endpoint = &answer["endpoint"];
+        assert_eq!((endpoint["api"].as_str(), endpoint["model"].as_str()), (Some("anthropic"), Some("claude-opus-5-5")));
+        assert!(endpoint["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+        let token = endpoint["token"].as_str().unwrap().to_owned();
+        assert!(token.starts_with("polybius-") && !answer.to_string().contains("zen-key"));
+        // (The same token while the model is the same.)
+        assert_eq!(crate::harness::native::gate(&state, claude.id, &calls).await["endpoint"]["token"], token.as_str());
+        // Another kind: its key and model go; the key is never shown back.
+        set_provider(&state, ada, claude, Some("anthropic"), None, None).await.unwrap();
+        let now = choice().await;
+        let own = crate::providers::own(&state, &now).await.unwrap();
+        assert_eq!((own.url.as_str(), own.hint.as_deref(), now.model.as_deref()), ("https://api.anthropic.com/v1", None, None));
+        assert!(crate::harness::native::target(&state, &now).await.is_err(), "no key, no model yet");
+        // An OpenAI-compatible server waits for its address.
+        set_provider(&state, ada, claude, Some("openai-compatible"), None, None).await.unwrap();
+        let own = crate::providers::own(&state, &choice().await).await.unwrap();
+        assert_eq!(own.url, "");
+        assert_eq!(catalog_of(&state, &own).await.unwrap_err(), "give its address first");
+        // Its provider goes with it.
+        let made = make(&state, ada, &polybius_protocol::NewAgent { name: "Ari".into(), username: "ari".into(), harness: Some("polybius".into()) }, Some(code.clone())).await.unwrap();
+        set_provider(&state, ada, &made, Some("opencode-zen"), None, Some("k-0000abcd")).await.unwrap();
+        let theirs = crate::providers::own(&state, &crate::harness::setting::of(&state.db, Some(made.id)).await).await.unwrap();
+        remove(&state, ada, &made, true).await.unwrap();
+        assert!(crate::providers::get(&state, theirs.id).await.unwrap().is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn the_harnesses_an_agent_can_work_through() {
         let code = Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
         assert_eq!(harness_for(&code, "claude-code").unwrap(), Kind::ClaudeCode);
-        assert_eq!(harness_for(&code, "opencode").unwrap(), Kind::OpenCode);
+        assert_eq!(harness_for(&code, "polybius").unwrap(), Kind::Polybius);
+        assert!(matches!(harness_for(&code, "opencode"), Err(ApiError::BadRequest(_))));
         assert!(matches!(harness_for(&code, "codex"), Err(ApiError::BadRequest(_))));
         let api = Backend::Anthropic { key: "k".into(), model: "claude-opus-5-5".into(), effort: None };
         assert!(matches!(harness_for(&api, "claude-code"), Err(ApiError::BadRequest(_))));

@@ -1020,16 +1020,20 @@ fn archive_card(store: Store) -> View {
 }
 
 /// An agent's setup, in its row of the Agents card (heads; signing it in to its own Claude account, admins): the
-/// harness it works through (Claude Code; OpenCode is shown as coming), the model it answers with and how hard it
-/// thinks, chosen among the backend's, and whether it can work in the workspace.
+/// harness it works through (Polybius's own, with a model of an API: its provider, its key and its model, set up here;
+/// or Claude Code, with a subscription), the model it answers with and how hard it thinks, and whether it can work in
+/// the workspace.
 pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
     let path = move |rest: &str| format!("/api/agents/{id}/{rest}");
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());
-    // Through OpenCode: the models its provider lists (for the provider asked last), offered as the model is typed.
+    // Through an API: the models its provider lists (for the provider as it was set up when asked last), offered as the
+    // model is typed; its address and its key, as they are typed.
     let listed = create_signal(Vec::<polybius_protocol::Choice>::new());
     let listed_for = create_signal(None::<String>);
     let listing_problem = create_signal(None::<String>);
+    let url_text = create_signal(String::new());
+    let key_text = create_signal(String::new());
     // Signing in: Claude's page once it is given, the code pasted from it, and whether a step is on its way.
     let page = create_signal(None::<String>);
     let code = create_signal(String::new());
@@ -1116,6 +1120,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
         match api::get::<AgentSetup>(&path("setup")).await {
             Ok(setup) if info.is_alive() => {
                 model_text.set(setup.model.clone().unwrap_or_default());
+                url_text.set(setup.provider_url.clone().unwrap_or_default());
                 info.set(Some(setup));
             }
             // No agent in this workspace: the card says so.
@@ -1127,6 +1132,8 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
             match api::put::<AgentSetup>(&path("setup"), &form).await {
                 Ok(setup) if info.is_alive() => {
                     model_text.set(setup.model.clone().unwrap_or_default());
+                    url_text.set(setup.provider_url.clone().unwrap_or_default());
+                    key_text.set(String::new());
                     info.set(Some(setup));
                 }
                 Ok(_) => {}
@@ -1160,17 +1167,21 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     &[("name", name), ("username", username), ("backend", backend), ("problem", problem)],
                 ),
             };
-            let opencode = setup.harness == "opencode";
-            // Its provider's models, asked once for each provider chosen.
-            let unlisted = |p: &String| opencode && listed_for.get_clone_untracked().as_ref() != Some(p);
-            if let Some(provider) = setup.provider.clone().filter(unlisted) {
-                listed_for.set(Some(provider.clone()));
+            let through_api = setup.harness == "polybius";
+            // Its provider's models, asked once for each way its provider is set up.
+            let set_up = format!(
+                "{}|{}|{}",
+                setup.provider_kind.as_deref().unwrap_or_default(),
+                setup.provider_url.as_deref().unwrap_or_default(),
+                setup.key_hint.as_deref().unwrap_or_default()
+            );
+            if through_api && setup.provider_kind.is_some() && listed_for.get_clone_untracked().as_ref() != Some(&set_up) {
+                listed_for.set(Some(set_up.clone()));
                 listed.set(Vec::new());
                 listing_problem.set(None);
                 spawn_local(async move {
-                    let path = format!("/api/providers/{provider}/models");
-                    let answer = api::get::<polybius_protocol::ProviderModels>(&path).await;
-                    if !listed.is_alive() || listed_for.get_clone_untracked().as_deref() != Some(provider.as_str()) {
+                    let answer = api::get::<polybius_protocol::ProviderModels>(&path("models")).await;
+                    if !listed.is_alive() || listed_for.get_clone_untracked().as_deref() != Some(set_up.as_str()) {
                         return;
                     }
                     match answer {
@@ -1188,7 +1199,8 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     listed.get_clone().into_iter().map(|m| view! { option(value=m.id) { (m.label) } }).collect::<Vec<_>>()
                 };
                 let problem = move || match listing_problem.get_clone() {
-                    Some(problem) if opencode => {
+                    Some(problem) if through_api => {
+                        // (The problem is the server's, in its words.)
                         let said = trf("Its models could not be listed: {problem}.", &[("problem", &problem)]);
                         view! { p(class="hint") { (said) } }
                     }
@@ -1216,15 +1228,20 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                 );
                 view! { div(class="flex flex-wrap gap-1/2") { (list) } }
             };
-            // The harnesses it can work through, and those still to come (shown, not chosen).
+            // The harnesses it can work through: Polybius's own, with an API; Claude Code, with a subscription.
             let harnesses = if setup.harnesses.is_empty() {
                 view! {}
             } else {
+                let named = |id: &str, label: &str| match id {
+                    "polybius" => tr("Polybius (an API)").to_owned(),
+                    "claude-code" => tr("Claude Code (a subscription)").to_owned(),
+                    _ => label.to_owned(),
+                };
                 let ready = setup
                     .harnesses
                     .iter()
                     .filter(|h| h.ready)
-                    .map(|h| polybius_protocol::Choice { id: h.id.clone(), label: h.label.clone() })
+                    .map(|h| polybius_protocol::Choice { id: h.id.clone(), label: named(&h.id, &h.label) })
                     .collect();
                 let list = chips(
                     ready,
@@ -1232,49 +1249,74 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     |id| EditAgent { harness: Some(id), ..EditAgent::default() },
                     tr("Harness"),
                 );
-                // (OpenCode waits for a provider.)
-                let coming = setup
-                    .harnesses
+                view! {
+                    div {
+                        span(class="label") { (tr("Harness")) }
+                        div(class="flex flex-wrap items-center gap-1/2") { (list) }
+                        p(class="hint") { (tr("What it works through on the server: Polybius's own harness, with a model of an API (its provider, key and model, set up here), or Claude Code, with its Claude subscription.")) }
+                    }
+                }
+            };
+            // Through an API, its own provider: the kind, its address (for a kind without one of its own), its key.
+            let provider = if through_api {
+                let kinds = setup
+                    .provider_kinds
                     .iter()
-                    .filter(|h| !h.ready)
-                    .map(|h| {
-                        let label = h.label.clone();
-                        let why = if h.id == "opencode" { tr("needs a provider") } else { tr("coming") };
-                        view! {
-                            span(class="inline-flex items-center gap-1/2 text-sm text-muted") {
-                                (label) span(class="role-tag") { (why) }
+                    .map(|k| polybius_protocol::Choice { id: k.id.clone(), label: k.label.clone() })
+                    .collect();
+                let list = chips(
+                    kinds,
+                    setup.provider_kind.clone(),
+                    |id| EditAgent { provider_kind: Some(id), ..EditAgent::default() },
+                    tr("Provider"),
+                );
+                let kind = setup.provider_kinds.iter().find(|k| Some(&k.id) == setup.provider_kind.as_ref()).cloned();
+                let own_address = kind.as_ref().is_some_and(|k| k.url.is_none() || k.url != setup.provider_url);
+                let address = if own_address {
+                    view! {
+                        form(class="flex items-end gap-1/2", on:submit=move |e: web_sys::SubmitEvent| {
+                            e.prevent_default();
+                            choose(EditAgent { provider_url: Some(url_text.get_clone()), ..EditAgent::default() });
+                        }) {
+                            label(class="block min-w-0 flex-1") {
+                                span(class="label") { (tr("Address")) }
+                                input(class="field", placeholder="https://…/v1", autocomplete="off", bind:value=url_text)
                             }
+                            button(r#type="submit", class="btn h-11") { (tr("Save")) }
                         }
-                    })
-                    .collect::<Vec<_>>();
-                let opencode_ready = setup.harnesses.iter().any(|h| h.id == "opencode" && h.ready);
-                let warning = if opencode_ready {
-                    view! { p(class="hint") { (tr("OpenCode is new in Polybius; Claude Code is the tested harness.")) } }
+                    }
+                } else {
+                    view! {}
+                };
+                let key = if kind.is_some() {
+                    let placeholder = match &setup.key_hint {
+                        Some(hint) => trf("Its key is set ({hint}): paste another to change it", &[("hint", hint)]),
+                        None => tr("Its API key…").to_owned(),
+                    };
+                    view! {
+                        form(class="flex items-end gap-1/2", on:submit=move |e: web_sys::SubmitEvent| {
+                            e.prevent_default();
+                            choose(EditAgent { key: Some(key_text.get_clone()), ..EditAgent::default() });
+                        }) {
+                            label(class="block min-w-0 flex-1") {
+                                span(class="label") { (tr("API key")) }
+                                input(class="field", r#type="password", placeholder=placeholder, autocomplete="off", bind:value=key_text)
+                            }
+                            button(r#type="submit", class="btn btn-primary h-11", disabled=move || key_text.with(|k| k.trim().is_empty())) { (tr("Save")) }
+                        }
+                    }
                 } else {
                     view! {}
                 };
                 view! {
-                    div {
-                        span(class="label") { (tr("Harness")) }
-                        div(class="flex flex-wrap items-center gap-1/2") { (list) (coming) }
-                        p(class="hint") { (tr("What it works through on the server: Claude Code with its Claude account, or OpenCode with a model of the providers (Providers, below).")) }
-                        (warning)
-                    }
-                }
-            };
-            // Through OpenCode, the provider of its model.
-            let provider = if opencode && !setup.providers.is_empty() {
-                let list = chips(
-                    setup.providers.clone(),
-                    setup.provider.clone(),
-                    |id| EditAgent { provider: Some(id), ..EditAgent::default() },
-                    tr("Provider"),
-                );
-                view! {
-                    div {
-                        span(class="label") { (tr("Provider")) }
-                        div(class="flex flex-wrap gap-1/2") { (list) }
-                        p(class="hint") { (tr("Its harness reaches the provider through Polybius: the key never enters its container.")) }
+                    div(class="space-y-1") {
+                        div {
+                            span(class="label") { (tr("Provider")) }
+                            div(class="flex flex-wrap gap-1/2") { (list) }
+                        }
+                        (address)
+                        (key)
+                        p(class="hint") { (tr("Its key is sealed on the server and never shown again. Its harness reaches the provider through Polybius: the key never enters its container.")) }
                     }
                 }
             } else {
@@ -1313,6 +1355,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     "accept-edits" => {
                         tr("It changes files, which Polybius commits; its commands are approved in the conversation first.")
                     }
+                    "auto" if through_api => tr("It works on its own: what is hard to undo is approved in the conversation first."),
                     "auto" => tr(
                         "It works on its own: Claude Code's check refuses what looks risky, and what is hard to undo is approved in the conversation first.",
                     ),
@@ -1466,11 +1509,9 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-pub(crate) const SERVER_ACTS: [Act; 12] = [
+pub(crate) const SERVER_ACTS: [Act; 10] = [
     Act::Update,
     Act::CreateWorkspace,
-    Act::ManageProviders,
-    Act::ShareProviders,
     Act::GrantAdmin,
     Act::SetBackups,
     Act::SetArchive,
@@ -1496,7 +1537,6 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
     let cards = vec![
         updates,
         shown(may(Act::CreateWorkspace), &|| crate::workspaces::workspaces_card(store)),
-        shown(may(Act::ManageProviders) || may(Act::ShareProviders), &|| crate::providers::providers_card(store)),
         shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)),
         shown(may(Act::SetBackups), &|| backups_card(store)),
         shown(may(Act::SetArchive), &|| archive_card(store)),
