@@ -6,6 +6,6 @@ Before it, save what matters with your memory tools (facts, episodes, skills), s
 
 It answers `rolls_over` (when), `then` (how the fresh session starts), `subagents`, and the handoff it will give (`id`, `written`). Refused when the session here works for someone else, or when no session of yours is measured here yet.
 
-Polybius also rolls over by itself just before your context is full, and when your context is large and a turn ends with nothing running.
+With Claude Code, Polybius also rolls over by itself just before your context is full, and when your context is large and a turn ends with nothing running. Polybius's own harness compacts your context instead, and rolls over by itself only when a request does not fit even compacted.
 
 Example: `remember` the decisions, then `rollover` with `handoff` "The header is done and committed; next: the footer (see #site's Blueprint, Footer)." and `go_on` true.
