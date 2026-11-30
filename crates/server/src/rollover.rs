@@ -625,7 +625,7 @@ pub async fn rolled(state: &AppState, seat: Seat) -> Option<Rolling> {
 /// none lives there: a live one (waiting on its background tasks) takes the next input as it is. Answers whether it
 /// does.
 pub async fn fresh(state: &AppState, seat: Seat) -> bool {
-    if crate::resident::is_live(seat) || crate::jobs::session(&state.db, seat.place, seat.agent).await.is_none() {
+    if crate::resident::is_live(seat.agent) || crate::jobs::session(&state.db, seat.place, seat.agent).await.is_none() {
         return false;
     }
     trackers().remove(&seat);
@@ -782,13 +782,13 @@ pub async fn tool(state: &AppState, caller: &Caller, arguments: &Value) -> Resul
         _ => return Err("`handoff` is a text.".into()),
     };
     let seat = Seat::new(place, caller.agent.id);
-    if crate::resident::is_live(seat) && crate::resident::asker(seat) != Some(caller.asker.id) {
+    if crate::resident::is_live(seat.agent) && crate::resident::focus(seat.agent).map(|f| f.asker) != Some(caller.asker.id) {
         return Err("The session here works for someone else: it is not yours to roll over.".into());
     }
     if let Some(text) = &handoff {
         crate::memory::tools::keep_handoff(state, caller, text).await?;
     }
-    let live = crate::resident::is_live(seat);
+    let live = crate::resident::is_live(seat.agent);
     if !ask(seat, go_on) {
         return Err("No session of yours is measured here yet: nothing to roll over.".into());
     }

@@ -23,6 +23,8 @@ use std::{
     sync::{LazyLock, Mutex, PoisonError},
 };
 
+use polybius_protocol::Id;
+
 use crate::jobs::Seat;
 
 /// What the agent is told, before the next input after a turn that ended with text outside a tool call.
@@ -62,7 +64,7 @@ impl Due {
 /// purpose is not told of again at every turn's end.
 static TOLD_DRAFTS: LazyLock<Mutex<HashMap<Seat, String>>> = LazyLock::new(Default::default);
 
-/// Whether a turn of the session in `at` that ended with `draft` (the agent's draft in that place as it stands, its
+/// Whether a turn of the agent `agent`'s session that ended with `draft` (the agent's draft in that place as it stands, its
 /// words and its files' ids; none, or empty: none) is to be told of it: once for each draft as it stands.
 pub fn draft_to_tell(at: Seat, draft: Option<String>) -> bool {
     let mut told = TOLD_DRAFTS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -77,15 +79,15 @@ pub fn draft_to_tell(at: Seat, draft: Option<String>) -> bool {
     true
 }
 
-/// The session in `at` could not be woken for the draft it left: its next input says so.
-pub fn draft_left(at: Seat) {
-    due().entry(at).or_default().draft_left = true;
+/// The agent `agent`'s session could not be woken for the draft it left: its next input says so.
+pub fn draft_left(agent: Id) {
+    due().entry(agent).or_default().draft_left = true;
 }
 
-/// The seats whose session has something to be told, not told yet.
-static DUE: LazyLock<Mutex<HashMap<Seat, Due>>> = LazyLock::new(Default::default);
+/// The agents whose session has something to be told, not told yet.
+static DUE: LazyLock<Mutex<HashMap<Id, Due>>> = LazyLock::new(Default::default);
 
-fn due() -> std::sync::MutexGuard<'static, HashMap<Seat, Due>> {
+fn due() -> std::sync::MutexGuard<'static, HashMap<Id, Due>> {
     DUE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -94,31 +96,31 @@ pub fn is_free_text(text: &str) -> bool {
     !crate::agents::quiet(text)
 }
 
-/// A turn of the session in `at` ended with `text` as its final text (an agent that speaks through its tools, the turn
+/// A turn of the agent `agent`'s session ended with `text` as its final text (an agent that speaks through its tools, the turn
 /// neither failed nor stopped): if it is text outside a tool call, the next input there carries the note. Nothing is
 /// sent now.
-pub fn turn_ended(at: Seat, text: &str) {
+pub fn turn_ended(agent: Id, text: &str) {
     if is_free_text(text) {
-        due().entry(at).or_default().free_text = true;
+        due().entry(agent).or_default().free_text = true;
     }
 }
 
-/// A turn of the session in `at` ended with changes left uncommitted in its copy of `channel` (its name), which
+/// A turn of the agent `agent`'s session ended with changes left uncommitted in its copy of `channel` (its name), which
 /// Polybius committed as they were: the next input there says so. Nothing is sent now.
-pub fn swept(at: Seat, channel: &str) {
-    due().entry(at).or_default().swept.insert(channel.to_owned());
+pub fn swept(agent: Id, channel: &str) {
+    due().entry(agent).or_default().swept.insert(channel.to_owned());
 }
 
-/// What the next input to the session in `at` is to say first; forgotten then (see `keep` if that input could not be
+/// What the next input to the agent `agent`'s session is to say first; forgotten then (see `keep` if that input could not be
 /// sent).
-pub fn take(at: Seat) -> Due {
-    due().remove(&at).unwrap_or_default()
+pub fn take(agent: Id) -> Due {
+    due().remove(&agent).unwrap_or_default()
 }
 
-/// The input that was to say `said` for `at` could not be sent: the next one says it.
-pub fn keep(at: Seat, said: Due) {
+/// The input that was to say `said` for `agent` could not be sent: the next one says it.
+pub fn keep(agent: Id, said: Due) {
     if said.any() {
-        due().entry(at).or_default().merge(said);
+        due().entry(agent).or_default().merge(said);
     }
 }
 
@@ -152,7 +154,7 @@ mod tests {
 
     #[test]
     fn free_text_is_noted_once_for_the_next_input() {
-        let at = Seat::new((93_001, Some(5)), 7);
+        let at: Id = 93_001_057;
         // Nothing, or only quiet: no text outside a tool call, nothing to note.
         for said in ["", "  ", "quiet", "Quiet.", "**quiet**"] {
             turn_ended(at, said);
@@ -170,15 +172,15 @@ mod tests {
         let due = take(at);
         keep(at, due);
         assert!(take(at).any() && !take(at).any());
-        // Each seat's session apart: another place's, another agent's in the same place.
+        // Each agent's session apart.
         turn_ended(at, "Here.");
-        assert!(!take(Seat::new((93_001, None), 7)).any() && !take(Seat::new((93_001, Some(5)), 8)).any() && take(at).any());
+        assert!(!take(93_001_058).any() && take(at).any());
         assert!(NOTE.starts_with("Your last turn ended with text written outside a tool call; nobody saw it."));
     }
 
     #[test]
     fn changes_committed_for_it_are_said_once_with_their_channels() {
-        let at = Seat::new((93_002, Some(5)), 7);
+        let at: Id = 93_002_057;
         swept(at, "engine");
         swept(at, "docs");
         swept(at, "engine");
@@ -216,9 +218,9 @@ mod tests {
         // Each seat apart.
         assert!(draft_to_tell(Seat::new((93_003, None), 8), Some("Backups: fixed, tested".into())));
         // Not woken for it: its next input says so, once.
-        draft_left(at);
-        let said = with_note(&take(at), "Ada wrote to you.");
+        draft_left(at.agent);
+        let said = with_note(&take(at.agent), "Ada wrote to you.");
         assert!(said.starts_with(&format!("A note from Polybius: {DRAFT_LEFT}")), "{said}");
-        assert!(!take(at).any());
+        assert!(!take(at.agent).any());
     }
 }

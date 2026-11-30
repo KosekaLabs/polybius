@@ -571,7 +571,7 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
     let now = now();
     let setting = crate::session_limit::limit(state, agent).await;
     let as_ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
-    let (kind, started, limit, rounding_up) = match seat.and_then(crate::resident::life) {
+    let (kind, started, limit, rounding_up) = match seat.and_then(|seat| crate::resident::life(seat.agent)) {
         Some((age, limit, warned)) => ("a session that stays between messages", Some(now - as_ms(age)), limit, warned),
         None => {
             let job = place.and_then(|p| {
@@ -596,11 +596,10 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         span(as_ms(crate::resident::LIMITS.overtime))
     ));
     answer["subagents"] = json!({
-        "here": seat.map_or(0, crate::subagents::at_work_in),
         "in_all": crate::subagents::at_work_of(agent),
         "at_most": crate::subagents::limit(state, agent).await,
     });
-    answer["background_tasks"] = json!(seat.is_some_and(crate::resident::in_background));
+    answer["background_tasks"] = json!(seat.is_some_and(|seat| crate::resident::in_background(seat.agent)));
     // How full its context is, against which window, and where it is noticed and rolled over (see `rollover`).
     if let Some(context) = seat.and_then(crate::rollover::status) {
         answer["context"] = context;
@@ -1095,7 +1094,7 @@ mod tests {
         let got = call(&state, &working, &calls, "session", &json!({})).await.unwrap();
         assert!(got["started"].is_string() && got["ends_at"].is_string(), "{got}");
         assert!(["3 hours", "2 hours 59 minutes"].contains(&got["left"].as_str().unwrap()), "{got}");
-        assert_eq!((got["rounding_up"].as_bool(), got["subagents"]["here"].as_i64()), (Some(false), Some(0)));
+        assert_eq!((got["rounding_up"].as_bool(), got["subagents"]["in_all"].as_i64()), (Some(false), Some(0)));
         drop(job);
         // Its branches not merged: none here.
         let got = call(&state, &bo, &calls, "unmerged", &json!({})).await.unwrap();

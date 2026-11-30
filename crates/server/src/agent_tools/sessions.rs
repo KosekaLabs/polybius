@@ -48,10 +48,10 @@ pub(super) async fn sessions(state: &AppState, caller: &Caller) -> Result<Value,
         // (Its own session there: another agent's in the same place is not its.)
         let seat = crate::jobs::Seat::new(place, agent);
         let job = jobs.iter().find(|j| j.user_id == agent && (j.channel_id, j.thread_root) == place && !j.waiting);
-        let live = crate::resident::is_live(seat);
-        let state_now = if crate::resident::at_work(seat) || (!live && job.is_some()) {
+        let live = crate::resident::is_live(seat.agent);
+        let state_now = if crate::resident::at_work(seat.agent) || (!live && job.is_some()) {
             "at work"
-        } else if crate::resident::in_background(seat) {
+        } else if crate::resident::in_background(seat.agent) {
             "its background tasks run"
         } else {
             "idle"
@@ -69,7 +69,7 @@ pub(super) async fn sessions(state: &AppState, caller: &Caller) -> Result<Value,
         }
         // (Held by its keeper, it lives on through Polybius's restarts, its subagents and background tasks too.)
         // (One its keeper did not take runs as the server's child, and ends with it: why, as the last keeper said.)
-        if crate::resident::is_kept(seat) {
+        if crate::resident::is_kept(seat.agent) {
             shown["lives_through_restarts"] = json!(true);
         } else if live && crate::keeper::enabled() {
             shown["lives_through_restarts"] = json!(false);
@@ -77,18 +77,18 @@ pub(super) async fn sessions(state: &AppState, caller: &Caller) -> Result<Value,
                 shown["no_keeper"] = json!(problem);
             }
         }
-        let asker = crate::resident::asker(seat).or(job.map(|j| j.asker_id));
+        let asker = crate::resident::focus(seat.agent).map(|f| f.asker).or(job.map(|j| j.asker_id));
         if let Some(asker) = asker.and_then(username) {
             shown["for"] = json!(asker);
         }
-        let started = crate::resident::life(seat).map(|(age, ..)| now - as_ms(age)).or(job.map(|j| j.started_at));
+        let started = crate::resident::life(seat.agent).map(|(age, ..)| now - as_ms(age)).or(job.map(|j| j.started_at));
         if let Some(started) = started {
             shown["started"] = json!(time(started, false));
         }
         if let Some(step) = job.map(|j| j.step.trim()).filter(|s| !s.is_empty()) {
             shown["step"] = json!(step);
         }
-        let subagents: Vec<Value> = crate::subagents::in_place(seat)
+        let subagents: Vec<Value> = crate::subagents::running_of(seat.agent)
             .into_iter()
             .map(|(description, background)| {
                 json!({ "description": description, "runs": if background { "in the background" } else { "in its turn" } })
@@ -98,7 +98,7 @@ pub(super) async fn sessions(state: &AppState, caller: &Caller) -> Result<Value,
             shown["subagents"] = json!(subagents);
         }
         // Its commands running in the background (its subagents are listed above), since when.
-        let commands: Vec<Value> = crate::subagents::tasks_in(seat)
+        let commands: Vec<Value> = crate::subagents::tasks_of(seat.agent)
             .into_iter()
             .filter(|(task, _)| task.kind != "local_agent")
             .map(|(task, since)| {

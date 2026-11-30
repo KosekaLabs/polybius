@@ -623,7 +623,7 @@ pub async fn end_left(sockets: &Path) -> usize {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(seat) = name.strip_prefix("session-").and_then(seat_named) else { continue };
         // (A session the server took back is its own again.)
-        if !socket.exists() || crate::resident::is_live(seat) {
+        if !socket.exists() || crate::resident::is_live(seat.agent) {
             continue;
         }
         if end_at(&socket).await {

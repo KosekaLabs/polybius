@@ -603,7 +603,7 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     };
     // (The hook before each subagent asks here too: see `subagents`.)
     if let Some(request) = request.as_ref().filter(|r| r["gate"] == "subagent") {
-        let answer = crate::subagents::decide(state, caller.agent.id, caller.place, request).await;
+        let answer = crate::subagents::decide(state, caller.agent.id, request).await;
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
@@ -650,7 +650,7 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
                             description: task["description"].as_str().unwrap_or_default().chars().take(200).collect(),
                         })
                         .collect();
-                    crate::resident::relayed(seat, tasks);
+                    crate::resident::relayed(seat.agent, tasks);
                     true
                 }
             }
@@ -1076,7 +1076,7 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
                     once they have ended."
             .into());
     }
-    if caller.seat().is_some_and(crate::resident::in_background) {
+    if caller.seat().is_some_and(|seat| crate::resident::in_background(seat.agent)) {
         return Err(format!(
             "Not now: your subagents or background commands are still running here, and the restart would wait for them. \
              Wait until they finish, or say so to {}.",
@@ -2095,7 +2095,7 @@ fn workspace_listing() -> Value {
             "name": "session",
             "description": "Where your session stands: whether it stays between messages or is a piece of work run \
                 once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
-                twenty minutes before to round things up), your subagents running (here, in all, and the most you may \
+                twenty minutes before to round things up), your subagents running (in all, and the most you may \
                 run), your background tasks, how full your context is (its tokens, its window, where you are noticed \
                 and where Polybius rolls over by itself, and whether a rollover is due), when you next wake up on your \
                 own (your scheduled wake-ups), and an update or restart under way.",
@@ -3014,17 +3014,21 @@ pub(crate) mod tests {
         assert_eq!(may, [true, false, false, true]);
         // Not while its own background tasks run (the restart would wait for them): it is told to wait, or to say so.
         let place = crate::jobs::Seat::new((9301, None), ada.agent.id);
+        let _turn = crate::resident::tests::agent_turn(ada.agent.id).await;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        crate::resident::spawn_with(place, users[0].id, fake_claude("update"), sender, QUICK).unwrap();
-        crate::resident::send(place, "hold it").await.unwrap();
+        let focus = crate::jobs::Context::new(place.place, users[0].id, None);
+        crate::resident::spawn_with(place.agent, focus, fake_claude("update"), sender, QUICK).unwrap();
+        crate::resident::send(place.agent, "hold it").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Background { running: true }) {}
         let busy = Caller { place: Some(place.place), ..ada.clone() };
         let refused = update(&busy).await;
         assert!(refused.starts_with("Not now: your subagents") && refused.ends_with("say so to Ada."), "{refused}");
-        // Elsewhere, or once they are done, it goes on as before.
+        // (Its one session's tasks, wherever it is asked.)
         let elsewhere = Caller { place: Some((9302, None)), ..ada.clone() };
+        assert!(update(&elsewhere).await.starts_with("Not now: your subagents"));
+        // Once they are done, it goes on as before.
+        crate::resident::close(place.agent).await;
         assert!(update(&elsewhere).await.starts_with(stops_at_the_source));
-        crate::resident::close(place).await;
         let _ = std::fs::remove_dir_all(folder("update"));
         // Asked for once its turn ends, it waits for it: nothing starts now, and the turn's end starts it (here, it
         // stops at the source, which the session hears with its next input). A turn that failed drops it.
