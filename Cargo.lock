@@ -3221,7 +3221,6 @@ dependencies = [
  "mabe",
  "p256",
  "polybius-protocol",
- "rayon",
  "regex",
  "reqwest",
  "ring",
