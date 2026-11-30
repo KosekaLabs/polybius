@@ -147,7 +147,8 @@ pub fn backoff(attempt: u32, said: Option<Duration>) -> Duration {
 }
 
 /// How a turn whose conversation did not fit its model's window even compacted (see `compact`) is told, as Claude Code
-/// tells it (see `rollover::overflowed`); and how one whose conversation its model refused even mended is told, alike.
+/// tells it (the server rolls such a session over, see `rollover::overflowed`); and how one whose request its provider
+/// refused even mended is told (a failed turn, the session going on as it is).
 pub const OVERFLOW: &str = "Prompt is too long";
 pub const UNREADABLE: &str = "The conversation can no longer be read by this model";
 

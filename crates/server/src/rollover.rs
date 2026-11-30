@@ -534,8 +534,10 @@ pub fn compacted(seat: Seat) {
 }
 
 /// Whether a failed turn's words (`said`) say its prompt did not fit the model's window: Claude Code's "Prompt is too
-/// long", or the models' own words for it. Claude Code's compaction is off, so every next turn of that session would
-/// fail the same way.
+/// long" (which Polybius's own harness says too, for a conversation that did not fit even compacted), or the models'
+/// own words for it. Every next turn of that session would fail the same way. Nothing else is: a provider's other
+/// refusal (Polybius's own harness's `model::UNREADABLE`, a request refused even mended) fails the turn, and the
+/// session goes on as it is.
 pub fn overflowed(said: &str) -> bool {
     const FULL: [&str; 5] = [
         "prompt is too long",
@@ -545,8 +547,7 @@ pub fn overflowed(said: &str) -> bool {
         "context_length_exceeded",
     ];
     let said = said.to_lowercase();
-    // (And Polybius's own harness's words for a conversation its model refuses even mended: a fresh one is needed.)
-    FULL.iter().any(|full| said.contains(full)) || said.contains(&crate::harness::native::model::UNREADABLE.to_lowercase())
+    FULL.iter().any(|full| said.contains(full))
 }
 
 /// A turn of `seat`'s session failed for want of room: the session rolls over once its turn ends, as by the safety net
@@ -1010,7 +1011,8 @@ mod tests {
         ] {
             assert!(overflowed(full), "{full}");
         }
-        for other in ["it broke", "API Error: 529 Overloaded", "Claude Code took too long", ""] {
+        let unreadable = format!("{}: 400 Bad Request: unknown parameter", crate::harness::native::model::UNREADABLE);
+        for other in ["it broke", "API Error: 529 Overloaded", "Claude Code took too long", "", unreadable.as_str()] {
             assert!(!overflowed(other), "{other}");
         }
         // Forced only where a session is measured.
