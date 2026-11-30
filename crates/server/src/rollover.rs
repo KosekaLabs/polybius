@@ -673,9 +673,10 @@ pub fn status(seat: Seat) -> Option<Value> {
         let mut shown = json!({
             "window": window,
             "window_from": source.id(),
-            "compacts_at": tracker.idle.min(window),
-            "compaction": "Polybius's harness compacts your conversation itself as it fills (at the mark above, or nearer \
-                           the window for a smaller one): no rollover is due, unless a request does not fit even compacted.",
+            // (The mark its harness compacts at, as it reckons it: see `compact::Marks`.)
+            "compacts_at": crate::harness::native::compact::Marks::new(window, Some(tracker.idle)).mark,
+            "compaction": "Polybius's harness compacts your conversation itself as it fills (at the mark above): no \
+                           rollover is due, unless a request does not fit even compacted.",
         });
         shown["tokens"] = tracker.tokens.map_or_else(|| json!("not measured since the session began or was compacted"), |t| json!(t));
         return Some(shown);
@@ -935,7 +936,13 @@ mod tests {
         assert!(!near_full(place), "a turn failing is no matter of room unless its harness says so");
         assert!(!idle(place));
         assert_eq!(rolling(place), None);
-        assert_eq!(status(place).unwrap()["compacts_at"], DEFAULT_IDLE_ROLLOVER);
+        // (The mark its harness compacts at: the idle mark, or the window less the room it keeps when that is lower.)
+        const { assert!(DEFAULT_IDLE_ROLLOVER > 262_144 - 36_000) };
+        assert_eq!(status(place).unwrap()["compacts_at"], 262_144 - 36_000);
+        let large = Seat::new((77_043, None), agent);
+        begin(&state, large, "n2", Some("kimi-k3.1-pro"), true).await;
+        reported(large, 1_000_000);
+        assert_eq!(status(large).unwrap()["compacts_at"], DEFAULT_IDLE_ROLLOVER);
         // Its harness says a request did not fit even compacted: the fallback holds.
         assert!(overflowed("Prompt is too long: API Error: 413 (and it could not be compacted: the model wrote no summary)"));
         assert!(force(place));
