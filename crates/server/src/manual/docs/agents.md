@@ -18,7 +18,7 @@ Its instructions begin with its harness's own, then Polybius's manual (how its w
 
 ## Harness, model and permissions
 
-The heads set each agent up (`settings-workspace`, Agents, Setup): its harness (Claude Code with its own Claude account, the tested one; or OpenCode with a model of the providers), its model, how hard it thinks, its permission mode (plan, accept edits, auto, bypass) and who approves what it asks (`approvals`).
+The heads set each agent up (`settings-workspace`, Agents, Setup): its harness (Polybius, Polybius's own harness, with a model of an API: OpenCode Zen, Anthropic, OpenAI or any server compatible with OpenAI's, its provider and key set up for that agent alone; or Claude Code, with its own Claude subscription), its model, how hard it thinks, its permission mode (plan, accept edits, auto, bypass) and who approves what it asks (`approvals`). Through Polybius's harness, the agent has the same tools for code as Claude Code's (Read, Write, Edit, Glob, Grep, Bash, KillShell, WebFetch, TodoWrite, and ExitPlanMode in plan mode), its workspace tools, and the same instructions; its key never enters its container (its harness reaches the model through Polybius, with a token valid only for its session).
 
 ## Sessions
 
