@@ -57,6 +57,7 @@ mod joined;
 mod keeper;
 mod kept_folder;
 mod languages;
+mod launcher;
 mod layout;
 mod limits;
 mod live;
@@ -774,6 +775,9 @@ async fn stop_signal() {
 // Mabe's entry point is synchronous, so the async runtime is built here rather than with `#[tokio::main]`.
 #[mabe::main]
 fn main() -> Result<()> {
+    // The command line's launcher, root's copy for everyone on the server: it hands everything to the installed
+    // program, as the service's user (see `launcher`).
+    launcher::launch_if_launcher();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The MCP server Claude Code runs in the agent's container (its workspace tools), its hooks, and Polybius's own
     // harness: nothing else of the server runs there.
