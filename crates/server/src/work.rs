@@ -1514,9 +1514,10 @@ pub(crate) async fn data_channels(state: &AppState, me: &User) -> Result<Vec<(Ch
         .collect())
 }
 
-/// Someone (`user`) joined or left a channel: if it is an agent, its session's container is made anew before its next
-/// turn (its copies and data folders are those of the channels it is a member of: its access to a channel is its own
-/// membership of it), its conversation going on. Its tools follow at once (see `agent_tools`).
+/// Someone (`user`) joined or left a channel, or the channel was made with them in it, archived or deleted: if it is an
+/// agent, its session's container is made anew before its next turn (its copies and data folders are those of the
+/// channels it is a member of: its access to a channel is its own membership of it), its conversation going on. Its
+/// tools follow at once (see `agent_tools`). Every change to an agent's channels comes here, wherever its session began.
 pub async fn membership_changed(state: &AppState, user: Id) {
     let agent = crate::auth::user_by_id(&state.db, user).await.ok().flatten().filter(|u| u.is_agent);
     if let Some(agent) = agent
@@ -1526,21 +1527,25 @@ pub async fn membership_changed(state: &AppState, user: Id) {
     }
 }
 
-/// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
-/// answered yet is forgotten, its pieces of work under way there are stopped (what they did comes in onto a branch of
-/// its own, as with any stop, while the repository is there) and its sessions there closed. Waits until they have
-/// ended, `within` at most.
-pub async fn leave_channel(state: &AppState, channel_id: Id, who: &str, within: Duration) {
+/// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what was asked there
+/// and not answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on),
+/// and each agent's session lets go of its copy of the channel (what it holds there coming in first, while the
+/// repository stays: archived), wherever its process began; then every agent that was in it (`members`) has its
+/// channels changed (see `membership_changed`). Waits until the work there has ended, `within` at most.
+pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
     crate::pending::forget_channel(&state.db, channel_id).await;
     crate::jobs::stop_in(channel_id, who);
     let ended = async {
-        session::close_in(channel_id).await;
+        session::let_go(channel_id, !deleted).await;
         while crate::jobs::under_way_in(channel_id) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
     if tokio::time::timeout(within, ended).await.is_err() {
         tracing::warn!("The agent's work in channel {channel_id} did not end in time: it ends on its own");
+    }
+    for member in members {
+        membership_changed(state, *member).await;
     }
 }
 

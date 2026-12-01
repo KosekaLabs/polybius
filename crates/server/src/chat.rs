@@ -480,6 +480,10 @@ pub async fn make_channel(
     // It goes at the end of the channels' order.
     crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+    // An agent made a member has one more channel.
+    for member in &channel.members {
+        crate::work::membership_changed(state, *member).await;
+    }
     Ok(channel)
 }
 
