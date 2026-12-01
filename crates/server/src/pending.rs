@@ -171,6 +171,36 @@ pub async fn answered_lately(db: &Db, agent: Id) -> Vec<(Pending, i64)> {
     found
 }
 
+/// Whether the agent `agent`'s request of message `message` is open (kept, its answer not posted yet) or was answered in
+/// the last day: the window in which what follows it up (a job or a watch set for it ending) still does, as its
+/// follow-up (see `agent_jobs::tell`). Past it (or forgotten: its channel left, archived), no longer: a job set again on
+/// each follow-up never keeps it going for ever. Not when it cannot be read.
+pub async fn followed_up(db: &Db, agent: Id, message: Id) -> bool {
+    let conn = db.conn().await;
+    let rows = conn
+        .query(
+            "SELECT 1 FROM agent_pending WHERE message_id = ?1 AND agent_id = ?2
+             UNION ALL
+             SELECT 1 FROM agent_answered WHERE message_id = ?1 AND agent_id = ?2 AND answered_at >= ?3
+             LIMIT 1",
+            (message, agent, crate::db::now() - ANSWERED_FOR),
+        )
+        .await;
+    match rows {
+        Ok(mut rows) => match rows.next().await {
+            Ok(found) => found.is_some(),
+            Err(e) => {
+                tracing::error!("Could not read whether the request of message {message} is still followed up: {e}");
+                false
+            }
+        },
+        Err(e) => {
+            tracing::error!("Could not read whether the request of message {message} is still followed up: {e}");
+            false
+        }
+    }
+}
+
 /// Makes the agent `agent`'s request of message `message`, answered, as if answered `by` milliseconds earlier (a test's
 /// request answered hours ago).
 #[cfg(test)]
