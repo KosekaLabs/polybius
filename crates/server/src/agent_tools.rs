@@ -3110,7 +3110,7 @@ pub(crate) mod tests {
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
         assert_eq!(required(&with, "server_run"), json!(["command"]));
-        assert_eq!(required(&listed, "job"), json!(["command", "for"]));
+        assert_eq!(required(&listed, "job"), json!(["command", "purpose"]));
         assert_eq!(required(&listed, "watch"), json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
