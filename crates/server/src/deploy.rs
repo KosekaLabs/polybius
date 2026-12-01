@@ -1224,7 +1224,9 @@ fn exchange_paths(current: &Path, old: &Path) -> std::io::Result<()> {
 /// `keep_beside`), then `old` renamed over `current`, then `current.swap` renamed to `old`, each step written to the
 /// disk. A stop in between leaves `current.swap`, which the next start puts right (see `not_beside_itself`). If a step
 /// fails, what was done is undone the same way, and both are as they were (unless an undo fails too, which the error
-/// says). What another exchange left at `current.swap` goes first if it is either program; else nothing is done.
+/// says; or the step was made though it said it failed, the program that was in place then left at `current.swap` for
+/// the next start to put beside). What another exchange left at `current.swap` goes first if it is either program; else
+/// nothing is done.
 fn exchange_files(current: &Path, old: &Path) -> std::io::Result<()> {
     let swap = beside(current, ".swap");
     if std::fs::symlink_metadata(&swap).is_ok() {
@@ -1241,7 +1243,12 @@ fn exchange_files(current: &Path, old: &Path) -> std::io::Result<()> {
     keep_beside(current, &swap)?;
     sync_folder(current);
     if let Err(e) = renamed(old, current) {
-        let _ = remove(&swap);
+        // (Only while it is still the program in place: a rename that said it failed may have been made all the same,
+        // on a disk over the network say, and then it is the only one left of the program that was in place, which the
+        // next start puts beside it.)
+        if same_program(current, &swap) {
+            let _ = remove(&swap);
+        }
         sync_folder(current);
         return Err(e);
     }
@@ -1306,11 +1313,17 @@ fn exchange_by_renames(current: &Path, old: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A rename (one a test can make fail: see `rollback::tests::fail`).
+/// A rename (one a test can make fail, or say it failed once made: see `rollback::tests::fail`,
+/// `rollback::tests::made_but_fails`).
 fn renamed(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if crate::rollback::tests::fails(to) {
         return Err(std::io::Error::other("a failure made for a test"));
+    }
+    #[cfg(test)]
+    if crate::rollback::tests::made_but_failing(to) {
+        std::fs::rename(from, to)?;
+        return Err(std::io::Error::other("a failure made for a test, once the rename was made"));
     }
     std::fs::rename(from, to)
 }
@@ -2084,9 +2097,10 @@ pub fn recover(layout: &Layout) -> Result<(), String> {
 /// A rollback stopped in the middle, in the data folder, finished or undone as the program in place needs (see
 /// `rollback::recover`; `by` says who asks), what was done said in the update's log; else why the data could not be
 /// made whole (then nothing may open it). Before anything opens the data: the server as it starts, a command on the
-/// command line (its own program judged: see `rollback::By`).
+/// command line (its own program judged: see `rollback::By`), the programs beside it put right first, as a start
+/// does (see `recover_data_at`).
 pub fn recover_data(layout: &Layout, by: crate::rollback::By) -> Result<Option<String>, String> {
-    recover_data_with(layout, layout.program().as_deref(), by)
+    recover_data_at(layout, layout.program().as_deref(), by)
 }
 
 /// A rollback stopped in the middle left as it stands, by a person's decision (`polybius recover --as-is`: see
@@ -2097,7 +2111,16 @@ pub fn keep_as_is(layout: &Layout) -> Result<String, String> {
     Ok(said)
 }
 
-/// `recover_data`, the program in place being `exe`.
+/// `recover_data`, the program in place being `exe`: the programs beside it put right first (see `not_beside_itself`),
+/// as a rollback stopped in the middle is judged by the one in place and the one beside it.
+fn recover_data_at(layout: &Layout, exe: Option<&Path>, by: crate::rollback::By) -> Result<Option<String>, String> {
+    if let Some(exe) = exe {
+        not_beside_itself(layout, exe);
+    }
+    recover_data_with(layout, exe, by)
+}
+
+/// `recover_data_at`, the programs beside `exe` taken as they are.
 fn recover_data_with(layout: &Layout, exe: Option<&Path>, by: crate::rollback::By) -> Result<Option<String>, String> {
     match crate::rollback::recover(layout.data(), exe, by) {
         Ok(said) => {
@@ -2299,18 +2322,19 @@ fn beside_web(web: &Path) -> Vec<PathBuf> {
 /// exchange, put right before anything looks at them. A program beside it (`.old`) that is the very program in place
 /// (the very file, or a copy of it with its time: see `keep_beside`): an update's swap stopped after it kept the program
 /// in place beside it, before it put the new one in its place (see `swap_in`). It is no version before, and goes: a
-/// rollback to it would put the update's backup back under the same version. So does a copy of it that a stop cut
-/// short (`.old.part`). Then what an exchange of programs left at `.swap` (see `exchange_files`): the program in place
+/// rollback to it would put the update's backup back under the same version. So do copies a stop cut short, of it
+/// (`.old.part`) or of the program in place kept aside by an exchange (`.swap.part`: see `exchange_files`). Then what an exchange of programs left at `.swap` (see `exchange_files`): the program in place
 /// itself (it stopped before the one beside came in place) goes; else the one that was in place, which goes beside it
 /// as `.old` if none is there (it stopped before it went there).
 fn not_beside_itself(layout: &Layout, exe: &Path) {
     let log = layout.update_log();
     let old = beside(exe, ".old");
-    let part = beside(&old, ".part");
-    if std::fs::symlink_metadata(&part).is_ok() {
-        match remove(&part) {
-            Ok(()) => note(&log, "Polybius stopped as an update copied the program in place beside it: the copy, cut short, goes."),
-            Err(e) => tracing::error!("{} (a copy cut short) could not be removed: {e}", part.display()),
+    for part in [beside(&old, ".part"), beside(&beside(exe, ".swap"), ".part")] {
+        if std::fs::symlink_metadata(&part).is_ok() {
+            match remove(&part) {
+                Ok(()) => note(&log, "Polybius stopped as it copied the program in place beside it: the copy, cut short, goes."),
+                Err(e) => tracing::error!("{} (a copy cut short) could not be removed: {e}", part.display()),
+            }
         }
     }
     if same_program(exe, &old) {
@@ -2369,11 +2393,7 @@ fn recover_with(
     commit: Option<&str>,
     exec: impl FnOnce() -> std::io::Error,
 ) -> Result<(), String> {
-    // (The programs first: a rollback stopped in the middle is judged by the one in place and the one beside it.)
-    if let Some(exe) = exe {
-        not_beside_itself(layout, exe);
-    }
-    let data = recover_data_with(layout, exe, crate::rollback::By::Start);
+    let data = recover_data_at(layout, exe, crate::rollback::By::Start);
     let in_place = exe.and_then(|exe| record_follows(layout, exe));
     let previous = read_record(layout).previous;
     web_follows(layout, commit, previous.as_deref());
@@ -3805,6 +3825,22 @@ pub(crate) mod tests {
         std::fs::hard_link(&old, &swap).unwrap();
         exchange_files(&current, &old).unwrap();
         assert_eq!(all(), (new.clone(), was.clone(), None));
+        // A stop as the program in place was copied aside (a disk that links no file twice), after it was kept aside:
+        // the copy cut short goes, and what was kept aside too, before a command on the command line opens the data as
+        // before a start.
+        let part = beside(&swap, ".part");
+        std::fs::write(&part, "ne").unwrap();
+        std::fs::hard_link(&current, &swap).unwrap();
+        assert_eq!(recover_data_at(&layout, Some(&current), crate::rollback::By::Command), Ok(None));
+        assert_eq!(all(), (new.clone(), was.clone(), None));
+        assert!(!part.exists());
+        // The one beside, coming in place, said it failed but was made (a disk over the network, say): what was kept
+        // aside, the only one left of the program that was in place, stays, and the next start puts it beside.
+        crate::rollback::tests::made_but_fails(&current);
+        assert!(exchange_files(&current, &old).is_err());
+        assert_eq!(all(), (was.clone(), None, new.clone()));
+        not_beside_itself(&layout, &current);
+        assert_eq!(all(), (was.clone(), new.clone(), None));
         let _ = std::fs::remove_dir_all(&root);
     }
 
