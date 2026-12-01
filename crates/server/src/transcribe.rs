@@ -196,6 +196,30 @@ pub fn written(heard: &Heard) -> String {
     blocks::written(&blocks::blocks(&heard.words), 0.0)
 }
 
+/// Fewer words than this a minute of speech is far too few: people say well over a hundred.
+const FEWEST_A_MINUTE: f64 = 40.0;
+/// Less speech than this, in seconds, is too little to tell.
+const ENOUGH_SPEECH: f64 = 20.0;
+
+/// A warning, when what was heard is far too short for how long the model's voice detector heard speech in it (fewer
+/// than `FEWEST_A_MINUTE` words a minute of it, over `ENOUGH_SPEECH` seconds at least): much of what was said was
+/// likely missed.
+#[allow(clippy::cast_precision_loss)]
+pub fn too_short(heard: &Heard) -> Option<String> {
+    if heard.speech < ENOUGH_SPEECH {
+        return None;
+    }
+    let words = heard.words.len();
+    let a_minute = words as f64 / (heard.speech / 60.0);
+    (a_minute < FEWEST_A_MINUTE).then(|| {
+        format!(
+            "Far too short for its length: {words} words for {} of speech ({a_minute:.0} a minute, where people say over \
+             a hundred). Much of what was said may be missing.",
+            clock(heard.speech)
+        )
+    })
+}
+
 /// Words heard, as blocks with their times, a line each, even one alone (an agent's `transcribe` of a file).
 pub fn lines(words: &[Word]) -> String {
     blocks::lines(&blocks::blocks(words), 0.0)
@@ -521,6 +545,20 @@ fn gcd(a: u32, b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_far_too_short_for_its_speech_is_told() {
+        let heard = |words: usize, speech: f64| Heard {
+            words: (0..words).map(|i| Word { from: i as f64, to: i as f64 + 0.5, text: "word".into() }).collect(),
+            speech,
+        };
+        // 10 words for a minute of speech: far too few.
+        let warning = too_short(&heard(10, 60.0)).unwrap();
+        assert!(warning.contains("10 words for 1:00 of speech (10 a minute"), "{warning}");
+        // As many as people say, or too little speech to tell: nothing.
+        assert_eq!(too_short(&heard(120, 60.0)), None);
+        assert_eq!(too_short(&heard(2, 15.0)), None);
+    }
 
     #[test]
     fn resampling_by_tables_weighs_each_sample_as_one_by_one() {

@@ -110,6 +110,11 @@ async fn voices(
             "kept": voice.transcript.as_deref().unwrap_or_default(),
             "heard": crate::transcribe::written(&again),
         }));
+        if let Some(warning) = crate::transcribe::too_short(&again)
+            && let Some(last) = heard.last_mut()
+        {
+            last["warning"] = json!(warning);
+        }
     }
     Ok(json!({
         "message": id,
@@ -148,6 +153,7 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> 
     }
     let end = to.unwrap_or(total).min(total).min(from + AT_ONCE);
     let mut words = Vec::new();
+    let mut speech = 0.0;
     let mut at = from;
     while at < end {
         let until = (at + PART).min(end);
@@ -155,6 +161,8 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> 
         // (A part before the last ends after its last whole sentence: what follows is heard again with the next.)
         let (kept, next) =
             if until < end { crate::transcribe::cut_at_sentence(&heard.words, until) } else { (heard.words.len(), until) };
+        // (The speech of the stretch kept: as much of the part's as it is of the part.)
+        speech += heard.speech * ((next - at) / (until - at)).clamp(0.0, 1.0);
         heard.words.truncate(kept);
         words.append(&mut heard.words);
         at = if next > at { next } else { until };
@@ -168,6 +176,9 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> 
         "note": "Polybius keeps none of this: write it wherever the work needs it. Each line is a block, its times \
             first: what was said, or `…` for a pause (no one spoke for two seconds or more).",
     });
+    if let Some(warning) = crate::transcribe::too_short(&crate::transcribe::Heard { words, speech }) {
+        answer["warning"] = json!(warning);
+    }
     if end < to.unwrap_or(total).min(total) {
         answer["next"] = json!(format!("There is more: ask again with `from` \"{}\".", length(Some(end))));
     }
