@@ -367,9 +367,20 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
-/// The `PATH` builds run with: the toolchain's usual places first (a service's `PATH` lacks them), then the server's.
-fn build_path() -> OsString {
+/// The `PATH` builds run with, and the variables the tools need: the tools' trunk, Rust and Node first (see `tools`),
+/// then the toolchain's usual places in the server's home (a user-level install's, while there are no tools), then the
+/// server's own `PATH`.
+fn build_path(layout: &Layout) -> (OsString, Vec<(String, String)>) {
     let mut dirs = Vec::new();
+    let mut env = Vec::new();
+    for name in ["trunk", "rust", "node"] {
+        let Some(tool) = crate::tools::tool(name) else { continue };
+        if let Some((version, at)) = crate::tools::current(layout, name) {
+            let (path, vars) = crate::tools::on_server(tool, &version, &at);
+            dirs.extend(path);
+            env.extend(vars);
+        }
+    }
     if let Some(home) = home() {
         dirs.push(home.join(".cargo/bin"));
         dirs.push(home.join(".local/node/bin"));
@@ -377,7 +388,7 @@ fn build_path() -> OsString {
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
-    std::env::join_paths(dirs).unwrap_or_default()
+    (std::env::join_paths(dirs).unwrap_or_default(), env)
 }
 
 /// Where the builds in `build` put what they make: `CARGO_TARGET_DIR` if it is set, else the build's `target`.
@@ -473,6 +484,8 @@ struct Ready {
     target: Target,
     build: PathBuf,
     path: OsString,
+    /// The tools' variables (where Rust's toolchain is, and which).
+    env: Vec<(String, String)>,
 }
 
 /// Checks what an update needs: the server's own binary, a build folder of Polybius's own outside the workspace,
@@ -484,15 +497,16 @@ async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
         return Err(missing("The server cannot tell where its own binary is.".into()));
     }
     let build = usable_build_folder(&state.layout).map_err(missing)?;
-    let path = build_path();
+    let (path, env) = build_path(&state.layout);
     for program in ["cargo", "trunk"] {
         if !std::env::split_paths(&path).any(|dir| dir.join(program).is_file()) {
             return Err(missing(format!(
-                "{program} is not installed on the server (looked in ~/.cargo/bin, ~/.local/node/bin and the PATH)."
+                "{program} is not installed on the server (looked in the tools, ~/.cargo/bin, ~/.local/node/bin and the \
+                 PATH): polybius tools install rust trunk node."
             )));
         }
     }
-    Ok(Ready { target, build, path })
+    Ok(Ready { target, build, path, env })
 }
 
 /// Why an update cannot start here, if it cannot (what `ready` would say, without a target).
@@ -768,6 +782,7 @@ async fn build_with(ready: &Ready, dir: &Path, args: &[&str], env: &[(&str, &str
     let shown: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).chain(args.iter().map(|a| (*a).to_owned())).collect();
     note(log, &format!("\n$ {}", shown.join(" ")));
     let mut command = build_command(&ready.path, dir, args);
+    command.envs(ready.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     command.envs(env.iter().copied());
     command
         // (What `polybius version` says it was built from, and the Updates section.)
@@ -876,8 +891,9 @@ async fn try_in_browser(layout: &Layout, build: &Path, binary: &Path, site: &Pat
     if !test.is_file() {
         return Ok("The interface was not tried in a browser: this version has no browser test.".into());
     }
-    let Some(node) = crate::work::node_folder(home().as_deref()) else {
-        return Ok("The interface was not tried in a browser: the server has no Node (POLYBIUS_NODE).".into());
+    let node = crate::tools::current(layout, "node").map(|(_, at)| at).or_else(|| crate::work::node_folder(home().as_deref()));
+    let Some(node) = node else {
+        return Ok("The interface was not tried in a browser: the server has no Node (polybius tools install node).".into());
     };
     let chrome = match crate::browser::program(layout).await {
         Ok(chrome) => chrome,
