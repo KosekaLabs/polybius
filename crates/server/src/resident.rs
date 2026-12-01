@@ -528,6 +528,12 @@ pub fn renew_when_idle(agent: Id) -> bool {
     true
 }
 
+/// Whether the agent's session closes once idle to be made anew (see `renew_when_idle`): a test's.
+#[cfg(test)]
+pub fn renewing(agent: Id) -> bool {
+    find(agent).is_some_and(|session| session.renewing.load(Ordering::SeqCst))
+}
+
 /// Lets the agent's kept session go, for a restart: it does not close, its keeper holding it on, and its happenings end
 /// with `Happening::Closed { why: Some(Why::Released) }`. Waits until it has let it go. Answers whether one was kept
 /// there.

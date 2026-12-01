@@ -2908,14 +2908,19 @@ mod tests {
             told
         });
         // #general is archived, where its process began: the session lets go of its copy (what it held coming in
-        // first), and lives on, made anew only once it is idle.
+        // first), and lives on. Its channels change only once the caller says so (the channel's rows changed), never
+        // before.
         let within = Duration::from_secs(5);
-        crate::work::leave_channel(&state, general.id, &[ada.id, agent.id], false, "Ada", within).await;
+        crate::work::leave_channel(&state, general.id, false, "Ada", within).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(resident::is_live(agent.id), "archiving where it began never ends the agent's session");
+        assert!(!resident::renewing(agent.id), "not made anew before the channel's rows say it is archived");
         // #team is deleted, elsewhere: let go of too, nothing of it brought in.
-        crate::work::leave_channel(&state, 3, &[agent.id], true, "Ada", within).await;
-        assert!(resident::is_live(agent.id));
+        crate::work::leave_channel(&state, 3, true, "Ada", within).await;
+        assert!(resident::is_live(agent.id) && !resident::renewing(agent.id));
+        // Its rows changed, the caller changes its channels: made anew only once it is idle.
+        crate::work::membership_changed(&state, agent.id).await;
+        assert!(resident::is_live(agent.id) && resident::renewing(agent.id));
         // A session whose task has finished says nothing: no one waits for it.
         finished.send_replace(true);
         handles().remove(&agent.id);

@@ -1532,9 +1532,10 @@ pub async fn membership_changed(state: &AppState, user: Id) {
 /// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what was asked there
 /// and not answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on),
 /// and each agent's session lets go of its copy of the channel (what it holds there coming in first, while the
-/// repository stays: archived), wherever its process began; then every agent that was in it (`members`) has its
-/// channels changed (see `membership_changed`). Waits until the work there has ended, `within` at most.
-pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
+/// repository stays: archived), wherever its process began. Waits until the work there has ended, `within` at most.
+/// The agents' channels are changed by the caller (see `membership_changed`), once the channel's rows say it is
+/// archived or gone: a container made anew earlier would still show it, and nothing would make it anew again.
+pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who: &str, within: Duration) {
     crate::pending::forget_channel(&state.db, channel_id).await;
     crate::jobs::stop_in(channel_id, who);
     let ended = async {
@@ -1545,9 +1546,6 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], del
     };
     if tokio::time::timeout(within, ended).await.is_err() {
         tracing::warn!("The agent's work in channel {channel_id} did not end in time: it ends on its own");
-    }
-    for member in members {
-        membership_changed(state, *member).await;
     }
 }
 
