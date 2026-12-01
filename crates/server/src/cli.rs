@@ -211,7 +211,17 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     match words.first().map(String::as_str) {
         None | Some("serve") => crate::serve(layout).await,
         Some("restore") => restore(&layout, &words[1..]).await,
-        Some("rehearse-migration") => crate::migration_rehearsal::run(layout.data(), &words[1..]).await,
+        Some("rehearse-migration") => {
+            // (A copy of data a rollback left half put back says nothing of the data: the next start makes it whole.)
+            if crate::rollback::journaled(layout.data()) {
+                bail!(
+                    "A rollback stopped in the middle in {}: the next start finishes or undoes it. Rehearse the migration \
+                     once it has.",
+                    layout.data().display()
+                );
+            }
+            crate::migration_rehearsal::run(layout.data(), &words[1..]).await
+        }
         Some("link") => link(&words[1..]),
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
@@ -360,6 +370,12 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
         bail!("There is no workspace in {} (start the server once to make it, or give --data).", layout.root().display());
     }
     let _lock = crate::lock_workspace(layout)?;
+    // (As the server does as it starts: a rollback stopped in the middle is finished or undone first, or nothing opens.)
+    match crate::deploy::recover_data(layout) {
+        Ok(Some(said)) => eprintln!("{said}"),
+        Ok(None) => {}
+        Err(problem) => bail!("{problem}"),
+    }
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
     crate::workspaces::open_others(&state.install(), &state.layout).await;
@@ -1239,6 +1255,13 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let Ok(_lock) = crate::lock_workspace(layout) else {
         bail!("Stop the server first (`systemctl --user stop polybius`, say), then restore.")
     };
+    // (A rollback stopped in the middle is finished or undone first, as the next start would: else that start would
+    // take what is restored for what the rollback put in place.)
+    match crate::deploy::recover_data(layout) {
+        Ok(Some(said)) => println!("{said}"),
+        Ok(None) => {}
+        Err(problem) => bail!("{problem} Nothing was restored."),
+    }
     let backup = if given.contains('/') {
         PathBuf::from(given)
     } else {
