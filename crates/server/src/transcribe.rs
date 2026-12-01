@@ -790,4 +790,63 @@ mod tests {
         };
         assert_eq!(words(&text), words(&expected), "{text}");
     }
+
+    /// A long recording transcribed for real as the agents' `transcribe` hears a file, in parts of five minutes each
+    /// ending at a whole sentence, when one is at hand (`POLYBIUS_REDUX_LONG`: a folder with the recording, `long.*`,
+    /// and `expected.txt`: a stretch, `FROM TO` in seconds, on its first line, then what its blocks must hold, a line
+    /// each), with the model's files (`POLYBIUS_REDUX_TEST`).
+    #[test]
+    #[ignore = "needs the model's files and a long recording"]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_long_recording_holds_what_was_said() {
+        let model = PathBuf::from(std::env::var("POLYBIUS_REDUX_TEST").expect("POLYBIUS_REDUX_TEST"));
+        let dir = PathBuf::from(std::env::var("POLYBIUS_REDUX_LONG").expect("POLYBIUS_REDUX_LONG"));
+        let recording = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_stem().is_some_and(|s| s == "long"))
+            .expect("long.*");
+        let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
+        let mut lines = expected.lines();
+        let stretch: Vec<f64> = lines.next().unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
+        let engine = Engine::load(&model).unwrap();
+        let total = measure(&recording).unwrap() as f64 / 1000.0;
+        let (part, started) = (5.0 * 60.0, std::time::Instant::now());
+        let (mut at, mut words) = (0.0, Vec::new());
+        // (Up to the part that holds the stretch's end: those after it change nothing in it.)
+        while at < total && at < stretch[1] {
+            let until = (at + part).min(total);
+            let mut audio = decode(&recording, at, Some(until)).unwrap();
+            level::level(&mut audio);
+            let mut heard = engine.transcribe(&audio).unwrap();
+            for word in &mut heard.words {
+                word.from += at;
+                word.to += at;
+            }
+            let (kept, next) = if until < total { cut_at_sentence(&heard.words, until) } else { (heard.words.len(), until) };
+            heard.words.truncate(kept);
+            words.append(&mut heard.words);
+            at = if next > at { next } else { until };
+        }
+        eprintln!("{at:.0} s heard in {:.0} s", started.elapsed().as_secs_f64());
+        // The blocks that overlap the stretch, as the transcript writes them.
+        let said = lines_of(&words, stretch[0], stretch[1]);
+        eprintln!("{said}");
+        for wanted in lines.map(str::trim).filter(|l| !l.is_empty()) {
+            assert!(said.contains(wanted), "{wanted:?} is not in {said:?}");
+        }
+    }
+
+    /// The transcript's lines (`lines`) whose blocks overlap `from` to `to`, for a person to read.
+    fn lines_of(words: &[Word], from: f64, to: f64) -> String {
+        lines(words)
+            .lines()
+            .filter(|line| {
+                let times = line.trim_start_matches('[').split(']').next().unwrap_or_default();
+                let seconds = |t: &str| t.split(':').fold(0.0, |all, n| all * 60.0 + n.parse::<f64>().unwrap_or(0.0));
+                times.split_once('–').is_some_and(|(a, b)| seconds(b) > from && seconds(a) < to)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
