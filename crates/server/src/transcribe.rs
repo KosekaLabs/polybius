@@ -5,7 +5,8 @@
 //!
 //! - **One switch** (the Server view's Settings → Transcription, the admins; or `polybius transcription on|off`). On, the
 //!   rest is automatic: the model's files (`config.json`, `ternary.json`, `tokenizer.json`, `model.safetensors`) are
-//!   downloaded once from its page on Hugging Face into the installation's `models/parakeet-redux/`, and a process of
+//!   downloaded once from its page on Hugging Face into the installation's `models/parakeet-redux/` (each checked
+//!   against its size and SHA-256, pinned with the revision, as it comes and as it is loaded), and a process of
 //!   its own loads it and keeps it (`worker`). Off, that process ends, and voice messages arrive without a transcript;
 //!   their senders can write one.
 //! - **A recording** is decoded (WebM or Ogg with Opus: a computer's or an Android phone's; MP4 with AAC: an iPhone's;
@@ -44,10 +45,16 @@ const NAME: &str = "parakeet-redux";
 pub const MODEL: &str = "Parakeet Redux";
 /// Where its files are downloaded from (the revision checked against Polybius's own code, never a newer one unread).
 const SOURCE: &str = "https://huggingface.co/moondream/parakeet-redux/resolve/2bf128600aac4b16946f7ed8372e56117fe5e23b/";
-/// Its files, as its page names them.
-const FILES: [&str; 4] = ["config.json", "ternary.json", "tokenizer.json", "model.safetensors"];
-/// About how large its files are, in bytes (to say while they download).
-const SIZE: u64 = 179_005_408;
+/// Its files, as its page names them, each with its size in bytes and its SHA-256, as that revision has them: a file
+/// that is not exactly that (cut short, or another) is never taken, and is fetched again.
+const FILES: [(&str, u64, &str); 4] = [
+    ("config.json", 12_988, "503c653b2e3bb788adbcb04f5abdee532d958686564081baeed133ff10143f6e"),
+    ("ternary.json", 57_970, "1221c6d3ce901ffe09c089da758a8db8b76189f80cff41c5afc244fc61e2051d"),
+    ("tokenizer.json", 1_159_960, "bd321b096832a3f270bd3b2a88823957920f1a5c5ada71114a26ea729d0cbe91"),
+    ("model.safetensors", 177_774_490, "78ec25733ee0d0c1586d1346fc86db9d0c2e436e3a8ab1d32a82d1bb8f848d21"),
+];
+/// How large its files are together, in bytes (to say while they download).
+const SIZE: u64 = FILES[0].1 + FILES[1].1 + FILES[2].1 + FILES[3].1;
 /// The installation's setting that keeps the switch (`on` or `off`).
 const SETTING: &str = "transcription";
 /// The engine: the model loaded.
@@ -108,20 +115,77 @@ fn folder(models: &Path) -> PathBuf {
     models.join(NAME)
 }
 
-/// Whether the model's files are all on the disk.
+/// Whether the model's files are all on the disk, each of its size (whether each is the right one, `intact` says).
 fn downloaded(models: &Path) -> bool {
-    FILES.iter().all(|f| folder(models).join(f).is_file())
+    FILES.iter().all(|(name, size, _)| std::fs::metadata(folder(models).join(name)).is_ok_and(|m| m.is_file() && m.len() == *size))
 }
 
-/// Downloads the model's files if they are not on the disk yet (each to a `.part` first, then renamed). Answers its
-/// folder.
+/// The files found intact (their path, size and time of change), so a file is read through again only once it changed.
+static INTACT: LazyLock<Mutex<Vec<(PathBuf, u64, std::time::SystemTime)>>> = LazyLock::new(Mutex::default);
+
+/// Whether the file at `path` is the model's `name` file as the revision has it: its size and its SHA-256 (read through
+/// once, then remembered while it stays as it was).
+fn intact_file(path: &Path, size: u64, sha256: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(changed) = meta.modified() else { return false };
+    if !meta.is_file() || meta.len() != size {
+        return false;
+    }
+    let known = (path.to_path_buf(), size, changed);
+    if INTACT.lock().unwrap_or_else(PoisonError::into_inner).contains(&known) {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer) {
+            Ok(0) => break,
+            Ok(n) => sha2::Digest::update(&mut hasher, &buffer[..n]),
+            Err(_) => return false,
+        }
+    }
+    let found = hex(&sha2::Digest::finalize(hasher));
+    let right = found == sha256;
+    if right {
+        INTACT.lock().unwrap_or_else(PoisonError::into_inner).push(known);
+    }
+    right
+}
+
+/// Bytes in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether every file of the model is intact (see `intact_file`), as it is loaded: one that is not is removed, to be
+/// fetched again.
+async fn intact(models: &Path) -> bool {
+    let dir = folder(models);
+    tokio::task::spawn_blocking(move || {
+        let mut all = true;
+        for (name, size, sha256) in FILES {
+            let path = dir.join(name);
+            if !intact_file(&path, size, sha256) {
+                all = false;
+                if path.exists() {
+                    tracing::warn!("The speech-to-text model's file {name} is not the one expected: it is fetched again");
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        all
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Downloads the model's files that are not on the disk yet, or not intact (each to a `.part` first, checked against
+/// its size and SHA-256, then renamed). Answers its folder.
 async fn ensure(models: &Path) -> Result<PathBuf, String> {
     let dir = folder(models);
-    if downloaded(models) {
-        return Ok(dir);
-    }
     let _one = DOWNLOADING.lock().await;
-    if downloaded(models) {
+    if intact(models).await {
         return Ok(dir);
     }
     tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("Could not make {}: {e}", dir.display()))?;
@@ -129,23 +193,35 @@ async fn ensure(models: &Path) -> Result<PathBuf, String> {
     let mut so_far = 0_u64;
     *download() = (Some((0, SIZE)), None);
     let result = async {
-        for name in FILES {
+        for (name, size, sha256) in FILES {
             let path = dir.join(name);
+            // (`intact` removed any file that is not the one expected.)
             if path.is_file() {
-                so_far += tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+                so_far += size;
                 continue;
             }
             let url = format!("{SOURCE}{name}");
             let mut response = client.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
             let part = dir.join(format!("{name}.part"));
             let mut file = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+            let mut got = 0_u64;
             while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
                 tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| e.to_string())?;
+                sha2::Digest::update(&mut hasher, &chunk);
+                got += chunk.len() as u64;
                 so_far += chunk.len() as u64;
                 download().0 = Some((so_far, SIZE.max(so_far)));
             }
             tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| e.to_string())?;
             drop(file);
+            let found = hex(&sha2::Digest::finalize(hasher));
+            if got != size || found != sha256 {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(format!(
+                    "{name} came as {got} bytes with SHA-256 {found}, where {size} bytes with SHA-256 {sha256} were expected"
+                ));
+            }
             tokio::fs::rename(&part, &path).await.map_err(|e| e.to_string())?;
         }
         Ok::<(), String>(())
@@ -638,6 +714,26 @@ mod tests {
         let models = std::env::temp_dir().join(format!("polybius-models-{}", std::process::id()));
         assert_eq!(folder(&models), models.join("parakeet-redux"));
         assert!(!downloaded(&models));
+        // A file cut short, or of the right size but another, is not the model's: never taken, and removed at load.
+        let dir = folder(&models);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, size, _) in FILES.iter().take(3) {
+            std::fs::write(dir.join(name), vec![b' '; usize::try_from(*size).unwrap()]).unwrap();
+        }
+        std::fs::write(dir.join(FILES[3].0), b"cut short").unwrap();
+        assert!(!downloaded(&models));
+        let (name, size, sha256) = FILES[0];
+        assert!(!intact_file(&dir.join(name), size, sha256));
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert!(!rt.block_on(intact(&models)));
+        assert!(FILES.iter().all(|(name, _, _)| !dir.join(name).exists()), "each file found wrong is removed");
+        // One that is what it should be is taken (the sum of a known file stands in for it here).
+        let known = dir.join("known");
+        std::fs::write(&known, b"abc").unwrap();
+        assert!(intact_file(&known, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert!(!intact_file(&known, 4, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert_eq!(SIZE, 179_005_408);
+        std::fs::remove_dir_all(&dir).unwrap();
         for name in ["whisper-base", "whisper-large-v3-turbo", "parakeet-redux", "browser"] {
             std::fs::create_dir_all(models.join(name)).unwrap();
         }
