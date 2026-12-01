@@ -163,9 +163,10 @@ pub async fn for_whom(state: &AppState, agent: Id, person: &User) -> bool {
     is_admin(state, person).await || for_anyone(state, agent).await
 }
 
-/// Whether a piece of work of `agent` for `asker` is offered the tools.
-pub async fn offered(state: &AppState, agent: &User, asker: &User) -> bool {
-    may_read(state, agent, asker).await.is_ok()
+/// Whether the agent's session is offered the tools: an admin lets the agent read the server at all, whoever asks it
+/// (each call is checked again as it comes, see `call`).
+pub async fn offered(state: &AppState, agent: &User) -> bool {
+    granted(state, agent.id).await
 }
 
 /// What the agent is told of the tools, when it is offered them.
@@ -975,12 +976,12 @@ pub(crate) mod tests {
         let (for_ada, for_bo) = (caller(&users, 0), caller(&users, 1));
         let uptime = run_args("uptime", &[]);
         // Off until an admin turns it on: refused, and recorded as refused.
-        assert!(!offered(&state, agent, ada).await);
+        assert!(!offered(&state, agent).await);
         let refused = call(&state, &for_ada, "server_run", &uptime).await.unwrap_err();
         assert!(refused.contains("no admin has let you"), "{refused}");
         // On: whoever asks (the agent is autonomous; what it may pass on is its own to check, `for_whom`, as `may` says).
         set(&state, agent.id, true, false).await;
-        assert!(offered(&state, agent, ada).await && offered(&state, agent, bo).await);
+        assert!(offered(&state, agent).await);
         assert!(for_whom(&state, agent.id, ada).await && !for_whom(&state, agent.id, bo).await);
         let ran = call(&state, &for_ada, "server_run", &uptime).await.unwrap();
         assert_eq!(ran["exit"], 0, "{ran}");
