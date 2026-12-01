@@ -19,6 +19,8 @@ Usage: polybius [--data DIR] [COMMAND]
 
 Commands:
   serve                        Runs the server (what `polybius` alone does).
+  serve --inert [PORT]         Runs it for a rehearsal on a copy of the data: on the loopback's PORT (3600) alone,
+                               answering and nothing else (no agent, backup, update, notification, publication...).
   link                         Puts the command line where every PATH finds it, sudo's too: /usr/local/bin/polybius,
                                a link to the installed binary that follows its updates (as root, once:
                                `sudo ~/.polybius/bin/polybius link`).
@@ -242,7 +244,17 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     }
     let layout = Layout::from_folder(data);
     match words.first().map(String::as_str) {
-        None | Some("serve") => crate::serve(layout).await,
+        None | Some("serve") => {
+            let inert = match &words[words.len().min(1)..] {
+                [] => None,
+                [flag] if flag == "--inert" => Some(3600),
+                [flag, port] if flag == "--inert" => {
+                    Some(port.parse::<u16>().ok().filter(|p| *p > 0).context("--inert takes a port on the loopback.")?)
+                }
+                _ => bail!("`polybius serve` takes --inert [PORT] at most."),
+            };
+            crate::serve(layout, inert).await
+        }
         Some("restore") => restore(&layout, &words[1..]).await,
         Some("rehearse-migration") => crate::migration_rehearsal::run(layout.data(), &words[1..]).await,
         Some("link") => link(&words[1..]),
@@ -1011,7 +1023,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 Err(text) => Err(format!("{said_now}\n{text}")),
             }
         }
-        ("restore", _) => Err("Stop the server first (`systemctl --user stop polybius`, say), then restore.".into()),
+        ("restore", _) => Err("Stop the server first (`sudo systemctl stop polybius`, say), then restore.".into()),
         (command, _) => Err(format!(
             "`{}` is not a command of Polybius: see `polybius help`.",
             if command.is_empty() { "?" } else { command }
@@ -1372,7 +1384,7 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
     let Ok(_lock) = crate::lock_workspace(layout) else {
-        bail!("Stop the server first (`systemctl --user stop polybius`, say), then restore.")
+        bail!("Stop the server first (`sudo systemctl stop polybius`, say), then restore.")
     };
     let backup = if given.contains('/') {
         PathBuf::from(given)

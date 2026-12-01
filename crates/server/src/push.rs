@@ -176,6 +176,10 @@ fn client() -> &'static reqwest::Client {
 /// Sends `payload` to every device of the people in `user_ids`. A device its push service no longer knows is
 /// forgotten.
 pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) {
+    // (Inert, nothing leaves the server: see `serve`.)
+    if crate::inert() {
+        return;
+    }
     send_counted(state, user_ids, payload).await;
 }
 
