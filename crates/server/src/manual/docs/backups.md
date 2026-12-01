@@ -12,11 +12,11 @@ A copy of the whole workspace, once a day: its database (conversations, people, 
 
 ## Backing up now
 
-**Back up now** in the Backups card, or `polybius backup`. Every update also backs the workspace up before it restarts. `polybius backups` lists the backups, newest first.
+**Back up now** in the Backups card, or `polybius backup`. Every update also backs the installation's records up at its restart, for its rollback (see `updates`, Rolling back), and a rollback sets what was written since aside in a backup of its own. Those two hold the records only (the databases, the attachments, the pictures, the instructions), where backups go or, when they go nowhere, in the workspace's own `backups/` folder, and are kept out of the rotation: the update's until a later update has made its own, the one set aside until an admin removes it. `polybius backups` lists the backups, newest first.
 
 ## Restoring
 
-`polybius restore NAME|PATH` puts a backup back in place of the workspace, by its name (as `polybius backups` lists it, such as `2026-11-13-030000`) or its path. The server must be stopped. What was there is set aside in the workspace's folder first, so nothing is lost. Restoring is done only on the server, never from the web app.
+`polybius restore NAME|PATH` puts a backup back in place of the workspace, by its name (as `polybius backups` lists it, such as `2026-11-13-030000`) or its path. The server must be stopped. What was there is set aside in the workspace's folder first, so nothing is lost. A backup of the records alone puts back only those. Restoring is done only on the server, never from the web app.
 
 ## A deleted channel
 

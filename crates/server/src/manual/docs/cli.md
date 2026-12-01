@@ -141,7 +141,7 @@ Sets how many backups are kept; older ones go.
 
 ### `polybius restore NAME|PATH`
 
-Puts a backup back in place of the workspace, by its name (as `polybius backups` lists it) or its path. The server must be stopped. What was there is set aside in the workspace's folder first, so nothing is lost.
+Puts a backup back in place of the workspace, by its name (as `polybius backups` lists it) or its path. The server must be stopped. What was there is set aside in the workspace's folder first, so nothing is lost. A backup of the records alone (an update's where backups go nowhere, or what a rollback set aside) puts back only those: the repositories, the data folders, the agents' homes, the keys and the environment file stay as they are.
 
 ### `polybius archive`
 
@@ -259,7 +259,7 @@ Checks Polybius's source for an update, and says what runs, what is out (the com
 
 ### `polybius update apply`
 
-Builds the update on the server, then installs it and restarts into it (the server running). It backs up the database first and runs the self-test on the new version; a version that fails is not installed.
+Builds the update on the server, then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and at the restart, once the calls and the agents are done, backs the installation's records up for a rollback to put back.
 
 ### `polybius update source URL|default`
 
@@ -287,4 +287,4 @@ Takes that back.
 
 ### `polybius rollback`
 
-Puts the version before back, and restarts into it.
+Puts the version before back, with the data as the last update's backup holds it (the accounts and every workspace's database, the attachments, the pictures, the instructions), and restarts into it once the agents are done. It answers from when the data comes back and what goes so far (messages, tasks, channels, files, accounts made or changed since); at the restart, what was written since is set aside first, in a backup of its own, kept out of the rotation. The repositories, the data folders and the agents' homes stay as they are. See `updates`, Rolling back.

@@ -82,6 +82,7 @@ mod push;
 mod reads;
 mod repos;
 mod resident;
+mod rollback;
 mod running;
 mod screentime;
 mod search;

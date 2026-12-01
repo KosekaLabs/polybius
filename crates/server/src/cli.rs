@@ -57,7 +57,8 @@ Commands:
                                repositories are kept in.
   archive folder DIR|none      Sets where the archive is, a folder of Polybius's own (none: no archive).
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
-                               set aside in the workspace's folder first.
+                               set aside in the workspace's folder first. A backup of the records alone (an update's
+                               where backups go nowhere, or what a rollback set aside) puts back only those.
   transcription                Says whether voice messages are transcribed (Whisper large v3 turbo, on a graphics
                                card), where that stands, the server's cards and their free memory, and the busy file.
   transcription on|off         Turns transcription on (the model downloaded if need be, and loaded onto the card with
@@ -135,7 +136,9 @@ Commands:
   update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (an admin always may;
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
-  rollback                     Puts the version before back, and restarts into it.
+  rollback                     Puts the version before back, with the data as the last update's backup holds it,
+                               and restarts into it. What was written since is set aside first, in a backup of its
+                               own, and the rollback says what goes (from when, how many messages, tasks...).
   layout                       Says where the workspace's data and the program are kept.
   self-test                    Runs the agents' self-test: an agent's life through the code that runs it, with a
                                stand-in for its harness (no model). Every update runs it on the new version first.
@@ -937,10 +940,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 return Err("The server is not running: start it, then roll back.".into());
             }
             let who = first_admin(state).await?;
-            Ok(match crate::updates::roll_back(state, &who).await.map_err(said)? {
-                Some(commit) => format!("Rolling back to {}: Polybius restarts into it.", &commit[..commit.len().min(7)]),
-                None => "Rolling back to the version before: Polybius restarts into it.".into(),
-            })
+            crate::updates::roll_back(state, &who).await.map_err(said)
         }
         // `deploy` was the name of `update` before: kept for a while, saying so.
         ("deploy", rest) => {

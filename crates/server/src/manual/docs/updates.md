@@ -24,8 +24,8 @@ The admins, and the members and agents an admin lets (May update, in the setting
 
 1. It fetches the commit followed into its build folder and builds it there (the server and its interface), at the lowest priority.
 2. It tries the new binary: the agents' self-test (`polybius self-test`), the migration's rehearsal (`polybius rehearse-migration`: the new version opens copies of the installation's databases, never the databases themselves, migrates them and reads them through) and the whole interface in a real browser. A version that fails any of them is not installed.
-3. It backs the workspace up (where backups go, else a copy of the database in the workspace's folder).
-4. It waits for the agents: no new piece of work starts meanwhile (what is asked waits, and runs once the server is back); the work under way finishes and comes in as usual, for 10 minutes at most. Past those, sessions still at work are told Polybius restarts in 2 minutes, to commit what is done; past those too, they are stopped (their commits come onto the main branch, what they left uncommitted onto a branch of its own), and what they were asked runs again after the restart.
+3. It waits for the calls under way to end (2 hours at most), then for the agents: no new piece of work starts meanwhile (what is asked waits, and runs once the server is back); the work under way finishes and comes in as usual, for 10 minutes at most. Past those, sessions still at work are told Polybius restarts in 2 minutes, to commit what is done; past those too, they are stopped (their commits come onto the main branch, what they left uncommitted onto a branch of its own), and what they were asked runs again after the restart.
+4. Then, nothing being written any more, it backs the installation's records up for a rollback (every database, the attachments, the pictures, the instructions): where backups go, else in `backups/` of the workspace's folder. So nothing written while the update waited is lost by a rollback. That backup is kept out of the rotation until a later update has made its own.
 5. It puts the new binary and interface in place of the running ones (keeping those as `.old`) and restarts into it. Everyone is disconnected for a few seconds; the bar at the app's top asks each page to reload once its client is new.
 
 The Updates card says how it goes, as it goes ("Updating to v1 · abc1234…", then "Updated to v1 · abc1234", or why it failed); its log is `update.log` in the program folder's `logs/`, and `polybius update` shows its end. After the restart, the agents' sessions resume, and each agent cut short is woken to carry on.
@@ -36,7 +36,15 @@ With `polybius update auto on` (an admin, from a terminal on the server; `off` t
 
 ## Rolling back
 
-`polybius rollback` (or Roll back in the Updates card) puts the version before (the `.old` binary and interface) back the same way, and restarts into it. A version that does not start is rolled back by itself when the service manager starts it again. Who may update may roll back.
+`polybius rollback` puts the version before (the `.old` binary and interface) back, with the data as the update's backup holds it, and restarts into it. So a new version's migration may change or drop anything: a rollback never runs an older version on newer data. Who may update may roll back.
+
+What goes back is the installation's records: the accounts and every workspace's database (conversations, tasks, settings, the agents' memory), the attachments, the pictures, the workspaces' instructions and their history, and the layout's record. What people and agents make stays as it is: the channels' repositories, their data folders and the agents' homes (no migration touches them, and programs that outlive the restart write in them). Polybius's keys and its environment file stay too. The folders of the workspaces, channels and agents made since the update are set aside whole.
+
+What was written since the update is not lost, but it leaves Polybius. When the rollback is asked, it says from when the data comes back and what goes so far (new messages, messages edited, tasks added or changed, new channels, files and accounts), in its answer, the Updates card, the update's log, every workspace's log and a notice to the agents. At the restart, once the agents are done and nothing is being written, it first sets the records as they are aside, in a backup of their own (where backups go, else in `backups/` of the workspace's folder), kept out of the rotation until an admin removes it; then it puts the update's backup back. What it replaced is kept beside the data too (`.rolled-back-<moment>/` in the data folder). If anything fails, the data and the version stay as they were. `polybius restore` brings a backup set aside back by hand (the server stopped): only its records come back.
+
+An update made by a version from before this kept no backup for its rollback: rolling it back brings the program back alone, on the data as it is, and says so. A rollback of a rollback brings the newer version back on the data as it is (it migrates it again).
+
+A version just installed that does not start is rolled back by itself when the service manager starts it again, with its data as the update's backup holds it (it never served, so nothing was written since).
 
 ## Installed by a package manager
 
