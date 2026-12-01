@@ -61,6 +61,7 @@ mod launcher;
 mod layout;
 mod limits;
 mod live;
+mod local_prompt;
 mod logbook;
 mod manual;
 mod memory;
@@ -404,6 +405,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/running", get(running::view))
         .route("/agents/{id}/running/stop", post(running::stop))
         .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
+        .route("/agents/{id}/local-prompt", get(local_prompt::view).put(local_prompt::edit))
         .route("/agents/{id}/usage", get(usage::view))
         .route("/agents/{id}/limits", get(limits::view))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))

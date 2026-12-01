@@ -752,6 +752,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "tasks" => tasking::tasks(state, caller, arguments).await,
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
+        "local_prompt" => crate::local_prompt::tool(state, &caller.agent, &caller.asker, arguments).await,
         "edits" => history::edits(state, caller, arguments).await,
         "transcribe" => voice::transcribe(state, caller, arguments).await,
         "unpack" => unpack::unpack(state, caller, arguments).await,
@@ -2356,6 +2357,20 @@ fn workspace_listing() -> Value {
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
+            "name": "local_prompt",
+            "description": "Your local system prompt: your own ways, tied to no channel, for you alone, after the \
+                workspace's AGENTS.md and each channel's (empty unless written; the heads write it in your settings too). \
+                Without `text`, it answers it, with who changed it last and when; with `text`, it replaces the whole of it \
+                (empty: none), at once. Each change is written in the workspace's log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "The whole new local system prompt, in Markdown (empty: \
+                        none; 32 KB at most). Leave it out to read it." },
+                },
+            },
+        },
+        {
             "name": "job",
             "description": "Starts a long command as a job: it runs in your container as this session does (the same \
                 folders and rights), at the lowest priority, apart from this session, so it lives on when the session's \
@@ -2872,6 +2887,7 @@ pub(crate) mod tests {
                 "tasks",
                 "time",
                 "location",
+                "local_prompt",
                 "job",
                 "jobs",
                 "watch",
@@ -2898,12 +2914,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[61..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[62..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[64..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[65..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
