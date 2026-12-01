@@ -706,7 +706,7 @@ pub const DEFAULT_SUBAGENTS: u32 = 4;
 
 /// How long each of an agent's sessions may run (`GET` and `PUT /api/agents/{id}/session-limit`, the heads only): a
 /// number of hours, from 1 to `MAX_SESSION_HOURS`, or none for no limit; `DEFAULT_SESSION_HOURS` until a head sets
-/// it. Its piece of work run once (not in a session) has the same limit. Near its limit, a session at work is told to
+/// it. Near its limit, a session at work is told to
 /// round things up, and at it to finish, with a few minutes more before it is closed. A change applies at once, to the
 /// sessions running too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

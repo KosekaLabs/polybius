@@ -697,8 +697,9 @@ async fn read_in(
     Ok((prompt(&place_in_words(channel), session.is_some(), &edited, &conversation, &ask), seen, seen_at))
 }
 
-/// What a session is given of Polybius's own words (`words`: a scheduled wake-up, a message from another of its
-/// sessions), as a piece of work run once is given them (see `work`): the words, then its subagents' limit and what still runs in the background there (see `bash_gate::still_running`). (`@` written as in a notice, which its tools take as well.)
+/// What a session is given of Polybius's own words (`words`: a scheduled wake-up, say): the words, then its subagents'
+/// limit and what still runs in the background there (see `bash_gate::still_running`). (`@` written as in a notice,
+/// which its tools take as well.)
 async fn told_input(state: &AppState, me: &User, seat: Seat, words: &str) -> String {
     let running = crate::bash_gate::still_running(seat.agent).map(|r| format!("\n\n{r}")).unwrap_or_default();
     format!("{words}\n\n{}{running}", crate::subagents::told(state, me.id).await).replace('@', "\u{FF20}")
@@ -3136,8 +3137,8 @@ mod tests {
         let _turn = crate::resident::tests::agent_turn(agent.id).await;
         let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
         let fault = || crate::faults::showing_at(&state, place.place).map(|f| f.text).unwrap_or_default();
-        // At work, it ends on its own (nothing asked it to stop): it carries on in a new session (started from the
-        // agent's own work, which needs it able to work: not here). In a direct conversation that is not said.
+        // At work, it ends on its own (nothing asked it to stop): it carries on, the same conversation in a new process
+        // (started from the agent's own work, which needs it able to work: not here). In a direct conversation that is not said.
         task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
         assert!(posted().await.is_empty());
         // Again within the half hour: its harness keeps stopping, so it is not carried on again, and that it ended

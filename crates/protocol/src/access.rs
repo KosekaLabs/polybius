@@ -53,7 +53,7 @@
 //! | `parties.rs` an agent's name and picture; `agents.rs` view, edit, archiving; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `usage.rs`; `limits.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
 //! | `jobs.rs` stop, work, stop an agent; `running.rs` view, stop | `StopAgentWork` | heads |
 //! | `approvals.rs` decide (the workspace's instructions, held commits), `propose`, `hold_commits`; `work.rs` the prompt | `DecideForHeads` | heads |
-//! | `profiles.rs`; `agent_tools.rs` channels and `read`; `work.rs` copies and the asker's channels; `archive.rs` archived reading; `drafting.rs`; `work/unmerged.rs`; `agent_access.rs` mounts; `approvals.rs` decide outside one's channels; `updates.rs` the announcing channel | `ReachEveryChannel` | heads |
+//! | `profiles.rs`; `agent_tools.rs` channels and `read`; `work.rs` copies; `archive.rs` archived reading; `drafting.rs`; `work/unmerged.rs`; `agent_access.rs` mounts; `approvals.rs` decide outside one's channels; `updates.rs` the announcing channel | `ReachEveryChannel` | heads |
 //! | `chat.rs` edit, picture | `EditChannel` | its leads, heads |
 //! | `chat.rs` invite, remove someone else | `ManageChannelMembers` | its leads, heads (only a head removes a head) |
 //! | `access.rs` grant or take back the lead | `GrantLead` | its leads, heads |

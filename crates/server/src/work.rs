@@ -62,8 +62,7 @@ pub(crate) mod view;
 pub(crate) use session::{adopt_all, reviews_kept, sweep_keepers, taken_back};
 pub use session::{resident_told, resident_work};
 
-/// The admin changed how long `agent`'s sessions may run: its sessions running have the new limit at once (a piece of
-/// work run once keeps the limit it started with).
+/// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
     session::limit_changed(agent, limit);
 }
@@ -4231,13 +4230,13 @@ pub(crate) mod tests {
         assert_eq!(new.program, FsPath::new("/opt/claude/versions/1/claude"));
         assert_eq!(new.binds, [PathBuf::from("/opt/claude/versions/1")]);
         let expected = [
+            "-p",
             "--input-format",
             "stream-json",
-            "-p",
             "--output-format",
             "stream-json",
-            "--replay-user-messages",
             "--verbose",
+            "--replay-user-messages",
             "--session-id",
             "s-1",
             "--permission-mode",

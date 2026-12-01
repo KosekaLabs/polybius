@@ -21,15 +21,15 @@
 //! who asked it (the head who turned them on, for a scheduled wake-up).
 //!
 //! - The agent writes to any party (in its direct conversation with them), and in a channel only if it is in it (its
-//!   access to a channel is its own membership) and the asker too. At most 10 messages a minute in a piece of work
-//!   (posted or sent), none empty, each recorded with who asked.
+//!   access to a channel is its own membership), whoever asks; in someone's name, only where they may write
+//!   themselves. At most 10 messages a minute (posted or sent), none empty, each recorded with who asked.
 //! - Each call of its one session is for a request (`for_request`): the one it names (`for`: open, or answered in the
 //!   last day, but open for what acts on the server or outside the workspace with the asker's rights), else the one
 //!   open, else the one it works on now; a call that acts for someone is refused while several people's requests are
 //!   open and it names none.
-//! - The agent reads only where it is a party (its own direct conversations, the channels it is in), and only what the
-//!   asker can see too (a member, the other party of that direct conversation, or a head): what it reads goes back
-//!   to them. The same holds for the drafts it sees.
+//! - The agent reads only where it is a party (its own direct conversations, the channels it is in, and the archived
+//!   channels the heads let it read), with its own rights, whoever asks: what it may pass on to the person asking is
+//!   its to check (`may`).
 //! - It attaches only files in its own folders (its copies, its inbox, its home), never through a link.
 //! - It updates Polybius only if an admin let it, and only for someone who may update too (an admin, or a party an
 //!   admin let), so no one gets through it an update they could not start themselves, and not while its own background
