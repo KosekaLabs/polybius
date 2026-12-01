@@ -764,8 +764,9 @@ pub const DEFAULT_IDLE_COMPACT: u64 = 250_000;
 
 /// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
 /// only field a `PUT` takes), where that stands now, the busy file the server's command line named (a path on the
-/// server, empty for none), and the corrections applied to every transcript (set with `PUT
-/// /api/transcription/corrections`). One model only, Parakeet Redux, on the processor.
+/// server, empty for none), the corrections applied to every transcript (set with `PUT
+/// /api/transcription/corrections`), and the hints weighed as each is decoded (set with `PUT
+/// /api/transcription/hints`). One model only, Parakeet Redux, on the processor.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transcription {
     pub on: bool,
@@ -775,6 +776,8 @@ pub struct Transcription {
     pub busy_file: String,
     #[serde(default)]
     pub corrections: Vec<Correction>,
+    #[serde(default)]
+    pub hints: Vec<String>,
 }
 
 /// A correction the admins keep (`Transcription::corrections`): a word or words the model writes wrongly, and what
@@ -825,6 +828,44 @@ pub fn check_corrections(corrections: &[Correction]) -> Result<(), &'static str>
         }
         if !seen.insert(c.wrong.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()) {
             return Err("Each wrong spelling is corrected once.");
+        }
+    }
+    Ok(())
+}
+
+/// The most hints kept (`Transcription::hints`: words or phrases to expect, weighed as a transcript is decoded).
+pub const MAX_HINTS: usize = 200;
+/// The longest hint, in characters.
+pub const MAX_HINT: usize = 100;
+
+/// The hints as the settings show them: one a line.
+pub fn hints_text(hints: &[String]) -> String {
+    hints.join("\n")
+}
+
+/// The hints written one a line (empty lines left out, spaces trimmed), checked (`check_hints`).
+pub fn parse_hints(text: &str) -> Result<Vec<String>, &'static str> {
+    let hints: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    check_hints(&hints)?;
+    Ok(hints)
+}
+
+/// Whether hints may be kept: each some words on one line, `MAX_HINT` characters at most, given once (whatever its case
+/// and spaces), `MAX_HINTS` at most.
+pub fn check_hints(hints: &[String]) -> Result<(), &'static str> {
+    if hints.len() > MAX_HINTS {
+        return Err("200 hints at most.");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for hint in hints {
+        if !hint.chars().any(char::is_alphanumeric) || hint.contains(['\n', '\r']) {
+            return Err("Each hint holds a word at least.");
+        }
+        if hint.chars().count() > MAX_HINT {
+            return Err("Each hint is 100 characters at most.");
+        }
+        if !seen.insert(hint.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()) {
+            return Err("Each hint is given once.");
         }
     }
     Ok(())
