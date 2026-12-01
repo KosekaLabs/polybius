@@ -88,6 +88,28 @@ impl Jail {
         })
     }
 
+    /// The jail without what it binds at `paths` or in them (as the container shows them): what a channel the agent no
+    /// longer works in showed (see `withdraw::of_channel`), so a job started from now on never has it, nor may a watch
+    /// look there.
+    pub fn without(&self, paths: &[PathBuf]) -> Jail {
+        const BINDS: [&str; 5] = ["--bind", "--ro-bind", "--dev-bind", "--bind-try", "--ro-bind-try"];
+        let mut args = Vec::with_capacity(self.args.len());
+        let mut rest = self.args.iter();
+        while let Some(arg) = rest.next() {
+            if BINDS.contains(&arg.as_str()) {
+                let (host, container) = (rest.next(), rest.next());
+                if container.is_some_and(|c| crate::withdraw::among(Path::new(c), paths)) {
+                    continue;
+                }
+                args.extend([Some(arg), host, container].into_iter().flatten().cloned());
+            } else {
+                args.push(arg.clone());
+            }
+        }
+        let binds = self.binds.iter().filter(|(c, _)| !crate::withdraw::among(c, paths)).cloned().collect();
+        Jail { args, binds, ..self.clone() }
+    }
+
     /// A path the agent names, as its container shows it: absolute, from its working folder, or from `~`; no `..`.
     fn shown(&self, given: &str) -> Result<PathBuf, String> {
         let given = given.trim();
@@ -240,6 +262,12 @@ struct Standing {
     ends_at: i64,
     ended_at: Option<i64>,
     outcome: Option<String>,
+}
+
+/// The processes the agent `agent`'s jobs going on in this server run their containers under (their keepers'): what is
+/// bound into them may be taken away at once (see `withdraw`).
+pub fn containers_of(agent: Id) -> Vec<u32> {
+    live().iter().filter(|((of, _), _)| *of == agent).filter_map(|(_, job)| job.input.as_ref()?.pid()).collect()
 }
 
 /// A job or a watch going on in this server, by its agent and its id.
@@ -1202,6 +1230,65 @@ mod tests {
             home: PathBuf::from("/home/ada"),
             hidden: vec![PathBuf::from("/home/ada/.claude")],
         }
+    }
+
+    /// Without a channel the agent no longer works in, a jail binds none of it into the jobs it starts, nor lets a watch
+    /// look there; the rest stays as it was.
+    #[test]
+    fn a_jail_without_a_channel_binds_none_of_it() {
+        let mut jail = jail(Path::new("/srv"));
+        let words = |w: &[&str]| w.iter().map(|a| (*a).to_owned()).collect::<Vec<String>>();
+        jail.args = words(&[
+            "-n",
+            "10",
+            "/usr/bin/bwrap",
+            "--tmpfs",
+            "/workspace",
+            "--bind",
+            "/srv/copies/garden",
+            "/workspace/garden",
+            "--bind",
+            "/srv/cache",
+            "/workspace/garden/target",
+            "--ro-bind",
+            "/srv/garden.git",
+            "/workspace/garden.git",
+            "--bind",
+            "/srv/data",
+            "/workspace/garden.data",
+            "--bind",
+            "/srv/copies/gardening",
+            "/workspace/gardening",
+            "--remount-ro",
+            "/workspace",
+            "--bind",
+            "/srv/home",
+            "/home/ada",
+            "/bin/sh",
+        ]);
+        let without = jail.without(&crate::withdraw::of_channel("garden"));
+        assert_eq!(
+            without.args,
+            words(&[
+                "-n",
+                "10",
+                "/usr/bin/bwrap",
+                "--tmpfs",
+                "/workspace",
+                "--bind",
+                "/srv/copies/gardening",
+                "/workspace/gardening",
+                "--remount-ro",
+                "/workspace",
+                "--bind",
+                "/srv/home",
+                "/home/ada",
+                "/bin/sh",
+            ])
+        );
+        assert!(without.host_of(Path::new("/workspace/garden.data/out.json")).is_none(), "no watch there");
+        assert!(without.host_of(Path::new("/home/ada/tmp/x")).is_some());
+        assert_eq!((without.program.as_str(), &without.home, &without.masks), ("nice", &jail.home, &jail.masks));
     }
 
     #[test]
