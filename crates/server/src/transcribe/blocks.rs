@@ -1,4 +1,4 @@
-//! Timed blocks: a transcript written as speech and pauses with their times (Amon, 2026-11-27), for voice messages,
+//! Timed blocks: a transcript written as speech and pauses with their times, for voice messages,
 //! files and the agents' `transcribe` alike. A block of speech runs from its first word to its last; a pause, from the
 //! end of the speech before it to the start of the next, once no one speaks for `PAUSE` seconds; a block of speech that
 //! runs long is cut at the end of a sentence. Each block is a line, its times first: `[0:12–0:31] …what was said.`, and
