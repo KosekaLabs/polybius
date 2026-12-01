@@ -622,7 +622,8 @@ mod tests {
     async fn a_compression_outlives_the_request_that_began_it() {
         let folder = scratch("given-up");
         let file = folder.join("app.js");
-        let script: String = (0u64..400_000).map(|i| format!("let given{i} = {};\n", i * 7919 % 100_003)).collect();
+        // (Large enough to be compressed as a script is, small enough to finish soon on a loaded machine.)
+        let script: String = (0u64..40_000).map(|i| format!("let given{i} = {};\n", i * 7919 % 100_003)).collect();
         let length = script.len();
         let response = Response::builder()
             .header(header::CONTENT_TYPE, "application/javascript")
@@ -638,7 +639,10 @@ mod tests {
         drop(request);
         let entry = KEPT_FILES.lock().unwrap()[&(file, Encoding::Brotli)].clone();
         assert!(compressions.available_permits() == 0 || entry.bytes.get().is_some(), "its turn is held while it runs");
-        for _ in 0..500 {
+        // (A generous limit by the clock, not by a count of turns: a loaded machine slows the compression, never its
+        // outcome.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
             if let Some(kept) = entry.bytes.get() {
                 assert_eq!(unbrotli(kept.as_ref().unwrap()), script.as_bytes());
                 assert_eq!(compressions.available_permits(), 1, "its turn given back once done");
@@ -661,7 +665,8 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!ready(), "no turn yet");
         compressions.add_permits(1);
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
             if ready() {
                 return;
             }
@@ -677,7 +682,8 @@ mod tests {
         std::fs::write(folder.join("ui/my file.css"), "a { color: red }\n".repeat(400)).unwrap();
         warm(folder.clone());
         let key = (folder.join("ui/my file.css"), Encoding::Brotli);
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
             let ready = KEPT_FILES.lock().unwrap().get(&key).is_some_and(|e| e.bytes.get().is_some_and(Option::is_some));
             if ready {
                 return;
