@@ -28,8 +28,11 @@
 //!   something else was said (`pas`).
 //! - **Nor does it cut a word the model was writing**: one taken only for ending a hint's word the model wrote
 //!   itself (a `▁`, a stop, another word), where the model's own best went on within that word, is on trial until the
-//!   next token written: if that one goes on as the model's best would have, the decoder goes back the same way. So
-//!   `Sam` never makes `samedi` (`▁sam`, `edi`) `Sam edi`, nor `50` makes `500` `50 0`.
+//!   next token written: if that one goes on as the model's best would have, the decoder goes back the same way. It
+//!   stays on its frame meanwhile, whatever duration the model gave, so the rest of the model's word is heard rather
+//!   than passed over. So `Sam` never makes `samedi` (`▁sam`, `edi`) `Sam edi`, nor `50` makes `500` `50 0`.
+//! - **Going back is bounded**: trials within trials could multiply the work, so a decoding goes back 64 times at
+//!   most (`redux::BACKS`), and past that takes the model's own best.
 //! - **Whether to write at all is the model's**: when the blank (nothing more at this frame) is its likeliest, it is
 //!   taken, as without hints; the hints only choose which token is written, so they never drop a word the model
 //!   writes.
@@ -406,6 +409,12 @@ impl<'a> Boosting<'a> {
         self.trying != Trying::Nothing
     }
 
+    /// Whether the token on trial waits on the next token written (it ended a hint's word where the model's own best
+    /// went on within it): the decoder stays on its frame to hear the rest of the model's word, if it goes on.
+    pub fn ending(&self) -> bool {
+        matches!(self.trying, Trying::Ending { .. })
+    }
+
     /// Whether the decoding, ended here, lets the token on trial stand: the end ends the word of a hint (and writes
     /// nothing that goes on with another).
     pub fn whole_at_end(&self) -> bool {
@@ -610,6 +619,7 @@ mod tests {
         // On trial, it ends the word of the hint as a stop does: whole after `▁polybius`, broken after `▁poly`.
         let start = boosted.mark();
         assert_eq!(boosted.took(id("▁poly"), Some(id("▁p"))), Took::Trial);
+        assert!(boosted.trying() && !boosted.ending());
         assert_eq!(boosted.took(id("<unk>"), None), Took::Broken);
         boosted.back(start);
         assert_eq!(boosted.took(id("▁poly"), Some(id("▁p"))), Took::Trial);
@@ -628,7 +638,7 @@ mod tests {
         let at = boosted.mark();
         assert_eq!(boosted.choose(&logits(id("edi"), id("▁"), 0.5), &[]), (id("▁"), Some(id("edi"))));
         assert_eq!(boosted.took(id("▁"), Some(id("edi"))), Took::Trial);
-        assert!(boosted.trying() && boosted.whole_at_end());
+        assert!(boosted.trying() && boosted.ending() && boosted.whole_at_end());
         // The model goes on with its word (`edi`, or its start `e`): broken; passed over, the model's `edi` is taken.
         assert_eq!(boosted.took(BLANK, None), Took::Stands);
         assert_eq!(boosted.took(id("edi"), None), Took::Broken);
@@ -680,7 +690,7 @@ mod tests {
         // back), the start of another word makes it whole; so does the end of the decoding.
         assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁sam"), 0.5), &[]), (id("▁sam"), Some(id("▁ans"))));
         assert_eq!(boosted.took(id("▁sam"), Some(id("▁ans"))), Took::Trial);
-        assert!(boosted.trying() && boosted.whole_at_end());
+        assert!(boosted.trying() && !boosted.ending() && boosted.whole_at_end());
         assert_eq!(boosted.took(id("e"), None), Took::Broken);
         boosted.back(start);
         assert_eq!(boosted.took(id("▁sam"), Some(id("▁ans"))), Took::Trial);
