@@ -10,11 +10,14 @@
 //! only when one brings a new client. What it says of how it goes is kept for the Updates section: "Updating to v1 ·
 //! abc1234…", then "Updated to v1 · abc1234" from the new server once it serves (or why the update failed). Nothing is
 //! posted in a conversation: no message speaks for whoever started it, a person or an agent (an agent that updates says
-//! so itself, as itself). A rollback puts the `.old` ones back and restarts the same way; and a binary just installed
-//! that cannot start is rolled back by itself when it is started again (systemd does so).
+//! so itself, as itself). A rollback puts the `.old` ones back and restarts the same way, with the data as the update's
+//! backup holds it (see `rollback`: what was written since is set aside first, in a backup of its own); and a binary
+//! just installed that cannot start is rolled back by itself, with its data, when it is started again (systemd does
+//! so).
 //!
 //! One update at a time. Its log is `update.log` (in the program folder's `logs/`); what a restart is for, the commit
-//! of the version kept for a rollback, and the last notice, are in `update.json` (in the program's folder).
+//! of the version kept for a rollback, the backup the update made for it, and the last notice, are in `update.json`
+//! (in the program's folder).
 //!
 //! A restart (an update's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`).
 //! The wait holds only the restart, never the conversations: what is asked of the agent meanwhile is answered as
@@ -56,7 +59,7 @@ pub(crate) const BUILD_TIME: Duration = Duration::from_secs(3 * 60 * 60);
 pub(crate) const SOURCE_TIME: Duration = Duration::from_secs(10 * 60);
 /// How many of its log's last lines a failed update shows.
 const TAIL: usize = 25;
-/// How many copies of the database updates keep in the workspace's folder (when backups go nowhere).
+/// How many backups of the records updates keep in the workspace's folder (when backups go nowhere).
 const KEEP_COPIES: usize = 10;
 /// The file that marks a build folder as Polybius's own (in its `.git`): no other folder is ever cleaned for a build.
 const MARK: &str = "polybius-build";
@@ -153,6 +156,10 @@ struct Record {
     /// The commit of the version kept beside the running one (`.old`) for a rollback, if known.
     #[serde(default)]
     previous: Option<String>,
+    /// The backup the update that installed the running version made before it, which a rollback puts back (none: an
+    /// update by a version that kept none for it, or a rollback since).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<PathBuf>,
     /// The restart under way, until the new server says it serves.
     #[serde(default)]
     restart: Option<Restart>,
@@ -692,7 +699,7 @@ async fn run(
     ))
     .await;
     step(commit, words("Backing up the database"), started_at);
-    let backed_up = back_up(state).await?;
+    let (backed_up, backup) = back_up(state).await?;
     note(&log, &backed_up);
     step(commit, words("Getting it ready to install"), started_at);
     let before = read_record(&state.layout);
@@ -704,6 +711,7 @@ async fn run(
         .map_err(|e| format!("it could not be installed ({e})"))?;
     let record = Record {
         previous: COMMIT.map(str::to_owned),
+        backup: Some(backup),
         restart: Some(Restart {
             why: Why::Update,
             commit: Some(commit.to_owned()),
@@ -730,7 +738,7 @@ async fn run(
         installed = Some(done);
         Ok(())
     };
-    let problem = restart(state, doing, "An update", swap).await;
+    let problem = restart(state, doing, "An update", None, swap).await;
     // Still here: the new version could not be put in place or started, and the one that runs stays.
     let Some(installed) = installed else { return Err(problem) };
     installed.undo();
@@ -1036,44 +1044,58 @@ async fn checkpoint(conn: &turso::Connection, which: &str) {
     }
 }
 
-/// Backs the workspace up before the new version migrates its database: a whole backup where backups go, if they go
-/// somewhere; else (or if it fails) a copy of the database's files in `backups/` of the workspace's folder, as the
-/// deploy script of old did, the last few kept.
-async fn back_up(state: &AppState) -> Result<String, String> {
+/// Backs the installation up before the new version migrates its data, for a rollback to put back (see `rollback`): a
+/// whole backup where backups go, if they go somewhere; else (or if it fails) a backup of the records alone (every
+/// database, the attachments, the pictures, the instructions), in `backups/` of the workspace's folder, the last few
+/// kept. Either is kept out of the rotation until a later update has made its own. Answers what it did, and where.
+async fn back_up(state: &AppState) -> Result<(String, PathBuf), String> {
     if let Ok(Some(folder)) = crate::backups::folder(state).await {
-        match crate::backups::make(state, &folder).await {
-            Ok(backup) => return Ok(format!("Backed up the workspace into {}.", folder.join(&backup.name).display())),
-            Err(e) => tracing::warn!("The update's backup could not be made ({e}): the database is copied instead."),
+        let keep = crate::backups::keep_count(state).await;
+        let made = crate::backups::Made {
+            scope: crate::backups::Scope::Whole,
+            kept: Some(crate::backups::Kept::Update),
+            held: None,
+            keep,
+        };
+        match crate::backups::make_as(state, &folder, &made).await {
+            Ok(backup) => {
+                let path = folder.join(&backup.name);
+                return Ok((format!("Backed up the installation into {}.", path.display()), path));
+            }
+            Err(e) => tracing::warn!("The update's backup could not be made ({e}): its records are backed up instead."),
         }
     }
-    let copies = state.layout.database_copies();
-    let target = copies.join(crate::backups::stamp(now()));
-    std::fs::create_dir_all(&target).map_err(|e| format!("the database could not be copied ({e})"))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Only the server's user reads the copies: they hold the workspace's secrets.
-        let _ = std::fs::set_permissions(&copies, std::fs::Permissions::from_mode(0o700));
+    let copies = copies_folder(&state.layout)?;
+    let made = crate::backups::Made {
+        scope: crate::backups::Scope::Records,
+        kept: Some(crate::backups::Kept::Update),
+        held: None,
+        keep: KEEP_COPIES,
+    };
+    let backup = crate::backups::make_as(state, &copies, &made)
+        .await
+        .map_err(|e| format!("the data could not be backed up ({})", e.words().english()))?;
+    let path = copies.join(&backup.name);
+    Ok((format!("Backed up the installation's records into {}.", path.display()), path))
+}
+
+/// The folder updates back the records up in when backups go nowhere (`backups/` in the workspace's folder), made if
+/// need be, which only the server's user reads: the copies hold the workspaces' secrets.
+fn copies_folder(layout: &Layout) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let copies = layout.database_copies();
+    std::fs::create_dir_all(&copies).map_err(|e| format!("{} could not be made ({e})", copies.display()))?;
+    let _ = std::fs::set_permissions(&copies, std::fs::Permissions::from_mode(0o700));
+    Ok(copies)
+}
+
+/// Where the backups an update keeps for its rollback may be: where backups go, and the workspace's `backups/`.
+async fn update_backup_folders(state: &AppState) -> Vec<PathBuf> {
+    let mut folders = vec![state.layout.database_copies()];
+    if let Ok(Some(folder)) = crate::backups::folder(state).await {
+        folders.push(folder);
     }
-    {
-        // Held while it is copied, so the copy is one moment of it.
-        let conn = state.db.conn().await;
-        checkpoint(&conn, state.layout.workspace()).await;
-        crate::migration_rehearsal::copy_database(&state.layout.database(), &target.join("polybius.db"))
-            .await
-            .map_err(|e| format!("the database could not be copied ({e})"))?;
-    }
-    let mut kept: Vec<String> = std::fs::read_dir(&copies)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| crate::backups::is_backup_name(name))
-        .collect();
-    kept.sort();
-    for old in kept.iter().rev().skip(KEEP_COPIES) {
-        let _ = std::fs::remove_dir_all(copies.join(old));
-    }
-    Ok(format!("Copied the database into {}.", target.display()))
+    folders
 }
 
 /// Removes a file or a folder, if it is there.
@@ -1197,11 +1219,18 @@ fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> st
     Ok(Staged { exe: exe.to_owned(), web: web.to_owned() })
 }
 
-/// Restarts the server: once the agent is at a safe point (see the top), `swap` puts the new version in place, and,
-/// the drafts committed and nothing being written, the process is replaced by the program now in place, with the same
-/// arguments and environment. What is said of it (`doing`) says once that the restart waits for the agent, who is told
-/// that `what` ("An update", "A rollback") waits. Answers only if it could not (what `swap` answered, if it failed).
-async fn restart(state: &AppState, doing: Words, what: &str, swap: impl FnOnce() -> Result<(), String>) -> String {
+/// Restarts the server: once the agent is at a safe point (see the top), and the drafts committed and nothing being
+/// written, `swap` puts the new version in place (a rollback's data first, as `rolling` says: see `rollback`), and the
+/// process is replaced by the program now in place, with the same arguments and environment. What is said of it
+/// (`doing`) says once that the restart waits for the agent, who is told that `what` ("An update", "A rollback")
+/// waits. Answers only if it could not (what `swap` answered, if it failed).
+async fn restart(
+    state: &AppState,
+    doing: Words,
+    what: &str,
+    rolling: Option<&crate::rollback::Plan>,
+    swap: impl FnOnce() -> Result<(), String>,
+) -> String {
     wait_for_calls(state).await;
     let wait = agent_wait(what);
     tell_agents(&format!(
@@ -1213,15 +1242,65 @@ async fn restart(state: &AppState, doing: Words, what: &str, swap: impl FnOnce()
         LAST_CALL.as_secs() / 60
     ))
     .await;
-    restart_with(state, &wait, watcher(state, doing), swap, || replace_process(&state.layout)).await
+    restart_with(state, &wait, watcher(state, doing), rolling, swap, || replace_process(&state.layout)).await
 }
 
-/// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), putting the new version in place with
-/// `swap`, and replacing the process with `exec`.
+/// What a restart holds once the agent is done, so nothing is written meanwhile: each workspace's writes and
+/// database, and for a rollback the installation's accounts too.
+struct Holding<'a> {
+    writes: Vec<tokio::sync::MutexGuard<'a, ()>>,
+    conns: Vec<tokio::sync::MutexGuard<'a, turso::Connection>>,
+    accounts: Option<tokio::sync::MutexGuard<'a, turso::Connection>>,
+}
+
+/// Holds `workspaces`' writes and databases (and the accounts, `with_accounts`), each in turn. A lock not had within a
+/// moment lets go of every other and tries again, so a task holding one while it waits for another never meets it.
+async fn hold<'a>(state: &'a AppState, workspaces: &'a [AppState], with_accounts: bool) -> Holding<'a> {
+    const PATIENCE: Duration = Duration::from_secs(2);
+    loop {
+        let mut held = Holding { writes: Vec::new(), conns: Vec::new(), accounts: None };
+        let mut whole = true;
+        for workspace in workspaces {
+            match tokio::time::timeout(PATIENCE, workspace.writes.lock()).await {
+                Ok(guard) => held.writes.push(guard),
+                Err(_) => whole = false,
+            }
+            if !whole {
+                break;
+            }
+        }
+        if whole {
+            for workspace in workspaces {
+                match tokio::time::timeout(PATIENCE, workspace.db.conn()).await {
+                    Ok(guard) => held.conns.push(guard),
+                    Err(_) => whole = false,
+                }
+                if !whole {
+                    break;
+                }
+            }
+        }
+        if whole && with_accounts {
+            match tokio::time::timeout(PATIENCE, state.accounts.conn()).await {
+                Ok(guard) => held.accounts = Some(guard),
+                Err(_) => whole = false,
+            }
+        }
+        if whole {
+            return held;
+        }
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), putting a rollback's data back as
+/// `rolling` says, the new version in place with `swap`, and replacing the process with `exec`.
 async fn restart_with(
     state: &AppState,
     wait: &crate::work::Wait,
     told: impl FnMut(crate::work::Waiting),
+    rolling: Option<&crate::rollback::Plan>,
     swap: impl FnOnce() -> Result<(), String>,
     exec: impl FnOnce() -> std::io::Error,
 ) -> String {
@@ -1230,28 +1309,63 @@ async fn restart_with(
     // Nothing the agent runs outlives the old process unseen.
     let quiet = crate::work::safe_point(wait, told).await;
     set_step(words("Installing"));
+    // A rollback holds every workspace and the accounts, and no backup is made meanwhile (one under way ends first);
+    // an update, the workspace it runs from.
+    let backups_turn = match rolling {
+        Some(_) => Some(crate::backups::one_at_a_time().await),
+        None => None,
+    };
+    let workspaces = if rolling.is_some() { state.install().all() } else { vec![state.clone()] };
+    for workspace in &workspaces {
+        crate::folders::flush_all_drafts(workspace).await;
+    }
+    let held = hold(state, &workspaces, rolling.is_some()).await;
+    // The messages being written are kept as they are now, the databases held from here on: none changed before is
+    // left unwritten.
+    for (workspace, conn) in workspaces.iter().zip(&held.conns) {
+        crate::drafts::flush_on(workspace, conn).await;
+        let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+    }
+    let rolled = match (rolling, held.accounts.as_deref()) {
+        (Some(plan), Some(accounts)) => {
+            set_step(words("Setting aside what was written since the update, and putting its backup back"));
+            let given = crate::backups::Held {
+                accounts,
+                workspaces: workspaces.iter().zip(&held.conns).map(|(w, conn)| (w.workspace.id, &**conn)).collect(),
+            };
+            let log = state.layout.update_log();
+            match crate::rollback::at_restart(state, plan, &given, |line| note(&log, line)).await {
+                Ok(rolled) => Some(rolled),
+                Err(problem) => {
+                    // Nothing changed: the agent works again, and the requests that waited go on.
+                    drop((held, backups_turn, quiet));
+                    crate::pending::resume_set_aside(state);
+                    return problem;
+                }
+            }
+        }
+        _ => None,
+    };
     if let Err(problem) = swap() {
         // Nothing changed: the agent works again, and the requests that waited go on.
-        drop(quiet);
+        if let Some(rolled) = &rolled {
+            rolled.undo();
+        }
+        drop((held, backups_turn, quiet));
         crate::pending::resume_set_aside(state);
         return problem;
     }
     set_step(words("Restarting"));
-    crate::folders::flush_all_drafts(state).await;
-    let writes = state.writes.lock().await;
-    let conn = state.db.conn().await;
-    // The messages being written are kept as they are now, the database held from here on: none changed before is
-    // left unwritten.
-    crate::drafts::flush_on(state, &conn).await;
-    let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
     // The terminals' shells end with this process: the new one keeps them, ended.
     crate::terminal::save();
     tracing::info!("Restarting into the version now in place");
     let error = exec();
-    drop(conn);
-    drop(writes);
-    // Still here: the agent works again, the requests that waited go on, and what the wait cut short runs again.
-    drop(quiet);
+    // Still here: the data is as it was, the agent works again, the requests that waited go on, and what the wait cut
+    // short runs again.
+    if let Some(rolled) = &rolled {
+        rolled.undo();
+    }
+    drop((held, backups_turn, quiet));
     crate::pending::resume_set_aside(state);
     error.to_string()
 }
@@ -1288,14 +1402,44 @@ pub(crate) fn can_roll_back(layout: &Layout) -> bool {
     layout.program().is_some_and(|exe| beside(&exe, ".old").is_file())
 }
 
+/// When the data a rollback would put back is from (the update's backup), as people read it, if there is one.
+pub(crate) fn rollback_moment(layout: &Layout) -> Option<String> {
+    let backup = read_record(layout).backup?;
+    crate::backups::about_of(&backup).map(|(at, _)| crate::rollback::moment(at))
+}
+
 /// The commit a rollback would put back, if known.
 pub(crate) fn previous(layout: &Layout) -> Option<String> {
     read_record(layout).previous.filter(|_| can_roll_back(layout))
 }
 
+/// The rollback of the running version: the update's backup to put back (see `rollback`), if that update made one;
+/// else why it cannot be put back. Where what is written since goes aside: where backups go, else the workspace's
+/// `backups/`.
+async fn rollback_plan(state: &AppState, record: &Record) -> ApiResult<Option<crate::rollback::Plan>> {
+    let Some(backup) = &record.backup else { return Ok(None) };
+    let (set_aside_in, keep) = match crate::backups::folder(state).await.ok().flatten() {
+        Some(folder) => (folder, crate::backups::keep_count(state).await),
+        None => {
+            let copies = copies_folder(&state.layout).map_err(|e| {
+                ApiError::BadRequest(words("What was written since cannot be set aside: {e}.").with("e", e))
+            })?;
+            (copies, KEEP_COPIES)
+        }
+    };
+    crate::rollback::Plan::of(backup, set_aside_in, keep).map(Some).map_err(|e| {
+        ApiError::BadRequest(
+            words("The update's backup cannot be put back ({e}): nothing was rolled back.").with("e", e),
+        )
+    })
+}
+
 /// Rolls back to the version kept beside the running one, asked by `who`: tries it, and restarts into it (in the
-/// background), swapping it in with its web client at the restart. Answers the commit it puts back, if known.
-pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
+/// background), swapping it in with its web client at the restart, and the data as the update's backup holds it (see
+/// `rollback`; what was written since is set aside first, in a backup of its own). An update made by a version that
+/// kept no backup for it brings the program back alone, on the data as it is. Answers what it does, for whoever asked
+/// (the command line).
+pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("An update is under way: roll back once it is done.".into()));
     };
@@ -1310,22 +1454,70 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
         .map_err(|e| ApiError::BadRequest(words("The earlier version cannot run: {e}.").with("e", e.to_string())))?;
     let before = read_record(&state.layout);
     let back = commit_in(&printed).or_else(|| before.previous.clone());
-    let doing = match &back {
+    let plan = rollback_plan(state, &before).await?;
+    let counts = match &plan {
+        Some(plan) => Some(crate::rollback::Counts::since(state, plan.made_at, None).await),
+        None => None,
+    };
+    let version = match &back {
         Some(commit) => words("Rolling back to {commit}").with("commit", short(commit)),
         None => words("Rolling back to the version before"),
     };
-    remember(&state.layout, &words("{doing}…").with("doing", doing.clone()));
+    let doing = match &plan {
+        Some(plan) => words("{doing}, with the data as it was at {time}").with("doing", version).with("time", plan.moment()),
+        None => version,
+    };
+    let (put_back, set_aside) = match (&plan, &counts) {
+        (Some(plan), Some(counts)) => (
+            format!(
+                "The data goes back as the update's backup holds it ({}, made at {}): what was written since is set \
+                 aside first, in a backup of its own, and leaves Polybius ({} so far).",
+                plan.backup.display(),
+                plan.moment(),
+                counts.said().english()
+            ),
+            Some(counts.said()),
+        ),
+        _ => ("The update made no backup for a rollback: the program goes back alone, on the data as it is.".to_owned(), None),
+    };
+    match &set_aside {
+        Some(what) => remember(
+            &state.layout,
+            &words("{doing}: what was written since ({what} so far) is set aside first, in a backup of its own…")
+                .with("doing", doing.clone())
+                .with("what", what.clone()),
+        ),
+        None => remember(&state.layout, &words("{doing}…").with("doing", doing.clone())),
+    }
+    let log = state.layout.update_log();
+    note(&log, &format!("\n{} at {}, asked by {}. {put_back}", doing.english(), time_now(), who.username));
+    let entry = format!("Started a rollback: {}. {put_back}", lowered(&doing.english()));
+    for workspace in state.install().all() {
+        let said = crate::logbook::Entry::new(crate::logbook::kind::SERVER, &who.display_name, entry.clone());
+        crate::logbook::write_workspace(&workspace, said).await;
+    }
     crate::updates::tell_under_way(state).await;
+    tell_agents(&format!(
+        "{} started a rollback of Polybius at {}: {}. {put_back} Once it is back, the conversations are as they were \
+         then: what you wrote or were asked since is in that backup only. Keep your handoff current before you end.",
+        who.display_name,
+        time_now(),
+        lowered(&doing.english())
+    ))
+    .await;
     tracing::info!("{} rolls back to {}", who.username, back.as_deref().unwrap_or("the version before"));
     let started_at = now();
     let rolling = words("Rolling back");
     set_phase(UpdateState::Running { commit: back.clone(), step: rolling.english(), started_at, said: Some(rolling) });
-    let (state, who, commit) = (state.clone(), who.clone(), back.clone());
+    let said = format!("{}: Polybius restarts into it once the agents are done. {put_back}", doing.english());
+    let (state, who, commit) = (state.clone(), who.clone(), back);
     tokio::spawn(async move {
         let _running = running;
         let web = web(&state.layout);
+        // (No backup for a rollback of this rollback: the version it puts back again migrates the data as it is.)
         let restart_for = Record {
             previous: COMMIT.map(str::to_owned),
+            backup: None,
             restart: Some(Restart {
                 why: Why::Rollback,
                 commit: commit.clone(),
@@ -1358,7 +1550,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
             swapped = Some(with_web);
             Ok(())
         };
-        let problem = restart(&state, doing, "A rollback", swap).await;
+        let problem = restart(&state, doing, "A rollback", plan.as_ref(), swap).await;
         let problem = match swapped {
             Some(with_web) => {
                 // Still here: what ran stays.
@@ -1373,19 +1565,28 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
             None => problem,
         };
         tracing::warn!("The rollback failed: {problem}");
+        let said = format!("The rollback failed: {problem}. Polybius runs as before, on its data.");
+        note(&state.layout.update_log(), &said);
+        for workspace in state.install().all() {
+            let entry = crate::logbook::Entry::new(crate::logbook::kind::SERVER, "Polybius", said.clone());
+            crate::logbook::write_workspace(&workspace, entry).await;
+        }
         set_phase(UpdateState::Failed { commit, problem: problem.clone(), log: String::new(), at: now() });
         let failed = words("The rollback failed: {problem}.").with("problem", crate::ended::perhaps_ours(&problem));
         remember(&state.layout, &failed);
     });
-    Ok(back)
+    Ok(said)
 }
 
 /// Called as the server starts, before it opens the workspace: remembers where its binary is, and counts the starts of
 /// a version an update just installed. When that version started once already without serving (it failed, and systemd
-/// started it again), the version before is put back and the server restarts into it.
+/// started it again), the version before is put back, with the data as the update's backup holds it (the version that
+/// did not start may have migrated it; nothing was written since, as it never served), and the server restarts into
+/// it.
 pub fn recover(layout: &Layout) {
     let Some(exe) = layout.program() else { return };
     let mut record = read_record(layout);
+    let backup = record.backup.clone();
     let Some(restart) = record.restart.as_mut() else { return };
     restart.starts += 1;
     let failed = restart.why == Why::Update && restart.starts > 1 && beside(&exe, ".old").is_file();
@@ -1405,8 +1606,22 @@ pub fn recover(layout: &Layout) {
             Err(e) => tracing::error!("The web client before could not be put back: {e}"),
         }
     }
+    if let Some(backup) = backup {
+        let put_back = crate::rollback::Plan::of(&backup, PathBuf::new(), 0)
+            .and_then(|plan| crate::rollback::put_back(layout.data(), &plan, &crate::backups::stamp(now())));
+        match put_back {
+            Ok(done) => tracing::warn!(
+                "The data is back as the update's backup holds it ({}); what the version that did not start left of it \
+                 is in {}.",
+                backup.display(),
+                done.aside.display()
+            ),
+            Err(e) => tracing::error!("The data could not be put back as the update's backup holds it: {e}"),
+        }
+    }
     let recovered = Record {
         previous: restart.commit.clone(),
+        backup: None,
         restart: Some(Restart {
             why: Why::Recovery,
             commit: record.previous.clone(),
@@ -1497,7 +1712,14 @@ pub fn started(state: &AppState) {
         crate::builds::due_now();
     }
     let state = state.clone();
+    let kept = record.backup.clone().filter(|_| restart.why == Why::Update);
     tokio::spawn(async move {
+        // The backups earlier updates kept for their rollbacks go into the rotation: only this one's can be put back.
+        if let Some(kept) = kept {
+            for folder in update_backup_folders(&state).await {
+                crate::backups::let_go_of_updates(&folder, &kept);
+            }
+        }
         // (For whom the agent updated, by their name now.)
         let asker = match restart.asked_by {
             Some(id) => crate::auth::user_by_id(&state.db, id).await.ok().flatten(),
@@ -1714,6 +1936,7 @@ pub(crate) mod tests {
                 state.live.drafts(|d| d.update(1, 1, writing.clone(), Vec::new(), &[1, 2], now()));
                 told.push((stage, in_place(), served_in(&web)));
             },
+            None,
             || {
                 installed = Some(staged.swap_in().map_err(|e| e.to_string())?);
                 Ok(())
@@ -1863,7 +2086,8 @@ pub(crate) mod tests {
             asked_by: None,
             by_itself: false,
         };
-        write_record(&state.layout, &Record { previous: Some(gone.to_owned()), restart: Some(restart), last: None }).unwrap();
+        write_record(&state.layout, &Record { previous: Some(gone.to_owned()), backup: None, restart: Some(restart), last: None })
+            .unwrap();
         // (No version is kept beside a test's binary: nothing to roll back to, said without a look at any history.)
         assert_eq!(previous(&state.layout), None);
         started(&state);
@@ -1877,6 +2101,198 @@ pub(crate) mod tests {
         assert_eq!(read_record(&state.layout).previous.as_deref(), Some(gone));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A count in a database file, read while nothing else holds it.
+    async fn counted_in(path: &Path, sql: &str) -> i64 {
+        let db = turso::Builder::new_local(&path.to_string_lossy()).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        let mut rows = conn.query(sql, ()).await.unwrap();
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rollback_puts_the_update_s_backup_back_and_sets_aside_what_was_written_since() {
+        let _one = crate::work::tests::one_restart_at_a_time().await;
+        let _update = one_update_at_a_time().await;
+        let (state, data, _) = crate::agent_tools::tests::workspace("rollback-data").await;
+        let place = data.with_extension("backups");
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::create_dir_all(&place).unwrap();
+        crate::backups::set(&state, Some(&place.to_string_lossy()), None).await.unwrap();
+        let ws = state.layout.root().to_owned();
+        let general = ws.join("channels").join(crate::layout::channel_folder(1));
+        std::fs::create_dir_all(general.join("repository.git")).unwrap();
+        std::fs::write(general.join("repository.git/HEAD"), "ref: refs/heads/dev\n").unwrap();
+        std::fs::create_dir_all(state.layout.files()).unwrap();
+        std::fs::write(state.layout.files().join("1"), "an attachment from before").unwrap();
+        let sql = |sql: &'static str| {
+            let state = state.clone();
+            async move { state.db.conn().await.execute_batch(sql).await.unwrap() }
+        };
+        let count = |sql: &'static str| {
+            let state = state.clone();
+            async move {
+                let conn = state.db.conn().await;
+                let mut rows = conn.query(sql, ()).await.unwrap();
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            }
+        };
+        let messages_before = count("SELECT COUNT(*) FROM messages").await;
+
+        // The update: its backup, named in the record as `run` writes it; then the new version migrates, breaking what
+        // the version before reads (a column dropped).
+        let (said, backup) = back_up(&state).await.unwrap();
+        assert!(said.starts_with("Backed up the installation into"), "{said}");
+        assert!(backup.starts_with(&place));
+        write_record(&state.layout, &Record { previous: None, backup: Some(backup.clone()), restart: None, last: None }).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let versions = crate::db::MIGRATIONS.len();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(format!("ALTER TABLE messages DROP COLUMN sent_from; PRAGMA user_version = {};", versions + 1))
+            .await
+            .unwrap();
+        // Then people write: messages, one edited, a task, a channel with its folder, an attachment.
+        let later = now() + 1;
+        sql("INSERT INTO messages (channel_id, author_id, body, created_at)
+             VALUES (1, 1, 'After the update', 9999999999999), (1, 2, 'Again', 9999999999999);")
+        .await;
+        state
+            .db
+            .conn()
+            .await
+            .execute("UPDATE messages SET body = 'Lunch at noon?', edited_at = ?1 WHERE body = 'Lunch?'", [later])
+            .await
+            .unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO tasks (channel_id, rank, title, asked_by, added_by, created_at, updated_at) VALUES (1, 1, 'Ship', 1, 1, ?1, ?1)",
+                [later],
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'later', 1, ?1)", [later])
+            .await
+            .unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at) VALUES (1, 'b.txt', 'text/plain', 5, 'file', ?1)",
+                [later],
+            )
+            .await
+            .unwrap();
+        std::fs::write(state.layout.files().join("2"), "after").unwrap();
+        let made_since = ws.join("channels").join(crate::layout::channel_folder(5));
+        std::fs::create_dir_all(made_since.join("repository.git")).unwrap();
+        std::fs::write(made_since.join("repository.git/HEAD"), "made since").unwrap();
+        let messages_now = count("SELECT COUNT(*) FROM messages").await;
+        assert_eq!(messages_now, messages_before + 2);
+
+        // What goes is said before it goes.
+        let plan = rollback_plan(&state, &read_record(&state.layout)).await.unwrap().unwrap();
+        let counts = crate::rollback::Counts::since(&state, plan.made_at, None).await;
+        assert_eq!((counts.messages, counts.edited, counts.tasks, counts.channels, counts.files), (2, 1, 1, 1, 1));
+
+        // The rollback's restart: the program swapped, and at the moment the process would become the version before,
+        // the data folder as that version finds it is kept, to start it on.
+        let started_on = data.with_extension("restarted");
+        let backups_then = data.with_extension("backups-at-restart");
+        let _ = std::fs::remove_dir_all(&started_on);
+        let _ = std::fs::remove_dir_all(&backups_then);
+        let wait = crate::work::tests::quick_wait(|_| false, Duration::from_secs(5));
+        let mut swapped = false;
+        let problem = restart_with(
+            &state,
+            &wait,
+            |_| {},
+            Some(&plan),
+            || {
+                swapped = true;
+                Ok(())
+            },
+            || {
+                crate::backups::copy_plain(&data, &started_on).unwrap();
+                crate::backups::copy_plain(&place, &backups_then).unwrap();
+                std::io::Error::other("no restart in a test")
+            },
+        )
+        .await;
+        assert_eq!(problem, "no restart in a test");
+        assert!(swapped);
+
+        // The version before starts on the data restored: its schema, the rows as they were, nothing made since.
+        let restored = crate::layout::Layout::within(&started_on);
+        let database = restored.database();
+        assert_eq!(counted_in(&database, "PRAGMA user_version").await, i64::try_from(versions).unwrap());
+        assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM messages").await, messages_before);
+        assert_eq!(counted_in(&database, "SELECT COUNT(sent_from) + COUNT(*) FROM messages").await, messages_before);
+        assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM messages WHERE body = 'Lunch?'").await, 1);
+        assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM tasks").await, 0);
+        assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM channels WHERE name = 'later'").await, 0);
+        assert!(restored.files().join("1").is_file() && !restored.files().join("2").exists());
+        let general_there = restored.root().join("channels").join(crate::layout::channel_folder(1));
+        assert!(general_there.join("repository.git/HEAD").is_file(), "the repositories stay");
+        assert!(!restored.root().join("channels").join(crate::layout::channel_folder(5)).exists(), "made since: aside");
+        let reopened = crate::open_workspace(restored.clone()).await.unwrap();
+        drop(reopened);
+
+        // What was written since is in the backup set aside, whole, kept out of the rotation; and what the rollback
+        // replaced, with the folders made since, beside the data.
+        let set_aside: Vec<PathBuf> = crate::backups::list(&backups_then)
+            .iter()
+            .map(|b| backups_then.join(&b.name))
+            .filter(|b| b.file_name() != backup.file_name())
+            .collect();
+        assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+        let kept = std::fs::read_to_string(set_aside[0].join("kept.json")).unwrap();
+        assert!(kept.contains("set_aside"), "{kept}");
+        assert!(std::fs::read_to_string(backup.join("kept.json")).unwrap().contains("update"));
+        let aside_db = set_aside[0].join("polybius/workspaces").join(state.layout.workspace()).join("workspace.db");
+        let copy = data.with_extension("aside-copy.db");
+        std::fs::copy(&aside_db, &copy).unwrap();
+        assert_eq!(counted_in(&copy, "SELECT COUNT(*) FROM messages").await, messages_now);
+        assert_eq!(counted_in(&copy, "SELECT COUNT(*) FROM tasks").await, 1);
+        assert_eq!(counted_in(&copy, "SELECT COUNT(*) FROM messages WHERE body = 'Lunch at noon?'").await, 1);
+        let aside_files = set_aside[0].join("polybius/workspaces").join(state.layout.workspace()).join("files");
+        assert_eq!(std::fs::read_to_string(aside_files.join("2")).unwrap(), "after");
+        let moved: Vec<PathBuf> = std::fs::read_dir(started_on.clone())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".rolled-back-"))
+            .collect();
+        assert_eq!(moved.len(), 1);
+        let moved_channel = moved[0].join("workspaces").join(state.layout.workspace()).join("channels");
+        assert!(moved_channel.join(crate::layout::channel_folder(5)).join("repository.git/HEAD").is_file());
+        let log = std::fs::read_to_string(state.layout.update_log()).unwrap();
+        assert!(log.contains("Set aside what was written since") && log.contains("2 new messages"), "{log}");
+
+        // The restart failed: the data is as it was before the rollback, the database still in use, and the backup set
+        // aside gone with it.
+        assert_eq!(count("SELECT COUNT(*) FROM messages").await, messages_now);
+        assert_eq!(count("SELECT COUNT(*) FROM tasks").await, 1);
+        assert_eq!(std::fs::read_to_string(state.layout.files().join("2")).unwrap(), "after");
+        assert!(made_since.join("repository.git/HEAD").is_file());
+        assert!(!place.join(set_aside[0].file_name().unwrap()).exists());
+        assert!(backup.join("backup.json").is_file(), "the update's backup stays");
+        drop(state);
+        for gone in [data.clone(), place, started_on, backups_then, copy] {
+            let _ = std::fs::remove_dir_all(&gone);
+            let _ = std::fs::remove_file(&gone);
+        }
     }
 
     #[test]
