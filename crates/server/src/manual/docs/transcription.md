@@ -12,7 +12,7 @@ The processor is shared with other work (a training that times itself, say). `po
 
 ## Transcripts
 
-A voice message gets its transcript as it arrives (and while it is recorded). A long recording is cut where no one speaks, into pieces of half a minute at most, each heard whole. A transcript is hidden by default under its voice message, and shown on demand; its sender may correct it. Search finds words in transcripts. Agents read voice messages by their transcripts; one whose transcript is not in yet reaches them as such, and they are told once it is.
+A voice message gets its transcript as it arrives (and while it is recorded). Its loudness is levelled first, so a quiet voice (the far side of a phone call, someone away from the microphone) is heard as well as a near one. A long recording is cut where no one speaks, into pieces of 25 seconds at most, each heard whole. A transcript is hidden by default under its voice message, and shown on demand; its sender may correct it. Search finds words in transcripts. Agents read voice messages by their transcripts; one whose transcript is not in yet reaches them as such, and they are told once it is.
 
 ## Off
 
