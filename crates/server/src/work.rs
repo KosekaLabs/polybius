@@ -1546,8 +1546,9 @@ pub async fn membership_changed(state: &AppState, user: Id) {
 
 /// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what its `members`
 /// (as they were before it was archived: its rows hold none by then) showed of it in their containers is taken away at
-/// once (see `withdraw_channel`), their jobs and watches set there or working in it end, what was asked there and not
-/// answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on), and
+/// once (what runs their jobs narrowed first, see `withdraw_channel`), their jobs and watches set there or working in it
+/// end, what was asked there and not answered yet is forgotten (deleted: with the channel's rows, see
+/// `archive::delete`), their pieces of work under way there are stopped (their other requests going on), and
 /// each agent's session lets go of its copy of the channel (what it holds there coming in first, while the repository
 /// stays: archived), wherever its process began. Waits until the work there has ended, `within` at most. The agents'
 /// channels are changed by the caller (see `membership_changed`), once the channel's rows say it is archived or gone: a
@@ -1555,16 +1556,24 @@ pub async fn membership_changed(state: &AppState, user: Id) {
 pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
     if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await {
         let folders = crate::withdraw::of_channel(&state.layout, &channel);
-        let each = members.iter().map(|member| withdraw_channel(state, *member, &channel, &folders, Containers::All));
+        // (What runs their jobs as it was, for those set before their folder on the server was kept, see
+        // `agent_jobs::stop_in`; then narrowed, before their containers are looked at, see `withdraw_channel`.)
+        let jails: Vec<_> = members.iter().map(|member| session::jail_of(*member)).collect();
+        for member in members {
+            session::narrow_jail_of(*member, &folders);
+        }
+        let each = members.iter().map(|member| withdraw_channel(state, *member, &channel, &folders));
         futures_util::future::join_all(each).await;
         let done = if deleted { "deleted" } else { "archived" };
         let why = format!("{who} {done} {}", crate::agent_tools::named_place(&channel));
-        for member in members {
-            let jail = session::jail_of(*member);
+        for (member, jail) in members.iter().zip(&jails) {
             crate::agent_jobs::stop_in(*member, channel_id, &folders, jail.as_deref(), &why);
         }
     }
-    crate::pending::forget_channel(&state.db, channel_id).await;
+    // (Deleted, they go with the channel's rows, once those are gone: should that fail, nothing asked is lost.)
+    if !deleted {
+        crate::pending::forget_channel(&state.db, channel_id).await;
+    }
     crate::jobs::stop_in(channel_id, who);
     let ended = async {
         session::let_go(channel_id, !deleted).await;
@@ -1601,19 +1610,15 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
     // (What runs its jobs as it was before its session takes the channel from it: where a job set before its folder on
     // the server was kept works, see `agent_jobs::stop_in`.)
     let jail = session::jail_of(agent);
-    // (With no session of its, nothing brings it back meanwhile: what its containers show goes here. Its session's task
-    // busy, what its jobs' show goes here at once, and its session's once the task is free.)
-    if let Some(channel) = &channel {
-        let which = match session::withdraw_of(agent, channel).await {
-            session::Withdrawn::Done => None,
-            session::Withdrawn::Busy => Some(Containers::Jobs),
-            session::Withdrawn::Nobody => Some(Containers::All),
-        };
-        if let Some(which) = which {
-            withdraw_channel(state, agent, channel, &folders, which).await;
-            if session::works_in(state, agent, channel_id).await {
-                tracing::info!("Agent {agent} works in channel {channel_id} again, added back while it was taken away");
-            }
+    // (With no session of its, or one whose task is busy, what its containers show goes here, what runs its jobs
+    // narrowed first: added back meanwhile, its container is made anew showing it, below.)
+    if let Some(channel) = &channel
+        && session::withdraw_of(agent, channel).await != session::Withdrawn::Done
+    {
+        session::narrow_jail_of(agent, &folders);
+        withdraw_channel(state, agent, channel, &folders).await;
+        if session::works_in(state, agent, channel_id).await {
+            tracing::info!("Agent {agent} works in channel {channel_id} again, added back while it was taken away");
         }
     }
     crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
@@ -1638,20 +1643,18 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
 /// Takes what the agent `agent`'s containers show of `channel` (from its `folders` on the server, see
 /// `withdraw::of_channel`: its copies, repository and data folder, whatever the container names them) away from them at
 /// once, whatever they are doing: its session's, and its jobs' (see `withdraw`). Its session's container is made anew
-/// all the same once it is idle (see `membership_changed`), and the jobs it starts from now on never have it (see
-/// `Task::withdraw`). What cannot be taken away is said in the error log: it stays only until the container is made
-/// anew. Not for a person, who has no container. `which`: its session's container and its jobs', or its jobs' alone
-/// (its session's task takes it from its own once free, see `session::Withdrawn::Busy`).
-async fn withdraw_channel(state: &AppState, agent: Id, channel: &Channel, folders: &[PathBuf], which: Containers) {
+/// all the same once it is idle (see `membership_changed`). Every caller has narrowed what runs its jobs first (see
+/// `session::narrow_jail_of`, `Task::withdraw`): the jobs and watches it sets from now on never have the channel, and
+/// one being set while this looks is taken from it as it begins (see `agent_jobs::taken_since`). What cannot be taken
+/// away is said in the error log: it stays only until the container is made anew. Not for a person, who has no
+/// container.
+async fn withdraw_channel(state: &AppState, agent: Id, channel: &Channel, folders: &[PathBuf]) {
     if !crate::auth::user_by_id(&state.db, agent).await.ok().flatten().is_some_and(|user| user.is_agent) {
         return;
     }
     #[cfg(test)]
     withdrawn::record(state, agent, channel.id, folders);
-    let session = match which {
-        Containers::All => crate::resident::container_of(agent),
-        Containers::Jobs => None,
-    };
+    let session = crate::resident::container_of(agent);
     let mut roots: Vec<_> = session.into_iter().map(|root| (root, true)).collect();
     roots.extend(crate::agent_jobs::containers_of(agent).into_iter().map(|root| (root, false)));
     for (root, of_session) in roots {
@@ -1672,15 +1675,6 @@ async fn withdraw_channel(state: &AppState, agent: Id, channel: &Channel, folder
             ),
         }
     }
-}
-
-/// Which of an agent's containers a channel is taken away from (see `withdraw_channel`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Containers {
-    /// Its session's and its jobs'.
-    All,
-    /// Its jobs' alone.
-    Jobs,
 }
 
 /// Which agents had which channel's folders taken away from their containers, in the tests: by workspace, as the
