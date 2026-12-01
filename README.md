@@ -65,6 +65,8 @@ cd polybius
 
 Or install the program with Cargo: `cargo install --git https://github.com/KosekaLabs/polybius --branch v1 polybius-server` puts `polybius` (the server and its command line) in `~/.cargo/bin`. It serves the interface from `POLYBIUS_WEB`, which Cargo does not build: build it once from the same branch with Trunk (`trunk build --release` in a clone's `crates/web`, as below), and point `POLYBIUS_WEB` at its `dist` folder. From then on, its updates replace both.
 
+**From a release**, once the project publishes them: each release (`vN-phase.i`, on GitHub) holds, for Linux on x86-64 and on ARM64, `polybius-<tag>-<target>.tar.gz` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`: the server built static, for any Linux, with its interface in `web/`) and its signature (`.sig`), which an installation checks before it installs an update from its releases. No graphics card is needed: voice messages are transcribed on the processor. And a container image, `ghcr.io/kosekalabs/polybius:<tag>` (`:v1` is the newest release of `v1`), which runs `polybius serve` as an unprivileged user, its data in the volume `/data`: `docker run -d -p 3500:3500 -v polybius:/data ghcr.io/kosekalabs/polybius:v1` (a container is updated by pulling a newer image). `tools/release-archive.sh TAG` makes the same archive from a checkout, and signs it when given the key (`--key`); the release workflow (`.github/workflows/release.yaml`) makes the releases on each tag, and publishes nothing until the repository's variable `PUBLISH` is `true`.
+
 <h2><img height="20" alt="usage" src="./img/usage.svg">&nbsp;&nbsp;Usage</h2>
 
 ```sh
