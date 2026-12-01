@@ -199,8 +199,8 @@ impl Authors {
         self.fixed.get(&address).copied().flatten()
     }
 
-    /// The party `handle` (`@handle` too) names at `at`: who held it then, or gave it up last before then if no one took it in between
-    /// (see `Holders::named`).
+    /// The party `handle` (`@handle` too) names at `at`: who held it then, or gave it up last before then if no one took
+    /// it in between (see `Holders::named`).
     pub fn holder(&self, handle: &str, at: Timestamp) -> Option<Id> {
         self.holders.named(handle.trim().trim_start_matches('@'), at)
     }
@@ -474,7 +474,10 @@ mod tests {
         let mut retaken = history.clone();
         retaken.push(Held { workspace: None, at_creation: false, ..agent(5, 0, "aria", 5_000_000, None) });
         let here = Authors::of(std::slice::from_ref(&aria), &retaken, "https://host.example");
-        assert_eq!((party(&here, 4_000_000), party(&here, 6_000_000), here.holder("aria", 4_000_000)), (Some(1), None, Some(1)));
+        assert_eq!(
+            (party(&here, 4_000_000), party(&here, 6_000_000), here.holder("aria", 4_000_000)),
+            (Some(1), None, Some(1))
+        );
         let taken = commit_at(6_000_000, "aria@host.example", "aria@host.example", &[]);
         assert!(whom(&here).counts(&made_before) && whom(&here).counts(&given_up) && !whom(&here).counts(&taken));
     }
