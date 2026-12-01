@@ -1949,6 +1949,34 @@ async function steps(page) {
 		await page.until(heading("Settings"), "the settings in English again", 30_000)
 	})
 
+	await test(page, "a session that ends shows the sign-in at once, and the session cookie is the server's port's", async () => {
+		// Browsers send a host's cookies to every port: named after the port its address shows, the session cookie of a
+		// server beside this one on the host (a test server beside the live one) is another.
+		const {cookies} = await page.send("Network.getCookies", {urls: [site]})
+		const found = cookies.find((c) => c.name.startsWith("polybius_session"))
+		const {name, value, domain, path, expires, httpOnly, secure, sameSite} = found || {}
+		const session = {name, value, domain, path, expires, httpOnly, secure, ...(sameSite ? {sameSite} : {})}
+		const port = new URL(site).port
+		assert.equal(found?.name, port === "3500" ? "polybius_session" : `polybius_session_${port}`, "the session cookie's name")
+		// The session ends under the open app (as when another server on the host took its cookie): the next action meets
+		// it, here a language chosen in the settings, and the sign-in shows at once, never an action failing without a word.
+		await page.send("Network.setCookie", {...session, value: "no-one-s"})
+		await page.until(
+			`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
+				if (!pill) return null; pill.setAttribute("data-e2e", "language"); return true })()`,
+			"the Language menu"
+		)
+		await page.click('[data-e2e="language"]')
+		await mark("[role=option]", "Français", "french")
+		await page.click('[data-e2e="french"]')
+		await page.until(heading("Sign in to Polybius"), "the sign-in", 10_000)
+		// Its own session back (the step's stand-in for signing in again), the app opens again, still in English.
+		await page.send("Network.setCookie", session)
+		await page.eval(`location.reload()`).catch(() => {})
+		await page.until(`document.readyState === "complete" && !!document.querySelector("aside, nav")`, "the app, signed in again", LOAD_MS)
+		assert.ok(!(await page.eval(heading("Paramètres"))), "the language changed though the session had ended")
+	})
+
 	// Last, as on a phone: a phone's screen, touch for a pointer (the message box types with Polybius's own keyboard
 	// there), the app loaded again.
 	await test(page, "on a phone, Polybius's keyboard types and sends", async () => {
