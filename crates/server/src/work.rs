@@ -59,8 +59,10 @@ pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
-pub(crate) use session::{adopt_all, reviews_kept, sweep_keepers, taken_back};
+pub(crate) use session::{WAKE_UP, adopt_all, reviews_kept, sweep_keepers, taken_back, waking_for};
 pub use session::{resident_told, resident_work};
+#[cfg(test)]
+pub(crate) use session::tests::OpenWakeUp;
 
 /// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
