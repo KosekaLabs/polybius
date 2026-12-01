@@ -711,11 +711,11 @@ pub(crate) fn parse_commits(text: &str) -> Vec<Listed> {
                 return None;
             }
             let author = fields.next()?.to_owned();
-            let time = fields.next()?.trim().parse::<i64>().ok()? * 1000;
+            let time = fields.next()?.trim().parse::<i64>().ok()?.checked_mul(1000)?;
             let committer = fields.next()?.to_owned();
             let author_address = fields.next()?.trim().to_owned();
             let committer_address = fields.next()?.trim().to_owned();
-            let committed = fields.next()?.trim().parse::<i64>().ok()? * 1000;
+            let committed = fields.next()?.trim().parse::<i64>().ok()?.checked_mul(1000)?;
             let another = committer != author || !committer_address.eq_ignore_ascii_case(&author_address);
             let committer = (!committer.is_empty() && another).then_some(committer);
             let summary = fields.next().unwrap_or_default().trim_end().chars().take(300).collect();
@@ -1612,7 +1612,8 @@ pub async fn commit(
     // Who wrote and committed it, told as for a list of commits.
     let another = committer != author || !committer_address.eq_ignore_ascii_case(author_address);
     // (A time git did not give, which it always does: as at the epoch for the author, the author's for the committer.)
-    let time = time.trim().parse::<i64>().unwrap_or(0) * 1000;
+    let ms = |seconds: &str| seconds.trim().parse::<i64>().ok().and_then(|at| at.checked_mul(1000));
+    let time = ms(time).unwrap_or(0);
     let listed = Listed {
         commit: CommitSummary {
             id: commit.clone(),
@@ -1625,7 +1626,7 @@ pub async fn commit(
         },
         author_address: author_address.to_owned(),
         committer_address: committer_address.to_owned(),
-        committed: committed.trim().parse::<i64>().map_or(time, |at| at * 1000),
+        committed: ms(committed).unwrap_or(time),
     };
     let named = crate::contributions::Authors::load(&state).await.name_one(listed);
     Ok(Json(CommitDetail {

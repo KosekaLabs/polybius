@@ -24,7 +24,8 @@ pub struct Held {
     pub handle: String,
     pub since: Timestamp,
     pub until: Option<Timestamp>,
-    /// Whether it is the handle the party's account was made with: their first row, held since their account was made.
+    /// Whether it is the handle the party's account was made with, written as it was made (a row brought in from what
+    /// came before never is: who held it before is not known).
     pub at_creation: bool,
 }
 
@@ -32,12 +33,7 @@ pub struct Held {
 pub async fn all(accounts: &Db) -> ApiResult<Vec<Held>> {
     let conn = accounts.conn().await;
     let mut rows = conn
-        .query(
-            "SELECT h.user_id, h.handle, h.since, h.until, COALESCE(h.since = u.created_at AND NOT EXISTS
-                 (SELECT 1 FROM handle_history e WHERE e.user_id = h.user_id AND e.since < h.since), 0)
-             FROM handle_history h LEFT JOIN users u ON u.id = h.user_id ORDER BY h.since, h.user_id",
-            (),
-        )
+        .query("SELECT user_id, handle, since, until, from_creation FROM handle_history ORDER BY since, user_id", ())
         .await?;
     let mut all = Vec::new();
     while let Some(row) = rows.next().await? {
@@ -55,8 +51,11 @@ pub async fn all(accounts: &Db) -> ApiResult<Vec<Held>> {
 /// `user` takes `handle` at `at`, as their account is made with it.
 pub async fn taken(conn: &turso::Connection, user: Id, handle: &str, at: Timestamp) -> turso::Result<()> {
     let handle = handle.to_lowercase();
-    conn.execute("INSERT INTO handle_history (user_id, handle, since) VALUES (?1, ?2, ?3)", (user, handle.as_str(), at))
-        .await?;
+    conn.execute(
+        "INSERT INTO handle_history (user_id, handle, since, from_creation) VALUES (?1, ?2, ?3, 1)",
+        (user, handle.as_str(), at),
+    )
+    .await?;
     free_for_the_version_before(conn, &[&handle]).await
 }
 
@@ -100,22 +99,47 @@ async fn free_for_the_version_before(conn: &turso::Connection, handles: &[&str])
 const KEPT_BEFORE: Timestamp = 30 * 24 * 60 * 60 * 1000;
 
 /// Brings the rows up to date with the accounts (see `reconcile`), at every start, before anything changes a handle:
-/// with the removals each workspace served knows (`users.removed_at`). What fails is said in the log and changes
-/// nothing; the next start tries again.
+/// with the removals each workspace of the installation knows (`users.removed_at`), those not served (archived, or
+/// that failed to open) read from their database as it is. A workspace that cannot be read is said in the log, and
+/// the removals only it knows are guessed until a later start reads them; what fails to be written changes nothing,
+/// and the next start tries again.
 pub async fn settle(install: &crate::workspaces::Installation) {
     let mut removed: HashMap<Id, Timestamp> = HashMap::new();
-    for state in install.all() {
+    let mut found = |agents: Vec<(Id, Timestamp)>| {
+        for (agent, at) in agents {
+            removed.entry(agent).and_modify(|first| *first = (*first).min(at)).or_insert(at);
+        }
+    };
+    let served = install.all();
+    let listed = crate::accounts::workspaces(&install.accounts).await.unwrap_or_else(|e| {
+        tracing::warn!("The installation's workspaces could not be listed, to read their removals: {e:?}");
+        Vec::new()
+    });
+    for row in &listed {
+        let read = match served.iter().find(|s| s.workspace.id == row.id) {
+            Some(state) => removals(&state.db).await.map_err(|e| e.to_string()),
+            None => match served.first().and_then(|first| crate::workspaces::layout_for(&first.layout, row)) {
+                Some(layout) if layout.database().is_file() => match Db::open_as_is(&layout.database().to_string_lossy()).await
+                {
+                    Ok(db) => removals(&db).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                _ => Err("it has no database".to_owned()),
+            },
+        };
+        match read {
+            Ok(agents) => found(agents),
+            Err(e) => tracing::warn!(
+                "The agents removed from the workspace {} could not be read (when each gave up its handle is guessed until \\
+                 they are): {e}",
+                row.slug
+            ),
+        }
+    }
+    for state in served.iter().filter(|s| !listed.iter().any(|row| row.id == s.workspace.id)) {
         match removals(&state.db).await {
-            Ok(found) => {
-                for (agent, at) in found {
-                    removed.entry(agent).and_modify(|first| *first = (*first).min(at)).or_insert(at);
-                }
-            }
-            Err(e) => {
-                // (Without its removals, an agent removed there would be held removed now, for good.)
-                tracing::warn!("Which handles were held when was not brought up to date (the next start tries again): {e}");
-                return;
-            }
+            Ok(agents) => found(agents),
+            Err(e) => tracing::warn!("The agents removed from a workspace could not be read (guessed until they are): {e}"),
         }
     }
     match reconcile(&install.accounts, &removed, crate::db::now()).await {
@@ -139,18 +163,22 @@ async fn removals(workspace: &Db) -> turso::Result<Vec<(Id, Timestamp)>> {
 /// Brings the rows up to date with the accounts as they are at `now`, the agents removed being `removed` (when each
 /// was): whatever this version did not write itself. That is the handles of before this table, and whatever a version
 /// before did on this data, brought back by a rollback (it writes no row, and a new account, a rename or a removal it
-/// made shows only in the accounts). A party whose open row is their handle now, with nothing of theirs left unread,
-/// stays as is; for the others, from their open row (or from their account's making, with no row):
+/// made shows only in the accounts). For each party:
 ///
-/// - each rename a version before recorded (`retired_handles`, given up `KEPT_BEFORE` before its `until`), after their
-///   open row began, ends the handle it names then;
+/// - each rename a version before recorded (`retired_handles`: given up `KEPT_BEFORE` before its `until`; one whose
+///   time is still to come is read once it has come) ends the handle it names then: after their open row began, as
+///   what happened since; before, it puts right what was guessed (an end no record told, or when the handle of their
+///   first row brought in from before was taken, never known);
 /// - a removed agent (`<handle>~<id>`) held `<handle>` until their removal, then holds `<handle>~<id>`;
 /// - a rename nothing recorded (their handle now not the one they held last) is taken to be now, the handle given up
-///   held until then: it was held at least until the last time anything said so, and its holder is the only one known.
+///   held until then: it was held at least until the last time anything said so, and its holder is the only one known;
+/// - a party with no row holds their handle since their account was made, though not as the one it was made with (who
+///   held it before, and whether they held another first, is not known).
 ///
-/// Then no two parties hold one handle at once: where two rows of it overlap, a time that was guessed (a rename
-/// nothing recorded, a removal no workspace served knows) gives way to one known, and otherwise the later holder took
-/// it when the earlier gave it up. Running it again changes nothing. The number of parties whose rows changed.
+/// What was guessed (a rename nothing recorded, a removal no workspace could tell) is kept as such (`guessed`), and
+/// replaced by the time a later start knows (a removal read then). Then no two parties hold one handle at once: where
+/// two rows of it overlap, a guessed end gives way to the other party's start, and otherwise the later holder took it
+/// when the earlier gave it up. Running it again changes nothing. The number of parties whose rows changed.
 pub async fn reconcile(accounts: &Db, removed: &HashMap<Id, Timestamp>, now: Timestamp) -> turso::Result<usize> {
     let conn = accounts.conn().await;
     let mut users = Vec::new();
@@ -160,15 +188,24 @@ pub async fn reconcile(accounts: &Db, removed: &HashMap<Id, Timestamp>, now: Tim
     }
     drop(rows);
     let mut stored = Vec::new();
-    let mut rows = conn.query("SELECT user_id, handle, since, until FROM handle_history ORDER BY since, rowid", ()).await?;
+    let mut rows = conn
+        .query("SELECT user_id, handle, since, until, guessed, from_creation FROM handle_history ORDER BY since, rowid", ())
+        .await?;
     while let Some(row) = rows.next().await? {
-        stored.push(Span { user: row.get(0)?, handle: row.get(1)?, since: row.get(2)?, until: row.get(3)?, guessed: false });
+        stored.push(Span {
+            user: row.get(0)?,
+            handle: row.get(1)?,
+            since: row.get(2)?,
+            until: row.get(3)?,
+            guessed: row.get::<i64>(4)? != 0,
+            from_creation: row.get::<i64>(5)? != 0,
+        });
     }
     drop(rows);
     let mut renames = Vec::new();
     let mut rows = conn.query("SELECT user_id, lower(handle), until FROM retired_handles", ()).await?;
     while let Some(row) = rows.next().await? {
-        renames.push((row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)? - KEPT_BEFORE));
+        renames.push((row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)?.saturating_sub(KEPT_BEFORE)));
     }
     drop(rows);
     let rebuilt = rebuilt(&users, &stored, &renames, removed, now);
@@ -182,8 +219,16 @@ pub async fn reconcile(accounts: &Db, removed: &HashMap<Id, Timestamp>, now: Tim
             conn.execute("DELETE FROM handle_history WHERE user_id = ?1", [*user]).await?;
             for span in rebuilt.iter().filter(|s| s.user == *user) {
                 conn.execute(
-                    "INSERT INTO handle_history (user_id, handle, since, until) VALUES (?1, ?2, ?3, ?4)",
-                    (span.user, span.handle.as_str(), span.since, span.until),
+                    "INSERT INTO handle_history (user_id, handle, since, until, guessed, from_creation)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (
+                        span.user,
+                        span.handle.as_str(),
+                        span.since,
+                        span.until,
+                        i64::from(span.guessed),
+                        i64::from(span.from_creation),
+                    ),
                 )
                 .await?;
             }
@@ -208,19 +253,38 @@ struct Account {
     created: Timestamp,
 }
 
-/// A row, as `reconcile` works it: whether its `until` was guessed (see `untangle`).
+/// A row, as `reconcile` works it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
     user: Id,
     handle: String,
     since: Timestamp,
     until: Option<Timestamp>,
+    /// Whether its end was guessed (see `untangle`), for a known time to replace.
     guessed: bool,
+    /// Whether it is the handle the account was made with, written as it was.
+    from_creation: bool,
 }
 
-/// The rows of `user`, as written (in a stable order, what was guessed not told).
-fn spans_of(spans: &[Span], user: Id) -> Vec<(&str, Timestamp, Option<Timestamp>)> {
-    let mut found: Vec<_> = spans.iter().filter(|s| s.user == user).map(|s| (s.handle.as_str(), s.since, s.until)).collect();
+impl Span {
+    /// `user` holds `handle` from `since` until `until`.
+    fn of(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Self {
+        Self { user, handle: handle.to_owned(), since, until, guessed, from_creation: false }
+    }
+
+    /// Whether it covers `at`.
+    fn covers(&self, at: Timestamp) -> bool {
+        self.since <= at && self.until.is_none_or(|until| at < until)
+    }
+}
+
+/// The rows of `user`, as written (in a stable order).
+fn spans_of(spans: &[Span], user: Id) -> Vec<(&str, Timestamp, Option<Timestamp>, bool, bool)> {
+    let mut found: Vec<_> = spans
+        .iter()
+        .filter(|s| s.user == user)
+        .map(|s| (s.handle.as_str(), s.since, s.until, s.guessed, s.from_creation))
+        .collect();
     found.sort();
     found
 }
@@ -236,35 +300,63 @@ fn rebuilt(
 ) -> Vec<Span> {
     let mut all = Vec::new();
     for user in users {
-        let mine: Vec<&Span> = stored.iter().filter(|s| s.user == user.id).collect();
-        let open = mine.iter().rposition(|s| s.until.is_none());
-        // Where what is known of them ends: their open row (its handle, since when), else their last row's end, else
-        // their account's making.
-        let (mut held, mut since) = match open {
-            Some(i) => (Some(mine[i].handle.clone()), mine[i].since),
-            None => (None, mine.last().and_then(|s| s.until).unwrap_or(user.created)),
-        };
-        let mut unread: Vec<(&str, Timestamp)> = renames
+        let mut mine: Vec<Span> = stored.iter().filter(|s| s.user == user.id).cloned().collect();
+        let mut recorded: Vec<(&str, Timestamp)> = renames
             .iter()
-            .filter(|(id, _, _)| *id == user.id)
-            .map(|(_, handle, at)| (handle.as_str(), (*at).min(now)))
-            .filter(|(_, at)| if mine.is_empty() { *at >= since } else { *at > since })
+            .filter(|(id, _, at)| *id == user.id && *at <= now)
+            .map(|(_, handle, at)| (handle.as_str(), *at))
             .collect();
-        if unread.is_empty() && held.as_deref() == Some(user.handle.as_str()) {
-            all.extend(mine.into_iter().cloned());
-            continue;
+        recorded.sort_by_key(|(_, at)| *at);
+        // Where what is known of them ends: their open row's start, else their last row's end, else their account's
+        // making. A rename recorded after it happened since; one before puts right what was guessed.
+        let known_until = match mine.iter().rposition(|s| s.until.is_none()) {
+            Some(i) => mine[i].since,
+            None => mine.iter().filter_map(|s| s.until).max().unwrap_or(user.created),
+        };
+        let mut unread = Vec::new();
+        for (handle, at) in recorded {
+            if mine.iter().any(|s| s.handle == handle && s.until == Some(at)) {
+                continue;
+            }
+            if mine.is_empty() || at > known_until {
+                if at >= user.created {
+                    unread.push((handle, at));
+                }
+            } else {
+                put_right(&mut mine, user.id, handle, at);
+            }
         }
-        unread.sort_by_key(|(_, at)| *at);
-        all.extend(mine.iter().enumerate().filter(|(i, _)| Some(*i) != open).map(|(_, s)| (*s).clone()));
-        let mut give_up = |handle: String, from: Timestamp, until: Timestamp, guessed: bool| {
-            if from < until {
-                all.push(Span { user: user.id, handle, since: from, until: Some(until), guessed });
+        // A removal now known ends the handle held until a time guessed.
+        if let Some((base, _)) = user.handle.split_once('~')
+            && let Some(&at) = removed.get(&user.id)
+        {
+            mine.sort_by_key(|s| s.since);
+            let open = mine.iter().rposition(|s| s.until.is_none() && s.handle == user.handle);
+            if let Some(k) = open.filter(|k| *k > 0)
+                && mine[k - 1].guessed
+                && mine[k - 1].handle == base
+            {
+                let at = at.clamp(mine[k - 1].since, now.max(mine[k - 1].since));
+                (mine[k - 1].until, mine[k - 1].guessed, mine[k].since) = (Some(at), false, at);
+            }
+        }
+        mine.sort_by_key(|s| s.since);
+        let mut current = mine.iter().rposition(|s| s.until.is_none()).map(|i| mine.remove(i));
+        let mut since = current.as_ref().map_or(known_until, |c| c.since);
+        let close = |span: Span, until: Timestamp, guessed: bool, mine: &mut Vec<Span>| {
+            if span.since < until {
+                mine.push(Span { until: Some(until), guessed, ..span });
             }
         };
         for (handle, at) in unread {
-            // (A handle held then that is not the one given up was given up for it unrecorded, before.)
-            let guessed = held.as_deref().is_some_and(|h| h != handle);
-            give_up(held.take().unwrap_or_else(|| handle.to_owned()), since, at, guessed);
+            match current.take() {
+                // (A handle held then that is not the one given up was given up for it unrecorded, before.)
+                Some(held) => {
+                    let guessed = held.handle != handle;
+                    close(held, at, guessed, &mut mine);
+                }
+                None => close(Span::of(user.id, handle, since, None, false), at, false, &mut mine),
+            }
             since = at;
         }
         let (now_held, until, guessed) = match user.handle.split_once('~') {
@@ -274,27 +366,53 @@ fn rebuilt(
             },
             None => (user.handle.as_str(), now.max(since), true),
         };
-        match held {
-            Some(h) if h == user.handle => {}
+        match current {
+            Some(held) if held.handle == user.handle => {
+                mine.push(held);
+                all.extend(mine);
+                continue;
+            }
             // Held since their open row, or the last rename recorded, until now (or their removal), unrecorded.
-            Some(h) => {
-                let other = h != now_held;
-                give_up(h, since, until, guessed || other);
+            Some(held) => {
+                let other = held.handle != now_held;
+                close(held, until, guessed || other, &mut mine);
                 since = until;
             }
             // A removed agent, their handle then unrecorded: held until their removal.
             None if now_held != user.handle => {
-                give_up(now_held.to_owned(), since, until, guessed);
+                close(Span::of(user.id, now_held, since, None, false), until, guessed, &mut mine);
                 since = until;
             }
             None => {}
         }
-        all.push(Span { user: user.id, handle: user.handle.clone(), since, until: None, guessed: false });
+        mine.push(Span::of(user.id, &user.handle, since, None, false));
+        all.extend(mine);
     }
     // The rows of parties no longer here (none), as they were.
     all.extend(stored.iter().filter(|s| !users.iter().any(|u| u.id == s.user)).cloned());
     untangle(&mut all);
     all
+}
+
+/// Puts right the rows of `user` (`mine`) with a rename recorded within them: they gave up `handle` at `at`. A row of
+/// that handle whose end was guessed ends then (and the next begins then); a first row of another handle, brought in
+/// from before (when they took it was never known), began then, `handle` held before it. Anything else stays as
+/// written, this version's rows telling what happened as it did.
+fn put_right(mine: &mut Vec<Span>, user: Id, handle: &str, at: Timestamp) {
+    mine.sort_by_key(|s| s.since);
+    let Some(i) = mine.iter().position(|s| s.covers(at)) else { return };
+    if mine[i].handle == handle {
+        if let Some(guessed) = mine[i].until.filter(|_| mine[i].guessed) {
+            (mine[i].until, mine[i].guessed) = (Some(at), false);
+            if let Some(next) = mine[i + 1..].iter_mut().find(|s| s.since == guessed) {
+                next.since = at;
+            }
+        }
+    } else if i == 0 && !mine[0].from_creation {
+        let before = Span::of(user, handle, mine[0].since, Some(at), false);
+        mine[0].since = at;
+        mine.insert(0, before);
+    }
 }
 
 /// Makes sure no two parties hold one handle at once: where a row of a handle ends after another party's row of it
@@ -376,6 +494,16 @@ impl Holders {
         self.parties.contains(&user).then_some(user)
     }
 
+    /// Who gave up `handle` last before `at`, if one of them and no one held it at `at` (free since they gave it up).
+    pub fn gave_up(&self, handle: &str, at: Timestamp) -> Option<Id> {
+        let rows = self.by_handle.get(&handle.to_lowercase())?;
+        if rows.iter().any(|h| h.since <= at && h.until.is_none_or(|until| at < until)) {
+            return None;
+        }
+        let user = rows.iter().filter(|h| h.until.is_some_and(|until| until <= at)).max_by_key(|h| h.until)?.user;
+        self.parties.contains(&user).then_some(user)
+    }
+
     /// The handle `user` held at `at`, if any.
     pub fn held_by(&self, user: Id, at: Timestamp) -> Option<&str> {
         self.by_handle
@@ -448,6 +576,9 @@ mod tests {
         assert_eq!(holders.holder("nobody", 0), None);
         assert_eq!(holders.holder("eve", 20), None);
         assert!(holders.known("aria") && !holders.known("nobody") && !holders.known("eve"));
+        // Free between Aria and Bo: last Aria's; never while anyone holds it, nor before anyone did.
+        assert_eq!(holders.gave_up("aria", 250), Some(1));
+        assert_eq!((holders.gave_up("aria", 150), holders.gave_up("aria", 300), holders.gave_up("ari", 0)), (None, None, None));
         let aria: Vec<(&str, bool)> = holders.of_user(1).into_iter().map(|(h, first)| (h.handle.as_str(), first)).collect();
         assert_eq!(aria, [("aria", true), ("ari", false)]);
         assert_eq!(holders.of_user(2).into_iter().map(|(_, first)| first).collect::<Vec<_>>(), [false]);
@@ -459,7 +590,7 @@ mod tests {
     }
 
     fn span(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
-        Span { user, handle: handle.into(), since, until, guessed }
+        Span::of(user, handle, since, until, guessed)
     }
 
     #[test]

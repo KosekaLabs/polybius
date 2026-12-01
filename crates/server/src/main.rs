@@ -658,6 +658,9 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     }
     // (Which handle each party held when: what this version did not write itself, before anything changes a handle.)
     handle_history::settle(&install).await;
+    // (The signers' list as the history and every workspace's parties are now: what a version before wrote, or the
+    // history just brought up to date, would leave it behind.)
+    signing::write_allowed_signers(&state).await;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;
