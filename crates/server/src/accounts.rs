@@ -289,7 +289,8 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // with, written as it was (what was made under it before is theirs too), `workspace_id`, the workspace of the
     // agent who held it (none: a person's): an agent's handle is its workspace's alone, so agents of two workspaces
     // may hold one at once, and `seen`, the last start that saw a row held still (they held it at least until then,
-    // should a version before change it with nothing recorded).
+    // should a version before change it with nothing recorded). `retired_handles_read` keeps the renames recorded
+    // (migration 7) the last start read: only those are freed for the version before, as this one frees a handle.
     "
     CREATE TABLE handle_history (
         user_id INTEGER NOT NULL,
@@ -303,6 +304,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
+    CREATE TABLE retired_handles_read (
+        user_id INTEGER NOT NULL,
+        handle TEXT NOT NULL,
+        until INTEGER NOT NULL
+    );
     ",
 ];
 
@@ -1327,8 +1333,11 @@ mod tests {
                 "UPDATE users SET created_at = 0 WHERE id = {aria};
                  DELETE FROM handle_history WHERE user_id = {aria};
                  INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES
-                    ('bob', {bo}, NULL, {until}), ('ari', {aria}, 1, {until}), ('zed', {bo}, NULL, {until})",
-                bo = bo.id
+                    ('bob', {bo}, NULL, {until}), ('ari', {aria}, 1, {until}), ('zed', {bo}, NULL, {until}),
+                    ('anc', {ada}, NULL, {anc})",
+                bo = bo.id,
+                ada = ada.id,
+                anc = 1 + 30 * day,
             ))
             .await
             .unwrap();
@@ -1341,16 +1350,19 @@ mod tests {
             }
             all
         };
-        // While no start has brought them into the history (one failed to), they stay, for the next to read: Di takes
-        // @bob, and nothing goes.
+        // While no start has read them (one failed to), they stay, for the next to read: Di takes @bob, and nothing
+        // goes.
         let di = add_person(&*state.accounts.conn().await, "di", "Di", state.workspace.id, Role::Member, now()).await.unwrap();
         change(&state.accounts, di, Change { username: Some("bob"), ..Default::default() }).await.unwrap();
-        assert_eq!(kept().await, ["ari", "bob", "zed"]);
+        assert_eq!(kept().await, ["anc", "ari", "bob", "zed"]);
         change(&state.accounts, di, Change { username: Some("di"), ..Default::default() }).await.unwrap();
         let (none, homes) = (std::collections::HashMap::new(), std::collections::HashMap::new());
         crate::handle_history::reconcile(&state.accounts, &none, &homes, &[], now()).await.unwrap();
         // Ada takes @bob: it is no one's hold any more, there as here.
         change(&state.accounts, ada.id, Change { username: Some("bob"), ..Default::default() }).await.unwrap();
+        assert_eq!(kept().await, ["anc", "ari", "zed"]);
+        // A record the start read but that told nothing (given up before Ada's account was made) goes all the same.
+        change(&state.accounts, di, Change { username: Some("anc"), ..Default::default() }).await.unwrap();
         assert_eq!(kept().await, ["ari", "zed"]);
         // The agent removed: what it held goes, as the version before did.
         remove_agent(&state.accounts, &state.db, state.workspace.id, aria).await.unwrap();
