@@ -160,7 +160,8 @@ pub async fn log(state: &AppState, agent: Id, asker: Id, place: Place, kind: &st
 }
 
 /// `log`, for a notice following up `asker`'s request of the message `request`, if any.
-async fn log_for(state: &AppState, agent: Id, asker: Id, request: Option<Id>, place: Place, kind: &str, words: &str) {
+/// Answers whether it was kept (its row written).
+async fn log_for(state: &AppState, agent: Id, asker: Id, request: Option<Id>, place: Place, kind: &str, words: &str) -> bool {
     let (channel_id, thread_root) = place;
     let words = if words.chars().count() > LONGEST {
         format!("{}… (cut here)", words.chars().take(LONGEST).collect::<String>())
@@ -175,6 +176,7 @@ async fn log_for(state: &AppState, agent: Id, asker: Id, request: Option<Id>, pl
             (agent, asker, channel_id, thread_root, kind, words.as_str(), crate::db::now(), request),
         )
         .await;
+    let written = kept.is_ok();
     let pruned = match kept {
         Ok(_) => {
             conn.execute(
@@ -189,6 +191,7 @@ async fn log_for(state: &AppState, agent: Id, asker: Id, request: Option<Id>, pl
     if let Err(e) = pruned {
         tracing::warn!("A notice to agent {agent} could not be kept: {e}");
     }
+    written
 }
 
 // Notices no session could take.
@@ -222,10 +225,16 @@ pub struct Undelivered<'a> {
 /// could not start (`problem`): so it is never lost, it is logged as undelivered (the agent's `notices` show it so),
 /// written into the workspace's error log, and given again every `RETRY_EVERY` for a day, through restarts, until a
 /// session takes it, still following up the request it was for (see `retry_undelivered`).
-pub async fn keep_undelivered(state: &AppState, agent: &User, channel: &Channel, kept: Undelivered<'_>, words: &str, problem: &str) {
+/// Answers whether it was kept: if not (its row could not be written), nothing gives it again, and the caller gives it
+/// some other way.
+#[must_use]
+pub async fn keep_undelivered(state: &AppState, agent: &User, channel: &Channel, kept: Undelivered<'_>, words: &str, problem: &str) -> bool {
     let Undelivered { asker, request, thread_root, kind } = kept;
     let place = (channel.id, thread_root);
-    log_for(state, agent.id, asker, request, place, &format!("{UNDELIVERED}{kind}"), words).await;
+    if !log_for(state, agent.id, asker, request, place, &format!("{UNDELIVERED}{kind}"), words).await {
+        tracing::warn!("{} could not be told its {kind} ({problem}), nor could it be kept to be told again", agent.username);
+        return false;
+    }
     let text = format!(
         "{} could not be told its {kind}, as no session of its could start ({problem}): Polybius tells it again every {} \
          minutes, for a day.",
@@ -235,6 +244,7 @@ pub async fn keep_undelivered(state: &AppState, agent: &User, channel: &Channel,
     tracing::warn!("{text}");
     let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, &agent.display_name, text);
     crate::logbook::write_workspace(state, entry.in_place(channel, thread_root)).await;
+    true
 }
 
 /// Says how giving again the undelivered notice `id` went (`taken`: a session took it): taken, its undelivered entry
@@ -416,7 +426,7 @@ mod tests {
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         let words = "A note from Polybius: your watch 7 fired.";
         let kept = Undelivered { asker: bo.id, request: Some(7), thread_root: Some(1), kind: "watch" };
-        keep_undelivered(&state, agent, &team, kept, words, "it could not start").await;
+        assert!(keep_undelivered(&state, agent, &team, kept, words, "it could not start").await);
         // Its notices show it, undelivered.
         let got = logged(&state, agent.id, None, None, 10).await;
         assert_eq!((got.len(), got[0].kind.as_str(), got[0].words.as_str()), (1, "undelivered watch", words));
