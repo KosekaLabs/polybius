@@ -1,11 +1,20 @@
-//! Polybius's updates. Polybius follows a git source as a project follows a dependency under Phased Versioning. The
-//! source is any git address (`https://`, `ssh://`, `git://`, `file://`, `user@host:path`) or a folder on the server:
-//! the project's public repository unless the admin chooses another (`POLYBIUS_UPDATE_SOURCE` gives its first value, at
-//! the first start). What it follows there is a version branch (`v1`, `v2`…: fixes and features, never a breaking
-//! change), `dev` (for those who develop Polybius: every new commit is an update), or a tag (`v1-alameda.0`: one
-//! version, kept). Unless someone chooses, it follows the version branch the running build came from, else `v1`.
+//! Polybius's updates. Polybius updates from one of two places, as an admin chooses (`update_mode`):
 //!
-//! A check is cheap: `git ls-remote` of the source, every 6 hours, when the Updates section opens and when asked,
+//! - **Its releases** (the default for a new installation): the signed releases of the project's repository on GitHub
+//!   (`update_releases`, the project's own unless the admin chooses another). It downloads the archive built for its
+//!   machine, checks its signature, and installs it: nothing is built on the server (see `releases`).
+//! - **Developer mode**: a git source, as a project follows a dependency under Phased Versioning, built on the server.
+//!   The source is any git address (`https://`, `ssh://`, `git://`, `file://`, `user@host:path`) or a folder on the
+//!   server (`update_source`; `POLYBIUS_UPDATE_SOURCE` gives it at the first start, in developer mode). An installation
+//!   from before the choice whose source is not the project's own repository stays in developer mode; one that
+//!   followed the project's own repository moves to its releases.
+//!
+//! What it follows is a version (`v1`, `v2`…: fixes and features, never a breaking change: in developer mode the
+//! version branch, from its releases the newest release tagged in that version), a tag (`v1-alameda.0`: one version,
+//! kept), and in developer mode `dev` (for those who develop Polybius: every new commit is an update) or any other
+//! branch. Unless someone chooses, it follows the version the running build came from, else `v1`.
+//!
+//! In developer mode, a check is cheap: `git ls-remote` of the source, every 6 hours, when the Updates section opens and when asked,
 //! comparing the commit of what is followed with the one the running build came from. Only when they differ does it
 //! fetch that commit into the build folder, to list the new commits. It also tells when a newer version is out: a newer
 //! version branch than the one followed ("Polybius v2 is out", never moved to by itself: a new version may need care),
@@ -35,7 +44,7 @@ use axum::{
     extract::{Path as UrlPath, State},
 };
 use polybius_protocol::{
-    EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
+    EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateMode, UpdateState, Updates,
     User,
     access::{self, Act, Standing},
 };
@@ -50,8 +59,10 @@ use crate::{
     layout::Layout,
 };
 
-/// The source followed unless the admin chooses another: the project's public repository.
+/// Developer mode's source unless the admin chooses another: the project's public repository.
 pub const DEFAULT_SOURCE: &str = "https://github.com/KosekaLabs/polybius";
+/// The repository whose releases Polybius installs unless the admin chooses another: the project's own, on GitHub.
+pub const DEFAULT_RELEASES: &str = "https://github.com/KosekaLabs/polybius";
 /// The version branch followed when nothing says which.
 const FIRST_VERSION: u32 = 1;
 /// How often the source is checked unless the admin chooses (`update_every`, in minutes), and how often at most.
@@ -69,7 +80,10 @@ const FETCH_TIME: Duration = Duration::from_secs(10 * 60);
 const LISTED: usize = 30;
 const TAGS_OFFERED: usize = 30;
 
-/// The settings: the source, and what is followed there.
+/// The settings: where Polybius updates from (`releases` or `developer`), the repository whose releases it installs,
+/// developer mode's source, and what is followed.
+const MODE: &str = "update_mode";
+const RELEASES: &str = "update_releases";
 const SOURCE: &str = "update_source";
 const FOLLOWS: &str = "update_follows";
 /// Whether updates install by itself (`on`), and how often the source is checked, in minutes.
@@ -195,6 +209,30 @@ pub fn checked_source(given: &str) -> Result<String, String> {
     Err(wrong())
 }
 
+/// A repository whose releases Polybius installs, as given, checked: its address on GitHub (or on a server of GitHub's
+/// own, as a company hosts one), `https://host/owner/name`, without `.git` or a trailing `/`; plain `http://` only on
+/// the loopback. Else why not.
+pub fn checked_repository(given: &str) -> Result<String, String> {
+    let wrong = || "A repository's releases are at its address on GitHub: https://github.com/owner/name.".to_owned();
+    let given = given.trim().trim_end_matches('/');
+    let given = given.strip_suffix(".git").unwrap_or(given);
+    let (scheme, rest) = given.split_once("://").ok_or_else(wrong)?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [host, owner, name] = parts.as_slice() else { return Err(wrong()) };
+    let plain = |part: &str| {
+        !part.is_empty() && !part.starts_with('.') && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    let host_name = host.rsplit_once(':').map_or(*host, |(name, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) && !port.is_empty() { name } else { "" }
+    });
+    let loopback = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
+    let host_ok = !host_name.is_empty() && host_name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.[]:".contains(&b));
+    if !host_ok || !plain(owner) || !plain(name) || !(scheme == "https" || (scheme == "http" && loopback)) {
+        return Err(wrong());
+    }
+    Ok(given.to_owned())
+}
+
 /// What git needs to reach a source, besides `Git::command`'s clean environment: only the usual transports (never one
 /// that runs a command), never a question (ssh's included), and the server's ssh agent, proxies and certificates.
 pub fn remote_env(command: &mut Command) {
@@ -268,7 +306,39 @@ pub(crate) async fn look(state: &AppState, source: &str) -> Result<BTreeMap<Stri
     Ok(refs_in(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// The source followed: as chosen, else set the first time (see `establish`).
+/// Where Polybius updates from: as chosen, else as set the first time (see `establish`).
+pub async fn mode(state: &AppState) -> ApiResult<UpdateMode> {
+    if let Some(mode) = setting(&state.accounts, MODE).await?.and_then(|m| mode_named(&m)) {
+        return Ok(mode);
+    }
+    establish(state).await?;
+    Ok(setting(&state.accounts, MODE).await?.and_then(|m| mode_named(&m)).unwrap_or_default())
+}
+
+/// The mode a setting names.
+fn mode_named(name: &str) -> Option<UpdateMode> {
+    match name {
+        "releases" => Some(UpdateMode::Releases),
+        "developer" => Some(UpdateMode::Developer),
+        _ => None,
+    }
+}
+
+/// How the setting names a mode.
+fn mode_name(mode: UpdateMode) -> &'static str {
+    match mode {
+        UpdateMode::Releases => "releases",
+        UpdateMode::Developer => "developer",
+    }
+}
+
+/// The repository whose releases Polybius installs: as chosen, else the project's own.
+pub async fn releases(state: &AppState) -> ApiResult<String> {
+    Ok(setting(&state.accounts, RELEASES).await?.filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_RELEASES.to_owned()))
+}
+
+/// Developer mode's source: as chosen (or given at the first start, see `establish`), else the project's own
+/// repository.
 pub async fn source(state: &AppState) -> ApiResult<String> {
     if let Some(source) = setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty()) {
         return Ok(source);
@@ -277,7 +347,7 @@ pub async fn source(state: &AppState) -> ApiResult<String> {
     Ok(setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_SOURCE.to_owned()))
 }
 
-/// What is followed unless someone chooses: the version branch the running build came from, else `v1`.
+/// What is followed unless someone chooses: the version the running build came from, else `v1`.
 fn default_follow() -> Follow {
     match deploy::FOLLOWED.and_then(Follow::parse) {
         Some(Follow::Version(generation) | Follow::Tag { generation, .. }) => Follow::Version(generation),
@@ -285,26 +355,39 @@ fn default_follow() -> Follow {
     }
 }
 
-/// What is followed: as chosen, else the default.
+/// What is followed: as chosen, else the default (from releases, a branch chosen in developer mode is not followed:
+/// the default is).
 pub async fn follows(state: &AppState) -> ApiResult<Follow> {
-    Ok(setting(&state.accounts, FOLLOWS).await?.and_then(|f| Follow::parse(&f)).unwrap_or_else(default_follow))
+    let chosen = setting(&state.accounts, FOLLOWS).await?.and_then(|f| Follow::parse(&f));
+    let releases = mode(state).await? == UpdateMode::Releases;
+    Ok(chosen.filter(|f| !releases || !matches!(f, Follow::Branch(_))).unwrap_or_else(default_follow))
 }
 
-/// Sets the source the first time, kept from then on: `POLYBIUS_UPDATE_SOURCE`, else the project's own repository.
+/// Sets where Polybius updates from the first time, kept from then on. `POLYBIUS_UPDATE_SOURCE`, given at the first
+/// start, is developer mode's source, and the mode. Else an installation from before the choice keeps developer mode
+/// when its source is not the project's own repository (a folder on the server, say), and moves to the releases when
+/// it is; a new one installs the releases.
 pub async fn establish(state: &AppState) -> ApiResult<()> {
-    if setting(&state.accounts, SOURCE).await?.is_some_and(|s| !s.is_empty()) {
-        return Ok(());
-    }
-    let given = std::env::var("POLYBIUS_UPDATE_SOURCE").ok().filter(|s| !s.trim().is_empty());
-    let first = match given.as_deref().map(checked_source) {
-        Some(Ok(source)) => source,
-        Some(Err(why)) => {
-            tracing::warn!("POLYBIUS_UPDATE_SOURCE is not taken: {why}");
-            DEFAULT_SOURCE.to_owned()
+    let had_source = setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty());
+    let mut given = None;
+    if had_source.is_none()
+        && let Some(env) = std::env::var("POLYBIUS_UPDATE_SOURCE").ok().filter(|s| !s.trim().is_empty())
+    {
+        match checked_source(&env) {
+            Ok(source) => {
+                set_setting(&state.accounts, SOURCE, Some(&source)).await?;
+                given = Some(source);
+            }
+            Err(why) => tracing::warn!("POLYBIUS_UPDATE_SOURCE is not taken: {why}"),
         }
-        None => DEFAULT_SOURCE.to_owned(),
-    };
-    set_setting(&state.accounts, SOURCE, Some(&first)).await
+    }
+    if setting(&state.accounts, MODE).await?.and_then(|m| mode_named(&m)).is_none() {
+        let own = |source: &str| source.trim_end_matches('/').trim_end_matches(".git") == DEFAULT_SOURCE;
+        let developer = given.is_some() || had_source.is_some_and(|source| !own(&source));
+        let mode = if developer { UpdateMode::Developer } else { UpdateMode::Releases };
+        set_setting(&state.accounts, MODE, Some(mode_name(mode))).await?;
+    }
+    Ok(())
 }
 
 /// Whether Polybius can replace its own files with `access`: it is the server's user's to change.
@@ -345,7 +428,9 @@ pub fn managed(layout: &Layout) -> Option<String> {
 struct Checked {
     /// When it was made.
     at: i64,
-    /// What it checked: the source, and what was followed there; and the commit of the version running then.
+    /// What it checked: where from (the releases of a repository, or developer mode's source), and what was followed
+    /// there; and the commit of the version running then.
+    mode: UpdateMode,
     source: String,
     follows: String,
     running: Option<String>,
@@ -388,9 +473,28 @@ fn last() -> Option<Checked> {
     LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// The last check, if it checked what is followed now.
-fn last_of(source: &str, follow: &Follow) -> Option<Checked> {
-    last().filter(|c| c.source == source && c.follows == follow.name())
+/// The last check, if it checked what is followed now, where it is followed.
+fn last_of(place: &Place) -> Option<Checked> {
+    last().filter(|c| c.mode == place.mode && c.source == place.source && c.follows == place.follow.name())
+}
+
+/// Where updates come from now: the mode, the place (the repository whose releases are installed, or developer
+/// mode's source), and what is followed there.
+#[derive(Clone, Debug)]
+pub(crate) struct Place {
+    pub mode: UpdateMode,
+    pub source: String,
+    pub follow: Follow,
+}
+
+/// Where updates come from now (see `Place`).
+pub(crate) async fn place(state: &AppState) -> ApiResult<Place> {
+    let mode = mode(state).await?;
+    let source = match mode {
+        UpdateMode::Releases => releases(state).await?,
+        UpdateMode::Developer => source(state).await?,
+    };
+    Ok(Place { mode, source, follow: follows(state).await? })
 }
 
 /// Whether a check is under way.
@@ -449,10 +553,17 @@ pub fn check_soon(state: &AppState) {
     if UNDER_WAY.swap(true, Ordering::Relaxed) {
         return;
     }
+    /// Says the check is over once it is, even when it never ends (its runtime stopped under it).
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            UNDER_WAY.store(false, Ordering::Relaxed);
+        }
+    }
     let state = state.clone();
     tokio::spawn(async move {
+        let _over = Over;
         check(&state).await;
-        UNDER_WAY.store(false, Ordering::Relaxed);
     });
 }
 
@@ -531,11 +642,15 @@ async fn install_by_itself(state: &AppState) {
 async fn checked(state: &AppState, running: Option<&str>) -> Checked {
     let at = now();
     let running = running.map(str::to_owned);
-    let (source, follow) = match (source(state).await, follows(state).await) {
-        (Ok(source), Ok(follow)) => (source, follow),
-        _ => return Checked { at, running, problem: Some("Its settings could not be read".into()), ..Checked::default() },
+    let Ok(Place { mode, source, follow }) = place(state).await else {
+        return Checked { at, running, problem: Some("Its settings could not be read".into()), ..Checked::default() };
     };
-    let mut checked = Checked { at, source: source.clone(), follows: follow.name(), running, ..Checked::default() };
+    let mut checked = Checked { at, mode, source: source.clone(), follows: follow.name(), running, ..Checked::default() };
+    if mode == UpdateMode::Releases {
+        checked.problem = Some("This version cannot install releases yet: choose developer mode".into());
+        checked.choices = vec![follow.name()];
+        return checked;
+    }
     let refs = match look(state, &source).await {
         Ok(refs) => refs,
         Err(why) => {
@@ -684,13 +799,16 @@ fn commits_in(text: &str) -> Vec<UpdateCommit> {
 
 /// The updates, as those who may update see them.
 pub async fn overview(state: &AppState) -> ApiResult<Updates> {
-    let source = source(state).await?;
-    let follow = follows(state).await?;
-    let checked = last_of(&source, &follow);
+    let place = place(state).await?;
+    let follow = place.follow.clone();
+    let checked = last_of(&place);
     let managed = managed(&state.layout);
     let can_roll_back = managed.is_none() && deploy::can_roll_back(&state.layout);
     let checked_ref = checked.as_ref();
     Ok(Updates {
+        mode: place.mode,
+        releases: releases(state).await?,
+        release: None,
         follows: follow.name(),
         running: RunningVersion {
             commit: deploy::COMMIT.map(str::to_owned),
@@ -714,25 +832,41 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
         can_roll_back,
         problem: if managed.is_some() { None } else { deploy::cannot_start(state).await },
         managed,
-        source,
+        source: source(state).await?,
         automatic: automatic(state).await,
         every_minutes: every(state).await,
     })
 }
 
-/// Changes, each if given: the source (empty: the project's own; `who`, if given, must be an admin), what is followed
-/// (empty: the default).
+/// Changes, each if given: where Polybius updates from, the repository whose releases it installs, developer mode's
+/// source (an address left empty: the project's own; for these three `who`, if given, must be an admin), what is
+/// followed (empty: the default; from releases, a version or a tag).
 pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) -> ApiResult<()> {
+    if (form.mode.is_some() || form.releases.is_some() || form.source.is_some())
+        && let Some(who) = who
+    {
+        crate::access::require_of(&state.db, who, Act::ChangeUpdateSource).await?;
+    }
+    // (Where it updates from is settled first, from the settings as they were: a source given alone changes no mode.)
+    establish(state).await?;
+    if let Some(repository) = &form.releases {
+        let repository = if repository.trim().is_empty() {
+            DEFAULT_RELEASES.to_owned()
+        } else {
+            checked_repository(repository).map_err(|e| ApiError::BadRequest(e.into()))?
+        };
+        set_setting(&state.accounts, RELEASES, Some(&repository)).await?;
+    }
     if let Some(source) = &form.source {
-        if let Some(who) = who {
-            crate::access::require_of(&state.db, who, Act::ChangeUpdateSource).await?;
-        }
         let source = if source.trim().is_empty() {
             DEFAULT_SOURCE.to_owned()
         } else {
             checked_source(source).map_err(|e| ApiError::BadRequest(e.into()))?
         };
         set_setting(&state.accounts, SOURCE, Some(&source)).await?;
+    }
+    if let Some(mode) = form.mode {
+        set_setting(&state.accounts, MODE, Some(mode_name(mode))).await?;
     }
     if let Some(follows) = &form.follows {
         if follows.trim().is_empty() {
@@ -747,6 +881,16 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
                     .into(),
                 )
             })?;
+            if matches!(follow, Follow::Branch(_)) && mode(state).await? == UpdateMode::Releases {
+                return Err(ApiError::BadRequest(
+                    format!(
+                        "Polybius installs releases: it follows a version (v1) or a tag (v1-alameda.0), not {}. A \
+                         branch is followed in developer mode.",
+                        follow.name()
+                    )
+                    .into(),
+                ));
+            }
             set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
         }
     }
@@ -776,8 +920,10 @@ async fn start_update(
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
-    let source = source(state).await?;
-    let follow = follows(state).await?;
+    let Place { mode, source, follow } = place(state).await?;
+    if mode == UpdateMode::Releases {
+        return Err(ApiError::BadRequest("This version cannot install releases yet: choose developer mode.".into()));
+    }
     let refs = look(state, &source)
         .await
         .map_err(|why| ApiError::BadRequest(words("The source could not be reached: {why}.").with("why", why)))?;
@@ -882,7 +1028,10 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
         }
         said
     };
-    let mut lines = vec![format!("Polybius follows {} of {}.", u.follows, u.source)];
+    let mut lines = vec![match u.mode {
+        UpdateMode::Releases => format!("Polybius installs the releases of {}, following {}.", u.releases, u.follows),
+        UpdateMode::Developer => format!("Polybius is in developer mode: it builds {} of {}.", u.follows, u.source),
+    }];
     lines.push(match &u.running.commit {
         Some(commit) => format!("It runs {}.", named(u.running.follows.as_deref(), commit)),
         None => "It runs a version built by hand: which commit is not known.".to_owned(),
@@ -1038,8 +1187,8 @@ pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
 
 /// Starts a check of the source when the last one is not recent, or checked something else (it runs on its own).
 pub async fn check_if_stale(state: &AppState) {
-    let (Ok(source), Ok(follow)) = (source(state).await, follows(state).await) else { return };
-    if last_of(&source, &follow).is_none_or(|c| now() - c.at > FRESH) {
+    let Ok(place) = place(state).await else { return };
+    if last_of(&place).is_none_or(|c| now() - c.at > FRESH) {
         check_soon(state);
     }
 }
@@ -1054,7 +1203,7 @@ pub async fn edit(
     updaters_only(&state, &me).await?;
     to_completion(async move {
         choose(&state, Some(&me), &form).await?;
-        if form.source.is_some() || form.follows.is_some() {
+        if form.mode.is_some() || form.releases.is_some() || form.source.is_some() || form.follows.is_some() {
             check_soon(&state);
         }
         Ok(Json(overview(&state).await?))
@@ -1162,8 +1311,14 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
+    /// Sets developer mode's source and what is followed, each if given, in developer mode.
     async fn set(state: &AppState, source: Option<&str>, follows: Option<&str>) {
-        let form = EditUpdates { source: source.map(str::to_owned), follows: follows.map(str::to_owned) };
+        let form = EditUpdates {
+            mode: Some(UpdateMode::Developer),
+            source: source.map(str::to_owned),
+            follows: follows.map(str::to_owned),
+            ..EditUpdates::default()
+        };
         choose(state, None, &form).await.unwrap();
     }
 
@@ -1233,9 +1388,9 @@ mod tests {
         set(&state, Some(&source.to_string_lossy()), Some("")).await;
         check(&state).await;
         let shown = overview(&state).await.unwrap();
-        assert_eq!((shown.follows.as_str(), shown.target.map(|t| t.id)), ("v1", Some(three.clone())));
+        assert_eq!((shown.follows.as_str(), shown.target.clone().map(|t| t.id)), ("v1", Some(three.clone())));
         assert_eq!(shown.newer, ["v2"]);
-        assert!(shown.checked_at.is_some() && shown.check_problem.is_none() && !shown.checking);
+        assert!(shown.checked_at.is_some() && shown.check_problem.is_none() && !shown.checking, "{shown:?}");
         assert_eq!(shown.running, RunningVersion { commit: None, follows: None, built_at: deploy::built_at(&state.layout) });
         assert!(mark_for(&users[0]) && !mark_for(&users[1]));
         drop(state);
@@ -1291,12 +1446,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_installation_follows_the_projects_own_repository() {
+    async fn a_new_installation_installs_the_projects_own_releases() {
         let (state, data, _) = people("updates-new").await;
-        assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
+        assert_eq!(releases(&state).await.unwrap(), DEFAULT_RELEASES);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        // (Developer mode's source, were it chosen: the project's own repository.)
+        assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
+        let shown = overview(&state).await.unwrap();
+        assert_eq!((shown.mode, shown.releases.as_str()), (UpdateMode::Releases, DEFAULT_RELEASES));
+        assert!(described(&state).await.unwrap().starts_with(&format!(
+            "Polybius installs the releases of {DEFAULT_RELEASES}, following v1."
+        )));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_installation_from_before_the_choice_keeps_its_way() {
+        // Its source a repository on the server: developer mode, as it was, following what it followed.
+        let (state, data, _) = people("updates-before-local").await;
+        set_setting(&state.accounts, SOURCE, Some("/srv/ada/polybius.git")).await.unwrap();
+        set_setting(&state.accounts, FOLLOWS, Some("dev")).await.unwrap();
+        establish(&state).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        assert_eq!(source(&state).await.unwrap(), "/srv/ada/polybius.git");
+        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
+        // A source given alone changes no mode; the mode, once chosen, stays.
+        set(&state, Some("https://github.com/KosekaLabs/polybius"), None).await;
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        // Its source the project's own repository: it installs its releases now (a branch followed falls back to the
+        // version it runs).
+        let (state, data, _) = people("updates-before-own").await;
+        set_setting(&state.accounts, SOURCE, Some("https://github.com/KosekaLabs/polybius.git")).await.unwrap();
+        set_setting(&state.accounts, FOLLOWS, Some("dev")).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
+        assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        // From releases, a branch is not followed; a version or a tag is.
+        let branch = EditUpdates { follows: Some("dev".into()), ..EditUpdates::default() };
+        assert!(matches!(choose(&state, None, &branch).await, Err(ApiError::BadRequest(_))));
+        let tag = EditUpdates { follows: Some("v1-alameda.2".into()), ..EditUpdates::default() };
+        choose(&state, None, &tag).await.unwrap();
+        assert_eq!(follows(&state).await.unwrap().name(), "v1-alameda.2");
+        // Another repository's releases: its address on GitHub, checked.
+        let elsewhere = EditUpdates { releases: Some(" https://github.com/ada/polybius.git/ ".into()), ..EditUpdates::default() };
+        choose(&state, None, &elsewhere).await.unwrap();
+        assert_eq!(releases(&state).await.unwrap(), "https://github.com/ada/polybius");
+        let wrong = EditUpdates { releases: Some("http://example.com/ada/polybius".into()), ..EditUpdates::default() };
+        assert!(matches!(choose(&state, None, &wrong).await, Err(ApiError::BadRequest(_))));
+        let default = EditUpdates { releases: Some(String::new()), ..EditUpdates::default() };
+        choose(&state, None, &default).await.unwrap();
+        assert_eq!(releases(&state).await.unwrap(), DEFAULT_RELEASES);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn release_repositories_are_addresses_on_github() {
+        for (given, kept) in [
+            ("https://github.com/KosekaLabs/polybius", "https://github.com/KosekaLabs/polybius"),
+            ("https://github.com/ada/polybius.git", "https://github.com/ada/polybius"),
+            ("https://git.example.com/ada/polybius/", "https://git.example.com/ada/polybius"),
+            ("http://127.0.0.1:8123/ada/polybius", "http://127.0.0.1:8123/ada/polybius"),
+            ("http://localhost/ada/polybius", "http://localhost/ada/polybius"),
+        ] {
+            assert_eq!(checked_repository(given).as_deref(), Ok(kept), "{given}");
+        }
+        for wrong in [
+            "",
+            "github.com/ada/polybius",
+            "http://github.com/ada/polybius",
+            "https://github.com/ada",
+            "https://github.com/ada/polybius/releases",
+            "https://github.com/../polybius",
+            "git@github.com:ada/polybius.git",
+            "https://github.com/ada/poly bius",
+            "file:///srv/polybius",
+        ] {
+            assert!(checked_repository(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[tokio::test]
@@ -1362,6 +1592,10 @@ mod tests {
         // Only the admin changes the source.
         let elsewhere = data.join("elsewhere.git").to_string_lossy().into_owned();
         let moved = EditUpdates { source: Some(elsewhere.clone()), ..EditUpdates::default() };
+        let to_releases = EditUpdates { mode: Some(UpdateMode::Releases), ..EditUpdates::default() };
+        assert!(forbidden(&edit_as(bo, to_releases).await));
+        let repository = EditUpdates { releases: Some("https://example.com/ada/polybius".into()), ..EditUpdates::default() };
+        assert!(forbidden(&edit_as(bo, repository).await));
         assert!(forbidden(&edit_as(bo, moved.clone()).await));
         assert_eq!(edit_as(ada, moved).await.unwrap().0.source, elsewhere);
         let wrong = EditUpdates { source: Some("ext::sh".into()), ..EditUpdates::default() };
