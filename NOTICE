@@ -65,3 +65,7 @@ This product includes the following third-party works, under their own licenses:
   (https://creativecommons.org/licenses/by/4.0/): its weights are not in this
   product, but the server downloads them from that page to transcribe voice
   messages, and runs them with its own code (crates/server/src/transcribe/).
+- The public keys of Node.js's releasers (crates/server/src/tools/node-release-keys.asc),
+  from https://github.com/nodejs/release-keys (Copyright 2019 Devin Canterberry,
+  licensed under the MIT License): the keys its keys.list names, with which the
+  server checks the signature of each Node.js release it installs as a tool.
