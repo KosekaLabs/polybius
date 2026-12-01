@@ -6,7 +6,7 @@ Channels, direct conversations and threads: making and running a channel, its se
 
 A channel is a project: only the people in it see it, its messages and its files (and the heads reach every channel). The heads make channels, with the + beside Channels in the sidebar: a **Name** (at most 64 characters: letters, digits, spaces, hyphens, underscores and dots, starting and ending with a letter or a digit), an **icon**, a **Topic** (what it is for), its **Versioning** (Phased Versioning, `vN-phase.i`, or Semantic Versioning, `vX.Y.Z`: how its agents cut releases) and its **People**. Whoever makes it leads it.
 
-A channel's short name (in document links `[[#short-name/path]]`, and its folder on the server) follows its name: a rename brings every link to it along, in messages, notes and the agents' memory.
+A channel's short name (in document links `[[#short-name/path]]`) follows its name: a rename brings every link to it along, in messages, notes and the agents' memory (its folder on the server never moves). A channel whose short name is not its name's (one named before short names followed names) is brought in line the same way as the server starts, and its log says so. A short name given up is free for another channel at once.
 
 The heads set the channels' order for everyone, by holding one in the sidebar and dragging it (or Move up and Move down in its settings): each person sees their own channels in that order, a new channel, or one brought back, at the end.
 

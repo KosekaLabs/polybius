@@ -282,7 +282,7 @@
 	"It has no branch to bring in.": "Ce dépôt n’a aucune branche à importer.",
 	"It is now @{handle}.": "Il s’appelle maintenant @{handle}.",
 	"They are now @{handle}.": "Son identifiant est maintenant @{handle}.",
-	"How people mention them, as @handle. Their old handle stays theirs for 30 days.": "Le nom par lequel on le mentionne, en @identifiant. L’ancien lui reste réservé 30 jours.",
+	"How people mention them, as @handle. Their old handle is free for anyone at once.": "Le nom par lequel on le mentionne, en @identifiant. L’ancien est aussitôt libre pour quiconque.",
 	"It merges cleanly now: there is nothing left to resolve.": "La fusion se fait maintenant sans conflit : il ne reste rien à résoudre.",
 	"Its code, without the team's notes, in a public repository.": "Son code, sans les notes de l’équipe, dans un dépôt public.",
 	"Its models could not be listed: {problem}.": "Ses modèles n’ont pas pu être listés : {problem}.",

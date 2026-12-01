@@ -237,7 +237,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_head_changes_a_person_s_handle_and_the_old_one_stays_theirs_a_while() {
+    async fn a_head_changes_a_person_s_handle_and_the_old_one_is_free_at_once() {
         let (state, data, users) = crate::deploy::tests::people("person-handle").await;
         let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
         let s = || State(state.clone());
@@ -251,10 +251,12 @@ mod tests {
         assert!(matches!(taken, Err(ApiError::Conflict(_))));
         let Json(bob) = edit(s(), as_now(&state, ada).await, Path(bo.id), handle(" Bob ")).await.unwrap();
         assert_eq!((bob.id, bob.username.as_str()), (bo.id, "bob"));
-        // @bo stays his a while: no one else takes it, and a mention with it still reaches him.
-        assert!(crate::accounts::username_taken(&state.accounts, "bo", Some(ada.id)).await.unwrap());
-        assert!(!crate::accounts::username_taken(&state.accounts, "bo", Some(bo.id)).await.unwrap());
-        assert_eq!(crate::mentions::keep(&state, "@bo?").await, format!("<@{}>?", bo.id));
+        // @bo is free at once: a mention with it names no one, and anyone may take it.
+        assert!(!crate::accounts::username_taken(&state.accounts, "bo", Some(ada.id)).await.unwrap());
+        assert_eq!(crate::mentions::keep(&state, "@bo?").await, "@bo?");
+        let Json(ada_now) = edit(s(), as_now(&state, ada).await, Path(ada.id), handle("bo")).await.unwrap();
+        assert_eq!((ada_now.id, ada_now.username.as_str()), (ada.id, "bo"));
+        assert_eq!(crate::mentions::keep(&state, "@bo?").await, format!("<@{}>?", ada.id));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

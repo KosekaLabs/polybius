@@ -192,19 +192,6 @@ pub(crate) fn party_asking<'a>(written: &[String], parties: &'a [User]) -> Resul
     }
 }
 
-/// What a trailer names (`@handle`, a handle or a name), as it names a party now: a handle that no party holds but
-/// that one had a while ago (`former`, by handle, lowercase) as that party's handle now; anything else as written.
-fn now_named(written: &str, parties: &[User], former: &std::collections::HashMap<String, Id>) -> String {
-    let handle = written.strip_prefix('@').unwrap_or(written).to_lowercase();
-    if parties.iter().any(|p| !p.removed && p.username == handle) {
-        return written.to_owned();
-    }
-    match former.get(&handle).and_then(|id| parties.iter().find(|p| p.id == *id && !p.removed)) {
-        Some(party) => format!("@{}", party.username),
-        None => written.to_owned(),
-    }
-}
-
 /// A name or an address as git keeps it: without what it drops at either end (spaces and `.,:;<>"\'`).
 fn bare(text: &str) -> &str {
     text.trim_matches(|c: char| c <= ' ' || ".,:;<>\"\\'".contains(c))
@@ -445,10 +432,6 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         .unwrap_or_else(|| copy.channel.clone());
     let now_of = |user: &User| parties.iter().find(|p| p.id == user.id).cloned().unwrap_or_else(|| user.clone());
     let me_now = now_of(me);
-    // (A handle renamed a while ago still names its party: see `mentions::RETIRED_FOR`.)
-    let former: std::collections::HashMap<String, Id> =
-        crate::mentions::retired(&state.accounts, Some(state.workspace.id)).await.into_iter().rev().collect();
-    let named_now = |written: &str| now_named(written, &parties, &former);
     // Whom the work was for, when it was for one person: whose commits name no one.
     let only = match copy.askers.as_slice() {
         [one] => parties.iter().find(|p| p.id == *one).cloned(),
@@ -463,10 +446,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         // For whom it is.
         let asked: Result<User, String> = match commit.asked_by.as_slice() {
             [] => Ok(only.clone().unwrap_or_else(|| me_now.clone())),
-            written => {
-                let written: Vec<String> = written.iter().map(|w| named_now(w)).collect();
-                party_asking(&written, &parties).cloned()
-            }
+            written => party_asking(written, &parties).cloned(),
         };
         let party = asked.as_ref().ok();
         if let Some(party) = party
@@ -489,7 +469,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         // Whom it credits, if anyone: the party (and how their commits name them), or what names no one, as written.
         let credited: Result<Option<(&User, Person)>, String> = match &commit.credit {
             Credit::Nobody => Ok(None),
-            Credit::Named(handle) => match parties.iter().find(|p| p.username == named_now(handle).trim_start_matches('@')) {
+            Credit::Named(handle) => match parties.iter().find(|p| p.username == *handle) {
                 Some(user) => {
                     let chosen = crate::signing::choices(state, user).await;
                     Ok(Some((user, Person::of(user, &state.public_origin).also(&chosen.identity))))
@@ -1214,19 +1194,6 @@ mod tests {
         assert_eq!(credit("feat: a\n\nAuthor: Bo <bo@x>"), Credit::Unclear("Author: Bo <bo@x>".into()));
         assert_eq!(credit("feat: a\n\nAuthor: @bo\nAuthor: @cy"), Credit::Unclear("@bo, @cy".into()));
         assert_eq!(credit("feat: a\n\nAuthor: @b"), Credit::Unclear("Author: @b".into()));
-    }
-
-    #[test]
-    fn a_handle_renamed_a_while_ago_still_names_its_party() {
-        let mut bo = user("bob", "Bo", None);
-        bo.id = 8;
-        let parties = [user("ada", "Ada", None), bo];
-        let former: std::collections::HashMap<String, Id> = [("bo".to_owned(), 8), ("cy".to_owned(), 9)].into();
-        assert_eq!(now_named("@bo", &parties, &former), "@bob");
-        assert_eq!(now_named("Bo", &parties, &former), "@bob");
-        // A handle someone holds now is theirs; one whose party is gone, as written.
-        assert_eq!(now_named("@ada", &parties, &former), "@ada");
-        assert_eq!(now_named("@cy", &parties, &former), "@cy");
     }
 
     #[test]

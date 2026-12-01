@@ -312,14 +312,19 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
     crate::open_in(install, layout, db, row).await
 }
 
-/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its scheduled wake-ups, who is here,
-/// the time spent, the drafts. (The agent's requests still waiting wait on, through restarts, but for those of kinds no
-/// longer made, retired: see `approvals`.)
+/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its channels' slugs in line with
+/// their names, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
+/// wait on, through restarts, but for those of kinds no longer made, retired: see `approvals`.)
 pub async fn start(state: &AppState) {
     crate::mentions::convert(state).await;
     crate::approvals::retire(state).await;
     crate::harness::setting::migrate(&state.db).await;
     crate::agents::ensure(state).await;
+    // (Before any agent's session starts, so that each has the channels under the slugs their names make.)
+    let settled = crate::slugs::settle(state).await;
+    if settled > 0 {
+        tracing::info!("{settled} channels' slugs were brought in line with their names");
+    }
     crate::wakeups::start(state);
     crate::due::start(state);
     crate::agent_jobs::start(state);
