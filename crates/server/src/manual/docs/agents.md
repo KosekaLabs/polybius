@@ -4,7 +4,7 @@ How a workspace's AI agents work, as people see them: asking one, what it is giv
 
 ## Asking an agent
 
-An agent is a party like any other: everyone has a direct conversation with it, and mentioning it (`@handle`) in a channel asks it there, in the thread if the mention is in one. In a direct conversation it answers every message; in a channel, only when mentioned (each agent mentioned answers). It works for whoever asked: with that person's rights in the workspace (see `roles`), checking what they may have before it tells or does it.
+An agent is a party like any other: everyone has a direct conversation with it, and mentioning it (`@handle`) in a channel it is a member of asks it there, in the thread if the mention is in one. A mention never makes it a member: a channel's leads or a head add it in the channel's settings, and mentioned in a channel it is not in, it is not asked. In a direct conversation it answers every message; in a channel, only when mentioned (each agent mentioned answers). It works for whoever asked: with that person's rights in the workspace (see `roles`), checking what they may have before it tells or does it.
 
 While it works, it shows what it is doing beside its name (thinking, reading, editing, running a command…), its draft appears live as it writes its answer, and it answers new messages between its steps. What it says is only what it sends: its own messages, never Polybius's notices.
 

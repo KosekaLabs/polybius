@@ -937,7 +937,6 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
     };
     unmerged::forget(state, channel.id, &held.branch).await;
     // Told in the channel as the agent's push (each commit's notice as from whom it is attributed to, now approved).
-    let channel = crate::chat::add_member(state, channel.clone(), agent.id).await.unwrap_or(channel);
     crate::announce::said_in_channel(state, &agent, channel.id, &channel.name, &repo, &before).await;
     if let Some(notice) = &landed.notice {
         crate::ended::notice(state, &channel, &agent, None, &notice.clone().into()).await;
