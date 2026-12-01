@@ -1,9 +1,11 @@
 //! Timed blocks: a transcript written as speech and pauses with their times, for voice messages,
 //! files and the agents' `transcribe` alike. A block of speech runs from its first word to its last; a pause, from the
 //! end of the speech before it to the start of the next, once no one speaks for `PAUSE` seconds; a block of speech that
-//! runs long is cut at the end of a sentence. Each block is a line, its times first: `[0:12–0:31] …what was said.`, and
-//! a pause `[0:31–0:36] …`. A recording heard as one block with no pause is written as its text alone: its times would
-//! say only its length.
+//! runs long is cut at the end of a sentence. The quiet before the first word and after the last, from the start of the
+//! stretch heard and to its end, is a pause too when it lasts as long, so the blocks span the whole stretch and show
+//! where speech may have been missed. Each block is a line, its times first: `[0:12–0:31] …what was said.`, and a pause
+//! `[0:31–0:36] …`. A recording heard as one block with no pause is written as its text alone: its times would say only
+//! its length. Nothing heard is no block at all, however long the quiet.
 
 use super::Word;
 
@@ -29,9 +31,14 @@ fn ends_sentence(word: &str) -> bool {
     word.trim_end_matches(['"', '\'', '»', '”', ')', '’']).ends_with(['.', '?', '!', '…', '。', '？', '！'])
 }
 
-/// The words (in the order said, their times from the recording's start) as blocks of speech and pauses.
-pub fn blocks(words: &[Word]) -> Vec<Block> {
+/// The words (in the order said, their times from the recording's start) heard in the stretch `from` to `to` (in
+/// seconds, as their times count them) as blocks of speech and pauses, the quiet at either end of it included.
+pub fn blocks(words: &[Word], from: f64, to: f64) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
+    let Some(first) = words.first() else { return blocks };
+    if first.from - from >= PAUSE {
+        blocks.push(Block { from, to: first.from, said: None });
+    }
     let mut current: Option<(f64, f64, Vec<&str>)> = None;
     for word in words {
         if let Some((from, to, said)) = current.as_mut() {
@@ -54,8 +61,11 @@ pub fn blocks(words: &[Word]) -> Vec<Block> {
             None => current = Some((word.from, word.to, vec![&word.text])),
         }
     }
-    if let Some((from, to, said)) = current {
-        blocks.push(Block { from, to, said: Some(said.join(" ")) });
+    if let Some((from, last, said)) = current {
+        blocks.push(Block { from, to: last, said: Some(said.join(" ")) });
+        if to - last >= PAUSE {
+            blocks.push(Block { from: last, to, said: None });
+        }
     }
     blocks
 }
@@ -142,7 +152,7 @@ mod tests {
     #[test]
     fn speech_and_pauses_with_their_times() {
         let words = said(&[(0.5, 0.9, "Call"), (1.0, 1.4, "Bo."), (4.0, 4.5, "Then"), (4.6, 5.2, "Cy.")]);
-        let got = blocks(&words);
+        let got = blocks(&words, 0.0, 5.5);
         assert_eq!(
             got,
             [
@@ -156,10 +166,32 @@ mod tests {
         assert_eq!(lines(&got[2..], 3600.0), "[1:00:04–1:00:05] Then Cy.");
         assert_eq!(plain(&written(&got, 0.0)), "Call Bo. Then Cy.");
         // One block alone: its text, with no times.
-        assert_eq!(written(&blocks(&words[..2]), 0.0), "Call Bo.");
-        assert_eq!(lines(&blocks(&words[..2]), 0.0), "[0:00–0:01] Call Bo.");
+        assert_eq!(written(&blocks(&words[..2], 0.0, 1.5), 0.0), "Call Bo.");
+        assert_eq!(lines(&blocks(&words[..2], 0.0, 1.5), 0.0), "[0:00–0:01] Call Bo.");
         assert_eq!(plain("Call Bo.\nThen [Cy] came."), "Call Bo. Then [Cy] came.");
-        assert!(blocks(&[]).is_empty() && written(&[], 0.0).is_empty());
+        // Nothing heard: no block, however long the quiet.
+        assert!(blocks(&[], 0.0, 60.0).is_empty() && written(&[], 0.0).is_empty());
+    }
+
+    #[test]
+    fn the_quiet_at_either_end_is_a_pause_too() {
+        let words = said(&[(4.0, 4.5, "Call"), (4.6, 5.2, "Bo.")]);
+        let speech = Block { from: 4.0, to: 5.2, said: Some("Call Bo.".into()) };
+        // Four seconds of quiet before the first word.
+        let got = blocks(&words, 0.0, 6.0);
+        assert_eq!(got, [Block { from: 0.0, to: 4.0, said: None }, speech.clone()]);
+        assert_eq!(written(&got, 0.0), "[0:00–0:04] …\n[0:04–0:05] Call Bo.");
+        assert_eq!(plain(&written(&got, 0.0)), "Call Bo.");
+        // Twenty after the last.
+        let got = blocks(&said(&[(0.3, 0.9, "Call"), (1.0, 1.4, "Bo.")]), 0.0, 21.4);
+        assert_eq!(written(&got, 0.0), "[0:00–0:01] Call Bo.\n[0:01–0:21] …");
+        // Both, in a stretch of a file (from 5:30 to 6:10): its own edges.
+        let got = blocks(&said(&[(341.0, 341.5, "Call"), (341.6, 342.0, "Bo.")]), 330.0, 370.0);
+        assert_eq!(written(&got, 0.0), "[5:30–5:41] …\n[5:41–5:42] Call Bo.\n[5:42–6:10] …");
+        // Under two seconds at either end: no pause, and one block alone is its text.
+        let got = blocks(&words, 2.1, 7.1);
+        assert_eq!(got, [speech]);
+        assert_eq!(written(&got, 0.0), "Call Bo.");
     }
 
     #[test]
@@ -183,14 +215,14 @@ mod tests {
                 Word { from, to: from + 0.4, text: if i % 10 == 9 { "end.".into() } else { "word".into() } }
             })
             .collect();
-        let got = blocks(&words);
+        let got = blocks(&words, 0.0, 50.0);
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got[0].said.as_deref().unwrap().ends_with("end."));
         assert!((got[0].to - 34.9).abs() < 1e-9 && (got[1].from - 35.0).abs() < 1e-9, "{got:?}");
         // With no end of a sentence at all, a block still ends past a minute.
         let flat: Vec<Word> =
             (0..300).map(|i| Word { from: f64::from(i) * 0.5, to: f64::from(i) * 0.5 + 0.4, text: "word".into() }).collect();
-        assert!(blocks(&flat).iter().all(|b| b.to - b.from <= LONGEST + 0.5));
+        assert!(blocks(&flat, 0.0, 150.0).iter().all(|b| b.to - b.from <= LONGEST + 0.5));
         assert!(ends_sentence("fini.»") && ends_sentence("why?") && !ends_sentence("Dr"));
     }
 }

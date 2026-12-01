@@ -289,7 +289,8 @@ mod tests {
     // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
     #[test]
     fn a_live_transcription_amiss_is_transcribed_whole() {
-        let heard = Heard { words: vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }], speech: 1.0 };
+        let words = vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }];
+        let heard = Heard { words, speech: 1.0, from: 0.0, to: 1.2 };
         assert_eq!(kept_live(1, Some(Ok(heard.clone()))), Some(heard));
         assert_eq!(kept_live(1, Some(Err("nothing heard".into()))), None);
         assert_eq!(kept_live(1, None), None);
