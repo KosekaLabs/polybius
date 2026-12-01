@@ -1201,7 +1201,68 @@ fn exchange_paths(current: &Path, old: &Path) -> std::io::Result<()> {
             return Err(error);
         }
     }
-    exchange_by_renames(current, old)
+    if std::fs::symlink_metadata(current).is_ok_and(|meta| meta.is_file()) {
+        exchange_files(current, old)
+    } else {
+        exchange_by_renames(current, old)
+    }
+}
+
+/// Exchanges the files `current` and `old` (programs) where they cannot be at once, never leaving `current` without
+/// one: `current` kept at `current.swap` too (the very file, a second link to it, which keeps its identity: see
+/// `keep_beside`), then `old` renamed over `current`, then `current.swap` renamed to `old`, each step written to the
+/// disk. A stop in between leaves `current.swap`, which the next start puts right (see `not_beside_itself`). If a step
+/// fails, what was done is undone the same way, and both are as they were (unless an undo fails too, which the error
+/// says). What another exchange left at `current.swap` goes first if it is either program; else nothing is done.
+fn exchange_files(current: &Path, old: &Path) -> std::io::Result<()> {
+    let swap = beside(current, ".swap");
+    if std::fs::symlink_metadata(&swap).is_ok() {
+        if !(same_program(current, &swap) || same_program(old, &swap)) {
+            return Err(std::io::Error::other(format!(
+                "what an exchange left at {} is neither {} nor {}: it stays, for the next start to put back",
+                swap.display(),
+                current.display(),
+                old.display()
+            )));
+        }
+        remove(&swap)?;
+    }
+    keep_beside(current, &swap)?;
+    sync_folder(current);
+    if let Err(e) = renamed(old, current) {
+        let _ = remove(&swap);
+        sync_folder(current);
+        return Err(e);
+    }
+    sync_folder(current);
+    if let Err(e) = renamed(&swap, old) {
+        // (`current` holds what was `old`, `swap` what was `current`: the one kept at `old` too, the other put back.)
+        let undone = keep_beside(current, old).and_then(|()| renamed(&swap, current));
+        sync_folder(current);
+        return match undone {
+            Ok(()) => Err(e),
+            Err(undo) => Err(std::io::Error::other(format!(
+                "{e}, and the exchange could not be undone ({undo}): what was {} is at {}",
+                current.display(),
+                swap.display()
+            ))),
+        };
+    }
+    sync_folder(current);
+    Ok(())
+}
+
+/// Whether `a` and `b` are the very same program: the same file, or a copy of it with its time and its bytes (see
+/// `keep_beside`).
+fn same_program(a: &Path, b: &Path) -> bool {
+    let (Ok(one), Ok(other)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else { return false };
+    if !(one.is_file() && other.is_file()) {
+        return false;
+    }
+    let identity = crate::rollback::Identity::of(a);
+    let alike = one.len() == other.len() && one.modified().ok() == other.modified().ok();
+    (identity.is_some() && identity == crate::rollback::Identity::of(b))
+        || (alike && std::fs::read(a).ok().is_some_and(|bytes| std::fs::read(b).ok() == Some(bytes)))
 }
 
 /// Exchanges `current` and `old` by three renames (`current` going to `current.rollback` meanwhile): if one fails,
@@ -2130,36 +2191,64 @@ fn beside_web(web: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// A program beside the one in place (`.old`) that is the very program in place (the very file, or a copy of it with its
-/// time: see `keep_beside`): an update's swap stopped after it kept the program in place beside it, before
-/// it put the new one in its place (see `swap_in`). It is no version before, and goes: a rollback to it would put the
-/// update's backup back under the same version. So does a copy of it that a stop cut short (`.old.part`).
+/// The programs beside the one in place (`exe`) as a start finds them after a stop in the middle of a swap or an
+/// exchange, put right before anything looks at them. A program beside it (`.old`) that is the very program in place
+/// (the very file, or a copy of it with its time: see `keep_beside`): an update's swap stopped after it kept the program
+/// in place beside it, before it put the new one in its place (see `swap_in`). It is no version before, and goes: a
+/// rollback to it would put the update's backup back under the same version. So does a copy of it that a stop cut
+/// short (`.old.part`). Then what an exchange of programs left at `.swap` (see `exchange_files`): the program in place
+/// itself (it stopped before the one beside came in place) goes; else the one that was in place, which goes beside it
+/// as `.old` if none is there (it stopped before it went there).
 fn not_beside_itself(layout: &Layout, exe: &Path) {
+    let log = layout.update_log();
     let old = beside(exe, ".old");
     let part = beside(&old, ".part");
     if std::fs::symlink_metadata(&part).is_ok() {
         match remove(&part) {
-            Ok(()) => note(
-                &layout.update_log(),
-                "Polybius stopped as an update copied the program in place beside it: the copy, cut short, goes.",
-            ),
+            Ok(()) => note(&log, "Polybius stopped as an update copied the program in place beside it: the copy, cut short, goes."),
             Err(e) => tracing::error!("{} (a copy cut short) could not be removed: {e}", part.display()),
         }
     }
-    let (Ok(a), Ok(b)) = (std::fs::symlink_metadata(exe), std::fs::symlink_metadata(&old)) else { return };
-    let alike = a.is_file() && b.is_file() && a.len() == b.len() && a.modified().ok() == b.modified().ok();
-    let same = crate::rollback::Identity::of(exe) == crate::rollback::Identity::of(&old)
-        || (alike && std::fs::read(exe).ok().is_some_and(|bytes| std::fs::read(&old).ok() == Some(bytes)));
-    if !same {
+    if same_program(exe, &old) {
+        match std::fs::remove_file(&old) {
+            Ok(()) => note(
+                &log,
+                "Polybius stopped as an update kept the program in place beside it, before it put the new one in its \
+                 place: what was kept beside it, the very program in place, goes.",
+            ),
+            Err(e) => tracing::error!("{} (the program in place itself) could not be removed: {e}", old.display()),
+        }
+    }
+    let swap = beside(exe, ".swap");
+    if std::fs::symlink_metadata(&swap).is_err() {
         return;
     }
-    match std::fs::remove_file(&old) {
-        Ok(()) => note(
-            &layout.update_log(),
-            "Polybius stopped as an update kept the program in place beside it, before it put the new one in its \
-             place: what was kept beside it, the very program in place, goes.",
-        ),
-        Err(e) => tracing::error!("{} (the program in place itself) could not be removed: {e}", old.display()),
+    if same_program(exe, &swap) {
+        match std::fs::remove_file(&swap) {
+            Ok(()) => note(
+                &log,
+                "Polybius stopped as it exchanged the program in place with the one beside it, before that one came in \
+                 place: what it kept aside, the very program in place, goes.",
+            ),
+            Err(e) => tracing::error!("{} (the program in place itself) could not be removed: {e}", swap.display()),
+        }
+    } else if std::fs::symlink_metadata(&old).is_err() {
+        match renamed(&swap, &old) {
+            Ok(()) => {
+                sync_folder(exe);
+                note(
+                    &log,
+                    "Polybius stopped as it exchanged the program in place with the one beside it, before the one that \
+                     was in place went beside it: it goes there now.",
+                );
+            }
+            Err(e) => tracing::error!("{} could not be put beside the program in place: {e}", swap.display()),
+        }
+    } else {
+        tracing::error!(
+            "{} is neither the program in place nor missing beside it: it stays, for a person to look at",
+            swap.display()
+        );
     }
 }
 
@@ -2170,11 +2259,12 @@ fn recover_with(
     commit: Option<&str>,
     exec: impl FnOnce() -> std::io::Error,
 ) -> Result<(), String> {
-    let data = recover_data_with(layout, exe, crate::rollback::By::Start);
-    let in_place = exe.and_then(|exe| record_follows(layout, exe));
+    // (The programs first: a rollback stopped in the middle is judged by the one in place and the one beside it.)
     if let Some(exe) = exe {
         not_beside_itself(layout, exe);
     }
+    let data = recover_data_with(layout, exe, crate::rollback::By::Start);
+    let in_place = exe.and_then(|exe| record_follows(layout, exe));
     web_follows(layout, commit, read_record(layout).previous.as_deref());
     let Some(exe) = exe else { return data.map(drop) };
     // (Data that cannot be made whole never keeps a version just installed from its rollback by itself.)
@@ -3535,6 +3625,64 @@ pub(crate) mod tests {
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(reads(&root.join(&left[0])).as_deref(), Some("old"));
         assert!(!beside(&current, ".rollback").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_exchange_of_programs_never_leaves_none_in_place_and_a_start_ends_one_stopped_half_way() {
+        let root = std::env::temp_dir().join(format!("polybius-deploy-exchange-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let layout = crate::layout::Layout::within(root.join("data"));
+        let (current, old, swap) = (root.join("polybius"), root.join("polybius.old"), root.join("polybius.swap"));
+        std::fs::write(&current, "new").unwrap();
+        std::fs::write(&old, "old").unwrap();
+        let all = || (reads(&current), reads(&old), reads(&swap));
+        let (new, was) = (Some("new".to_owned()), Some("old".to_owned()));
+        let before = crate::rollback::Identity::of(&current);
+        exchange_files(&current, &old).unwrap();
+        assert_eq!(all(), (was.clone(), new.clone(), None));
+        // The program set beside is the very file that was in place (its identity kept: see `record_follows`).
+        assert!(before.is_some() && crate::rollback::Identity::of(&old) == before);
+        // The third rename fails (what was in place, going beside): the exchange is undone, nothing left aside.
+        crate::rollback::tests::fail_once(&root, "polybius.old");
+        assert!(exchange_files(&current, &old).is_err());
+        assert_eq!(all(), (was.clone(), new.clone(), None));
+        // The second (the one beside, coming in place): the program kept aside goes.
+        crate::rollback::tests::fail_once(&root, "polybius");
+        assert!(exchange_files(&current, &old).is_err());
+        assert_eq!(all(), (was.clone(), new.clone(), None));
+        // No second link on this disk: a copy with its time, the same.
+        crate::rollback::tests::fail_once(&root, "polybius.swap");
+        exchange_files(&current, &old).unwrap();
+        assert_eq!(all(), (new.clone(), was.clone(), None));
+        // Its undo fails too: the program that was in place is said to be aside, and a start puts it beside.
+        crate::rollback::tests::fail(&root, "", Some("polybius.old"));
+        let problem = exchange_files(&current, &old).unwrap_err().to_string();
+        crate::rollback::tests::fail(&root, "", None);
+        assert!(problem.contains(&swap.display().to_string()), "{problem}");
+        assert_eq!(all(), (was.clone(), None, new.clone()));
+        not_beside_itself(&layout, &current);
+        assert_eq!(all(), (was.clone(), new.clone(), None));
+        // A stop after the program in place was kept aside, before the one beside came in place: what was kept goes.
+        std::fs::hard_link(&current, &swap).unwrap();
+        not_beside_itself(&layout, &current);
+        assert_eq!(all(), (was.clone(), new.clone(), None));
+        // A copy of it, the same.
+        copied_with_time(&current, &swap).unwrap();
+        not_beside_itself(&layout, &current);
+        assert_eq!(all(), (was.clone(), new.clone(), None));
+        // Something else aside, the one beside there too: nothing is touched, nor exchanged.
+        std::fs::write(&swap, "else").unwrap();
+        not_beside_itself(&layout, &current);
+        assert!(exchange_files(&current, &old).is_err());
+        assert_eq!(all(), (was.clone(), new.clone(), Some("else".to_owned())));
+        // A stop at the very end, before the one beside went aside: a start after it finds a left-over the program
+        // beside, which the next exchange drops.
+        std::fs::remove_file(&swap).unwrap();
+        std::fs::hard_link(&old, &swap).unwrap();
+        exchange_files(&current, &old).unwrap();
+        assert_eq!(all(), (new.clone(), was.clone(), None));
         let _ = std::fs::remove_dir_all(&root);
     }
 
