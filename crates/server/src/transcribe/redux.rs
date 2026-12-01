@@ -19,7 +19,7 @@ const D_MODEL: usize = 1024;
 const HEADS: usize = 8;
 const LAYERS: usize = 24;
 use super::{
-    boost::{Boost, Boosting},
+    boost::{Boost, Boosting, Mark},
     kernel::GROUP,
 };
 /// The longest piece heard at once, in seconds.
@@ -496,8 +496,12 @@ pub(super) fn argmax(v: &[f32]) -> usize {
 /// The joint as the decoder sees it: the logits of a frame, the tokens' then the durations', as the prediction net
 /// stands; and the prediction net stepped by each token taken.
 trait Heads {
+    /// What the prediction net holds, to go back to.
+    type Saved;
     fn logits(&mut self, frame: usize) -> &[f32];
     fn took(&mut self, token: usize);
+    fn save(&self) -> Self::Saved;
+    fn restore(&mut self, saved: Self::Saved);
 }
 
 /// The TDT decoding's rule: the blank, the durations the joint chooses among, and how many tokens a frame may hold.
@@ -509,29 +513,65 @@ struct Rule<'a> {
 
 /// Greedy TDT decoding over `frames` frames: at each step, the likeliest token (the hints weighed in, `boosting`) and
 /// the likeliest duration; a token stays on its frame unless its duration moves on, the blank moves on a frame at
-/// least, and `max_symbols` tokens on one frame move on too. The tokens, each with its frame and its duration.
-fn greedy(frames: usize, rule: &Rule, boosting: &mut Boosting, heads: &mut impl Heads) -> Vec<(usize, usize, usize)> {
+/// least, and `max_symbols` tokens on one frame move on too. A token taken for a hint (not the model's own best) is on
+/// trial until the word of the hint it began is whole: if the model writes something else first, or the decoding
+/// ends mid-word, the decoding goes back to it and takes the next best, passing it over. The tokens, each with its
+/// frame and its duration.
+fn greedy<H: Heads>(frames: usize, rule: &Rule, boosting: &mut Boosting, heads: &mut H) -> Vec<(usize, usize, usize)> {
+    /// Where the decoding stood as it took a token for a hint, to go back to, and the token.
+    struct Trial<S> {
+        t: usize,
+        on_frame: usize,
+        tokens: usize,
+        boosting: Mark,
+        heads: S,
+        token: usize,
+    }
     let vocab = rule.blank + 1;
     let (mut t, mut on_frame, mut tokens) = (0, 0, Vec::new());
-    while t < frames {
-        let logits = heads.logits(t);
-        let k = boosting.choose(&logits[..vocab]);
-        let mut d = rule.durations[argmax(&logits[vocab..])];
-        if k == rule.blank {
-            d = d.max(1);
+    let (mut trial, mut passed): (Option<Trial<H::Saved>>, Vec<usize>) = (None, Vec::new());
+    loop {
+        let broken = if t < frames {
+            let logits = heads.logits(t);
+            let (k, hinted) = boosting.choose(&logits[..vocab], if trial.is_some() { &[] } else { &passed });
+            let mut d = rule.durations[argmax(&logits[vocab..])];
+            if hinted && trial.is_none() {
+                let (boosting, heads) = (boosting.mark(), heads.save());
+                trial = Some(Trial { t, on_frame, tokens: tokens.len(), boosting, heads, token: k });
+            }
+            let mut broken = false;
+            if k == rule.blank {
+                d = d.max(1);
+            } else if boosting.took(k, hinted) {
+                tokens.push((k, t, d.max(1)));
+                heads.took(k);
+                on_frame += 1;
+            } else {
+                broken = true;
+            }
+            if d > 0 {
+                on_frame = 0;
+            } else if on_frame >= rule.max_symbols {
+                d = 1;
+                on_frame = 0;
+            }
+            t += d;
+            broken
+        } else if boosting.whole_at_end() || trial.is_none() {
+            break;
         } else {
-            tokens.push((k, t, d.max(1)));
-            boosting.took(k);
-            heads.took(k);
-            on_frame += 1;
+            true
+        };
+        if let Some(back) = trial.take_if(|_| broken) {
+            (t, on_frame) = (back.t, back.on_frame);
+            tokens.truncate(back.tokens);
+            boosting.back(back.boosting);
+            heads.restore(back.heads);
+            passed.push(back.token);
+        } else if !boosting.trying() {
+            trial = None;
+            passed.clear();
         }
-        if d > 0 {
-            on_frame = 0;
-        } else if on_frame >= rule.max_symbols {
-            d = 1;
-            on_frame = 0;
-        }
-        t += d;
     }
     tokens
 }
@@ -550,6 +590,8 @@ struct Joint {
 }
 
 impl Heads for Joint {
+    type Saved = (Vec<Vec<f32>>, Vec<f32>);
+
     fn logits(&mut self, frame: usize) -> &[f32] {
         let width = self.hidden.len();
         for (h, (e, p)) in self.hidden.iter_mut().zip(self.projected[frame * width..(frame + 1) * width].iter().zip(&self.g)) {
@@ -561,6 +603,14 @@ impl Heads for Joint {
 
     fn took(&mut self, token: usize) {
         self.g = self.predictor.step(token, &mut self.state);
+    }
+
+    fn save(&self) -> Self::Saved {
+        (self.state.clone(), self.g.clone())
+    }
+
+    fn restore(&mut self, (state, g): Self::Saved) {
+        (self.state, self.g) = (state, g);
     }
 }
 
@@ -730,6 +780,8 @@ mod tests {
     }
 
     impl Heads for Scripted {
+        type Saved = ();
+
         fn logits(&mut self, frame: usize) -> &[f32] {
             let (best, second, margin) = self.frames[frame];
             self.logits = vec![-10.0; self.vocab + 2];
@@ -740,6 +792,10 @@ mod tests {
         }
 
         fn took(&mut self, _: usize) {}
+
+        fn save(&self) {}
+
+        fn restore(&mut self, (): ()) {}
     }
 
     #[test]
@@ -772,5 +828,29 @@ mod tests {
         assert_eq!(decode(&["100 000"], 2.5), "▁100▁000");
         assert_eq!(decode(&["100 000"], 3.5), "▁100▁ans000");
         assert_eq!(decode(&["100 000"], 8.0), "▁100▁ans000");
+    }
+
+    #[test]
+    fn a_token_taken_for_a_hint_is_gone_back_on_unless_its_word_is_written_whole() {
+        let vocabulary: Vec<String> =
+            ["<unk>", "▁par", "▁pas", "ak", "eet", "▁x", ""].iter().map(|p| (*p).to_owned()).collect();
+        let (blank, rule) = (6, Rule { blank: 6, durations: &[0, 1], max_symbols: 10 });
+        let id = |piece: &str| vocabulary.iter().position(|p| p == piece).unwrap();
+        let boost = Boost::new(&["Parakeet".to_owned()], &vocabulary, 1.0);
+        // `▁pas` heard only just better than `▁par`, which the hint begins, then what comes after.
+        let decode = |after: &[&str]| -> String {
+            let mut frames = vec![(id("▁pas"), id("▁par"), 0.5)];
+            frames.extend(after.iter().map(|p| (id(p), 0, 5.0)));
+            let mut heads = Scripted { frames, vocab: blank + 1, logits: Vec::new() };
+            let tokens = greedy(heads.frames.len(), &rule, &mut Boosting::new(&boost, blank), &mut heads);
+            assert!(tokens.iter().enumerate().all(|(i, (_, frame, d))| *d == 1 && *frame == i));
+            tokens.iter().map(|(k, _, _)| vocabulary[*k].as_str()).collect()
+        };
+        // The hint's word written whole: it stands. Another word after `▁par`, or the end mid-word: the model's own.
+        assert_eq!(decode(&["ak", "eet"]), "▁parakeet");
+        assert_eq!(decode(&["ak", "eet", "▁x"]), "▁parakeet▁x");
+        assert_eq!(decode(&["▁x"]), "▁pas▁x");
+        assert_eq!(decode(&["ak", "▁x"]), "▁pasak▁x");
+        assert_eq!(decode(&["ak"]), "▁pasak");
     }
 }
