@@ -16,8 +16,10 @@ What runs, what its source has that is not in it yet, and how Polybius updates (
 - **Check now**: checks the source at once.
 - Polybius is updated only from a terminal on the server, in the Server view: `polybius update apply` updates it, `polybius rollback` puts the version before back. Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.
 - **Installs updates by itself** (restarting once no call is under way) or **Installs an update only when someone asks, from the server**.
-- **Source**: any git address (https or ssh) or a folder on the server; empty for the project's own repository. Only an admin changes where Polybius updates from.
-- **What Polybius follows**: a version branch (Version branches: fixes and features, never a breaking change), Development (`dev`, for those who develop Polybius: each new commit is an update) or a tag (Tags: it stays on one version).
+- **Updates from**: **Releases** (the project's signed releases, downloaded for this machine: nothing is built on the server) or **Developer mode** (a git repository, built on the server, for those who develop Polybius). Only an admin changes where Polybius updates from.
+- **Repository** (from releases): the repository on GitHub whose releases Polybius installs; empty for the project's own.
+- **Source** (developer mode): any git address (https or ssh) or a folder on the server; empty for the project's own repository.
+- **What Polybius follows**: a version (Versions, from releases: its newest release; Version branches, in developer mode: fixes and features, never a breaking change), in developer mode Development (`dev`, for those who develop Polybius: each new commit is an update), or a tag (Tags: it stays on one version).
 - **Agents that may update**: each agent, with **May update**. An agent one lets updates only when someone with a terminal on the server asks it.
 
 ## Workspaces

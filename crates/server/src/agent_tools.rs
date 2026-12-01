@@ -2944,7 +2944,11 @@ pub(crate) mod tests {
         let (state, data, users) = workspace("update").await;
         // (A source that is not there: an update stops at it, here.)
         let nowhere = data.join("nowhere.git").to_string_lossy().into_owned();
-        let form = polybius_protocol::EditUpdates { source: Some(nowhere), ..Default::default() };
+        let form = polybius_protocol::EditUpdates {
+            mode: Some(polybius_protocol::UpdateMode::Developer),
+            source: Some(nowhere),
+            ..Default::default()
+        };
         crate::updates::choose(&state, None, &form).await.unwrap();
         let calls = Calls::default();
         let (ada, bo) = (caller(&users, 0), caller(&users, 1));
@@ -2959,7 +2963,7 @@ pub(crate) mod tests {
         // `version`: which version runs; for those who may update (here the admin it works for), what of the source is
         // not in it yet and how updates go; for anyone else, only which version runs.
         let full = call(&state, &ada, &calls, "version", &json!({})).await.unwrap();
-        assert!(full["version"].as_str().unwrap().starts_with("Polybius follows "), "{full}");
+        assert!(full["version"].as_str().unwrap().starts_with("Polybius is in developer mode: it builds "), "{full}");
         let only = call(&state, &bo, &calls, "version", &json!({})).await.unwrap();
         assert!(only.get("version").is_none() && only["runs"].is_string(), "{only}");
         crate::updates::grant(&state, users[3].id, true, None).await.unwrap();
