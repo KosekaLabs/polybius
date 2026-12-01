@@ -1,9 +1,9 @@
 //! Word boosting: the admins' hints (Settings → Transcription), words and phrases to expect (names, product names,
 //! jargon, numbers spoken a certain way), weighed while the decoder chooses each token, since the model takes no
-//! prompt (Aho-Corasick shallow fusion). A token is raised by `BONUS` for each letter it adds to a hint in progress,
-//! and for at most `HELD` of the letters before it that it keeps in the match: enough for a short hint's close call
-//! to go its way, too few for a long hint well under way to outweigh what the model clearly hears. A token that
-//! breaks a match counts nothing, and loses nothing either. The mark that starts a hint's first word weighs nothing:
+//! prompt (Aho-Corasick shallow fusion). A token is raised by `BONUS` for each letter it adds to a hint in progress
+//! or keeps of it (those before it still matched after it), `MOST` letters at most: enough for a short hint's close
+//! call to go its way, too few for a long word of a hint, or a long hint well under way, to outweigh what the model
+//! clearly hears. A token that breaks a match counts nothing, and loses nothing either. The mark that starts a hint's first word weighs nothing:
 //! every word starts with it, and a lone one (a token of its own) would otherwise be raised wherever a hint could
 //! start.
 //!
@@ -45,10 +45,11 @@ use unicode_normalization::UnicodeNormalization;
 /// at 1.5 (7.1 and 6.6 %: a word that begins like a hint written for the one said, `poissons` for `boissons`).
 pub const BONUS: f32 = 1.25;
 
-/// How many letters of a match under way a token that goes on with it counts beside those it adds itself (a token
-/// that breaks the match counts none): enough for a short hint's close call to go its way, too few for a long hint
-/// well under way to outweigh what the model clearly hears.
-const HELD: u16 = 2;
+/// The most letters a token's raise counts, those it adds and those before it that it keeps together (a token that
+/// breaks the match counts none): `BONUS` times this is the most a hint raises any token by, so a hinted token wins
+/// only where the model has it within that of its own best, a close call, however long the hint's word or the hint
+/// before it.
+const MOST: u16 = 2;
 
 /// The mark the vocabulary starts a word with.
 const WORD: char = '\u{2581}';
@@ -80,8 +81,8 @@ pub struct Boost {
     /// Each token's piece, as letters of the table (empty for none).
     pieces: Vec<Vec<u16>>,
     bonus: f32,
-    /// How many letters of a match under way a token that goes on with it may count beside its own (`HELD`).
-    held: u16,
+    /// The most letters a token's raise counts (`MOST`).
+    most: u16,
 }
 
 /// Text as hints and pieces are compared: lower case, composed (NFC), its apostrophes the plain one.
@@ -187,7 +188,7 @@ impl Boost {
                 spelled.into_iter().map(|l| u16::try_from(l).unwrap_or(u16::MAX)).collect()
             })
             .collect();
-        Self { next, width, depth, ends, whole, boundary, pieces, bonus, held: HELD }
+        Self { next, width, depth, ends, whole, boundary, pieces, bonus, most: MOST }
     }
 
     /// Whether the table's next node from `node` by `letter` is its child in the trie (the match goes on, one letter
@@ -249,7 +250,7 @@ impl Boost {
     }
 
     /// What each token does from `at`: the tokens that do something other than start over and bring nothing, each
-    /// with what it adds to its score (the letters it adds, and up to `held` of those before it that it keeps) and
+    /// with what it adds to its score (the letters it adds and those before it that it keeps, `most` at most) and
     /// where the matching stands after it. (Neither the blank nor a token that spells nothing, which leave the matching
     /// as it stands.)
     fn from(&self, at: State, blank: usize) -> Vec<(usize, f32, State)> {
@@ -257,7 +258,7 @@ impl Boost {
             .filter(|token| *token != blank && !self.pieces[*token].is_empty())
             .filter_map(|token| {
                 let (after, added, kept) = self.walk(at, token);
-                let letters = added + kept.min(self.held);
+                let letters = (added + kept).min(self.most);
                 (letters > 0 || after != State::default()).then(|| (token, self.bonus * f32::from(letters), after))
             })
             .collect()
@@ -492,14 +493,15 @@ mod tests {
         let boost = hints(&["100 000"]);
         let mut boosted = Boosting::new(&boost, BLANK);
         assert_eq!(boosted.choose(&logits(id("▁et"), id("▁"), 0.3), &[]).0, id("▁et"));
-        // With the hint, after `▁100`: `▁` (on to `000`) wins over `▁ans` it was a little below (by the letter it adds,
-        // and two of the three before it), but not over a token likelier still.
+        // With the hint, after `▁100`: `▁` (on to `000`) wins over `▁ans` it was a little below (by two letters, the
+        // most a token counts: the one it adds, and one of the three before it it keeps), but not over a token likelier
+        // still.
         for piece in ["▁", "1", "0", "0"] {
             boosted.took(id(piece), false);
         }
         assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 0.5), &[]).0, id("▁"));
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 2.5), &[]).0, id("▁"));
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 3.5), &[]).0, id("▁ans"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 1.5), &[]).0, id("▁"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 2.5), &[]).0, id("▁ans"));
         // Whether to write is the model's: its likeliest blank is taken even where `▁` would go on with the hint (a pause
         // in the middle of it, which leaves the match as it stands), and a token it would rather write than nothing is
         // never held back for the hint.
@@ -522,7 +524,7 @@ mod tests {
             boosted.took(id(piece), false);
         }
         // `▁is`, 10 above `▁p` (or `▁poly`, which would go on with the hint further), is what was said: what goes on
-        // with the hint counts the letters it adds, and only two of the 17 before.
+        // with the hint counts two letters at most, of the 17 before and those it adds.
         assert_eq!(boosted.choose(&logits(id("▁is"), id("▁p"), 10.0), &[]).0, id("▁is"));
         assert_eq!(boosted.choose(&logits(id("▁is"), id("▁poly"), 10.0), &[]).0, id("▁is"));
         // A close call still goes the hint's way.
