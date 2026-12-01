@@ -459,9 +459,9 @@ pub(crate) async fn job(
     if command.len() > COMMAND_AT_MOST {
         return Err(format!("A command holds {COMMAND_AT_MOST} bytes at most: put a long one in a script."));
     }
-    let purpose: String = arguments["for"].as_str().unwrap_or_default().trim().chars().take(TEXT_AT_MOST).collect();
+    let purpose: String = arguments["purpose"].as_str().unwrap_or_default().trim().chars().take(TEXT_AT_MOST).collect();
     if purpose.is_empty() {
-        return Err("Say in `for` what the job is for, in a few words.".into());
+        return Err("Say in `purpose` what the job is for, in a few words.".into());
     }
     let hours = hours_in(arguments)?;
     let folder = match arguments["folder"].as_str().filter(|f| !f.trim().is_empty()) {
@@ -872,7 +872,7 @@ pub(crate) async fn jobs(state: &AppState, caller: &Caller, arguments: &Value) -
             let Spec::Job(spec) = &s.spec else { return None };
             let mut shown = json!({
                 "job": s.id,
-                "for": spec.purpose,
+                "purpose": spec.purpose,
                 "command": spec.command.chars().take(300).collect::<String>(),
                 "folder": spec.folder,
                 "log": spec.log,
@@ -1293,14 +1293,14 @@ mod tests {
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
         // No container, no jobs.
-        let none = run(&calls, "job", json!({ "command": "true", "for": "x" })).await.unwrap_err();
+        let none = run(&calls, "job", json!({ "command": "true", "purpose": "x" })).await.unwrap_err();
         assert!(none.contains("need a session working in its container"), "{none}");
         let root = data.join("jail");
         std::fs::create_dir_all(root.join("home")).unwrap();
         calls.set_jail(Some(bare(&root)));
-        assert!(run(&calls, "job", json!({ "command": "true" })).await.unwrap_err().contains("`for`"));
-        assert!(run(&calls, "job", json!({ "command": "true", "for": "x", "folder": "/etc" })).await.is_err());
-        let started = run(&calls, "job", json!({ "command": "pwd; echo done; exit 4", "for": "a test", "folder": root })).await;
+        assert!(run(&calls, "job", json!({ "command": "true" })).await.unwrap_err().contains("`purpose`"));
+        assert!(run(&calls, "job", json!({ "command": "true", "purpose": "x", "folder": "/etc" })).await.is_err());
+        let started = run(&calls, "job", json!({ "command": "pwd; echo done; exit 4", "purpose": "a test", "folder": root })).await;
         let started = started.unwrap();
         let id = started["job"].as_i64().unwrap();
         assert_eq!(started["log"], json!(root.join(format!("home/tmp/jobs/{id}.log"))));
@@ -1322,7 +1322,7 @@ mod tests {
         let log = std::fs::read_to_string(root.join(format!("home/tmp/jobs/{id}.log"))).unwrap();
         assert_eq!(log, format!("{}\ndone\n", root.display()));
         // One stopped: it says so; and its keeper's folder is gone.
-        let long = run(&calls, "job", json!({ "command": "sleep 600", "for": "a long one" })).await;
+        let long = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "a long one" })).await;
         let long = long.unwrap()["job"].as_i64().unwrap();
         assert!(runs_from(here.agent.id, (1, None)), "a job runs from here");
         assert!(!runs_from(here.agent.id, (2, None)) && !runs_from(users[0].id, (1, None)));
