@@ -225,7 +225,7 @@ fn trim() {
 
 /// Serves `request` from `folder` with `files` (a `ServeDir` of it), the file compressed once and kept when the
 /// browser takes Brotli or gzip.
-pub async fn serve(files: ServeDir, folder: &Path, request: Request) -> Response {
+async fn serve(files: ServeDir, folder: &Path, request: Request) -> Response {
     serve_with(files, folder, request, Turn::Free(&COMPRESSIONS)).await
 }
 
@@ -397,10 +397,11 @@ fn percent_encoded(path: &str) -> String {
     out
 }
 
-/// One folder's file service, compressing as [`serve`] does.
-#[cfg(test)]
-fn service(folder: PathBuf) -> impl tower::Service<Request, Response = Response, Error = std::convert::Infallible> + Clone {
-    let files = ServeDir::new(&folder);
+/// The web client, served from its folder (`index.html` for a folder), compressing as [`serve`] does.
+pub fn site(
+    folder: PathBuf,
+) -> impl tower::Service<Request, Response = Response, Error = std::convert::Infallible, Future: Send> + Clone + Send {
+    let files = ServeDir::new(&folder).append_index_html_on_directories(true);
     tower::service_fn(move |request: Request| {
         let (files, folder) = (files.clone(), folder.clone());
         async move { Ok(serve(files, &folder, request).await) }
@@ -472,7 +473,7 @@ mod tests {
         let folder = scratch("once");
         let script: String = (0..4000).map(|i| format!("let value{i} = {i};\n")).collect();
         std::fs::write(folder.join("app.js"), &script).unwrap();
-        let site = service(folder.clone());
+        let site = site(folder.clone());
 
         let first = site.clone().oneshot(get("/app.js", Some("gzip, br"))).await.unwrap();
         assert_eq!(first.headers()[header::CONTENT_ENCODING], "br");
@@ -524,7 +525,7 @@ mod tests {
         let folder = scratch("spellings");
         let script: String = (0..2000).map(|i| format!("let other{i} = {i};\n")).collect();
         std::fs::write(folder.join("app.js"), &script).unwrap();
-        let site = service(folder.clone());
+        let site = site(folder.clone());
         let mut kept = Vec::new();
         for path in ["/app.js", "/%61pp.js", "/./app.js", "/%61%70%70.js"] {
             let served = site.clone().oneshot(get(path, Some("br"))).await.unwrap();
@@ -574,7 +575,7 @@ mod tests {
         let folder = scratch("together");
         let module: Vec<u8> = (0..200_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
         std::fs::write(folder.join("app_bg.wasm"), &module).unwrap();
-        let site = service(folder.clone());
+        let site = site(folder.clone());
         let (a, b) = tokio::join!(
             site.clone().oneshot(get("/app_bg.wasm", Some("br"))),
             site.clone().oneshot(get("/app_bg.wasm", Some("br")))
@@ -599,7 +600,7 @@ mod tests {
         std::fs::write(folder.join("noise.json"), &noise).unwrap();
         std::fs::write(folder.join("logo.png"), [0u8; 2048]).unwrap();
         std::fs::write(folder.join("page.html"), "<p>hello</p>".repeat(500)).unwrap();
-        let site = service(folder.clone());
+        let site = site(folder.clone());
 
         for _ in 0..2 {
             let served = site.clone().oneshot(get("/noise.json", Some("br"))).await.unwrap();
