@@ -314,10 +314,19 @@ fn workspace_from(row: &turso::Row) -> turso::Result<WorkspaceRow> {
 
 /// Opens the installation's accounts for the workspace laid out as `layout`, whose database `workspace` is open: made
 /// and migrated, that workspace made their first if they have none yet (see `first_workspace`). Answers them, and that
-/// workspace's row.
+/// workspace's row. Never made anew where a rollback left anything (see `rollback::left_aside`): missing there, they
+/// were moved, and new ones would hide every account.
 pub async fn open(layout: &Layout, workspace: &Db) -> mabe::Result<(Db, WorkspaceRow)> {
     use mabe::Context;
     let path = layout.accounts();
+    if !path.exists() && crate::rollback::left_aside(layout.data()) {
+        mabe::bail!(
+            "The installation's accounts ({}) are missing, and a rollback left its journal or what it set aside \
+             (.rolled-back-…) in {}: they are not made anew. Put them back from there, or from a backup, first.",
+            path.display(),
+            layout.data().display()
+        );
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("Could not make the data folder.")?;
     }
@@ -902,6 +911,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let layout = Layout::new(folder.join(".polybius"), &folder, "atlas", "claude");
+        // Never made anew where a rollback left what it set aside: the accounts missing were moved by it.
+        let aside = layout.data().join(".rolled-back-2026-12-01-000000");
+        std::fs::create_dir_all(&aside).unwrap();
+        let refused = crate::open_workspace(layout.clone()).await.err().unwrap().to_string();
+        assert!(refused.contains("not made anew"), "{refused}");
+        assert!(!layout.accounts().exists());
+        std::fs::remove_dir(&aside).unwrap();
         let state = crate::open_workspace(layout.clone()).await.unwrap();
         // Its name the workspace's own, its slug its name's, its folder the layout's, its ids from 0.
         let name = crate::space::space(&state.db).await.unwrap().name;
