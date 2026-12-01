@@ -36,13 +36,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::UnicodeNormalization;
 
 /// What a letter of a hint, spelled on, raises a token's score by (in the joint's logits, which differ from the
-/// log-probabilities the model weighs its tokens by only by the same amount for every token). Measured (2026-12-01,
-/// `HELD` at 2): on a French interview where the model misheard spoken numbers, hints of them brought some back at
-/// 1.25 and 1.5 (`entre 50 000` for `entre 50%`), and a phrase of them at 2 was also written where it was not said
-/// (counting only the letters a token adds, none held, it took 2.5 to bring any back, and a phrase's first word was
-/// then written all over); with a dozen hints unrelated to what was said, FLEURS (20 clips in French and in English)
-/// lost nothing at 1.25 (6.7 % WER in French against 6.9 % with none, 6.4 % in English, as with none), and got worse
-/// at 1.5 (7.1 and 6.6 %: a word that begins like a hint written for the one said, `poissons` for `boissons`).
+/// log-probabilities the model weighs its tokens by only by the same amount for every token), `MOST` letters at most.
+/// Measured (2026-12-01): on a stretch of a French interview where the model misheard spoken numbers, hints of them
+/// brought them back at every bonus from 1.25 to 2.5 (`entre 50 000` for `entre 50%`), and none was written where it
+/// was not said; over the interview's first five minutes (1,124 words), a dozen hints unrelated to what was said
+/// changed no word, and none of the tokens taken for a hint that stood had the model's own best more than 1.79 above
+/// it. On FLEURS (20 clips in French and in English), those unrelated hints changed no word at 1.25 nor at 1.5
+/// (6.9 % WER in French, 6.4 % in English, as with none). The smallest of those tried.
 pub const BONUS: f32 = 1.25;
 
 /// The most letters a token's raise counts, those it adds and those before it that it keeps together (a token that
