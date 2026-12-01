@@ -334,8 +334,8 @@ pub async fn allowed_signers(state: &AppState) -> String {
     let parties: Vec<(Id, &str)> = users.iter().map(|(_, u)| (u.id, u.username.as_str())).collect();
     let holders = crate::handle_history::Holders::of(&history, &parties);
     // (A time as `ssh-keygen` reads one, in UTC, to the second, as git gives a commit's: both bounds are kept to, so a
-    // handle is valid from the first second it was held at its start, and until the last second it was held at its
-    // end, as `Holders::holder` tells it.)
+    // handle is valid from the first second it was held at its start, and until the last second it named its holder,
+    // as `Holders::named` tells it: once given up, until someone took it.)
     let stamp = |second: i64| jiff::Timestamp::from_second(second).map(|t| t.strftime("%Y%m%d%H%M%SZ").to_string()).ok();
     let mut lines = String::new();
     for (here, user) in &users {
@@ -345,14 +345,16 @@ pub async fn allowed_signers(state: &AppState) -> String {
         // (Their address on their commits, when it is the one under the handle they hold now, is valid from when they
         // took it, as that handle is: before, it was someone else's.)
         let mut listed = false;
-        for (held, first) in holders.of_user(user.id) {
+        // (Newest first: where a key verifies under two of their handles at once, one given up that no one took since
+        // and the one they took after, `git` names the signer by the first, the one they took last.)
+        for (held, first) in holders.of_user(user.id).into_iter().rev() {
             let mut at = format!("{}@{host}", held.handle);
             if held.until.is_none() && at.eq_ignore_ascii_case(&address) {
                 at.clone_from(&address);
                 listed = true;
             }
             let after = (held.since + 999).div_euclid(1000);
-            let before = held.until.map(|until| (until - 1).div_euclid(1000));
+            let before = holders.named_until(held).map(|until| (until - 1).div_euclid(1000));
             if before.is_some_and(|before| before < after || before <= 0) {
                 // (Held within one second, after a commit's of that second could tell, or only before 1970: never
                 // theirs.)
@@ -767,21 +769,36 @@ pub(crate) mod tests {
         let last = (given_up - 1).div_euclid(1000);
         let at_last = commit(ada.id, "ada", last, "Ada's, in her last second as @ada");
         let after = commit(ada.id, "ada", last + 1, "Ada's, a second later");
-        for (id, handle) in [(&before, "ada"), (&bo_s, "ada"), (&ada_s, "ade"), (&at_last, "ada"), (&after, "ade")] {
+        // What Ada still made as @ada once Bo took it is hers, not his: it verifies under her handle then.
+        let taken = history.iter().find(|h| h.user == bo.id && h.handle == "ada").map(|h| h.since).unwrap();
+        let once_taken = commit(ada.id, "ada", taken.div_euclid(1000) + 1, "Ada's, as @ada once Bo took it");
+        let checks =
+            [(&before, "ada"), (&bo_s, "ada"), (&ada_s, "ade"), (&at_last, "ada"), (&after, "ade"), (&once_taken, "ade")];
+        for (id, handle) in checks {
             let out = git(&work, &["-c", &signers, "log", "-1", "--format=%G? %GS", id]);
             let shown = String::from_utf8_lossy(&out.stdout);
             assert_eq!(shown.trim(), format!("G {handle}@{host}"), "{}", String::from_utf8_lossy(&out.stderr));
         }
         // Bo's address on his commits is the one under the handle he holds now: valid only from when he took it, not
-        // while it was Ada's.
-        let taken = history.iter().find(|h| h.user == bo.id && h.handle == "ada").map(|h| h.since).unwrap();
-        let after = jiff::Timestamp::from_second((taken + 999).div_euclid(1000)).unwrap().strftime("%Y%m%d%H%M%SZ");
+        // while it was Ada's. Her @ada is valid for her key until then, as what she made under it after she gave it up
+        // is still hers; his @bo, which no one took, stays valid for his.
+        let stamp = |second: i64| jiff::Timestamp::from_second(second).unwrap().strftime("%Y%m%d%H%M%SZ").to_string();
+        let after = stamp((taken + 999).div_euclid(1000));
         let text = std::fs::read_to_string(allowed_signers_file(&state.layout)).unwrap();
-        let key = public_key(&state.layout, bo.id).unwrap();
-        let key: Vec<&str> = key.split_whitespace().take(2).collect();
-        let lines: Vec<&str> =
-            text.lines().filter(|l| l.starts_with(&format!("ada@{host} ")) && l.ends_with(&key.join(" "))).collect();
-        assert_eq!(lines, [format!("ada@{host} namespaces=\"git\",valid-after=\"{after}\" {}", key.join(" "))], "{text}");
+        let key_of = |user: Id| {
+            let key = public_key(&state.layout, user).unwrap();
+            key.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+        };
+        let lines = |at: &str, key: &str| -> Vec<String> {
+            text.lines().filter(|l| l.starts_with(&format!("{at}@{host} ")) && l.ends_with(key)).map(str::to_owned).collect()
+        };
+        let (ada_key, bo_key) = (key_of(ada.id), key_of(bo.id));
+        let bo_s_line = format!("ada@{host} namespaces=\"git\",valid-after=\"{after}\" {bo_key}");
+        assert_eq!(lines("ada", &bo_key), [bo_s_line], "{text}");
+        let until = stamp((taken - 1).div_euclid(1000));
+        let ada_s_line = format!("ada@{host} namespaces=\"git\",valid-before=\"{until}\" {ada_key}");
+        assert_eq!(lines("ada", &ada_key), [ada_s_line], "{text}");
+        assert_eq!(lines("bo", &bo_key), [format!("bo@{host} namespaces=\"git\" {bo_key}")], "{text}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
