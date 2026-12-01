@@ -1190,22 +1190,24 @@ mod tests {
         let mut removed = std::collections::HashMap::from([(3, 6500), (7, 5000)]);
         let homes = std::collections::HashMap::from([(3, 1), (5, 1), (7, 1)]);
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 10_000).await.unwrap(), 7);
-        // (None the handle an account was made with, as written then: who held each before is not known. Each agent's
-        // rows in its workspace, the agent Aria (4) from what its rows said once its account no longer says it.)
+        // (Each party's first row, begun as their account was made, the handle it was made with, as a new account's
+        // is: what they made under it before is theirs. Each agent's rows in its workspace, the agent Aria (4) from
+        // what its rows said once its account no longer says it.)
         let expected = [
-            (1, "ada", 1000, None, false, false, None),
-            (2, "b", 2000, Some(3000), false, false, None),
+            (1, "ada", 1000, None, true, false, None),
+            (2, "b", 2000, Some(3000), true, false, None),
             (2, "bo", 3000, Some(5000), false, false, None),
             (2, "bob", 5000, None, false, false, None),
-            (3, "aria", 1500, Some(6500), false, false, Some(1)),
+            (3, "aria", 1500, Some(6500), true, false, Some(1)),
             (3, "aria~3", 6500, None, false, false, Some(1)),
-            (4, "aria", 7000, None, false, false, Some(1)),
+            (4, "aria", 7000, None, true, false, Some(1)),
             // (Until now, as no removal is known: a guess.)
-            (5, "eve", 1600, Some(10_000), false, true, Some(1)),
+            (5, "eve", 1600, Some(10_000), true, true, Some(1)),
             (5, "eve~5", 10_000, None, false, false, Some(1)),
-            // (Di's removal is known, Cy's rename is not: Cy took @x once Di gave it up, as far as anyone knows.)
+            // (Di's removal is known, Cy's rename is not: Cy took @x once Di gave it up, as far as anyone knows, so not
+            // as its account was made.)
             (6, "x", 5000, None, false, false, Some(1)),
-            (7, "x", 100, Some(5000), false, false, Some(1)),
+            (7, "x", 100, Some(5000), true, false, Some(1)),
             (7, "x~7", 5000, None, false, false, Some(1)),
         ];
         assert_eq!(held().await, rows(&expected));
@@ -1232,23 +1234,23 @@ mod tests {
         removed.insert(4, 13_000);
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 20_000).await.unwrap(), 4);
         let expected = [
-            (1, "ada", 1000, Some(12_000), false, false, None),
+            (1, "ada", 1000, Some(12_000), true, false, None),
             (1, "adele", 12_000, None, false, false, None),
-            (2, "b", 2000, Some(3000), false, false, None),
+            (2, "b", 2000, Some(3000), true, false, None),
             (2, "bo", 3000, Some(5000), false, false, None),
             // (Renamed with nothing recorded: held until now, as far as anyone knows.)
             (2, "bob", 5000, Some(20_000), false, true, None),
             (2, "bobby", 20_000, None, false, false, None),
-            (3, "aria", 1500, Some(6500), false, false, Some(1)),
+            (3, "aria", 1500, Some(6500), true, false, Some(1)),
             (3, "aria~3", 6500, None, false, false, Some(1)),
-            (4, "aria", 7000, Some(13_000), false, false, Some(1)),
+            (4, "aria", 7000, Some(13_000), true, false, Some(1)),
             (4, "aria~4", 13_000, None, false, false, Some(1)),
-            (5, "eve", 1600, Some(10_000), false, true, Some(1)),
+            (5, "eve", 1600, Some(10_000), true, true, Some(1)),
             (5, "eve~5", 10_000, None, false, false, Some(1)),
             (6, "x", 5000, None, false, false, Some(1)),
-            (7, "x", 100, Some(5000), false, false, Some(1)),
+            (7, "x", 100, Some(5000), true, false, Some(1)),
             (7, "x~7", 5000, None, false, false, Some(1)),
-            (8, "aria", 14_000, None, false, false, None),
+            (8, "aria", 14_000, None, true, false, None),
         ];
         assert_eq!(held().await, rows(&expected));
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 21_000).await.unwrap(), 0);
@@ -1273,9 +1275,9 @@ mod tests {
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 22_000).await.unwrap(), 2);
         let put_right: Vec<_> = held().await.into_iter().filter(|h| h.0 == 5 || h.0 == 9).collect();
         let expected = [
-            (5, "eve", 1600, Some(8000), false, false, Some(1)),
+            (5, "eve", 1600, Some(8000), true, false, Some(1)),
             (5, "eve~5", 8000, None, false, false, Some(1)),
-            (9, "g", 1000, Some(4000), false, false, None),
+            (9, "g", 1000, Some(4000), true, false, None),
             (9, "gil", 4000, Some(21_500), false, false, None),
             (9, "gill", 21_500, None, false, false, None),
         ];
