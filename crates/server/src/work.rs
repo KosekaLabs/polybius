@@ -60,7 +60,8 @@ pub(crate) mod unmerged;
 pub(crate) mod view;
 
 pub(crate) use session::{
-    OpenAsk, WAKE_UP, adopt_all, no_longer_in, open_for, reviews_kept, sweep_keepers, taken_back, waking_for, works_in,
+    Membership, OpenAsk, WAKE_UP, adopt_all, membership, no_longer_in, not_known_in, open_for, reviews_kept, sweep_keepers,
+    taken_back, waking_for, works_in,
 };
 pub use session::{resident_told, resident_work};
 #[cfg(test)]
@@ -1573,7 +1574,9 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
 /// tools refuse the channel from the moment its membership's row is gone. Added back before this runs, it changes
 /// nothing; added back while its session lets go, its copy stays (see `Task::let_go`).
 pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
-    if session::works_in(state, agent, channel_id).await {
+    // (Its membership's row was just removed: unless it is known to be back, its work there stops. Its session keeps its
+    // copy until it can tell, see `Task::let_go`.)
+    if session::membership(state, agent, channel_id).await == session::Membership::Member {
         tracing::info!("Agent {agent} works in channel {channel_id} again: nothing of its work there stops");
         membership_changed(state, agent).await;
         return;

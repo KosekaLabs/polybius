@@ -53,14 +53,30 @@ pub(crate) async fn wake_kept(
     kept: Option<Id>,
 ) -> Result<&'static str, String> {
     let place = (channel.id, thread);
-    // (Never in a channel the agent no longer works in, taken out of it or archived: what was kept for it there is
-    // dropped, never given again.)
-    if let Err(problem) = super::working_in(state, agent.id, channel.id).await {
-        tracing::info!("{} is not told {kind} in channel {}: it no longer works there", agent.username, channel.id);
-        if let Some(id) = kept {
-            crate::told::retried(state, id, true).await;
+    match crate::work::membership(state, agent.id, channel.id).await {
+        crate::work::Membership::Member => {}
+        // (Never in a channel the agent no longer works in, taken out of it or archived: what was kept for it there is
+        // dropped, never given again.)
+        crate::work::Membership::Out => {
+            tracing::info!("{} is not told {kind} in channel {}: it no longer works there", agent.username, channel.id);
+            if let Some(id) = kept {
+                crate::told::retried(state, id, true).await;
+            }
+            return Err(crate::work::no_longer_in(channel));
         }
-        return Err(problem);
+        // (Nor while whether it works there cannot be told: kept, and given again.)
+        crate::work::Membership::Unknown => {
+            let problem = crate::work::not_known_in(channel.id);
+            tracing::info!("{} is not told {kind} in channel {} for now: {problem}", agent.username, channel.id);
+            match kept {
+                Some(id) => crate::told::retried(state, id, false).await,
+                None => {
+                    let kept = crate::told::Undelivered { asker: asker.id, request, thread_root: thread, kind };
+                    crate::told::keep_undelivered(state, agent, channel, kept, &said, &problem).await;
+                }
+            }
+            return Err(problem);
+        }
     }
     if crate::work::message_session_as(place, agent.id, asker, request, channel, &said, kind).await {
         tracing::info!("{}'s session in channel {} was told {kind}", agent.username, channel.id);
@@ -87,7 +103,9 @@ pub(crate) async fn wake_kept(
                 crate::told::retried(&own, id, false).await;
             }
             // (In a channel it no longer works in, taken out of it meanwhile: dropped.)
-            (Err(problem), None) if !crate::work::works_in(&own, agent.id, channel.id).await => {
+            (Err(problem), None)
+                if crate::work::membership(&own, agent.id, channel.id).await == crate::work::Membership::Out =>
+            {
                 tracing::info!("{} was not told {what}: {problem}", agent.username);
             }
             // (Stopped by someone: not to be given again.)

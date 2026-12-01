@@ -371,12 +371,17 @@ fn stopped_subagents(subagents: &[crate::under_way::Subagent]) -> String {
 async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs::Place, words: &str, what: &str) {
     let Some((own, config)) = crate::told::as_agent(state, agent, what).await else { return };
     let Ok(Some(asker)) = crate::auth::user_by_id(&own.db, asker).await else { return };
-    let Ok(Some(channel)) = crate::chat::channel_by_id(&own.db, place.0).await else { return };
-    // (Never in a channel archived since, or one it was taken out of: nothing of it runs there again.)
-    if channel.archived_at.is_some() || !channel.members.contains(&agent.id) {
-        tracing::info!("{} no longer works in channel {}: it does not carry on there", agent.username, channel.id);
-        return;
+    // (Never in a channel archived since, or one it was taken out of: nothing of it runs there again. While that cannot
+    // be told, it waits for the session's next input.)
+    match crate::work::membership(&own, agent.id, place.0).await {
+        crate::work::Membership::Member => {}
+        crate::work::Membership::Out => {
+            tracing::info!("{} no longer works in channel {}: it does not carry on there", agent.username, place.0);
+            return;
+        }
+        crate::work::Membership::Unknown => return crate::work::note_for(&own, place, agent.id, asker.id, words).await,
     }
+    let Ok(Some(channel)) = crate::chat::channel_by_id(&own.db, place.0).await else { return };
     let words = |_: bool| words.to_owned();
     crate::told::deliver_as_work(&own, &config, agent, &asker, &channel, place.1, &words, SERVING_WAIT, what).await;
 }
