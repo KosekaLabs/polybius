@@ -847,9 +847,12 @@ pub async fn resident_told(
     closes_when_quiet: bool,
 ) -> Result<(), String> {
     let at = job.seat();
-    // (Nothing of the agent's runs in a channel it no longer works in: taken out of it, or archived.)
-    if !works_in(state, me.id, channel.id).await {
-        return Err(no_longer_in(channel));
+    // (Nothing of the agent's runs in a channel it no longer works in: taken out of it, or archived; nor in one whose
+    // records could not be read, which its caller keeps.)
+    match membership(state, me.id, channel.id).await {
+        Membership::Member => {}
+        Membership::Out => return Err(no_longer_in(channel)),
+        Membership::Unknown => return Err(not_known_in(channel.id)),
     }
     loop {
         if super::paused() {
@@ -1548,8 +1551,9 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
         }
         for legacy in legacy {
             let place = legacy.place;
-            finish_legacy(&own, &agent, legacy).await;
-            kept::forget_legacy(&own.db, agent.id, place).await;
+            if finish_legacy(&own, &agent, legacy).await {
+                kept::forget_legacy(&own.db, agent.id, place).await;
+            }
         }
         // (Its record stays until the session taken back keeps itself anew: a restart midway takes it back again.)
         let Some(record) = kept::take(&own.db, agent.id).await else { continue };
@@ -1585,16 +1589,55 @@ async fn remove_own_copies(state: &AppState, place: Place) {
     }
 }
 
-/// Whether the agent `agent` still works in the channel `channel_id`: it is there, not archived, and the agent is a
-/// member of it. A channel that could not be looked up is taken as not its: nothing of the agent's runs there on the
-/// strength of a read that failed.
-pub(crate) async fn works_in(state: &AppState, agent: Id, channel_id: Id) -> bool {
+/// Whether an agent works in a channel, as far as Polybius can tell (see `membership`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Membership {
+    /// It does: the channel is there, not archived, and the agent is a member of it.
+    Member,
+    /// It does not: it is not a member (taken out, or never in it), or the channel is archived or gone.
+    Out,
+    /// The channel could not be looked up (its records could not be read): nothing is known. Nothing of the agent's
+    /// runs there on the strength of it (`works_in` says no), and nothing of its work there is dropped for it either:
+    /// what was to be given there is kept, and what its copy holds stays in it, until it can be told.
+    Unknown,
+}
+
+/// Whether the agent `agent` works in the channel `channel_id` (see `Membership`).
+pub(crate) async fn membership(state: &AppState, agent: Id, channel_id: Id) -> Membership {
     match crate::chat::channel_by_id(&state.db, channel_id).await {
-        Ok(Some(channel)) => channel.archived_at.is_none() && channel.members.contains(&agent),
-        Ok(None) => false,
+        Ok(Some(channel)) if channel.archived_at.is_none() && channel.members.contains(&agent) => Membership::Member,
+        Ok(_) => Membership::Out,
         Err(e) => {
-            tracing::warn!("Channel {channel_id} could not be looked up, so agent {agent} is taken as not working there: {e}");
-            false
+            tracing::warn!("Channel {channel_id} could not be looked up, so whether agent {agent} works there is unknown: {e}");
+            Membership::Unknown
+        }
+    }
+}
+
+/// Whether the agent `agent` is known to work in the channel `channel_id` (see `membership`): what acts there, with
+/// whose rights, asks this, so a channel that could not be looked up lends nothing.
+pub(crate) async fn works_in(state: &AppState, agent: Id, channel_id: Id) -> bool {
+    membership(state, agent, channel_id).await == Membership::Member
+}
+
+/// Why nothing of the agent's runs in the channel `channel_id` for now: whether it works there could not be told (see
+/// `Membership::Unknown`).
+pub(crate) fn not_known_in(channel_id: Id) -> String {
+    format!(
+        "Polybius could not tell whether you still work in channel {channel_id} (its records could not be read): nothing \
+         of yours runs there until it can. What was to be given to you there is kept, and given again."
+    )
+}
+
+/// Whether the agent `agent` was taken out of the channel `channel_id`, which is still there and not archived (an
+/// archived channel keeps no members: that is not being taken out of it).
+async fn taken_out_of(state: &AppState, agent: Id, channel_id: Id) -> Option<bool> {
+    match crate::chat::channel_by_id(&state.db, channel_id).await {
+        Ok(Some(channel)) => Some(channel.archived_at.is_none() && !channel.members.contains(&agent)),
+        Ok(None) => Some(false),
+        Err(e) => {
+            tracing::warn!("Channel {channel_id} could not be looked up, so whether agent {agent} was taken out of it is unknown: {e}");
+            None
         }
     }
 }
@@ -1610,23 +1653,21 @@ pub(crate) fn no_longer_in(channel: &Channel) -> String {
 /// Where the agent `agent`'s work in `copy` lands, asked to land as `landing`: never onto the main branch of a channel
 /// it is no longer a member of (taken out of it while it worked, see `work::agent_left_channel`), but onto a branch of
 /// its own (`work::REMOVED`). An archived channel keeps no members: what the agent held there comes in as it lets go
-/// (see `let_go`). A channel that could not be looked up is taken as one it was taken out of: its work lands on the main
-/// branch only when it is known to be the agent's.
-async fn landing_in(state: &AppState, agent: Id, copy: &Copy, landing: Landing) -> Landing {
+/// (see `let_go`). None when the channel could not be looked up: its work lands nowhere yet, and stays in its copy until
+/// it can be told where.
+async fn landing_in(state: &AppState, agent: Id, copy: &Copy, landing: Landing) -> Option<Landing> {
     if !matches!(landing, Landing::Main) {
-        return landing;
+        return Some(landing);
     }
-    match crate::chat::channel_by_id(&state.db, copy.channel.id).await {
-        Ok(Some(channel)) if channel.archived_at.is_none() && !channel.members.contains(&agent) => {
-            Landing::Branch(super::REMOVED)
-        }
-        Ok(_) => landing,
-        Err(e) => {
-            tracing::warn!("Channel {} could not be looked up: {}'s work there lands on a branch of its own: {e}", copy.channel.id, agent);
-            Landing::Branch(super::REMOVED)
-        }
+    match taken_out_of(state, agent, copy.channel.id).await? {
+        true => Some(Landing::Branch(super::REMOVED)),
+        false => Some(landing),
     }
 }
+
+/// How long a session waits before looking again whether a channel is still the agent's, when that could not be told
+/// (see `Task::let_go`).
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
 /// What the agent's one session is told, with its next input, of the places' own sessions the version before kept
 /// through the update (see `finish_legacy`), once however many there were.
@@ -1639,8 +1680,9 @@ const LEGACY_NOTE: &str = "Polybius now gives you a single session, whichever pl
 /// a branch of its own (or, in a channel the agent was taken out of, all of it onto a branch of its own), said in its
 /// place, and its copies go (their lanes kept for the agent's session). The requests it had not answered stay kept
 /// (`pending`), and run again in the agent's one session. Finished again (a restart after its copies went, before its
-/// record did), it finds its keeper and copies gone and does nothing, says nothing.
-async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) {
+/// record did), it finds its keeper and copies gone and does nothing, says nothing. Answers whether it is finished: a
+/// copy whose channel could not be looked up stays as it is, all its copies with it, for the next start to finish.
+async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) -> bool {
     let place = legacy.place;
     let ended = match &legacy.socket {
         Some(socket) => crate::keeper::end_at(socket).await,
@@ -1652,9 +1694,19 @@ async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) {
         None => None,
     };
     let mut changes = Vec::new();
+    let mut finished = true;
     // (A copy gone was finished before: what it held came in then.)
     for kept in legacy.copies.iter().filter(|c| c.writable && c.own && c.path.exists()) {
-        let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, kept.channel).await else { continue };
+        let channel = match crate::chat::channel_by_id(&state.db, kept.channel).await {
+            Ok(Some(channel)) => channel,
+            // (Its channel deleted: nowhere for it to come in.)
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!("Channel {} could not be looked up: {}'s work there from before waits for the next start: {e}", kept.channel, me.username);
+                finished = false;
+                continue;
+            }
+        };
         let asked_for = match kept.asked_for {
             Some(id) => user(id).await,
             None => None,
@@ -1674,8 +1726,11 @@ async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) {
             place: Some(place),
             own: Some(place),
         };
-        for (landing, leftovers) in [(Landing::Main, false), (Landing::Branch("stopped"), true)] {
-            let landing = landing_in(state, me.id, &copy, landing).await;
+        let Some(commits) = landing_in(state, me.id, &copy, Landing::Main).await else {
+            finished = false;
+            continue;
+        };
+        for (landing, leftovers) in [(commits, false), (Landing::Branch("stopped"), true)] {
             match bring_in_as(state, &copy, me, asker.as_ref(), landing, leftovers).await {
                 Ok(brought) => changes.extend(brought.said),
                 Err(problem) => {
@@ -1686,7 +1741,9 @@ async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) {
         }
         super::lanes::keep(state, me, &copy).await;
     }
-    remove_own_copies(state, place).await;
+    if finished {
+        remove_own_copies(state, place).await;
+    }
     tracing::info!(
         "{}'s session in channel {} from before the update is finished (its keeper {}): an agent has one session now",
         me.username,
@@ -1699,6 +1756,7 @@ async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) {
         let said = crate::ended::cut_short(&me.display_name);
         crate::ended::post(state, &channel, me, place.1, None, Ending::notice(said, &changes)).await;
     }
+    finished
 }
 
 /// Ends the keepers of the workspace's agents' sessions that hold no live session (see `keeper::sweep`): once every
@@ -1829,7 +1887,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     // answered there no more, as when it is stopped there.)
     let mut dropped = std::collections::HashSet::new();
     for place in asks.iter().filter_map(Ask::place) {
-        if !dropped.contains(&place) && !works_in(state, me.id, place.0).await {
+        if !dropped.contains(&place) && membership(state, me.id, place.0).await == Membership::Out {
             dropped.insert(place);
         }
     }
@@ -1881,9 +1939,9 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     }
     handles().insert(at.agent, handle.clone());
     // (Its copy of a channel archived while the server was away, or of one it was taken out of, is let go at once, as it
-    // would have been.)
+    // would have been; one whose channel could not be looked up is looked at again, see `let_go`.)
     for copy in &copies {
-        if !works_in(state, me.id, copy.channel.id).await {
+        if membership(state, me.id, copy.channel.id).await != Membership::Member {
             let (done, _) = tokio::sync::oneshot::channel();
             let _ = handle.notes.send(Note::LetGo { channel: copy.channel.id, bring: true, done });
         }
@@ -2051,6 +2109,11 @@ impl Task {
                 }
                 Wake::Noted(Note::Settle) => {}
                 Wake::Noted(Note::LetGo { channel, bring, done }) => {
+                    // (Taken out of it, what it was given there is dropped, quietly, whether or not it was at work
+                    // there: see `leave`.)
+                    if taken_out_of(&self.state, self.me.id, channel).await == Some(true) {
+                        self.leave(channel, &mut jobs).await;
+                    }
                     self.let_go(channel, bring).await;
                     let _ = done.send(());
                 }
@@ -2338,20 +2401,33 @@ impl Task {
     /// Lets go of its copy of the channel `channel_id`, no longer the agent's (archived or deleted, or the agent taken
     /// out of it; see `let_go`): what it holds there comes in first when asked (`bring`; onto a branch of its own for a
     /// channel it was taken out of, see `landing_in`), then the copy is no longer its, and its container is made anew
-    /// once it is idle. Nothing is posted: its requests there were stopped.
+    /// once it is idle. Nothing is posted: its requests there were stopped. When whether the channel is still the agent's
+    /// cannot be told (see `Membership::Unknown`), it keeps its copy, all it holds with it, and looks again `LOOK_AGAIN`
+    /// later.
     async fn let_go(&mut self, channel_id: Id, bring: bool) {
         let Some(index) = self.copies.iter().position(|c| c.channel.id == channel_id) else { return };
-        // (Added back meanwhile, the agent works there again: its copy stays.)
-        if works_in(&self.state, self.me.id, channel_id).await {
-            tracing::info!("{} works in channel {channel_id} again: its session keeps its copy", self.me.username);
-            return;
+        match membership(&self.state, self.me.id, channel_id).await {
+            // (Added back meanwhile, the agent works there again: its copy stays.)
+            Membership::Member => {
+                tracing::info!("{} works in channel {channel_id} again: its session keeps its copy", self.me.username);
+                return;
+            }
+            Membership::Unknown => return self.let_go_later(channel_id, bring),
+            Membership::Out => {}
         }
+        let marked = self.marked.contains(&channel_id);
+        let commits = if marked { Landing::Branch("stopped") } else { Landing::Main };
+        let commits = match bring && self.copies[index].writable {
+            true => match landing_in(&self.state, self.me.id, &self.copies[index], commits).await {
+                Some(commits) => Some(commits),
+                None => return self.let_go_later(channel_id, bring),
+            },
+            false => None,
+        };
         let mut copy = self.copies.remove(index);
-        let marked = self.marked.remove(&channel_id);
-        if bring && copy.writable {
+        self.marked.remove(&channel_id);
+        if let Some(commits) = commits {
             copy.askers = self.handle.askers();
-            let commits = if marked { Landing::Branch("stopped") } else { Landing::Main };
-            let commits = landing_in(&self.state, self.me.id, &copy, commits).await;
             for (landing, leftovers) in [(commits, false), (Landing::Branch("stopped"), true)] {
                 if let Err(problem) = bring_in_as(&self.state, &copy, &self.me, None, landing, leftovers).await {
                     tracing::warn!("{}'s work in channel {channel_id} could not come in as it left it: {problem}", self.me.username);
@@ -2361,6 +2437,18 @@ impl Task {
         }
         tracing::info!("{}'s session let go of its copy of channel {channel_id}, no longer its", self.me.username);
         resident::renew_when_idle(self.at.agent);
+    }
+
+    /// Has the session look again, `LOOK_AGAIN` from now, whether to let go of its copy of the channel `channel_id` (see
+    /// `let_go`); it keeps it meanwhile. (Its task ended by then, its copy came in as it closed: see `bring_in_for`.)
+    fn let_go_later(&self, channel_id: Id, bring: bool) {
+        tracing::warn!("{} keeps its copy of channel {channel_id} for now, and looks again in {LOOK_AGAIN:?}", self.me.username);
+        let notes = self.handle.notes.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(LOOK_AGAIN).await;
+            let (done, _) = tokio::sync::oneshot::channel();
+            let _ = notes.send(Note::LetGo { channel: channel_id, bring, done });
+        });
     }
 
     /// The conversation of `place`, as it knows it or as the database has it.
@@ -2817,7 +2905,14 @@ impl Task {
                 continue;
             }
             let landing = if marked { Landing::Branch("stopped") } else { landing };
-            let landing = landing_in(&self.state, self.me.id, copy, landing).await;
+            // (Where it lands cannot be told: it stays in the copy, kept, for the next session there to keep it on a
+            // branch, see `kept`.)
+            let Some(landing) = landing_in(&self.state, self.me.id, copy, landing).await else {
+                tracing::warn!("{}'s work in channel {} stays in its copy for now: where it lands cannot be told", self.me.username, copy.channel.id);
+                self.kept = true;
+                all_in = false;
+                continue;
+            };
             match bring_in_as(&self.state, copy, &self.me, asker, landing, leftovers).await {
                 Ok(brought) if (brought.branched || marked) && !leftovers => {
                     self.marked.insert(copy.channel.id);
@@ -3365,8 +3460,9 @@ pub(crate) mod tests {
             let (state, copy) = (&state, &copy);
             async move {
                 match landing_in(state, agent.id, copy, landing).await {
-                    Landing::Main => "main",
-                    Landing::Branch(why) => why,
+                    Some(Landing::Main) => "main",
+                    Some(Landing::Branch(why)) => why,
+                    None => "nowhere yet",
                 }
             }
         };
@@ -3530,6 +3626,68 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// While whether the agent works in a channel cannot be told (its records could not be read), nothing of the agent's
+    /// runs there, and nothing of its work there is dropped: what was to be given to it there is kept, to be given again,
+    /// its session keeps its copy, and its work there lands nowhere yet. Once it can be told, it goes on as known.
+    #[tokio::test]
+    async fn while_its_membership_cannot_be_told_nothing_runs_there_and_nothing_is_dropped() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-membership-unknown").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let mut task = task_for(&state, agent, ada, &team, Seat::new((team.id, None), agent.id), true);
+        task.copies = vec![Copy {
+            channel: team.clone(),
+            repo: state.git.path_of(team.id),
+            path: root.join("team"),
+            name: super::super::view::name(&team),
+            main: "dev".into(),
+            base: String::new(),
+            writable: false,
+            author: None,
+            asked_for: None,
+            askers: Vec::new(),
+            in_their_name: true,
+            place: None,
+            own: None,
+        }];
+        // (The channels' members could not be read.)
+        let unreadable = async |away: bool| {
+            let (from, to) = if away { ("members", "members_away") } else { ("members_away", "members") };
+            state.db.conn().await.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ()).await.unwrap();
+        };
+        assert_eq!(membership(&state, agent.id, team.id).await, Membership::Member);
+        unreadable(true).await;
+        assert_eq!(membership(&state, agent.id, team.id).await, Membership::Unknown);
+        assert!(!works_in(&state, agent.id, team.id).await, "it lends nothing");
+        assert!(crate::agent_tools::working_in(&state, agent.id, team.id).await.unwrap_err().contains("could not tell"));
+        // A job's end for it there is not given now, but kept to be given again.
+        let said = "Your job 9 ended.";
+        let woken = crate::agent_tools::wake(&state, agent, ada, &team, None, said.into(), "job").await;
+        assert!(woken.unwrap_err().contains("could not tell"));
+        // Its session keeps its copy, and its work there lands nowhere yet.
+        task.let_go(team.id, true).await;
+        assert_eq!(task.copies.len(), 1, "its copy stays");
+        assert!(landing_in(&state, agent.id, &task.copies[0], Landing::Main).await.is_none());
+        unreadable(false).await;
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query("SELECT COUNT(*) FROM agent_notices WHERE agent_id = ?1 AND words = ?2", (agent.id, said))
+            .await
+            .unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1, "kept to be given again");
+        drop(rows);
+        // Known again, and taken out meanwhile: it lets go.
+        conn.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (team.id, agent.id)).await.unwrap();
+        drop(conn);
+        assert_eq!(membership(&state, agent.id, team.id).await, Membership::Out);
+        task.let_go(team.id, true).await;
+        assert!(task.copies.is_empty());
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The agent's real work in a channel it is taken out of, held in its session's own copy: as its session lets go of
     /// the copy, its commit comes in onto a branch of its own, never onto the main branch.
     #[tokio::test]
@@ -3671,8 +3829,106 @@ pub(crate) mod tests {
         // Again (another restart), nothing is left to finish or tell.
         adopt_all(&state, "an update").await;
         assert!(take_waiting(Seat::new((1, None), agent.id)).is_empty());
+        // One whose copy is still there, in a channel that cannot be looked up (its members unreadable): its work stays
+        // in its copy, and its record with it, for the next start; nothing said.
+        let there = root.join("still-there");
+        std::fs::create_dir_all(&there).unwrap();
+        let copy = serde_json::json!({
+            "channel": 3, "path": there, "name": "team", "main": "dev", "base": "a",
+            "writable": true, "asked_for": null, "askers": [bo.id], "in_their_name": true, "own": true,
+        });
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at) VALUES (?1, 3, 0, ?2, 0)",
+            (agent.id, serde_json::json!({ "now": bo.id, "copies": [copy] }).to_string()),
+        )
+        .await
+        .unwrap();
+        conn.execute("ALTER TABLE members RENAME TO members_away", ()).await.unwrap();
+        drop(conn);
+        adopt_all(&state, "an update").await;
+        let conn = state.db.conn().await;
+        conn.execute("ALTER TABLE members_away RENAME TO members", ()).await.unwrap();
+        drop(conn);
+        assert_eq!(kept::legacy(&state.db, agent.id).await.len(), 1, "kept for the next start");
+        assert!(there.is_dir(), "its copy stays as it is");
+        assert_eq!(posted().await, before);
+        // Its copy gone meanwhile (what it held came in), the next start finishes it, saying nothing.
+        std::fs::remove_dir_all(&there).unwrap();
+        adopt_all(&state, "an update").await;
+        assert!(kept::legacy(&state.db, agent.id).await.is_empty());
+        assert_eq!(posted().await, before);
+        take_waiting(Seat::new((3, None), agent.id));
+        take_waiting(Seat::new((1, None), agent.id));
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A place's own session of the version before, its copy still holding a commit: finished, the commit comes in once;
+    /// the server stopping before its record went (between bringing it in and `forget_legacy`), finished again at the
+    /// next start, nothing more comes in and nothing more is said.
+    #[tokio::test]
+    async fn what_was_kept_through_a_restart_comes_in_once_though_the_server_stopped_midway() {
+        use super::super::tests::{channel_with, landing_workspace};
+        let (state, data) = landing_workspace("session-kept-once").await;
+        super::super::ready_folders(&state.layout).unwrap();
+        let (channel, repo, _, base) = channel_with(&state, "kept-once", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let _turn = crate::resident::tests::agent_turn(claude.id).await;
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (channel.id, claude.id))
+            .await
+            .unwrap();
+        drop(conn);
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let place = (channel.id, None);
+        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
+        let copy = match super::super::prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+            Ok(copy) => copy.unwrap(),
+            Err(problem) => {
+                assert!(problem.contains("namespace") || problem.contains("bubblewrap"), "{problem}");
+                eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+                return;
+            }
+        };
+        let git = async |args: &[&str]| super::super::copy_git(&state, &copy.path, None, args, &[]).await;
+        std::fs::write(copy.path.join("b.rs"), "fn b() {}\n").unwrap();
+        git(&["add", "b.rs"]).await.unwrap();
+        git(&["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", "feat: b"]).await.unwrap();
+        let record = serde_json::json!({ "now": 1, "copies": [{
+            "channel": channel.id, "path": copy.path, "name": copy.name, "main": "dev", "base": base,
+            "writable": true, "asked_for": null, "askers": [1], "in_their_name": true, "own": true,
+        }] });
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at) VALUES (?1, ?2, 0, ?3, 0)",
+            (claude.id, channel.id, record.to_string()),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let dev = async || state.git.refs(&repo).await.unwrap().get("refs/heads/dev").map(|(_, c)| c.clone()).unwrap();
+        let posted = async || {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT COUNT(*) FROM messages WHERE channel_id = ?1", [channel.id]).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        };
+        // Finished: its commit comes onto dev, said once; then the server stops before its record goes.
+        let legacy = kept::legacy(&state.db, claude.id).await.into_iter().next().unwrap();
+        assert!(finish_legacy(&state, &claude, legacy).await);
+        let landed = dev().await;
+        assert_ne!(landed, base, "its commit came in");
+        let said = posted().await;
+        assert!(!copy.path.exists(), "its copy went");
+        // The next start finds its record: nothing more comes in, nothing more is said, and its record goes.
+        let legacy = kept::legacy(&state.db, claude.id).await.into_iter().next().unwrap();
+        assert!(finish_legacy(&state, &claude, legacy).await);
+        kept::forget_legacy(&state.db, claude.id, place).await;
+        assert_eq!(dev().await, landed);
+        assert_eq!(posted().await, said);
+        assert!(kept::legacy(&state.db, claude.id).await.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

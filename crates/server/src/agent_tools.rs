@@ -761,8 +761,10 @@ pub(crate) fn named_place(channel: &Channel) -> String {
 /// works there: it is not a member of it (taken out, or never in it), or it is archived (see `work::works_in`). Its
 /// tools do what a person in a channel can do, but only in its own channels.
 pub(crate) async fn working_in(state: &AppState, agent: Id, channel_id: Id) -> Result<(), String> {
-    if crate::work::works_in(state, agent, channel_id).await {
-        return Ok(());
+    match crate::work::membership(state, agent, channel_id).await {
+        crate::work::Membership::Member => return Ok(()),
+        crate::work::Membership::Unknown => return Err(crate::work::not_known_in(channel_id)),
+        crate::work::Membership::Out => {}
     }
     match crate::chat::channel_by_id(&state.db, channel_id).await {
         Ok(Some(channel)) => Err(crate::work::no_longer_in(&channel)),
