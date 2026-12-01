@@ -208,7 +208,8 @@ async fn after_restart(state: &AppState, agent: &User) -> Vec<crate::jobs::Place
     // (Sessions its keepers still hold, which the server did not take back, end first: their work is carried on anew.
     // Those taken back were before the server served.)
     let own = crate::agents::state_for(state, agent.id).await;
-    let left = crate::keeper::end_left(&own.layout.request_sockets()).await;
+    // (Its own alone: the folder of the sessions' sockets is the installation's, every workspace's agents in it.)
+    let left = crate::keeper::end_left(&own.layout.request_sockets(), &std::collections::HashSet::from([agent.id])).await;
     if left > 0 {
         tracing::info!("{left} of {}'s sessions its keepers held were not taken back, and ended", agent.username);
     }

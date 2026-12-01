@@ -1473,11 +1473,15 @@ async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) {
 }
 
 /// Ends the keepers of the workspace's agents' sessions that hold no live session (see `keeper::sweep`): once every
-/// workspace took its sessions back after a restart (their folders of sockets may be shared), before any other starts.
+/// workspace took its sessions back after a restart, before any other starts. Their folder of sockets is the
+/// installation's, so only those of this workspace's own agents are looked at (an agent belongs to one workspace).
 /// Answers how many it ended.
 pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
     let mut keep = resident::keepers();
     let mut folders = Vec::new();
+    // (Its agents, those removed too, whose keepers may linger: the workspace's copy keeps only its own parties.)
+    let parties = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let agents: std::collections::HashSet<Id> = parties.iter().filter(|u| u.is_agent).map(|u| u.id).collect();
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
         // (And those holding sessions drained as they rolled over, whose commands still run: see `drain`.)
@@ -1488,7 +1492,7 @@ pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
             folders.push(sockets);
         }
     }
-    folders.iter().map(|sockets| crate::keeper::sweep(sockets, &keep)).sum()
+    folders.iter().map(|sockets| crate::keeper::sweep(sockets, &agents, &keep)).sum()
 }
 
 /// Takes back the agent `me`'s session in `at` that its keeper held through a restart, as `record` kept it.

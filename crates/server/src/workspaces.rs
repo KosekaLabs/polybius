@@ -337,6 +337,10 @@ pub async fn start(state: &AppState) {
 /// in the accounts, its own range of ids, its folder in `workspaces/`, its name, and `by` (if anyone: the command line
 /// makes it with no one) its first head. It is served at once, its loops started. Answers its state.
 pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::User>, name: &str) -> ApiResult<AppState> {
+    // (An agent belongs to one workspace only: it heads no other.)
+    if by.is_some_and(|u| u.is_agent) {
+        return Err(ApiError::Forbidden("An agent belongs to one workspace only: it cannot join another.".into()));
+    }
     let name = polybius_protocol::tidy_name(name);
     let name = name.as_str();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
@@ -604,7 +608,7 @@ pub async fn accept_invite(
     Json(form): Json<polybius_protocol::AcceptInvite>,
 ) -> ApiResult<Json<polybius_protocol::WorkspaceEntry>> {
     if me.is_agent {
-        return Err(ApiError::Forbidden("An agent joins no other workspace.".into()));
+        return Err(ApiError::Forbidden("An agent belongs to one workspace only: it cannot join another.".into()));
     }
     crate::error::to_completion(async move {
         let hash = crate::auth::token_hash(form.invite.trim());
@@ -812,6 +816,48 @@ pub(crate) mod tests {
         let again = create(&two.install, Some(&ada), "Second").await.unwrap();
         assert_eq!(again.workspace.slug(), "second-2");
         assert!(matches!(create(&two.install, Some(&ada), "  ").await, Err(ApiError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn an_agent_belongs_to_one_workspace_only() {
+        let two = two("agent-one").await;
+        let (first, second) = (two.first.workspace.id, two.second.workspace.id);
+        let aria = accounts::add_agent(&two.install.accounts, first, "aria", "Aria").await.unwrap();
+        accounts::mirror_parties(&two.install.accounts, &two.first.db, first, Some(aria)).await.unwrap();
+        let refused = |answer: ApiResult<()>| matches!(answer, Err(ApiError::Forbidden(_)));
+        // Never put in a second workspace, in any role, by the accounts or by the workspace's own join.
+        for role in [Role::Member, Role::Head, Role::Agent] {
+            assert!(refused(accounts::join(&two.install.accounts, second, aria, role).await), "{role:?}");
+        }
+        assert!(matches!(join(&two.second, aria, Role::Member).await, Err(ApiError::Forbidden(_))));
+        let roles = accounts::memberships(&two.install.accounts, aria).await.unwrap();
+        assert_eq!(roles.into_iter().map(|(w, r)| (w.slug, r)).collect::<Vec<_>>(), [("first".to_owned(), Role::Agent)]);
+        assert!(crate::auth::user_by_id(&two.second.db, aria).await.unwrap().is_none());
+        // In its own, it stays (its role there may be set again).
+        accounts::join(&two.install.accounts, first, aria, Role::Agent).await.unwrap();
+        // It makes, and so heads, no other.
+        let aria_user = crate::auth::user_by_id(&two.first.db, aria).await.unwrap().unwrap();
+        assert!(matches!(create(&two.install, Some(&aria_user), "Third").await, Err(ApiError::Forbidden(_))));
+        // Nor does it join one with an invite, through the API.
+        let invite = crate::auth::create_invite(&two.second, Some(two.ada.id)).await.unwrap();
+        let accepted = accept_invite(
+            State(two.first.clone()),
+            crate::auth::CurrentUser(aria_user.clone()),
+            Json(polybius_protocol::AcceptInvite { invite: invite.token }),
+        )
+        .await;
+        assert!(matches!(accepted, Err(ApiError::Forbidden(_))));
+        // Nor through the command line, where it is named as no person.
+        let named = crate::access::person_named(&two.second, "aria").await;
+        assert!(matches!(named, Err(ApiError::BadRequest(_))));
+        // Another workspace's agent of the same handle is another account: its id, its session's sockets, are its own.
+        let other = accounts::add_agent(&two.install.accounts, second, "aria", "Aria").await.unwrap();
+        assert_ne!(other, aria);
+        assert_ne!(two.second.layout.session_sockets(other), two.first.layout.session_sockets(aria));
+        // Removed, it is in no workspace, and joins none again.
+        accounts::remove_agent(&two.install.accounts, &two.first.db, first, aria).await.unwrap();
+        assert!(refused(accounts::join(&two.install.accounts, first, aria, Role::Agent).await));
+        assert!(accounts::memberships(&two.install.accounts, aria).await.unwrap().is_empty());
     }
 
     #[test]

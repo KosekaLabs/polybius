@@ -613,15 +613,19 @@ pub fn enabled() -> bool {
     std::env::var("POLYBIUS_SESSION_KEEPERS").map_or(true, |v| v.trim() != "0")
 }
 
-/// Ends the sessions keepers still hold in `sockets` (an agent's folder of sockets, see `Layout::request_sockets`),
+/// Ends the sessions keepers still hold in `sockets` (the folder of the sessions' sockets, see
+/// `Layout::request_sockets`, which every workspace of the installation shares) for the agents `agents`, and no other's,
 /// which no server took back: their work is carried on anew (see `under_way`). Answers how many there were.
-pub async fn end_left(sockets: &Path) -> usize {
+pub async fn end_left(sockets: &Path, agents: &std::collections::HashSet<polybius_protocol::Id>) -> usize {
     let Ok(entries) = std::fs::read_dir(sockets) else { return 0 };
     let mut ended = 0;
     for entry in entries.flatten() {
         let socket = entry.path().join(SOCKET);
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some((agent, place)) = name.strip_prefix("session-").and_then(agent_named) else { continue };
+        if !agents.contains(&agent) {
+            continue;
+        }
         // (A session the server took back is its own again. One a place's own session held before the agent had one
         // session never is.)
         if !socket.exists() || (place.is_none() && crate::resident::is_live(agent)) {
@@ -636,11 +640,16 @@ pub async fn end_left(sockets: &Path) -> usize {
     ended
 }
 
-/// Ends the keepers of this server's sessions (those started for a socket in `sockets`, an agent's folder of sockets)
+/// Ends the keepers of this server's sessions for the agents `agents` (those started for a socket in `sockets`, the
+/// folder of the sessions' sockets, in a session's folder named after one of them: never another workspace's agent's)
 /// that hold none of its live sessions (`keep`: the processes of the keepers that do, see `resident::keepers`): one a
 /// server gave up on while it started, whose socket a later keeper of the same place took, is reached by no one else.
 /// Run once the sessions kept through a restart are taken back, before any other starts. Answers how many it ended.
-pub fn sweep(sockets: &Path, keep: &std::collections::HashSet<u32>) -> usize {
+pub fn sweep(
+    sockets: &Path,
+    agents: &std::collections::HashSet<polybius_protocol::Id>,
+    keep: &std::collections::HashSet<u32>,
+) -> usize {
     let Ok(entries) = std::fs::read_dir("/proc") else { return 0 };
     let own = std::process::id();
     let mut ended = 0;
@@ -650,7 +659,7 @@ pub fn sweep(sockets: &Path, keep: &std::collections::HashSet<u32>) -> usize {
             continue;
         }
         let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else { continue };
-        if !keeps_for(&cmdline, sockets) {
+        if !keeper_of(&cmdline, sockets).is_some_and(|agent| agents.contains(&agent)) {
             continue;
         }
         let Ok(target) = i32::try_from(pid) else { continue };
@@ -663,7 +672,19 @@ pub fn sweep(sockets: &Path, keep: &std::collections::HashSet<u32>) -> usize {
     ended
 }
 
+/// The agent whose session a process holds, if its command line (`cmdline`, as `/proc` gives it) is a keeper's for a
+/// session's folder in `sockets` (`session-<agent>`, see `agent_named`).
+fn keeper_of(cmdline: &[u8], sockets: &Path) -> Option<polybius_protocol::Id> {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.windows(2).filter(|pair| pair[0] == b"session-keeper").find_map(|pair| {
+        let spec = Path::new(std::ffi::OsStr::from_bytes(pair[1])).strip_prefix(sockets).ok()?;
+        let folder = spec.components().next()?.as_os_str().to_str()?;
+        folder.strip_prefix("session-").and_then(agent_named).map(|(agent, _)| agent)
+    })
+}
+
 /// Whether a process's command line (`cmdline`, as `/proc` gives it) is a keeper's for a socket in `sockets`.
+#[cfg(test)]
 fn keeps_for(cmdline: &[u8], sockets: &Path) -> bool {
     let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
     args.windows(2)
@@ -789,8 +810,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let (sockets, elsewhere) = (folder.join("agent"), folder.join("other"));
         // Processes that look like keepers: of this folder (one held, one not), and of another.
-        let keeper = |sockets: &Path| {
-            let spec = sockets.join("session-1-0").join("keeper.json");
+        let keeper = |sockets: &Path, agent: u8| {
+            let spec = sockets.join(format!("session-{agent}")).join("keeper.json");
             // (A shell that waits on its input, never written: it forks nothing, so no child of it ever shows this
             // command line for a moment, as one forked to sleep did, and was counted twice.)
             std::process::Command::new("sh")
@@ -800,17 +821,20 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        let (mut left, mut held, mut other) = (keeper(&sockets), keeper(&sockets), keeper(&elsewhere));
+        // (And one of another workspace's agent, in the same folder.)
+        let (mut left, mut held, mut other) = (keeper(&sockets, 1), keeper(&sockets, 1), keeper(&elsewhere, 1));
+        let mut theirs = keeper(&sockets, 2);
         // (Once their command lines show.)
         let shown = |child: &std::process::Child| {
             std::fs::read(format!("/proc/{}/cmdline", child.id())).is_ok_and(|c| keeps_for(&c, &folder))
         };
         let since = std::time::Instant::now();
-        while !(shown(&left) && shown(&held) && shown(&other)) && since.elapsed() < Duration::from_secs(5) {
+        while !(shown(&left) && shown(&held) && shown(&other) && shown(&theirs)) && since.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
         }
         let keep = std::collections::HashSet::from([held.id()]);
-        assert_eq!(sweep(&sockets, &keep), 1);
+        assert_eq!(keeper_of(&std::fs::read(format!("/proc/{}/cmdline", theirs.id())).unwrap(), &sockets), Some(2));
+        assert_eq!(sweep(&sockets, &std::collections::HashSet::from([1]), &keep), 1);
         let since = std::time::Instant::now();
         let ended = loop {
             if let Some(status) = left.try_wait().unwrap() {
@@ -823,7 +847,8 @@ mod tests {
         };
         assert!(ended.is_some_and(|status| !status.success()), "the keeper no server holds still runs");
         assert!(held.try_wait().unwrap().is_none() && other.try_wait().unwrap().is_none());
-        for mut child in [held, other] {
+        assert!(theirs.try_wait().unwrap().is_none(), "another workspace's agent's keeper is left alone");
+        for mut child in [held, other, theirs] {
             let _ = child.kill();
             let _ = child.wait();
         }

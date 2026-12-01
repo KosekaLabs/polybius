@@ -236,7 +236,9 @@ async fn tell_powers_in(state: &AppState) {
 pub async fn person_named(state: &AppState, username: &str) -> ApiResult<User> {
     let username = username.trim().trim_start_matches('@').to_lowercase();
     let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 0", username.as_str()).await?;
-    let is_agent = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", username.as_str()).await?.is_some();
+    // (An agent of this workspace, or of another: an agent belongs to one workspace only.)
+    let is_agent = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", username.as_str()).await?.is_some()
+        || crate::accounts::agent_handle_taken(&state.accounts, &username).await?;
     match found {
         Some(user) => Ok(user),
         None if is_agent => {

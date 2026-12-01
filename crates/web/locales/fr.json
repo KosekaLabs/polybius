@@ -175,7 +175,7 @@
 	"An admin always may watch the server.": "Un administrateur peut toujours surveiller le serveur.",
 	"An agent is never a head.": "Un agent n’est jamais responsable.",
 	"An agent is never an admin.": "Un agent n’est jamais administrateur.",
-	"An agent joins no other workspace.": "Un agent ne rejoint aucun autre espace de travail.",
+	"An agent belongs to one workspace only: it cannot join another.": "Un agent n’appartient qu’à un seul espace de travail : il ne peut pas en rejoindre un autre.",
 	"An agent never decides what an agent may do.": "Un agent ne décide jamais de ce qu’un agent peut faire.",
 	"An agent never leads a channel.": "Un agent n’est jamais référent d’un canal.",
 	"An agent's commits are its own.": "Les commits d’un agent sont les siens.",
