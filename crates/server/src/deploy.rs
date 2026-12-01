@@ -1860,6 +1860,8 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
 /// was written since, as it never served), and the server restarts into it. The data goes back first: if it cannot (the
 /// update made no backup, or the backup's disk is not there, say), the version before is not put back, as it may not
 /// read the data the version just installed migrated, and that is said in the update's log and record (see `stay`).
+/// A version just installed whose data cannot be made whole, a rollback's journal from before its update standing in
+/// the way, never opened it: the version before, which served on it, comes back on the data as it is (see `refused`).
 pub fn recover(layout: &Layout) -> Result<(), String> {
     recover_with(layout, layout.program().as_deref(), COMMIT, || replace_process(layout))
 }
@@ -1947,10 +1949,14 @@ fn recover_with(
     commit: Option<&str>,
     exec: impl FnOnce() -> std::io::Error,
 ) -> Result<(), String> {
-    recover_data_with(layout, exe, crate::rollback::By::Start)?;
+    let data = recover_data_with(layout, exe, crate::rollback::By::Start);
     web_follows(layout, commit);
-    let Some(exe) = exe else { return Ok(()) };
+    let Some(exe) = exe else { return data.map(drop) };
     let in_place = record_follows(layout, exe);
+    // (Data that cannot be made whole never keeps a version just installed from its rollback by itself.)
+    if let Err(problem) = data {
+        return refused(layout, exe, in_place, problem, exec);
+    }
     let mut record = read_record(layout);
     let Some(counted) = record.restart.as_mut() else { return Ok(()) };
     counted.starts += 1;
@@ -2092,6 +2098,69 @@ fn recover_with(
         )));
     }
     undo(&format!("the server could not restart into it ({error})"))
+}
+
+/// A start whose data could not be made whole (`problem`, a rollback's journal standing in the way: see
+/// `rollback::recover`), the program in place being `exe` (`in_place`). When that program is a version an update just
+/// installed, and the journal is older than that update (it names neither this program nor any written since it was
+/// put in place), the version before served on the data as it is, which this version never opened: that version comes
+/// back, with its web client, on the data as it is, and the server restarts into it (with `exec`), as a version just
+/// installed that does not start is rolled back by itself. Otherwise, or if it cannot come back, the start is refused.
+fn refused(
+    layout: &Layout,
+    exe: &Path,
+    in_place: Option<crate::rollback::Identity>,
+    problem: String,
+    exec: impl FnOnce() -> std::io::Error,
+) -> Result<(), String> {
+    let record = read_record(layout);
+    let old = beside(exe, ".old");
+    let Some(restart) = record.restart.clone() else { return Err(problem) };
+    let just_installed =
+        restart.why == Why::Update && in_place.is_some() && restart.program == in_place && old.is_file();
+    if !just_installed || crate::rollback::journal_names(layout.data(), in_place) != Some(false) {
+        return Err(problem);
+    }
+    let log = layout.update_log();
+    note(
+        &log,
+        &format!(
+            "The version just installed cannot open the data ({problem}), which it never opened: the version before, \
+             which served on it as it is, comes back."
+        ),
+    );
+    let web = web(layout);
+    let with_web = std::fs::symlink_metadata(beside(&web, ".old")).is_ok();
+    let placed = with_record(layout, &recovered(&record, &restart), &old, || {
+        exchange(exe)?;
+        if with_web {
+            match exchange(&web) {
+                Ok(()) => freshen(&web),
+                Err(e) => tracing::error!("The web client before could not be put back: {e}"),
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = placed {
+        let said = format!("{problem}; and the version before could not be put back in place ({e})");
+        note(&log, &said);
+        return Err(said);
+    }
+    if let Err(e) = written_to_disk(layout, Some(exe)) {
+        tracing::warn!("Before the restart: {e}");
+    }
+    let error = exec();
+    tracing::error!("Could not restart into the version before: {error}");
+    // Still here: this version back in place, with its record (it refuses the data all the same).
+    let said = match put_back_program(layout, exe, with_web.then_some(web.as_path()), &record) {
+        Ok(()) => format!("{problem}; and the server could not restart into the version before ({error})"),
+        Err(why) => format!(
+            "{problem}; and the server could not restart into the version before ({error}), nor could the version \
+             just installed be put back in place ({why}): the next start runs the version before"
+        ),
+    };
+    note(&log, &said);
+    Err(said)
 }
 
 /// A version just installed did not start, and the version before was not put back (`why`): Polybius stays on the
@@ -2992,6 +3061,81 @@ pub(crate) mod tests {
         assert_eq!(reads(&exe).as_deref(), Some("a binary put in place by hand"));
         assert!(read_record(&layout).restart.is_some_and(|r| r.why == Why::Update && r.starts == 2));
         assert_eq!(reads(&layout.data().join(crate::accounts::FILE)).as_deref(), Some("accounts migrated"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A version just installed (see `just_installed`) on data where a rollback from before the update left its journal:
+    /// taken to its end between an earlier program and the version before (beside the one in place), which knew no
+    /// journal and served on it since, deleting again a picture the rollback had brought back where nothing was, and
+    /// writing in the accounts. Answers the root, the layout, the program in place, and the rollback's copies' folder.
+    fn under_a_stale_journal(name: &str) -> (PathBuf, crate::layout::Layout, PathBuf, PathBuf) {
+        let (root, layout, exe) = just_installed(name, true);
+        let kept = root.join("backup");
+        std::fs::create_dir_all(kept.join("polybius/avatars")).unwrap();
+        std::fs::write(kept.join("polybius/avatars/1.png"), "a picture then").unwrap();
+        let earlier = root.join("bin/polybius.earlier");
+        std::fs::write(&earlier, "an earlier binary").unwrap();
+        let plan = crate::rollback::Plan::of(&kept, root.join("aside"), 14)
+            .unwrap()
+            .between(crate::rollback::Identity::of(&earlier), crate::rollback::Identity::of(&beside(&exe, ".old")));
+        crate::rollback::put_back(layout.data(), &plan, "earlier", None).unwrap();
+        std::fs::remove_file(layout.data().join("avatars/1.png")).unwrap();
+        std::fs::write(layout.data().join(crate::accounts::FILE), "accounts written since").unwrap();
+        let copies = layout.data().join(".rolling-back-earlier");
+        (root, layout, exe, copies)
+    }
+
+    #[tokio::test]
+    async fn a_version_just_installed_is_never_held_back_from_its_rollback_by_itself_by_a_journal_from_before_it() {
+        let _update = one_update_at_a_time().await;
+        let accounts = |layout: &crate::layout::Layout| reads(&layout.data().join(crate::accounts::FILE));
+        // The journal's rollback was taken to its end (the picture gone since counts as put in place): it goes, the
+        // data as it is, and the start goes on: the version just installed, having started once already, is rolled
+        // back by itself.
+        let (_, layout, exe, _) = under_a_stale_journal("stale-journal");
+        let mut at_exec = None;
+        let done = recover_with(&layout, Some(&exe), None, || {
+            at_exec = Some((reads(&exe), accounts(&layout)));
+            std::io::Error::other("no restart in a test")
+        });
+        assert_eq!(done, Ok(()));
+        assert_eq!(at_exec, Some((Some("old binary".into()), Some("accounts then".into()))));
+        assert_eq!((reads(&exe), accounts(&layout)), (Some("new binary".into()), Some("accounts written since".into())));
+        assert!(!crate::rollback::journaled(layout.data()));
+        assert!(std::fs::read_to_string(layout.update_log()).unwrap().contains("was out of date"));
+
+        // Not taken to its end (a copy still beside the data): the data cannot be made whole, and this version never
+        // opened it. The version before, which served on it as it is, comes back on it, the journal left as it is.
+        let (_, layout, exe, copies) = under_a_stale_journal("stale-journal");
+        std::fs::rename(layout.data().join(crate::accounts::FILE), copies.join(crate::accounts::FILE)).unwrap();
+        let mut at_exec = None;
+        let problem = recover_with(&layout, Some(&exe), None, || {
+            let why = read_record(&layout).restart.map(|r| r.why);
+            at_exec = Some((reads(&exe), crate::rollback::journaled(layout.data()), why == Some(Why::Recovery)));
+            std::io::Error::other("no restart in a test")
+        })
+        .unwrap_err();
+        assert_eq!(at_exec, Some((Some("old binary".into()), true, true)));
+        // (The restart into it failed: this version back in place, with its record; it refuses the data still.)
+        assert!(problem.contains("did not put everything in place") && problem.contains("could not restart"), "{problem}");
+        assert_eq!(reads(&exe).as_deref(), Some("new binary"));
+        assert!(read_record(&layout).restart.is_some_and(|r| r.why == Why::Update));
+        assert!(std::fs::read_to_string(layout.update_log()).unwrap().contains("cannot open the data"));
+
+        // A journal written since this version was in place (one of its own rollbacks) that cannot be ended: nothing
+        // comes back, the start refused.
+        let (root, layout, exe) = just_installed("own-journal", true);
+        let other = root.join("bin/polybius.other");
+        let plan = crate::rollback::Plan::of(&root.join("backup"), root.join("aside"), 14).unwrap();
+        let plan = between_programs(plan, &other, Some(&exe));
+        crate::rollback::put_back(layout.data(), &plan, "own", None).unwrap();
+        let copies = layout.data().join(".rolling-back-own");
+        std::fs::copy(layout.data().join(crate::accounts::FILE), copies.join(crate::accounts::FILE)).unwrap();
+        let never = || -> std::io::Error { panic!("the version before is not put back: no restart") };
+        let problem = recover_with(&layout, Some(&exe), None, never).unwrap_err();
+        assert!(problem.contains("could not be undone"), "{problem}");
+        assert_eq!(reads(&exe).as_deref(), Some("new binary"));
+        set_phase(UpdateState::Idle);
         let _ = std::fs::remove_dir_all(&root);
     }
 
