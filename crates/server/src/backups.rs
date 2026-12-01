@@ -16,6 +16,13 @@
 //! database is copied while it is held, so the copy is one moment of it; each repository is copied under its lock. A data folder and the agent's home, which the agent writes in, are read without ever
 //! following a link, and what in them cannot be read is left out (said in the log) rather than fail the backup. A backup
 //! is written as `{name}.partial` and renamed once complete, so a half-made one is never taken for a backup.
+//!
+//! A backup may hold only the records instead (`Scope::Records`: the databases, the attachments, the pictures, the
+//! instructions and their history, the layout's record), what a rollback puts back (see `rollback`): the update's own
+//! where backups go nowhere, and what a rollback sets aside. Each backup says which it is (`backup.json`), and lists
+//! the folders of the workspaces, channels and agents there were as it was made (`rollback.json`). A backup an update
+//! made for its rollback, or one a rollback set aside, is kept out of the rotation (`kept.json` in it says why); the
+//! update's is let go into it once a later update has made its own.
 
 use polybius_protocol::words::words;
 use std::{
@@ -56,6 +63,129 @@ struct About {
     made_at: i64,
     version: String,
     size: i64,
+    /// What it holds (a backup from before it was said holds everything).
+    #[serde(default)]
+    scope: Scope,
+}
+
+/// What a backup holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// Everything (see the top): what the day's backups and those asked for hold.
+    #[default]
+    Whole,
+    /// The records only: the databases, the attachments, the pictures, the instructions and their history, the
+    /// layout's record. What a rollback puts back, and so what it sets aside.
+    Records,
+}
+
+/// Why a backup is kept out of the rotation (`kept.json` in it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kept {
+    /// An update made it, for its rollback: let go into the rotation once a later update has made its own.
+    Update,
+    /// A rollback set aside in it what was written since the update it undid: kept until an admin removes it.
+    SetAside,
+}
+
+/// The file in a backup that keeps it out of the rotation, and says why.
+const KEPT: &str = "kept.json";
+
+#[derive(Serialize, Deserialize)]
+struct KeptFile {
+    why: Kept,
+}
+
+/// Why the backup at `backup` is kept out of the rotation, if it is.
+fn kept_for(backup: &FsPath) -> Option<Kept> {
+    let read: KeptFile = serde_json::from_slice(&std::fs::read(backup.join(KEPT)).ok()?).ok()?;
+    Some(read.why)
+}
+
+/// When the backup at `backup` was made, and what it holds, as it says (`backup.json`).
+pub(crate) fn about_of(backup: &FsPath) -> Option<(i64, Scope)> {
+    let about: About = serde_json::from_slice(&std::fs::read(backup.join("backup.json")).ok()?).ok()?;
+    Some((about.made_at, about.scope))
+}
+
+/// Lets go into the rotation the backups in `folder` an update kept for its rollback, but `but` (a later update's own:
+/// the one before can be rolled back to no longer).
+pub(crate) fn let_go_of_updates(folder: &FsPath, but: &FsPath) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path != but && kept_for(&path) == Some(Kept::Update) {
+            let _ = std::fs::remove_file(path.join(KEPT));
+        }
+    }
+}
+
+/// Lets the oldest backups in `folder` go, beyond the newest `keep` (those kept out of the rotation aside, and what an
+/// interrupted one left aside: a folder named as a backup but holding none, of an earlier way of keeping them, counts).
+fn rotate(folder: &FsPath, keep: usize) {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| is_backup_name(name) && kept_for(&folder.join(name)).is_none())
+        .collect();
+    names.sort_by(|a, b| b.cmp(a));
+    for old in names.into_iter().skip(keep) {
+        if let Err(e) = std::fs::remove_dir_all(folder.join(&old)) {
+            tracing::warn!("The old backup {old} could not be removed: {e}");
+        }
+    }
+}
+
+/// How a backup is made: what it holds, whether it is kept out of the rotation, the connections it is given already
+/// held (a rollback's, at its restart: none of them is then taken), and how many of those in its folder are kept.
+pub(crate) struct Made<'a> {
+    pub scope: Scope,
+    pub kept: Option<Kept>,
+    pub held: Option<&'a Held<'a>>,
+    pub keep: usize,
+}
+
+/// The connections a backup is given already held, by the caller (see `rollback`): the installation's accounts', and
+/// each workspace's, by its id.
+pub(crate) struct Held<'a> {
+    pub accounts: &'a turso::Connection,
+    pub workspaces: Vec<(polybius_protocol::Id, &'a turso::Connection)>,
+}
+
+/// The folders a backup lists of the installation as it was made (`rollback.json` in it): the workspaces' (in the data
+/// folder's `workspaces/`), and, for each workspace backed up, its channels' (`channels/`) and its agents' (`agents/`).
+/// A rollback sets aside those made since (see `rollback`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folders {
+    pub workspaces: Vec<String>,
+    pub of: std::collections::BTreeMap<String, WorkspaceFolders>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFolders {
+    pub channels: Vec<String>,
+    pub agents: Vec<String>,
+}
+
+/// The file in a backup that lists its folders.
+pub const FOLDERS: &str = "rollback.json";
+
+/// The names of the folders in `dir` (none hidden), in order.
+pub(crate) fn folders_in(dir: &FsPath) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    names
 }
 
 /// A moment as a backup's name: `2026-11-13-030000` (UTC).
@@ -87,6 +217,11 @@ pub async fn folder_in(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
         None => std::env::var("POLYBIUS_BACKUPS").unwrap_or_default(),
     };
     Ok(Some(chosen.trim().to_owned()).filter(|f| !f.is_empty()).map(PathBuf::from))
+}
+
+/// How many backups are kept where backups go.
+pub(crate) async fn keep_count(state: &AppState) -> usize {
+    usize::try_from(keep(state).await.unwrap_or(KEEP)).unwrap_or(14)
 }
 
 async fn keep(state: &AppState) -> ApiResult<i64> {
@@ -309,7 +444,8 @@ fn in_last(last: Option<&FsPath>, placed: &FsPath) -> Option<PathBuf> {
 /// Makes a backup of the workspace in `folder`, and lets the oldest go beyond what is kept.
 pub async fn make(state: &AppState, folder: &FsPath) -> ApiResult<Backup> {
     let Ok(_running) = RUNNING.try_lock() else { return Err(ApiError::Conflict("A backup is being made already.".into())) };
-    let made = make_now(state, folder).await;
+    let keep = keep_count(state).await;
+    let made = make_now(state, folder, &Made { scope: Scope::Whole, kept: None, held: None, keep }).await;
     *PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
         made.as_ref().err().map(|e| (folder.to_owned(), format!("{e}")));
     if made.is_ok() {
@@ -349,10 +485,23 @@ async fn alert_admins(state: &AppState, problem: ApiError) {
     });
 }
 
+/// Makes a backup as `made` says, in `folder` (an update's, a rollback's), waiting for one under way to end, unless
+/// the caller holds the backups' turn already (`one_at_a_time`), as it must when it gives held connections.
+pub(crate) async fn make_as(state: &AppState, folder: &FsPath, made: &Made<'_>) -> ApiResult<Backup> {
+    let _running = if made.held.is_some() { None } else { Some(RUNNING.lock().await) };
+    make_now(state, folder, made).await
+}
+
+/// The backups' turn, held: no backup is made meanwhile (one under way ends first). A rollback holds it before it holds
+/// the databases, which a backup under way would wait for.
+pub(crate) async fn one_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+    RUNNING.lock().await
+}
+
 /// Makes the backup; what it wrote goes if it fails.
-async fn make_now(state: &AppState, folder: &FsPath) -> ApiResult<Backup> {
+async fn make_now(state: &AppState, folder: &FsPath, made: &Made<'_>) -> ApiResult<Backup> {
     let mut started = None;
-    let made = copy_workspace(state, folder, &mut started).await;
+    let made = copy_workspace(state, folder, &mut started, made).await;
     if made.is_err()
         && let Some(target) = started
     {
@@ -361,8 +510,8 @@ async fn make_now(state: &AppState, folder: &FsPath) -> ApiResult<Backup> {
     made
 }
 
-/// Copies the workspace into a new backup in `folder` (`started` says where, once it is made).
-async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<PathBuf>) -> ApiResult<Backup> {
+/// Copies the workspace into a new backup in `folder` (`started` says where, once it is made), as `made` says.
+async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<PathBuf>, made: &Made<'_>) -> ApiResult<Backup> {
     let failed = |what: polybius_protocol::words::Words, e: std::io::Error| {
         tracing::error!("A backup could not {what}: {e}");
         ApiError::BadRequest(words("The backup could not {what}: {e}.").with("what", what).with("e", e.to_string()))
@@ -391,7 +540,11 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     }
     let name = stamp(made_at);
     let target = folder.join(format!("{name}.partial"));
-    let last = list(folder).first().map(|b| folder.join(&b.name));
+    // (Linked to the last that holds all it holds: a whole backup's to the last whole one, the records' to the last.)
+    let last = list(folder)
+        .into_iter()
+        .map(|b| folder.join(&b.name))
+        .find(|b| made.scope == Scope::Records || about_of(b).is_some_and(|(_, scope)| scope == Scope::Whole));
     tokio::fs::create_dir_all(&target).await.map_err(|e| failed(words("make its folder"), e))?;
     *started = Some(target.clone());
     {
@@ -405,9 +558,19 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     // The installation's accounts, held while they are copied (with their write-ahead log), so the copy is one moment
     // of them; then each workspace (the first with the installation's own parts: its keys, its environment file, the
     // people's pictures).
+    let mut folders = Folders::default();
     {
-        let conn = state.accounts.conn().await;
+        let guard;
+        let conn = match made.held {
+            Some(held) => held.accounts,
+            None => {
+                guard = state.accounts.conn().await;
+                &*guard
+            }
+        };
         let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+        // (The workspaces there are, as their accounts say, the accounts held.)
+        folders.workspaces = folders_in(&state.layout.data().join("workspaces"));
         let accounts = state.layout.accounts();
         let mut log = accounts.clone().into_os_string();
         log.push("-wal");
@@ -426,12 +589,20 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     let mut workspaces = vec![state.clone()];
     workspaces.extend(state.install().all().into_iter().filter(|w| w.workspace.id != state.workspace.id));
     for (n, workspace) in workspaces.iter().enumerate() {
-        let part = copy_parts(workspace, &target, last.clone(), n == 0).await?;
+        let held = made.held.and_then(|h| h.workspaces.iter().find(|(id, _)| *id == workspace.workspace.id).map(|(_, c)| *c));
+        let (part, listed) = copy_parts(workspace, &target, last.clone(), n == 0, made.scope, held).await?;
         copied.size += part.size;
         copied.new += part.new;
+        folders.of.insert(workspace.layout.workspace().to_owned(), listed);
     }
 
-    let about = About { made_at, version: env!("CARGO_PKG_VERSION").to_owned(), size: copied.size };
+    let listed = serde_json::to_vec_pretty(&folders).map_err(|_| ApiError::Internal)?;
+    tokio::fs::write(target.join(FOLDERS), listed).await.map_err(|e| failed(words("finish"), e))?;
+    if let Some(why) = made.kept {
+        let kept = serde_json::to_vec_pretty(&KeptFile { why }).map_err(|_| ApiError::Internal)?;
+        tokio::fs::write(target.join(KEPT), kept).await.map_err(|e| failed(words("finish"), e))?;
+    }
+    let about = About { made_at, version: env!("CARGO_PKG_VERSION").to_owned(), size: copied.size, scope: made.scope };
     let written = serde_json::to_vec_pretty(&about).map_err(|_| ApiError::Internal)?;
     tokio::fs::write(target.join("backup.json"), written).await.map_err(|e| failed(words("finish"), e))?;
     let finished = folder.join(&name);
@@ -442,20 +613,27 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
         copied.size / 1_000_000,
         copied.new / 1_000_000
     );
-    // The oldest go, beyond what is kept.
-    let keep = usize::try_from(keep(state).await.unwrap_or(KEEP)).unwrap_or(14);
-    for old in list(folder).into_iter().skip(keep) {
-        if let Err(e) = tokio::fs::remove_dir_all(folder.join(&old.name)).await {
-            tracing::warn!("The old backup {} could not be removed: {e}", old.name);
-        }
-    }
+    // The oldest go, beyond what is kept (those kept out of the rotation aside).
+    let (rotated, keep) = (folder.to_owned(), made.keep);
+    let _ = tokio::task::spawn_blocking(move || rotate(&rotated, keep)).await;
     Ok(Backup { name, made_at, size: copied.size })
 }
 
 /// Copies one workspace's parts into the backup being made in `target` (the last backup, if any, in `last`): its
 /// database, its repositories, its files, its channels' data folders, its agent's home; and with `installation`, the
-/// installation's own (its keys, its environment file, the people's pictures, the layout's record).
-async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, installation: bool) -> ApiResult<Copied> {
+/// installation's own (its keys, its environment file, the people's pictures, the layout's record). With
+/// `Scope::Records`, only the records: no repository, data folder, agent's home, key or environment file. Its database
+/// is held while it is copied, or `held` already. Answers what it copied, and the folders of its channels and agents
+/// as they were, its database held.
+async fn copy_parts(
+    state: &AppState,
+    target: &FsPath,
+    last: Option<PathBuf>,
+    installation: bool,
+    scope: Scope,
+    held: Option<&turso::Connection>,
+) -> ApiResult<(Copied, WorkspaceFolders)> {
+    let whole = scope == Scope::Whole;
     let failed = |what: polybius_protocol::words::Words, e: std::io::Error| {
         tracing::error!("A backup could not {what}: {e}");
         ApiError::BadRequest(words("The backup could not {what}: {e}.").with("what", what).with("e", e.to_string()))
@@ -465,9 +643,19 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
     let layout = state.layout.clone();
 
     // The database, held while it is copied (with its write-ahead log), so the copy is one moment of it.
+    let listed;
     {
-        let conn = state.db.conn().await;
+        let guard;
+        let conn = match held {
+            Some(conn) => conn,
+            None => {
+                guard = state.db.conn().await;
+                &*guard
+            }
+        };
         let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+        // (Its channels and agents as the database copied knows them, held: none is made meanwhile.)
+        listed = WorkspaceFolders { channels: folders_in(&layout.channels()), agents: folders_in(&layout.agents()) };
         for source in [layout.database(), layout.database_log()] {
             if let Ok(meta) = std::fs::metadata(&source) {
                 let to = target.join(in_backup(&layout, &source));
@@ -481,7 +669,8 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
         }
     }
     // Each repository under its lock (nothing commits to it meanwhile).
-    for (id, from) in state.git.repositories() {
+    let repositories = if whole { state.git.repositories() } else { Vec::new() };
+    for (id, from) in repositories {
         let lock = state.git.push_lock(id);
         let _held = lock.lock().await;
         let placed = in_backup(&layout, &from);
@@ -516,7 +705,8 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
         }
         // Each channel's data folder (`channels/<channel>/data` in the workspace's folder), never through a link.
         let channels = layout.channels();
-        for entry in std::fs::read_dir(&channels).into_iter().flatten().flatten() {
+        let entries = if whole { std::fs::read_dir(&channels).ok() } else { None };
+        for entry in entries.into_iter().flatten().flatten() {
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
@@ -528,7 +718,7 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
         }
         // Polybius's keys (the push key, the commits' signing keys), as they are: private.
         let keys = layout.keys();
-        if installation && keys.is_dir() {
+        if whole && installation && keys.is_dir() {
             let placed = in_backup(&layout, &keys);
             let last = in_last(last, &placed).filter(|l| l.is_dir());
             copy_tree(&keys, &target_folder.join(&placed), last.as_deref(), &mut copied)?;
@@ -536,7 +726,10 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
         // (The installation's own once, with the first workspace; each workspace's instructions with it.)
         let mut files = vec![layout.instructions()];
         if installation {
-            files.extend([layout.environment(), layout.data().join(crate::layout::RECORD)]);
+            files.push(layout.data().join(crate::layout::RECORD));
+        }
+        if whole && installation {
+            files.push(layout.environment());
         }
         for from in files {
             if let Ok(meta) = std::fs::metadata(&from)
@@ -553,7 +746,8 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
         }
         // Each agent's home (its memory, its own files), never through a link, without its caches: the first agent's,
         // then each other's (in `agents/`).
-        for home in agent_homes(&layout) {
+        let homes = if whole { agent_homes(&layout) } else { Vec::new() };
+        for home in homes {
             let Ok(from) = crate::channel_data::open_folder(&home, &[]) else { continue };
             let placed = in_backup(&layout, &home);
             let last = in_last(last, &placed).filter(|l| l.is_dir());
@@ -566,7 +760,7 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
     .map_err(|e| failed(words("copy the files"), e))?;
     copied.size += rest.size;
     copied.new += rest.new;
-    Ok(copied)
+    Ok((copied, listed))
 }
 
 /// Makes the day's backup whenever it is due, as long as the server runs.
@@ -767,8 +961,9 @@ impl Source {
 /// and anything else in the workspace stays as it is, the agent's copies and sessions with it). What the backup has is
 /// first copied whole beside what it replaces (`.restoring-{moment}/` in the workspace's folder, and in the program's
 /// for its parts; never linked: the database changes in place), and only then swapped in, by renames: what is there
-/// now goes to `.before-restore-{moment}/` beside. Anything failing puts the workspace back as it was. Answers where
-/// the old data went (the workspace's folder's).
+/// now goes to `.before-restore-{moment}/` beside. Anything failing puts the workspace back as it was. A backup of the
+/// records alone (`Scope::Records`) puts back only those: the repositories, the data folders, the agents' homes, the
+/// keys and the environment file stay as they are. Answers where the old data went (the workspace's folder's).
 pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBuf> {
     if !backup.join("backup.json").is_file() {
         return Err(std::io::Error::other(format!("{} is not a backup of Polybius.", backup.display())));
@@ -791,6 +986,7 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
             let _ = std::fs::remove_dir_all(base.join(format!(".restoring-{moment}")));
         }
     };
+    let whole = about_of(backup).is_none_or(|(_, scope)| scope == Scope::Whole);
     let first_home = source.agent_home(layout.first_agent());
     // What comes in, each from the backup to its place (none from the backup: only what is there goes aside).
     let mut parts: Vec<(Option<PathBuf>, PathBuf)> = vec![
@@ -801,13 +997,17 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         (Some(source.workspace.join("avatars")), layout.avatars()),
         (Some(source.workspace.join("instructions-history")), layout.instructions_history()),
         (Some(source.workspace.join(crate::work::INSTRUCTIONS)), layout.instructions()),
-        (Some(first_home.clone()), layout.agent_home()),
-        (Some(source.program.join(crate::layout::program::ENV)), layout.environment()),
-        (Some(source.program.join("keys")), layout.keys()),
     ];
-    // Each other agent's home, in its own folder.
-    for (name, home) in source.other_agent_homes(&first_home) {
-        parts.push((Some(home), layout.agents().join(name).join("home")));
+    if whole {
+        parts.extend([
+            (Some(first_home.clone()), layout.agent_home()),
+            (Some(source.program.join(crate::layout::program::ENV)), layout.environment()),
+            (Some(source.program.join("keys")), layout.keys()),
+        ]);
+        // Each other agent's home, in its own folder.
+        for (name, home) in source.other_agent_homes(&first_home) {
+            parts.push((Some(home), layout.agents().join(name).join("home")));
+        }
     }
     // The installation's accounts, with the people's pictures (a backup without them leaves those there as they are).
     let accounts = source.data.join(crate::accounts::FILE);
@@ -823,7 +1023,8 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         parts.push((Some(source.data.join("avatars")), layout.people_avatars()));
     }
     // Each channel's repository and data folder, in its channel's folder.
-    for part in ["repository.git", crate::channel_data::DATA] {
+    let channel_parts: &[&str] = if whole { &["repository.git", crate::channel_data::DATA] } else { &[] };
+    for part in channel_parts {
         for (folder, from) in source.in_channels(part) {
             parts.push((Some(from), layout.channels().join(folder).join(part)));
         }
@@ -843,7 +1044,8 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         // What is swapped: each part (one in another comes with it), and each channel's repository and data folder
         // there now (one the backup does not have goes aside).
         let mut swapped: Vec<PathBuf> = parts.iter().map(|(_, to)| to.clone()).collect();
-        for entry in std::fs::read_dir(layout.channels()).into_iter().flatten().flatten() {
+        let channels = if whole { std::fs::read_dir(layout.channels()).ok() } else { None };
+        for entry in channels.into_iter().flatten().flatten() {
             swapped.push(entry.path().join("repository.git"));
             swapped.push(entry.path().join(crate::channel_data::DATA));
         }
@@ -1216,6 +1418,54 @@ mod tests {
         let state = crate::open_workspace(layout).await.unwrap();
         drop(state);
         let _ = std::fs::remove_dir_all(&from_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_backup_of_the_records_holds_them_alone_is_kept_and_restores_only_them() {
+        let (state, root) = new_workspace("records").await;
+        let layout = state.layout.clone();
+        std::fs::write(layout.files().join("1"), b"attachment").unwrap();
+        let place = root.join("copies");
+        std::fs::create_dir_all(&place).unwrap();
+        // Two backups of earlier ways, one kept for an update's rollback.
+        for (name, kept) in [("2026-11-01-000000", true), ("2026-11-02-000000", false)] {
+            std::fs::create_dir_all(place.join(name)).unwrap();
+            if kept {
+                std::fs::write(place.join(name).join(KEPT), br#"{"why":"update"}"#).unwrap();
+            }
+        }
+        // (None kept in the rotation: only those kept out of it stay.)
+        let made = Made { scope: Scope::Records, kept: Some(Kept::SetAside), held: None, keep: 0 };
+        let backup = make_as(&state, &place, &made).await.unwrap();
+        let at = place.join(&backup.name);
+        let ws = at.join("polybius/workspaces/atlas");
+        for present in [ws.join("workspace.db"), ws.join("files/1"), at.join("polybius/accounts.db"), at.join(FOLDERS)] {
+            assert!(present.is_file(), "{} is in it", present.display());
+        }
+        for absent in [ws.join(format!("channels/{}", crate::layout::channel_folder(1))), at.join(".polybius")] {
+            assert!(std::fs::symlink_metadata(&absent).is_err(), "{} is not in it", absent.display());
+        }
+        assert_eq!(about_of(&at).map(|(_, scope)| scope), Some(Scope::Records));
+        assert_eq!(kept_for(&at), Some(Kept::SetAside));
+        let folders: Folders = serde_json::from_slice(&std::fs::read(at.join(FOLDERS)).unwrap()).unwrap();
+        assert_eq!(folders.workspaces, ["atlas"]);
+        let channels = &folders.of["atlas"].channels;
+        assert!(channels.contains(&crate::layout::channel_folder(1)), "{channels:?}");
+        // Kept out of the rotation, as the update's is: only the other one went.
+        assert!(place.join("2026-11-01-000000").is_dir());
+        assert!(!place.join("2026-11-02-000000").exists());
+        // Once a later update has made its own, the update's goes into the rotation.
+        let_go_of_updates(&place, &at);
+        assert_eq!(kept_for(&place.join("2026-11-01-000000")), None);
+        // A restore of it puts back the records, and leaves the repositories as they are.
+        let repo = state.git.path_of(1);
+        std::fs::write(repo.join("HEAD"), "a commit since").unwrap();
+        std::fs::write(layout.files().join("1"), b"changed").unwrap();
+        drop(state);
+        restore(&layout, &at).await.unwrap();
+        assert_eq!(std::fs::read(layout.files().join("1")).unwrap(), b"attachment");
+        assert_eq!(std::fs::read_to_string(repo.join("HEAD")).unwrap(), "a commit since");
         let _ = std::fs::remove_dir_all(&root);
     }
 
