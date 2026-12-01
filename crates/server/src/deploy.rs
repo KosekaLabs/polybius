@@ -2239,10 +2239,10 @@ fn stamped(web: &Path) -> Option<String> {
 /// client. Any other stays where it is (a newer build staged and left there, say: the next update's staging replaces
 /// it). When no web client is in place and none bears the stamp of the program in place (one installed by hand, or a
 /// program that does not know its commit, a local build), the one left goes in place, by elimination (see
-/// `by_elimination`). A web client in place without a stamp is stamped for the
-/// program in place, if it knows its commit and no other beside it bears that stamp (the build itself, which could not
-/// come in place): so the next swap stopped in the middle can tell it. Not the one put in place by elimination, though,
-/// at the start that guessed it: the next start stamps it, once no other has turned up.
+/// `by_elimination`). A web client in place without a stamp is stamped for the program in place, if it knows its
+/// commit and the one in place can be no other: none beside it bears that stamp (the build itself, which could not
+/// come in place), nor does any bear none (but a staging cut short): so the next swap stopped in the middle can tell
+/// it. Otherwise it stays unstamped, and what swaps set aside stays with it (see `tidy_aside`).
 fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
     let web = web(layout);
     let old = beside(&web, ".old");
@@ -2256,14 +2256,11 @@ fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
         _ => None,
     };
     // (None stamped for the program in place, and none in place: the one no update set beside it, by elimination.)
-    let eliminated = from.is_none();
     let from = from.or_else(|| missing.then(|| by_elimination(&web, commit, previous)).flatten());
-    let mut guessed = false;
     if let Some(from) = from {
         let put = if missing { renamed(&from, &web) } else { exchange_paths(&from, &web) };
         match put {
             Ok(()) => {
-                guessed = eliminated;
                 sync_folder(&web);
                 freshen(&web);
                 note(&log, "The web client that goes with the version in place is put in place: a swap stopped before it was.");
@@ -2271,16 +2268,20 @@ fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
             Err(e) => tracing::error!("The web client that goes with the version in place could not be put in place: {e}"),
         }
     }
-    // (Never the web client of a development checkout, served from its sources' build when no other is there; never
-    // one while another beside it bears the stamp, the real build, which could not come in place; nor one put in place
-    // by elimination just now, a guess the stamp would make a certainty.)
+    // (Never the web client of a development checkout, served from its sources' build when no other is there; nor
+    // while it is not the only one it can be: another beside it bears the stamp, the real build, which could not come
+    // in place; or another beside it bears none, which may be the one that goes with the program as well, and which
+    // the stamp would leave to a tidying, the one in place passing for it. A staging cut short (`.new`, unstamped: the
+    // stamp is written last) is no web client.)
     let given = std::env::var("POLYBIUS_WEB").is_ok_and(|given| !given.trim().is_empty());
+    let staged = beside(&web, ".new");
+    let alone = || beside_web(&web).iter().all(|place| *place == staged || stamped(place).is_some());
     if let Some(commit) = commit
         && (given || layout.home().join("web").is_dir())
-        && !guessed
         && web.is_dir()
         && stamped(&web).is_none()
         && found(commit, &web).is_none()
+        && alone()
         && let Err(e) = stamp(&web, commit)
     {
         tracing::warn!("The web client in place could not be stamped with the version it goes with: {e}");
@@ -2308,14 +2309,22 @@ fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
 /// Where a swap stopped in the middle left the web client that goes with the program in place, when none bears its
 /// stamp (`commit`: a web client installed by hand, never by an update, or a program that does not know its commit), by
 /// elimination: beside its place `web`, never what an update staged (`.new`), nor the one before (stamped `previous`),
-/// nor, the program knowing its commit, one stamped for another; `.old` first.
+/// nor, the program knowing its commit, one stamped for another; `.old` first, and last what a start set aside to put
+/// the one before beside the one in place (see `displaced`: it was not in place then).
 fn by_elimination(web: &Path, commit: Option<&str>, previous: Option<&str>) -> Option<PathBuf> {
     let staged = format!("{}.new", web.file_name()?.to_string_lossy());
-    beside_web(web).into_iter().find(|place| {
-        let stamp = stamped(place);
-        !place.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&staged))
-            && (stamp.is_none() || (commit.is_none() && stamp.as_deref() != previous))
-    })
+    let displaced = displaced(web);
+    let mut left: Vec<PathBuf> = beside_web(web)
+        .into_iter()
+        .filter(|place| {
+            let stamp = stamped(place);
+            !place.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&staged))
+                && (stamp.is_none() || (commit.is_none() && stamp.as_deref() != previous))
+        })
+        .collect();
+    // (A stable sort: the order `beside_web` gives, those last.)
+    left.sort_by_key(|place| displaced.contains(place));
+    left.into_iter().next()
 }
 
 /// Stamps the web client in the folder `web` with the commit it was built from, written to the disk.
@@ -4038,16 +4047,40 @@ pub(crate) mod tests {
         web_follows(&layout, Some(two), Some(one));
         assert_eq!((stamped(&old), stamped(&aside)), (Some(two.to_owned()), Some(one.to_owned())));
         // None in place, none stamped for the program in place (installed by hand), the one before aside: the one left
-        // goes in place, by elimination (never the one staged), not stamped at the start that guessed it; the one
-        // before goes beside it. The next start, none other turning up, stamps it.
+        // goes in place, by elimination (never the one staged), and, the only one it can be (a staging cut short is
+        // none), is stamped; the one before goes beside it.
         remove(&site).unwrap();
         made(&old, None);
         made(&new, None);
         web_follows(&layout, Some(two), Some(one));
-        assert_eq!((stamped(&site), stamped(&old)), (None, Some(one.to_owned())));
-        assert!(stamped(&new).is_none() && reads(&site.join("index.html")).is_some());
-        web_follows(&layout, Some(two), Some(one));
         assert_eq!((stamped(&site), stamped(&old)), (Some(two.to_owned()), Some(one.to_owned())));
+        assert!(stamped(&new).is_none() && reads(&site.join("index.html")).is_some());
+        // Two left unstamped (the one that goes with the program aside, where an exchange by renames left it): one goes
+        // in place, and is never stamped while the other is there, so no tidying takes that one for a left-over, at
+        // this start nor at any after.
+        let exe = root.join("bin/polybius");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "new binary").unwrap();
+        std::fs::write(beside(&exe, ".old"), "old binary").unwrap();
+        write_record(&layout, &Record { previous: Some(one.to_owned()), ..Record::default() }).unwrap();
+        remove(&site).unwrap();
+        std::fs::rename(&old, beside(&site, ".new.rollback")).unwrap();
+        made(&old, None);
+        made(&aside, None);
+        for _ in 0..2 {
+            assert_eq!(recover_with(&layout, Some(&exe), Some(two), || std::io::Error::other("no restart in a test")), Ok(()));
+            assert_eq!((stamped(&site), stamped(&old)), (None, Some(one.to_owned())));
+            assert!(stamped(&aside).is_none() && reads(&aside.join("index.html")).is_some());
+        }
+        // What a start set aside goes in place by elimination last; while it is there, unstamped, nothing is stamped.
+        remove(&site).unwrap();
+        let set_aside_before = beside(&site, ".displaced-17");
+        made(&set_aside_before, None);
+        web_follows(&layout, Some(two), Some(one));
+        assert!(!aside.exists() && stamped(&site).is_none() && set_aside_before.exists());
+        remove(&set_aside_before).unwrap();
+        web_follows(&layout, Some(two), Some(one));
+        assert_eq!(stamped(&site).as_deref(), Some(two));
         // A web client in place without a stamp (installed by hand), the build of the program in place beside it (a
         // web client's swap that failed kept it): the start cannot put it in place either, and stamps nothing, so the
         // build stays the only one stamped for the program in place, which the next start puts in place.
