@@ -1613,8 +1613,26 @@ pub(crate) mod tests {
     /// A rename that fails, for a test: the data folder, the folder's name's beginning, the path in it, and whether once.
     pub(crate) type Failing = (PathBuf, &'static str, PathBuf, bool);
 
-    /// Whether a rename into `to` fails, for a test (see `FAILING`).
+    /// Renames into a path that succeed so many times more before one fails, for a test (see `fail_after`).
+    static AFTER: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Makes a rename into `rel` in the folder `data` fail once, after `passes` more into it succeeded, for a test.
+    pub(crate) fn fail_after(data: &Path, rel: &str, passes: usize) {
+        AFTER.lock().unwrap().push((data.join(rel), passes));
+    }
+
+    /// Whether a rename into `to` fails, for a test (see `FAILING`, `fail_after`).
     pub(crate) fn fails(to: &Path) -> bool {
+        {
+            let mut after = AFTER.lock().unwrap();
+            if let Some(at) = after.iter().position(|(path, _)| path == to) {
+                if after[at].1 == 0 {
+                    after.remove(at);
+                    return true;
+                }
+                after[at].1 -= 1;
+            }
+        }
         let mut failing = FAILING.lock().unwrap();
         let found = failing.iter().position(|(data, folder, rel, _)| {
             let Ok(inner) = to.strip_prefix(data) else { return false };
