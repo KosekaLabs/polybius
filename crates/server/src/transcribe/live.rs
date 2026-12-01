@@ -6,7 +6,8 @@
 //! follows the voice a quarter of a minute behind at most, and what is left to transcribe once it is sent is short,
 //! however long the voice message (2026-11-22). What is heard so far is told to whoever asks
 //! (`GET /api/voice/live/{key}`: the transcript as it grows, for the voice message's transcript while it is recorded). When the voice message
-//! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined.
+//! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined;
+//! the admins' corrections are applied then, to the whole (so one may span two parts), not to the parts as they come.
 //!
 //! Only while the model is loaded (`worker`): the rest, once sent, is not kept waiting for it, while the whole voice
 //! message, transcribed whole, is. A part that fails, a piece missing, or anything else amiss: the voice message is
@@ -24,7 +25,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::Id;
+use polybius_protocol::{Correction, Id};
 
 use super::{Heard, worker::Ask};
 use crate::{
@@ -267,7 +268,8 @@ async fn next_part(state: &AppState, file: &std::path::Path, done: f64) -> Resul
     // (Not decodable yet, a recording's first seconds, is no fault.)
     let Ok(Some(cut)) = cut else { return Ok(None) };
     let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut) };
-    match super::part(state, ask, true).await? {
+    // (As heard: the corrections are applied to the whole once it is joined, so one may span two parts.)
+    match super::heard_part(state, ask, true).await? {
         Some(heard) => Ok(Some((cut, heard))),
         None => Ok(None),
     }
@@ -329,18 +331,20 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
         return None;
     }
     let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None };
-    Some(joined(entry.heard, super::part(state, ask, false).await))
+    let rest = super::heard_part(state, ask, false).await;
+    Some(joined(entry.heard, rest, &super::corrections::kept(state).await))
 }
 
 /// What a voice message recorded live says: the parts heard while it was recorded (`parts`, their words' times from
 /// its start), then what was heard in the rest after them. A rest with no speech in it (a silence at the end: none
 /// heard) leaves the parts as they are; only a rest that failed fails it all (and the voice message is transcribed
-/// whole).
-fn joined(mut parts: Heard, rest: Result<Option<Heard>, String>) -> Result<Heard, String> {
+/// whole). The admins' `corrections` are applied to the whole once joined, never part by part: one may span two.
+fn joined(mut parts: Heard, rest: Result<Option<Heard>, String>, corrections: &[Correction]) -> Result<Heard, String> {
     if let Some(rest) = rest? {
         parts.words.extend(rest.words);
         parts.speech += rest.speech;
     }
+    super::corrections::apply(corrections, &mut parts.words);
     Ok(parts)
 }
 
@@ -390,13 +394,18 @@ mod tests {
         };
         let parts = || said(&[(0.0, "First"), (0.5, "part."), (9.0, "Second"), (9.5, "part.")]);
         let text = |heard: Result<Heard, String>| heard.unwrap().text();
-        assert_eq!(text(joined(parts(), Ok(None))), "First part. Second part.");
-        assert_eq!(text(joined(parts(), Ok(Some(Heard::default())))), "First part. Second part.");
-        let all = joined(parts(), Ok(Some(said(&[(12.0, "The"), (12.5, "end.")])))).unwrap();
+        assert_eq!(text(joined(parts(), Ok(None), &[])), "First part. Second part.");
+        assert_eq!(text(joined(parts(), Ok(Some(Heard::default())), &[])), "First part. Second part.");
+        let all = joined(parts(), Ok(Some(said(&[(12.0, "The"), (12.5, "end.")]))), &[]).unwrap();
         assert_eq!(all.text(), "First part. Second part. The end.");
         assert_eq!((all.words[4].from, all.speech), (12.0, 3.0));
-        assert_eq!(text(joined(Heard::default(), Ok(Some(said(&[(0.0, "All.")]))))), "All.");
-        assert!(joined(parts(), Err("the model failed".into())).is_err());
+        assert_eq!(text(joined(Heard::default(), Ok(Some(said(&[(0.0, "All.")]))), &[])), "All.");
+        assert!(joined(parts(), Err("the model failed".into()), &[]).is_err());
+        // The corrections apply to the whole once joined: one whose words span the last part and the rest is matched.
+        let fix = [Correction { wrong: "part the".into(), right: "parthe".into() }, Correction { wrong: "first".into(), right: "1st".into() }];
+        let all = joined(parts(), Ok(Some(said(&[(12.0, "The"), (12.5, "end.")]))), &fix).unwrap();
+        assert_eq!(all.text(), "1st part. Second parthe end.");
+        assert_eq!((all.words[3].from, all.words[3].to), (9.5, 12.5));
     }
 
     #[test]

@@ -194,9 +194,11 @@ pub fn session_ended_after_answering(agent: &str) -> Words {
     words("{agent}'s session ended on its own before its turn was over.").with("agent", agent)
 }
 
-/// `agent`'s session ended on its own while it was at work, and `agent` carries on in a new one.
+/// `agent`'s session ended on its own while it was at work, and `agent` carries on: the same conversation, in a new
+/// process.
 pub fn session_ended_carries_on(agent: &str) -> Words {
-    words("{agent}'s session ended on its own while at work: {agent} carries on in a new session.").with("agent", agent)
+    words("{agent}'s session ended on its own while at work: {agent} carries on with the same conversation in a new process.")
+        .with("agent", agent)
 }
 
 /// `agent`'s session closed, with nothing under way.

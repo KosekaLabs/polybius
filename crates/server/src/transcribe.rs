@@ -316,18 +316,27 @@ pub async fn transcript_of_part(state: &AppState, path: &Path, from: f64, to: Op
     part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
 }
 
-/// The transcript of what `ask` names (a part of a recording), by the model: if it is not loaded now, none, unless
-/// `wait`, which waits for it (`worker::WAIT` at most).
+/// The transcript of what `ask` names (a part of a recording), by the model, with the admins' corrections: if it is
+/// not loaded now, none, unless `wait`, which waits for it (`worker::WAIT` at most).
 async fn part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
-    if !on(state).await {
-        return Err("transcription is off".into());
-    }
-    let mut heard = worker::transcribe(state, &ask, wait).await?;
-    // (The admins' corrections, on every transcript as it is heard.)
+    let mut heard = heard_part(state, ask, wait).await?;
     if let Some(heard) = heard.as_mut() {
         corrections::apply(&corrections::kept(state).await, &mut heard.words);
     }
     Ok(heard)
+}
+
+/// The same, as the model heard it, without the corrections (a live recording's part: see `live::finish`).
+async fn heard_part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
+    if !on(state).await {
+        return Err("transcription is off".into());
+    }
+    worker::transcribe(state, &ask, wait).await
+}
+
+/// A transcript in plain text (what the server's command printed), with the admins' corrections (see `corrections`).
+pub async fn corrected_text(state: &AppState, text: &str) -> String {
+    corrections::apply_to_text(&corrections::kept(state).await, text)
 }
 
 /// Where transcription stands now.

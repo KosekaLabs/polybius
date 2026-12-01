@@ -7,11 +7,11 @@
 //! A driver does three things:
 //! - `launch`: what a session needs in the agent's container (its program and the folder it is in, its environment,
 //!   its command line), from a `SessionSpec`, which names no harness;
-//! - `protocol`: for each of its processes, what Polybius writes on its input (a message, or Polybius's own word) and
-//!   what each line of its output means (`HarnessEvent`);
+//! - `protocol`: for each of its sessions' processes, what Polybius writes on its input (a message, or Polybius's own
+//!   word) and what each line of its output means (`HarnessEvent`);
 //! - `kind`: which it is, for the settings and Polybius's words ("Claude Code answered with an error").
 //!
-//! The process itself is Polybius's: `resident` spawns and keeps a session, `jobs::follow` a piece of work run once.
+//! The process itself is Polybius's: `resident` spawns and keeps the agent's one session.
 //! The container is the same for every harness (`work::view`); a driver adds only its own program and environment.
 //! Each agent's harness, provider, model and effort are a setting (`setting`). Polybius's own harness speaks Claude
 //! Code's stream-json, and reaches its model through Polybius's gateway (`gateway`), with the agent's own provider
@@ -77,15 +77,13 @@ pub trait Harness: Send + Sync {
     /// How a session of it starts in the agent's container, or why it cannot.
     fn launch(&self, spec: &SessionSpec<'_>) -> Result<Launch, String>;
 
-    /// The protocol of one of its processes (`resident`: a session kept between messages, which takes them as they
-    /// come; otherwise a piece of work run once, given what it is asked on its input).
-    fn protocol(&self, resident: bool) -> Box<dyn Protocol>;
+    /// The protocol of one of its sessions' processes: kept between messages, it takes them as they come.
+    fn protocol(&self) -> Box<dyn Protocol>;
 }
 
 /// What goes into one of a harness's processes, and what comes out, in Polybius's terms.
 pub trait Protocol: Send {
-    /// What is written on its input for a message, or Polybius's own word (all of it: a resident session's line, with
-    /// its end).
+    /// What is written on its input for a message, or Polybius's own word (all of it: a line, with its end).
     fn input(&mut self, text: &str) -> Vec<u8>;
 
     /// What one line it wrote on its output means: nothing for a line that is no event of its (a warning, say).
@@ -96,14 +94,12 @@ pub trait Protocol: Send {
 pub struct SessionSpec<'a> {
     /// Its container's view (see `work::view`): where the harness finds the agent's own folder, among the rest.
     pub view: &'a crate::work::view::View,
-    /// The place's own folder on the server, outside the agent's (`Layout::session`), where a harness keeps what is the
-    /// place's (its configuration for the session, its sessions' data).
+    /// The session's own folder on the server, outside the agent's home (`Layout::agent_session`), where a harness keeps
+    /// what is the session's (its configuration for it, its conversation).
     pub folder: &'a std::path::Path,
     /// The harness's session it carries on (`resuming`), or the id the new one takes.
     pub session: &'a str,
     pub resuming: bool,
-    /// Whether it is kept between messages (`resident`), or runs once.
-    pub resident: bool,
     /// What the agent is told after the harness's own instructions (see `work::system_prompt`).
     pub system: &'a str,
     /// The model and the effort chosen for the agent, if any (the harness's own default otherwise).

@@ -4,7 +4,7 @@
 //! container shows it as its home's `inbox` (see `work::view`): what it reads, with its `read` tool or given with a
 //! request (a scheduled wake-up's thread; the conversation, when it has no tools), brings the files there
 //! (`<message id>/<name>`), wherever it read them, and the inbox is emptied when its session has nothing left to do,
-//! and when it closes (a piece of work run once: when it begins and ends). Voice messages are read by their transcripts
+//! and when it closes. Voice messages are read by their transcripts
 //! instead.
 
 use std::{

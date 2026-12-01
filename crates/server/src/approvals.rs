@@ -25,7 +25,8 @@
 //! again with its `requests` tool (see `agent_tools`).
 //!
 //! Cards of kinds no longer made (what the agent asked to do as it works under a permission mode, a read of a
-//! terminal) are kept as they were decided; those still waiting are retired at the server's start (see `retire`).
+//! terminal) are kept as they were decided; those still waiting were retired by a migration, each saying so, and are
+//! decided by no one (see `retired`).
 
 use polybius_protocol::words::words;
 use std::collections::HashMap;
@@ -584,7 +585,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 
 /// `POST /api/agent/requests/{id}`: someone who may decide it approves or denies what the agent proposed, or commits
 /// held for their authorship, whenever: no request expires. Deciding one of a request's cards decides them all. A card
-/// of a kind no longer made (see `retire`) is decided by no one.
+/// of a kind no longer made (see `retired`) is decided by no one.
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -648,31 +649,6 @@ fn retired(kind: &str) -> bool {
 /// Whether someone of `standing` reaches a card (`member`: they are in its conversation).
 fn reaches(standing: &access::Standing, member: bool) -> bool {
     member || access::may(standing, Act::ReachEveryChannel, None)
-}
-
-/// Retires the cards of kinds no longer made (see `retired`) still waiting, once, at the server's start: nobody can
-/// decide them any more, and each says so.
-pub async fn retire(state: &AppState) {
-    let said = "\n\nRetired: agents no longer ask for this, so nothing was done.";
-    let retired = async {
-        let conn = state.db.conn().await;
-        let ids = "SELECT request_id FROM agent_requests WHERE kind IN (?1, ?2) AND state = 'pending'";
-        conn.execute(
-            &format!("UPDATE messages SET body = body || ?3 WHERE id IN (SELECT message_id FROM agent_requests WHERE request_id IN ({ids}))"),
-            (PERMISSION, TERMINAL, said),
-        )
-        .await?;
-        conn.execute(
-            "UPDATE agent_requests SET state = 'outdated', decided_at = ?3 WHERE kind IN (?1, ?2) AND state = 'pending'",
-            (PERMISSION, TERMINAL, now()),
-        )
-        .await
-    };
-    match retired.await {
-        Ok(0) => {}
-        Ok(n) => tracing::info!("{n} card(s) of what agents no longer ask for were retired"),
-        Err(e) => tracing::warn!("The cards of what agents no longer ask for could not be retired: {e}"),
-    }
 }
 
 /// The cards waiting for the signed-in person: every request still open that they may decide, oldest first, each as
@@ -1455,7 +1431,8 @@ mod tests {
         let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-retired-cards-{}", std::process::id()));
         let (state, ada, bo, claude, _) = people(&data, true).await;
-        // A command asked about under a permission mode, and a read of a terminal, both still waiting, and one decided.
+        // A command asked about under a permission mode, and a read of a terminal, both still waiting, and one decided;
+        // the settings of before (who approved them, what the agent read, its permission mode), which stay.
         state
             .db
             .conn()
@@ -1467,11 +1444,25 @@ mod tests {
                  INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at)
                  VALUES (10, 10, 'permission', 'Bash', 'Run this command', 'ls', 'members', 'pending', 0),
                         (11, 11, 'terminal', 'terminal', 'Read a terminal on the server', '{}', 'admin', 'pending', 0),
-                        (12, 12, 'permission', 'Edit', 'Edit this file', 'a.rs', 'members', 'allowed', 0);",
+                        (12, 12, 'permission', 'Edit', 'Edit this file', 'a.rs', 'members', 'allowed', 0);
+                 INSERT OR REPLACE INTO settings (key, value) VALUES ('agent_approvals', 'heads'),
+                     ('agent_reads_own_channels', '0'), ('agent_harness_4', '{\"effort\":\"high\",\"permissions\":\"plan\"}'),
+                     ('agent_harness_5', '{\"model\":\"m\"}');",
             )
             .await
             .unwrap();
-        retire(&state).await;
+        // The migration that retired them, run on what was there before it.
+        let retiring = crate::db::MIGRATIONS.iter().find(|m| m.contains("Retired: agents no longer ask")).unwrap();
+        state.db.conn().await.execute_batch(retiring).await.unwrap();
+        for (key, value) in [
+            // (The settings stay this round, for the live version a rollback without a backup puts back.)
+            ("agent_approvals", Some("heads")),
+            ("agent_reads_own_channels", Some("0")),
+            ("agent_harness_4", Some(r#"{"effort":"high","permissions":"plan"}"#)),
+            ("agent_harness_5", Some(r#"{"model":"m"}"#)),
+        ] {
+            assert_eq!(crate::db::setting(&state.db, key).await.unwrap().as_deref(), value, "{key}");
+        }
         for id in [10, 11] {
             assert_eq!(recorded(&state.db, id).await.unwrap().unwrap().0, "outdated");
             let card = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();

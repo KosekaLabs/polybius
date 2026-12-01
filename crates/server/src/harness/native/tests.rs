@@ -71,7 +71,6 @@ fn config(folder: &Path, url: &str, resuming: bool) -> Config {
     Config {
         session: "s-1".into(),
         resuming,
-        resident: false,
         conversations: folder.join("conversations"),
         system: folder.join("system-prompt.md"),
         memory: None,
@@ -93,10 +92,11 @@ fn config(folder: &Path, url: &str, resuming: bool) -> Config {
     }
 }
 
-/// Runs one piece of work run once, asked `asked`: what it wrote.
+/// Runs a session given one message, `asked`, its input closing after it: what it wrote.
 async fn once(config: Config, asked: &str) -> Written {
     let (mut input, reading) = tokio::io::duplex(64 * 1024);
-    input.write_all(asked.as_bytes()).await.unwrap();
+    let line = json!({ "type": "user", "message": { "role": "user", "content": asked } });
+    input.write_all(format!("{line}\n").as_bytes()).await.unwrap();
     drop(input);
     let written = Written::default();
     let out = Out::new(Box::new(written.clone()));
@@ -298,10 +298,8 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
         Ok(openai_events("It says to be useful.", &[])),
     ];
     let (url, _) = fake_model(answers).await;
-    let mut resident_config = config(&folder, &url, false);
-    resident_config.resident = true;
     let path = folder.join("config.json");
-    std::fs::write(&path, serde_json::to_string(&resident_config).unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_string(&config(&folder, &url, false)).unwrap()).unwrap();
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command.args(["harness::native::tests::native_harness_process", "--exact", "--test-threads=1", "-q"]);
     command.env("POLYBIUS_NATIVE_CONFIG", &path);
@@ -310,7 +308,7 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
     let _turn = crate::resident::tests::agent_turn(users[3].id).await;
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let focus = crate::jobs::Context::new(place, users[0].id, None);
-    resident::spawn(seat.agent, focus, command, Native.protocol(true), sender, resident::LIMITS).unwrap();
+    resident::spawn(seat.agent, focus, command, Native.protocol(), sender, resident::LIMITS).unwrap();
     resident::send(seat.agent, "What does it say?").await.unwrap();
     let mut said = Vec::new();
     loop {
@@ -339,11 +337,10 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
 }
 
 #[tokio::test]
-async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
+async fn the_driver_gives_the_harness_its_configuration_in_the_sessions_folder() {
     let (state, data, users) = crate::agent_tools::tests::workspace("native-driver").await;
     let layout = state.layout.clone();
-    let place: crate::jobs::Place = (1, None);
-    let folder = layout.session(place);
+    let folder = layout.agent_session();
     let tools = crate::agent_tools::Tools::open(&state, crate::agent_tools::tests::caller(&users, 0)).unwrap();
     // (With the agent's memory, as Polybius binds it where Claude Code reads it.)
     let core = folder.join("core.md");
@@ -355,7 +352,6 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
         folder: &folder,
         session: "polybius-session-1",
         resuming: true,
-        resident: true,
         system: "Polybius's instructions.",
         model: Some("kimi-k3.1-pro"),
         effort: None,
@@ -375,7 +371,7 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
     assert!(hidden.host.is_dir() && std::fs::read_dir(&hidden.host).unwrap().next().is_none());
     assert!(launch.mounts.iter().any(|m| m.host == core && m.container == Path::new(super::MEMORY_SHOWN)));
     let written: Config = serde_json::from_str(&std::fs::read_to_string(own.join("config.json")).unwrap()).unwrap();
-    assert_eq!((written.session.as_str(), written.resuming, written.resident), ("polybius-session-1", true, true));
+    assert_eq!((written.session.as_str(), written.resuming), ("polybius-session-1", true));
     assert_eq!(written.memory.as_deref(), Some(Path::new(super::MEMORY_SHOWN)));
     assert_eq!(written.instructions, Path::new("/workspace/AGENTS.md"));
     assert_eq!(written.workspace.unwrap().socket, Path::new("/run/polybius/workspace.sock"));
@@ -387,7 +383,7 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_place_folder() {
     // Without the workspace tools, it cannot work: they are its way to its model.
     assert!(Native.launch(&SessionSpec { tools: None, ..spec }).is_err());
     // A model's answer reads as Claude Code's.
-    let mut protocol = Native.protocol(true);
+    let mut protocol = Native.protocol();
     let line = json!({ "type": "result", "is_error": false, "result": "ok" }).to_string();
     assert_eq!(protocol.read(&line), [HarnessEvent::Result { text: "ok".into(), is_error: false }]);
     drop(tools);

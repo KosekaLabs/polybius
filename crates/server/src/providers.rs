@@ -767,7 +767,7 @@ pub(crate) mod tests {
         };
         named(&agents[0], format!(r#"{{"harness":"polybius","provider":"{first}","model":"kimi-k3.1-pro"}}"#)).await;
         named(&agents[1], format!(r#"{{"harness":"polybius","provider":" {first} "}}"#)).await;
-        named(&agents[2], format!(r#"{{"provider":"{first}","permissions":"plan"}}"#)).await;
+        named(&agents[2], format!(r#"{{"provider":"{first}"}}"#)).await;
         named(&agents[3], format!(r#"{{"harness":"opencode","provider":"{opencode}"}}"#)).await;
         record(&state.accounts, agents[1].id, first, 10, 1).await;
         // Settled: the first agent naming one has it, each other its own copy, its key sealed anew for it; the rest go.
@@ -858,7 +858,7 @@ pub(crate) mod tests {
             async move { crate::db::set_setting(&state.db, &format!("agent_harness_{agent}"), Some(&json)).await.unwrap() }
         };
         setting(claude.id, format!(r#"{{"harness":"polybius","provider":"{named}"}}"#)).await;
-        setting(ari.id, format!(r#"{{"harness":"opencode","provider":"{named}","permissions":"plan"}}"#)).await;
+        setting(ari.id, format!(r#"{{"harness":"opencode","provider":"{named}"}}"#)).await;
         // Its key cannot be opened: the first that named it has the row all the same, the other's copy fails.
         assert_eq!(settle(&state.install()).await, Settled { given: 1, removed: 0, failed: 1 });
         assert_eq!(own(&state, claude.id).await.unwrap().unwrap().id, named);

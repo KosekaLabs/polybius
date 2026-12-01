@@ -14,7 +14,8 @@
 //! the rotation, and counts what goes (messages, tasks, channels, files, accounts made since); then it copies what
 //! differs from the update's backup beside the data (`.rolling-back-{moment}/` in the data folder) and swaps it in by
 //! renames, what it replaces going to `.rolled-back-{moment}/` there, every rename recorded, so a failure (or a restart
-//! into the version before that fails) puts everything back as it was. Once the version before serves (`tidy`), what
+//! into the version before that fails) puts everything back as it was. Once the version before serves (`tidy`, at every
+//! start: a version brought back without it leaves it to the next one that has it), what
 //! that folder holds of the records goes, the backup set aside holding it; only the folders made since the update stay
 //! there, held nowhere else (the folder goes too when there are none). A version just installed that does not start
 //! is rolled back with its data the same way (see `deploy::recover`), nothing having been written meanwhile.

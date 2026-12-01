@@ -1666,6 +1666,22 @@ pub async fn restart_said(state: &AppState) -> String {
     }
 }
 
+/// Tidies the folders rollbacks left beside the data (see `rollback::tidy`), each said in the update's log and every
+/// workspace's log.
+async fn tidy_rollbacks(state: &AppState) {
+    let data = state.layout.data().to_owned();
+    let tidied = tokio::task::spawn_blocking(move || crate::rollback::tidy(&data)).await.unwrap_or_default();
+    let log = state.layout.update_log();
+    for done in tidied {
+        let said = done.said();
+        note(&log, &said);
+        for workspace in state.install().all() {
+            let entry = crate::logbook::Entry::new(crate::logbook::kind::SERVER, "Polybius", said.clone());
+            crate::logbook::write_workspace(&workspace, entry).await;
+        }
+    }
+}
+
 /// A sentence of Polybius's own as part of another: its first letter lowered (`Updated to…` → `updated to…`).
 fn lowered(text: &str) -> String {
     let mut chars = text.chars();
@@ -1675,9 +1691,14 @@ fn lowered(text: &str) -> String {
     }
 }
 
-/// Called once the server serves: says what the restart brought, if an update or a rollback asked for it, for the
-/// Updates section, and wakes the agents.
+/// Called once the server serves: tidies what a rollback left beside the data, says what the restart brought, if an
+/// update or a rollback asked for it, for the Updates section, and wakes the agents.
 pub fn started(state: &AppState) {
+    // A rollback that serves has succeeded: what it set beside the data and a backup holds goes (see `rollback`). At
+    // every start, not only a rollback's: one that brought back a version without this leaves its folder to the next
+    // version that has it (and with nothing there, it only lists the data folder).
+    let tidying = state.clone();
+    tokio::spawn(async move { tidy_rollbacks(&tidying).await });
     let mut record = read_record(&state.layout);
     let Some(restart) = record.restart.take() else {
         // (Restarted on the server, not by an update: the agents carry on what the restart cut short all the same.)
@@ -1695,22 +1716,7 @@ pub fn started(state: &AppState) {
     }
     let state = state.clone();
     let kept = record.backup.clone().filter(|_| restart.why == Why::Update);
-    let rolled_back = restart.why == Why::Rollback;
     tokio::spawn(async move {
-        // A rollback that serves has succeeded: what it set beside the data and a backup holds goes (see `rollback`).
-        if rolled_back {
-            let data = state.layout.data().to_owned();
-            let tidied = tokio::task::spawn_blocking(move || crate::rollback::tidy(&data)).await.unwrap_or_default();
-            let log = state.layout.update_log();
-            for done in tidied {
-                let said = done.said();
-                note(&log, &said);
-                for workspace in state.install().all() {
-                    let entry = crate::logbook::Entry::new(crate::logbook::kind::SERVER, "Polybius", said.clone());
-                    crate::logbook::write_workspace(&workspace, entry).await;
-                }
-            }
-        }
         // The backups earlier updates kept for their rollbacks go into the rotation: only this one's can be put back.
         if let Some(kept) = kept {
             for folder in update_backup_folders(&state).await {
@@ -2092,6 +2098,38 @@ pub(crate) mod tests {
         }
         assert_eq!(last_notice(&state.layout).map(|n| n.text).as_deref(), Some("Rolled back to 89abcde"));
         assert_eq!(read_record(&state.layout).previous.as_deref(), Some(gone));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn every_start_tidies_what_a_rollback_left_beside_the_data() {
+        // A rollback brought back a version that did not tidy its folder; this one starts later, after a plain restart
+        // on the server (no restart recorded): the folder is tidied all the same.
+        let (state, data, _) = people("tidy-at-start").await;
+        let set_aside = data.join("set-aside/2026-12-01-000200");
+        std::fs::create_dir_all(&set_aside).unwrap();
+        std::fs::write(set_aside.join("backup.json"), r#"{"made_at": 5, "version": "0", "size": 0, "scope": "records"}"#)
+            .unwrap();
+        let folder = state.layout.data().join(".rolled-back-2026-12-01-000300");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("accounts.db"), "accounts then").unwrap();
+        let aside = serde_json::json!({ "set_aside": set_aside, "made_since": [] });
+        std::fs::write(folder.join("rolled-back.json"), aside.to_string()).unwrap();
+        assert!(read_record(&state.layout).restart.is_none());
+        started(&state);
+        for _ in 0..100 {
+            if !folder.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!folder.exists(), "the records it held are in the backup set aside: it goes");
+        assert!(std::fs::read_to_string(state.layout.update_log()).unwrap_or_default().contains("and the folder with it"));
+        // Started again, with nothing left to tidy, nothing happens.
+        started(&state);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(set_aside.join("backup.json").is_file());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

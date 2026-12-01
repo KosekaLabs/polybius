@@ -697,8 +697,9 @@ async fn read_in(
     Ok((prompt(&place_in_words(channel), session.is_some(), &edited, &conversation, &ask), seen, seen_at))
 }
 
-/// What a session is given of Polybius's own words (`words`: a scheduled wake-up, a message from another of its
-/// sessions), as a piece of work run once is given them (see `work`): the words, then its subagents' limit and what still runs in the background there (see `bash_gate::still_running`). (`@` written as in a notice, which its tools take as well.)
+/// What a session is given of Polybius's own words (`words`: a scheduled wake-up, say): the words, then its subagents'
+/// limit and what still runs in the background there (see `bash_gate::still_running`). (`@` written as in a notice,
+/// which its tools take as well.)
 async fn told_input(state: &AppState, me: &User, seat: Seat, words: &str) -> String {
     let running = crate::bash_gate::still_running(seat.agent).map(|r| format!("\n\n{r}")).unwrap_or_default();
     format!("{words}\n\n{}{running}", crate::subagents::told(state, me.id).await).replace('@', "\u{FF20}")
@@ -924,7 +925,6 @@ async fn start_with(
         folder: &folder,
         session: &id,
         resuming,
-        resident: true,
         system: &system,
         model,
         effort,
@@ -978,7 +978,7 @@ async fn start_with(
     let kept = if crate::keeper::enabled() {
         let socket = sockets.join(crate::keeper::SOCKET);
         let sender = events.clone();
-        let kept = resident::spawn_kept(at.agent, focus, &command, harness.protocol(true), sender, limits, &socket).await;
+        let kept = resident::spawn_kept(at.agent, focus, &command, harness.protocol(), sender, limits, &socket).await;
         crate::keeper::note(kept.as_ref().err().map(ToString::to_string).as_deref());
         kept.inspect_err(|problem| tracing::warn!("The agent's session in channel {} has no keeper: {problem}", at.place.0))
             .ok()
@@ -987,7 +987,7 @@ async fn start_with(
     };
     let spawned = match kept {
         Some(()) => Ok(()),
-        None => resident::spawn(at.agent, focus, command, harness.protocol(true), events, limits),
+        None => resident::spawn(at.agent, focus, command, harness.protocol(), events, limits),
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
     handle.shared().slot = slot.take();
@@ -1635,7 +1635,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     kept_state.finishing = record.finishing;
     let age = Duration::from_millis(record.age_ms);
     let context = crate::jobs::Context::new(focus, now.id, None);
-    resident::adopt(at.agent, context, harness.protocol(true), events, limits, &record.socket, kept_state, age)
+    resident::adopt(at.agent, context, harness.protocol(), events, limits, &record.socket, kept_state, age)
         .await
         .map_err(|e| format!("its keeper could not be reached: {e}"))?;
     crate::subagents::restore(at.agent, &record.subagents);
@@ -2908,14 +2908,19 @@ mod tests {
             told
         });
         // #general is archived, where its process began: the session lets go of its copy (what it held coming in
-        // first), and lives on, made anew only once it is idle.
+        // first), and lives on. Its channels change only once the caller says so (the channel's rows changed), never
+        // before.
         let within = Duration::from_secs(5);
-        crate::work::leave_channel(&state, general.id, &[ada.id, agent.id], false, "Ada", within).await;
+        crate::work::leave_channel(&state, general.id, false, "Ada", within).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(resident::is_live(agent.id), "archiving where it began never ends the agent's session");
+        assert!(!resident::renewing(agent.id), "not made anew before the channel's rows say it is archived");
         // #team is deleted, elsewhere: let go of too, nothing of it brought in.
-        crate::work::leave_channel(&state, 3, &[agent.id], true, "Ada", within).await;
-        assert!(resident::is_live(agent.id));
+        crate::work::leave_channel(&state, 3, true, "Ada", within).await;
+        assert!(resident::is_live(agent.id) && !resident::renewing(agent.id));
+        // Its rows changed, the caller changes its channels: made anew only once it is idle.
+        crate::work::membership_changed(&state, agent.id).await;
+        assert!(resident::is_live(agent.id) && resident::renewing(agent.id));
         // A session whose task has finished says nothing: no one waits for it.
         finished.send_replace(true);
         handles().remove(&agent.id);
@@ -3132,8 +3137,8 @@ mod tests {
         let _turn = crate::resident::tests::agent_turn(agent.id).await;
         let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
         let fault = || crate::faults::showing_at(&state, place.place).map(|f| f.text).unwrap_or_default();
-        // At work, it ends on its own (nothing asked it to stop): it carries on in a new session (started from the
-        // agent's own work, which needs it able to work: not here). In a direct conversation that is not said.
+        // At work, it ends on its own (nothing asked it to stop): it carries on, the same conversation in a new process
+        // (started from the agent's own work, which needs it able to work: not here). In a direct conversation that is not said.
         task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
         assert!(posted().await.is_empty());
         // Again within the half hour: its harness keeps stopping, so it is not carried on again, and that it ended
