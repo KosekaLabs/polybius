@@ -281,6 +281,50 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // nothing; only an update's rehearsal refuses data newer than its version), then reads this table. A later
     // migration drops it, once every rollback restores the update's backup.
     "",
+    // 12: which party held which handle, from when until when (see `handle_history`): a handle given up is free for
+    // anyone at once, and what was made under it stays its holder's then. Seeded from what is known: the handles given
+    // up that the version before still kept (migration 7: given up 30 days before their `until`, never after now, held
+    // since the rename before, else since the account was made); each handle held now, since the last of those
+    // renames, else since the account was made; and a removed agent's handle until its removal, which only its
+    // workspace knows (so until the next to hold it took it, else now), then `<handle>~<id>`.
+    "
+    CREATE TABLE handle_history (
+        user_id INTEGER NOT NULL,
+        handle TEXT NOT NULL,
+        since INTEGER NOT NULL,
+        until INTEGER
+    );
+    CREATE INDEX handle_history_by_handle ON handle_history(handle);
+    CREATE INDEX handle_history_by_user ON handle_history(user_id);
+    INSERT INTO handle_history (user_id, handle, since, until)
+        SELECT r.user_id, lower(r.handle),
+            COALESCE((SELECT MAX(p.until) FROM retired_handles p WHERE p.user_id = r.user_id AND p.until < r.until)
+                - 2592000000, u.created_at),
+            MIN(r.until - 2592000000, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+        FROM retired_handles r JOIN users u ON u.id = r.user_id
+        WHERE lower(r.handle) <> lower(u.username);
+    UPDATE handle_history SET since = until WHERE since > until;
+    INSERT INTO handle_history (user_id, handle, since)
+        SELECT u.id, lower(u.username),
+            COALESCE((SELECT MAX(h.until) FROM handle_history h WHERE h.user_id = u.id), u.created_at)
+        FROM users u WHERE instr(u.username, '~') = 0;
+    CREATE TABLE removed_seed (user_id INTEGER NOT NULL, handle TEXT NOT NULL, since INTEGER NOT NULL, until INTEGER);
+    INSERT INTO removed_seed (user_id, handle, since)
+        SELECT u.id, lower(substr(u.username, 1, instr(u.username, '~') - 1)),
+            COALESCE((SELECT MAX(h.until) FROM handle_history h WHERE h.user_id = u.id), u.created_at)
+        FROM users u WHERE instr(u.username, '~') > 0;
+    UPDATE removed_seed SET until = MIN(
+        COALESCE((SELECT MIN(h.since) FROM handle_history h
+                  WHERE h.handle = removed_seed.handle AND h.since > removed_seed.since),
+                 CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+        COALESCE((SELECT MIN(o.since) FROM removed_seed o
+                  WHERE o.handle = removed_seed.handle AND o.since > removed_seed.since),
+                 CAST(strftime('%s', 'now') AS INTEGER) * 1000));
+    INSERT INTO handle_history (user_id, handle, since, until) SELECT user_id, handle, since, until FROM removed_seed;
+    INSERT INTO handle_history (user_id, handle, since)
+        SELECT s.user_id, lower(u.username), s.until FROM removed_seed s JOIN users u ON u.id = s.user_id;
+    DROP TABLE removed_seed;
+    ",
 ];
 
 /// The powers over the server, kept here.
@@ -651,7 +695,13 @@ pub struct Change<'a> {
 pub async fn change(accounts: &Db, user: Id, change: Change<'_>) -> ApiResult<()> {
     let conn = accounts.conn().await;
     if let Some(username) = change.username {
+        let mut rows = conn.query("SELECT username FROM users WHERE id = ?1", [user]).await?;
+        let old: Option<String> = rows.next().await?.map(|r| r.get(0)).transpose()?;
+        drop(rows);
         conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", (username, user)).await?;
+        if let Some(old) = old {
+            crate::handle_history::changed(&conn, user, &old, username, now()).await?;
+        }
     }
     if let Some(name) = change.display_name {
         conn.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (name, user)).await?;
@@ -697,6 +747,7 @@ pub async fn add_person(
     )
     .await?;
     let id = conn.last_insert_rowid();
+    crate::handle_history::taken(conn, id, username, created).await?;
     conn.execute(
         "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, ?3, ?4)",
         (workspace, id, role.id(), created),
@@ -765,6 +816,7 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
     )
     .await?;
     let id = conn.last_insert_rowid();
+    crate::handle_history::taken(&conn, id, username, created).await?;
     conn.execute(
         "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, 'agent', ?3)",
         (workspace, id, created),
@@ -774,21 +826,26 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
 }
 
 /// Takes the agent `agent` out of `workspace` for good (a head removed it): it is no longer a party there, its handle is
-/// free again (it is kept as `<handle>~<id>`, which no one can choose), and the workspace's copy keeps its row, marked
-/// removed, so its messages still show who wrote them.
+/// free again (it is kept as `<handle>~<id>`, which no one can choose; what it made under its handle stays its own, see
+/// `handle_history`), and the workspace's copy keeps its row, marked removed, so its messages still show who wrote them.
 pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> ApiResult<()> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT username FROM users WHERE id = ?1 AND is_agent = 1", [agent]).await?;
     let Some(row) = rows.next().await? else { return Err(ApiError::NotFound("There is no such agent.".into())) };
     let handle: String = row.get(0)?;
     drop(rows);
-    let kept = if handle.contains('~') { handle } else { format!("{handle}~{agent}") };
+    let kept = if handle.contains('~') { handle.clone() } else { format!("{handle}~{agent}") };
+    let at = now();
     conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
     conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
+    crate::handle_history::changed(&conn, agent, &handle, &kept, at).await?;
+    // (The handles the version before still kept as its own are free too, as that version freed them: see
+    // `handle_history`.)
+    conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
     drop(conn);
     db.conn()
         .await
-        .execute("UPDATE users SET username = ?2, removed_at = ?3 WHERE id = ?1", (agent, kept.as_str(), now()))
+        .execute("UPDATE users SET username = ?2, removed_at = ?3 WHERE id = ?1", (agent, kept.as_str(), at))
         .await?;
     Ok(())
 }
@@ -1048,5 +1105,110 @@ mod tests {
         drop(kept);
         drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn the_handles_held_before_are_seeded_once_migrated() {
+        let folder = std::env::temp_dir().join(format!("polybius-handle-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(FILE).to_string_lossy().into_owned();
+        // Before migration 12: Ada; Bo, once @b, then @bo (each kept a while: 30 days past each rename), now @bob; the
+        // agent Aria removed, its handle since taken by another agent; the agent Eve removed, its handle no one's since.
+        let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 12).await.unwrap();
+        let month = 30 * 24 * 60 * 60 * 1000_i64;
+        older
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES
+                    (1, 'ada', 'Ada', 0, NULL, 1000), (2, 'bob', 'Bo', 0, NULL, 2000), (3, 'aria~3', 'Aria', 1, NULL, 1500),
+                    (4, 'aria', 'Aria', 1, 1, 7000), (5, 'eve~5', 'Eve', 1, NULL, 1600);
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES
+                    ('b', 2, NULL, {}), ('bo', 2, NULL, {});",
+                3000 + month,
+                5000 + month
+            ))
+            .await
+            .unwrap();
+        drop(older);
+        let before = crate::db::now();
+        let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        let mut held: Vec<(Id, String, i64, Option<i64>)> = crate::handle_history::all(&accounts)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.user, h.handle, h.since, h.until))
+            .collect();
+        held.sort_by_key(|a| (a.0, a.2));
+        // Eve held @eve until the migration (no one took it since), then @eve~5.
+        let eve_until = held.iter().find(|h| h.1 == "eve").and_then(|h| h.3).unwrap();
+        // (Kept to the second, as SQL tells the time.)
+        assert!(eve_until >= before / 1000 * 1000 && eve_until <= crate::db::now(), "{eve_until}");
+        let expected: Vec<(Id, String, i64, Option<i64>)> = [
+            (1, "ada", 1000, None),
+            (2, "b", 2000, Some(3000)),
+            (2, "bo", 3000, Some(5000)),
+            (2, "bob", 5000, None),
+            (3, "aria", 1500, Some(7000)),
+            (3, "aria~3", 7000, None),
+            (4, "aria", 7000, None),
+            (5, "eve", 1600, Some(eve_until)),
+            (5, "eve~5", eve_until, None),
+        ]
+        .into_iter()
+        .map(|(user, handle, since, until)| (user, handle.to_owned(), since, until))
+        .collect();
+        assert_eq!(held, expected);
+        // From then on, every change is kept as it is made.
+        let cy = add_person(&*accounts.conn().await, "cy", "Cy", 1, Role::Member, 8000).await.unwrap();
+        change(&accounts, cy, Change { username: Some("cyd"), ..Default::default() }).await.unwrap();
+        let cy_held: Vec<(String, bool)> = crate::handle_history::all(&accounts)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|h| h.user == cy)
+            .map(|h| (h.handle, h.until.is_none()))
+            .collect();
+        assert_eq!(cy_held, [("cy".to_owned(), false), ("cyd".to_owned(), true)]);
+        drop(accounts);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn the_handles_renamed_before_are_freed_for_the_version_before_as_this_one_frees_them() {
+        let (state, data, users) = crate::deploy::tests::people("handles-kept-before").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let aria = add_agent(&state.accounts, state.workspace.id, "aria", "Aria").await.unwrap();
+        mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(aria)).await.unwrap();
+        // As the version before left them: Bo's @bob, the agent's @ari, @zed someone's still, each kept a while.
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES
+                    ('bob', ?1, NULL, 9999999999999), ('ari', ?2, 1, 9999999999999), ('zed', ?1, NULL, 9999999999999)",
+                (bo.id, aria),
+            )
+            .await
+            .unwrap();
+        let kept = || async {
+            let conn = state.accounts.conn().await;
+            let mut rows = conn.query("SELECT handle FROM retired_handles ORDER BY handle", ()).await.unwrap();
+            let mut all = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                all.push(row.get::<String>(0).unwrap());
+            }
+            all
+        };
+        // Ada takes @bob: it is no one's hold any more, there as here.
+        change(&state.accounts, ada.id, Change { username: Some("bob"), ..Default::default() }).await.unwrap();
+        assert_eq!(kept().await, ["ari", "zed"]);
+        // The agent removed: what it held goes, as the version before did.
+        remove_agent(&state.accounts, &state.db, state.workspace.id, aria).await.unwrap();
+        assert_eq!(kept().await, ["zed"]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
