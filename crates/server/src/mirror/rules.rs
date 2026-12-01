@@ -817,6 +817,7 @@ mod tests {
             since,
             until,
             at_creation: since == 0,
+            workspace: None,
         };
         let history = [held(1, "bo", 0, Some(1_000_000)), held(1, "ada", 1_000_000, None), held(2, "bo", 2_000_000, None)];
         let owners = owners(
@@ -837,6 +838,26 @@ mod tests {
             (rewriter.party("bo@host.example", 500_000), rewriter.party("bo@host.example", 2_500_000)),
             (Some(1), Some(2))
         );
+    }
+
+    #[test]
+    fn an_agent_s_address_is_rewritten_as_its_own_though_another_workspace_s_agent_shares_it() {
+        // This workspace's agent Aria (1) was made @aria at 0, its GitHub linked; another workspace's (9) at 1000 s,
+        // under the same handle.
+        let agent = |user: Id, workspace: Id, since: Timestamp| crate::handle_history::Held {
+            user,
+            handle: "aria".into(),
+            since,
+            until: None,
+            at_creation: true,
+            workspace: Some(workspace),
+        };
+        let history = [agent(1, 1, 0), agent(9, 2, 1_000_000)];
+        let owners = owners(&[(1, "aria", Some("7+aria@users.noreply.github.com"))], &history);
+        let rules = clean_rewrites(&[AddressRewrite { from: "*@host.example".into(), to: "github".into() }]).unwrap();
+        let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
+        assert_eq!(rewriter.person("Aria <aria@host.example> 1500 +0000"), "Aria <7+aria@users.noreply.github.com> 1500 +0000");
+        assert_eq!(rewriter.party("aria@host.example", 1_500_000), Some(1));
     }
 
     #[test]
