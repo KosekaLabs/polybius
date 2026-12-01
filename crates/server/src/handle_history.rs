@@ -24,8 +24,9 @@ pub struct Held {
     pub handle: String,
     pub since: Timestamp,
     pub until: Option<Timestamp>,
-    /// Whether it is the handle the party's account was made with, written as it was made (a row brought in from what
-    /// came before never is: who held it before is not known).
+    /// Whether it is the handle the party's account was made with: their first row, from their account's making
+    /// (written as it was made, or brought in from what came before; see `Holders::holder` for what was made under it
+    /// before).
     pub at_creation: bool,
     /// The workspace of the agent who held it (none: a person's, or not known). An agent's handle is its workspace's
     /// alone: agents of two workspaces may hold one at once (see `may_share`).
@@ -87,7 +88,7 @@ pub async fn taken(
 
 /// `user` gives up `old` for `new` at `at` (renamed, or removed: before their account loses its workspace). A party
 /// with no row yet (made before rows were kept for everyone, a test's) is held to have had `old` since their account
-/// was made.
+/// was made, as the handle it was made with.
 pub async fn changed(conn: &turso::Connection, user: Id, old: &str, new: &str, at: Timestamp) -> turso::Result<()> {
     let (old, new) = (old.to_lowercase(), new.to_lowercase());
     if old == new {
@@ -100,8 +101,8 @@ pub async fn changed(conn: &turso::Connection, user: Id, old: &str, new: &str, a
         conn.execute("UPDATE handle_history SET until = ?2 WHERE user_id = ?1 AND until IS NULL", (user, at)).await?;
     } else {
         conn.execute(
-            "INSERT INTO handle_history (user_id, handle, since, until, workspace_id)
-             SELECT id, ?2, MIN(created_at, ?3), ?3, CASE WHEN is_agent = 1 THEN workspace_id END FROM users WHERE id = ?1",
+            "INSERT INTO handle_history (user_id, handle, since, until, from_creation, workspace_id)
+             SELECT id, ?2, MIN(created_at, ?3), ?3, 1, CASE WHEN is_agent = 1 THEN workspace_id END FROM users WHERE id = ?1",
             (user, old.as_str(), at),
         )
         .await?;
@@ -208,15 +209,17 @@ async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<Timestamp>)>
 /// - a removed agent (`<handle>~<id>`) held `<handle>` until their removal, then holds `<handle>~<id>`;
 /// - a rename nothing recorded (their handle now not the one they held last) is taken to be now, the handle given up
 ///   held until then: it was held at least until the last time anything said so, and its holder is the only one known;
-/// - a party with no row holds their handle since their account was made, though not as the one it was made with (who
-///   held it before, and whether they held another first, is not known).
+/// - a party with no row holds their handle since their account was made.
 ///
 /// What was guessed (a rename nothing recorded, a removal no workspace could tell) is kept as such (`guessed`), and
 /// replaced by the time a later start knows (a removal read then). Each agent's rows say its workspace (its account's,
 /// else `homes`', the workspace that has it: a removed agent's account says none). Then no two parties hold one handle
 /// at once, but agents of two workspaces (see `may_share`): where two rows of it overlap, a guessed end gives way to
-/// the other party's start, and otherwise the later holder took it when the earlier gave it up. Running it again
-/// changes nothing. The number of parties whose rows changed.
+/// the other party's start, and otherwise the later holder took it when the earlier gave it up (an open row, whose
+/// start was guessed, begins once a row of another's ends). A party's first row is the handle their account was made
+/// with when it begins at their account's making (`Held::at_creation`), whether this version wrote it or brought it
+/// in: what they made under it before is theirs, as a new account's is, unless someone held it before them (see
+/// `Holders::holder`). Running it again changes nothing. The number of parties whose rows changed.
 pub async fn reconcile(
     accounts: &Db,
     removed: &HashMap<Id, Timestamp>,
@@ -460,12 +463,20 @@ fn rebuilt(
     // The rows of parties no longer here (none), as they were.
     all.extend(stored.iter().filter(|s| !users.iter().any(|u| u.id == s.user)).cloned());
     untangle(&mut all);
+    // Each party's first row is the handle their account was made with, when it begins as their account was made.
+    for user in users {
+        let first = all.iter().filter(|s| s.user == user.id).map(|s| s.since).min();
+        for span in all.iter_mut().filter(|s| s.user == user.id) {
+            span.from_creation = Some(span.since) == first && span.since <= user.created;
+        }
+    }
     all
 }
 
 /// Puts right the rows of `user` (`mine`) with a rename recorded within them: they gave up `handle` at `at`. A row of
-/// that handle whose end was guessed ends then (and the next begins then); a first row of another handle, brought in
-/// from before (when they took it was never known), began then, `handle` held before it. Anything else stays as
+/// that handle whose end was guessed ends then (and the next begins then); a first row of another handle (one this
+/// version wrote begins after any rename the version before recorded, so it was brought in from before, when they
+/// took it never known) began then, `handle` held before it, from their account's making. Anything else stays as
 /// written, this version's rows telling what happened as it did.
 fn put_right(mine: &mut Vec<Span>, user: Id, handle: &str, at: Timestamp) {
     mine.sort_by_key(|s| s.since);
@@ -477,7 +488,7 @@ fn put_right(mine: &mut Vec<Span>, user: Id, handle: &str, at: Timestamp) {
                 next.since = at;
             }
         }
-    } else if i == 0 && !mine[0].from_creation {
+    } else if i == 0 && mine[0].since < at {
         let before = Span::of(user, handle, mine[0].since, Some(at), false);
         mine[0].since = at;
         mine.insert(0, before);
@@ -486,8 +497,9 @@ fn put_right(mine: &mut Vec<Span>, user: Id, handle: &str, at: Timestamp) {
 
 /// Makes sure no two parties hold one handle at once (but agents of two workspaces, see `may_share`): where a row of a
 /// handle ends after another party's row of it begins, the earlier row ends then if its end was guessed, else the
-/// later begins when the earlier ended (a row left empty goes). Two rows open (two parties holding one handle now) are
-/// left as they are.
+/// later begins when the earlier ended (a row left empty goes). An open row (held now) begun before another party's
+/// row of it that ended begins when that one ended: the other gave it up, so it was taken after, whatever was guessed
+/// of when. Two rows open (two parties holding one handle now) are left as they are.
 fn untangle(spans: &mut Vec<Span>) {
     loop {
         spans.sort_by(|a, b| (a.handle.as_str(), a.since, a.user).cmp(&(b.handle.as_str(), b.since, b.user)));
@@ -497,11 +509,17 @@ fn untangle(spans: &mut Vec<Span>) {
                 if spans[j].handle != spans[i].handle {
                     break;
                 }
-                let Some(until) = spans[i].until else { continue };
-                if spans[j].user == spans[i].user
-                    || spans[j].since >= until
-                    || may_share(spans[i].workspace, spans[j].workspace)
-                {
+                if spans[j].user == spans[i].user || may_share(spans[i].workspace, spans[j].workspace) {
+                    continue;
+                }
+                let Some(until) = spans[i].until else {
+                    if let Some(ended) = spans[j].until.filter(|ended| *ended > spans[i].since) {
+                        spans[i].since = ended;
+                        changed = true;
+                    }
+                    continue;
+                };
+                if spans[j].since >= until {
                     continue;
                 }
                 if spans[i].guessed {
@@ -740,6 +758,32 @@ mod tests {
         assert_eq!(bo_alone.holder("aria", 150), None);
         assert_eq!(bo_alone.holder("aria", 0), None);
         assert_eq!(bo_alone.holder("aria", 300), Some(2));
+    }
+
+    #[test]
+    fn a_handle_held_now_was_taken_once_another_gave_it_up() {
+        // Ada (1) holds @x now, since a time guessed (her account's making, at 100); Bo (2) held it from 300 until 500,
+        // as recorded. Ada took it once Bo gave it up: whom the signers' list names for a commit of 400 is whom the
+        // credit names, Bo.
+        let mut spans = vec![span(1, "x", 100, None, false), span(2, "x", 300, Some(500), false)];
+        untangle(&mut spans);
+        let rows: Vec<_> = spans.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until)).collect();
+        assert_eq!(rows, [(2, "x", 300, Some(500)), (1, "x", 500, None)]);
+        let history: Vec<Held> = spans.iter().map(|s| held(s.user, &s.handle, s.since, s.until, s.user == 2)).collect();
+        let holders = Holders::of(&history, &[(1, "x"), (2, "bo")]);
+        assert_eq!((holders.holder("x", 400), holders.holder("x", 600)), (Some(2), Some(1)));
+        let ada: Vec<_> = holders.of_user(1).into_iter().map(|(h, _)| (h.since, h.until)).collect();
+        assert_eq!(ada, [(500, None)]);
+        // Two open (two parties holding it now) stay as they are, as do another workspace's agent's.
+        let mut spans = vec![
+            span(3, "y", 100, None, false),
+            span(4, "y", 300, None, false),
+            Span { workspace: Some(1), ..span(5, "z", 100, None, false) },
+            Span { workspace: Some(2), ..span(6, "z", 300, Some(500), false) },
+        ];
+        let before = spans.clone();
+        untangle(&mut spans);
+        assert_eq!(spans, before);
     }
 
     fn span(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
