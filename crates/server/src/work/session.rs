@@ -4,11 +4,11 @@
 //! conversation. A message goes into the agent's live session, whoever wrote it and wherever, or starts its process, as
 //! a notice of what is new in its place (see `crate::notices`): into the turn under way, if one runs, which reads it
 //! with its tools when it chooses. Every request carries its own place and asker (`Ask::Request`); the session works on
-//! the one it took last (its focus: its tools follow it, see `agent_tools::Following`), and what
-//! it commits comes in for whom its `Asked-by:` lines name among those with a request open or who asked in the last day
-//! (see `authorship`). Its container is the agent's own: a copy and the data folder of each channel it is a member of,
-//! made anew once it is next idle when that changes (see `work::membership_changed`). The session's own task posts each answer in each place as its turn
-//! ends, and brings the changes in.
+//! the one it took last (its focus: its tools follow it, see `agent_tools::Following`), and what it commits comes in for
+//! whom its `Asked-by:` lines name among those whose requests were open in it since its copies last all came in, for a
+//! day at most (see `Handle::askers` and `authorship`). Its container is the agent's own: a copy and the data folder of
+//! each channel it is a member of, made anew once it is next idle when that changes (see `work::membership_changed`).
+//! The session's own task posts each answer in each place as its turn ends, and brings the changes in.
 //!
 //! Its copies are its own clones of those channels, made from each one's main branch when its process starts and
 //! removed when it closes (their lanes kept for the next, see `lanes`), where its container shows them (see
@@ -110,10 +110,16 @@ impl Handle {
     /// all its copies held last came in (see `Shared::asked`), whoever has one open now included. Someone whose request
     /// was answered before that is not among them, even if the agent follows it up later.
     fn askers(&self) -> Vec<Id> {
+        self.asked().into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// `askers`, each with when their request was last open in it (whoever has one open now: now).
+    fn asked(&self) -> Vec<(Id, i64)> {
         let shared = self.shared();
-        let mut all = shared.asked.clone();
+        let now = crate::db::now();
+        let mut all: Vec<(Id, i64)> = shared.asked.iter().copied().filter(|(_, at)| now - at < ASKED_FOR).collect();
         for id in shared.asks.iter().filter_map(Ask::for_whom) {
-            add_once(&mut all, id);
+            stamp(&mut all, id, now);
         }
         all
     }
@@ -148,14 +154,26 @@ struct Shared {
     /// The messages sent in and not answered yet, oldest first.
     asks: VecDeque<Ask>,
     /// Whose requests (and follow-ups of their work, and wake-ups: their heads) were open in it since all its copies
-    /// held last came in (see `brought_in`), each once, in the order they asked: those its commits may be for (see
-    /// `Handle::askers`).
-    asked: Vec<Id>,
+    /// held last came in (see `brought_in`), each once, in the order they asked, with when theirs was last written in
+    /// (milliseconds): those its commits may be for (see `Handle::askers`), for a day at most (`ASKED_FOR`).
+    asked: Vec<(Id, i64)>,
     /// How many of those messages were taken into a turn: the turn's answer goes where they asked.
     taken: usize,
     /// The places whose requests someone stopped while the session worked on others (see `Task::stop_in`): what it
     /// answers there is posted no more.
     dropped: std::collections::HashSet<Place>,
+}
+
+/// How long someone whose request was open in a session still counts among those its commits may be for, if its
+/// copies never all came in meanwhile (see `Shared::asked`): a day, in milliseconds.
+const ASKED_FOR: i64 = 24 * 60 * 60 * 1000;
+
+/// Says that `id`'s request was open in it at `at` (see `Shared::asked`): stamped anew, or added after the others.
+fn stamp(asked: &mut Vec<(Id, i64)>, id: Id, at: i64) {
+    match asked.iter_mut().find(|(whom, _)| *whom == id) {
+        Some(entry) => entry.1 = at,
+        None => asked.push((id, at)),
+    }
 }
 
 /// Adds `id` to `list`, once.
@@ -178,7 +196,8 @@ impl Shared {
     /// All its copies held came in (their commits and what was left uncommitted): its next commits are made in turns
     /// from now on, for those whose requests are open now and those who ask next.
     fn brought_in(&mut self) {
-        self.asked = Self::asked_in(&self.asks);
+        let now = crate::db::now();
+        self.asked = Self::asked_in(&self.asks).into_iter().map(|id| (id, now)).collect();
     }
 
     fn idle(&self) -> bool {
@@ -351,7 +370,7 @@ pub(crate) use queued::Queued;
 /// Writing into an agent's session only as what is written is queued: a `Queued` is made here alone, by `send_asked` as
 /// it queues what it writes (and for the self-test's stand-ins, which no task follows, and the tests).
 mod queued {
-    use super::{Ask, Handle, Id, Refused, handles};
+    use super::{ASKED_FOR, Ask, Handle, Id, Refused, handles, stamp};
 
     /// Leave to write into an agent's session (`resident::send`, `tell`, `slip`, `warm`, `compact`): made only as what is
     /// written is queued among what the session is to answer, in the same step (see `Handle::send_asked`), so nothing
@@ -372,8 +391,8 @@ mod queued {
             Self(())
         }
 
-        /// Takes `agent`'s session, which a test spawned with no task to follow it, as one of the self-test's stand-ins
-        /// is (see `stand_in`), until what it answers is dropped: what Polybius tells it goes in, queued nowhere.
+        /// Marks `agent`'s session as one a test spawned with no task to follow it, like the self-test's stand-ins (see
+        /// `stand_in`), until the guard returned is dropped: what Polybius tells it goes in, queued nowhere.
         #[cfg(test)]
         pub(crate) fn bare(agent: Id) -> Bare {
             bare_ones().insert(agent);
@@ -426,12 +445,17 @@ mod queued {
             W: Future<Output = Result<(), Refused>>,
         {
             let _sending = self.sending.lock().await;
-            let new = {
+            let whom = ask.for_whom();
+            let before = {
                 let mut shared = self.shared();
-                let new = ask.for_whom().filter(|id| !shared.asked.contains(id));
-                shared.asked.extend(new);
+                let now = crate::db::now();
+                shared.asked.retain(|(_, at)| now - at < ASKED_FOR);
+                let before = whom.and_then(|id| shared.asked.iter().find(|(p, _)| *p == id).map(|(_, at)| *at));
+                if let Some(id) = whom {
+                    stamp(&mut shared.asked, id, now);
+                }
                 shared.asks.push_back(ask);
-                new
+                before
             };
             let written = write(Queued(())).await;
             if let Err(refused) = &written {
@@ -440,7 +464,11 @@ mod queued {
                 }
                 let mut shared = self.shared();
                 shared.asks.pop_back();
-                shared.asked.retain(|id| Some(*id) != new);
+                match (whom, before) {
+                    (Some(id), Some(at)) => stamp(&mut shared.asked, id, at),
+                    (Some(id), None) => shared.asked.retain(|(p, _)| *p != id),
+                    (None, _) => {}
+                }
             }
             written
         }
@@ -1622,9 +1650,9 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
         // (The places' own sessions the version before kept finish first: their work comes in, their requests again.)
-        // (Each record goes only once its session is finished, so a restart midway finishes the rest; the agent's
-        // session is told once, however many there were: what it is told waits in memory, so a restart before it is
-        // said finds a record left and tells it again.)
+        // (Each record goes only once its session is finished, so a restart midway finishes the rest, and tells the
+        // agent's session again. It is told once, however many there were, with its next input: what it is told waits
+        // in memory, so a restart before then, every record gone, does not tell it; what they held came in all the same.)
         let legacy = kept::legacy(&own.db, agent.id).await;
         if let Some(first) = legacy.first() {
             keep_waiting(Seat::new(first.place, agent.id), vec![LEGACY_NOTE.to_owned()]);
@@ -1946,7 +1974,11 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
             kept::KeptAsk::Request { message, anchor, place, asker } => {
                 Ask::Request { message: *message, anchor: anchor.clone(), place: *place, asker: *asker }
             }
-            kept::KeptAsk::Note { place } => Ask::Note { place: *place },
+            kept::KeptAsk::Note { place, head: Some(head), .. } => Ask::WakeUp { place: *place, head: *head },
+            kept::KeptAsk::Note { place, follows: Some(follows), .. } => {
+                Ask::FollowUp { place: *place, asker: follows.asker, request: follows.request }
+            }
+            kept::KeptAsk::Note { place, .. } => Ask::Note { place: *place },
             kept::KeptAsk::LastCall => Ask::LastCall,
         })
         .collect();
@@ -1958,10 +1990,16 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
             _ => None,
         })
         .collect();
-    // (Those whose requests were open since its copies last came in, as kept, and whoever has one open.)
-    let mut asked: Vec<Id> = recent.iter().map(|u| u.id).collect();
+    // (Those whose requests were open since its copies last came in, in the last day, as kept, and whoever has one open.)
+    let taken_at = crate::db::now();
+    let mut asked: Vec<(Id, i64)> = record
+        .people
+        .iter()
+        .copied()
+        .filter(|(id, at)| taken_at - at < ASKED_FOR && recent.iter().any(|u| u.id == *id))
+        .collect();
     for id in Shared::asked_in(&asks) {
-        add_once(&mut asked, id);
+        stamp(&mut asked, id, taken_at);
     }
     // (What it was asked in a channel archived or deleted while the server was away, or one it was taken out of, is
     // answered there no more, as when it is stopped there.)
@@ -2557,18 +2595,22 @@ impl Task {
                     Ask::Request { message, anchor, place, asker } => {
                         kept::KeptAsk::Request { message: *message, anchor: anchor.clone(), place: *place, asker: *asker }
                     }
-                    // (A wake-up or a follow-up kept as a plain note: taken back after a restart, its turn has no
-                    // head's rights; whom it was for is kept with its people, those its commits may be for.)
-                    Ask::Note { place } | Ask::FollowUp { place, .. } | Ask::WakeUp { place, .. } => {
-                        kept::KeptAsk::Note { place: *place }
-                    }
+                    // (A wake-up or a follow-up kept with whom it is for: taken back after a restart, its turn acts
+                    // for them as it would have.)
+                    Ask::Note { place } => kept::KeptAsk::Note { place: *place, head: None, follows: None },
+                    Ask::WakeUp { place, head } => kept::KeptAsk::Note { place: *place, head: Some(*head), follows: None },
+                    Ask::FollowUp { place, asker, request } => kept::KeptAsk::Note {
+                        place: *place,
+                        head: None,
+                        follows: Some(kept::KeptFollowUp { asker: *asker, request: *request }),
+                    },
                     Ask::LastCall => kept::KeptAsk::LastCall,
                 })
                 .collect();
             (asks, shared.taken, (shared.pending, shared.running, shared.background))
         };
-        let asked_at = crate::db::now();
-        let people = self.handle.askers().into_iter().map(|id| (id, asked_at)).collect();
+        // (Each with when their request was last open in it, as it counts them: see `Shared::asked`.)
+        let people = self.handle.asked();
         let (now, place) = {
             let people = self.handle.people();
             (people.now.id, people.place)
@@ -4314,6 +4356,19 @@ pub(crate) mod tests {
         assert_eq!(handle.askers(), [bo.id], "answered, it still counts until its work came in");
         handle.shared().brought_in();
         assert!(handle.askers().is_empty());
+        // Its copies never all came in since: someone whose request was last open in it more than a day ago no longer
+        // counts, someone whose was open since does, and a new request of theirs counts them again.
+        let now = crate::db::now();
+        handle.shared().asked = vec![(cy.id, now - ASKED_FOR - 1), (bo.id, now - ASKED_FOR + 60_000)];
+        assert_eq!(handle.askers(), [bo.id]);
+        let ask = Ask::Request { message: 5, anchor: None, place: at, asker: cy.id };
+        handle.send_asked(ask, |_| async { Ok(()) }).await.unwrap();
+        assert_eq!(handle.askers(), [bo.id, cy.id]);
+        let asked: Vec<Id> = handle.shared().asked.iter().map(|(id, _)| *id).collect();
+        assert_eq!(asked, [bo.id, cy.id], "the one past its day went before Cy's new one came");
+        handle.shared().taken = 1;
+        let _ = handle.shared().answer();
+        handle.shared().brought_in();
         // What it posts through its tools while Cy's request is open (given to it) is recorded as asked by Cy.
         crate::pending::accept(&state.db, 2, elsewhere, cy.id, agent.id).await;
         handle.shared().asks.push_back(Ask::Request { message: 2, anchor: None, place: elsewhere, asker: cy.id });
