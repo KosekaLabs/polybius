@@ -29,8 +29,8 @@
 	"{agent}'s {n} commits {at} change {files}": "{n} commits de {agent} {at} modifient {files}",
 	"{agent}'s {total} {at} include {count} that change {files}": "Les {total} de {agent} {at} en comptent {count} qui modifient {files}",
 	"The work also changes {files}.": "Le travail modifie aussi {files}.",
-	"{commits} is dated later than now: an address at this server names whoever holds its handle at a commit's date.": "{commits} est daté plus tard que maintenant : une adresse de ce serveur désigne qui détient son identifiant à la date d’un commit.",
-	"{commits} are dated later than now: an address at this server names whoever holds its handle at a commit's date.": "{commits} sont datés plus tard que maintenant : une adresse de ce serveur désigne qui détient son identifiant à la date d’un commit.",
+	"{commits} is dated later than now: an address at this server names whoever holds its handle at a commit's date.": "{commits} est daté plus tard que maintenant : une adresse de ce serveur désigne qui détient son identifiant à la date d’un commit.",
+	"{commits} are dated later than now: an address at this server names whoever holds its handle at a commit's date.": "{commits} sont datés plus tard que maintenant : une adresse de ce serveur désigne qui détient son identifiant à la date d’un commit.",
 	"{agent} made {n} commit changing {files}": "{agent} a fait {n} commit qui modifie {files}",
 	"{agent} made {n} commits changing {files}": "{agent} a fait {n} commits qui modifient {files}",
 	"10 min ago": "Il y a 10 min",
@@ -1467,7 +1467,6 @@
 	"The server cannot be reached. Check the connection and try again.": "Le serveur est injoignable. Vérifiez la connexion et réessayez.",
 	"The server now": "Le serveur en ce moment",
 	"The server's resources": "Les ressources du serveur",
-	"The source": "La source",
 	"The terminal could not be loaded. Reload the page and try again.": "Le terminal n’a pas pu être chargé. Rechargez la page et réessayez.",
 	"The voice message could not be played. Try again.": "Le message vocal n’a pas pu être lu. Réessayez.",
 	"The voice message could not be sent. It waits in the message box: send it again.": "Le message vocal n’a pas pu être envoyé. Il attend dans la zone de message : envoyez-le de nouveau.",
@@ -2406,5 +2405,10 @@
 	"Its own ways, in Markdown…": "Ses propres façons de faire, en Markdown…",
 	"Its own ways, tied to no channel, after the workspace's AGENTS.md and each channel's. It reads and changes it itself too; each change is in the workspace's log.": "Ses propres façons de faire, liées à aucun canal, après l’AGENTS.md de l’espace de travail et celui de chaque canal. Il le lit et le change aussi lui-même ; chaque changement est dans le journal de l’espace de travail.",
 	"Local system prompt": "Prompt système local",
-	"A local system prompt holds 32 KB at most.": "Un prompt système local contient 32 Ko au plus."
+	"A local system prompt holds 32 KB at most.": "Un prompt système local contient 32 Ko au plus.",
+	"The restart failed, and the version that ran could not be put back in place ({why}): Polybius stops, so that it runs on no data another version needs. Its next start runs the version now in place, the data made to follow it first.": "Le redémarrage a échoué, et la version qui tournait n’a pas pu être remise en place ({why}) : Polybius s’arrête, pour ne tourner sur aucune donnée dont une autre version a besoin. Son prochain démarrage lance la version en place maintenant, après avoir d’abord fait suivre les données.",
+	"The rollback could not put the data back as it was ({left}), and its journal is not on the disk: Polybius stops, so nothing is written where it would be lost. Its next start cannot tell what is where: put back by hand what is said here before starting it.": "Le retour en arrière n’a pas pu remettre les données comme elles étaient ({left}), et son journal n’est pas sur le disque : Polybius s’arrête, pour que rien ne soit écrit là où ce serait perdu. Son prochain démarrage ne peut pas savoir ce qui est où : remettez à la main ce qui est dit ici avant de le démarrer.",
+	"The rollback could not put the data back as it was ({left}): Polybius stops, so nothing is written where it would be lost, and its next start puts the rest back before it opens anything, or says why it cannot.": "Le retour en arrière n’a pas pu remettre les données comme elles étaient ({left}) : Polybius s’arrête, pour que rien ne soit écrit là où ce serait perdu, et son prochain démarrage remet le reste en place avant d’ouvrir quoi que ce soit, ou dit pourquoi il ne le peut pas.",
+	"The version just installed did not start, and its data could not be put back for the version before, nor all as it was: {problem}. Polybius does not start; its next start puts the rest back before it opens anything, or says why it cannot.": "La version tout juste installée n’a pas démarré, et ses données n’ont pu être remises ni pour la version d’avant, ni toutes comme elles étaient : {problem}. Polybius ne démarre pas ; son prochain démarrage remet le reste en place avant d’ouvrir quoi que ce soit, ou dit pourquoi il ne le peut pas.",
+	"The version just installed did not start, and the version before was not put back: {why}. Polybius stays on the version just installed, the one that can read the data.": "La version tout juste installée n’a pas démarré, et la version d’avant n’a pas été remise en place : {why}. Polybius reste sur la version tout juste installée, celle qui sait lire les données."
 }
