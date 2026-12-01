@@ -374,8 +374,16 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The web client's folder (`Layout::web`), absolute.
+/// The web client's folder (`Layout::web`), absolute: the program's own `web/` even while a swap stopped in the middle
+/// left none there (as a swap by renames may, on a disk that cannot exchange two folders at once), one it set beside
+/// that place being there (see `beside_web`): where the start puts it back (see `web_follows`).
 pub(crate) fn web(layout: &Layout) -> PathBuf {
+    let own = layout.home().join("web");
+    let own = std::path::absolute(&own).unwrap_or(own);
+    let given = std::env::var("POLYBIUS_WEB").is_ok_and(|given| !given.trim().is_empty());
+    if !given && !own.is_dir() && !beside_web(&own).is_empty() {
+        return own;
+    }
     let web = layout.web();
     std::path::absolute(&web).unwrap_or(web)
 }
@@ -2050,47 +2058,66 @@ fn stamped(web: &Path) -> Option<String> {
     std::fs::read_to_string(web.join(STAMP)).ok().map(|text| text.trim().to_owned())
 }
 
-/// The web client in place follows the program in place, built from `commit`, as a start finds them after a stop in the
-/// middle of a swap: an update's (see `Staged::swap_in`) stopped once the program was in place, before the web client
-/// that comes with it was (still beside it as `.new`, put in place now), or between that web client's exchange and the
-/// one before going beside it (the one before still at `.new`, known by the commit of the program beside the one in
-/// place, `previous`: it goes beside, as `.old`); or an exchange (a rollback, a start putting the version before back)
-/// stopped between the program's and the web client's, the one that comes with the program beside it (`.old`), which
-/// comes back. (A program that does not know its commit, a local build, leaves the web client as it is.)
+/// The web client in place follows the program in place, built from `commit`, as a start finds them after a stop in
+/// the middle of a swap, each web client known by its stamp. The one that goes with the program comes in place from
+/// beside it, what was in place going where it was: from `.new` (an update's swap stopped once the program was in
+/// place, before the web client that comes with it was: see `Staged::swap_in`), `.old` (an exchange, a rollback or a
+/// start putting the version before back, stopped between the program's and the web client's), or where an exchange by
+/// renames set it aside (`.rollback`, `.new.rollback`, on a disk that cannot exchange two folders at once: see
+/// `exchange_by_renames`). Then the one before, built from the commit of the program beside the one in place
+/// (`previous`), goes beside it as `.old`, from wherever such a stop left it. Any other stays where it is (a newer
+/// build staged and left there, say: the next update's staging replaces it). (A program that does not know its commit,
+/// a local build, leaves the web client as it is.)
 fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
     let Some(commit) = commit else { return };
     let web = web(layout);
-    let (new, old) = (beside(&web, ".new"), beside(&web, ".old"));
+    let old = beside(&web, ".old");
     let log = layout.update_log();
-    if stamped(&web).as_deref() == Some(commit) {
-        if previous.is_some() && stamped(&new).as_deref() == previous {
-            match remove(&old).and_then(|()| renamed(&new, &old)) {
-                Ok(()) => {
-                    sync_folder(&web);
-                    note(&log, "The web client before is kept beside the one in place, as the update's swap stopped before it was.");
-                }
-                Err(e) => tracing::error!("The web client before could not be kept beside the one in place: {e}"),
+    let found = |stamp: &str, but: &Path| {
+        beside_web(&web).into_iter().find(|place| place != but && stamped(place).as_deref() == Some(stamp))
+    };
+    if stamped(&web).as_deref() != Some(commit)
+        && let Some(from) = found(commit, &web)
+    {
+        let put = if std::fs::symlink_metadata(&web).is_ok() { exchange_paths(&from, &web) } else { renamed(&from, &web) };
+        match put {
+            Ok(()) => {
+                sync_folder(&web);
+                freshen(&web);
+                note(&log, "The web client that goes with the version in place is put in place: a swap stopped before it was.");
             }
-        }
-        return;
-    }
-    if stamped(&new).as_deref() == Some(commit) {
-        match swap_in_folder(&new, &web) {
-            Ok(()) => note(&log, "The web client that goes with the version in place is put in place: the update's swap stopped before it was."),
             Err(e) => tracing::error!("The web client that goes with the version in place could not be put in place: {e}"),
         }
+    }
+    let Some(previous) = previous.filter(|previous| *previous != commit) else { return };
+    if stamped(&old).as_deref() == Some(previous) {
         return;
     }
-    if stamped(&old).as_deref() != Some(commit) {
-        return;
-    }
-    match exchange(&web) {
+    let Some(from) = found(previous, &old) else { return };
+    match remove(&old).and_then(|()| renamed(&from, &old)) {
         Ok(()) => {
-            freshen(&web);
-            note(&log, "The web client that goes with the version in place is back in place.");
+            sync_folder(&web);
+            note(&log, "The web client before is kept beside the one in place: a swap stopped before it was.");
         }
-        Err(e) => tracing::error!("The web client that goes with the version in place could not be put back: {e}"),
+        Err(e) => tracing::error!("The web client before could not be kept beside the one in place: {e}"),
     }
+}
+
+/// The folders beside the web client's folder `web` named after it (`.new`, `.old`, `.rollback`, `.new.rollback`…),
+/// where a swap or an exchange stopped in the middle may have left one: `.new` first, then `.old`, then the others.
+fn beside_web(web: &Path) -> Vec<PathBuf> {
+    let (Some(folder), Some(name)) = (web.parent(), web.file_name()) else { return Vec::new() };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix) && entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    let (new, old) = (beside(web, ".new"), beside(web, ".old"));
+    found.sort_by_key(|place| (*place != new, *place != old, place.clone()));
+    found
 }
 
 /// A program beside the one in place (`.old`) that is the very program in place (the very file, or a copy of it with its
@@ -3519,6 +3546,40 @@ pub(crate) mod tests {
         // Neither goes with it (a local build): nothing changes.
         web_follows(&layout, Some("fedcba9876543210fedcba9876543210fedcba98"), None);
         assert_eq!(served_in(&site), one);
+        // An exchange by renames (a disk that cannot exchange two folders at once) stopped in the middle: each web
+        // client goes where it belongs, by its stamp, from where it was set aside, and nothing is left aside.
+        let (new, aside, new_aside) = (beside(&site, ".new"), beside(&site, ".rollback"), beside(&site, ".new.rollback"));
+        let old = beside(&site, ".old");
+        let places = || {
+            let mut left: Vec<String> = beside_web(&site).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            left.sort();
+            (stamped(&site), stamped(&old), left)
+        };
+        let after = |commit: &str, previous: &str| (Some(commit.to_owned()), Some(previous.to_owned()), vec!["web.old".to_owned()]);
+        let moved = |from: &Path, to: &Path| std::fs::rename(from, to).unwrap();
+        // An update's swap, after its first rename (the build aside), then after its second (none in place).
+        remove(&old).unwrap();
+        stamp(&new_aside, two);
+        web_follows(&layout, Some(two), Some(one));
+        assert_eq!(places(), after(two, one));
+        moved(&site, &new_aside);
+        moved(&old, &new);
+        assert_eq!(web(&layout), std::path::absolute(&site).unwrap(), "none in place, it is still the place");
+        web_follows(&layout, Some(two), Some(one));
+        assert_eq!(places(), after(two, one));
+        // A rollback's, after its first rename (none in place), the one before aside; and the one put back in place
+        // before the swap's put it beside, the one before it still aside.
+        moved(&site, &aside);
+        web_follows(&layout, Some(one), Some(two));
+        assert_eq!(places(), after(one, two));
+        moved(&old, &aside);
+        web_follows(&layout, Some(one), Some(two));
+        assert_eq!(places(), after(one, two));
+        // The build put in place, the one before aside where an undone exchange left it: beside it.
+        moved(&site, &new);
+        moved(&old, &aside);
+        web_follows(&layout, Some(two), Some(one));
+        assert_eq!(places(), after(two, one));
         let _ = std::fs::remove_dir_all(&root);
     }
 
