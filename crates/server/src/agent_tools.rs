@@ -2249,8 +2249,9 @@ fn workspace_listing() -> Value {
                 most at a time (`from` and `to` for another stretch; the answer says where to go on from). Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
                 pause, the quiet at the start and end included (`[0:00–0:04] …`): they span the whole stretch heard. \
-                Polybius keeps nothing of it: write the text wherever the work needs it, when the \
-                person you work for wants it kept. Only a message the person you work for can see too.",
+                A stretch with no speech at all comes back empty: no block, not even its quiet. Polybius keeps \
+                nothing of it: write the text wherever the work needs it, when the person you work for wants it kept. \
+                Only a message the person you work for can see too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
