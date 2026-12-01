@@ -1382,8 +1382,11 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
         // (The places' own sessions the version before kept finish first: their work comes in, their requests again.)
-        for legacy in kept::take_legacy(&own.db, agent.id).await {
+        // (Each record goes only once its session is finished, so a restart midway finishes the rest.)
+        for legacy in kept::legacy(&own.db, agent.id).await {
+            let place = legacy.place;
             finish_legacy(&own, &agent, legacy).await;
+            kept::forget_legacy(&own.db, agent.id, place).await;
         }
         let Some(record) = kept::take(&own.db, agent.id).await else { continue };
         let at = Seat::new(record.home, agent.id);

@@ -105,8 +105,9 @@ pub(in crate::work) struct Legacy {
     pub copies: Vec<KeptCopy>,
 }
 
-/// The places' own sessions kept for the agent `agent` by the version before, taken (their records go).
-pub(in crate::work) async fn take_legacy(db: &Db, agent: Id) -> Vec<Legacy> {
+/// The places' own sessions kept for the agent `agent` by the version before. Their records stay until each is finished
+/// (`forget_legacy`): a restart midway finds the rest again.
+pub(in crate::work) async fn legacy(db: &Db, agent: Id) -> Vec<Legacy> {
     let conn = db.conn().await;
     let read = async {
         let mut found = Vec::new();
@@ -120,14 +121,26 @@ pub(in crate::work) async fn take_legacy(db: &Db, agent: Id) -> Vec<Legacy> {
             let copies = serde_json::from_value(record["copies"].clone()).unwrap_or_default();
             found.push(Legacy { place, socket: PathBuf::from(socket), now: record["now"].as_i64(), copies });
         }
-        drop(rows);
-        conn.execute("DELETE FROM agent_kept_sessions WHERE agent_id = ?1", [agent]).await?;
         Ok::<_, turso::Error>(found)
     };
     read.await.unwrap_or_else(|e| {
         tracing::warn!("Could not read the sessions kept for agent {agent} by the version before: {e}");
         Vec::new()
     })
+}
+
+/// Drops the record of the agent `agent`'s session in `place` the version before kept, once it is finished.
+pub(in crate::work) async fn forget_legacy(db: &Db, agent: Id, place: Place) {
+    let conn = db.conn().await;
+    let forgotten = conn
+        .execute(
+            "DELETE FROM agent_kept_sessions WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
+            (agent, place.0, place.1.unwrap_or(0)),
+        )
+        .await;
+    if let Err(e) = forgotten {
+        tracing::warn!("Could not drop agent {agent}'s session in channel {} kept by the version before: {e}", place.0);
+    }
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session.
@@ -203,7 +216,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_places_session_the_version_before_kept_is_read_and_taken_once() {
+    async fn a_places_session_the_version_before_kept_stays_until_it_is_finished() {
         let (state, data, users) = crate::agent_tools::tests::workspace("kept-legacy").await;
         let agent = users[3].id;
         // As the version before wrote it: one record for each place, people and asks without places.
@@ -228,13 +241,16 @@ mod tests {
             )
             .await
             .unwrap();
-        let taken = take_legacy(&state.db, agent).await;
+        let taken = legacy(&state.db, agent).await;
         assert_eq!(taken.len(), 1);
         assert_eq!((taken[0].place, taken[0].now), ((5, Some(6)), Some(users[0].id)));
         assert_eq!(taken[0].socket, PathBuf::from("/run/s/session-4-5-6/keeper.sock"));
         assert_eq!(taken[0].copies.len(), 1);
         assert!(taken[0].copies[0].own && taken[0].copies[0].writable);
-        assert!(take_legacy(&state.db, agent).await.is_empty(), "taken once");
+        // Read again (a restart before it was finished, say), it is still there; once finished, it is gone.
+        assert_eq!(legacy(&state.db, agent).await.len(), 1, "kept until finished");
+        forget_legacy(&state.db, agent, (5, Some(6))).await;
+        assert!(legacy(&state.db, agent).await.is_empty(), "gone once finished");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
