@@ -294,8 +294,8 @@ async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<Timestamp>)>
 ///   held until then: it was held at least until the last time anything said so, and its holder is the only one known;
 /// - a party nothing was written nor recorded for holds the handles their signing keys were made under (`signs`, see
 ///   `Sign`), each from the first time one tells it (the first from their account's making) until the next is told,
-///   and their handle now from when a key tells it, else from their account's making if it is the only one known,
-///   else from now.
+///   the last of those they gave up until just after its last key, and their handle now from when a key tells it,
+///   else from then, else (no key) from their account's making.
 ///
 /// What was guessed (a rename nothing recorded, a removal no workspace could tell) is kept as such (`guessed`), and
 /// replaced by the time a later start knows (a removal read then). Each agent's rows say its workspace (its account's,
@@ -304,13 +304,14 @@ async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<Timestamp>)>
 /// the other party's start, and otherwise the later holder took it when the earlier gave it up (an open row, whose
 /// start was guessed, begins once a row of another's ends).
 ///
-/// Where nothing tells whose a handle was, it names no one rather than someone who may not have held it: where one
-/// party gave it up and another took it, neither when known, it is no one's (`UNKNOWN`) from the last time something
-/// tells it was the first's (or the next's account was made, if later) until the first time something tells it was the
-/// next's (see `between`); and a row brought in is never the handle the account was made with (what was made under it
-/// before the account was, brought in from elsewhere, would be theirs: see `Holders::holder`) unless this version
-/// wrote it so, or their first signing key, made as they signed up, says it (see `Sign::made_with`). Running it again
-/// changes nothing. The number of parties whose rows changed (no one's, `UNKNOWN`, counted as one).
+/// Where nothing tells whose a handle was, it names no one rather than someone who may not have held it: where a party
+/// took it when nothing recorded, it is no one's (`UNKNOWN`) from when the one before gave it up (when that is not
+/// known either, the last time something tells it was theirs), or from when the taker's account was made if later,
+/// until the first time something tells it was the taker's (see `between`); and a row brought in is never the handle
+/// the account was made with (what was made under it before the account was, brought in from elsewhere, would be
+/// theirs: see `Holders::holder`) unless this version wrote it so, or their first signing key, made as they signed
+/// up, says it (see `Sign::made_with`). Running it again changes nothing. The number of parties whose rows changed (no
+/// one's, `UNKNOWN`, counted as one).
 pub async fn reconcile(
     accounts: &Db,
     removed: &HashMap<Id, Timestamp>,
@@ -494,18 +495,21 @@ fn rebuilt(
         }
         // A party nothing was written nor recorded for holds the handles their keys were made under, each from when
         // one tells it (the first from their account's making) until the next is told (when they gave it up is
-        // guessed), the last until now unless it is the one they hold now.
+        // guessed), the last of those they gave up until just after its last key: their handle now from then (when
+        // they took it guessed, see `between`), unless a key tells it.
         if fresh && !recorded.iter().any(|(_, at)| *at >= user.created) && !user.handle.contains('~') {
-            let mut told: Vec<(&str, Timestamp)> = Vec::new();
+            // Each handle told, with the first and the last time a key of it was made.
+            let mut told: Vec<(&str, Timestamp, Timestamp)> = Vec::new();
             for key in &keys {
-                if told.last().is_none_or(|(handle, _)| *handle != key.handle) {
-                    told.push((&key.handle, key.at));
+                match told.last_mut() {
+                    Some((handle, _, last)) if *handle == key.handle => *last = key.at,
+                    _ => told.push((&key.handle, key.at, key.at)),
                 }
             }
-            let given_up = told.len() - usize::from(told.last().is_some_and(|(handle, _)| *handle == user.handle));
+            let given_up = told.len() - usize::from(told.last().is_some_and(|(handle, ..)| *handle == user.handle));
             let mut since = user.created;
             for k in 0..given_up {
-                let until = told.get(k + 1).map_or(now, |(_, at)| *at).max(since);
+                let until = told.get(k + 1).map_or((told[k].2 + 1).min(now), |(_, at, _)| *at).max(since);
                 if since < until {
                     mine.push(Span { start_guessed: true, ..Span::of(user.id, told[k].0, since, Some(until), true) });
                 }
@@ -704,35 +708,34 @@ fn untangle(spans: &mut Vec<Span>) {
     }
 }
 
-/// Where two parties' rows of a handle meet, one after the other, and neither tells when: the first's end guessed
-/// (they gave it up when nothing recorded) and the next's start guessed (they took it when nothing recorded), whose it
-/// was between the last time something tells it was the first's (`told`), or the next's account was made (`created`)
-/// if later, and the first time something tells it was the next's is not known: either may have held it, or no one.
-/// Those rows end and begin there, and a row of `UNKNOWN` holds it between, so what was made under it then is no
-/// one's (not the last holder's either, see `Holders::gave_up`). Where only one side was guessed, the other tells (see
-/// `untangle`).
+/// Where two parties' rows of a handle meet, one after the other, and the next's start was guessed (they took it
+/// when nothing recorded): whose it was from when the first gave it up (when it is known; else, their end guessed,
+/// just after the last time something tells it was theirs, see `told`) until the first time something tells it was
+/// the next's is not known: either may have held it, or no one. Those rows end and begin there, and a row of
+/// `UNKNOWN` holds it between, so what was made under it then is no one's (not the last holder's either, see
+/// `Holders::gave_up`); but before the next's account was made (`created`), no one could have taken it from the
+/// first, and it is left free (what was made under it then is the first's). Where only the first's end was guessed,
+/// the next's start tells it (see `untangle`).
 fn between(spans: &mut Vec<Span>, signs: &[Sign], created: &HashMap<Id, Timestamp>, now: Timestamp) {
     spans.sort_by(|a, b| (a.handle.as_str(), a.since, a.user).cmp(&(b.handle.as_str(), b.since, b.user)));
     let mut unknown = Vec::new();
     for i in 0..spans.len() {
-        if !spans[i].guessed || spans[i].until.is_none() || spans[i].user == UNKNOWN {
-            continue;
-        }
+        let Some(until) = spans[i].until.filter(|_| spans[i].user != UNKNOWN) else { continue };
         // The next row of the handle that could not be held with it: another party's, theirs being the last before.
         let next = (i + 1..spans.len())
             .take_while(|j| spans[*j].handle == spans[i].handle)
             .find(|j| spans[*j].user == spans[i].user || !may_share(spans[i].workspace, spans[*j].workspace));
         let Some(j) = next.filter(|j| spans[*j].user != spans[i].user && spans[*j].start_guessed) else { continue };
         let (first, then) = (&spans[i], &spans[j]);
-        let last_told = told(first, signs, now).max();
-        let first_told = told(then, signs, now).min();
-        // (No one but the first held it before the next's account was made, as far as anything tells.)
+        let end = match first.guessed {
+            true => told(first, signs, now).max().map_or(first.since, |at| at + 1).clamp(first.since, until),
+            false => until,
+        };
         let made = created.get(&then.user).copied().unwrap_or(Timestamp::MIN);
-        let end = last_told.map_or(first.since, |at| at + 1).max(made).clamp(first.since, first.until.unwrap_or(first.since));
-        let start = first_told.unwrap_or_else(|| then.until.unwrap_or(now)).max(then.since);
-        if end < start {
+        let start = told(then, signs, now).min().unwrap_or_else(|| then.until.unwrap_or(now)).max(then.since);
+        if end.max(made) < start {
             let workspace = first.workspace.filter(|_| first.workspace == then.workspace);
-            unknown.push(Span { workspace, ..Span::of(UNKNOWN, &first.handle, end, Some(start), false) });
+            unknown.push(Span { workspace, ..Span::of(UNKNOWN, &first.handle, end.max(made), Some(start), false) });
         }
         spans[i].until = Some(end);
         spans[j].since = start;
@@ -1156,16 +1159,16 @@ mod tests {
         assert_eq!(rows(&alone), [(1, "cyd", 1000, None, false), (2, "zed", 5000, None, false), (3, "eve", 6000, None, false)]);
         assert_eq!(holders(&alone).named("zed", 4000), None);
         assert_eq!(holders(&alone).named("zed", 6000), Some(2));
-        // Their keys tell more: Cy was made @zed, and held it at least until her key was made, and no one else could
-        // have before Bo's account was made; Bo was made @bo, and holds @zed now. Whose @zed was between is not known:
-        // no one's. (Cy took @cyd once she gave up @zed, at the latest.)
+        // Their keys tell more: Cy was made @zed, and held it at least until her key was made (then @cyd, nothing
+        // telling when she took it nor that anyone else held it), and no one else could have before Bo's account was
+        // made; Bo was made @bo, and holds @zed now. Whose @zed was between is not known: no one's.
         let told = rebuilt(&users, &[], &[], &HashMap::new(), &signs, NOW);
         assert_eq!(
             rows(&told),
             [
                 (UNKNOWN, "zed", 5000, Some(NOW), false),
-                (1, "cyd", 5000, None, false),
-                (1, "zed", 1000, Some(5000), true),
+                (1, "cyd", 1011, None, false),
+                (1, "zed", 1000, Some(1011), true),
                 (2, "bo", 5000, Some(NOW), true),
                 (2, "zed", NOW, None, false),
                 (3, "eve", 6000, None, false)
@@ -1182,8 +1185,8 @@ mod tests {
             ("zed", NOW + 1, Some(2)),
             ("bo", 4000, Some(2)),
             ("bo", 6000, Some(2)),
-            ("cyd", 2000, None),
-            ("cyd", 5000, Some(1)),
+            ("cyd", 1005, None),
+            ("cyd", 2000, Some(1)),
             ("eve", 5000, None),
             ("eve", 7000, Some(3)),
         ] {
@@ -1196,6 +1199,65 @@ mod tests {
             for user in [UNKNOWN, 1, 2, 3] {
                 assert_eq!(spans_of(&again, user), spans_of(&told, user), "{user} at {now}");
             }
+        }
+    }
+
+    #[test]
+    fn a_handle_taken_when_nothing_recorded_is_held_from_just_after_the_last_key_of_the_one_before() {
+        // Before this table: Ada (1), made at 1000 as @ada, was renamed @ann at 5000, as recorded; Bo (2), made at 2000
+        // as @bo (his key says so), took @ada when nothing recorded. Di (3), made at 7000 as @di (her key says so), took
+        // @dee when nothing recorded, a handle no one else held.
+        const NOW: Timestamp = 100_000_000;
+        let users = [
+            Account { id: 1, handle: "ann".into(), created: 1000, home: None },
+            Account { id: 2, handle: "ada".into(), created: 2000, home: None },
+            Account { id: 3, handle: "dee".into(), created: 7000, home: None },
+        ];
+        let signs = [
+            Sign { user: 2, handle: "bo".into(), at: 2010, first: true },
+            Sign { user: 3, handle: "di".into(), at: 7005, first: true },
+        ];
+        let renames = [(1, "ada".to_owned(), 5000)];
+        let told = rebuilt(&users, &[], &renames, &HashMap::new(), &signs, NOW);
+        let mut rows: Vec<_> = told.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until, s.from_creation)).collect();
+        rows.sort();
+        // Di holds @dee from just after her last key as @di: nothing tells anyone else held it. Bo took @ada once Ada
+        // gave it up, but when is not known: no one's until now, the first time something tells it was his.
+        assert_eq!(
+            rows,
+            [
+                (UNKNOWN, "ada", 5000, Some(NOW), false),
+                (1, "ada", 1000, Some(5000), false),
+                (1, "ann", 5000, None, false),
+                (2, "ada", NOW, None, false),
+                (2, "bo", 2000, Some(NOW), true),
+                (3, "dee", 7006, None, false),
+                (3, "di", 7000, Some(7006), true),
+            ]
+        );
+        let history: Vec<Held> = told
+            .iter()
+            .map(|s| Held {
+                user: s.user,
+                handle: s.handle.clone(),
+                since: s.since,
+                until: s.until,
+                at_creation: s.from_creation,
+                workspace: s.workspace,
+            })
+            .collect();
+        let named = Holders::of(&history, &[(1, "ann"), (2, "ada"), (3, "dee")]);
+        for (handle, at, whose) in [
+            ("ada", 3000, Some(1)),
+            // (Not Ada's once she gave it up, a session of hers begun before, say: it may have been Bo's.)
+            ("ada", 6000, None),
+            ("ada", NOW, Some(2)),
+            ("bo", 50_000, Some(2)),
+            ("di", 7003, Some(3)),
+            ("dee", 7006, Some(3)),
+            ("dee", 50_000, Some(3)),
+        ] {
+            assert_eq!(named.named(handle, at), whose, "{handle} at {at}");
         }
     }
 
