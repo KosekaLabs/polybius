@@ -221,8 +221,8 @@ pub enum Why {
     Retired,
     /// It was stopped, and killed.
     Stopped,
-    /// A message being written to it was cut off midway, its process not reading (see `Refused::Cut`): killed, as what
-    /// it read last can no longer be told.
+    /// A message being written to it was cut off midway, its process not reading (see `Refused::Cut`): killed, as its
+    /// input holds a line never finished, which would garble what it reads next.
     Cut,
     /// The server let it go for a restart, its keeper holding it on (see `keeper`): it did not close, and the server
     /// back from the restart takes it again.
@@ -242,9 +242,9 @@ pub enum Refused {
     /// process no longer reads anything (its input closed), so nothing will answer it.
     Failed(String),
     /// The message was being written when its process, still running, stopped reading, and its write was cut off in
-    /// time: some of it may be in its input already, and what it reads next would be garbled or answered out of step.
-    /// The session is ended (killed, see `Why::Cut`) and the message counts as given: its close answers it, and its work
-    /// goes on in a new process (see `work::session`).
+    /// time: some of it may be in its input, a line never finished, which the harness never reads as a message, and
+    /// what it read next would be garbled. The session is ended (killed, see `Why::Cut`) and the message was not given:
+    /// it goes to the next process, as one refused otherwise does (see `work::session`).
     Cut(String),
     /// A ping to keep it warm is no longer due: a turn runs or a message waits.
     Busy,
@@ -915,16 +915,16 @@ async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
         state.warm = if kind == Kind::Warm { Warm::Sent } else { Warm::No };
     }
     let written = tokio::time::timeout(limits.write, pipe.send(&line)).await;
-    let problem = match written {
+    let refused = match written {
         Ok(Ok(())) => return Ok(()),
         // (Its input is closed: nothing reads it, whatever went in.)
-        Ok(Err(e)) => e.to_string(),
-        // Its process lives but reads no more, and part of the message may be in its input: the session is ended, the
-        // message counted as given (still counted here).
+        Ok(Err(e)) => Refused::Failed(e.to_string()),
+        // Its process lives but reads no more, and part of the message may be in its input, a line never finished: the
+        // message was not given, and the session is ended, what it would read next garbled.
         Err(_) => {
             session.cut.store(true, Ordering::SeqCst);
             session.stop.notify_one();
-            return Err(Refused::Cut("it took too long".to_owned()));
+            Refused::Cut("it took too long".to_owned())
         }
     };
     let mut state = session.state();
@@ -932,7 +932,7 @@ async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
     if kind == Kind::Warm {
         state.warm = Warm::No;
     }
-    Err(Refused::Failed(problem))
+    Err(refused)
 }
 
 /// Stops the agent's session now (its process is killed). Returns whether one was live.
@@ -2051,7 +2051,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_write_cut_off_midway_ends_the_session_and_counts_as_given() {
+    async fn a_write_cut_off_midway_ends_the_session_and_is_not_given() {
         let place = 9005008;
         let (sender, mut events) = mpsc::unbounded_channel();
         // It lives but never reads its input, so a long message fills the pipe and its write is cut off in time, maybe
