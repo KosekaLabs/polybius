@@ -789,9 +789,10 @@ struct Copy {
     /// That person's account: whose name, besides the agent's, the commits brought in from it may carry (see
     /// `authorship`).
     asked_for: Option<User>,
-    /// Everyone the work in it is for, by id: whoever asked this piece of work (a scheduled look's person too), or each
-    /// person whose message a resident session took. A commit's `Asked-by:` line must name one of them (or the agent),
-    /// and one naming no one is for the only one, if there is only one (see `authorship`).
+    /// Everyone the work in it is for, by id: whoever asked this piece of work (a scheduled look's person too), or, in
+    /// a resident session, each person whose request was open during the turns that made what comes in (since all its
+    /// copies held last came in: see `session::Handle::askers`). A commit's `Asked-by:` line must name one of them (or
+    /// the agent), and one naming no one is for the only one, if there is only one (see `authorship`).
     askers: Vec<Id>,
     /// Whether the agent's commits for them come in as theirs (see `signed`): work a person asked for by a message,
     /// not a scheduled look nor what Polybius told the agent, whose commits are the agent's own.
@@ -1210,9 +1211,9 @@ async fn note_asked_for(state: &AppState, copy: &Copy) {
 }
 
 /// Sets a copy of the agent's session up for everyone who asks it, whoever started its process (`asker`, in `place`):
-/// the agent commits as itself, and each commit comes in for whom its `Asked-by:` line names among those who asked the
-/// session lately (`askers`, which the session refreshes at each bringing in), as theirs when they are a person who
-/// asked for that work, by their settings and rights then (see `authorship`, `signed`).
+/// the agent commits as itself, and each commit comes in for whom its `Asked-by:` line names among those whose requests
+/// were open in the turns that made it (`askers`, which the session refreshes at each bringing in), as theirs when they
+/// are a person who asked for that work, by their settings and rights then (see `authorship`, `signed`).
 fn for_everyone(copy: &mut Copy, asker: &User, place: crate::jobs::Place) {
     copy.author = None;
     copy.asked_for = None;

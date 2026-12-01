@@ -1,7 +1,7 @@
 //! What the server keeps of each agent's session while a keeper holds it (see `crate::keeper`), so that the server back
-//! from a restart (an update's, or a crash's) takes it again where it was (see `super::adopt`): the keeper's socket, who
-//! asked it lately and the request it works on now (whose, where), the messages it was given and not answered yet (each
-//! with its place), its state as its events said, how long it has lived, its copies and where each started, what its
+//! from a restart (an update's, or a crash's) takes it again where it was (see `super::adopt`): the keeper's socket,
+//! whose requests were open since its copies last came in and the request it works on now (whose, where), the messages
+//! it was given and not answered yet (each with its place), its state as its events said, how long it has lived, its copies and where each started, what its
 //! tools and approvals were made with, where its work is under way, and the subagents it runs. Written as it changes
 //! (so a crash finds it nearly as it was) and as the server lets it go for a restart; gone when the session closes.
 //!
@@ -48,7 +48,8 @@ pub(in crate::work) struct Record {
     pub version: Option<String>,
     /// Its keeper's socket.
     pub socket: PathBuf,
-    /// Who asked it lately (with when each last did), and whose request it works on now, where.
+    /// Whose requests were open in it since all its copies held last came in (see `Shared::asked`; each with when it was
+    /// kept), and whose request it works on now, where.
     pub people: Vec<(Id, i64)>,
     pub now: Id,
     pub place: Place,
