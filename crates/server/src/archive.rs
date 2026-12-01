@@ -140,7 +140,8 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
     crate::pending::forget_channel(&state.db, id).await;
     let (state, who, members) = (state.clone(), me.display_name.clone(), channel.members.clone());
     tokio::spawn(async move {
-        crate::work::leave_channel(&state, id, false, &who, WORK_ENDS_WITHIN).await;
+        // (Its members, as they were: its rows hold none any more.)
+        crate::work::leave_channel(&state, id, &members, false, &who, WORK_ENDS_WITHIN).await;
         // (Its rows say it is archived already: a container made anew from now on shows it no more.)
         for member in members {
             crate::work::membership_changed(&state, member).await;
@@ -206,31 +207,30 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 /// requests, the agent's records there, the drafts and read marks, who was and is in it, its repository with what
 /// lies beside it, its picture, its data folder, and the agent's copies of it. The agent's work there is stopped
 /// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
+///
+/// Should its rows fail to go (all of them go together, or none), the channel stays as it was, files included, and so
+/// do what was asked of its agents there and their copies of it (on disk, as they were; their sessions let go of
+/// them, nothing of them brought in). What was stopped stays stopped: their pieces of work and jobs there, and what
+/// their containers showed of it, until those are made anew showing it again, once they are idle.
 pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     heads_only(me, Act::DeleteChannel)?;
-    // Nothing the agent does there lands in what goes.
-    crate::work::leave_channel(state, id, true, &me.display_name, WORK_ENDS_WITHIN).await;
-    let channel = {
+    // Nothing the agent does there lands in what goes. (Who is in it now: an archived channel's were taken out of it
+    // as it was archived.)
+    let members = crate::chat::channel_by_id(&state.db, id).await.ok().flatten().map(|c| c.members).unwrap_or_default();
+    crate::work::leave_channel(state, id, &members, true, &me.display_name, WORK_ENDS_WITHIN).await;
+    let deleted: ApiResult<Channel> = async {
         let _gate = state.writes.lock().await;
         // (Read again: deleted meanwhile, it is gone already.)
         let channel = channel_of(&state.db, id).await?;
         // Nothing writes in its repository meanwhile (what is being written there is dropped with it).
         let lock = state.git.push_lock(id);
         let _held = lock.lock().await;
-        let messages: Vec<Id> = {
-            let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT id FROM messages WHERE channel_id = ?1", [id]).await?;
-            let mut messages = Vec::new();
-            while let Some(row) = rows.next().await? {
-                messages.push(row.get(0)?);
-            }
-            messages
-        };
-        crate::files::delete_for(&state.db, &state.layout.files(), &messages).await?;
-        crate::comments::forget(&state.db, &messages).await?;
         let conn = state.db.conn().await;
         conn.execute("BEGIN", ()).await?;
+        let mut attachments = Vec::new();
         let done = async {
+            // (Its files' rows go with the rest; the files themselves once that is in.)
+            attachments = crate::files::take_off_channel(&conn, id).await?;
             let in_channel = "SELECT id FROM messages WHERE channel_id = ?1";
             let pulls = "SELECT id FROM pull_requests WHERE channel_id = ?1";
             for statement in [
@@ -241,12 +241,14 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
                 format!("DELETE FROM agent_requests WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM message_edits WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM line_comments WHERE pull_id IN ({pulls})"),
+                format!("DELETE FROM line_comments WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM reviews WHERE pull_id IN ({pulls})"),
                 "DELETE FROM pull_requests WHERE channel_id = ?1".into(),
                 "DELETE FROM messages WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_sessions WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_posts WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_pending WHERE channel_id = ?1".into(),
+                "DELETE FROM agent_answered WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_branches WHERE channel_id = ?1".into(),
                 // (Work asked here that went onto another channel's branch stays listed there, asked nowhere now.)
                 "UPDATE agent_branches SET place_channel = 0, place_thread = 0 WHERE place_channel = ?1".into(),
@@ -264,6 +266,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         .await;
         finish(&conn, done).await?;
         drop(conn);
+        crate::files::remove_stored(&state.layout.files(), &attachments).await;
         forget_in_access(&state.db, id).await;
         crate::agent_access::forget_channel(state, id).await;
         // (Its messages are no one's words any more, for the suggestions.)
@@ -276,7 +279,20 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
             tracing::error!("The repository of the deleted channel {id} could not be removed: {e}");
         }
         let _ = tokio::fs::remove_file(crate::chat::picture_path(state, id)).await;
-        channel
+        Ok(channel)
+    }
+    .await;
+    let channel = match deleted {
+        Ok(channel) => channel,
+        Err(e) => {
+            // (Still there: what its agents' containers showed of it was taken away, and their copies let go of. Their
+            // containers are made anew showing it again once they are idle.)
+            tracing::error!("The channel {id} could not be deleted, so its agents have it again: {e}");
+            for member in &members {
+                crate::work::membership_changed(state, *member).await;
+            }
+            return Err(e);
+        }
     };
     crate::order::take_out(&state.db, id).await;
     crate::work::forget_copies(state, &channel).await;
@@ -302,27 +318,35 @@ fn access_key(agent: Id) -> String {
 }
 
 /// Which archived channels the agent `agent` may read, as the admin set it (none until then).
+/// (None where it cannot be read: see `stored_access` for what tells that apart.)
 pub async fn agent_access(db: &Db, agent: Id) -> ArchivedAccess {
-    let stored = crate::db::setting(db, &access_key(agent)).await.ok().flatten().unwrap_or_default();
-    match stored.as_str() {
+    stored_access(db, agent).await.unwrap_or_default()
+}
+
+/// Which archived channels the agent `agent` may read, as the admin set it (none until then), or why that could not be
+/// read.
+async fn stored_access(db: &Db, agent: Id) -> ApiResult<ArchivedAccess> {
+    let stored = crate::db::setting(db, &access_key(agent)).await?.unwrap_or_default();
+    Ok(match stored.as_str() {
         "all" => ArchivedAccess { reads: ArchivedReading::All, channels: Vec::new() },
         only if only.starts_with("only:") => ArchivedAccess {
             reads: ArchivedReading::Only,
             channels: only["only:".len()..].split(',').filter_map(|id| id.trim().parse().ok()).collect(),
         },
         _ => ArchivedAccess::default(),
-    }
+    })
 }
 
 /// The archived channels the agent `agent` reads: those the admin lets it read. (Whether it may pass on what they hold
-/// to whoever asks is its to check.)
-pub async fn readable_archived(state: &AppState, agent: Id) -> Vec<Channel> {
-    let access = agent_access(&state.db, agent).await;
+/// to whoever asks is its to check.) An error where what it may read, or the archived channels, could not be read: never
+/// told as its reading none, which would take them from what it reaches.
+pub async fn readable_archived(state: &AppState, agent: Id) -> ApiResult<Vec<Channel>> {
+    let access = stored_access(&state.db, agent).await?;
     if access.reads == ArchivedReading::None {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let archived = crate::chat::archived_channels(&state.db).await.unwrap_or_default();
-    archived.into_iter().filter(|c| access.reads == ArchivedReading::All || access.channels.contains(&c.id)).collect()
+    let archived = crate::chat::archived_channels(&state.db).await?;
+    Ok(archived.into_iter().filter(|c| access.reads == ArchivedReading::All || access.channels.contains(&c.id)).collect())
 }
 
 /// Forgets a channel deleted from what each agent may read of the archived ones (its number may come again).
@@ -727,6 +751,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// Archived or deleted, a channel is taken away from the containers of the agents who were in it, by its folder:
+    /// those of its agents alone, as they were before its rows lost them, and nothing of another channel.
+    #[tokio::test]
+    async fn a_channel_archived_or_deleted_is_taken_away_from_its_agents_containers() {
+        let (state, data, users) = crate::deploy::tests::people("archive-withdraw").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let design = make_channel(&state, ada, "Design", "", None, vec![bo.id, claude.id]).await.unwrap();
+        let garden = make_channel(&state, ada, "Garden", "", None, vec![claude.id]).await.unwrap();
+        let other = make_channel(&state, ada, "Other", "", None, vec![claude.id]).await.unwrap();
+        let of = |channel: &Channel| crate::withdraw::of_channel(&state.layout, channel);
+        let (design_folders, garden_folders) = (of(&design), of(&garden));
+        assert!(design_folders[0].ends_with(crate::layout::channel_folder(design.id)));
+        // Archived: in the background, once its rows say so.
+        archive(&state, ada, design.id).await.unwrap();
+        let mut taken = Vec::new();
+        for _ in 0..100 {
+            taken = crate::work::withdrawn::of(&state);
+            if !taken.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(taken, [(claude.id, design.id, design_folders)]);
+        // Deleted: before it goes.
+        delete(&state, ada, garden.id).await.unwrap();
+        assert_eq!(crate::work::withdrawn::of(&state)[1..], [(claude.id, garden.id, garden_folders)]);
+        // Deleted once archived: no one is in it any more, and nothing is taken again.
+        delete(&state, ada, design.id).await.unwrap();
+        assert_eq!(crate::work::withdrawn::of(&state).len(), 2);
+        assert!(crate::work::withdrawn::of(&state).iter().all(|(_, channel, _)| *channel != other.id));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[tokio::test]
     async fn an_archived_channel_can_be_deleted() {
         let (state, data, users) = crate::deploy::tests::people("archive-then-delete").await;
@@ -808,7 +866,7 @@ mod tests {
         archive(&state, ada, engine.id).await.unwrap();
         let read = |_asker: &User| {
             let state = state.clone();
-            async move { readable_archived(&state, claude.id).await.iter().map(|c| c.id).collect::<Vec<_>>() }
+            async move { readable_archived(&state, claude.id).await.unwrap().iter().map(|c| c.id).collect::<Vec<_>>() }
         };
         let set = |me: &User, reads, channels: Vec<Id>| {
             let (state, me) = (state.clone(), me.clone());

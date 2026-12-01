@@ -704,7 +704,7 @@ fn memory_in(text: &str) -> Memory {
 }
 
 /// A path as `/proc/mounts` writes it, its spaces and other characters as octal escapes (`\040`).
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -35,7 +35,7 @@ pub(super) async fn place_for(state: &AppState, caller: &Caller, channel: &Chann
             Ok(name().await)
         }
         ChannelKind::Channel if channel.archived_at.is_some() => {
-            let archived = crate::archive::readable_archived(state, agent.id).await;
+            let archived = crate::archive::readable_archived(state, agent.id).await.map_err(failed)?;
             if archived.iter().any(|c| c.id == channel.id) {
                 Ok(format!("#{} (archived)", channel.name))
             } else {
