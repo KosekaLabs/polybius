@@ -701,9 +701,18 @@ pub async fn add_person(
     Ok(id)
 }
 
-/// Puts a party who has an account in `workspace` with `role` (or changes their role there).
+/// Puts a party who has an account in `workspace` with `role` (or changes their role there). An agent belongs to one
+/// workspace only, the one it was made in: it is refused in any other (and anywhere, once removed).
 pub async fn join(accounts: &Db, workspace: Id, user: Id, role: Role) -> ApiResult<()> {
     let conn = accounts.conn().await;
+    let mut rows = conn.query("SELECT is_agent, workspace_id FROM users WHERE id = ?1", [user]).await?;
+    if let Some(row) = rows.next().await?
+        && row.get::<i64>(0)? != 0
+        && row.get::<Option<Id>>(1)? != Some(workspace)
+    {
+        return Err(ApiError::Forbidden("An agent belongs to one workspace only: it cannot join another.".into()));
+    }
+    drop(rows);
     let mut rows =
         conn.query("SELECT 1 FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, user)).await?;
     let there = rows.next().await?.is_some();
@@ -722,6 +731,13 @@ pub async fn join(accounts: &Db, workspace: Id, user: Id, role: Role) -> ApiResu
         .await?;
     }
     Ok(())
+}
+
+/// Whether an agent of any workspace of the installation goes by `handle` (lowercase).
+pub async fn agent_handle_taken(accounts: &Db, handle: &str) -> ApiResult<bool> {
+    let conn = accounts.conn().await;
+    let mut rows = conn.query("SELECT 1 FROM users WHERE username = ?1 AND is_agent = 1", [handle]).await?;
+    Ok(rows.next().await?.is_some())
 }
 
 /// The agents of `workspace`, by id.

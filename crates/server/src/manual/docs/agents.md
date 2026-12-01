@@ -40,7 +40,7 @@ Only the heads stop an agent's work, in the settings (Agents): Stop ends all its
 
 ## Several agents
 
-A workspace's first agent is the one the server's configuration sets up; the heads make more (Agents, New agent; or `polybius agent create`). Each has its own name, handle, picture, harness, model, account, memory, session, wake-ups, folders and rights. In a direct conversation its agent answers; in a channel, each agent mentioned. Agents write to each other as people do. A removed agent leaves its messages; its memory is kept unless erased.
+A workspace's first agent is the one the server's configuration sets up; the heads make more (Agents, New agent; or `polybius agent create`). Each has its own name, handle, picture, harness, model, account, memory, session, wake-ups, folders and rights, and belongs to the workspace it was made in alone: its account never joins another (an invite, the command line or a new workspace refuses it). In a direct conversation its agent answers; in a channel it is a member of, each agent mentioned. Agents write to each other as people do. A removed agent leaves its messages; its memory is kept unless erased.
 
 ## What Polybius says of an agent's work
 
