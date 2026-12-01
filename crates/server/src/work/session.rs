@@ -2244,8 +2244,8 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
 /// not do: see `Calls::narrow_jail`), the repositories of the archived channels the admin lets it read staying (see
 /// `archive::readable_archived`). Answers it, and what its containers are to lose (see `take_away_kept`): the folder of
 /// each channel it no longer reaches at all, and what else was taken out of the jail; and whether its channels were
-/// known: when they could not be read, it keeps none of them, and its containers are to lose nothing at once (see
-/// `adopt`).
+/// known: when they, or the archived ones it reads, could not be read, it keeps none of those, and its containers are to
+/// lose nothing at once (see `adopt`).
 async fn kept_jail_now(
     state: &AppState,
     agent: Id,
@@ -2266,7 +2266,14 @@ async fn kept_jail_now(
             (Vec::new(), false)
         }
     };
-    for archived in crate::archive::readable_archived(state, agent).await {
+    let (readable, known) = match crate::archive::readable_archived(state, agent).await {
+        Ok(readable) => (readable, known),
+        Err(e) => {
+            tracing::warn!("The archived channels agent {agent} reads could not be read: what ran its jobs keeps none ({e})");
+            (Vec::new(), false)
+        }
+    };
+    for archived in readable {
         let repository = state.git.path_of(archived.id);
         if let Ok(real) = std::fs::canonicalize(&repository)
             && real != repository
@@ -4020,9 +4027,22 @@ pub(crate) mod tests {
         let apart: Id = 900_000 + agent.id;
         take_away_kept(apart, &taken).await;
         assert!(!resident::is_live(apart), "none started");
-        // Its channels not to be read (a passing error): its jobs keep none of them, and nothing is said known, so that
-        // nothing is pulled out of its containers at once.
-        state.db.conn().await.execute("ALTER TABLE members RENAME TO members_away", ()).await.unwrap();
+        // What it may read of the archived channels not to be read (a passing error): its jobs keep none of them (never
+        // told as its reading none), and nothing is said known, so that nothing is pulled out of its containers at once.
+        let away = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            state.db.conn().await.execute(&sql, ()).await.unwrap();
+        };
+        away("settings", "settings_away").await;
+        assert!(crate::archive::readable_archived(&state, agent.id).await.is_err(), "an error, not none");
+        let (now, taken, known) = kept(&jail).await;
+        assert!(!known, "what it reads of the archived channels could not be read");
+        assert_eq!(now.hosts().collect::<Vec<_>>(), [&PathBuf::from("/srv/home")]);
+        assert_eq!(taken, [general_folder.clone(), team_folder.clone()]);
+        away("settings_away", "settings").await;
+        assert!(kept(&jail).await.2, "known again");
+        // Its channels not to be read (a passing error): the same.
+        away("members", "members_away").await;
         let (now, taken, known) = kept(&jail).await;
         assert!(!known, "its channels could not be read");
         assert_eq!(now.hosts().collect::<Vec<_>>(), [&PathBuf::from("/srv/home")]);

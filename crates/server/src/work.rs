@@ -1807,8 +1807,12 @@ async fn set_up_with(
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
     let masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
-    let archived: Vec<(Channel, PathBuf)> = crate::archive::readable_archived(state, me.id)
-        .await
+    // (Not to be read, none is bound: a container never shows what it may not have been let read.)
+    let readable = crate::archive::readable_archived(state, me.id).await.unwrap_or_else(|e| {
+        tracing::warn!("The archived channels {} reads could not be read: its container shows none ({e})", me.username);
+        Vec::new()
+    });
+    let archived: Vec<(Channel, PathBuf)> = readable
         .into_iter()
         .map(|c| {
             let repo = state.git.path_of(c.id);

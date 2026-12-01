@@ -318,27 +318,35 @@ fn access_key(agent: Id) -> String {
 }
 
 /// Which archived channels the agent `agent` may read, as the admin set it (none until then).
+/// (None where it cannot be read: see `stored_access` for what tells that apart.)
 pub async fn agent_access(db: &Db, agent: Id) -> ArchivedAccess {
-    let stored = crate::db::setting(db, &access_key(agent)).await.ok().flatten().unwrap_or_default();
-    match stored.as_str() {
+    stored_access(db, agent).await.unwrap_or_default()
+}
+
+/// Which archived channels the agent `agent` may read, as the admin set it (none until then), or why that could not be
+/// read.
+async fn stored_access(db: &Db, agent: Id) -> ApiResult<ArchivedAccess> {
+    let stored = crate::db::setting(db, &access_key(agent)).await?.unwrap_or_default();
+    Ok(match stored.as_str() {
         "all" => ArchivedAccess { reads: ArchivedReading::All, channels: Vec::new() },
         only if only.starts_with("only:") => ArchivedAccess {
             reads: ArchivedReading::Only,
             channels: only["only:".len()..].split(',').filter_map(|id| id.trim().parse().ok()).collect(),
         },
         _ => ArchivedAccess::default(),
-    }
+    })
 }
 
 /// The archived channels the agent `agent` reads: those the admin lets it read. (Whether it may pass on what they hold
-/// to whoever asks is its to check.)
-pub async fn readable_archived(state: &AppState, agent: Id) -> Vec<Channel> {
-    let access = agent_access(&state.db, agent).await;
+/// to whoever asks is its to check.) An error where what it may read, or the archived channels, could not be read: never
+/// told as its reading none, which would take them from what it reaches.
+pub async fn readable_archived(state: &AppState, agent: Id) -> ApiResult<Vec<Channel>> {
+    let access = stored_access(&state.db, agent).await?;
     if access.reads == ArchivedReading::None {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let archived = crate::chat::archived_channels(&state.db).await.unwrap_or_default();
-    archived.into_iter().filter(|c| access.reads == ArchivedReading::All || access.channels.contains(&c.id)).collect()
+    let archived = crate::chat::archived_channels(&state.db).await?;
+    Ok(archived.into_iter().filter(|c| access.reads == ArchivedReading::All || access.channels.contains(&c.id)).collect())
 }
 
 /// Forgets a channel deleted from what each agent may read of the archived ones (its number may come again).
@@ -858,7 +866,7 @@ mod tests {
         archive(&state, ada, engine.id).await.unwrap();
         let read = |_asker: &User| {
             let state = state.clone();
-            async move { readable_archived(&state, claude.id).await.iter().map(|c| c.id).collect::<Vec<_>>() }
+            async move { readable_archived(&state, claude.id).await.unwrap().iter().map(|c| c.id).collect::<Vec<_>>() }
         };
         let set = |me: &User, reads, channels: Vec<Id>| {
             let (state, me) = (state.clone(), me.clone());

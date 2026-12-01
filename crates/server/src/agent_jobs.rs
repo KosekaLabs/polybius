@@ -1679,7 +1679,8 @@ mod tests {
         let (state, data, users) = workspace("agent-jobs-taken").await;
         let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 2000)";
         state.db.conn().await.execute(apart, ()).await.unwrap();
-        let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        // (From #team, for Bo: the test above tells whether a job runs from #general.)
+        let here = Caller { place: Some((3, None)), ..caller(&users, 1) };
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
         let ended = async |id: i64| {
