@@ -2943,6 +2943,133 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_commit_changing_an_agents_md_waits_for_the_channels_leads_or_a_head() {
+        use axum::{
+            Json,
+            extract::{Path, State},
+        };
+        let (state, data) = landing_workspace("instructions").await;
+        let start = [("a.rs", "fn a() {}\n"), ("AGENTS.md", "# Rules\n"), ("docs/AGENTS.md", "# Docs\n")];
+        let (channel, repo, tree, base) = channel_with(&state, "rules", &start).await;
+        // Bo leads the channel; Cy is a member of it, and neither is a head.
+        {
+            let conn = state.db.conn().await;
+            conn.execute("INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('cy', 'Cy', 'member', 0, 0)", ())
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO members (channel_id, user_id, joined_at, role) VALUES (?1, 2, 0, 'lead')", [channel.id])
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 4, 0)", [channel.id]).await.unwrap();
+        }
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
+        let place = (channel.id, None);
+        let dev = || async { state.git.branch(&repo, "dev").await.unwrap() };
+        let decide_as = |who: &User, id: Id, allow: bool| {
+            let me = crate::auth::CurrentUser(who.clone());
+            crate::approvals::decide(State(state.clone()), me, Path(id), Json(polybius_protocol::Decide { allow }))
+        };
+        let card_of = |id: Id| {
+            let db = state.db.clone();
+            async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
+        };
+        let told_of = |id: Id| {
+            let state = state.clone();
+            async move {
+                let request = format!("(request {id})");
+                crate::told::logged(&state, 3, None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
+            }
+        };
+        let own = agent_as(&state, None).await;
+
+        // A commit that changes no AGENTS.md comes in as before.
+        let tip = agent_commits(&tree, &repo, &own, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert!(newest_held_card(&state).await.is_none());
+        let now = tip;
+
+        // One that changes the root's AGENTS.md, for Bo who may change the channel, is held on a branch of its own, with a
+        // card in the channel for its leads and the heads; the work's other commits wait with it.
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &own,
+            &now,
+            &[(&[("b.md", "b\n")], "docs: b"), (&[("AGENTS.md", "# Rules\n\nTest first.\n")], "docs: test first")],
+        );
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(!done.onto_main && done.held, "{}", done.said.english());
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
+        let held = unmerged::held(&state, channel.id).await;
+        assert_eq!(held.len(), 1);
+        let branch = held[0].branch.clone();
+        assert!(branch.starts_with("claude/instructions-"), "{branch}");
+        assert_eq!(held[0].why, "instructions");
+        assert_eq!(
+            done.said.english(),
+            format!(
+                "**Not on dev:** Claude's 2 commits in #rules include 1 that change AGENTS.md, so they are on the branch \
+                 {branch} until the channel's leads or a head approve or deny them: it is not on dev."
+            )
+        );
+        let id = newest_held_card(&state).await.unwrap();
+        let card = card_of(id).await;
+        assert!(card.by_polybius && card.channel_id == channel.id);
+        assert!(
+            card.body.contains("Claude made 1 commit changing AGENTS.md in #rules (asked by Bo): approve to bring it in, or deny.")
+                && card.body.contains("Only the channel's leads and the workspace's heads can approve or deny it"),
+            "{}",
+            card.body
+        );
+        let request = card.permission.unwrap();
+        assert_eq!((request.deciders.as_str(), request.state.as_str()), ("leads", "pending"));
+        assert_eq!(request.authorship.unwrap().instructions, ["AGENTS.md"]);
+        // Neither a member who does not lead it nor the agent decides it; its lead approves it, and it comes in.
+        assert!(matches!(decide_as(&cy, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        assert!(matches!(decide_as(&claude, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        let decided = decide_as(&bo, id, true).await.unwrap().0;
+        assert_eq!((decided.state.as_str(), decided.decided_by.as_deref()), ("allowed", Some("Bo")));
+        assert_eq!(dev().await, became(&state, &channel, &tip).await);
+        assert_eq!(file_at(&repo, "dev:AGENTS.md"), "# Rules\n\nTest first.");
+        assert!(unmerged::held(&state, channel.id).await.is_empty());
+        let told = told_of(id).await.unwrap().words;
+        assert!(told.contains("for the AGENTS.md files they change were decided") && told.contains("Approved by Bo"), "{told}");
+        let now = tip;
+
+        // One that changes an AGENTS.md in a folder is held too; denied (by a head), it stays out, and the agent is told.
+        let tip = agent_commits(&tree, &repo, &own, &now, &[(&[("docs/AGENTS.md", "# Docs\n\nShort.\n")], "docs: short")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && done.said.english().contains("changes docs/AGENTS.md"), "{}", done.said.english());
+        let id = newest_held_card(&state).await.unwrap();
+        let branch = unmerged::held(&state, channel.id).await[0].branch.clone();
+        let decided = decide_as(&ada, id, false).await.unwrap().0;
+        assert_eq!(decided.state, "denied");
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
+        assert_eq!(file_at(&repo, "dev:docs/AGENTS.md"), "# Docs");
+        assert_eq!(state.git.branch(&repo, &branch).await.unwrap(), tip);
+        let held = unmerged::held(&state, channel.id).await;
+        assert_eq!((held.len(), held[0].why.as_str()), (1, "instructions-denied"));
+        let told = told_of(id).await.unwrap().words;
+        assert!(told.contains("Denied by Ada") && told.contains("Leave that branch"), "{told}");
+
+        // Attributed to Ada while it worked for Bo, and changing AGENTS.md: the heads' card, which the lead cannot decide.
+        let as_ada = agent_as(&state, Some(&Identity::of(&ada, &state.public_origin))).await;
+        let tip = agent_commits(&tree, &repo, &as_ada, &now, &[(&[("AGENTS.md", "# Rules, Ada's\n")], "docs: Ada's rules")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && done.said.english().contains("The work also changes AGENTS.md."), "{}", done.said.english());
+        let id = newest_held_card(&state).await.unwrap();
+        let request = card_of(id).await.permission.unwrap();
+        assert_eq!(request.deciders, "heads");
+        assert!(matches!(decide_as(&bo, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn the_agents_commits_come_in_only_as_whom_it_worked_for_or_itself() {
         use axum::{
             Json,

@@ -27,6 +27,13 @@
 //! waits for a head's card, and comes in as that party's once approved. A line that names no party of the workspace
 //! (or several) is held the same way, and the notice says so.
 //!
+//! **A commit that changes an `AGENTS.md`** (the channel's instructions, at the repository's root or in any folder) is
+//! held the same way, whoever it is for and however it is attributed (see `instructions_changed`): its card is decided
+//! by those who decide a proposal for the channel's instructions (its leads and the workspace's heads), and sits in the
+//! channel. Approved, it comes in as above; denied, it stays out, and the agent is told. Held for both reasons, the card
+//! is the heads' (they decide both). A proposal the agent makes with its `propose` tool (see `approvals`) is another
+//! way, which this does not change.
+//!
 //! The guard is for the agent's work only: people's pushes, imports, merges from the web and pull requests keep their
 //! own rules (people push their own commits).
 
@@ -48,6 +55,14 @@ use crate::{
 /// Why a branch holds the agent's commits for their authorship (see `unmerged`): waiting for a head, or denied.
 pub(crate) const HELD: &str = "authorship";
 pub(crate) const DENIED: &str = "authorship-denied";
+/// Why a branch holds the agent's commits that change an `AGENTS.md` (and nothing else held them): waiting for the
+/// channel's leads or a head, or denied.
+pub(crate) const INSTRUCTIONS_HELD: &str = "instructions";
+pub(crate) const INSTRUCTIONS_DENIED: &str = "instructions-denied";
+/// The file a channel's instructions are, at its repository's root or in any folder.
+const INSTRUCTIONS_FILE: &str = "AGENTS.md";
+/// Every `AGENTS.md` of a repository, as git's pathspec names them (the root's included).
+const EVERY_INSTRUCTIONS: &str = ":(glob)**/AGENTS.md";
 /// A branch held only for commits another card held, which a head approved since: the agent merges it as any other.
 const RELEASED: &str = "approved";
 
@@ -300,6 +315,78 @@ async fn unknown(
     Ok(ids.iter().filter(|id| listed.contains(*id)).cloned().collect())
 }
 
+/// The `AGENTS.md` files (at the root or in any folder) that `commit` changes against `parent` (none: the empty tree).
+async fn instructions_between(state: &AppState, repo: &FsPath, parent: Option<&str>, commit: &str) -> Result<Vec<String>, String> {
+    let args: Vec<&str> = match parent {
+        Some(parent) => vec!["diff", "--no-renames", "--name-only", "-z", parent, commit, "--", EVERY_INSTRUCTIONS],
+        None => vec!["diff-tree", "-r", "--root", "--no-commit-id", "--no-renames", "--name-only", "-z", commit, "--", EVERY_INSTRUCTIONS],
+    };
+    let ran = state.git.run(repo, &args, None, MAX_LOG).await.map_err(|e| e.to_string())?;
+    if !ran.ok || ran.truncated {
+        return Err(format!("git could not say which files a commit changes: {}", ran.stderr.trim()));
+    }
+    let text = ran.text();
+    Ok(text
+        .split('\0')
+        .filter(|path| FsPath::new(path).file_name().is_some_and(|name| name == INSTRUCTIONS_FILE))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Which of the commits `new` (those bringing the work in would add) change an `AGENTS.md`, at the repository's root or
+/// in any folder, with the files each changes: a commit against its parent; a merge against each of its parents the
+/// repository has already (what it would change in the channel), or, when every parent is new too, the files it changes
+/// against all of them (what the merge itself wrote).
+async fn instructions_changed(
+    state: &AppState,
+    repo: &FsPath,
+    new: &[String],
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    let mut changed = std::collections::HashMap::new();
+    if new.is_empty() {
+        return Ok(changed);
+    }
+    let ids: String = new.iter().map(|id| format!("{id}\n")).collect();
+    let ran = state
+        .git
+        .run(repo, &["rev-list", "--no-walk=unsorted", "--parents", "--stdin"], Some(ids.into_bytes()), MAX_LOG)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !ran.ok || ran.truncated {
+        return Err(format!("git could not read the new commits' parents: {}", ran.stderr.trim()));
+    }
+    let fresh: HashSet<&str> = new.iter().map(String::as_str).collect();
+    for line in ran.text().lines() {
+        let mut ids = line.split_whitespace();
+        let Some(commit) = ids.next() else { continue };
+        let parents: Vec<&str> = ids.collect();
+        let files = match parents.as_slice() {
+            [] => instructions_between(state, repo, None, commit).await?,
+            [parent] => instructions_between(state, repo, Some(*parent), commit).await?,
+            parents => {
+                let known: Vec<&str> = parents.iter().copied().filter(|p| !fresh.contains(p)).collect();
+                let mut each = Vec::new();
+                for parent in if known.is_empty() { parents } else { &known[..] } {
+                    each.push(instructions_between(state, repo, Some(*parent), commit).await?);
+                }
+                if known.is_empty() {
+                    let first = each.first().cloned().unwrap_or_default();
+                    first.into_iter().filter(|f| each.iter().all(|files| files.contains(f))).collect()
+                } else {
+                    let mut all: Vec<String> = each.concat();
+                    all.sort();
+                    all.dedup();
+                    all
+                }
+            }
+        };
+        if !files.is_empty() {
+            changed.insert(commit.to_owned(), files);
+        }
+    }
+    Ok(changed)
+}
+
 /// Someone as a card names them: `Name (address)`.
 fn written((name, address): &(String, String)) -> String {
     format!("{name} ({address})")
@@ -318,6 +405,8 @@ pub(super) struct Hold {
     unknown_asked: Vec<String>,
     /// For whom commits were made who may not change the channel (each `Name (@username)`, in order).
     not_allowed: Vec<String>,
+    /// The `AGENTS.md` files the held commits change (in order, each once).
+    instructions: Vec<String>,
 }
 
 /// Someone an `Author:` line credits, as a card names them: `Name (@username)`.
@@ -338,13 +427,16 @@ fn add_once(list: &mut Vec<String>, who: &str) {
 /// whose own work is its own decision), and may change the channel (`access::may_change_channel`; never for another
 /// agent: the agent names the person a request came from). Its author must be the agent or that party, and its committer the agent (or that party, when
 /// Polybius commits for them what it signs); a commit crediting someone else by its `Author:` line (see `credit`) must
-/// have been asked for by a head, or credit that party or the agent. What was found, if anything is held.
+/// have been asked for by a head, or credit that party or the agent. A commit that changes an `AGENTS.md` is held
+/// whatever else holds it (see `instructions_changed`). What was found, if anything is held.
 pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &User, tip: &str) -> Result<Option<Hold>, String> {
     let held: HashSet<String> = unmerged::held(state, copy.channel.id).await.into_iter().map(|u| u.branch).collect();
     let commits = new_commits(state, repo, copy.channel.id, tip, &held).await?;
     if commits.is_empty() {
         return Ok(None);
     }
+    let ids: Vec<String> = commits.iter().map(|c| c.id.clone()).collect();
+    let instructions = instructions_changed(state, repo, &ids).await?;
     let agent = Person::of(me, &state.public_origin);
     // The parties as they are now (their roles, not as when the work began), and the channel's members now.
     let parties = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
@@ -422,8 +514,20 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         let (committer_name, committer_address) = (&commit.committer.0, &commit.committer.1);
         let committer_fits =
             agent.is(committer_name, committer_address) || (commits_for && is_party(committer_name, committer_address));
+        // (Each `AGENTS.md` it changes holds it, whatever else.)
+        let changes = instructions.get(&commit.id);
+        for file in changes.into_iter().flatten() {
+            add_once(&mut hold.instructions, file);
+        }
         if author_fits && committer_fits && credit_fits && asked_here && allowed {
-            hold.others += 1;
+            match changes {
+                Some(_) => {
+                    let subject: String = commit.subject.chars().take(SUBJECT).collect();
+                    let author = written(&commit.author);
+                    hold.commits.push(HeldCommit { id: commit.id, subject, author, committer: None });
+                }
+                None => hold.others += 1,
+            }
             continue;
         }
         let credit = match &credited {
@@ -492,6 +596,9 @@ pub(crate) struct Held {
     /// For whom they were made who may not change the channel (`Name (@username)`).
     #[serde(default)]
     pub not_allowed: Vec<String>,
+    /// The `AGENTS.md` files they change (each held for it, whatever else).
+    #[serde(default)]
+    pub instructions: Vec<String>,
     /// Once approved, where they went.
     #[serde(default)]
     pub outcome: Option<String>,
@@ -511,7 +618,17 @@ impl Held {
             others: u32::try_from(self.others).unwrap_or(u32::MAX),
             outcome: self.outcome.clone(),
             not_allowed: self.not_allowed.clone(),
+            instructions: self.instructions.clone(),
         }
+    }
+
+    /// Whether they are held only for the `AGENTS.md` files they change: the channel's leads and the heads decide them,
+    /// in the channel, as a proposal for its instructions. (Held for their authorship too, the heads decide.)
+    pub(crate) fn for_instructions_only(&self) -> bool {
+        !self.instructions.is_empty()
+            && self.attributed_to.is_empty()
+            && self.not_allowed.is_empty()
+            && self.unknown_asked.is_empty()
     }
 
     /// Where they were going.
@@ -536,17 +653,26 @@ impl Held {
         self.asked.as_deref().map_or_else(|| "on its own".to_owned(), |asked| format!("asked by {asked}"))
     }
 
-    /// Why they are held, in words: `attributed to A`, `for B, who may not change it`, both, or `for no one known`.
+    /// Why they are held, in words: `attributed to A`, `for B, who may not change it`, or `for no one known`, then
+    /// `changing AGENTS.md` (each that applies, joined).
     fn why_in_words(&self) -> String {
-        let attributed =
-            (!self.attributed_to.is_empty()).then(|| format!("attributed to {}", names_in_words(&self.attributed_to)));
-        let not_allowed =
-            (!self.not_allowed.is_empty()).then(|| format!("for {}, who may not change it", names_in_words(&self.not_allowed)));
-        match (attributed, not_allowed) {
-            (Some(a), Some(b)) => format!("{a}, and {b}"),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => "for no one known".to_owned(),
+        let mut why = Vec::new();
+        if !self.attributed_to.is_empty() {
+            why.push(format!("attributed to {}", names_in_words(&self.attributed_to)));
+        }
+        if !self.not_allowed.is_empty() {
+            why.push(format!("for {}, who may not change it", names_in_words(&self.not_allowed)));
+        }
+        if why.is_empty() && !self.for_instructions_only() {
+            why.push("for no one known".to_owned());
+        }
+        if !self.instructions.is_empty() {
+            why.push(format!("changing {}", names_in_words(&self.instructions)));
+        }
+        match why.as_slice() {
+            [one] => one.clone(),
+            [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+            [] => "for no one known".to_owned(),
         }
     }
 
@@ -674,7 +800,17 @@ pub(super) async fn hold(
     let ids: Vec<String> = hold.commits.iter().map(|c| c.id.clone()).collect();
     let again = ids.iter().all(|id| waiting.contains(id) || denied.contains(id));
     let refused = again && ids.iter().any(|id| denied.contains(id));
-    let why = if refused { DENIED } else { HELD };
+    // (Held only for the `AGENTS.md` files they change: the channel's leads and the heads decide.)
+    let instructions_only = !hold.instructions.is_empty()
+        && hold.attributed_to.is_empty()
+        && hold.not_allowed.is_empty()
+        && hold.unknown_asked.is_empty();
+    let why = match (refused, instructions_only) {
+        (false, false) => HELD,
+        (true, false) => DENIED,
+        (false, true) => INSTRUCTIONS_HELD,
+        (true, true) => INSTRUCTIONS_DENIED,
+    };
     // The same tip held again (a lane brought in at every session's end, say) stays on the branch that holds it already,
     // rather than on a new one each time.
     let holding = if again { holding_branch(state, repo, &cards, tip).await } else { None };
@@ -720,6 +856,7 @@ pub(super) async fn hold(
         unknown: hold.unknown,
         unknown_asked: hold.unknown_asked,
         not_allowed: hold.not_allowed,
+        instructions: hold.instructions,
         outcome: None,
     };
     // Said where the work was asked and in the channel, in Polybius's words, of the agent in the third person.
@@ -730,8 +867,13 @@ pub(super) async fn hold(
     let attributed = !held.attributed_to.is_empty();
     let whom =
         if attributed || held.not_allowed.is_empty() { names_said(&held.attributed_to) } else { names_said(&held.not_allowed) };
+    let files = names_said(&held.instructions);
     let what = |at: Words| {
         let what = match (attributed, held.not_allowed.is_empty(), held.others) {
+            _ if instructions_only && held.others == 0 => {
+                counted(n, "{agent}'s {n} commit {at} changes {files}", "{agent}'s {n} commits {at} change {files}")
+            }
+            _ if instructions_only => words("{agent}'s {total} {at} include {count} that change {files}"),
             (true, _, 0) => counted(
                 n,
                 "{agent}'s {n} commit {at} is attributed to {whom}",
@@ -750,9 +892,23 @@ pub(super) async fn hold(
             (false, true, _) => words("{agent}'s {total} {at} include {count} for no one known"),
         };
         let what = what.with("total", counted(total, "{n} commit", "{n} commits")).with("count", n);
-        what.with("agent", a).with("at", at).with("whom", whom.clone())
+        what.with("agent", a).with("at", at).with("whom", whom.clone()).with("files", files.clone())
     };
-    let then = if refused {
+    let then = if instructions_only && refused {
+        counted(total, ", which was denied, so it is on the branch {branch}", ", which were denied, so they are on the branch {branch}")
+    } else if instructions_only && again {
+        counted(
+            total,
+            ", which wait for a decision already, so it is on the branch {branch} too",
+            ", which wait for a decision already, so they are on the branch {branch} too",
+        )
+    } else if instructions_only {
+        counted(
+            total,
+            ", so it is on the branch {branch} until the channel's leads or a head approve or deny it",
+            ", so they are on the branch {branch} until the channel's leads or a head approve or deny them",
+        )
+    } else if refused {
         counted(
             total,
             ", which a head denied, so it is on the branch {branch}",
@@ -795,6 +951,10 @@ pub(super) async fn hold(
                 .with("names", names_said(&held.unknown_asked));
             said = words("{said} {more}").with("said", said).with("more", more);
         }
+        if !instructions_only && !held.instructions.is_empty() {
+            let more = words("The work also changes {files}.").with("files", files.clone());
+            said = words("{said} {more}").with("said", said).with("more", more);
+        }
         said
     };
     let landed = Landed { said: not_on(here), onto_main: false, notice: Some(not_on(there)), held: true, tip: tip.to_owned() };
@@ -809,8 +969,10 @@ pub(super) async fn hold(
             .take(SHOWN)
             .map(|c| format!("`{}` {}", c.id.chars().take(7).collect::<String>(), unmention(&c.subject)))
             .collect();
+        let deciders =
+            if instructions_only { "The channel's leads or a head approve or deny them" } else { "A head approves or denies them" };
         let told = format!(
-            "{} The commits: {}. A head approves or denies them on a card (your `requests` tool shows how it stands; \
+            "{} The commits: {}. {deciders} on a card (your `requests` tool shows how it stands; \
              `unmerged` lists the branch): do not build on them meanwhile.",
             landed.said.english(),
             listed.join("; ")
@@ -821,7 +983,15 @@ pub(super) async fn hold(
     let summary = serde_json::to_string(&held).map_err(|e| e.to_string())?;
     let action = format!("Bring in {} {}", count(n), held.why_in_words());
     let place = card_place(state, copy, me).await;
-    match crate::approvals::hold_commits(state, &place, &action, &summary, &held.text(a)).await {
+    let posted = if instructions_only {
+        // (In the channel, as a proposal for its instructions is.)
+        let channel = crate::chat::channel_by_id(&state.db, copy.channel.id).await.ok().flatten();
+        let channel = channel.unwrap_or_else(|| copy.channel.clone());
+        crate::approvals::hold_instructions_commits(state, &place, &channel, &action, &summary, &held.text(a)).await
+    } else {
+        crate::approvals::hold_commits(state, &place, &action, &summary, &held.text(a)).await
+    };
+    match posted {
         Ok(id) => tracing::info!("The agent's commits on {branch} wait for a head (request {id})"),
         Err(e) => tracing::error!("The card of the agent's held commits on {branch} could not be posted: {e}"),
     }
@@ -956,7 +1126,7 @@ async fn release(state: &AppState, repo: &FsPath, channel: Id) {
         cards(state, channel).await.into_iter().filter(|(_, d, _)| d == "pending").map(|(_, _, h)| h.branch).collect();
     let held = unmerged::held(state, channel).await;
     let names: HashSet<String> = held.iter().map(|u| u.branch.clone()).collect();
-    for branch in held.iter().filter(|u| u.why == HELD && !carded.contains(&u.branch)) {
+    for branch in held.iter().filter(|u| (u.why == HELD || u.why == INSTRUCTIONS_HELD) && !carded.contains(&u.branch)) {
         match unknown(state, repo, channel, &branch.files, &names).await {
             Ok(left) if left.is_empty() => unmerged::set_why(state, channel, &branch.branch, RELEASED).await,
             Ok(_) => {}
@@ -968,7 +1138,8 @@ async fn release(state: &AppState, repo: &FsPath, channel: Id) {
 /// A head denied held commits: their branch stays, flagged, and so does any branch held only for some of them, with
 /// no card of its own.
 pub(crate) async fn deny(state: &AppState, held: &Held) {
-    unmerged::set_why(state, held.channel, &held.branch, DENIED).await;
+    let denied_why = if held.for_instructions_only() { INSTRUCTIONS_DENIED } else { DENIED };
+    unmerged::set_why(state, held.channel, &held.branch, denied_why).await;
     let denied: HashSet<&str> = held.commits.iter().map(|c| c.id.as_str()).collect();
     let carded: HashSet<String> = cards(state, held.channel)
         .await
@@ -977,9 +1148,11 @@ pub(crate) async fn deny(state: &AppState, held: &Held) {
         .map(|(_, _, other)| other.branch)
         .collect();
     for branch in unmerged::held(state, held.channel).await {
-        let along = branch.why == HELD && branch.branch != held.branch && !carded.contains(&branch.branch);
+        let waiting = branch.why == HELD || branch.why == INSTRUCTIONS_HELD;
+        let along = waiting && branch.branch != held.branch && !carded.contains(&branch.branch);
         if along && branch.files.iter().any(|id| denied.contains(id.as_str())) {
-            unmerged::set_why(state, held.channel, &branch.branch, DENIED).await;
+            let why = if branch.why == HELD { DENIED } else { INSTRUCTIONS_DENIED };
+            unmerged::set_why(state, held.channel, &branch.branch, why).await;
         }
     }
 }

@@ -1610,7 +1610,8 @@ pub struct PermissionRequest {
     pub authorship: Option<HeldCommits>,
 }
 
-/// The agent's commits held for their authorship: where (the channel, as `#name`, and the branch they wait on), who
+/// The agent's commits held for a card (for their authorship, or for the `AGENTS.md` files they change): where (the
+/// channel, as `#name`, and the branch they wait on), who
 /// asked for the work (none: the agent did it on its own, a scheduled wake-up say), whom they are attributed to, the
 /// commits so attributed (the first few), how many more there are, how many other commits of the same work wait with
 /// them, and once approved, where they went.
@@ -1632,6 +1633,10 @@ pub struct HeldCommits {
     /// is named (`attributed_to`).
     #[serde(default)]
     pub not_allowed: Vec<String>,
+    /// The `AGENTS.md` files they change (a channel's instructions): held for that alone when no one is named, and then
+    /// decided by the channel's leads and the workspace's heads.
+    #[serde(default)]
+    pub instructions: Vec<String>,
 }
 
 /// One held commit: its short hash, its subject, its author (`Name (address)`), and its committer when that is not

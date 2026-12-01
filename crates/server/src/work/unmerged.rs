@@ -23,10 +23,11 @@ pub(crate) struct Unmerged {
     pub channel: Id,
     pub branch: String,
     /// Why it is there: `clashing`, `stopped`, `kept` or `rewritten`; `authorship` (held for whom its commits are
-    /// attributed to, until a head decides), `authorship-denied` (a head denied them), or `approved` (held only
-    /// for commits another card held, which a head approved since).
+    /// attributed to, until a head decides), `authorship-denied` (a head denied them), `instructions` (held for the
+    /// `AGENTS.md` files they change, until the channel's leads or a head decide), `instructions-denied`, or `approved`
+    /// (held only for commits another card held, which was approved since).
     pub why: String,
-    /// The files that clashed, if it clashed; the commits held, if they were held for their authorship.
+    /// The files that clashed, if it clashed; the commits held, if they were held for a card.
     pub files: Vec<String>,
     /// The place the work was asked in, if known.
     pub place: Option<Place>,
@@ -56,9 +57,11 @@ pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
     }
 }
 
-/// The branches of a channel that hold the agent's commits for their authorship (waiting for a head, or denied).
+/// The branches of a channel that hold the agent's commits for a card (for their authorship, or for the `AGENTS.md`
+/// files they change: waiting, or denied).
 pub(crate) async fn held(state: &AppState, channel: Id) -> Vec<Unmerged> {
-    let held = [super::authorship::HELD, super::authorship::DENIED];
+    use super::authorship::{DENIED, HELD, INSTRUCTIONS_DENIED, INSTRUCTIONS_HELD};
+    let held = [HELD, DENIED, INSTRUCTIONS_HELD, INSTRUCTIONS_DENIED];
     kept(state, Some(channel)).await.into_iter().filter(|u| held.contains(&u.why.as_str())).collect()
 }
 
@@ -259,7 +262,8 @@ pub(crate) struct Listed {
     pub why: String,
     /// Its work was asked in the place the agent works in.
     pub here: bool,
-    /// Its commits wait for a head (held for their authorship, or denied): the agent leaves it.
+    /// Its commits wait for a card (held for their authorship or the `AGENTS.md` files they change, or denied): the
+    /// agent leaves it.
     pub held: bool,
 }
 
@@ -286,6 +290,10 @@ pub(crate) async fn listed(state: &AppState, me: &User, asker: &User, place: Opt
             "approved" => ("held for the authorship of commits a head approved since".to_owned(), false),
             super::authorship::HELD => ("waiting for a head's decision".to_owned(), true),
             super::authorship::DENIED => ("a head denied them".to_owned(), true),
+            super::authorship::INSTRUCTIONS_HELD => {
+                ("they change an AGENTS.md: waiting for the channel's leads or a head".to_owned(), true)
+            }
+            super::authorship::INSTRUCTIONS_DENIED => ("they change an AGENTS.md, and were denied".to_owned(), true),
             other => (other.to_owned(), false),
         };
         found.push(Listed {
@@ -332,9 +340,10 @@ pub(crate) async fn told(state: &AppState, me: &User, asker: &User, place: Place
     }
     if !held.is_empty() {
         told.push(format!(
-            "These branches hold commits of yours attributed to someone else than whom you worked for (or you), so they \
-             wait for a head, who alone decides whether they come in:\n{}\nLeave them: never merge them yourself; if \
-             their changes are still wanted, ask whoever asked for them.",
+            "These branches hold commits of yours that wait for a card (attributed to someone else than whom you worked \
+             for, or you, which a head alone decides; or changing an AGENTS.md, which the channel's leads or a head \
+             decide):\n{}\nLeave them: never merge them yourself; if their changes are still wanted, ask whoever asked \
+             for them.",
             listed(held)
         ));
     }
