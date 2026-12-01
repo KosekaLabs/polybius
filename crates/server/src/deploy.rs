@@ -2539,8 +2539,10 @@ pub(crate) mod tests {
         let place: polybius_protocol::Id = 9111;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let focus = crate::jobs::Context::new((9111, None), 7, None);
+        // (Spawned bare, no task following it: what Polybius tells it goes in, queued nowhere.)
+        let _bare = crate::work::Queued::bare(place);
         resident::spawn_with(place, focus, fake_claude("restart"), sender, QUICK).unwrap();
-        resident::send(place, "go on in the background").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), place, "go on in the background").await.unwrap();
         let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let watching = {
             let answered = answered.clone();
