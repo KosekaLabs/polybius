@@ -2451,14 +2451,14 @@ fn workspace_listing() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command, run by bash." },
-                    "for": { "type": "string", "description": "What it is for, in a few words: said back when it \
-                        ends, and in `jobs`." },
+                    "purpose": { "type": "string", "description": "What it is for, in a few words: said back when \
+                        it ends, and in `jobs`." },
                     "folder": { "type": "string", "description": "The folder it runs in, as your container shows \
                         it: /workspace if not given." },
                     "hours": { "type": "number", "description": "How long it may run before it is stopped: 24 if not \
                         given, at most 168." },
                 },
-                "required": ["command", "for"],
+                "required": ["command", "purpose"],
             },
         },
         {
@@ -2702,6 +2702,22 @@ fn call_through(socket: &str, params: &Value) -> (bool, String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn no_tool_has_a_for_of_its_own_as_every_tool_s_for_names_its_request() {
+        // (`listing` gives every workspace tool the request's `for`, over whatever the tool said: a `for` of its own
+        // would be taken from it, and the tool could no longer be called.)
+        for tool in workspace_listing()["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            assert!(tool["inputSchema"]["properties"].get("for").is_none(), "{name} has a `for` of its own");
+        }
+        let listed = listing(true, Offered::WithMemory);
+        for tool in listed["tools"].as_array().unwrap() {
+            let required = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
+            let name = tool["name"].as_str().unwrap_or_default();
+            assert!(!required.iter().any(|r| r == "for"), "{name} requires the request's `for`");
+        }
+    }
 
     /// The rule that lets Claude Code use the tools without asking (see `harness::claude_code`).
     fn allowed() -> String {
