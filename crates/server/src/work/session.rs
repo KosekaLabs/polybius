@@ -260,14 +260,16 @@ impl Shared {
     }
 
     /// `ask` as it is queued (see `Handle::send_asked`): Polybius's word for a channel the agent was taken out of (a
-    /// note, a job's end, a wake-up) is a plain note at `home` instead (the place its process began in): it lends no one's
-    /// rights, and what the turn that takes it says goes nowhere in that channel. (A request is left as it is: none is
-    /// accepted from a channel the agent is not in, and one asked there before is set apart already, see `Task::leave`.)
-    fn placed(&self, ask: Ask, home: Place) -> Ask {
+    /// note, a job's end, a wake-up) is a plain note there instead, as one kept through a restart is (see
+    /// `taken_back_asks`): it lends no one's rights, and what the turn that takes it says goes nowhere, neither in that
+    /// channel (see `Shared::out`) nor anywhere else, where others would read what was meant for it. (A request is left
+    /// as it is: none is accepted from a channel the agent is not in, and one asked there before is set apart already,
+    /// see `Task::leave`.)
+    fn placed(&self, ask: Ask) -> Ask {
         match &ask {
             Ask::Request { .. } | Ask::LastCall => ask,
             Ask::Note { place } | Ask::FollowUp { place, .. } | Ask::WakeUp { place, .. } if self.left.contains(&place.0) => {
-                Ask::Note { place: home }
+                Ask::Note { place: *place }
             }
             _ => ask,
         }
@@ -503,7 +505,7 @@ mod queued {
             let (whom, before) = {
                 let mut shared = self.shared();
                 // (Never for a channel the agent was taken out of: see `Shared::placed`.)
-                let ask = shared.placed(ask, self.place);
+                let ask = shared.placed(ask);
                 let whom = ask.for_whom();
                 let now = crate::db::now();
                 shared.asked.retain(|(_, at)| now - at < ASKED_FOR);
@@ -2878,12 +2880,13 @@ impl Task {
         // where someone stopped them meanwhile, nor in a channel it was taken out of (then nowhere at all).
         let out = |place: &Place| out_of(&dropped, &left, place);
         let all: Vec<Place> = answered.places.iter().map(|here| here.place).collect();
-        let mut places: Vec<Here> = answered.places.into_iter().filter(|here| !out(&here.place)).collect();
+        let (mut places, gone): (Vec<Here>, Vec<Here>) = answered.places.into_iter().partition(|here| !out(&here.place));
+        let fallback = [focus, self.at.place].into_iter().find(|place| !out(place));
         // (A turn whose places are all out says nothing, but what came in, where it works or where its process began.)
         let only_changes = places.is_empty() && !all.is_empty();
         if places.is_empty()
             && (!only_changes || !changes.is_empty())
-            && let Some(place) = [focus, self.at.place].into_iter().find(|place| !out(place))
+            && let Some(place) = fallback
         {
             places.push(Here { place, anchor: None, requests: Vec::new() });
         }
@@ -2910,7 +2913,7 @@ impl Task {
                 first_place.unwrap_or(focus).0
             );
         }
-        crate::jobs::ended(first_place.unwrap_or(self.at.place), self.me.id, is_error && !stopped);
+        crate::jobs::ended(first_place.or(fallback).unwrap_or(self.at.place), self.me.id, is_error && !stopped);
         // (Its own answer, sent through its draft, is not posted again; a failure is said, by Polybius, in each place.)
         let wrote = self.rested();
         let (answer, failure) = if is_error {
@@ -2955,6 +2958,7 @@ impl Task {
             self.post_in(here.place, here.anchor.clone(), ending).await;
         }
         self.forget(&places, answered.last_call).await;
+        self.forget_out(&gone, &left).await;
         // Each place answered whose requests are all answered shows the agent at work there no more (where it works now
         // goes on showing it while it works).
         let open: Vec<Place> = self.handle.shared().asks.iter().filter_map(Ask::place).collect();
@@ -3020,7 +3024,7 @@ impl Task {
         let out = |place: &Place| out_of(&dropped, &left, place);
         let fallback = [focus, self.at.place].into_iter().find(|place| !out(place));
         let asked_somewhere = !answered.places.is_empty();
-        let mut places: Vec<Here> = answered.places.into_iter().filter(|here| !out(&here.place)).collect();
+        let (mut places, gone): (Vec<Here>, Vec<Here>) = answered.places.into_iter().partition(|here| !out(&here.place));
         // (Its places all out, it says nothing, but what came in: see below.)
         let only_changes = places.is_empty() && asked_somewhere;
         if places.is_empty()
@@ -3081,7 +3085,7 @@ impl Task {
             self.offer(place).await;
         }
         if answer.is_some() && stopped.is_none() && !restarting && !carries_on {
-            crate::jobs::ended(first_place.unwrap_or(self.at.place), self.me.id, true);
+            crate::jobs::ended(first_place.or(fallback).unwrap_or(self.at.place), self.me.id, true);
         }
         for (n, here) in places.iter().enumerate() {
             let changes: &[Words] = if n == first { &changes } else { &[] };
@@ -3098,8 +3102,10 @@ impl Task {
             }
         }
         self.forget(&places, restarting).await;
+        self.forget_out(&gone, &left).await;
+        // (Carried on where it answered, else where it works or where its process began: never in a channel it left.)
         if carries_on {
-            let place = first_place.unwrap_or(self.at.place);
+            let place = first_place.or(fallback).unwrap_or(self.at.place);
             tracing::warn!("{}'s session ended while at work (in channel {}): it carries on", self.me.username, place.0);
             let asker = self.asker_in(place);
             crate::wakeups::carry_on_ended(&self.state, &self.me, asker, place, sent_here, cut, &subagents);
@@ -3117,6 +3123,30 @@ impl Task {
             crate::pending::set_aside(&requests);
         } else {
             crate::pending::answered(&self.state.db, self.me.id, &requests).await;
+        }
+    }
+
+    /// Forgets what a turn or the session's end answered in the places nothing of its goes to any more (`gone`, see
+    /// `Shared::out`; `left`: the channels it was taken out of): the requests there, never run again (in a channel it
+    /// left, with the rest of what was asked of it there; where someone stopped them, as answered), and an update it
+    /// asked for there once its turn ended, which no longer starts.
+    async fn forget_out(&self, gone: &[Here], left: &std::collections::HashSet<Id>) {
+        let mut channels: Vec<Id> = Vec::new();
+        let mut stopped: Vec<Id> = Vec::new();
+        for here in gone {
+            if crate::updates::take_after_turn(Seat::new(here.place, self.me.id)).is_some() {
+                tracing::info!("{}'s update asked for in channel {} once its turn ended is dropped", self.me.username, here.place.0);
+            }
+            match left.contains(&here.place.0) {
+                true => add_once(&mut channels, here.place.0),
+                false => stopped.extend(here.requests.iter().copied()),
+            }
+        }
+        for channel in channels {
+            crate::pending::forget_channel_of(&self.state.db, self.me.id, channel).await;
+        }
+        if !stopped.is_empty() {
+            crate::pending::answered(&self.state.db, self.me.id, &stopped).await;
         }
     }
 
@@ -3965,22 +3995,22 @@ pub(crate) mod tests {
         assert!(jobs.is_empty() && task.handle.has_left(team.id));
         assert_eq!(take_waiting(task.at).len(), 1, "told once, where its process began");
         // What Polybius tells it of #team from now on (a job set there ending, a wake-up there, a note) is queued as a
-        // plain note where its process began: no one's follow-up or wake-up, nothing of it for #team. Elsewhere, and a
-        // request, as they are.
+        // plain note there: no one's follow-up or wake-up, and what its turn says goes nowhere (not where its process
+        // began either, where others would read it). Elsewhere, and a request, as they are.
         {
             let shared = task.handle.shared();
             let of_team = [
-                Ask::Note { place: top },
-                told_ask("job", Seat::new(thread, agent.id), ada.id, Some(71)),
-                told_ask(WAKE_UP, Seat::new(top, agent.id), ada.id, None),
+                (Ask::Note { place: top }, top),
+                (told_ask("job", Seat::new(thread, agent.id), ada.id, Some(71)), thread),
+                (told_ask(WAKE_UP, Seat::new(top, agent.id), ada.id, None), top),
             ];
-            for ask in of_team {
-                assert!(matches!(shared.placed(ask, home), Ask::Note { place } if place == home));
+            for (ask, there) in of_team {
+                assert!(matches!(shared.placed(ask), Ask::Note { place } if place == there));
             }
             let elsewhere = told_ask("job", Seat::new(home, agent.id), ada.id, Some(73));
-            assert!(matches!(shared.placed(elsewhere, home), Ask::FollowUp { request: Some(73), .. }));
+            assert!(matches!(shared.placed(elsewhere), Ask::FollowUp { request: Some(73), .. }));
             let request = Ask::Request { message: 72, anchor: None, place: home, asker: ada.id };
-            assert!(matches!(shared.placed(request, home), Ask::Request { message: 72, .. }));
+            assert!(matches!(shared.placed(request), Ask::Request { message: 72, .. }));
         }
         // Whatever was queued for #team all the same (at its top level, where nothing set it apart) lends nothing, and
         // the turn that took it with the request there says nothing, there or anywhere: it worked only on #team.
@@ -4006,6 +4036,63 @@ pub(crate) mod tests {
         }
         task.closed(None, None).await;
         assert_eq!((said_in(general.id).await, said_in(team.id).await), before, "nothing said, there or anywhere");
+        handles().remove(&agent.id);
+        drop(jobs);
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Taken out of the channel its process began in, a turn or an end that worked only for that channel says nothing,
+    /// neither there nor where it works now; and what was asked of it there is forgotten as its turn ends: the requests
+    /// there (never run again), and an update asked for there once its turn ended (which no longer starts).
+    #[tokio::test]
+    async fn taken_out_of_where_its_process_began_its_ends_say_nothing_and_what_was_asked_there_is_forgotten() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-taken-out-home").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let (home, top) = ((general.id, None), (team.id, None));
+        let mut task = task_for(&state, agent, ada, &team, Seat::new(top, agent.id), false);
+        take_waiting(task.at);
+        handles().insert(agent.id, task.handle.clone());
+        let conn = state.db.conn().await;
+        conn.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (team.id, agent.id)).await.unwrap();
+        drop(conn);
+        let mut jobs = HashMap::new();
+        task.leave(team.id, &mut jobs).await;
+        take_waiting(task.at);
+        // At work in #general now; Ada's request in #team accepted as it was taken out, and an update she asked for
+        // there once its turn ended.
+        task.handle.works_for(Seat::new(home, agent.id), &general, ada, None);
+        crate::pending::accept(&state.db, 91, top, ada.id, agent.id).await;
+        crate::updates::after_turn(Seat::new(top, agent.id), agent.clone(), ada.clone());
+        {
+            let mut shared = task.handle.shared();
+            shared.asks.push_back(Ask::Note { place: top });
+            shared.taken = shared.asks.len();
+        }
+        // A turn that took only what came for #team fails: it worked only on #team, so nothing is shown, there or where
+        // it works.
+        task.answered(&mut jobs, "it broke".into(), true, false).await;
+        assert!(crate::faults::showing_at(&state, top).is_none(), "nothing shown in #team");
+        assert!(crate::faults::showing_at(&state, home).is_none(), "nor where it works");
+        assert!(!crate::pending::followed_up(&state.db, agent.id, 91).await, "its request there forgotten");
+        assert!(!crate::updates::after_turn_pending(Seat::new(top, agent.id)), "its update there dropped");
+        // Its session ends, stuck at work on something for #team: nothing shown either, there or where it works.
+        crate::pending::accept(&state.db, 92, top, ada.id, agent.id).await;
+        crate::updates::after_turn(Seat::new(top, agent.id), agent.clone(), ada.clone());
+        {
+            let mut shared = task.handle.shared();
+            shared.running = true;
+            shared.asks.push_back(Ask::Note { place: top });
+        }
+        task.closed(Some(Why::Silent), None).await;
+        assert!(crate::faults::showing_at(&state, top).is_none(), "nothing shown in #team as it ends");
+        assert!(crate::faults::showing_at(&state, home).is_none(), "nor where it works");
+        assert!(!crate::pending::followed_up(&state.db, agent.id, 92).await, "its request there forgotten");
+        assert!(!crate::updates::after_turn_pending(Seat::new(top, agent.id)), "its update there dropped");
         handles().remove(&agent.id);
         drop(jobs);
         drop(task);
