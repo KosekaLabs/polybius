@@ -447,6 +447,12 @@ impl Input {
         send(&mut writer, said).await
     }
 
+    /// The same way to its keeper, its process not held: what one whose socket did not say looks like.
+    #[cfg(test)]
+    pub fn unheld(&self) -> Input {
+        Input { writer: self.writer.clone(), process: None }
+    }
+
     /// The keeper's process (none if its socket did not say).
     pub fn pid(&self) -> Option<u32> {
         self.process.as_ref().map(crate::processes::Held::pid)
@@ -497,40 +503,12 @@ fn peer(stream: &UnixStream) -> Option<crate::processes::Held> {
 }
 
 /// The pidfd the kernel gives of the process that connected to `socket` (`SO_PEERPIDFD`, Linux 6.5 on). None from an
-/// older kernel, or on an architecture whose number for it is not the generic one.
+/// older kernel.
 fn peer_pidfd(socket: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
-    /// `SO_PEERPIDFD`, as the kernel's generic socket options number it (`libc` does not name it yet): the
-    /// architectures that number their options their own way (Alpha, MIPS, PA-RISC, SPARC) go without it.
-    #[cfg(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv32",
-        target_arch = "riscv64",
-        target_arch = "loongarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "s390x"
-    ))]
-    const SO_PEERPIDFD: Option<libc::c_int> = Some(77);
-    #[cfg(not(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv32",
-        target_arch = "riscv64",
-        target_arch = "loongarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "s390x"
-    )))]
-    const SO_PEERPIDFD: Option<libc::c_int> = None;
     let size = std::mem::size_of::<libc::c_int>();
     let (mut fd, mut len): (libc::c_int, libc::socklen_t) = (-1, libc::socklen_t::try_from(size).ok()?);
     // SAFETY: `getsockopt` writes at most `len` bytes into `fd`, which is that long; the socket is open.
-    let got = unsafe { libc::getsockopt(socket, libc::SOL_SOCKET, SO_PEERPIDFD?, (&raw mut fd).cast(), &raw mut len) };
+    let got = unsafe { libc::getsockopt(socket, libc::SOL_SOCKET, libc::SO_PEERPIDFD, (&raw mut fd).cast(), &raw mut len) };
     // (Anything but a whole number written is not a file descriptor given: never taken, so never closed as one.)
     if got != 0 || fd < 0 || usize::try_from(len).ok() != Some(size) {
         return None;
