@@ -645,6 +645,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     // The installation's own, run once: backups, builds, the server's resources, the terminals, updates, the command
     // line, the address.
     backups::schedule(state.clone());
+    tools::schedule(state.clone());
     builds::start(&state);
     monitor::start(&state);
     terminal::start(&state);

@@ -463,6 +463,22 @@ pub enum Outcome {
 /// whole, and tried (its program run for its version) before it is made current; a failure leaves what was in use as
 /// it was.
 pub async fn install(layout: &Layout, sources: &Sources, tool: &Tool, version: Option<&str>) -> Result<Outcome, String> {
+    let (outcome, _) = put_in_place(layout, sources, tool, version).await?;
+    let version = match &outcome {
+        Outcome::Already(version) | Outcome::Installed(version) => version,
+    };
+    make_current(layout, tool.name, version)?;
+    Ok(outcome)
+}
+
+/// Installs a tool's version beside those there (see `install`), without making it current: what it came to, and its
+/// folder.
+async fn put_in_place(
+    layout: &Layout,
+    sources: &Sources,
+    tool: &Tool,
+    version: Option<&str>,
+) -> Result<(Outcome, PathBuf), String> {
     not_root()?;
     if let How::System(_) = tool.how {
         return Err(format!(
@@ -482,8 +498,7 @@ pub async fn install(layout: &Layout, sources: &Sources, tool: &Tool, version: O
     let _lock = lock(layout)?;
     let place = version_folder(layout, tool.name, &version);
     if place.join(MARKER).is_file() {
-        make_current(layout, tool.name, &version)?;
-        return Ok(Outcome::Already(version));
+        return Ok((Outcome::Already(version), place));
     }
     let work = downloads(layout).join(format!("{}-{version}", tool.name));
     let _ = std::fs::remove_dir_all(&work);
@@ -511,8 +526,7 @@ pub async fn install(layout: &Layout, sources: &Sources, tool: &Tool, version: O
         let _ = std::fs::remove_dir_all(&place);
         return Err(format!("{} {version} was not installed: it does not run ({e})", tool.title));
     }
-    make_current(layout, tool.name, &version)?;
-    Ok(Outcome::Installed(version))
+    Ok((Outcome::Installed(version), place))
 }
 
 /// Puts a tool's version together in `part` (downloads in `work`): where it came from and how it was checked.
@@ -1052,10 +1066,21 @@ pub async fn update_now(
     Ok(axum::Json(overview(&state).await))
 }
 
-/// Brings every tool installed and on to its latest version (see `install`), one after the other, what failed said
-/// in the last check's problem.
-pub async fn update_all(state: &crate::AppState) {
-    let Ok(_one) = UPDATING.try_lock() else { return };
+/// Brings every tool installed and on to its latest version (Playwright to the version pinned in Polybius), one after
+/// the other: each new version put in place beside the one in use, tried in a container as the agents run it, and only
+/// then made current (Playwright's only once the system has the libraries its browsers need); then the versions no
+/// longer kept go. It holds the build slot meanwhile, as a clean does, so nothing builds with a tool while it changes:
+/// it does not run while a build holds it, nor while an update of the tools is under way. Answers whether it ran.
+pub async fn update_all(state: &crate::AppState) -> bool {
+    let Ok(_one) = UPDATING.try_lock() else { return false };
+    let _slot = match crate::builds::take_slot(&state.layout) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!("The tools were not updated: {e}");
+            return false;
+        }
+    };
     let off = turned_off(&state.accounts).await;
     let sources = Sources::default();
     let mut failed = Vec::new();
@@ -1063,7 +1088,7 @@ pub async fn update_all(state: &crate::AppState) {
         if current(&state.layout, tool.name).is_none() || off.iter().any(|name| name == tool.name) {
             continue;
         }
-        match install(&state.layout, &sources, tool, None).await {
+        match refresh(&state.layout, &sources, tool).await {
             Ok(Outcome::Installed(version)) => tracing::info!("{} {version} is installed, and in use", tool.title),
             Ok(Outcome::Already(_)) => {}
             Err(e) => {
@@ -1072,10 +1097,174 @@ pub async fn update_all(state: &crate::AppState) {
             }
         }
     }
+    let gone = prune(&state.layout);
+    if gone > 0 {
+        tracing::info!("{gone} versions of the tools no longer kept were removed");
+    }
     let mut checked = checked();
     checked.at = Some(crate::db::now());
     checked.problem = (!failed.is_empty()).then(|| failed.join("\n"));
+    true
 }
+
+/// Brings one tool to its latest version (see `update_all`).
+async fn refresh(layout: &Layout, sources: &Sources, tool: &Tool) -> Result<Outcome, String> {
+    let version = latest(layout, sources, tool).await?;
+    if current(layout, tool.name).is_some_and(|(v, _)| v == version) {
+        return Ok(Outcome::Already(version));
+    }
+    let (outcome, place) = put_in_place(layout, sources, tool, Some(&version)).await?;
+    // Tried as the agents run it: in a container, from where containers show it (with the tools' Node, for those of
+    // npm).
+    let mut shown = vec![given(tool, &version, &place)];
+    if tool.needs.contains(&"node")
+        && let (Some(node), Some((node_version, node_at))) = (crate::tools::tool("node"), current(layout, "node"))
+    {
+        shown.push(given(node, &node_version, &node_at));
+    }
+    let inside = shown[0].binds.first().map(|(_, inside)| inside.clone());
+    if let Some(inside) = inside
+        && let Ok(command) = crate::work::tool_check(&shown, tool, &version, &inside)
+    {
+        let tried = said_by(command, tool.name).await;
+        if let Err(e) = tried {
+            return Err(format!("{} {version} does not run in a container ({e}): the version in use stays", tool.title));
+        }
+    }
+    if tool.name == "playwright" {
+        let missing = missing_libraries(layout, &place).await?;
+        if !missing.is_empty() {
+            return Err(format!(
+                "Playwright {version} needs libraries the system does not have ({}): run `sudo polybius install --tools`; \
+                 the version in use stays",
+                missing.join(", ")
+            ));
+        }
+    }
+    make_current(layout, tool.name, &version)?;
+    Ok(outcome)
+}
+
+// Keeping them current.
+
+/// How many versions of a tool are kept: the one in use and the one before it.
+const KEPT: usize = 2;
+
+/// How often the tools are brought to their latest versions.
+const DAILY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The setting that says when the tools were last brought up to date, and by which version of Polybius
+/// (`<moment> <version>`): a Polybius updated since brings them up to date at its start.
+const LAST_UPDATE: &str = "tools_updated";
+
+/// Brings the tools up to date daily, and at the start of a version of Polybius that has not done it yet (an update
+/// moves Playwright's pin, say), at a quiet moment: never while the build slot is held (see `update_all`).
+pub fn schedule(state: crate::AppState) {
+    tokio::spawn(async move {
+        // (Not in the first minutes: the agents' sessions come back first.)
+        tokio::time::sleep(std::time::Duration::from_secs(10 * 60)).await;
+        loop {
+            let last = crate::db::setting(&state.accounts, LAST_UPDATE).await.ok().flatten().unwrap_or_default();
+            let (at, by) = last.split_once(' ').unwrap_or(("0", ""));
+            let at: i64 = at.parse().unwrap_or(0);
+            let due = crate::db::now() - at >= DAILY.as_millis() as i64 || by != crate::deploy::version();
+            if due && update_all(&state).await {
+                let said = format!("{} {}", crate::db::now(), crate::deploy::version());
+                let _ = crate::db::set_setting(&state.accounts, LAST_UPDATE, Some(&said)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60 * 60)).await;
+        }
+    });
+}
+
+/// The versions of a tool that may go: beyond the one in use and the one before it, those no running program has
+/// bound (a container started with that version keeps it until it ends: its bubblewrap's command line names it).
+pub fn removable(layout: &Layout, tool: &str, running: &[String]) -> Vec<PathBuf> {
+    let in_use = current(layout, tool).map(|(v, _)| v);
+    let all = versions(layout, tool);
+    let mut kept = 0;
+    let mut gone = Vec::new();
+    for installed in all {
+        let at = version_folder(layout, tool, &installed.version);
+        let current = in_use.as_deref() == Some(installed.version.as_str());
+        if current || kept < KEPT - 1 {
+            kept += usize::from(!current);
+            continue;
+        }
+        let shown = at.to_string_lossy().into_owned();
+        if !running.iter().any(|line| line.contains(&shown)) {
+            gone.push(at);
+        }
+    }
+    gone
+}
+
+/// The command lines of the programs running on the server (each one line, its arguments joined by spaces).
+pub fn running_commands() -> Vec<String> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+        .map(|bytes| bytes.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// Removes what may go of every tool (see `removable`): answers how many versions went.
+pub fn prune(layout: &Layout) -> usize {
+    let running = running_commands();
+    let mut gone = 0;
+    for tool in &TOOLS {
+        for at in removable(layout, tool.name, &running) {
+            match std::fs::remove_dir_all(&at) {
+                Ok(()) => gone += 1,
+                Err(e) => tracing::warn!("{} could not be removed: {e}", at.display()),
+            }
+        }
+    }
+    gone
+}
+
+/// The system's packages Playwright's browsers need that are not installed: what `install-deps --dry-run` would install,
+/// less what the system has. Empty: nothing missing (or nothing could be told: a system without apt).
+async fn missing_libraries(layout: &Layout, at: &Path) -> Result<Vec<String>, String> {
+    let mut command = node(layout)?;
+    command.arg(at.join("node_modules/playwright-core/cli.js")).args(["install-deps", "--dry-run"]).args(PLAYWRIGHT_BROWSERS);
+    let out = command.output().await.map_err(|e| e.to_string())?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let packages = needed_packages(&said);
+    let mut missing = Vec::new();
+    for package in packages {
+        let status = tokio::process::Command::new("dpkg-query")
+            .args(["-W", "-f=${Status}", &package])
+            .stdin(Stdio::null())
+            .output()
+            .await;
+        match status {
+            Ok(out) if String::from_utf8_lossy(&out.stdout).contains("install ok installed") => {}
+            Ok(_) => missing.push(package),
+            Err(_) => return Ok(Vec::new()),
+        }
+    }
+    Ok(missing)
+}
+
+/// The packages in what `install-deps --dry-run` prints (its `apt-get install` line).
+fn needed_packages(said: &str) -> Vec<String> {
+    let Some(line) = said.lines().find(|l| l.contains("apt-get install")) else { return Vec::new() };
+    let after = line.split("apt-get install").nth(1).unwrap_or_default();
+    let mut packages: Vec<String> = after
+        .split_whitespace()
+        .filter(|w| !w.starts_with('-') && !w.contains('&') && !w.contains(';'))
+        .map(|w| w.trim_matches(|c: char| c == '"' || c == '\'').to_owned())
+        .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "+-.:".contains(c)))
+        .collect();
+    packages.sort();
+    packages.dedup();
+    packages
+}
+
 
 /// Reads all of a small file (for the tests' fixture).
 #[cfg(test)]
@@ -1121,6 +1310,33 @@ mod tests {
         assert_eq!(plain_version("v0.22.2"), Some("0.22.2".into()));
         assert_eq!(rustup_args("1.91.1").join(" "), "-y --no-modify-path --profile minimal --default-toolchain 1.91.1 \
              -c clippy -c rustfmt -t wasm32-unknown-unknown");
+    }
+
+    #[test]
+    fn the_version_in_use_and_the_one_before_are_kept_and_one_still_bound() {
+        let root = std::env::temp_dir().join(format!("polybius-tools-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = Layout::within(root.join("data"));
+        for (at, version) in [(1, "1.0.0"), (2, "1.1.0"), (3, "1.2.0"), (4, "1.3.0")] {
+            let folder = version_folder(&layout, "uv", version);
+            std::fs::create_dir_all(&folder).unwrap();
+            let installed = Installed { tool: "uv".into(), version: version.into(), source: String::new(), checked: String::new(), at };
+            std::fs::write(folder.join(MARKER), serde_json::to_vec(&installed).unwrap()).unwrap();
+        }
+        make_current(&layout, "uv", "1.3.0").unwrap();
+        let old = |v: &str| version_folder(&layout, "uv", v);
+        // The one in use (1.3.0) and the one before (1.2.0) stay; 1.1.0 is still bound by a running container.
+        let running = vec![format!("bwrap --ro-bind {} /opt/polybius/tools/uv/1.1.0", old("1.1.0").display())];
+        assert_eq!(removable(&layout, "uv", &running), vec![old("1.0.0")]);
+        assert_eq!(removable(&layout, "uv", &[]), vec![old("1.1.0"), old("1.0.0")]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_libraries_playwright_needs_are_read_from_its_dry_run() {
+        let said = "sudo -- sh -c \"apt-get update&& apt-get install -y --no-install-recommends libnss3 libgtk-4-1 libx11-6 libnss3\"\n";
+        assert_eq!(needed_packages(said), vec!["libgtk-4-1", "libnss3", "libx11-6"]);
+        assert!(needed_packages("nothing to install").is_empty());
     }
 
     #[test]
