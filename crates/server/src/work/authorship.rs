@@ -61,8 +61,6 @@ pub(crate) const INSTRUCTIONS_HELD: &str = "instructions";
 pub(crate) const INSTRUCTIONS_DENIED: &str = "instructions-denied";
 /// The file a channel's instructions are, at its repository's root or in any folder.
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
-/// Every `AGENTS.md` of a repository, as git's pathspec names them (the root's included).
-const EVERY_INSTRUCTIONS: &str = ":(glob)**/AGENTS.md";
 /// A branch held only for commits another card held, which a head approved since: the agent merges it as any other.
 const RELEASED: &str = "approved";
 
@@ -316,10 +314,11 @@ async fn unknown(
 }
 
 /// The `AGENTS.md` files (at the root or in any folder) that `commit` changes against `parent` (none: the empty tree).
+/// (Every file it changes is listed, then those kept: Polybius runs git with its pathspecs literal, never globbed.)
 async fn instructions_between(state: &AppState, repo: &FsPath, parent: Option<&str>, commit: &str) -> Result<Vec<String>, String> {
     let args: Vec<&str> = match parent {
-        Some(parent) => vec!["diff", "--no-renames", "--name-only", "-z", parent, commit, "--", EVERY_INSTRUCTIONS],
-        None => vec!["diff-tree", "-r", "--root", "--no-commit-id", "--no-renames", "--name-only", "-z", commit, "--", EVERY_INSTRUCTIONS],
+        Some(parent) => vec!["diff", "--no-renames", "--name-only", "-z", parent, commit],
+        None => vec!["diff-tree", "-r", "--root", "--no-commit-id", "--no-renames", "--name-only", "-z", commit],
     };
     let ran = state.git.run(repo, &args, None, MAX_LOG).await.map_err(|e| e.to_string())?;
     if !ran.ok || ran.truncated {
