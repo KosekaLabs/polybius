@@ -276,11 +276,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     ",
     // 11: a handle given up is free for anyone at once (see `mentions`): the handles renamed a while ago (migration 7)
     // hold nothing for their party any more (only when each was given up is read, by `handle_history::settle`). Their
-    // table stays, rows and all, for the version before brought back onto this data: an
-    // update run by the deploy code of before records no backup, so its rollback puts the program back alone, on the
-    // data as it is, and an older version opens newer data without a word (`Db::open` runs what it lacks and refuses
-    // nothing; only an update's rehearsal refuses data newer than its version), then reads this table. A later
-    // migration drops it, once every rollback restores the update's backup.
+    // table stays, rows and all, for the version before brought back onto this data: an update run by the deploy code
+    // of before records no backup, so its rollback puts the program back alone, on the data as it is, and an older
+    // version opens newer data without a word (`Db::open` runs what it lacks and refuses nothing; only an update's
+    // rehearsal refuses data newer than its version), then reads this table. A later migration drops it, once every
+    // rollback restores the update's backup.
     "",
     // 12: which party held which handle, from when until when (see `handle_history`): a handle given up is free for
     // anyone at once, and what was made under it stays its holder's then. Its rows of what came before are brought in
@@ -289,8 +289,8 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // with, written as it was (what was made under it before is theirs too), `workspace_id`, the workspace of the
     // agent who held it (none: a person's): an agent's handle is its workspace's alone, so agents of two workspaces
     // may hold one at once, and `seen`, the last start that saw a row held still (they held it at least until then,
-    // should a version before change it with nothing recorded). `retired_handles_read` keeps the renames recorded
-    // (migration 7) the last start read: only those are freed for the version before, as this one frees a handle.
+    // should a version before change it with nothing recorded). The renames recorded before (migration 7) stay as they
+    // are: what each start reads to bring in when a handle was given up.
     "
     CREATE TABLE handle_history (
         user_id INTEGER NOT NULL,
@@ -304,11 +304,6 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
-    CREATE TABLE retired_handles_read (
-        user_id INTEGER NOT NULL,
-        handle TEXT NOT NULL,
-        until INTEGER NOT NULL
-    );
     ",
 ];
 
@@ -854,9 +849,6 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
         // (Its rows told first, while its account still says its workspace.)
         crate::handle_history::changed(&conn, agent, &handle, &kept, at).await?;
         conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
-        // (The handles the version before still kept as its own are free too, as that version freed them: see
-        // `handle_history`.)
-        crate::handle_history::free_all_for_the_version_before(&conn, agent).await?;
         Ok::<_, turso::Error>(())
     }
     .await;
@@ -1394,7 +1386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_handles_renamed_before_are_freed_for_the_version_before_as_this_one_frees_them() {
+    async fn the_handles_renamed_before_stay_what_each_start_reads() {
         let (state, data, users) = crate::deploy::tests::people("handles-kept-before").await;
         let (ada, bo) = (&users[0], &users[1]);
         let aria = add_agent(&state.accounts, state.workspace.id, "aria", "Aria").await.unwrap();
@@ -1429,23 +1421,24 @@ mod tests {
             }
             all
         };
-        // While no start has read them (one failed to), they stay, for the next to read: Di takes @bob, and nothing
-        // goes.
+        // Whatever happens to the handles they name, before a start reads them and after, they stay: what a start
+        // brings in from (the version a rollback brings back reads none of them).
+        let all = ["anc", "ari", "bob", "zed"];
         let di = add_person(&*state.accounts.conn().await, "di", "Di", state.workspace.id, Role::Member, now()).await.unwrap();
         change(&state.accounts, di, Change { username: Some("bob"), ..Default::default() }).await.unwrap();
-        assert_eq!(kept().await, ["anc", "ari", "bob", "zed"]);
+        assert_eq!(kept().await, all);
         change(&state.accounts, di, Change { username: Some("di"), ..Default::default() }).await.unwrap();
         let (none, homes) = (std::collections::HashMap::new(), std::collections::HashMap::new());
         crate::handle_history::reconcile(&state.accounts, &none, &homes, &[], now()).await.unwrap();
-        // Ada takes @bob: it is no one's hold any more, there as here.
         change(&state.accounts, ada.id, Change { username: Some("bob"), ..Default::default() }).await.unwrap();
-        assert_eq!(kept().await, ["anc", "ari", "zed"]);
-        // A record the start read but that told nothing (given up before Ada's account was made) goes all the same.
         change(&state.accounts, di, Change { username: Some("anc"), ..Default::default() }).await.unwrap();
-        assert_eq!(kept().await, ["ari", "zed"]);
-        // The agent removed: what it held goes, as the version before did.
         remove_agent(&state.accounts, &state.db, state.workspace.id, aria).await.unwrap();
-        assert_eq!(kept().await, ["zed"]);
+        assert_eq!(kept().await, all);
+        // And the next start reads them as this one did: the agent's @ari ended a day ago.
+        crate::handle_history::reconcile(&state.accounts, &none, &homes, &[], now()).await.unwrap();
+        let history = crate::handle_history::all(&state.accounts).await.unwrap();
+        let ari = history.iter().find(|h| h.user == aria && h.handle == "ari").and_then(|h| h.until);
+        assert_eq!(ari, Some(until - 30 * day));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
