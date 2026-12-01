@@ -1451,7 +1451,9 @@ impl Installed {
 }
 
 /// Copies a build beside the places it goes to (`.new` beside `exe` and `web`), the web client stamped with the commit
-/// it was built from (its `version` file). Nothing that runs changes: the build goes in place at the restart.
+/// it was built from (its `version` file). Nothing that runs changes: the build goes in place at the restart. All of it
+/// is written to the disk before the swap may put it in place, the stamp last: a web client stamped is whole on the
+/// disk, and a power cut after the swap never leaves a program or a web client in place that is empty or cut short.
 fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> std::io::Result<Staged> {
     use std::os::unix::fs::PermissionsExt;
     let (exe_new, web_new) = (beside(exe, ".new"), beside(web, ".new"));
@@ -1460,7 +1462,15 @@ fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> st
     std::fs::copy(binary, &exe_new)?;
     std::fs::set_permissions(&exe_new, std::fs::Permissions::from_mode(0o755))?;
     crate::backups::copy_plain(site, &web_new)?;
-    std::fs::write(web_new.join(STAMP), format!("{commit}\n"))?;
+    crate::rollback::sync_fs(&exe_new)?;
+    crate::rollback::sync_fs(&web_new)?;
+    let mut stamp = std::fs::File::create(web_new.join(STAMP))?;
+    stamp.write_all(format!("{commit}\n").as_bytes())?;
+    stamp.sync_all()?;
+    crate::rollback::sync_dir(&web_new)?;
+    for folder in [exe.parent(), web.parent()].into_iter().flatten() {
+        crate::rollback::sync_dir(folder)?;
+    }
     Ok(Staged { exe: exe.to_owned(), web: web.to_owned(), commit: commit.to_owned() })
 }
 
@@ -2673,7 +2683,13 @@ pub(crate) mod tests {
         std::fs::write(build.join("polybius"), "new binary").unwrap();
         std::fs::write(build.join("site/index.html"), "new page").unwrap();
         let commit = "0123456789abcdef0123456789abcdef01234567";
+        // What it copies cannot be written to the disk: staging fails (the update with it), the stamp never written.
+        crate::rollback::tests::fail(exe.parent().unwrap(), "", Some("polybius.new"));
+        assert!(stage(&build.join("polybius"), &build.join("site"), &exe, &web, commit).is_err());
+        crate::rollback::tests::fail(exe.parent().unwrap(), "", None);
+        assert_eq!(stamped(&beside(&web, ".new")), None);
         let staged = stage(&build.join("polybius"), &build.join("site"), &exe, &web, commit).unwrap();
+        assert_eq!(stamped(&beside(&web, ".new")).as_deref(), Some(commit));
         let in_place = || (std::fs::read_to_string(&exe).unwrap(), std::fs::read_to_string(web.join("index.html")).unwrap());
         // The agent is at work in a conversation, with a task in the background.
         let place: polybius_protocol::Id = 9111;
