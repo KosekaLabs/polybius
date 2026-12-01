@@ -3657,9 +3657,14 @@ pub(crate) mod tests {
             assert!(done.held && !done.onto_main, "{key}: {}", done.said.english());
             assert!(done.said.english().contains("dated later than now"), "{}", done.said.english());
         }
-        // A clock a minute ahead is not.
-        let by = dated(60, "GIT_COMMITTER_DATE");
+        // So is one a few seconds ahead: the copies read the server's own clock, so no drift is allowed for.
+        let by = dated(5, "GIT_COMMITTER_DATE");
         let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 2 }\n")], "fix: a")]);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        // One dated now lands.
+        let by = dated(0, "GIT_COMMITTER_DATE");
+        let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 3 }\n")], "fix: a")]);
         let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
         assert!(done.onto_main && !done.held, "{}", done.said.english());
         drop(state);
