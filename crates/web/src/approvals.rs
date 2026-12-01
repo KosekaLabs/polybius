@@ -81,7 +81,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
         return terminal_card(store, &request, read, author, state_tag);
     }
     if let Some(held) = request.authorship.clone() {
-        return held_card(store, &request, held, author, state_tag, buttons);
+        return held_card(store, &request, held, author, state_tag, buttons, leads);
     }
     let file = &request.tool;
     let by = request.decided_by.as_deref().unwrap_or(tr("someone"));
@@ -198,13 +198,23 @@ fn terminal_card(store: Store, request: &PermissionRequest, read: TerminalRead, 
 /// on a branch of their own: whom they are attributed to, where and for whom, each commit (short hash, subject, author,
 /// and committer when it is not the agent), and while it waits a warning of what approving does; Approve and Deny for
 /// a head, then what was decided, when, and where they went.
-fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, author: Id, state_tag: View, buttons: View) -> View {
+fn held_card(
+    store: Store,
+    request: &PermissionRequest,
+    held: HeldCommits,
+    author: Id,
+    state_tag: View,
+    buttons: View,
+    leads: bool,
+) -> View {
     let agent = store
         .users
         .with_untracked(|users| users.iter().find(|u| u.id == author).map(|u| u.display_name.clone()))
         .unwrap_or_else(|| tr("The agent").to_owned());
     let n = held.commits.len() + held.more as usize;
-    // Attributed to someone else; else made for someone who may not change the channel; else for no one known.
+    // Attributed to someone else; else made for someone who may not change the channel; else changing an `AGENTS.md`
+    // alone; else for no one known.
+    let files = names_in_words(&held.instructions);
     let title = if !held.attributed_to.is_empty() {
         let names = names_in_words(&held.attributed_to);
         pluralf(
@@ -220,6 +230,13 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
             "{agent} made {n} commit for {names}, who may not change {channel}",
             "{agent} made {n} commits for {names}, who may not change {channel}",
             &[("agent", &agent), ("names", &names), ("channel", &held.channel)],
+        )
+    } else if leads && !held.instructions.is_empty() {
+        pluralf(
+            n,
+            "{agent} made {n} commit changing {files}",
+            "{agent} made {n} commits changing {files}",
+            &[("agent", &agent), ("files", &files)],
         )
     } else {
         pluralf(
@@ -251,7 +268,15 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
             }
         }
         "outdated" => trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)]),
+        _ if leads => tr("Waiting for one of the channel's leads, or a head. It stays open until one decides.").to_owned(),
         _ => tr("Waiting for a head. It stays open until one decides.").to_owned(),
+    };
+    // (Held for their authorship, and changing an `AGENTS.md` too: said beside.)
+    let also = if !leads && !held.instructions.is_empty() {
+        let said = trf("The work also changes {files}.", &[("files", &files)]);
+        view! { p(class="text-xs text-muted") { (said) } }
+    } else {
+        view! {}
     };
     let warning = if request.state == "pending" {
         let warned = if n == 1 {
@@ -326,6 +351,7 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
             }
             ul(class="space-y-1/3 text-sm") { (commits) (more) }
             (others)
+            (also)
             (warning)
             p(class="text-sm text-muted") { (said) }
             (buttons)

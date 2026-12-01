@@ -14,6 +14,10 @@
 //!   (short hash, subject, author) and who asked, and is posted where the work was asked, with a copy in each head's
 //!   own conversation with the agent when no head is in that conversation. Only a head decides it, and it waits until
 //!   one does: approved, the commits come in as they would have; denied, they stay on their branch.
+//! - **Commits that change an `AGENTS.md`** (a channel's instructions, at its repository's root or in any folder), held
+//!   the same way when nothing else held them: their card is Polybius's too, sits in the channel, and is decided as a
+//!   proposal for its instructions is, by its leads and the workspace's heads. Held for their authorship too, theirs
+//!   is the card above, which only a head decides.
 //!
 //! A card's copies are one request: deciding one decides them all, and each says who decided. No request expires: a
 //! card waits until someone who may decide does, across restarts, and every person who may decide it finds it in their
@@ -151,16 +155,17 @@ const CHANNEL_PROPOSAL: &str = "channel-instructions";
 const CONDUCT: &str = "conduct";
 const TERMINAL: &str = "terminal";
 const AUTHORSHIP: &str = "authorship";
+const CHANNEL_COMMITS: &str = "channel-instructions-commits";
 
-/// Who decides a card, as it says: the workspace's heads (the workspace's instructions, held commits), or the channel's
-/// leads and the heads (a channel's instructions). (Cards from before heads say `admin`: their kind tells them apart.)
+/// Who decides a card, as it says: the workspace's heads (the workspace's instructions, commits held for their
+/// authorship), or the channel's leads and the heads (a channel's instructions, commits held for changing them). (Cards from before heads say `admin`: their kind tells them apart.)
 const THE_HEADS: &str = "heads";
 const THE_LEADS: &str = "leads";
 
 /// What one must be allowed to do to decide a card of the kind `kind` (in its channel, for a channel's instructions).
 fn power_for(kind: &str) -> Act {
     match kind {
-        CHANNEL_PROPOSAL => Act::DecideChannelInstructions,
+        CHANNEL_PROPOSAL | CHANNEL_COMMITS => Act::DecideChannelInstructions,
         _ => Act::DecideForHeads,
     }
 }
@@ -323,14 +328,47 @@ pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary
     Ok(id)
 }
 
+/// Posts the card of commits held only for the `AGENTS.md` files they change (see `work::authorship`; `action`: its
+/// title, `summary`: what is kept of them, `text`: what it says of them), as Polybius's, in `channel`, mentioning its
+/// leads, for them and the workspace's heads to decide, as a proposal for its instructions is (`place`: where the work
+/// was asked, where the agent is told what became of it). It waits until one decides. Answers its id.
+pub async fn hold_instructions_commits(
+    state: &AppState,
+    place: &Place,
+    channel: &Channel,
+    action: &str,
+    summary: &str,
+    text: &str,
+) -> ApiResult<Id> {
+    let card = Card {
+        kind: CHANNEL_COMMITS,
+        tool: "git",
+        action,
+        summary,
+        deciders: THE_LEADS,
+        shown: String::new(),
+        proposal: None,
+        by_polybius: true,
+    };
+    let leads: Vec<String> = crate::auth::all_users(&state.db)
+        .await?
+        .iter()
+        .filter(|u| access::leads(channel, u.id))
+        .map(|u| format!("@{}", u.username))
+        .collect();
+    let said = format!("{text}\nOnly the channel's leads and the workspace's heads can approve or deny it, in Polybius.");
+    let body = if leads.is_empty() { said } else { format!("{}: {said}", leads.join(", ")) };
+    record(state, channel, None, place, &body, None, &card).await
+}
+
 /// The cards of held commits (their first card each), with their state and what is kept of them, oldest first.
 pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(Id, String, String)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT request_id, state, summary FROM agent_requests WHERE kind = ?1 AND message_id = request_id
+            "SELECT request_id, state, summary FROM agent_requests WHERE kind IN (?1, ?2) AND message_id = request_id
              ORDER BY request_id",
-            [AUTHORSHIP],
+            [AUTHORSHIP, CHANNEL_COMMITS],
         )
         .await?;
     let mut cards = Vec::new();
@@ -519,7 +557,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
                 ended: kept["ended"].as_bool().unwrap_or(false),
             };
             (kept["reason"].as_str().unwrap_or_default().to_owned(), Some(read), None)
-        } else if kind == AUTHORSHIP {
+        } else if kind == AUTHORSHIP || kind == CHANNEL_COMMITS {
             let held = serde_json::from_str::<crate::work::authorship::Held>(&summary).ok();
             (String::new(), None, held.map(|held| held.shown()))
         } else {
@@ -597,7 +635,7 @@ pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool
         PROPOSAL => decide_proposal(state, id, me, allow).await,
         CHANNEL_PROPOSAL => decide_channel_proposal(state, id, me, allow).await,
         CONDUCT => decide_conduct(state, id, me).await,
-        AUTHORSHIP => decide_held_commits(state, id, me, allow).await,
+        AUTHORSHIP | CHANNEL_COMMITS => decide_held_commits(state, id, me, allow).await,
         _ => Err(not_found()),
     }
 }
@@ -1012,10 +1050,18 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     } else {
         ""
     };
-    let told = format!(
-        "A head decided your commits held for their authorship on {branch} in #{} (request {id}). {said}{leave}",
-        held.channel_name
-    );
+    let told = if held.for_instructions_only() {
+        format!(
+            "Your commits held on {branch} in #{} for the AGENTS.md files they change were decided (request {id}). \
+             {said}{leave}",
+            held.channel_name
+        )
+    } else {
+        format!(
+            "A head decided your commits held for their authorship on {branch} in #{} (request {id}). {said}{leave}",
+            held.channel_name
+        )
+    };
     let at = held.place.unwrap_or((held.channel, None));
     crate::work::note_for(state, at, held.agent, held.author.unwrap_or(me.id), &told).await;
     let card = crate::chat::message_by_id(&state.db, id).await?;
