@@ -220,6 +220,7 @@ impl Job {
             agent: self.agent.clone(),
             folders: crate::agent_tools::Folders::default(),
             place: None,
+            request: None,
         };
         let tools = crate::agent_tools::Tools::open(&self.state, caller)?.importing();
         let (name, server) = crate::agent_tools::server_with(false, crate::agent_tools::Offered::MemoryOnly);

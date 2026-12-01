@@ -201,6 +201,23 @@ pub fn session_ended_carries_on(agent: &str) -> Words {
         .with("agent", agent)
 }
 
+/// `agent`'s session stopped reading what Polybius wrote to it while it was at work, and Polybius ended it (see
+/// `resident::Refused::Cut`).
+pub fn session_cut(agent: &str) -> Words {
+    words("{agent}'s session stopped reading what Polybius sent it, so Polybius ended it before its turn was over.")
+        .with("agent", agent)
+}
+
+/// `agent`'s session stopped reading what Polybius wrote to it while it was at work, Polybius ended it, and `agent`
+/// carries on: the same conversation, in a new process.
+pub fn session_cut_carries_on(agent: &str) -> Words {
+    words(
+        "{agent}'s session stopped reading what Polybius sent it, so Polybius ended it: {agent} carries on with the same \
+         conversation in a new process.",
+    )
+    .with("agent", agent)
+}
+
 /// `agent`'s session closed, with nothing under way.
 pub fn session_closed(agent: &str) -> Words {
     words("{agent}'s session closed.").with("agent", agent)
@@ -288,8 +305,13 @@ mod tests {
         let (transcript, _) = crate::agents::transcript_since(&state, agent.id, &general, notice, None, None).await.unwrap();
         assert!(transcript.contains(&format!("[Polybius's notice]: {said}")), "{transcript}");
         assert!(transcript.contains("Claude ("), "{transcript}");
-        let caller =
-            crate::agent_tools::Caller { asker: ada.clone(), agent: agent.clone(), folders: Default::default(), place: None };
+        let caller = crate::agent_tools::Caller {
+            asker: ada.clone(),
+            agent: agent.clone(),
+            folders: Default::default(),
+            place: None,
+            request: None,
+        };
         let calls = crate::agent_tools::Calls::default();
         let read =
             crate::agent_tools::call(&state, &caller, &calls, "read", &serde_json::json!({ "from": "#general", "new": false }))
