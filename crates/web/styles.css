@@ -4176,8 +4176,16 @@
 		overflow-wrap: anywhere;
 	}
 
-	.voice-said-text.faint {
+	.voice-said-text.faint,
+	.voice-said-text .faint {
 		color: rgb(var(--faint));
+	}
+
+	/* A timed block's times, before what was said (`attachments::said_html`). */
+	.voice-said-time {
+		color: rgb(var(--faint));
+		font-size: 0.75rem;
+		font-variant-numeric: tabular-nums;
 	}
 
 	/* Still in the box, it is corrected right there: pressed into, typed. */

@@ -763,8 +763,9 @@ pub const MAX_IDLE_COMPACT: u64 = 1_000_000;
 pub const DEFAULT_IDLE_COMPACT: u64 = 250_000;
 
 /// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
-/// only field a `PUT` takes), where that stands now, and the busy file the server's command line named (a path on the
-/// server, empty for none). One model only, Parakeet Redux, on the processor.
+/// only field a `PUT` takes), where that stands now, the busy file the server's command line named (a path on the
+/// server, empty for none), and the corrections applied to every transcript (set with `PUT
+/// /api/transcription/corrections`). One model only, Parakeet Redux, on the processor.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transcription {
     pub on: bool,
@@ -772,6 +773,61 @@ pub struct Transcription {
     pub stands: Standing,
     #[serde(default)]
     pub busy_file: String,
+    #[serde(default)]
+    pub corrections: Vec<Correction>,
+}
+
+/// A correction the admins keep (`Transcription::corrections`): a word or words the model writes wrongly, and what
+/// they should be, applied to every transcript after it is heard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Correction {
+    pub wrong: String,
+    pub right: String,
+}
+
+/// The most corrections kept.
+pub const MAX_CORRECTIONS: usize = 500;
+/// The longest side of a correction, in characters.
+pub const MAX_CORRECTION: usize = 100;
+
+/// The corrections as the settings show them: one a line, `wrong => right`.
+pub fn corrections_text(corrections: &[Correction]) -> String {
+    corrections.iter().map(|c| format!("{} => {}", c.wrong, c.right)).collect::<Vec<_>>().join("\n")
+}
+
+/// The corrections written one a line, `wrong => right` (empty lines left out), checked (`check_corrections`).
+pub fn parse_corrections(text: &str) -> Result<Vec<Correction>, &'static str> {
+    let mut corrections = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((wrong, right)) = line.split_once("=>") else {
+            return Err("Each line is a correction: what the model writes, then => and what it should be.");
+        };
+        corrections.push(Correction { wrong: wrong.trim().to_owned(), right: right.trim().to_owned() });
+    }
+    check_corrections(&corrections)?;
+    Ok(corrections)
+}
+
+/// Whether corrections may be kept: each side some words on one line, `MAX_CORRECTION` characters at most, a wrong
+/// side given once, `MAX_CORRECTIONS` at most.
+pub fn check_corrections(corrections: &[Correction]) -> Result<(), &'static str> {
+    if corrections.len() > MAX_CORRECTIONS {
+        return Err("500 corrections at most.");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for c in corrections {
+        let words = |side: &str| side.chars().any(char::is_alphanumeric) && !side.contains(['\n', '\r']);
+        if !words(&c.wrong) || !words(&c.right) {
+            return Err("Each side of a correction holds a word at least.");
+        }
+        if c.wrong.chars().count() > MAX_CORRECTION || c.right.chars().count() > MAX_CORRECTION {
+            return Err("Each side of a correction is 100 characters at most.");
+        }
+        if !seen.insert(c.wrong.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()) {
+            return Err("Each wrong spelling is corrected once.");
+        }
+    }
+    Ok(())
 }
 
 /// Where transcription stands (`Transcription::stands`).

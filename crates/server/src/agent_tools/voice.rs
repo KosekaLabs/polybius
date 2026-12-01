@@ -5,9 +5,11 @@
 //!   agent reads what was said rather than ask its sender to say it again. What the message keeps is not changed: its
 //!   sender corrects their own transcript.
 //! - **Any audio or video file** (MP3, M4A, MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's attachment, or a
-//!   file in the agent's own folders, an hour at most at a time (`from`, `to` for the rest), in parts of a few minutes,
-//!   so that voice messages are heard between two. Polybius keeps nothing of it: the text is the agent's, to write
-//!   wherever its work needs it.
+//!   file in the agent's own folders, an hour at most at a time (`from`, `to` for the rest), in parts of a few minutes
+//!   (each ending at a whole sentence), so that voice messages are heard between two. Polybius keeps nothing of it:
+//!   the text is the agent's, to write wherever its work needs it.
+//!
+//! Both come as timed blocks (`transcribe::blocks`): speech and pauses with their times, a line each.
 
 use std::path::{Path, PathBuf};
 
@@ -106,8 +108,13 @@ async fn voices(
             "name": voice.name,
             "length": length(voice.duration_ms.map(|ms| ms as f64 / 1000.0)),
             "kept": voice.transcript.as_deref().unwrap_or_default(),
-            "heard": again,
+            "heard": crate::transcribe::written(&again),
         }));
+        if let Some(warning) = crate::transcribe::too_short(&again)
+            && let Some(last) = heard.last_mut()
+        {
+            last["warning"] = json!(warning);
+        }
     }
     Ok(json!({
         "message": id,
@@ -131,8 +138,8 @@ async fn usable(state: &AppState) -> Result<(), String> {
 }
 
 /// The file at `path` (audio, or a video's sound) from `from` seconds to `to` (its end if none, an hour at most),
-/// transcribed a part at a time: each part with where it starts, the file's length, and where to go on from if there is
-/// more.
+/// transcribed a part at a time, each ending at a whole sentence (the next starts there): its blocks of speech and
+/// pauses with their times, the file's length, and where to go on from if there is more.
 #[allow(clippy::cast_precision_loss)]
 async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> Result<Value, String> {
     let measured = path.to_owned();
@@ -145,37 +152,44 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> 
         return Err(format!("It lasts {}: `from` is past its end.", length(Some(total))));
     }
     let end = to.unwrap_or(total).min(total).min(from + AT_ONCE);
-    let mut parts = Vec::new();
+    let mut words = Vec::new();
+    let mut speech = 0.0;
     let mut at = from;
     while at < end {
         let until = (at + PART).min(end);
-        let heard = crate::transcribe::transcript_of_part(state, path, at, Some(until)).await?;
-        let text = heard.text.trim();
-        if !text.is_empty() {
-            parts.push(json!({ "at": length(Some(at)), "text": text }));
-        }
-        at = until;
+        let mut heard = crate::transcribe::transcript_of_part(state, path, at, Some(until)).await?;
+        // (A part before the last ends after its last whole sentence: what follows is heard again with the next.)
+        let (kept, next) =
+            if until < end { crate::transcribe::cut_at_sentence(&heard.words, until) } else { (heard.words.len(), until) };
+        // (The speech of the stretch kept: as much of the part's as it is of the part.)
+        speech += heard.speech * ((next - at) / (until - at)).clamp(0.0, 1.0);
+        heard.words.truncate(kept);
+        words.append(&mut heard.words);
+        at = if next > at { next } else { until };
     }
     let mut answer = json!({
         "model": crate::transcribe::MODEL,
         "length": length(Some(total)),
         "from": length(Some(from)),
         "to": length(Some(end)),
-        "parts": parts,
-        "note": "Polybius keeps none of this: write it wherever the work needs it. A part where no speech was heard is \
-            left out.",
+        "transcript": crate::transcribe::lines(&words),
+        "note": "Polybius keeps none of this: write it wherever the work needs it. Each line is a block, its times \
+            first: what was said, or `…` for a pause (no one spoke for two seconds or more).",
     });
+    if let Some(warning) = crate::transcribe::too_short(&crate::transcribe::Heard { words, speech }) {
+        answer["warning"] = json!(warning);
+    }
     if end < to.unwrap_or(total).min(total) {
         answer["next"] = json!(format!("There is more: ask again with `from` \"{}\".", length(Some(end))));
     }
     Ok(answer)
 }
 
-/// A copy of a file of the agent's own folders (see `drafting::Folders`), for the model to read while it transcribes
-/// it: removed when dropped.
+/// A copy of a file of the agent's own folders or of a channel's data folder, read only ones too (see
+/// `drafting::Folders::open_to_read`), for the model to read while it transcribes it: removed when dropped.
 fn copied(folders: &super::drafting::Folders, given: &str) -> Result<TempCopy, String> {
     use std::io::Write;
-    let (mut file, _) = folders.open(given, LARGEST)?;
+    let (mut file, _) = folders.open_to_read(given, LARGEST)?;
     let path = std::env::temp_dir().join(format!(
         "polybius-transcribe-{}-{}",
         std::process::id(),
@@ -230,13 +244,7 @@ fn seconds_in(arguments: &Value, key: &str) -> Result<Option<f64>, String> {
 
 /// A length or a moment as `read` shows it (`0:08`, `1:02:30`).
 fn length(seconds: Option<f64>) -> String {
-    #[allow(clippy::cast_possible_truncation)]
-    let seconds = seconds.unwrap_or(0.0).max(0.0).floor() as i64;
-    if seconds >= 3600 {
-        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
+    crate::transcribe::clock(seconds.unwrap_or(0.0))
 }
 
 #[cfg(test)]

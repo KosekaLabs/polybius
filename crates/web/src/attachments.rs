@@ -524,6 +524,31 @@ fn voice_said_html(length: &str, said: &str) -> String {
     )
 }
 
+/// A transcript in its menu, escaped: each of its timed blocks a line (`[0:12–0:31] …`, see the server's
+/// `transcribe::blocks`) with its times apart, faint, and a pause's `…` faint too; a transcript with no blocks as it is.
+fn said_html(transcript: &str) -> String {
+    use crate::markdown::escape;
+    transcript
+        .lines()
+        .map(|line| match timed(line) {
+            Some((times, "…")) => {
+                format!(r#"<span class="voice-said-time">{}</span> <span class="faint">…</span>"#, escape(times))
+            }
+            Some((times, said)) => format!(r#"<span class="voice-said-time">{}</span> {}"#, escape(times), escape(said)),
+            None => escape(line),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A transcript's line's times and what it says, if it is a timed block (`[0:12–0:31] …`).
+fn timed(line: &str) -> Option<(&str, &str)> {
+    let (times, said) = line.strip_prefix('[')?.split_once("] ")?;
+    let (from, to) = times.split_once('–')?;
+    let a_time = |t: &str| t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':');
+    (a_time(from) && a_time(to)).then_some((times, said))
+}
+
 /// Shows a chip's preview where it shows whole (`place_preview`): the file's name and size, then the picture or a
 /// card with the file's icon and type. Shown by a tap, a tap on it opens the file.
 fn show_preview(chip: &web_sys::Element, tapped: bool) {
@@ -557,7 +582,7 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     // scrolls under its header, a pill of glass ("Voice message" and its length: `voice_said_html`).
     if chip.has_attribute("data-voice") {
         let said = if chip.has_attribute("data-transcript") {
-            format!(r#"<p class="voice-said-text">{}</p>"#, read("data-transcript"))
+            format!(r#"<p class="voice-said-text">{}</p>"#, said_html(&chip.get_attribute("data-transcript").unwrap_or_default()))
         } else {
             format!(r#"<p class="voice-said-text faint">{}</p>"#, escape(tr("No transcript yet.")))
         };
@@ -1806,6 +1831,19 @@ mod tests {
         let draft = voice_chip_html(&voice(None), None);
         assert!(!draft.contains("data-channel") && !draft.contains("data-transcript"), "{draft}");
         assert_eq!(draft.matches("data-part=").count(), 5);
+    }
+
+    #[test]
+    fn a_transcript_s_timed_blocks_show_their_times_apart() {
+        let html = said_html("[0:00–0:12] Call <Bo>.\n[0:12–0:15] …\n[0:15–0:20] Then Cy.");
+        assert_eq!(
+            html,
+            "<span class=\"voice-said-time\">0:00–0:12</span> Call &lt;Bo&gt;.\n\
+             <span class=\"voice-said-time\">0:12–0:15</span> <span class=\"faint\">…</span>\n\
+             <span class=\"voice-said-time\">0:15–0:20</span> Then Cy."
+        );
+        // A transcript with no blocks, or a line that only looks like one: as it is.
+        assert_eq!(said_html("Call Bo.\n[note] here"), "Call Bo.\n[note] here");
     }
 
     #[test]
