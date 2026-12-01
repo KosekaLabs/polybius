@@ -246,10 +246,12 @@ enum Ask {
     /// sent): what the turn that takes it says goes there.
     Note { place: Place },
     /// Polybius's word carrying on someone's work (`asker`'s) in a place: a job or a watch of theirs ended, a memory of
-    /// theirs is due, work of theirs cut short goes on, an update they asked for went live. A note as well, but the turn
-    /// that takes it works for them, so what it commits may be for them (see `Shared::asked`); it lends no rights (see
+    /// theirs is due, work of theirs cut short goes on, an update they asked for went live; following up their request
+    /// of the message `request`, when it is known (a job or a watch set for it). A note as well, but the turn that takes
+    /// it works for them, so what it commits may be for them (see `Shared::asked`); while it is open, what follows a
+    /// request up (`log`, `task`, the memory, `job`, `watch`) acts for them there, and nothing else does (see
     /// `agent_tools::for_request`).
-    FollowUp { place: Place, asker: Id },
+    FollowUp { place: Place, asker: Id, request: Option<Id> },
     /// A scheduled wake-up, for the head who set it (`head`), in its place: a note of Polybius's as well, whose turn
     /// acts with that head's rights while it is open (see `waking_for`).
     WakeUp { place: Place, head: Id },
@@ -261,14 +263,14 @@ enum Ask {
 pub(crate) const WAKE_UP: &str = "wake-up";
 
 /// What Polybius's words of the kind `kind`, for `asker` in `at`'s place, are in `at`'s agent's session: a scheduled
-/// wake-up for the head who set it, or else (a job's end, a memory due, work carried on…) a follow-up of `asker`'s work,
-/// or a plain note when that work is the agent's own.
-fn told_ask(kind: &str, at: Seat, asker: Id) -> Ask {
+/// wake-up for the head who set it, or else (a job's end, a memory due, work carried on…) a follow-up of `asker`'s work
+/// (of their request of the message `request`, if any), or a plain note when that work is the agent's own.
+fn told_ask(kind: &str, at: Seat, asker: Id, request: Option<Id>) -> Ask {
     let place = at.place;
     match kind {
         WAKE_UP => Ask::WakeUp { place, head: asker },
         _ if asker == at.agent => Ask::Note { place },
-        _ => Ask::FollowUp { place, asker },
+        _ => Ask::FollowUp { place, asker, request },
     }
 }
 
@@ -463,6 +465,39 @@ pub(crate) fn waking_for(agent: Id) -> Option<(Id, Place)> {
         Ask::WakeUp { place, head } => Some((*head, *place)),
         _ => None,
     })
+}
+
+/// Something the agent's session was given and has not answered yet, that its tools may act for (see `open_for`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenAsk {
+    /// The request's message (for a follow-up, the request it follows up, if known).
+    pub message: Option<Id>,
+    pub place: Place,
+    pub asker: Id,
+    /// A follow-up of the asker's work (a job's end, say), not a request of theirs.
+    pub follow_up: bool,
+}
+
+/// What the agent's session was given and has not answered yet, oldest first, that its tools may act for (see
+/// `agent_tools::for_request`): the requests, and the follow-ups of someone's work, outside the places where someone
+/// stopped them. None while no session of its is live: a request accepted but not given to it yet lends nothing.
+pub(crate) fn open_for(agent: Id) -> Vec<OpenAsk> {
+    let Some(handle) = handles().get(&agent).cloned() else { return Vec::new() };
+    let shared = handle.shared();
+    let open = |place: &Place| !shared.dropped.contains(place);
+    shared
+        .asks
+        .iter()
+        .filter_map(|ask| match ask {
+            Ask::Request { message, place, asker, .. } if open(place) => {
+                Some(OpenAsk { message: Some(*message), place: *place, asker: *asker, follow_up: false })
+            }
+            Ask::FollowUp { place, asker, request } if open(place) => {
+                Some(OpenAsk { message: *request, place: *place, asker: *asker, follow_up: true })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The agent's session's handle (`at`'s agent's: its one session, whichever place `at` is).
@@ -790,7 +825,8 @@ async fn told_input(state: &AppState, me: &User, seat: Seat, words: &str) -> Str
 }
 
 /// The agent works on Polybius's own words (`words`, of the kind `kind` as `told` keeps them: a scheduled wake-up, a
-/// job's end) in its resident session in `job`'s place, working for `asker`: into its live
+/// job's end) in its resident session in `job`'s place, working for `asker` (following up their request of the message
+/// `request`, if any): into its live
 /// session there (into its turn under way, or beginning one if it is idle), or in a session that starts there. The
 /// session answers as each turn ends; `closes_when_quiet`: it closes once a turn that took only these words ends with
 /// nothing left running (a scheduled wake-up leaves no idle session behind, only one whose subagents still run).
@@ -801,6 +837,7 @@ pub async fn resident_told(
     me: &User,
     channel: &Channel,
     asker: &User,
+    request: Option<Id>,
     words: &str,
     kind: &'static str,
     job: Job,
@@ -822,7 +859,7 @@ pub async fn resident_told(
         let lock = place_lock(at);
         let sending = lock.lock().await;
         // Its live session takes the words, whatever it works on (the agent's one session, whichever place).
-        if ours(at).is_some() && message_for(at, channel, asker, words, kind).await {
+        if ours(at).is_some() && message_for(at, channel, asker, request, words, kind).await {
             if closes_when_quiet {
                 quiet_closes(at);
             }
@@ -845,7 +882,7 @@ pub async fn resident_told(
             Err(who) => return Err(format!("{who} stopped it")),
         };
         job.started();
-        match start_with(state, agent, me, channel, First::Told { words, kind }, asker, &job, &mut slot).await? {
+        match start_with(state, agent, me, channel, First::Told { words, kind, request }, asker, &job, &mut slot).await? {
             Sent::In => {
                 if closes_when_quiet {
                     quiet_closes(at);
@@ -915,7 +952,7 @@ async fn session_copies(state: &AppState, me: &User, own: Place) -> Result<Vec<C
 #[derive(Clone, Copy)]
 pub(super) enum First<'a> {
     Message { message: &'a Message, again: bool },
-    Told { words: &'a str, kind: &'static str },
+    Told { words: &'a str, kind: &'static str, request: Option<Id> },
 }
 
 /// Starts a place's session, working for `asker`, with a slot, and sends it its first message (`again`: a restart cut
@@ -1033,7 +1070,7 @@ async fn start_with(
         First::Message { message, .. } => {
             Ask::Request { message: message.id, anchor: message.anchor.clone(), place: at.place, asker: asker.id }
         }
-        First::Told { kind, .. } => told_ask(kind, at, asker.id),
+        First::Told { kind, request, .. } => told_ask(kind, at, asker.id, request),
     };
     let shared = Shared {
         slot: None,
@@ -1347,9 +1384,9 @@ async fn message(at: Seat, text: &str, kind: &str, ask: Ask) -> bool {
     say(at, text, ask, false).await
 }
 
-/// `message`, for `asker` in `at`'s place (in `channel`): the agent's session works on it for them, there, from now on
-/// (its tools follow), as for a request of theirs.
-pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, text: &str, kind: &str) -> bool {
+/// `message`, for `asker` in `at`'s place (in `channel`), following up their request of the message `request` if any:
+/// the agent's session works on it for them, there, from now on (its tools follow), as for a request of theirs.
+pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, request: Option<Id>, text: &str, kind: &str) -> bool {
     let Some(handle) = ours(at) else { return false };
     if resident::ending(at.agent) {
         return false;
@@ -1360,7 +1397,7 @@ pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, text:
         return false;
     }
     handle.works_for(at, channel, asker, None);
-    message(at, text, kind, told_ask(kind, at, asker.id)).await
+    message(at, text, kind, told_ask(kind, at, asker.id, request)).await
 }
 
 /// Tells a place's session something of Polybius's own only into the turn
@@ -1750,6 +1787,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
                 agent: me.clone(),
                 folders: kept.folders.clone(),
                 place: Some(focus),
+                request: None,
             };
             let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))?;
             tools.set_jail(kept.jail.clone());
@@ -2864,27 +2902,46 @@ impl Task {
 pub(crate) mod tests {
     use super::*;
 
-    /// A session of `agent`'s in `channel`'s place `place`, its scheduled wake-up for `head` open (sent in, its turn not
-    /// ended), until dropped.
-    pub(crate) struct OpenWakeUp(Arc<Handle>);
+    /// A live session of `agent`'s, begun in `channel`'s place `place`, given what a test opens in it (sent in, its turn
+    /// not ended), until dropped.
+    pub(crate) struct OpenAsks(Arc<Handle>);
 
-    impl OpenWakeUp {
-        pub(crate) fn new(state: &AppState, channel: &Channel, place: Place, agent: &User, head: &User) -> Self {
-            let handle = handle_for(state, channel, place, agent, head, Vec::new());
-            handle.shared().asks.push_back(told_ask(WAKE_UP, Seat::new(place, agent.id), head.id));
+    impl OpenAsks {
+        pub(crate) fn new(state: &AppState, channel: &Channel, place: Place, agent: &User) -> Self {
+            let handle = handle_for(state, channel, place, agent, agent, Vec::new());
             handles().insert(agent.id, handle.clone());
-            OpenWakeUp(handle)
+            OpenAsks(handle)
         }
 
-        /// Its turn ends: the wake-up is answered.
-        pub(crate) fn answered(&self) {
+        /// Its scheduled wake-up for `head`, in `place`.
+        pub(crate) fn wake_up(&self, place: Place, head: Id) {
+            self.0.shared().asks.push_back(told_ask(WAKE_UP, Seat::new(place, self.0.agent), head, None));
+        }
+
+        /// `asker`'s request of the message `message`, in `place`.
+        pub(crate) fn request(&self, message: Id, place: Place, asker: Id) {
+            self.0.shared().asks.push_back(Ask::Request { message, anchor: None, place, asker });
+        }
+
+        /// A follow-up of `asker`'s work in `place` (of their request of the message `request`, if any).
+        pub(crate) fn follow_up(&self, place: Place, asker: Id, request: Option<Id>) {
+            self.0.shared().asks.push_back(told_ask("job", Seat::new(place, self.0.agent), asker, request));
+        }
+
+        /// The turn that took the request of the message `message` ended: it is answered.
+        pub(crate) fn answered(&self, message: Id) {
+            self.0.shared().asks.retain(|ask| !matches!(ask, Ask::Request { message: m, .. } if *m == message));
+        }
+
+        /// Its turn ends: all it was given is answered.
+        pub(crate) fn all_answered(&self) {
             let mut shared = self.0.shared();
             shared.taken = shared.asks.len();
             shared.answer();
         }
     }
 
-    impl Drop for OpenWakeUp {
+    impl Drop for OpenAsks {
         fn drop(&mut self) {
             let mut handles = handles();
             if handles.get(&self.0.agent).is_some_and(|h| Arc::ptr_eq(h, &self.0)) {
@@ -3334,18 +3391,18 @@ pub(crate) mod tests {
         // Ada's request in #team, answered: a call may still name it, for what follows an answer.
         crate::pending::accept(&state.db, 41, there, ada.id, agent.id).await;
         crate::pending::answered(&state.db, agent.id, &[41]).await;
-        let lately = || crate::pending::answered_lately(agent.id).iter().any(|(p, _)| p.message == 41);
-        assert!(lately());
+        let lately = async || crate::pending::answered_lately(&state.db, agent.id).await.iter().any(|(p, _)| p.message == 41);
+        assert!(lately().await);
         // Ada takes it out of #team: its session lets go of the channel (what it holds there coming in), and what it
         // was asked there, open or answered lately, is forgotten.
         let conn = state.db.conn().await;
         conn.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (team.id, agent.id)).await.unwrap();
         drop(conn);
         crate::work::agent_left_channel(&state, agent.id, team.id, "Ada", Duration::from_secs(5)).await;
-        assert!(!lately());
+        assert!(!lately().await);
         // Nothing wakes its session there any more: a job's or a watch's end, work carried on, a note given again.
         let at = Seat::new(there, agent.id);
-        assert!(!message_for(at, &team, ada, "A note from Polybius: your job 1 ended.", "job").await);
+        assert!(!message_for(at, &team, ada, None, "A note from Polybius: your job 1 ended.", "job").await);
         let woken = crate::agent_tools::wake(&state, agent, ada, &team, None, "Your job 1 ended.".into(), "job").await;
         assert!(woken.unwrap_err().contains("no longer work in #team"));
         assert!(handle.shared().asks.is_empty(), "nothing went into its session");
@@ -3706,6 +3763,7 @@ pub(crate) mod tests {
             agent: agent.clone(),
             folders: crate::agent_tools::Folders::default(),
             place: Some(at),
+            request: None,
         };
         let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
         let handle = handle_for(&state, &team, at, &agent, &bo, vec![tools.following()]);
@@ -3740,11 +3798,12 @@ pub(crate) mod tests {
         // Polybius's word carrying on someone's work once its copies came in (a job of Bo's ended, say) is for them, as
         // their request was: until its work comes in again. Carrying on the agent's own work, it is for no one.
         let me = Seat::new(at, agent.id);
-        assert!(matches!(told_ask("job", me, agent.id), Ask::Note { .. }));
+        assert!(matches!(told_ask("job", me, agent.id, None), Ask::Note { .. }));
         for kind in ["job", "watch", "told", "note"] {
-            assert!(matches!(told_ask(kind, me, bo.id), Ask::FollowUp { asker, .. } if asker == bo.id), "{kind}");
+            let told = told_ask(kind, me, bo.id, Some(1));
+            assert!(matches!(told, Ask::FollowUp { asker, request: Some(1), .. } if asker == bo.id), "{kind}");
         }
-        handle.send_asked(told_ask("job", me, bo.id), async { Ok(()) }).await.unwrap();
+        handle.send_asked(told_ask("job", me, bo.id, None), async { Ok(()) }).await.unwrap();
         assert_eq!(handle.askers(), [bo.id]);
         // One cut off midway never went in (a line never finished is never read): it leaves the queue, as one that
         // failed, to be given to the next process.
@@ -3758,8 +3817,10 @@ pub(crate) mod tests {
         assert_eq!(handle.askers(), [bo.id], "answered, it still counts until its work came in");
         handle.shared().brought_in();
         assert!(handle.askers().is_empty());
-        // What it posts through its tools while Cy's request is open is recorded as asked by Cy.
+        // What it posts through its tools while Cy's request is open (given to it) is recorded as asked by Cy.
         crate::pending::accept(&state.db, 2, elsewhere, cy.id, agent.id).await;
+        handle.shared().asks.push_back(Ask::Request { message: 2, anchor: None, place: elsewhere, asker: cy.id });
+        handles().insert(agent.id, handle.clone());
         let call = |request: serde_json::Value| {
             let socket = tools.socket().to_path_buf();
             async move {
@@ -3778,6 +3839,7 @@ pub(crate) mod tests {
         // Back to Bo's request: it works for Bo again, in his thread.
         handle.works_for(Seat::new(at, agent.id), &team, &bo, Some(1));
         assert_eq!((tools.following().now().id, tools.following().place()), (bo.id, Some(at)));
+        handles().remove(&agent.id);
         drop(tools);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
