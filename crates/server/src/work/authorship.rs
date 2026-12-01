@@ -29,13 +29,13 @@
 //! waits for a head's card, and comes in as that party's once approved. A line that names no party of the workspace
 //! (or several) is held the same way, and the notice says so.
 //!
-//! **A commit that changes an agent's instructions** (an `AGENTS.md` or a `CLAUDE.md`, at the repository's root or in
-//! any folder, or anything in a `.claude` folder: see `is_instructions`) is held the same way, whoever it is for and
-//! however it is attributed (see `instructions_changed`): its card is decided by those who decide a proposal for the
-//! channel's instructions (its leads and the workspace's heads), and sits in the channel. Approved, it comes in as
-//! above; denied, it stays out, and the agent is told. Held for both reasons, the card is the heads' (they decide
-//! both). A proposal the agent makes with its `propose` tool (see `approvals`) is another way, which this does not
-//! change.
+//! **A commit that changes an agent's instructions** (an `AGENTS.md`, a `CLAUDE.md` or a `CLAUDE.local.md`, at the
+//! repository's root or in any folder, anything in a `.claude` folder, or the root's `.mcp.json`, whatever their case:
+//! see `is_instructions`) is held the same way, whoever it is for and however it is attributed (see
+//! `instructions_changed`): its card is decided by those who decide a proposal for the channel's instructions (its
+//! leads and the workspace's heads), and sits in the channel. Approved, it comes in as above; denied, it stays out, and
+//! the agent is told. Held for both reasons, the card is the heads' (they decide both). A proposal the agent makes with
+//! its `propose` tool (see `approvals`) is another way, which this does not change.
 //!
 //! The guard is for the agent's work only: people's pushes, imports, merges from the web and pull requests keep their
 //! own rules (people push their own commits).
@@ -64,17 +64,28 @@ pub(crate) const DENIED: &str = "authorship-denied";
 pub(crate) const INSTRUCTIONS_HELD: &str = "instructions";
 pub(crate) const INSTRUCTIONS_DENIED: &str = "instructions-denied";
 /// The files that are an agent's instructions, at a repository's root or in any folder: a channel's own (`AGENTS.md`),
-/// and those Claude Code reads (`CLAUDE.md`).
-const INSTRUCTIONS_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// and those Claude Code reads (`CLAUDE.md`, and `CLAUDE.local.md`, its personal kind).
+const INSTRUCTIONS_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"];
 /// The folder whose every file Claude Code reads as its settings, commands, skills, hooks or agents, wherever it is.
 const INSTRUCTIONS_FOLDER: &str = ".claude";
+/// The file at a repository's root that gives Claude Code the servers of its tools (MCP), which act for it.
+const INSTRUCTIONS_ROOT_FILE: &str = ".mcp.json";
 
-/// Whether the file at `path` (in a repository) instructs an agent: an `AGENTS.md` or a `CLAUDE.md` anywhere, or any
-/// file in a `.claude` folder anywhere. A commit changing one is held for a card (see `instructions_changed`).
+/// Whether the file at `path` (in a repository) instructs an agent: an `AGENTS.md`, a `CLAUDE.md` or a
+/// `CLAUDE.local.md` anywhere, anything in a `.claude` folder anywhere (or a `.claude` itself, a link to a folder, say),
+/// or the root's `.mcp.json`. Names are matched whatever their case, as a file system that ignores it would read them
+/// (`claude.md`, `.CLAUDE/`). A commit changing one is held for a card (see `instructions_changed`).
+///
+/// Only what is changed at those paths is seen. What they reach is not followed: a file a `CLAUDE.md` imports (`@path`)
+/// can be anywhere, and so can the target of a link named as one of them, so a change made there instead is not held.
+/// Following either would mean reading every new commit's whole tree and the files' words, for a guard that is about
+/// the agent changing its instructions in plain sight, not a sandbox (the agent works unrestricted in its container).
 fn is_instructions(path: &str) -> bool {
+    let named = |part: &std::ffi::OsStr, name: &str| part.to_str().is_some_and(|part| part.eq_ignore_ascii_case(name));
     let path = FsPath::new(path);
-    path.file_name().is_some_and(|name| INSTRUCTIONS_FILES.iter().any(|file| name == *file))
-        || path.parent().is_some_and(|folder| folder.components().any(|part| part.as_os_str() == INSTRUCTIONS_FOLDER))
+    path.file_name().is_some_and(|name| INSTRUCTIONS_FILES.iter().any(|file| named(name, file)))
+        || path.components().any(|part| named(part.as_os_str(), INSTRUCTIONS_FOLDER))
+        || named(path.as_os_str(), INSTRUCTIONS_ROOT_FILE)
 }
 /// A branch held only for commits another card held, which a head approved since: the agent merges it as any other.
 const RELEASED: &str = "approved";
@@ -676,7 +687,7 @@ pub(crate) struct Held {
     /// For whom they were made who may not change the channel (`Name (@username)`).
     #[serde(default)]
     pub not_allowed: Vec<String>,
-    /// The instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/…`) they change (each held for it, whatever else).
+    /// The instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/…`, see `is_instructions`) they change (each held for it).
     #[serde(default)]
     pub instructions: Vec<String>,
     /// Once approved, where they went.
@@ -1267,14 +1278,31 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_instructions_are_its_md_files_and_claude_folders_anywhere() {
-        for held in
-            ["AGENTS.md", "docs/AGENTS.md", "CLAUDE.md", "a/b/CLAUDE.md", ".claude/settings.json", "web/.claude/agents/x.md"]
-        {
-            assert!(is_instructions(held), "{held}");
+    fn an_agents_instructions_are_its_md_files_claude_folders_and_mcp_servers_whatever_their_case() {
+        let held = [
+            "AGENTS.md",
+            "docs/AGENTS.md",
+            "CLAUDE.md",
+            "a/b/CLAUDE.md",
+            "CLAUDE.local.md",
+            "web/CLAUDE.local.md",
+            ".claude/settings.json",
+            "web/.claude/agents/x.md",
+            ".claude",
+            ".mcp.json",
+            // (Whatever the case, as a file system that ignores it reads them.)
+            "agents.md",
+            "docs/Claude.md",
+            "claude.LOCAL.md",
+            ".CLAUDE/commands/x.md",
+            ".MCP.json",
+        ];
+        for path in held {
+            assert!(is_instructions(path), "{path}");
         }
-        for free in ["README.md", "agents.md", "claude.md", "src/claude.rs", ".claude", "x/.claudeignore", "my.claude/a"] {
-            assert!(!is_instructions(free), "{free}");
+        let free = ["README.md", "src/claude.rs", "x/.claudeignore", "my.claude/a", "web/.mcp.json", "CLAUDE.md.bak"];
+        for path in free {
+            assert!(!is_instructions(path), "{path}");
         }
     }
 

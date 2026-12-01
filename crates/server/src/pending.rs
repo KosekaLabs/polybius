@@ -77,22 +77,34 @@ pub async fn answered(db: &Db, agent: Id, messages: &[Id]) {
     }
 }
 
-/// Forgets every request kept in a channel's places: the channel is archived or deleted, so none runs again there.
+/// Forgets every request kept in a channel's places: the channel is archived or deleted, so none runs again there, and
+/// none answered there lately may be named by a call any more (see `answered_lately`).
 pub async fn forget_channel(db: &Db, channel_id: Id) {
+    forget_answered(|p| p.place.0 == channel_id);
     let conn = db.conn().await;
     if let Err(e) = conn.execute("DELETE FROM agent_pending WHERE channel_id = ?1", [channel_id]).await {
         tracing::error!("Could not forget the requests to the agent in channel {channel_id}: {e}");
     }
 }
 
-/// Forgets what was asked of the agent `agent` in a channel's places (it was taken out of the channel); what was
-/// asked of the others there stays.
+/// Forgets what was asked of the agent `agent` in a channel's places (it was taken out of the channel), open or
+/// answered lately (no call of its may name one any more, see `answered_lately`); what was asked of the others there
+/// stays.
 pub async fn forget_channel_of(db: &Db, agent: Id, channel_id: Id) {
+    forget_answered(|p| p.agent == agent && p.place.0 == channel_id);
     let conn = db.conn().await;
     let forgotten =
         conn.execute("DELETE FROM agent_pending WHERE channel_id = ?1 AND agent_id = ?2", (channel_id, agent)).await;
     if let Err(e) = forgotten {
         tracing::error!("Could not forget the requests to agent {agent} in channel {channel_id}: {e}");
+    }
+}
+
+/// Forgets the requests answered lately (see `answered_lately`) that `which` picks.
+fn forget_answered(which: impl Fn(&Pending) -> bool) {
+    let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for lately in all.values_mut() {
+        lately.retain(|(p, _)| !which(p));
     }
 }
 
