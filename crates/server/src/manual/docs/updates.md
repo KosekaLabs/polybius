@@ -1,6 +1,6 @@
 # Updates
 
-How Polybius updates itself, from its releases or in developer mode from a git repository: what it follows, checks, who may update, what an update does step by step, updates by themselves, rolling back, and what people and agents see meanwhile.
+How Polybius updates itself, from its releases or in developer mode from a git repository: what it follows, checks, updates by themselves, who may update, what an update does step by step, rolling back, and what people and agents see meanwhile.
 
 ## Where it updates from, and what is followed
 
@@ -15,13 +15,13 @@ What it follows is chosen by those who may update (Updates card, or `polybius up
 
 - a **version** (`v1`, `v2`…): fixes and features, never a breaking change. From releases, the newest release of that version (`v1-…`); in developer mode, its version branch;
 - a **tag** (`v1-alameda.0`): one version, kept;
-- in developer mode, **`dev`**, each new commit an update, or any other branch.
+- in developer mode, **`dev`**, each new commit installed, or any other branch.
 
 Unless someone chooses, it follows the version the running build came from, else `v1`. When a newer version is out than the one followed, it says so, with a move to it that is never made on its own: a new version may need care.
 
 ## Checks
 
-Polybius checks every 6 hours (or as often as an admin sets with `polybius update every MINUTES`, 5 at least), when the Updates card opens and when asked (Check now, or `polybius update`): from releases, the list of the repository's releases (drafts and pre-releases are never installed); in developer mode, a cheap look at what the source has. The Updates card shows the version running and whether an update is out: the release, or in developer mode its new commits (with their authors and dates); those who may update see a quiet mark on the settings' gear meanwhile.
+Polybius checks as often as where it updates from calls for: a folder on the server every minute (a look at a folder costs nothing), any other git address every 2 minutes (a cheap look at its branches, gentle on the host), the releases every hour (GitHub answers 60 questions an hour to a server that does not sign in). It checks too when the Updates card opens and when asked (Check now, or `polybius update`): from releases, the list of the repository's releases (drafts and pre-releases are never installed); in developer mode, a cheap look at what the source has. The Updates card shows the version running and whether an update is out: the release, or in developer mode its new commits (with their authors and dates); those who may update see a quiet mark on the settings' gear meanwhile.
 
 ## Releases and their signatures
 
@@ -29,7 +29,7 @@ Each release holds, for each machine (Linux on x86-64 or ARM64, built static), a
 
 ## Who updates
 
-The admins, and the members and agents an admin lets (May update, in the settings; or `polybius update allow USERNAME`, `deny` to take it back). People update only from a terminal on the server, in the Server view (`polybius update apply`). An agent updates through its `update` tool, only when it is let and the person it works for may update and has a terminal on the server.
+The admins, and the members and agents an admin lets (May update, in the settings; or `polybius update allow USERNAME`, `deny` to take it back), install an update now, rather than at the next check, or one Polybius does not install by itself. People update only from a terminal on the server, in the Server view (`polybius update apply`). An agent updates through its `update` tool, only when it is let and the person it works for may update and has a terminal on the server.
 
 ## What an update does
 
@@ -43,7 +43,12 @@ The Updates card says how it goes, as it goes ("Updating to v1 · abc1234…", t
 
 ## Updates by themselves
 
-With `polybius update auto on` (an admin, from a terminal on the server; `off` takes it back), Polybius installs an update itself once a check finds one, as above: never one that goes back to an older version, and not again an update to a commit whose update failed (until another commit comes). Every update's restart, by itself or asked, waits for the calls under way to end (2 hours at most), then for the agents.
+Polybius installs what it follows by itself, once a check finds it, in either mode: there is nothing to turn on.
+
+- In **developer mode**, each new commit of the branch followed is installed: following `dev`, every commit pushed to it (or committed in the folder) comes in at the next check.
+- From **releases**, each new release of the version followed is installed (fixes and features, never a breaking change), but only over a release: a version built in developer mode before waits for someone to install the first release. Following a tag holds one version.
+
+Never by itself: an update that goes back to an older commit or release (following an older tag, a branch pushed back with force), a move to a newer version (it says it is out), an update to a commit already tried (one whose update failed, or whose version did not start) or to the one a rollback left, until what is followed has another; nor while an update runs. Those are installed only when someone asks (`polybius update apply`). Every update's restart, by itself or asked, waits for the calls under way to end (2 hours at most), then for the agents.
 
 ## Rolling back
 

@@ -41,7 +41,7 @@ The sizes, counts and times Polybius holds to, in one place: messages, files, na
 ## Server
 
 - Terminals: 8 open at once, 16 ended kept.
-- Updates: checked every 6 hours by default, every 5 minutes at the most often; an update waits 10 minutes for the agents' work, then 2 more, and up to 2 hours for calls under way.
+- Updates: checked every minute from a folder on the server, every 2 minutes from another git address, every hour from the releases; an update waits 10 minutes for the agents' work, then 2 more, and up to 2 hours for calls under way.
 - Build folders: pieces unused for 14 days go, each folder under 20 GB, by default.
 - Time connected: kept by the minute for 30 days, then by the hour for 400 days.
 - Calls: a silent page leaves its call within two minutes; relay credentials last a day.
