@@ -1358,7 +1358,9 @@ impl Staged {
     /// Puts the build in place, the binary then the web client, each keeping what was there as `.old`: each in one
     /// step (see `swap_in`, `swap_in_folder`), so a stop never leaves either missing; one between the two leaves the
     /// web client before in place, which the next start puts right (see `web_follows`). If anything fails, what runs is
-    /// as it was, and the copies go.
+    /// as it was, and the copies go; but for the program before, if it cannot be put back once the web client could not
+    /// be put in place: the build is then installed as a stop between the two leaves it (its record kept, the web client
+    /// that goes with it put in place at its start), and the restart goes on.
     fn swap_in(self) -> std::io::Result<Installed> {
         let (exe_new, web_new) = (beside(&self.exe, ".new"), beside(&self.web, ".new"));
         if let Err(e) = swap_in(&exe_new, &self.exe) {
@@ -1367,27 +1369,42 @@ impl Staged {
             return Err(e);
         }
         if let Err(e) = swap_in_folder(&web_new, &self.web) {
-            let _ = renamed(&beside(&self.exe, ".old"), &self.exe);
-            self.web_left();
+            if let Err(back) = renamed(&beside(&self.exe, ".old"), &self.exe) {
+                tracing::error!(
+                    "The web client could not be put in place ({e}), nor the program before back ({back}): the new \
+                     version stays in place, the web client that goes with it put in place at its start"
+                );
+                self.web_left(false);
+                return Ok(Installed { exe: self.exe, web: self.web });
+            }
+            self.web_left(true);
             return Err(e);
         }
         Ok(Installed { exe: self.exe, web: self.web })
     }
 
-    /// What a web client's swap that failed left at `.new` (see `swap_in_folder`), the program before back in place:
-    /// the build staged, which goes; or the web client before, its exchange with the build not undone (the build in
-    /// place), which is never removed (it may be its only copy): it goes beside the one in place, then back in place,
-    /// the build going. If it cannot, it stays beside it, and the next start puts it back (see `web_follows`).
-    fn web_left(&self) {
+    /// What a web client's swap that failed left at `.new` (see `swap_in_folder`), the program before back in place
+    /// (`back`) or not: the build staged, which goes, or stays for the next start to put in place with its program (see
+    /// `web_follows`); or the web client before, its exchange with the build not undone (the build in place), which is
+    /// never removed (it may be its only copy): it goes beside the one in place, and back in place with its program, the
+    /// build going. If it cannot, it stays beside it, and the next start puts it back.
+    fn web_left(&self, back: bool) {
         let (new, old) = (beside(&self.web, ".new"), beside(&self.web, ".old"));
         if std::fs::symlink_metadata(&new).is_err() {
             return;
         }
         if stamped(&new).as_deref() == Some(self.commit.as_str()) {
-            let _ = remove(&new);
+            if back {
+                let _ = remove(&new);
+            }
             return;
         }
-        match remove(&old).and_then(|()| renamed(&new, &old)).and_then(|()| exchange(&self.web)) {
+        let beside_it = remove(&old).and_then(|()| renamed(&new, &old));
+        if beside_it.is_ok() && !back {
+            sync_folder(&self.web);
+            return;
+        }
+        match beside_it.and_then(|()| exchange(&self.web)) {
             Ok(()) => {
                 freshen(&self.web);
                 if stamped(&old).as_deref() == Some(self.commit.as_str()) {
@@ -3570,6 +3587,29 @@ pub(crate) mod tests {
         web_follows(&layout, Some(one), None);
         assert_eq!(served_in(&site), one);
         remove(&site_old).unwrap();
+        // Nor can the program before be put back: the build stays installed, as a stop between the two leaves it, the
+        // web client before beside the one in place, or the build's left for the next start to put in place.
+        for undone in [false, true] {
+            crate::rollback::tests::fail_once(&folder, "web.old");
+            if !undone {
+                crate::rollback::tests::fail_once(&folder, "web.new");
+            }
+            crate::rollback::tests::fail_after(exe.parent().unwrap(), "polybius", 1);
+            let done = staged().swap_in().unwrap();
+            assert_eq!((reads(&exe), reads(&exe_old)), (Some("new binary".into()), Some("old binary".into())));
+            if undone {
+                assert_eq!((served_in(&site), served_in(&site_new)), (one.to_owned(), two.to_owned()));
+            } else {
+                assert_eq!((served_in(&site), served_in(&site_old)), (two.to_owned(), one.to_owned()));
+                assert!(!site_new.exists());
+            }
+            web_follows(&layout, Some(two), Some(one));
+            assert_eq!((served_in(&site), served_in(&site_old)), (two.to_owned(), one.to_owned()));
+            assert!(!site_new.exists());
+            done.undo().unwrap();
+            assert_eq!((reads(&exe), served_in(&site)), (Some("old binary".into()), one.to_owned()));
+            remove(&site_old).unwrap();
+        }
 
         // A stop after the program in place was kept beside itself, before the new one came in its place: the program
         // in place stays, and what is beside it, no version before, goes; a real version before stays.
