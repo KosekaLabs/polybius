@@ -2387,5 +2387,6 @@
 	"Updates from": "Mises à jour depuis",
 	"Releases: the project's signed releases. Developer mode: a git repository, built on the server, for those who develop Polybius.": "Versions publiées : les versions signées du projet. Mode développeur : un dépôt git, compilé sur le serveur, pour qui développe Polybius.",
 	"A version brings its newest release: fixes and features, never a breaking change. A tag stays on one release.": "Une version apporte sa dernière version publiée : corrections et fonctionnalités, jamais de changement incompatible. Un tag reste sur une seule version publiée.",
-	"This version cannot install releases yet: choose developer mode.": "Cette version ne sait pas encore installer les versions publiées : choisissez le mode développeur."
+	"Downloading the release": "Téléchargement de la version publiée",
+	"The releases could not be read: {why}.": "Les versions publiées n’ont pas pu être lues : {why}."
 }
