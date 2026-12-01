@@ -109,9 +109,9 @@ impl Handle {
     /// Queues `ask` among the messages it is to answer and writes its input in (`write`), as one step, under its sending
     /// lock: no other message is queued or written in between, so the queue is always in the order the session takes its
     /// inputs, which is how each turn's answer finds what it answers (by position, see `Shared::answer`). If the write
-    /// fails, the ask leaves the queue again (the last one: nothing else was queued meanwhile), unless it was cut off
-    /// midway (`Refused::Cut`): then it may have gone in, and stays, answered as the session it ended closes. Every
-    /// message the session answers goes in this way; what to write is made ready before (`write` only writes).
+    /// fails, the ask leaves the queue again (the last one: nothing else was queued meanwhile), the message not given:
+    /// cut off midway too (`Refused::Cut`), since a line never finished is never read, and the session is ended for it.
+    /// Every message the session answers goes in this way; what to write is made ready before (`write` only writes).
     async fn send_asked(&self, ask: Ask, write: impl Future<Output = Result<(), Refused>>) -> Result<(), Refused> {
         let _sending = self.sending.lock().await;
         let new = {
@@ -121,21 +121,16 @@ impl Handle {
             shared.asks.push_back(ask);
             new
         };
-        match write.await {
-            // (Cut off midway, it may have gone in, in part: it counts as given, and the session, ended for it, answers
-            // it as it closes, as any it had not answered yet. See `Refused::Cut`.)
-            Err(Refused::Cut(problem)) => {
+        let written = write.await;
+        if let Err(refused) = &written {
+            if let Refused::Cut(problem) = refused {
                 tracing::warn!("Agent {}'s session stopped reading a message ({problem}): it is ended", self.agent);
-                Ok(())
             }
-            Err(refused) => {
-                let mut shared = self.shared();
-                shared.asks.pop_back();
-                shared.asked.retain(|id| Some(*id) != new);
-                Err(refused)
-            }
-            Ok(()) => Ok(()),
+            let mut shared = self.shared();
+            shared.asks.pop_back();
+            shared.asked.retain(|id| Some(*id) != new);
         }
+        written
     }
 
     /// Those its commits may be for (`Copy::askers`): the people whose requests were open in it during the turns since
@@ -2564,6 +2559,9 @@ impl Task {
         let wrote = self.rested();
         let subagents = crate::under_way::running_in(self.at.agent);
         let (working, answered, dropped) = {
+            // (Once no write is under way: one that failed, or was cut off as the session ended, has left the queue,
+            // and is not answered here, see `Handle::send_asked`.)
+            let _written = self.handle.sending.lock().await;
             let mut shared = self.handle.shared();
             let dropped = shared.dropped.clone();
             (!shared.idle(), shared.answer_all(), dropped)
@@ -2575,18 +2573,21 @@ impl Task {
         }
         let first = places.iter().position(|here| !here.requests.is_empty()).unwrap_or(0);
         let restarting = self.restarting && stopped.is_none();
-        // Ended on its own while at work (its harness stopped, nothing asking it to): its work is carried on in a new
-        // process, as after a restart; once in a while at most, so a harness that keeps stopping is not started again
-        // and again.
-        // (Ended because a message to it was cut off midway, see `Refused::Cut`: as if it had stopped on its own.)
-        let ended = working && stopped.is_none() && !restarting && matches!(why, None | Some(Why::Cut));
+        // Ended on its own while at work (its harness stopped, nothing asking it to), or by Polybius as it stopped
+        // reading its input (`cut`, see `Refused::Cut`: the message cut off was not given, and goes to the next process
+        // as any not given does): its work is carried on in a new process, as after a restart; once in a while at most,
+        // so a harness that keeps stopping is not started again and again.
+        let cut = matches!(why, Some(Why::Cut));
+        let ended = working && stopped.is_none() && !restarting && (why.is_none() || cut);
         let carries_on = ended && carry_on_once(self.at);
         let sent_here = wrote.contains(&places[first].place);
         let name = self.me.display_name.as_str();
         let answer = match (&stopped, working) {
             (Some((who, step)), _) => Some(crate::ended::stopped(who, name, step)),
             (None, true) if restarting => Some(crate::ended::cut_short(name)),
+            (None, true) if carries_on && cut => Some(crate::ended::session_cut_carries_on(name)),
             (None, true) if carries_on => Some(crate::ended::session_ended_carries_on(name)),
+            (None, true) if cut => Some(crate::ended::session_cut(name)),
             (None, true) if ended && sent_here => Some(crate::ended::session_ended_after_answering(name)),
             (None, true) => Some(match why {
                 Some(Why::Limit) => {
@@ -2635,9 +2636,9 @@ impl Task {
         self.forget(&places, restarting).await;
         if carries_on {
             let place = places[first].place;
-            tracing::warn!("{}'s session ended on its own while at work (in channel {}): it carries on", self.me.username, place.0);
+            tracing::warn!("{}'s session ended while at work (in channel {}): it carries on", self.me.username, place.0);
             let asker = self.asker_in(place);
-            crate::wakeups::carry_on_ended(&self.state, &self.me, asker, place, sent_here, &subagents);
+            crate::wakeups::carry_on_ended(&self.state, &self.me, asker, place, sent_here, cut, &subagents);
         }
     }
 
@@ -3745,17 +3746,16 @@ pub(crate) mod tests {
         }
         handle.send_asked(told_ask("job", me, bo.id), async { Ok(()) }).await.unwrap();
         assert_eq!(handle.askers(), [bo.id]);
-        // One cut off midway may have gone in: it counts as given, and stays to be answered (the session, ended for it,
-        // answers it as it closes).
+        // One cut off midway never went in (a line never finished is never read): it leaves the queue, as one that
+        // failed, to be given to the next process.
         let cut = Ask::Request { message: 4, anchor: None, place: at, asker: cy.id };
-        handle.send_asked(cut, async { Err(Refused::Cut("it took too long".into())) }).await.unwrap();
-        assert_eq!(handle.askers(), [bo.id, cy.id]);
-        handle.shared().taken = 1;
-        let _ = handle.shared().answer();
+        let refused = handle.send_asked(cut, async { Err(Refused::Cut("it took too long".into())) }).await;
+        assert_eq!(refused, Err(Refused::Cut("it took too long".into())));
+        assert_eq!(handle.askers(), [bo.id]);
         assert_eq!(handle.shared().asks.len(), 1);
         handle.shared().taken = 1;
         let _ = handle.shared().answer();
-        assert_eq!(handle.askers(), [bo.id, cy.id], "answered, it still counts until its work came in");
+        assert_eq!(handle.askers(), [bo.id], "answered, it still counts until its work came in");
         handle.shared().brought_in();
         assert!(handle.askers().is_empty());
         // What it posts through its tools while Cy's request is open is recorded as asked by Cy.
