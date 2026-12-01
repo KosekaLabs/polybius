@@ -13,8 +13,8 @@
 //!   WAV), made mono at 16 kHz, its loudness levelled (`level`), cut where the model hears no speech into pieces of
 //!   25 seconds at most, and each piece transcribed, word by word with their times.
 //! - **Timed blocks** (`blocks`): a transcript is written as its speech and its pauses with their times, a line each,
-//!   for voice messages, files and the agents' `transcribe` alike; a recording heard as one block, with no pause, is
-//!   written as its text alone.
+//!   for voice messages, files and the agents' `transcribe` alike, the quiet before the first word and after the last
+//!   included; a recording heard as one block, with no pause, is written as its text alone.
 //! - **Agents' files:** an agent transcribes any audio or video file it is given or keeps (`agent_tools::voice`), a part
 //!   of a few minutes at a time (`transcript_of_part`: only that part decoded into memory), and Polybius keeps nothing
 //!   of it.
@@ -278,9 +278,9 @@ pub async fn transcript(state: &AppState, path: &Path) -> Result<Heard, String> 
 }
 
 /// What a recording says, as a voice message keeps it: its blocks of speech and pauses with their times, a line each,
-/// or its text alone when it is one block (see `blocks`).
+/// the quiet at its start and end included, or its text alone when it is one block (see `blocks`).
 pub fn written(heard: &Heard) -> String {
-    blocks::written(&blocks::blocks(&heard.words), 0.0)
+    blocks::written(&blocks::blocks(&heard.words, heard.from, heard.to), 0.0)
 }
 
 /// Fewer words than this a minute of speech is far too few: people say well over a hundred.
@@ -307,9 +307,10 @@ pub fn too_short(heard: &Heard) -> Option<String> {
     })
 }
 
-/// Words heard, as blocks with their times, a line each, even one alone (an agent's `transcribe` of a file).
-pub fn lines(words: &[Word]) -> String {
-    blocks::lines(&blocks::blocks(words), 0.0)
+/// What a stretch of a recording says, as blocks with their times, a line each, the quiet at its edges included, even
+/// one alone (an agent's `transcribe` of a file).
+pub fn lines(heard: &Heard) -> String {
+    blocks::lines(&blocks::blocks(&heard.words, heard.from, heard.to), 0.0)
 }
 
 /// Where to cut what was heard of a part of a file ending at `until` seconds, so the next part starts at a whole
@@ -704,10 +705,16 @@ mod tests {
         let heard = |words: usize, speech: f64| Heard {
             words: (0..words).map(|i| Word { from: i as f64, to: i as f64 + 0.5, text: "word".into() }).collect(),
             speech,
+            from: 0.0,
+            to: words as f64,
         };
         // 10 words for a minute of speech: far too few.
         let warning = too_short(&heard(10, 60.0)).unwrap();
         assert!(warning.contains("10 words for 1:00 of speech (10 a minute"), "{warning}");
+        // The same with a long quiet after them: told still, and the quiet is a pause of its own.
+        let quiet = Heard { to: 90.0, ..heard(10, 60.0) };
+        assert_eq!(too_short(&quiet), Some(warning));
+        assert!(written(&quiet).ends_with("\n[0:09–1:30] …"), "{}", written(&quiet));
         // As many as people say, or too little speech to tell: nothing.
         assert_eq!(too_short(&heard(120, 60.0)), None);
         assert_eq!(too_short(&heard(2, 15.0)), None);
@@ -1018,7 +1025,7 @@ mod tests {
         }
         eprintln!("{at:.0} s heard in {:.0} s", started.elapsed().as_secs_f64());
         // The blocks that overlap the stretch, as the transcript writes them.
-        let said = lines_of(&words, stretch[0], stretch[1]);
+        let said = lines_of(&Heard { words, speech: 0.0, from: 0.0, to: at }, stretch[0], stretch[1]);
         eprintln!("{said}");
         for wanted in lines.map(str::trim).filter(|l| !l.is_empty()) {
             assert!(said.contains(wanted), "{wanted:?} is not in {said:?}");
@@ -1026,8 +1033,8 @@ mod tests {
     }
 
     /// The transcript's lines (`lines`) whose blocks overlap `from` to `to`, for a person to read.
-    fn lines_of(words: &[Word], from: f64, to: f64) -> String {
-        lines(words)
+    fn lines_of(heard: &Heard, from: f64, to: f64) -> String {
+        lines(heard)
             .lines()
             .filter(|line| {
                 let times = line.trim_start_matches('[').split(']').next().unwrap_or_default();
