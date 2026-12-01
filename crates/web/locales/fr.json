@@ -2333,6 +2333,7 @@
 	"Each hint holds a word at least.": "Chaque indice contient au moins un mot.",
 	"Each hint is 100 characters at most.": "Chaque indice fait 100 caractères au plus.",
 	"Each hint is given once.": "Chaque indice n’est donné qu’une fois.",
+	"“{hint}” holds a character the model never writes.": "« {hint} » contient un caractère que le modèle n’écrit jamais.",
 	"A letter, a digit, a symbol or a key that moves the caret is refused alone, or with Shift or Alt (⌥) alone: hold another modifier with it, or choose a key that types nothing.": "Une lettre, un chiffre, un symbole ou une touche qui déplace le curseur est refusé seul, ou avec Maj ou Alt (⌥) seuls : ajoutez-y une autre touche de modification, ou choisissez une touche qui n’écrit rien.",
 	"That is a shortcut of the system or the browser: choose another.": "C’est un raccourci du système ou du navigateur : choisissez-en un autre.",
 	"right ⌥ Option": "⌥ Option de droite",

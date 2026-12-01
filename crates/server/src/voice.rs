@@ -46,9 +46,11 @@ fn kept_live(id: Id, heard_live: Option<Result<Heard, String>>) -> Option<Heard>
 pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
     tokio::spawn(async move {
         let path = file_path(&state.layout.files(), id);
+        // (One wait for the model in all: what is left of it after the live recording's rest, for the whole.)
+        let until = crate::transcribe::deadline();
         let heard_live = match &live {
             Some((owner, key)) if !crate::transcribe::by_command() => {
-                crate::transcribe::live::finish(&state, *owner, key, &path).await
+                crate::transcribe::live::finish(&state, *owner, key, &path, until).await
             }
             _ => None,
         };
@@ -60,7 +62,7 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
             // (The admins' corrections, on what the command printed too.)
             crate::transcribe::corrected_text(&state, &by_command(id, &path).await).await
         } else if crate::transcribe::on(&state).await {
-            match crate::transcribe::transcript(&state, &path).await {
+            match crate::transcribe::transcript(&state, &path, until).await {
                 Ok(whole) => crate::transcribe::written(heard.insert(whole)),
                 Err(problem) => {
                     tracing::warn!("The transcription of {id} failed: {problem}");
@@ -289,7 +291,8 @@ mod tests {
     // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
     #[test]
     fn a_live_transcription_amiss_is_transcribed_whole() {
-        let heard = Heard { words: vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }], speech: 1.0 };
+        let words = vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }];
+        let heard = Heard { words, speech: 1.0, from: 0.0, to: 1.2 };
         assert_eq!(kept_live(1, Some(Ok(heard.clone()))), Some(heard));
         assert_eq!(kept_live(1, Some(Err("nothing heard".into()))), None);
         assert_eq!(kept_live(1, None), None);
