@@ -1039,7 +1039,7 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
             let to = staged(to);
             std::fs::create_dir_all(to.parent().unwrap_or(FsPath::new("/")))?;
             if kind.is_dir() {
-                copy_plain(from, &to)?;
+                copy_folder(from, &to, copy_timed)?;
             } else if kind.is_file() {
                 copy_timed(from, &to)?;
             }
@@ -1093,16 +1093,22 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     Ok(set_aside)
 }
 
-/// Copies a folder as it is (no links, each file with its time), for a restore.
+/// Copies a folder as it is (no links), for a restore.
 pub fn copy_plain(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    copy_folder(from, to, |from, to| std::fs::copy(from, to).map(drop))
+}
+
+/// Copies a folder as it is (no links), each file by `file`: plainly (`copy_plain`), or with its time (`copy_timed`,
+/// for what a restore puts back).
+fn copy_folder(from: &FsPath, to: &FsPath, file: fn(&FsPath, &FsPath) -> std::io::Result<()>) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)?.flatten() {
         let (source, target) = (entry.path(), to.join(entry.file_name()));
         let kind = std::fs::symlink_metadata(&source)?;
         if kind.is_dir() {
-            copy_plain(&source, &target)?;
+            copy_folder(&source, &target, file)?;
         } else if kind.is_file() {
-            copy_timed(&source, &target)?;
+            file(&source, &target)?;
         }
     }
     Ok(())
