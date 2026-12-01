@@ -1,5 +1,5 @@
-//! The agents' browser: one headless browser on the server (Chrome for Testing's `chrome-headless-shell`, downloaded on
-//! first use beside the models, or the one `POLYBIUS_BROWSER` names), contained (see `work::browser`), driven over the
+//! The agents' browser: one headless browser on the server (Chromium's headless shell, which Playwright installs with
+//! the tools, or the one `POLYBIUS_BROWSER` names), contained (see `work::browser`), driven over the
 //! DevTools protocol through a pipe (no port anyone else could reach). Each agent browses in a profile of its own (a
 //! browser context: its cookies and logins apart from every other agent's), in tabs of its own, as people have
 //! terminals: it lists them (only its own, and those shared with it), names them, closes them, and shares one with
@@ -32,12 +32,6 @@ use tokio::sync::{broadcast, oneshot};
 use crate::layout::Layout;
 
 pub mod watching;
-
-/// Where Chrome for Testing says which version is the latest good one, with where to download it.
-const VERSIONS: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
-
-/// The browser's program, inside the folder its archive unpacks to.
-const PROGRAM: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
 
 /// The most tabs an agent keeps open of its own.
 pub const MOST_TABS: usize = 12;
@@ -171,8 +165,6 @@ const ACTIONS_KEPT: usize = 40;
 
 static BROWSER: LazyLock<tokio::sync::Mutex<Browser>> = LazyLock::new(Default::default);
 
-/// One download of the browser at a time.
-static DOWNLOADING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// Each run of the browser, numbered.
 static RUNS: AtomicU64 = AtomicU64::new(1);
@@ -248,70 +240,20 @@ fn above_pipe(fd: OwnedFd) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }
 
-/// The browser's program: `POLYBIUS_BROWSER`, else Chrome for Testing's headless shell, downloaded on first use.
+/// The browser's program: `POLYBIUS_BROWSER`, else the headless shell of Chromium that Playwright installs with the
+/// tools (see `tools`), the version in use.
 pub(crate) async fn program(layout: &Layout) -> Result<PathBuf, String> {
     if let Some(configured) = std::env::var_os("POLYBIUS_BROWSER").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(configured));
     }
-    let folder = layout.browser().join("engine");
-    let program = folder.join(PROGRAM);
-    if program.is_file() {
-        return Ok(program);
-    }
-    let _one = DOWNLOADING.lock().await;
-    if program.is_file() {
-        return Ok(program);
-    }
-    if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
-        return Err("there is no headless browser to download for this server's system: name one with POLYBIUS_BROWSER".into());
-    }
-    tracing::info!("Downloading the agents' browser");
-    let client = reqwest::Client::new();
-    let versions: Value = client
-        .get(VERSIONS)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let url = versions["channels"]["Stable"]["downloads"]["chrome-headless-shell"]
-        .as_array()
-        .and_then(|all| all.iter().find(|d| d["platform"] == "linux64"))
-        .and_then(|d| d["url"].as_str())
-        .ok_or("Chrome for Testing names no headless browser for Linux")?
-        .to_owned();
-    tokio::fs::create_dir_all(&folder).await.map_err(|e| format!("could not make {}: {e}", folder.display()))?;
-    let archive = folder.join("download.zip.part");
-    let mut response = client.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
-    let mut file = tokio::fs::File::create(&archive).await.map_err(|e| e.to_string())?;
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| e.to_string())?;
-    }
-    tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| e.to_string())?;
-    drop(file);
-    // Unpacked aside, then put in place whole.
-    let (unpacking, into) = (folder.join("unpacking"), folder.clone());
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let _ = std::fs::remove_dir_all(&unpacking);
-        let zip = std::fs::File::open(&archive).map_err(|e| e.to_string())?;
-        zip::ZipArchive::new(zip).and_then(|mut zip| zip.extract(&unpacking)).map_err(|e| e.to_string())?;
-        for entry in std::fs::read_dir(&unpacking).map_err(|e| e.to_string())?.flatten() {
-            let target = into.join(entry.file_name());
-            let _ = std::fs::remove_dir_all(&target);
-            std::fs::rename(entry.path(), target).map_err(|e| e.to_string())?;
-        }
-        let _ = std::fs::remove_dir_all(&unpacking);
-        let _ = std::fs::remove_file(&archive);
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    if !program.is_file() {
-        return Err("the browser's archive held no program where it should".into());
-    }
-    tracing::info!("The agents' browser is downloaded");
+    let (_, at) = crate::tools::current(layout, "playwright")
+        .ok_or("Playwright is not installed with the tools (polybius tools install node playwright)")?;
+    let program = crate::tools::headless_shell(&at).ok_or("Playwright's folder holds no Chromium headless shell")?;
+    // (The browser downloaded on first use before the tools had one goes, once.)
+    static LEFT: std::sync::Once = std::sync::Once::new();
+    LEFT.call_once(|| {
+        let _ = std::fs::remove_dir_all(layout.browser().join("engine"));
+    });
     Ok(program)
 }
 

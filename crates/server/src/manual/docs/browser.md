@@ -4,7 +4,7 @@ The web browser agents use for pages that need a person's hands: their tabs, how
 
 ## What it is
 
-One headless browser on the server, contained like the agents, downloaded on first use. Each agent browses in a profile of its own (its cookies and logins apart from every other agent's), in tabs of its own: up to 12. It is for what fetching a page cannot do: logins, forms, pages drawn by scripts, dashboards.
+One headless browser on the server, contained like the agents: Chromium's headless shell, which Playwright installs with the tools (see `polybius tools`). Each agent browses in a profile of its own (its cookies and logins apart from every other agent's), in tabs of its own: up to 12. It is for what fetching a page cannot do: logins, forms, pages drawn by scripts, dashboards.
 
 ## How a page reaches an agent
 
