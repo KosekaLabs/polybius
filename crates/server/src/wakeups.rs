@@ -4,10 +4,13 @@
 //! conversation with that head, which only the two of them see. The agent says something only through its tools;
 //! nothing else is posted, but where its changes went.
 //!
-//! They are kept in the settings (`agent_wake_{agent}`). At the first start with none kept, the first agent's come from
-//! `POLYBIUS_AGENT_WAKE` (minutes, or `on` for every hour), and from then on the settings rule. A change applies at
-//! once. When each wake-up starts is kept too, so the rhythm goes on across restarts and changes: the next one comes one
-//! interval after the last one started, or soon when that is past.
+//! They are kept in the settings (`agent_wake_{agent}`), off until a head turns them on (a new agent's too). At the
+//! first start with none kept, the first agent's come from `POLYBIUS_AGENT_WAKE` (minutes, or `on` for every hour), and
+//! from then on the settings rule. A change applies at once. When each wake-up starts is kept too, so the rhythm goes on
+//! across restarts and changes: the next one comes one interval after the last one started, or soon when that is past.
+//! A restart wakes no one for itself: an agent is woken after it only where its work was cut short, or where it started
+//! the update (see `after_restart`); the wake-ups' thread, and the notice that opens it, are made only by a scheduled
+//! wake-up (see `agents::wake_up`).
 
 use polybius_protocol::words::words;
 use std::{
@@ -159,24 +162,6 @@ async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
     Ok(plan)
 }
 
-/// An agent a head (`by`) just added: its wake-ups on from the start, every hour (`DEFAULT_WAKE_MINUTES`), with that
-/// head's rights, unless some are kept for it already.
-pub async fn on_for_new_agent(state: &AppState, agent: Id, by: Id) {
-    let kept = match stored(state, agent).await {
-        Ok(kept) => kept,
-        Err(e) => {
-            tracing::warn!("The new agent's wake-ups could not be read: {e}");
-            return;
-        }
-    };
-    if kept.is_none() {
-        let plan = Plan { on: true, minutes: DEFAULT_WAKE_MINUTES, by: Some(by) };
-        if let Err(e) = store(state, agent, &plan).await {
-            tracing::warn!("The new agent's wake-ups could not be turned on: {e}");
-        }
-    }
-}
-
 /// The wake-ups each agent is to have, as they change: sent by the settings to the task that wakes it. By workspace (by
 /// its number) and agent.
 static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
@@ -184,8 +169,8 @@ static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
 /// Each agent's plan, by workspace and agent.
 type Plans = std::collections::HashMap<(Id, Id), watch::Sender<Plan>>;
 
-/// Starts the wake-ups of every agent of the workspace, as the server starts (see `start_agent`): each is woken once
-/// the server serves, whatever its wake-ups (see `after_restart`).
+/// Starts the wake-ups of every agent of the workspace, as the server starts (see `start_agent`): once the server
+/// serves, each carries on what the restart cut short, if anything (see `after_restart`).
 pub fn start(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -205,20 +190,20 @@ static STARTED: LazyLock<watch::Sender<Option<String>>> = LazyLock::new(|| watch
 const SERVING_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// The server serves (see `deploy::started`): `said`, what the restart was (`updated to dev · abc1234 by Ada`), goes
-/// to every agent as it is woken.
+/// to every agent woken to carry on after it.
 pub fn serving(said: String) {
     STARTED.send_replace(Some(said));
 }
 
-/// The agent's first wake-up after the server started, once it serves (`serving`), whatever its wake-ups: it carries on
-/// in each place where the restart cut its work short (unless a request kept there runs again by itself), and is woken
-/// in its wake-ups' thread when nothing of its was cut short, in its one session: an agent that ended its turn to let an update restart Polybius, as `update`
-/// asks, carries its work on. Answers whether it was woken there (the rhythm of its wake-ups goes on from then).
-async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
+/// What the agent does once the server it restarted with serves (`serving`): it carries on in each place where the
+/// restart cut its work short (unless a request kept there runs again by itself), and where it started the update and
+/// ended its turn for it, as `update` asks. With nothing of its cut short, it is not woken at all: its wake-ups, if on,
+/// go on at their rhythm, the next one an interval after the last. Answers the places it carries on in.
+async fn after_restart(state: &AppState, agent: &User) -> Vec<crate::jobs::Place> {
     let mut serving = STARTED.subscribe();
     let said = match tokio::time::timeout(SERVING_WAIT, serving.wait_for(Option::is_some)).await {
         Ok(Ok(said)) => said.clone().unwrap_or_default(),
-        _ => return false,
+        _ => return Vec::new(),
     };
     // (Sessions its keepers still hold, which the server did not take back, end first: their work is carried on anew.
     // Those taken back were before the server served.)
@@ -228,17 +213,23 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
         tracing::info!("{left} of {}'s sessions its keepers held were not taken back, and ended", agent.username);
     }
     if !works(state, agent.id).await {
-        return false;
+        return Vec::new();
     }
+    carry_on_after(state, agent, &said).await
+}
+
+/// Where the agent carries on after the restart `said` (see `after_restart`): each place where the restart cut its
+/// work short and no request kept there runs again by itself, and where it started the update. Nowhere else, and never
+/// in its wake-ups' thread. Answers those places.
+async fn carry_on_after(state: &AppState, agent: &User, said: &str) -> Vec<crate::jobs::Place> {
     let at = crate::db::utc(now());
     let at = at.get(11..16).unwrap_or(&at).to_owned();
     let pending = crate::pending::all(&state.db).await;
-    let mut carried = false;
+    let mut carried = Vec::new();
     let mut updated_from = take_updated_from(state, agent.id).await;
     // (Where a session of its was taken back after the restart, its work goes on.)
     let kept_on = |_place| crate::resident::is_live(agent.id) && crate::resident::is_kept(agent.id);
     for cut in crate::under_way::take(&state.db, agent.id, kept_on).await {
-        carried = true;
         // (Where it started the update, the work cut short is carried on: told once.)
         if updated_from.is_some_and(|(place, _)| place == cut.place) {
             updated_from = None;
@@ -247,43 +238,21 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
         if pending.iter().any(|p| p.place == cut.place && p.agent == agent.id) {
             continue;
         }
-        let words = carry_on_words(&at, &said, &cut);
+        carried.push(cut.place);
+        let words = carry_on_words(&at, said, &cut);
         let (state, agent) = (state.clone(), agent.clone());
         let what = "to carry on after the restart";
         tokio::spawn(async move { carry_on(&state, &agent, cut.asker, cut.place, &words, what).await });
     }
     // Where it started the update and ended its turn for it: woken there, to see it live and carry on.
     if let Some((place, asker)) = updated_from {
-        let words = updated_words(&at, &said);
+        carried.push(place);
+        let words = updated_words(&at, said);
         let (state, agent) = (state.clone(), agent.clone());
         let what = "to carry on after its update";
         tokio::spawn(async move { carry_on(&state, &agent, asker, place, &words, what).await });
-        carried = true;
     }
-    if carried {
-        return false;
-    }
-    let words = restart_words(&at, &said);
-    if let Err(problem) = crate::db::set_setting(&state.db, &last_key(agent.id), Some(&now().to_string())).await {
-        tracing::warn!("The agent could not note its wake-up: {problem}");
-    }
-    if let Err(problem) = crate::agents::wake_up_saying(state, agent, plan.by, &words).await {
-        tracing::warn!("{} could not be woken after the restart: {problem}", agent.username);
-    }
-    true
-}
-
-/// What an agent is told as it is woken in its wake-ups' thread after a restart that cut nothing of its short (`at`:
-/// when Polybius was back; `said`: what the restart was).
-fn restart_words(at: &str, said: &str) -> String {
-    format!(
-        "No one has written: Polybius restarted at {at} UTC ({said}), and wakes every agent after a restart. Nothing of \
-         yours was cut short. Carry on with what is under way, by your memory and the workspace's {instructions} \
-         (`session` shows what runs now, `unmerged` what waits): if you started this update, see that it is live, say \
-         so to whoever should know, and go on with your work. Say something only with your workspace tools; if \
-         nothing needs anyone, send nothing and answer only the word quiet.",
-        instructions = crate::work::INSTRUCTIONS
-    )
+    carried
 }
 
 /// What the agent is told where it started the update Polybius is back from (`at`: when; `said`: what the restart was).
@@ -397,8 +366,7 @@ fn start_agent_with(state: &AppState, agent: &User, at_start: bool) {
             plans.insert((state.workspace.id, agent.id), tx);
         }
         if at_start {
-            let plan = rx.borrow().clone();
-            after_restart(&state, &agent, &plan).await;
+            after_restart(&state, &agent).await;
         }
         loop {
             let plan = rx.borrow_and_update().clone();
@@ -699,17 +667,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_agent_wakes_up_every_hour_and_is_told_what_a_restart_cut_short() {
-        let (state, data, users) = crate::deploy::tests::people("wakeups-new").await;
+    async fn a_new_agent_has_its_wake_ups_off() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("wakeups-new").await;
+        let ada = &users[0];
+        let aria = crate::agents::another(&state, ada, "aria").await;
+        let Json(shown) = view(State(state.clone()), CurrentUser(ada.clone()), Path(aria.id)).await.unwrap();
+        assert!(!shown.on, "off until a head turns them on");
+        assert_eq!(seed(&state, aria.id).await.unwrap(), Plan::default());
+        assert_eq!(next(&state, aria.id).await, None, "no wake-up is due");
+        stop_agent(&state, aria.id);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_restart_with_nothing_cut_short_wakes_no_one() {
+        let (state, data, users) = crate::deploy::tests::people("wakeups-restart").await;
         let (ada, claude) = (&users[0], &users[3]);
-        // Added by a head: on from the start, every hour, with that head's rights; a plan kept already stays.
-        on_for_new_agent(&state, claude.id, ada.id).await;
-        let plan = Plan { on: true, minutes: 60, by: Some(ada.id) };
-        assert_eq!(stored(&state, claude.id).await.unwrap(), Some(plan.clone()));
-        store(&state, claude.id, &Plan { on: false, minutes: 90, by: None }).await.unwrap();
-        on_for_new_agent(&state, claude.id, ada.id).await;
-        assert_eq!(stored(&state, claude.id).await.unwrap(), Some(Plan { on: false, minutes: 90, by: None }));
-        // What it is told where a restart cut its work short.
+        // With its wake-ups on, every hour, the last an hour and a half ago.
+        store(&state, claude.id, &Plan { on: true, minutes: 60, by: Some(ada.id) }).await.unwrap();
+        let last = now() - 90 * 60_000;
+        crate::db::set_setting(&state.db, &last_key(claude.id), Some(&last.to_string())).await.unwrap();
+        assert_eq!(carry_on_after(&state, claude, "updated to dev · abc1234 by Ada").await, Vec::new(), "carried on nowhere");
+        // Not woken: no wake-ups thread made, no wake-up counted; its rhythm goes on as kept.
+        assert_eq!(crate::db::setting(&state.db, &place_key(claude.id)).await.unwrap(), None);
+        assert_eq!(last_wake(&state, claude.id).await, Some(last));
+        // (Its next one is overdue: it comes after the grace, as the rhythm kept says.)
+        assert_eq!(until_next_wake(last_wake(&state, claude.id).await, now(), period(60)), WAKE_GRACE);
+        // Where its work was cut short, or where it started the update, it carries on: there only.
+        crate::under_way::begin(&state.db, claude.id, (5, None), ada.id).await;
+        updated_from(&state, claude.id, (5, Some(9)), ada.id).await;
+        let carried = carry_on_after(&state, claude, "updated to dev · abc1234 by Ada").await;
+        assert_eq!(carried, [(5, None), (5, Some(9))]);
+        assert_eq!(crate::db::setting(&state.db, &place_key(claude.id)).await.unwrap(), None);
+        // What it is told where a restart did cut its work short.
         let cut = crate::under_way::UnderWay {
             place: (5, None),
             asker: ada.id,
@@ -719,10 +710,20 @@ mod tests {
         let words = carry_on_words("10:11", "updated to dev · abc1234 by Ada", &cut);
         assert!(words.starts_with("Polybius restarted at 10:11 UTC (updated to dev · abc1234 by Ada)"), "{words}");
         assert!(words.contains("under way since 22:13 UTC") && words.contains("\"Run the tests\" (in the background)"));
-        // With nothing cut short, it is woken all the same, to carry on (the one who updated, to see it live).
-        let words = restart_words("10:11", "updated to dev · abc1234 by Ada");
-        assert!(words.starts_with("No one has written: Polybius restarted at 10:11 UTC (updated to dev · abc1234 by Ada)"));
-        assert!(words.contains("wakes every agent") && words.contains("if you started this update, see that it is live"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_wake_ups_thread_opens_saying_their_real_interval() {
+        let (state, data, users) = crate::deploy::tests::people("wakeups-thread").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let (channel, root) = crate::agents::wake_thread(&state, claude, ada, 30).await.unwrap();
+        let opening = crate::chat::message_by_id(&state.db, root).await.unwrap().unwrap();
+        assert_eq!(opening.channel_id, channel.id);
+        assert!(opening.body.contains("wakes up here every 30 minutes"), "{}", opening.body);
+        // Made once: the next wake-up goes on in it.
+        assert_eq!(crate::agents::wake_thread(&state, claude, ada, 90).await.unwrap().1, root);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

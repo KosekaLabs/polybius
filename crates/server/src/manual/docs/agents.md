@@ -28,7 +28,7 @@ Whatever it is asked is kept until its answer is posted: after a restart, unansw
 
 ## Wake-ups
 
-A head may set an agent to wake up on its own, every so often (from 5 minutes to a week): each wake-up is a turn in a thread of its direct conversation with that head, with that head's rights, where it does what is due by its memory and the workspace's instructions, and writes only when something needs a person. An agent also wakes when a memory of its comes due, when a job or a watch of its ends, and when a card it asked is decided.
+A head may set an agent to wake up on its own, every so often (from 5 minutes to a week); wake-ups are off until a head turns them on, a new agent's too. Each wake-up is a turn in a thread of its direct conversation with that head, with that head's rights, where it does what is due by its memory and the workspace's instructions, and writes only when something needs a person. An agent also wakes when a memory of its comes due, when a job or a watch of its ends, and when a card it asked is decided. After a restart of Polybius, it is woken only where the restart cut its work short, or where it started the update; otherwise it is not woken, and its wake-ups keep their rhythm.
 
 ## Subagents and background work
 

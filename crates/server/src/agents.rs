@@ -853,8 +853,7 @@ pub(crate) async fn make(
     for person in crate::auth::all_users(&state.db).await?.into_iter().filter(|u| !u.is_agent) {
         open_direct_between(state, &user, person.id).await;
     }
-    // Its wake-ups on from the start, every hour, with the rights of the head who added it.
-    crate::wakeups::on_for_new_agent(state, user.id, me.id).await;
+    // Its wake-ups, off until a head turns them on, followed from now on.
     crate::wakeups::start_agent(state, &user);
     tracing::info!("{} made the agent {} (@{})", me.username, user.display_name, user.username);
     Ok(user)
@@ -1306,22 +1305,12 @@ async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bo
     carry(&state, &config, &agent, channel, message, again).await;
 }
 
-/// One scheduled wake-up (see `wakeups`): the agent `agent` starts on its own, tied to no channel, with the rights of the head
-/// who turned its wake-ups on (`by`, while they are a head; else the workspace's first head), in a thread of its direct
-/// conversation with them, which goes on from one wake-up to the next. It says something only with its tools: its final
-/// text is never posted, only where its changes went.
+/// One scheduled wake-up (see `wakeups`), its wake-ups being on every `minutes`: the agent `agent` starts on its own,
+/// tied to no channel, with the rights of the head who turned its wake-ups on (`by`, while they are a head; else the
+/// workspace's first head), in a thread of its direct conversation with them, which goes on from one wake-up to the
+/// next (see `wake_thread`). It says something only with its tools: its final text is never posted, only where its
+/// changes went. Nothing else wakes it there.
 pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Option<Id>) -> Result<(), String> {
-    wake_up_with(state, agent, minutes, by, None).await
-}
-
-/// A wake-up of the agent `agent` in its wake-ups' thread (see `wake_up`) for something Polybius says (`words`): the
-/// server restarted, say (see `wakeups::after_restart`).
-pub(crate) async fn wake_up_saying(state: &AppState, agent: &User, by: Option<Id>, words: &str) -> Result<(), String> {
-    wake_up_with(state, agent, polybius_protocol::DEFAULT_WAKE_MINUTES, by, Some(words)).await
-}
-
-/// `wake_up`, told `told` rather than that it is its scheduled wake-up, when given.
-async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<Id>, told: Option<&str>) -> Result<(), String> {
     let config = config_of(&state.db, agent).await.ok_or("there is no agent")?;
     // (In its own folders.)
     let state = &state_for(state, agent.id).await;
@@ -1338,44 +1327,24 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
         .cloned()
         .ok_or("the workspace has no head")?;
     let every = crate::wakeups::every(minutes);
-    let (channel, _) = crate::chat::direct_between(state, agent.id, head.id).await.map_err(said)?;
-    // Its thread there, made the first time (and again if it was deleted, or when they are another head's).
-    let key = crate::wakeups::place_key(agent.id);
-    let kept = crate::db::setting(&state.db, &key).await.map_err(said)?.and_then(|place| {
-        let (channel_id, root) = place.split_once(' ')?;
-        Some((channel_id.parse::<Id>().ok()?, root.parse::<Id>().ok()?))
-    });
-    let root = match kept {
-        Some((channel_id, id))
-            if channel_id == channel.id && crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some() =>
-        {
-            id
-        }
-        _ => {
-            // (Polybius's words, as a notice of its own: the agent's come in the thread.)
-            let body = crate::wakeups::opening_words(&agent.display_name, &head.display_name, minutes);
-            let root = crate::chat::post_notice(state, channel.id, &agent, None, &body.into()).await.map_err(said)?;
-            crate::db::set_setting(&state.db, &key, Some(&format!("{} {}", channel.id, root.id))).await.map_err(said)?;
-            root.id
-        }
-    };
+    let (channel, root) = wake_thread(state, &agent, &head, minutes).await?;
     // It goes into the agent's one session, for the head it is for (whose rights it has).
     let place = (channel.id, Some(root));
-    let why = if told.is_some() { "Woken" } else { "Woken on its schedule" };
-    let entry = crate::logbook::Entry::new(crate::logbook::kind::WAKE, &agent.display_name, format!("{why}, for {}.", head.display_name));
+    let entry = crate::logbook::Entry::new(
+        crate::logbook::kind::WAKE,
+        &agent.display_name,
+        format!("Woken on its schedule, for {}.", head.display_name),
+    );
     crate::logbook::write_in(state, &channel, Some(root), entry).await;
-    let standing = match told {
-        Some(told) => format!("{told} (With the rights of {head}, a head of the workspace.)", head = head.display_name),
-        None => format!(
-            "No one has written: this is your scheduled wake-up, {every}, set up by {head}, a head of the workspace, with \
-             their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
-             follow what is under way and act on what needs it. Say something only with your workspace tools (send \
-             here, or post where it belongs, to whoever should know); nothing you write otherwise is posted. If nothing \
-             needs a person, send nothing and answer only the word quiet.",
-            head = head.display_name,
-            instructions = crate::work::INSTRUCTIONS,
-        ),
-    };
+    let standing = format!(
+        "No one has written: this is your scheduled wake-up, {every}, set up by {head}, a head of the workspace, with \
+         their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
+         follow what is under way and act on what needs it. Say something only with your workspace tools (send here, or \
+         post where it belongs, to whoever should know); nothing you write otherwise is posted. If nothing needs a \
+         person, send nothing and answer only the word quiet.",
+        head = head.display_name,
+        instructions = crate::work::INSTRUCTIONS,
+    );
     let job = crate::jobs::Job::begin(state, &channel, place, agent.id, head.id);
     let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
     state.live.send(crate::chat::audience(&channel), thinking(true));
@@ -1392,6 +1361,30 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
         }
     }
     run
+}
+
+/// The thread of the agent `agent`'s scheduled wake-ups in its direct conversation with `head`, and that conversation:
+/// made by the first wake-up (and again if it was deleted, or when they are another head's), opened by Polybius's
+/// notice saying how often they come (`minutes`, its wake-ups' interval), as a notice of its own (the agent's words come
+/// in the thread). Only a scheduled wake-up makes it (see `wake_up`).
+pub(crate) async fn wake_thread(state: &AppState, agent: &User, head: &User, minutes: i64) -> Result<(Channel, Id), String> {
+    let said = |e: ApiError| e.to_string();
+    let (channel, _) = crate::chat::direct_between(state, agent.id, head.id).await.map_err(said)?;
+    let key = crate::wakeups::place_key(agent.id);
+    let kept = crate::db::setting(&state.db, &key).await.map_err(said)?.and_then(|place| {
+        let (channel_id, root) = place.split_once(' ')?;
+        Some((channel_id.parse::<Id>().ok()?, root.parse::<Id>().ok()?))
+    });
+    if let Some((channel_id, id)) = kept
+        && channel_id == channel.id
+        && crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some()
+    {
+        return Ok((channel, id));
+    }
+    let body = crate::wakeups::opening_words(&agent.display_name, &head.display_name, minutes);
+    let root = crate::chat::post_notice(state, channel.id, agent, None, &body.into()).await.map_err(said)?;
+    crate::db::set_setting(&state.db, &key, Some(&format!("{} {}", channel.id, root.id))).await.map_err(said)?;
+    Ok((channel, root.id))
 }
 
 /// Whether the agent's answer says nothing: empty, or only the word quiet (on its scheduled wake-ups, or when told someone
