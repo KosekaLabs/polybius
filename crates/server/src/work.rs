@@ -1552,6 +1552,27 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
     }
 }
 
+/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`, as `leave_channel` does
+/// for a channel archived: what was asked of it there and not answered yet is forgotten, its pieces of work under way
+/// there are stopped (its other requests going on), and its session lets go of its copy of the channel, what it holds
+/// there coming in first, onto a branch of its own (it is no longer a member: nothing of it lands on the main branch
+/// any more, see `REMOVED`). Then its container is made anew once it is idle (see `membership_changed`). Waits until its
+/// work there has ended, `within` at most. Its tools refuse the channel from the moment its membership's row is gone.
+pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
+    crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
+    crate::jobs::stop_agent_in(agent, channel_id, who);
+    let ended = async {
+        session::let_go_of(agent, channel_id).await;
+        while crate::jobs::agent_under_way_in(agent, channel_id) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(within, ended).await.is_err() {
+        tracing::warn!("Agent {agent}'s work in channel {channel_id} did not end in time: it ends on its own");
+    }
+    membership_changed(state, agent).await;
+}
+
 /// Ends all of an agent's work (it is being removed): its pieces of work under way are stopped (what they did comes in
 /// onto a branch of their own, as with any stop) and its live sessions closed. Waits until they have ended, `within` at
 /// most.
@@ -1951,6 +1972,10 @@ async fn bring_in(
 ) -> Result<Option<Words>, String> {
     bring_in_as(state, copy, me, asker, landing, true).await.map(|brought| brought.said)
 }
+
+/// Why a branch holds the agent's commits into a channel it is no longer a member of (taken out of it while it
+/// worked): they never land on its main branch (see `session::landing_in`).
+pub(crate) const REMOVED: &str = "removed";
 
 /// Who asked, as said when no one is known (work kept from an earlier request).
 const SOMEONE_EARLIER: &str = "someone, earlier";
@@ -2353,6 +2378,18 @@ fn aside_words(why: &str, commits: u64, files: Said) -> (Words, Words) {
                 commits,
                 "{agent}'s {n} commit (asked by {asked}) came from an earlier request that did not finish, so it is on the branch {branch}",
                 "{agent}'s {n} commits (asked by {asked}) came from an earlier request that did not finish, so they are on the branch {branch}",
+            ),
+        ),
+        REMOVED => (
+            counted(
+                commits,
+                "{agent}'s {n} commit in {place} came after it was taken out of the channel, so it is on the branch {branch}",
+                "{agent}'s {n} commits in {place} came after it was taken out of the channel, so they are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit (asked by {asked}) came after it was taken out of the channel, so it is on the branch {branch}",
+                "{agent}'s {n} commits (asked by {asked}) came after it was taken out of the channel, so they are on the branch {branch}",
             ),
         ),
         _ => (
