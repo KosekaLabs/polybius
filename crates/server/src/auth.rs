@@ -423,9 +423,9 @@ mod tests {
     /// name.
     #[test]
     fn the_session_cookie_is_named_after_the_port() {
-        assert_eq!(session_cookie_for("https://mainframe.example.net"), "polybius_session");
-        assert_eq!(session_cookie_for("https://mainframe.example.net:443/"), "polybius_session");
-        assert_eq!(session_cookie_for("https://mainframe.example.net:8443"), "polybius_session_8443");
+        assert_eq!(session_cookie_for("https://server.example.net"), "polybius_session");
+        assert_eq!(session_cookie_for("https://server.example.net:443/"), "polybius_session");
+        assert_eq!(session_cookie_for("https://server.example.net:8443"), "polybius_session_8443");
         assert_eq!(session_cookie_for("http://127.0.0.1:3500"), "polybius_session");
         assert_eq!(session_cookie_for("http://127.0.0.1:3501"), "polybius_session_3501");
     }
