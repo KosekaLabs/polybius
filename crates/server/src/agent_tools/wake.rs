@@ -18,17 +18,34 @@ pub(crate) async fn wake(
     said: String,
     kind: &'static str,
 ) -> Result<&'static str, String> {
-    wake_kept(state, agent, asker, channel, thread, said, kind, None).await
+    wake_kept(state, agent, asker, None, channel, thread, said, kind, None).await
 }
 
-/// `wake`, for a notice no session could take at first (`kept`: its number, see `told::keep_undelivered`), or for a
-/// new one (none). A session that cannot start for a new one keeps it undelivered, given again later; for one given
+/// `wake`, following up `asker`'s request of the message `request` (a job or a watch set for it ended): the turn it
+/// begins acts for that request in what follows it up (see `agent_tools::for_request`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wake_for(
+    state: &AppState,
+    agent: &User,
+    asker: &User,
+    request: Option<Id>,
+    channel: &polybius_protocol::Channel,
+    thread: Option<Id>,
+    said: String,
+    kind: &'static str,
+) -> Result<&'static str, String> {
+    wake_kept(state, agent, asker, request, channel, thread, said, kind, None).await
+}
+
+/// `wake_for`, for a notice no session could take at first (`kept`: its number, see `told::keep_undelivered`), or for
+/// a new one (none). A session that cannot start for a new one keeps it undelivered, given again later; for one given
 /// again, how it went is said back (`told::retried`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn wake_kept(
     state: &AppState,
     agent: &User,
     asker: &User,
+    request: Option<Id>,
     channel: &polybius_protocol::Channel,
     thread: Option<Id>,
     said: String,
@@ -45,7 +62,7 @@ pub(crate) async fn wake_kept(
         }
         return Err(problem);
     }
-    if crate::work::message_session_as(place, agent.id, asker, channel, &said, kind).await {
+    if crate::work::message_session_as(place, agent.id, asker, request, channel, &said, kind).await {
         tracing::info!("{}'s session in channel {} was told {kind}", agent.username, channel.id);
         if let Some(id) = kept {
             crate::told::retried(state, id, true).await;
@@ -61,7 +78,7 @@ pub(crate) async fn wake_kept(
     tokio::spawn(async move {
         // (The agent's one session: what it starts lives past its turn.)
         let job = crate::jobs::Job::begin(&own, &channel, place, agent.id, asker.id);
-        let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, &said, kind, job, false);
+        let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, request, &said, kind, job, false);
         match (run.await, kept) {
             (Ok(()), Some(id)) => crate::told::retried(&own, id, true).await,
             (Ok(()), None) => {}
@@ -79,7 +96,8 @@ pub(crate) async fn wake_kept(
                 tracing::info!("{} was not told {what}: {problem}", agent.username);
             }
             (Err(problem), None) => {
-                crate::told::keep_undelivered(&own, &agent, asker.id, &channel, thread, kind, &said, &problem).await;
+                let kept = crate::told::Undelivered { asker: asker.id, request, thread_root: thread, kind };
+                crate::told::keep_undelivered(&own, &agent, &channel, kept, &said, &problem).await;
             }
         }
     });

@@ -1306,6 +1306,7 @@ mod tests {
             agent: agent.clone(),
             folders: Default::default(),
             place: None,
+            request: None,
         };
         let calls = crate::agent_tools::Calls::default();
         let asked = serde_json::json!({ "from": "#general" });

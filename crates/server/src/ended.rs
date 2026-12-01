@@ -305,8 +305,13 @@ mod tests {
         let (transcript, _) = crate::agents::transcript_since(&state, agent.id, &general, notice, None, None).await.unwrap();
         assert!(transcript.contains(&format!("[Polybius's notice]: {said}")), "{transcript}");
         assert!(transcript.contains("Claude ("), "{transcript}");
-        let caller =
-            crate::agent_tools::Caller { asker: ada.clone(), agent: agent.clone(), folders: Default::default(), place: None };
+        let caller = crate::agent_tools::Caller {
+            asker: ada.clone(),
+            agent: agent.clone(),
+            folders: Default::default(),
+            place: None,
+            request: None,
+        };
         let calls = crate::agent_tools::Calls::default();
         let read =
             crate::agent_tools::call(&state, &caller, &calls, "read", &serde_json::json!({ "from": "#general", "new": false }))
