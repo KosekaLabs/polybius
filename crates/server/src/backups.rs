@@ -6,7 +6,8 @@
 //! asked (the settings, or `polybius backup`); it keeps the last few, fourteen unless told otherwise.
 //!
 //! The folder chosen is Polybius's own, empty at first (`polybius` in the server's folder for backups: `/backup/polybius`,
-//! say), and holds them directly, each a mirror of the program's folder and the data folder (see `layout`): `.polybius/` (its `env` and `keys/`) and `polybius/` (its `layout.json` and
+//! say), and holds them directly, each a mirror of the program's folder and the data folder (see `layout`): `.polybius/` (its `env` and `keys/`, by
+//! those names wherever the installation keeps them) and `polybius/` (its `layout.json` and
 //! `workspaces/<ws>/`, as there, without the agent's copies, build caches or sessions). A build cache in a channel's
 //! data folder or the agent's home is left out: any folder that says it is one with a `CACHEDIR.TAG` (the cache
 //! directories' convention, which Cargo follows in every `target`).
@@ -431,8 +432,16 @@ fn agent_homes(layout: &Layout) -> Vec<PathBuf> {
 }
 
 /// Where a part of the workspace (`path`) goes in a backup: a mirror of the program's folder (`.polybius/…`) and of the
-/// data folder (`polybius/…`).
+/// data folder (`polybius/…`). The names are logical: the environment file is `.polybius/env` and the keys are
+/// `.polybius/keys/…` wherever the installation keeps them (its settings' folder, its data folder).
 fn in_backup(layout: &Layout, path: &FsPath) -> PathBuf {
+    if path == layout.environment() {
+        return FsPath::new(PROGRAM).join(crate::layout::program::ENV);
+    }
+    if let Ok(inside) = path.strip_prefix(layout.keys()) {
+        let keys = FsPath::new(PROGRAM).join("keys");
+        return if inside.as_os_str().is_empty() { keys } else { keys.join(inside) };
+    }
     match path.strip_prefix(layout.home()) {
         Ok(inside) => FsPath::new(PROGRAM).join(inside),
         Err(_) => FsPath::new(DATA).join(path.strip_prefix(layout.data()).unwrap_or(path)),
@@ -985,7 +994,7 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     let staged = |path: &FsPath| beside(path, "restoring");
     let aside = |path: &FsPath| beside(path, "before-restore");
     let undo_staging = || {
-        for base in [layout.root(), layout.home()] {
+        for base in [layout.root(), layout.home(), layout.config(), layout.data()] {
             let _ = std::fs::remove_dir_all(base.join(format!(".restoring-{moment}")));
         }
     };
@@ -1001,12 +1010,21 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         (Some(source.workspace.join("instructions-history")), layout.instructions_history()),
         (Some(source.workspace.join(crate::work::INSTRUCTIONS)), layout.instructions()),
     ];
+    // (The environment file goes back in place only where Polybius may write it: an installation's settings are root's,
+    // so it is left beside the data instead, for an admin to put in place, see `restored_env`.)
+    let env_in_place = !layout.roots().installed || writable(layout.config());
+    let _ = std::fs::remove_file(restored_env(layout));
     if whole {
         parts.extend([
             (Some(first_home.clone()), layout.agent_home()),
-            (Some(source.program.join(crate::layout::program::ENV)), layout.environment()),
             (Some(source.program.join("keys")), layout.keys()),
         ]);
+        let env = source.program.join(crate::layout::program::ENV);
+        if env_in_place {
+            parts.push((Some(env), layout.environment()));
+        } else if env.is_file() {
+            leave_env(&env, &restored_env(layout))?;
+        }
         // Each other agent's home, in its own folder.
         for (name, home) in source.other_agent_homes(&first_home) {
             parts.push((Some(home), layout.agents().join(name).join("home")));
@@ -1093,6 +1111,29 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     Ok(set_aside)
 }
 
+/// Where a restore leaves the backup's environment file when it may not put it in place (an installation's settings'
+/// folder is root's): `env.restored` in the data folder, the server user's alone, for an admin to install
+/// (`sudo install -m 0640 -o root -g <user> <it> <settings>/env`).
+pub fn restored_env(layout: &Layout) -> PathBuf {
+    layout.data().join("env.restored")
+}
+
+/// Copies the backup's environment file (`from`) to `to`, readable by the server's user alone (it holds secrets).
+fn leave_env(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+    std::io::copy(&mut std::fs::File::open(from)?, &mut out)?;
+    Ok(())
+}
+
+/// Whether the server's user may write in `folder`.
+fn writable(folder: &FsPath) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return false };
+    // SAFETY: access only reads the path it is given, a valid C string.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
 /// Copies a folder as it is (no links), for a restore.
 pub fn copy_plain(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
@@ -1175,6 +1216,62 @@ mod tests {
         let refused = restore(&layout, &other).await.unwrap_err().to_string();
         assert!(refused.contains("nothing was restored"), "{refused}");
         assert_eq!(std::fs::read(layout.database()).unwrap(), b"then");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_installations_settings_and_keys_keep_their_names_in_a_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("polybius-restore-roots-{}", now()));
+        let p = |n: &str| root.join(n);
+        let install = crate::layout::program::Install {
+            program: p("opt/polybius"),
+            config: p("etc/polybius"),
+            data: p("var/lib/polybius"),
+            cache: p("var/cache/polybius"),
+            logs: p("var/log/polybius"),
+            run: p("run/polybius"),
+            user: None,
+        };
+        let layout = Layout::with_roots(crate::layout::Roots::of(&install), &install.data, "main", "claude");
+        // Its settings and keys go where a backup has always had them, whatever folders hold them.
+        assert_eq!(in_backup(&layout, &layout.environment()), PathBuf::from(".polybius/env"));
+        assert_eq!(in_backup(&layout, &layout.push_key()), PathBuf::from(".polybius/keys/push.key"));
+        assert_eq!(in_backup(&layout, &layout.keys()).as_os_str(), ".polybius/keys");
+        assert_eq!(in_backup(&layout, &layout.database()), PathBuf::from("polybius/workspaces/main/workspace.db"));
+        let single = Layout::within(p("dev"));
+        assert_eq!(in_backup(&single, &single.environment()), PathBuf::from(".polybius/env"));
+        assert_eq!(in_backup(&single, &single.push_key()), PathBuf::from(".polybius/keys/push.key"));
+        // A backup put back: the keys into the data folder; the settings in place only where they may be written.
+        let backup = p("backup");
+        let there = backup.join("polybius/workspaces/main");
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::create_dir_all(backup.join(".polybius/keys")).unwrap();
+        std::fs::write(backup.join("backup.json"), b"{}").unwrap();
+        std::fs::write(there.join("workspace.db"), b"then").unwrap();
+        std::fs::write(backup.join(".polybius/env"), b"POLYBIUS_TERMINAL=1\n").unwrap();
+        std::fs::write(backup.join(".polybius/keys/push.key"), b"key").unwrap();
+        for folder in [layout.root(), layout.config()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(layout.database(), b"now").unwrap();
+        std::fs::write(layout.environment(), b"POLYBIUS_TERMINAL=0\n").unwrap();
+        std::fs::set_permissions(layout.config(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // (Root writes anywhere: the settings' folder is only read only to anyone else.)
+        let read_only = !writable(layout.config());
+        restore(&layout, &backup).await.unwrap();
+        assert_eq!(std::fs::read(layout.database()).unwrap(), b"then");
+        assert_eq!(std::fs::read(install.data.join("keys/push.key")).unwrap(), b"key");
+        if read_only {
+            assert_eq!(std::fs::read(layout.environment()).unwrap(), b"POLYBIUS_TERMINAL=0\n", "left as it was");
+            assert_eq!(std::fs::read(restored_env(&layout)).unwrap(), b"POLYBIUS_TERMINAL=1\n");
+            let mode = std::fs::metadata(restored_env(&layout)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::set_permissions(layout.config(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        restore(&layout, &backup).await.unwrap();
+        assert_eq!(std::fs::read(layout.environment()).unwrap(), b"POLYBIUS_TERMINAL=1\n");
+        assert!(!restored_env(&layout).exists(), "in place: nothing left beside the data");
         std::fs::remove_dir_all(root).unwrap();
     }
 

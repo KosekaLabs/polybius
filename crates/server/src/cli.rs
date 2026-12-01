@@ -1260,6 +1260,17 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     };
     let aside = backups::restore(layout, &backup).await.context(format!("Could not restore {}", backup.display()))?;
     println!("Restored {}. What was there is in {}.", backup.display(), aside.display());
+    let env = backups::restored_env(layout);
+    if env.is_file() {
+        let user = crate::layout::program::installation().and_then(|i| i.user).unwrap_or_else(|| "polybius".into());
+        println!(
+            "The backup's settings could not be put in place: they are in {}. Put them in place as root, then remove it:\n  \
+             sudo install -m 0640 -o root -g {user} {} {}",
+            env.display(),
+            env.display(),
+            layout.environment().display()
+        );
+    }
     Ok(())
 }
 

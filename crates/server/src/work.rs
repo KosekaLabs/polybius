@@ -442,7 +442,7 @@ static OWN_FOLDERS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 /// there (see `hidden_args`). Called once, at the start; later calls change nothing.
 pub fn hide_from_containers(layout: &Layout) {
     let mut own = Vec::new();
-    for folder in layout.private_folders() {
+    for folder in layout.hidden_folders() {
         if let Ok(real) = std::fs::canonicalize(&folder)
             && real != folder
         {
