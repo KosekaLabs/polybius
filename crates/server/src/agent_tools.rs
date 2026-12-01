@@ -927,7 +927,7 @@ async fn parties(state: &AppState) -> Result<Value, String> {
 async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let channels = known_channels(state).await?;
-    let archived = crate::archive::readable_archived(state, caller.agent.id).await;
+    let archived = crate::archive::readable_archived(state, caller.agent.id).await.map_err(failed)?;
     let mut listed: Vec<Value> = channels
         .iter()
         .map(|c| {
@@ -1451,7 +1451,7 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
             let Some(name) = from.trim().strip_prefix('#').or_else(|| from.trim().strip_prefix('\u{FF03}')) else {
                 return Err(problem);
             };
-            let archived = crate::archive::readable_archived(state, agent.id).await;
+            let archived = crate::archive::readable_archived(state, agent.id).await.map_err(failed)?;
             return match find_channel(archived, name.trim()) {
                 Ok(channel) => {
                     let said = format!("#{} (archived)", channel.name);
