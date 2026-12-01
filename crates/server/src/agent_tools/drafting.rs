@@ -54,6 +54,10 @@ pub struct Folders {
     places: Vec<(PathBuf, PathBuf)>,
     /// What is never attached, as the container shows it: its Claude Code settings and sign-in.
     hidden: Vec<PathBuf>,
+    /// Folders it may read files from but never attach from (the channels' data folders, read only ones too), as the
+    /// container shows them and where they are on the server.
+    #[serde(default)]
+    readable: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Folders {
@@ -62,18 +66,32 @@ impl Folders {
     /// never attached, `hidden`.
     pub fn new(cwd: &Path, data: &Path, home: &Path, mut places: Vec<(PathBuf, PathBuf)>, hidden: Vec<PathBuf>) -> Folders {
         places.sort_by_key(|(shown, _)| std::cmp::Reverse(shown.components().count()));
-        Folders { cwd: cwd.to_owned(), data: data.to_owned(), home: home.to_owned(), places, hidden }
+        Folders { cwd: cwd.to_owned(), data: data.to_owned(), home: home.to_owned(), places, hidden, readable: Vec::new() }
+    }
+
+    /// The same, with folders it may read files from but never attach from (`readable`: each as the container shows
+    /// it, and where it is on the server).
+    pub fn reading(mut self, mut readable: Vec<(PathBuf, PathBuf)>) -> Folders {
+        readable.sort_by_key(|(shown, _)| std::cmp::Reverse(shown.components().count()));
+        self.readable = readable;
+        self
     }
 
     /// Where a file the agent names is, if it may attach it (for tests elsewhere).
     #[cfg(test)]
     pub fn attachable(&self, given: &str) -> Result<PathBuf, String> {
-        self.find(given)
+        self.find(given, false)
     }
 
-    /// Where a file the agent names is on the server, if it lies in its own folders: its path as the container shows
-    /// it (absolute, from its working folder, or from `~`), with no `..`.
-    fn find(&self, given: &str) -> Result<PathBuf, String> {
+    /// Where a file the agent names is, if it may read it (for tests elsewhere).
+    #[cfg(test)]
+    pub fn readable(&self, given: &str) -> Result<PathBuf, String> {
+        self.find(given, true)
+    }
+
+    /// Where a file the agent names is on the server, if it lies in its own folders (or, `reading`, in a folder it may
+    /// read from): its path as the container shows it (absolute, from its working folder, or from `~`), with no `..`.
+    fn find(&self, given: &str, reading: bool) -> Result<PathBuf, String> {
         let full = match given.strip_prefix("~/") {
             Some(rest) => self.home.join(rest),
             None => self.cwd.join(given),
@@ -89,7 +107,8 @@ impl Folders {
         if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
             return Err("Your Claude Code settings and sign-in are never attached.".into());
         }
-        for (shown, real) in &self.places {
+        let read_from = if reading { &self.readable[..] } else { &[] };
+        for (shown, real) in self.places.iter().chain(read_from) {
             if let Ok(rest) = path.strip_prefix(shown) {
                 if rest.as_os_str().is_empty() {
                     return Err(format!("{given} is a folder: name a file in it."));
@@ -97,7 +116,11 @@ impl Folders {
                 return Ok(real.join(rest));
             }
         }
-        Err(format!("{given} is not in your own folders: attach only files in your copies, your inbox or your home."))
+        Err(if reading {
+            format!("{given} is not in your folders: name a file in your copies, your inbox, your home or a channel's data folder.")
+        } else {
+            format!("{given} is not in your own folders: attach only files in your copies, your inbox or your home.")
+        })
     }
 
     /// The agent's home on the server (where its container shows `~`).
@@ -108,10 +131,20 @@ impl Folders {
             .ok_or_else(|| "Your home is not among your folders here.".to_owned())
     }
 
-    /// Opens a file the agent names (see `find`) to read it, if it is a file of at most `limit` bytes: from the
+    /// Opens a file the agent names to attach it (see `find`), if it is a file of at most `limit` bytes: from the
     /// workspace's data folder down, one folder at a time, never through a link.
     pub(super) fn open(&self, given: &str, limit: usize) -> Result<(std::fs::File, String), String> {
-        let path = self.find(given)?;
+        self.open_in(given, limit, false)
+    }
+
+    /// Opens a file the agent names to read it (an audio file to transcribe), as `open` does, from the channels' data
+    /// folders too, read only ones included.
+    pub(super) fn open_to_read(&self, given: &str, limit: usize) -> Result<(std::fs::File, String), String> {
+        self.open_in(given, limit, true)
+    }
+
+    fn open_in(&self, given: &str, limit: usize, reading: bool) -> Result<(std::fs::File, String), String> {
+        let path = self.find(given, reading)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let relative = path.strip_prefix(&self.data).map_err(|_| format!("{given} is not in your own folders."))?;
         let file = open_beneath(&self.data, relative).map_err(|e| match e.raw_os_error() {

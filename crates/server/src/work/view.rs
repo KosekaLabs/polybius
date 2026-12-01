@@ -185,6 +185,9 @@ pub struct View {
     /// The agent's own folders there, where it may attach files from: its copies (with their build caches), its home,
     /// its proposals, its own files and its inbox.
     own: Vec<PathBuf>,
+    /// The channels' data folders there, read only or not: files in them are read (an audio file transcribed), never
+    /// attached.
+    readable: Vec<PathBuf>,
 }
 
 impl View {
@@ -199,6 +202,7 @@ impl View {
             binds: Vec::new(),
             masks: given.masks.to_vec(),
             own: Vec::new(),
+            readable: Vec::new(),
         };
         // Each bound, with whether it is its own (attachable).
         let add = |view: &mut View, bind: Bind, own: bool| {
@@ -229,7 +233,9 @@ impl View {
             add(&mut view, Bind::new(repo, self::repository(&name(channel)), false), false);
         }
         for (channel, mount) in given.data {
-            add(&mut view, Bind::new(&mount.path, self::data(&name(channel)), mount.writable), false);
+            let shown = self::data(&name(channel));
+            view.readable.push(shown.clone());
+            add(&mut view, Bind::new(&mount.path, shown, mount.writable), false);
         }
         // Its home, Claude Code's folder in it (bound there when it is kept elsewhere) with the server's settings and
         // the place's own sessions over the shared ones, then its proposals, its own files and its inbox.
@@ -335,10 +341,13 @@ impl View {
     }
 
     /// The agent's own folders, where it may attach files from (see `agent_tools`), each as the container shows it and
-    /// where it is on the server, its Claude Code settings and sign-in aside.
+    /// where it is on the server, its Claude Code settings and sign-in aside; and the channels' data folders, where it
+    /// may read files from.
     pub fn folders(&self, layout: &Layout) -> Folders {
-        let places = self.own.iter().filter_map(|shown| Some((shown.clone(), self.host_of(shown)?))).collect();
-        Folders::new(Path::new(WORKSPACE), layout.root(), &self.home, places, vec![self.config.clone()])
+        let on_server =
+            |shown: &[PathBuf]| shown.iter().filter_map(|shown| Some((shown.clone(), self.host_of(shown)?))).collect();
+        Folders::new(Path::new(WORKSPACE), layout.root(), &self.home, on_server(&self.own), vec![self.config.clone()])
+            .reading(on_server(&self.readable))
     }
 }
 
@@ -457,6 +466,21 @@ mod tests {
 
     fn program(path: &str) -> PathBuf {
         PathBuf::from("/srv/space/.polybius").join(path)
+    }
+
+    #[test]
+    fn a_data_folder_is_read_from_but_never_attached_from() {
+        // (Every data folder shown is read from, read only or not: here #engine's.)
+        let (layout, view) = sample(false);
+        let folders = view.folders(&layout);
+        let talk = "/workspace/engine.data/interviews/talk.mp3";
+        assert!(folders.attachable(talk).is_err());
+        let data = format!("channels/{}/data/interviews/talk.mp3", crate::layout::channel_folder(7));
+        assert_eq!(folders.readable(talk).unwrap(), at(&data));
+        // Its own folders are read from too, and nothing else.
+        assert_eq!(folders.readable("/home/claude/tmp/a.mp3").unwrap(), at("agents/claude/home/tmp/a.mp3"));
+        assert!(folders.readable("/workspace/engine.git/HEAD").is_err());
+        assert!(folders.readable("/workspace/engine.data/../engine.git/HEAD").is_err());
     }
 
     #[test]

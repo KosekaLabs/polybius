@@ -20,4 +20,4 @@ With transcription off, voice messages arrive without a transcript (their sender
 
 ## Agents transcribing files
 
-An agent transcribes, when asked, a voice message again (when the kept transcript looks wrong or cut short) or any audio or video file (MP3, M4A, MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…), an hour at a time, in parts that each end at a whole sentence, written in the same timed blocks; a text far too short for the speech heard in it comes with a warning. Polybius keeps nothing of those: the text is the agent's to write where it is needed.
+An agent transcribes, when asked, a voice message again (when the kept transcript looks wrong or cut short) or any audio or video file (MP3, M4A, MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's, one in its own folders, or one in a channel's data folder, read only ones included, an hour at a time, in parts that each end at a whole sentence, written in the same timed blocks; a text far too short for the speech heard in it comes with a warning. Polybius keeps nothing of those: the text is the agent's to write where it is needed.
