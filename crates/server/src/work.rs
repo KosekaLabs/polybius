@@ -3607,6 +3607,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_commit_dated_later_than_now_is_held() {
+        let (state, data) = landing_workspace("ahead").await;
+        let (channel, repo, tree, base) = channel_with(&state, "ahead", &[("a.rs", "fn a() {}\n")]).await;
+        let place = (channel.id, None);
+        let agent = agent_as(&state, None).await;
+        let dated = |ahead: i64, key: &str| {
+            let mut by = agent.clone();
+            by.push((key.to_owned(), format!("@{} +0000", crate::db::now() / 1000 + ahead)));
+            by
+        };
+        // Written, or committed, an hour from now: whose its address is would be told by whoever holds the handle
+        // then.
+        for key in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
+            let by = dated(3600, key);
+            let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
+            let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+            assert!(done.held && !done.onto_main, "{key}: {}", done.said.english());
+            assert!(done.said.english().contains("dated later than now"), "{}", done.said.english());
+        }
+        // A clock a minute ahead is not.
+        let by = dated(60, "GIT_COMMITTER_DATE");
+        let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 2 }\n")], "fix: a")]);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn a_session_another_agent_started_brings_a_persons_commits_in_in_their_name() {
         let (state, data) = landing_workspace("for-everyone").await;
         let added = "INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('aria', 'Aria', 'agent', 1, 0)";
