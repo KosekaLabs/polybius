@@ -121,8 +121,8 @@ impl Person {
     }
 
     /// Whether `name` and `address` (as a commit gives them, made at `at`) are this person's: an address at the
-    /// server's host only if they held its handle then, or were the last to hold it and no one has taken it since (a
-    /// session begun before they were renamed still writes it).
+    /// server's host only if they held its handle then, or were its last holder before then and no one took it in
+    /// between (a session begun before they were renamed still writes it).
     pub(crate) fn is(&self, name: &str, address: &str, at: Timestamp) -> bool {
         let address = bare(address);
         let at_host = self.hosted.as_ref().and_then(|hosted| {
@@ -196,9 +196,8 @@ pub(crate) fn asked_by(message: &str) -> Vec<String> {
 }
 
 /// The party `Asked-by:` lines name (`written`, as `asked_by` reads them), in a commit written at `at`: each by the
-/// handle they held then, or gave up last if no one took it since (with or without its `@`, see `Named::holder`), or
-/// their name, in any case. An error, as
-/// written, when they name no party, or several.
+/// handle they held then, or gave up last before then if no one took it in between (with or without its `@`, see
+/// `Named::holder`), or their name, in any case. An error, as written, when they name no party, or several.
 pub(crate) fn party_asking<'a>(written: &[String], named: &'a Named, at: Timestamp) -> Result<&'a User, String> {
     let mut found: Vec<&User> = Vec::new();
     for value in written {
@@ -253,8 +252,8 @@ impl Named {
     }
 
     /// The party `handle` (in any case) names in what was written at `at`, unless they were removed since: who held
-    /// it then, or who gave it up last if no one took it since (a session begun before they were renamed still writes
-    /// it), as `Holders::named` tells it.
+    /// it then, or who gave it up last before then if no one took it in between (a session begun before they were
+    /// renamed still writes it), as `Holders::named` tells it.
     pub(crate) fn holder(&self, handle: &str, at: Timestamp) -> Option<&User> {
         let id = self.holders.named(handle, at)?;
         self.parties.iter().find(|p| p.id == id && !p.removed)
@@ -1411,9 +1410,10 @@ mod tests {
         };
         assert_eq!(asking("@bo", 500), Ok(1));
         assert_eq!(asking("@BO", 2500), Ok(2));
-        // (Between, the handle names no one, and Bo, by name, was no one here yet.)
-        assert_eq!(asking("@bo", 1500), Err("@bo".to_owned()));
-        assert_eq!(asking("bo", 1500), Err("bo".to_owned()));
+        // (Between, the handle names Ada still, its last holder, though Bo took it since: whose a commit is never
+        // changes after it was made.)
+        assert_eq!(asking("@bo", 1500), Ok(1));
+        assert_eq!(asking("bo", 1500), Ok(1));
         assert_eq!(named.holder("cy", 1000).map(|u| u.id), Some(3));
         // (Given up, and no one took it since: still Cy's, in an `Author:` or `Asked-by:` line as in an address, as a
         // session begun before its rename writes it.)
@@ -1423,12 +1423,12 @@ mod tests {
         // and an address at the host as it was when a commit was written.
         let agent = named.person(&cy);
         assert!(agent.is("Cy", "cy@chat.example.com", 1000) && agent.is("Cy", "cyd@chat.example.com", 1600));
-        // Each address at the host only while its handle was theirs, or since they gave it up if no one took it after
+        // Each address at the host only while its handle was theirs, or since they gave it up until another took it
         // (a session begun before their rename): a commit dated when another held it, before they took it, or once
-        // another took it after them (whose it is would change with its date), is not theirs, backdated or not.
+        // another took it after them, is not theirs, backdated or not.
         assert!(agent.is("Cy", "cy@chat.example.com", 1600) && !agent.is("Cy", "cyd@chat.example.com", 1000));
         let (ada_s, bo_s) = (named.person(&ada), named.person(&named.parties[1]));
-        assert!(ada_s.is("Ada", "bo@chat.example.com", 500) && !ada_s.is("Ada", "bo@chat.example.com", 1500));
+        assert!(ada_s.is("Ada", "bo@chat.example.com", 500) && ada_s.is("Ada", "bo@chat.example.com", 1500));
         assert!(!ada_s.is("Ada", "bo@chat.example.com", 2500) && !ada_s.is("Ada", "ada@chat.example.com", 500));
         assert!(bo_s.is("Bo", "bo@chat.example.com", 2500) && !bo_s.is("Bo", "bo@chat.example.com", 500));
         let now = Identity::of(&cy, "https://chat.example.com");
