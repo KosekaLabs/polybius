@@ -1047,9 +1047,12 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
         None => view! {},
     };
     let updates = if may_grant_update {
-        // (A person updates only from a terminal on the server: what this lets them is build the previews of design
-        // branches, `previews.rs`.)
-        right(tr("May build previews"), tr("Builds and removes the previews of design branches."), update_switch(store, id))
+        // (A person updates only from a terminal on the server: what this lets them is the Updates section.)
+        right(
+            tr("May update"),
+            tr("Sees Polybius's updates in the server's settings, checks for them and chooses what is followed. Updating itself is done from a terminal on the server."),
+            update_switch(store, id),
+        )
     } else {
         view! {}
     };

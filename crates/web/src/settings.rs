@@ -1682,7 +1682,6 @@ pub fn Settings() -> View {
     let profile_card = profile(store);
     let commits = crate::commits::commits_card(store);
     let appearance = appearance_card();
-    let previews = crate::previews::previews_card(store);
     let keyboard = crate::keyboard::keyboard_card();
     let suggestions = crate::suggestions::own_card(store);
     let devices = crate::devices::devices_card(store);
@@ -1714,7 +1713,6 @@ pub fn Settings() -> View {
                     (profile_card)
                     (commits)
                     (appearance)
-                    (previews)
                     (keyboard)
                     (suggestions)
                     (devices)
