@@ -433,8 +433,22 @@ async fn what_a_party_made_under_the_handle_their_account_was_made_with_stays_th
         let set = "UPDATE users SET github_login = ?2, github_id = ?3 WHERE id = ?1";
         state.db.conn().await.execute(set, (user.id, login, id)).await.unwrap();
     }
+    // Each one's key made as they signed up (as a sign-up that signs makes it), under the handle their account was
+    // made with: what tells it, where nothing was written.
+    let folder = state.layout.signing_keys();
+    for user in [ada, bo, claude] {
+        let key = std::fs::File::options().write(true).open(folder.join(format!("{}.pub", user.id))).unwrap();
+        key.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis((made + 5_000) as u64)).unwrap();
+    }
+    let signs = crate::handle_history::signs_in(&folder);
+    assert_eq!(signs.len(), 3);
     let none = HashMap::new();
-    assert!(crate::handle_history::reconcile(&state.accounts, &none, &HashMap::new(), now).await.unwrap() > 0);
+    // Without them, nothing tells which handle each account was made with: what was made before it was is no one's.
+    assert!(crate::handle_history::reconcile(&state.accounts, &none, &HashMap::new(), &[], now).await.unwrap() > 0);
+    let (owners, _) = people(&state).await;
+    assert_eq!(owners.party(&format!("ada@{host}"), (now / 1000 - 86_400) * 1000), None);
+    state.accounts.conn().await.execute("DELETE FROM handle_history", ()).await.unwrap();
+    assert!(crate::handle_history::reconcile(&state.accounts, &none, &HashMap::new(), &signs, now).await.unwrap() > 0);
     crate::signing::write_allowed_signers(&state).await;
     // Each made a signed commit a day before, as `<handle>@host`, the handle their account was made with.
     let work = clone(&state, &data);
