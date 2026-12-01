@@ -3,15 +3,15 @@
 //! names, as GitHub reads a default branch), merges left out, and kept per repository until its head moves.
 //!
 //! A commit counts for a person when they are its author (its address is the one Polybius gives their commits: their
-//! GitHub account's, the one they chose, or their username at the server's host) or when its message names them as the
-//! one who asked (`Asked-by: <their name>`, or their username, as older commits do). It counts for an agent when the
-//! agent committed it (the agent is the committer of the work it does for others) or wrote it on its own. Each commit
-//! counts once, across all projects.
+//! GitHub account's, the one they chose, or a handle of theirs at the server's host) or when its message names them as
+//! the one who asked (`Asked-by: <their name>`, or a handle of theirs, with or without its `@`). It counts for an agent
+//! when the agent committed it (the agent is the committer of the work it does for others) or wrote it on its own.
+//! Each commit counts once, across all projects.
 //!
 //! A handle given up is free for anyone at once, so an address at the server's host (`handle@host`) and a handle in an
 //! `Asked-by` line name whoever held that handle when the commit was made (see `handle_history`): its author's time
-//! for its author and for its lines (written with it), its committer's time for its committer. The others (GitHub's, those chosen) name
-//! their party whenever.
+//! for its author and for its lines (written with it), its committer's time for its committer. The others (GitHub's,
+//! those chosen elsewhere) name their party whenever.
 
 use std::{
     collections::{HashMap, HashSet},
