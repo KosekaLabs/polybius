@@ -178,6 +178,11 @@ struct Record {
     /// The record this one replaced, while `placed` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     was: Option<Box<Record>>,
+    /// The commit Polybius never installs by itself (see `updates::install_by_itself`), until what it follows has
+    /// another: the last one an update went to, so one whose update failed, or that did not start, is not tried again;
+    /// and the one a rollback left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<String>,
 }
 
 /// What a restart is for.
@@ -244,6 +249,20 @@ fn write_record(layout: &Layout, record: &Record) -> std::io::Result<()> {
 /// The last thing said about an update or a rollback, if anything was.
 pub(crate) fn last_notice(layout: &Layout) -> Option<UpdateNotice> {
     read_record(layout).last
+}
+
+/// The commit Polybius never installs by itself, if one is held (see `Record::held`).
+pub(crate) fn held(layout: &Layout) -> Option<String> {
+    read_record(layout).held
+}
+
+/// Holds `commit` (see `Record::held`).
+pub(crate) fn keep_held(layout: &Layout, commit: &str) {
+    let mut record = read_record(layout);
+    record.held = Some(commit.to_owned());
+    if let Err(e) = write_record(layout, &record) {
+        tracing::warn!("Could not keep which commit is not installed by itself again: {e}");
+    }
 }
 
 /// Keeps what was last said about an update or a rollback, for the Updates section.
@@ -628,6 +647,15 @@ pub async fn start(
         Origin::Release(_) => words("Downloading the release"),
     };
     step(&commit, first, started_at);
+    // (Whatever comes of it, Polybius never starts an update to this commit by itself again: to this release, when it
+    // names no commit.)
+    let held = match &ready.target.origin {
+        Origin::Release(release) if commit.is_empty() => &release.tag,
+        _ => &commit,
+    };
+    if !held.is_empty() {
+        keep_held(&state.layout, held);
+    }
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.whence());
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
     remember(&state.layout, &words("{doing}…").with("doing", doing.clone()));
@@ -864,6 +892,7 @@ async fn install(
         last: read_record(&state.layout).last,
         placed: None,
         was: None,
+        held: before.held.clone(),
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agents are done.");
     step(commit, words("Restarting"), started_at);
@@ -1943,6 +1972,8 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
             last: read_record(&state.layout).last,
             placed: None,
             was: None,
+            // (The version it leaves is never installed again by itself, until what is followed has another commit.)
+            held: COMMIT.map(str::to_owned).or_else(|| read_record(&state.layout).held),
         };
         // The version before and its web client go back in place together, at the restart (the web client only if one
         // is kept: a version installed by hand may have none); what was put back goes back, should anything fail, and
@@ -2061,6 +2092,7 @@ fn recovered(record: &Record, restart: &Restart) -> Record {
         last: record.last.clone(),
         placed: None,
         was: None,
+        held: restart.commit.clone().or_else(|| record.held.clone()),
     }
 }
 
@@ -3076,6 +3108,7 @@ pub(crate) mod tests {
             last: None,
             placed: None,
             was: None,
+            held: None,
         };
         write_record(&layout, &record).unwrap();
         (root, layout, exe)
