@@ -3518,6 +3518,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_handles_in_the_agents_commits_name_whoever_held_them_when_each_was_made() {
+        let (state, data) = landing_workspace("renamed").await;
+        let (channel, repo, tree, base) = channel_with(&state, "renamed", &[("a.rs", "fn a() {}\n")]).await;
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
+        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let host = crate::repos::host_of(&state.public_origin).to_owned();
+        // The agent's session began as @claude; its commits are made an hour ago. The agent was renamed @claudia a
+        // minute before them, Bo @bob a minute after.
+        let made = crate::db::now() / 1000 - 3600;
+        let mut as_then = agent_as(&state, None).await;
+        as_then.extend(["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|key| (key.to_owned(), format!("@{made} +0000"))));
+        let (claude_until, bo_until) = ((made - 60) * 1000, (made + 60) * 1000);
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO handle_history (user_id, handle, since, until) VALUES
+                    (2, 'bo', 0, ?1), (2, 'bob', ?1, NULL), (3, 'claude', 0, ?2), (3, 'claudia', ?2, NULL)",
+                (bo_until, claude_until),
+            )
+            .await
+            .unwrap();
+        let renamed = "UPDATE users SET username = 'bob' WHERE id = 2; UPDATE users SET username = 'claudia' WHERE id = 3;";
+        state.db.conn().await.execute_batch(renamed).await.unwrap();
+        crate::signing::write_allowed_signers(&state).await;
+        let place = (channel.id, None);
+
+        // Asked for by @bo when it was written: Bo's, who has been @bob since, signed with his key under the handle he
+        // held then; and the agent's own, under the handle it held then, though its session wrote the one it gave up.
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &as_then,
+            &base,
+            &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a\n\nAsked-by: @bo"), (&[("b.md", "b\n")], "docs: b")],
+        );
+        assert_eq!(made_by(&state, &repo, &tip), format!("Claude|claude@{host}|Claude|claude@{host}|N"));
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert_eq!(made_by(&state, &repo, "dev^"), format!("Bo|bo@{host}|Bo|bo@{host}|G"));
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Claude|claudia@{host}|Claude|claudia@{host}|G"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn a_session_another_agent_started_brings_a_persons_commits_in_in_their_name() {
         let (state, data) = landing_workspace("for-everyone").await;
         let added = "INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('aria', 'Aria', 'agent', 1, 0)";
