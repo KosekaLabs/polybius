@@ -206,6 +206,10 @@ struct Restart {
     /// An update Polybius installed by itself (see `updates::install_by_itself`): `by` is then the admin it ran as.
     #[serde(default)]
     by_itself: bool,
+    /// For an update, the program it put in place (see `rollback::Identity`): a start of another program (the version
+    /// before, put back by a start that stopped before it said so) is not one of the version it installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program: Option<crate::rollback::Identity>,
 }
 
 /// The record, from its file.
@@ -213,15 +217,19 @@ fn read_record(layout: &Layout) -> Record {
     std::fs::read(layout.update_record()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Writes the record (a temporary file beside it first, then renamed over it).
+/// Writes the record for good: a temporary file beside it first, written to the disk, then renamed over it, its folder
+/// written to the disk too.
 fn write_record(layout: &Layout, record: &Record) -> std::io::Result<()> {
     let path = layout.update_record();
     let mut part = OsString::from(".");
     part.push(path.file_name().unwrap_or_default());
     part.push(".part");
     let part = path.with_file_name(part);
-    std::fs::write(&part, serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
-    std::fs::rename(&part, &path)
+    let mut file = std::fs::File::create(&part)?;
+    file.write_all(&serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
+    file.sync_all()?;
+    std::fs::rename(&part, &path)?;
+    crate::rollback::sync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
 /// The last thing said about an update or a rollback, if anything was.
@@ -842,35 +850,37 @@ async fn install(
             starts: 0,
             asked_by: asker,
             by_itself: target.by_itself,
+            program: None,
         }),
         last: read_record(&state.layout).last,
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agents are done.");
     step(commit, words("Restarting"), started_at);
-    let mut installed = None;
     // The binary and the web client go in place together, at the restart (what the restart is for written then too,
-    // with the backup it made for a rollback).
+    // with the backup it made for a rollback and the program it put in place); if the restart does not happen, what ran
+    // comes back, with its record.
     let swap = |backup: Option<&Path>| {
         record.backup = backup.map(Path::to_owned);
         let done = staged.swap_in().map_err(|e| format!("it could not be installed ({e})"))?;
+        if let Some(restart) = record.restart.as_mut() {
+            restart.program = crate::rollback::Identity::of(&done.exe);
+        }
         if let Err(e) = write_record(&state.layout, &record) {
             done.undo();
             return Err(format!("what the restart is for could not be written ({e})"));
         }
         note(&log, &format!("Installed {} and {}: restarting.", done.exe.display(), done.web.display()));
-        installed = Some(done);
-        Ok(())
+        let layout = &state.layout;
+        Ok(move || {
+            done.undo();
+            let _ = write_record(layout, &Record { last: read_record(layout).last, ..before });
+        })
     };
-    let Unrestarted { problem, left } = restart(state, doing, "An update", Data::BackUp(backup_in), swap).await;
-    // Still here: the new version could not be put in place or started, and the one that runs stays.
-    let Some(installed) = installed else {
-        halt_if(&state.layout, left);
-        return Err(problem);
-    };
-    installed.undo();
-    let _ = write_record(&state.layout, &Record { last: read_record(&state.layout).last, ..before });
+    let Unrestarted { problem, left, swapped, holding: _holding } =
+        restart(state, doing, "An update", Data::BackUp(backup_in), swap).await;
+    // Still here: the new version could not be put in place or started, and the one that runs stays (back in place).
     halt_if(&state.layout, left);
-    Err(format!("the server could not restart into it ({problem})"))
+    if swapped { Err(format!("the server could not restart into it ({problem})")) } else { Err(problem) }
 }
 
 /// Fetches what is followed from the source into the build folder (made the first time, then kept: the build there is
@@ -1217,9 +1227,29 @@ fn swap_in(new: &Path, current: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Exchanges `current` and `current.old` (a rollback; and a rollback of it puts things back).
+/// Exchanges `current` and `current.old` (a rollback; and a rollback of it puts things back): at once, where the
+/// system and its disk can (a stop never leaves one without the other); else by three renames, `current` as it was if
+/// one fails.
 fn exchange(current: &Path) -> std::io::Result<()> {
     let old = beside(current, ".old");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other);
+        let (from, to) = (c(current)?, c(&old)?);
+        // SAFETY: both paths are NUL-terminated strings that live through the call.
+        let done = unsafe {
+            libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE)
+        };
+        if done == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        // (A disk or a system that cannot exchange at once: by renames, then.)
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) {
+            return Err(error);
+        }
+    }
     let aside = beside(current, ".rollback");
     remove(&aside)?;
     std::fs::rename(current, &aside)?;
@@ -1321,16 +1351,16 @@ pub(crate) enum Data<'a> {
 
 /// Restarts the server: once the calls and the agent are done (see the top), the drafts committed and nothing being
 /// written, it does what `data` says (an update's backup, or a rollback's data put back), `swap` puts the new version in
-/// place (given the backup made, for an update), and the process is replaced by the program now in place, with the same
-/// arguments and environment. What is said of it (`doing`) says once that the restart waits for the agent, who is told
-/// that `what` ("An update", "A rollback") waits. Answers only if it could not (what `swap` answered, if it failed;
-/// see `Unrestarted`).
-async fn restart(
+/// place (given the backup made, for an update; answering what puts the version that runs back in place), and the
+/// process is replaced by the program now in place, with the same arguments and environment. What is said of it
+/// (`doing`) says once that the restart waits for the agent, who is told that `what` ("An update", "A rollback")
+/// waits. Answers only if it could not (what `swap` answered, if it failed; see `Unrestarted`).
+async fn restart<Back: FnOnce()>(
     state: &AppState,
     doing: Words,
     what: &str,
     data: Data<'_>,
-    swap: impl FnOnce(Option<&Path>) -> Result<(), String>,
+    swap: impl FnOnce(Option<&Path>) -> Result<Back, String>,
 ) -> Unrestarted {
     wait_for_calls(state).await;
     let wait = agent_wait(what);
@@ -1395,23 +1425,35 @@ async fn hold<'a>(state: &'a AppState, workspaces: &'a [AppState]) -> Holding<'a
     }
 }
 
-/// Why a restart did not happen (`problem`); and, if the data a rollback put back could not all be put back as it was,
-/// what could not (`left`): then nothing writes in this process any more (the databases stay held, as one may be aside
-/// where no start looks), and the caller stops it once what it swapped is back in place (see `halt`), the next start
-/// putting the rest back (see `rollback::recover`).
+/// Why a restart did not happen (`problem`), and whether the new version had been put in place (`swapped`: the one
+/// that ran is back in place by now); and, if the data a rollback put back could not all be put back as it was, what
+/// could not (`left`): then nothing writes in this process any more (the databases stay held, as one may be aside where
+/// no start looks, and so do the restart's safe point and the backups' turn, in `holding`), and the caller stops it
+/// (see `halt`), the next start putting the rest back (see `rollback::recover`).
 struct Unrestarted {
     problem: String,
     left: Option<String>,
+    swapped: bool,
+    holding: Option<(crate::work::Quiet, tokio::sync::MutexGuard<'static, ()>)>,
 }
 
 /// Stops the process, the data a rollback put back not all put back as it was (`left` says what is not): nothing may
 /// write where the next start would not read it. That start finishes putting it back before it opens anything, or
-/// says why it cannot and does not start. Said in the update's log and for the Updates section first.
+/// says why it cannot and does not start; if its journal could not be kept on the disk, it cannot tell, which is said.
+/// Said in the update's log and for the Updates section first.
 fn halt(layout: &Layout, left: &str) -> ! {
-    let said = words(
-        "The rollback could not put the data back as it was ({left}): Polybius stops, so nothing is written where it \
-         would be lost, and its next start puts the rest back before it opens anything, or says why it cannot.",
-    )
+    let said = if crate::rollback::journaled(layout.data()) {
+        words(
+            "The rollback could not put the data back as it was ({left}): Polybius stops, so nothing is written where it \
+             would be lost, and its next start puts the rest back before it opens anything, or says why it cannot.",
+        )
+    } else {
+        words(
+            "The rollback could not put the data back as it was ({left}), and its journal is not on the disk: Polybius \
+             stops, so nothing is written where it would be lost. Its next start cannot tell what is where: put back by \
+             hand what is said here before starting it.",
+        )
+    }
     .with("left", left);
     tracing::error!("{said}");
     note(&layout.update_log(), &said.english());
@@ -1427,13 +1469,14 @@ fn halt_if(layout: &Layout, left: Option<String>) {
 }
 
 /// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), doing what `data` says, putting the new
-/// version in place with `swap`, and replacing the process with `exec`.
-async fn restart_with(
+/// version in place with `swap` (and the one that ran back with what it answers, if `exec`, which replaces the process,
+/// fails).
+async fn restart_with<Back: FnOnce()>(
     state: &AppState,
     wait: &crate::work::Wait,
     told: impl FnMut(crate::work::Waiting),
     data: Data<'_>,
-    swap: impl FnOnce(Option<&Path>) -> Result<(), String>,
+    swap: impl FnOnce(Option<&Path>) -> Result<Back, String>,
     exec: impl FnOnce() -> std::io::Error,
 ) -> Unrestarted {
     // (A moment for the answer to whoever asked to reach them.)
@@ -1456,7 +1499,7 @@ async fn restart_with(
         let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
     }
     let Some(accounts) = held.accounts.as_deref() else {
-        return Unrestarted { problem: "the accounts could not be held".into(), left: None };
+        return Unrestarted { problem: "the accounts could not be held".into(), left: None, swapped: false, holding: None };
     };
     let given = crate::backups::Held {
         accounts,
@@ -1484,44 +1527,61 @@ async fn restart_with(
     // The restart does not happen: the data is as it was, the agent works again, the requests that waited go on, and
     // what the wait cut short runs again. Unless the data is not all as it was: then nothing writes again in this
     // process, everything staying held, for the caller to stop it (see `Unrestarted`).
-    let unrestarted = |problem: String, left: Option<String>| {
-        if left.is_some() {
-            std::mem::forget((held, backups_turn, quiet));
+    let unrestarted = |problem: String, left: Option<String>, swapped: bool| {
+        let holding = if left.is_some() {
+            std::mem::forget(held);
+            Some((quiet, backups_turn))
         } else {
             drop((held, backups_turn, quiet));
             crate::pending::resume_set_aside(state);
-        }
-        Unrestarted { problem, left }
+            None
+        };
+        Unrestarted { problem, left, swapped, holding }
     };
     let (rolled, backup) = match done {
         Ok(done) => done,
         Err(failed) => {
             let left = failed.half.then(|| failed.problem.clone());
-            return unrestarted(failed.problem, left);
+            return unrestarted(failed.problem, left, false);
         }
     };
     // What the restart did with the data is undone if it does not happen: what could not be put back, if anything,
     // said.
     let undo = || -> Option<String> {
-        let undone = rolled.as_ref().map_or(Ok(()), crate::rollback::Rolled::undo);
+        let undone = rolled.as_ref().map_or(Ok(Vec::new()), crate::rollback::Rolled::undo);
         if let Some(backup) = &backup {
             let _ = std::fs::remove_dir_all(backup);
         }
-        undone.err()
+        match undone {
+            Ok(again) => {
+                let aside = rolled.as_ref().map(|r| r.done.aside.clone()).unwrap_or_default();
+                if let Some(said) = crate::rollback::made_again_said(&aside, &again) {
+                    note(&log, &said);
+                }
+                None
+            }
+            Err(left) => Some(left),
+        }
     };
-    if let Err(problem) = swap(backup.as_deref()) {
-        return unrestarted(problem, undo());
-    }
+    let back = match swap(backup.as_deref()) {
+        Ok(back) => back,
+        Err(problem) => return unrestarted(problem, undo(), false),
+    };
     // What the restart did is written to the disk before the process becomes the version now in place: the program and
-    // its record; then the journal of the data a rollback put back goes (the data and the program agree).
+    // its record; then the journal of the data a rollback put back goes (the data and the program agree). If they
+    // cannot be, it stays: the next start, the version before in place, finishes the rollback.
+    let mut written = true;
     for path in [state.layout.program(), Some(state.layout.update_record())].into_iter().flatten() {
         if let Some(folder) = path.parent()
             && let Err(e) = crate::rollback::sync_dir(folder)
         {
             tracing::warn!("{} could not be written to the disk before the restart: {e}", folder.display());
+            written = false;
         }
     }
-    if let Some(rolled) = &rolled {
+    if let Some(rolled) = &rolled
+        && written
+    {
         rolled.done.settle();
     }
     set_step(words("Restarting"));
@@ -1529,7 +1589,13 @@ async fn restart_with(
     crate::terminal::save();
     tracing::info!("Restarting into the version now in place");
     let error = exec();
-    unrestarted(error.to_string(), undo())
+    // Still here: the journal of the data put back first, then the version that ran back in place, then its data as it
+    // was. A stop anywhere in between leaves a start the journal and the program it needs (see `rollback::recover`).
+    if let Some(rolled) = &rolled {
+        rolled.done.journal_again();
+    }
+    back();
+    unrestarted(error.to_string(), undo(), true)
 }
 
 /// A restart ends the calls under way (in every workspace): it waits for them to end first, `CALL_WAIT` at most.
@@ -1619,7 +1685,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
     // (Its data is swapped in while this version is in place, for the one before: see `rollback::recover`.)
     let plan = rollback_plan(state, &before)
         .await?
-        .map(|plan| plan.between(crate::rollback::Program::of(&exe), crate::rollback::Program::of(&old)));
+        .map(|plan| plan.between(crate::rollback::Identity::of(&exe), crate::rollback::Identity::of(&old)));
     let counts = match &plan {
         Some(plan) => {
             let mut counts = crate::rollback::Counts::since(state, plan.made_at, None).await;
@@ -1707,49 +1773,51 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
                 starts: 0,
                 asked_by: None,
                 by_itself: false,
+                program: None,
             }),
             last: read_record(&state.layout).last,
         };
-        // (Whether the web client was exchanged too: a version installed by hand may have none kept.)
-        let mut swapped: Option<bool> = None;
-        // The version before and its web client go back in place together, at the restart.
+        // The version before and its web client go back in place together, at the restart (the web client only if one
+        // is kept: a version installed by hand may have none); what was put back goes back, should anything fail, and
+        // if the restart does not happen, what ran comes back, with its record.
+        let layout = &state.layout;
         let swap = |_: Option<&Path>| {
-            exchange(&exe).map_err(|e| format!("the earlier version could not be put back ({e})"))?;
+            let failed = |e: std::io::Error| format!("the earlier version could not be put back ({e})");
+            exchange(&exe).map_err(failed)?;
             let with_web = std::fs::symlink_metadata(beside(&web, ".old")).is_ok();
-            let put_back = if with_web { exchange(&web) } else { Ok(()) };
-            if let Err(e) = put_back.and_then(|()| write_record(&state.layout, &restart_for)) {
+            if with_web && let Err(e) = exchange(&web) {
+                let _ = exchange(&exe);
+                return Err(failed(e));
+            }
+            if let Err(e) = write_record(layout, &restart_for) {
                 if with_web {
                     let _ = exchange(&web);
                 }
                 let _ = exchange(&exe);
-                return Err(format!("the earlier version could not be put back ({e})"));
+                return Err(failed(e));
             }
             if with_web {
                 freshen(&web);
             }
-            swapped = Some(with_web);
-            Ok(())
+            let (exe, web) = (&exe, &web);
+            Ok(move || {
+                let _ = exchange(exe);
+                if with_web {
+                    let _ = exchange(web);
+                    freshen(web);
+                }
+                let _ = write_record(layout, &Record { last: read_record(layout).last, ..before });
+            })
         };
         let data = match &plan {
             Some(plan) => Data::PutBack(plan),
             None => Data::AsItIs,
         };
-        let Unrestarted { problem, left } = restart(&state, doing, "A rollback", data, swap).await;
-        let problem = match swapped {
-            Some(with_web) => {
-                // Still here: what ran stays.
-                let _ = exchange(&exe);
-                if with_web {
-                    let _ = exchange(&web);
-                    freshen(&web);
-                }
-                let _ = write_record(&state.layout, &Record { last: read_record(&state.layout).last, ..before });
-                format!("the server could not restart into it ({problem})")
-            }
-            None => problem,
-        };
-        // (The version that runs back in place: if the data is not all as it was, Polybius stops here.)
+        let Unrestarted { problem, left, swapped, holding: _holding } =
+            restart(&state, doing, "A rollback", data, swap).await;
+        // Still here: what ran stays (back in place). If the data is not all as it was, Polybius stops here.
         halt_if(&state.layout, left);
+        let problem = if swapped { format!("the server could not restart into it ({problem})") } else { problem };
         tracing::warn!("The rollback failed: {problem}");
         let said = format!("The rollback failed: {problem}. Polybius runs as before, on its data.");
         note(&state.layout.update_log(), &said);
@@ -1765,84 +1833,45 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
 }
 
 /// Called as the server starts, before it opens the workspace. First, a rollback the server stopped in the middle of is
-/// finished or undone, as the program in place needs (see `rollback::recover`); if the data cannot be made whole, the
-/// server does not start (the answer says why). Then it counts the starts of a version an update just installed. When
-/// that version started once already without serving (it failed, and systemd started it again), the version before is
-/// put back, with the data as the update's backup holds it (the version that did not start may have migrated it;
-/// nothing was written since, as it never served), and the server restarts into it. The data goes back first: if it
-/// cannot (the backup's disk not there, say), the version before is not put back, as it may not read the data the
-/// version just installed migrated, and that is said in the update's log and record (see `stay`).
+/// finished or undone, as the program in place needs (see `recover_data`); if the data cannot be made whole, the server
+/// does not start (the answer says why). Then it counts the starts of a version an update just installed. When that
+/// version started once already without serving (it failed, and systemd started it again), the version before is put
+/// back, with the data as the update's backup holds it (the version that did not start may have migrated it; nothing
+/// was written since, as it never served), and the server restarts into it. The data goes back first: if it cannot (the
+/// update made no backup, or the backup's disk is not there, say), the version before is not put back, as it may not
+/// read the data the version just installed migrated, and that is said in the update's log and record (see `stay`).
 pub fn recover(layout: &Layout) -> Result<(), String> {
-    match crate::rollback::recover(layout.data(), layout.program().as_deref()) {
-        Ok(Some(said)) => {
-            tracing::warn!("{said}");
-            note(&layout.update_log(), &said);
+    recover_with(layout, layout.program().as_deref(), || replace_process(layout))
+}
+
+/// A rollback stopped in the middle, in the data folder, finished or undone as the program in place needs (see
+/// `rollback::recover`), what was done said in the update's log; else why the data could not be made whole (then
+/// nothing may open it). Before anything opens the data: the server as it starts, a command on the command line.
+pub fn recover_data(layout: &Layout) -> Result<Option<String>, String> {
+    recover_data_with(layout, layout.program().as_deref())
+}
+
+/// `recover_data`, the program in place being `exe`.
+fn recover_data_with(layout: &Layout, exe: Option<&Path>) -> Result<Option<String>, String> {
+    match crate::rollback::recover(layout.data(), exe) {
+        Ok(said) => {
+            if let Some(said) = &said {
+                tracing::warn!("{said}");
+                note(&layout.update_log(), said);
+            }
+            Ok(said)
         }
-        Ok(None) => {}
         Err(problem) => {
             note(&layout.update_log(), &problem);
-            return Err(problem);
+            Err(problem)
         }
     }
-    let Some(exe) = layout.program() else { return Ok(()) };
-    let mut record = read_record(layout);
-    let backup = record.backup.clone();
-    let Some(counted) = record.restart.as_mut() else { return Ok(()) };
-    counted.starts += 1;
-    let Some(restart) = record.restart.clone() else { return Ok(()) };
-    let old = beside(&exe, ".old");
-    let failed = restart.why == Why::Update && restart.starts > 1 && old.is_file();
-    if !failed {
-        let _ = write_record(layout, &record);
-        return Ok(());
-    }
-    tracing::error!("The version just installed did not start: putting the one before back.");
-    // The data first, for the version before: swapped in while this version is in place (see `rollback::recover`).
-    let done = match &backup {
-        Some(backup) => {
-            let plan = crate::rollback::Plan::of(backup, PathBuf::new(), 0)
-                .map(|plan| plan.between(crate::rollback::Program::of(&exe), crate::rollback::Program::of(&old)))
-                .map_err(|problem| crate::rollback::Failed { problem, half: false });
-            match plan.and_then(|plan| crate::rollback::put_back(layout.data(), &plan, &crate::backups::stamp(now()), None)) {
-                Ok(done) => Some(done),
-                Err(failed) if failed.half => return Err(failed.problem),
-                Err(failed) => {
-                    stay(layout, &record, &format!("its data could not be put back as the update's backup holds it ({})", failed.problem));
-                    return Ok(());
-                }
-            }
-        }
-        None => None,
-    };
-    // What this start did with the data is undone if the version before does not come back, and Polybius stays on
-    // this version; if the data is not all as it was, it does not start.
-    let undo = |done: &Option<crate::rollback::Done>, problem: &str| -> Result<(), String> {
-        if let Some(done) = done {
-            done.undo().map_err(|left| format!("{problem}, and the data could not all be put back as it was: {left}"))?;
-        }
-        stay(layout, &record, problem);
-        Ok(())
-    };
-    if let Err(e) = exchange(&exe) {
-        return undo(&done, &format!("it could not be put in place ({e})"));
-    }
-    let web = web(layout);
-    let with_web = std::fs::symlink_metadata(beside(&web, ".old")).is_ok();
-    if with_web {
-        match exchange(&web) {
-            Ok(()) => freshen(&web),
-            Err(e) => tracing::error!("The web client before could not be put back: {e}"),
-        }
-    }
-    if let Some(done) = &done {
-        tracing::warn!(
-            "The data is back as the update's backup holds it ({}); what the version that did not start left of it is \
-             in {}.",
-            backup.as_deref().unwrap_or(Path::new("")).display(),
-            done.aside.display()
-        );
-    }
-    let recovered = Record {
+}
+
+/// What the record says once a start put the version before back, a version just installed (`restart`, in `record`)
+/// having failed to start.
+fn recovered(record: &Record, restart: &Restart) -> Record {
+    Record {
         previous: restart.commit.clone(),
         backup: None,
         restart: Some(Restart {
@@ -1854,27 +1883,138 @@ pub fn recover(layout: &Layout) -> Result<(), String> {
             starts: 0,
             asked_by: None,
             by_itself: false,
+            program: None,
         }),
         last: record.last.clone(),
-    };
-    let _ = write_record(layout, &recovered);
-    // Written to the disk before the process becomes the version before: the program and its record; then the data's
-    // journal goes.
-    for folder in [exe.parent(), layout.update_record().parent()].into_iter().flatten() {
-        let _ = crate::rollback::sync_dir(folder);
     }
-    if let Some(done) = &done {
+}
+
+/// `recover`, the program in place being `exe`, replacing the process with `exec`.
+fn recover_with(layout: &Layout, exe: Option<&Path>, exec: impl FnOnce() -> std::io::Error) -> Result<(), String> {
+    recover_data_with(layout, exe)?;
+    let Some(exe) = exe else { return Ok(()) };
+    let mut record = read_record(layout);
+    let Some(counted) = record.restart.as_mut() else { return Ok(()) };
+    counted.starts += 1;
+    let Some(restart) = record.restart.clone() else { return Ok(()) };
+    let (old, web) = (beside(exe, ".old"), web(layout));
+    let in_place = crate::rollback::Identity::of(exe);
+    match restart.program {
+        // The version before is in place, the one the update installed beside it: a start put it back, and stopped
+        // before it said so (the data it put back finished just now, with that version in place). What is left is done.
+        Some(installed)
+            if restart.why == Why::Update
+                && in_place != Some(installed)
+                && crate::rollback::Identity::of(&old) == Some(installed) =>
+        {
+            if restart.commit.as_deref() == Some(served_in(&web).as_str())
+                && std::fs::symlink_metadata(beside(&web, ".old")).is_ok()
+            {
+                match exchange(&web) {
+                    Ok(()) => freshen(&web),
+                    Err(e) => tracing::error!("The web client before could not be put back: {e}"),
+                }
+            }
+            tracing::warn!("The version just installed did not start, and the one before is back.");
+            let _ = write_record(layout, &recovered(&record, &restart));
+            return Ok(());
+        }
+        // Another program than the one the update installed (put in place by hand, say): not one to roll back.
+        Some(installed) if in_place != Some(installed) => {
+            let _ = write_record(layout, &record);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let failed = restart.why == Why::Update && restart.starts > 1 && old.is_file();
+    if !failed {
+        let _ = write_record(layout, &record);
+        return Ok(());
+    }
+    tracing::error!("The version just installed did not start: putting the one before back.");
+    // The data first, for the version before: swapped in while this version is in place (see `rollback::recover`).
+    let Some(backup) = record.backup.clone() else {
+        stay(
+            layout,
+            &record,
+            "the update that installed it made no backup of the data for a rollback, so the data it may have migrated \
+             cannot be put back as the version before reads it",
+        );
+        return Ok(());
+    };
+    let plan = crate::rollback::Plan::of(&backup, PathBuf::new(), 0)
+        .map(|plan| plan.between(in_place, crate::rollback::Identity::of(&old)))
+        .map_err(|problem| crate::rollback::Failed { problem, half: false });
+    let done = match plan.and_then(|plan| crate::rollback::put_back(layout.data(), &plan, &crate::backups::stamp(now()), None))
+    {
+        Ok(done) => done,
+        Err(failed) if failed.half => {
+            let said = words(
+                "The version just installed did not start, and its data could not be put back for the version before, \
+                 nor all as it was: {problem}. Polybius does not start; its next start puts the rest back before it \
+                 opens anything, or says why it cannot.",
+            )
+            .with("problem", failed.problem.as_str());
+            tell(layout, &record, &said);
+            return Err(failed.problem);
+        }
+        Err(failed) => {
+            stay(layout, &record, &format!("its data could not be put back as the update's backup holds it ({})", failed.problem));
+            return Ok(());
+        }
+    };
+    // What this start did with the data is undone if the version before does not come back, and Polybius stays on
+    // this version; if the data is not all as it was, it does not start.
+    let undo = |problem: &str| -> Result<(), String> {
+        let again =
+            done.undo().map_err(|left| format!("{problem}, and the data could not all be put back as it was: {left}"))?;
+        if let Some(said) = crate::rollback::made_again_said(&done.aside, &again) {
+            note(&layout.update_log(), &said);
+        }
+        stay(layout, &record, problem);
+        Ok(())
+    };
+    if let Err(e) = exchange(exe) {
+        return undo(&format!("it could not be put in place ({e})"));
+    }
+    let with_web = std::fs::symlink_metadata(beside(&web, ".old")).is_ok();
+    if with_web {
+        match exchange(&web) {
+            Ok(()) => freshen(&web),
+            Err(e) => tracing::error!("The web client before could not be put back: {e}"),
+        }
+    }
+    tracing::warn!(
+        "The data is back as the update's backup holds it ({}); what the version that did not start left of it is in {}.",
+        backup.display(),
+        done.aside.display()
+    );
+    // Written to the disk before the process becomes the version before: the program and its record; then the data's
+    // journal goes. If they cannot be, it stays: the next start, the version before in place, finishes it.
+    let mut written = write_record(layout, &recovered(&record, &restart))
+        .inspect_err(|e| tracing::warn!("What the start did could not be written: {e}"))
+        .is_ok();
+    for folder in [exe.parent(), layout.update_record().parent()].into_iter().flatten() {
+        if let Err(e) = crate::rollback::sync_dir(folder) {
+            tracing::warn!("{} could not be written to the disk before the restart: {e}", folder.display());
+            written = false;
+        }
+    }
+    if written {
         done.settle();
     }
-    let error = replace_process(layout);
+    let error = exec();
     tracing::error!("Could not restart into the version before: {error}");
-    // Still here: this version comes back in place, with the data as it was.
-    let _ = exchange(&exe);
+    // Still here: the data's journal first, then this version back in place with its record, then the data as it was.
+    // A stop anywhere in between leaves the next start the journal and the program it needs.
+    done.journal_again();
+    let _ = exchange(exe);
     if with_web {
         let _ = exchange(&web);
         freshen(&web);
     }
-    undo(&done, &format!("the server could not restart into it ({error})"))
+    let _ = write_record(layout, &record);
+    undo(&format!("the server could not restart into it ({error})"))
 }
 
 /// A version just installed did not start, and the version before was not put back (`why`): Polybius stays on the
@@ -1888,13 +2028,19 @@ fn stay(layout: &Layout, record: &Record, why: &str) {
          the version just installed, the one that can read the data.",
     )
     .with("why", why);
+    tell(layout, record, &said);
+    set_phase(UpdateState::Failed { commit: failed, problem: said.english(), log: tail(&layout.update_log()), at: now() });
+}
+
+/// Says what a start did with a version just installed that did not start (`said`): in the update's log, and in its
+/// record (as it was, with this start counted), for the Updates section.
+fn tell(layout: &Layout, record: &Record, said: &Words) {
     tracing::error!("{said}");
     note(&layout.update_log(), &said.english());
     let kept = Record { last: Some(UpdateNotice { text: said.english(), at: now(), words: Some(said.clone()) }), ..record.clone() };
     if let Err(e) = write_record(layout, &kept) {
-        tracing::warn!("Could not keep why the version before was not put back: {e}");
+        tracing::warn!("Could not keep what was said about the update: {e}");
     }
-    set_phase(UpdateState::Failed { commit: failed, problem: said.english(), log: tail(&layout.update_log()), at: now() });
 }
 
 /// What a restart brought, in words: "Updated to v1 · abc1234", "Rolled back to abc1234"…
@@ -2190,11 +2336,10 @@ pub(crate) mod tests {
         let wait = crate::work::tests::quick_wait(|agent| agent == 9111, Duration::from_secs(20));
         let mut told = Vec::new();
         let mut at_restart = None;
-        let mut installed = None;
         let writing = polybius_protocol::DraftUpdate { channel_id: 5, body: "Half a thought".into(), ..Default::default() };
         let backed_up = std::sync::Mutex::new(None::<PathBuf>);
         let backup_copy = data.with_extension("update-backup.db");
-        let Unrestarted { problem, left } = restart_with(
+        let Unrestarted { problem, left, swapped, .. } = restart_with(
             &state,
             &wait,
             |stage| {
@@ -2205,8 +2350,8 @@ pub(crate) mod tests {
             Data::BackUp(BackupPlace { folder: copies_folder(&state.layout).unwrap(), keep: 10 }),
             |backup| {
                 *backed_up.lock().unwrap() = backup.map(Path::to_owned);
-                installed = Some(staged.swap_in().map_err(|e| e.to_string())?);
-                Ok(())
+                let installed = staged.swap_in().map_err(|e| e.to_string())?;
+                Ok(move || installed.undo())
             },
             || {
                 let agent = (answered.lock().unwrap().clone(), resident::is_live(place), crate::work::paused());
@@ -2221,7 +2366,7 @@ pub(crate) mod tests {
         )
         .await;
         // It restarted only once the session had finished its work (told once that a restart waits) and closed.
-        assert_eq!((problem.as_str(), left), ("no restart in a test", None));
+        assert_eq!((problem.as_str(), left, swapped), ("no restart in a test", None, true));
         let ((answers, live, paused), files, served) = at_restart.unwrap();
         assert_eq!(answers, ["Started it.", "It finished.", "Noted."]);
         assert!(!live && paused);
@@ -2250,9 +2395,8 @@ pub(crate) mod tests {
         let backup = backed_up.lock().unwrap().clone().unwrap();
         assert!(!backup.exists(), "the restart failed: its backup goes");
         let _ = std::fs::remove_file(&backup_copy);
-        // The restart failed: the agent works again, and what ran comes back.
+        // The restart failed: the agent works again, and what ran is back.
         assert!(!crate::work::paused());
-        installed.unwrap().undo();
         assert_eq!(in_place(), ("old binary".to_owned(), "old page".to_owned()));
         assert_eq!(served_in(&web), "dev");
         tokio::time::timeout(Duration::from_secs(5), watching).await.unwrap().unwrap();
@@ -2420,6 +2564,7 @@ pub(crate) mod tests {
             starts: 1,
             asked_by: None,
             by_itself: false,
+            program: None,
         };
         write_record(&state.layout, &Record { previous: Some(gone.to_owned()), backup: None, restart: Some(restart), last: None })
             .unwrap();
@@ -2580,15 +2725,17 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&started_on);
         let _ = std::fs::remove_dir_all(&backups_then);
         let wait = crate::work::tests::quick_wait(|_| false, Duration::from_secs(5));
-        let mut swapped = false;
-        let Unrestarted { problem, left } = restart_with(
+        let mut put_in_place = false;
+        // (Whether the data was as the rollback put it as the version that ran came back: it comes back first.)
+        let back_on = std::sync::Mutex::new(None::<bool>);
+        let Unrestarted { problem, left, swapped, .. } = restart_with(
             &state,
             &wait,
             |_| {},
             Data::PutBack(&plan),
             |_| {
-                swapped = true;
-                Ok(())
+                put_in_place = true;
+                Ok(|| *back_on.lock().unwrap() = Some(!state.layout.files().join("2").exists()))
             },
             || {
                 crate::backups::copy_plain(&data, &started_on).unwrap();
@@ -2597,8 +2744,9 @@ pub(crate) mod tests {
             },
         )
         .await;
-        assert_eq!((problem.as_str(), left), ("no restart in a test", None));
-        assert!(swapped);
+        assert_eq!((problem.as_str(), left, swapped), ("no restart in a test", None, true));
+        assert!(put_in_place);
+        assert_eq!(*back_on.lock().unwrap(), Some(true), "the version that ran comes back before its data");
 
         // The version before starts on the data restored: its schema, the rows as they were, nothing made since.
         let restored = crate::layout::Layout::within(&started_on);
@@ -2662,42 +2810,209 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_version_before_whose_data_cannot_be_put_back_is_not_put_back_and_that_is_said() {
-        let _update = one_update_at_a_time().await;
-        let data = std::env::temp_dir().join(format!("polybius-deploy-stay-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data);
-        let layout = crate::layout::Layout::within(&data);
+    /// An installation as a version an update just installed starts in it (`name` naming its folder): that version in
+    /// place and the one before beside it, the update's backup of the data (the accounts as they were), the data
+    /// migrated since (with a database's log the backup lacks), and the update's record (naming the backup if
+    /// `backup`), as the update wrote it, the version having started once already.
+    fn just_installed(name: &str, backup: bool) -> (PathBuf, crate::layout::Layout, PathBuf) {
+        let root = std::env::temp_dir().join(format!("polybius-deploy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = crate::layout::Layout::within(root.join("data"));
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let exe = root.join("bin/polybius");
+        write(&exe, "new binary");
+        write(&beside(&exe, ".old"), "old binary");
+        write(&layout.data().join(crate::accounts::FILE), "accounts migrated");
+        write(&layout.data().join(format!("{}-wal", crate::accounts::FILE)), "their log");
+        let kept = root.join("backup");
+        write(&kept.join("backup.json"), r#"{"made_at": 5, "version": "0", "size": 0, "scope": "records"}"#);
+        write(&kept.join(crate::backups::FOLDERS), r#"{"workspaces": [], "of": {}}"#);
+        write(&kept.join("polybius").join(crate::accounts::FILE), "accounts then");
         std::fs::create_dir_all(layout.update_log().parent().unwrap()).unwrap();
-        let commit = "89abcdef0123456789abcdef0123456789abcdef";
         let record = Record {
             previous: Some("0123456789abcdef0123456789abcdef01234567".into()),
-            backup: Some(PathBuf::from("/nowhere/2026-12-01-000000")),
+            backup: backup.then_some(kept),
             restart: Some(Restart {
                 why: Why::Update,
-                commit: Some(commit.into()),
+                commit: Some("89abcdef0123456789abcdef0123456789abcdef".into()),
                 followed: None,
                 failed: None,
                 by: 1,
-                starts: 2,
+                starts: 1,
                 asked_by: None,
                 by_itself: false,
+                program: crate::rollback::Identity::of(&exe),
             }),
             last: None,
         };
-        stay(&layout, &record, "its data could not be put back as the update's backup holds it (/nowhere is not there)");
+        write_record(&layout, &record).unwrap();
+        (root, layout, exe)
+    }
+
+    /// What reads at `path`, if anything.
+    fn reads(path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    #[tokio::test]
+    async fn a_version_just_installed_that_does_not_start_is_rolled_back_with_its_data_and_put_back_as_it_was_if_need_be() {
+        let _update = one_update_at_a_time().await;
+        let (_, layout, exe) = just_installed("recover", true);
+        let (accounts, log) = (layout.data().join(crate::accounts::FILE), layout.data().join("accounts.db-wal"));
+        // The version before comes in place on the data as the backup holds it, written as a recovery; the restart into
+        // it fails, and this version comes back, then its data as it was.
+        let mut at_exec = None;
+        let done = recover_with(&layout, Some(&exe), || {
+            let why = read_record(&layout).restart.map(|r| r.why);
+            at_exec = Some((reads(&exe), reads(&accounts), reads(&log), why == Some(Why::Recovery)));
+            std::io::Error::other("no restart in a test")
+        });
+        assert_eq!(done, Ok(()));
+        let at_exec = at_exec.unwrap();
+        assert_eq!(at_exec, (Some("old binary".into()), Some("accounts then".into()), None, true));
+        assert_eq!((reads(&exe), reads(&accounts), reads(&log)), (Some("new binary".into()), Some("accounts migrated".into()), Some("their log".into())));
+        assert!(!crate::rollback::journaled(layout.data()));
+        let said = last_notice(&layout).unwrap().text;
+        assert!(said.contains("could not restart into it") && said.contains("stays on the version just installed"), "{said}");
+        assert!(read_record(&layout).restart.is_some_and(|r| r.why == Why::Update && r.starts == 2));
+
+        // Likewise, but its data cannot all be put back as it was: this version is back in place first, so the next
+        // start, which puts the rest back, finds the journal and the program it needs.
+        let (root, layout, exe) = just_installed("recover", true);
+        let accounts = layout.data().join(crate::accounts::FILE);
+        let done = recover_with(&layout, Some(&exe), || {
+            crate::rollback::tests::fail(layout.data(), ".rolling-back-", Some(crate::accounts::FILE));
+            std::io::Error::other("no restart in a test")
+        });
+        crate::rollback::tests::fail(layout.data(), "", None);
+        assert!(done.unwrap_err().contains("could not all be put back"));
+        assert_eq!(reads(&exe).as_deref(), Some("new binary"));
+        assert!(crate::rollback::journaled(layout.data()));
+        assert!(read_record(&layout).restart.is_some_and(|r| r.why == Why::Update));
+        assert!(recover_data_with(&layout, Some(&exe)).unwrap().unwrap().contains("is undone"));
+        assert_eq!(reads(&accounts).as_deref(), Some("accounts migrated"));
+        set_phase(UpdateState::Idle);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_version_before_whose_data_cannot_be_put_back_is_not_put_back_and_that_is_said() {
+        let _update = one_update_at_a_time().await;
+        let commit = "89abcdef0123456789abcdef0123456789abcdef";
+        let never = || -> std::io::Error { panic!("the version before is not put back: no restart") };
+        // The data cannot be put back (a rename fails, nothing changed): the version before is not put in place.
+        let (root, layout, exe) = just_installed("stay", true);
+        crate::rollback::tests::fail(layout.data(), ".rolled-back-", Some(crate::accounts::FILE));
+        assert_eq!(recover_with(&layout, Some(&exe), never), Ok(()));
+        crate::rollback::tests::fail(layout.data(), "", None);
+        assert_eq!((reads(&exe), reads(&beside(&exe, ".old"))), (Some("new binary".into()), Some("old binary".into())));
+        assert_eq!(reads(&layout.data().join(crate::accounts::FILE)).as_deref(), Some("accounts migrated"));
         // The record as it was, this start counted (the next one tries again), and why said: in the record, the log
         // and the update's state.
         let kept = read_record(&layout);
-        assert_eq!(kept.backup, record.backup);
+        assert!(kept.backup.is_some());
         assert!(kept.restart.is_some_and(|r| r.why == Why::Update && r.starts == 2));
         let said = last_notice(&layout).unwrap().text;
-        assert!(said.contains("the version before was not put back") && said.contains("/nowhere is not there"), "{said}");
+        assert!(said.contains("the version before was not put back") && said.contains("could not be put back"), "{said}");
         assert!(said.ends_with("Polybius stays on the version just installed, the one that can read the data."), "{said}");
         assert!(std::fs::read_to_string(layout.update_log()).unwrap().contains(&said));
         assert!(matches!(phase(), UpdateState::Failed { commit: Some(c), problem, .. } if c == commit && problem == said));
+        // The update made no backup for a rollback: likewise.
+        let (_, layout, exe) = just_installed("stay", false);
+        assert_eq!(recover_with(&layout, Some(&exe), never), Ok(()));
+        assert_eq!(reads(&exe).as_deref(), Some("new binary"));
+        assert!(last_notice(&layout).unwrap().text.contains("made no backup of the data for a rollback"));
+        // The data put back only in part, and not all as it was: nothing starts, and that is said.
+        let (_, layout, exe) = just_installed("stay", true);
+        crate::rollback::tests::fail(layout.data(), ".rolled-back-", Some(crate::accounts::FILE));
+        crate::rollback::tests::fail(layout.data(), "", Some("accounts.db-wal"));
+        let problem = recover_with(&layout, Some(&exe), never).unwrap_err();
+        crate::rollback::tests::fail(layout.data(), "", None);
+        assert!(problem.contains("could not all be put back"), "{problem}");
+        assert_eq!(reads(&exe).as_deref(), Some("new binary"));
+        let said = last_notice(&layout).unwrap().text;
+        assert!(said.contains("nor all as it was") && std::fs::read_to_string(layout.update_log()).unwrap().contains(&said));
+        assert!(recover_data_with(&layout, Some(&exe)).unwrap().unwrap().contains("is undone"));
+        assert_eq!(reads(&layout.data().join("accounts.db-wal")).as_deref(), Some("their log"));
         set_phase(UpdateState::Idle);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_start_of_another_program_than_the_one_installed_is_not_the_new_version_failing() {
+        let never = || -> std::io::Error { panic!("nothing to put back: no restart") };
+        // The version before in place, the one installed beside it (a start put it back, and stopped before it said
+        // so): a recovery, nothing exchanged again.
+        let (root, layout, exe) = just_installed("identity", true);
+        exchange(&exe).unwrap();
+        assert_eq!(recover_with(&layout, Some(&exe), never), Ok(()));
+        assert_eq!(reads(&exe).as_deref(), Some("old binary"));
+        let restart = read_record(&layout).restart.unwrap();
+        assert!(restart.why == Why::Recovery && restart.failed.as_deref() == Some("89abcdef0123456789abcdef0123456789abcdef"));
+        // Another program put in place by hand: not the update's to roll back, its start only counted.
+        let (_, layout, exe) = just_installed("identity", true);
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::write(&exe, "a binary put in place by hand").unwrap();
+        assert_eq!(recover_with(&layout, Some(&exe), never), Ok(()));
+        assert_eq!(reads(&exe).as_deref(), Some("a binary put in place by hand"));
+        assert!(read_record(&layout).restart.is_some_and(|r| r.why == Why::Update && r.starts == 2));
+        assert_eq!(reads(&layout.data().join(crate::accounts::FILE)).as_deref(), Some("accounts migrated"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_rollback_whose_data_cannot_be_put_back_nor_as_it_was_keeps_everything_held() {
+        let _one = crate::work::tests::one_restart_at_a_time().await;
+        let _update = one_update_at_a_time().await;
+        let (state, data, _) = crate::agent_tools::tests::workspace("rollback-half").await;
+        let place = data.with_extension("backups");
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::create_dir_all(&place).unwrap();
+        crate::backups::set(&state, Some(&place.to_string_lossy()), None).await.unwrap();
+        std::fs::create_dir_all(state.layout.files()).unwrap();
+        let backup = back_up_for_rollback(&state, &BackupPlace { folder: place.clone(), keep: 14 }, None).await.unwrap();
+        write_record(&state.layout, &Record { previous: None, backup: Some(backup), restart: None, last: None }).unwrap();
+        std::fs::write(state.layout.files().join("2"), "after").unwrap();
+        let plan = rollback_plan(&state, &read_record(&state.layout)).await.unwrap().unwrap();
+        // A rename fails as the data is put back (the attachment added since, going aside), and another as it is put
+        // back as it was (the accounts).
+        let added = state.layout.files().join("2");
+        let added = added.strip_prefix(state.layout.data()).unwrap().to_string_lossy().into_owned();
+        crate::rollback::tests::fail(state.layout.data(), ".rolled-back-", Some(&added));
+        crate::rollback::tests::fail(state.layout.data(), ".rolling-back-", Some(crate::accounts::FILE));
+        let wait = crate::work::tests::quick_wait(|_| false, Duration::from_secs(5));
+        let mut put_in_place = false;
+        let unrestarted = restart_with(
+            &state,
+            &wait,
+            |_| {},
+            Data::PutBack(&plan),
+            |_| {
+                put_in_place = true;
+                Ok(|| {})
+            },
+            || panic!("no restart: the data could not be put back"),
+        )
+        .await;
+        crate::rollback::tests::fail(state.layout.data(), "", None);
+        assert!(!put_in_place && !unrestarted.swapped);
+        let left = unrestarted.left.clone().unwrap();
+        assert!(left.contains("could not all be put back"), "{left}");
+        // Nothing writes any more until the caller stops the process: the agent's work stays paused, the databases
+        // held; the journal stays for the next start, which puts the rest back.
+        assert!(unrestarted.holding.is_some() && crate::work::paused());
+        assert!(state.writes.try_lock().is_err());
+        assert!(crate::rollback::journaled(state.layout.data()));
+        drop(unrestarted);
+        assert!(!crate::work::paused());
+        assert!(crate::rollback::recover(state.layout.data(), None).unwrap().unwrap().contains("is undone"));
+        assert_eq!(std::fs::read_to_string(state.layout.files().join("2")).unwrap(), "after");
+        drop(state);
         let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&place);
     }
 
     #[test]
@@ -2712,6 +3027,7 @@ pub(crate) mod tests {
             starts: 0,
             asked_by: None,
             by_itself: false,
+            program: None,
         };
         let outcome = |restart: &Restart| outcome(restart).english();
         assert_eq!(outcome(&restart(Why::Update, Some(one), None, Some("dev"))), "Updated to dev · 0123456");
