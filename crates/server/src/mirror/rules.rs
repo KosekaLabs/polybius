@@ -550,12 +550,6 @@ impl Owners {
     }
 }
 
-/// When a commit's author or committer (`Name <address> seconds zone`) made it, in milliseconds.
-pub fn when(line: &str) -> Option<Timestamp> {
-    let after = &line[line.rfind('>')? + 1..];
-    after.split_whitespace().next()?.parse::<i64>().ok()?.checked_mul(1000)
-}
-
 /// How the addresses in what is published are rewritten.
 #[derive(Clone, Debug, Default)]
 pub struct Rewriter {
@@ -623,7 +617,8 @@ impl Rewriter {
         if close <= open {
             return line.to_owned();
         }
-        let at = when(line).unwrap_or_else(crate::db::now);
+        // (A line with no time, which git never writes: as at the epoch, so each export of it is the same.)
+        let at = crate::work::signed::when(line).unwrap_or_default();
         match self.rewrite(&line[open + 2..close], at) {
             Some(address) => format!("{} <{address}>{}", &line[..open], &line[close + 1..]),
             None => line.to_owned(),
@@ -821,6 +816,7 @@ mod tests {
             handle: handle.into(),
             since,
             until,
+            at_creation: since == 0,
         };
         let history = [held(1, "bo", 0, Some(1_000_000)), held(1, "ada", 1_000_000, None), held(2, "bo", 2_000_000, None)];
         let owners = owners(

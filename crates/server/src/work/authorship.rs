@@ -5,9 +5,11 @@
 //! commit that would be new to the channel's repository (on none of its branches yet, but those that hold commits for
 //! this very reason) is checked on its own (see `check`): whom it is for must have asked the agent for that work and
 //! may change the channel (a member of it, or a head; the agent's own work is its own); its author must be that
-//! person, by either of their addresses (their username at the server's host, or GitHub's for them if they linked
-//! their account, or the one they chose for their commits, see `signing`), or the agent itself; and its committer
-//! must be the agent, or that person when Polybius commits for them what it signs (see `signed`).
+//! person, by either of their addresses (their username at the server's host, or a handle they held before, or
+//! GitHub's for them if they linked their account, or the one they chose for their commits, see `signing`), or the
+//! agent itself (by a handle it held before too: a session begun before it was renamed commits as it was then); and
+//! its committer must be the agent, or that person when Polybius commits for them what it signs (see `signed`). A
+//! handle in a commit (`Asked-by:`, `Author:`) names whoever held it when the commit was written (see `Named`).
 //!
 //! Anything else does not land, wherever it was going: the commits go onto a branch of their own
 //! (`claude/authorship-…`), kept in the list of the agent's unmerged branches, said where the work was asked and in the
@@ -41,7 +43,7 @@
 use std::{collections::HashSet, path::Path as FsPath};
 
 use polybius_protocol::{
-    HeldCommit, HeldCommits, Id, User,
+    HeldCommit, HeldCommits, Id, Timestamp, User,
     access::{Role, workspace_role},
     words::{Words, counted, words},
 };
@@ -50,6 +52,7 @@ use serde::{Deserialize, Serialize};
 use super::{Copy, Landed, Landing, SOMEONE_EARLIER, land_checked, side_branch, unmerged};
 use crate::{
     AppState,
+    handle_history::Holders,
     repos::{Identity, Refs, is_object_id},
 };
 
@@ -76,8 +79,9 @@ fn is_instructions(path: &str) -> bool {
 /// A branch held only for commits another card held, which a head approved since: the agent merges it as any other.
 const RELEASED: &str = "approved";
 
-/// How the commits are read: id, author, committer, subject, whole message (for its trailers), one record each.
-const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%s%x00%B%x1e";
+/// How the commits are read: id, author, its time (seconds), committer, subject, whole message (for its trailers), one
+/// record each.
+const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%s%x00%B%x1e";
 /// The most git may say of the new commits, in bytes (more and the work does not come in).
 const MAX_LOG: usize = 16 << 20;
 /// How many held commits a card's text names (the others are counted).
@@ -110,6 +114,18 @@ impl Person {
         let (name, address) = (bare(&identity.name).to_owned(), bare(&identity.address).to_ascii_lowercase());
         if !self.names.contains(&name) {
             self.names.push(name);
+        }
+        if !self.addresses.contains(&address) {
+            self.addresses.push(address);
+        }
+        self
+    }
+
+    /// The same person, known by a handle they held too (`handle`, and `handle@host`).
+    fn known_as(mut self, handle: &str, host: &str) -> Self {
+        let address = format!("{handle}@{host}").to_ascii_lowercase();
+        if !self.names.iter().any(|n| n == handle) {
+            self.names.push(handle.to_owned());
         }
         if !self.addresses.contains(&address) {
             self.addresses.push(address);
@@ -182,15 +198,16 @@ pub(crate) fn asked_by(message: &str) -> Vec<String> {
     named
 }
 
-/// The party `Asked-by:` lines name (`written`, as `asked_by` reads them): each by their name or their username (with
-/// or without its `@`), in any case. An error, as written, when they name no party, or several.
-pub(crate) fn party_asking<'a>(written: &[String], parties: &'a [User]) -> Result<&'a User, String> {
+/// The party `Asked-by:` lines name (`written`, as `asked_by` reads them), in a commit written at `at`: each by the
+/// handle they held then (with or without its `@`, see `Named::holder`) or their name, in any case. An error, as
+/// written, when they name no party, or several.
+pub(crate) fn party_asking<'a>(written: &[String], named: &'a Named, at: Timestamp) -> Result<&'a User, String> {
     let mut found: Vec<&User> = Vec::new();
     for value in written {
         let handle = value.strip_prefix('@').unwrap_or(value);
-        let party = parties.iter().filter(|p| !p.removed).find(|p| p.username.eq_ignore_ascii_case(handle)).or_else(|| {
-            let mut named = parties.iter().filter(|p| !p.removed && p.display_name.trim().eq_ignore_ascii_case(value));
-            named.next().filter(|_| named.next().is_none())
+        let party = named.holder(handle, at).or_else(|| {
+            let mut by_name = named.parties.iter().filter(|p| !p.removed && p.display_name.trim().eq_ignore_ascii_case(value));
+            by_name.next().filter(|_| by_name.next().is_none())
         });
         match party {
             Some(party) if !found.iter().any(|f| f.id == party.id) => found.push(party),
@@ -204,6 +221,68 @@ pub(crate) fn party_asking<'a>(written: &[String], parties: &'a [User]) -> Resul
     }
 }
 
+/// The workspace's parties as the commits name them: a handle given up is free for anyone at once, so a handle in a
+/// commit (its `Asked-by:` or `Author:` line, an address at the server's host) names whoever held it when the commit
+/// was written (see `handle_history`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Named {
+    /// The parties as they are now.
+    pub(crate) parties: Vec<User>,
+    /// Who held which handle when.
+    holders: Holders,
+    /// Where people open the server, and its host.
+    origin: String,
+    host: String,
+}
+
+impl Named {
+    /// The workspace's parties as they are now, and who held which handle when.
+    pub(crate) async fn load(state: &AppState) -> Result<Self, String> {
+        let parties = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
+        let history = crate::handle_history::all(&state.accounts).await.map_err(|e| e.to_string())?;
+        Ok(Self::of(parties, &history, &state.public_origin))
+    }
+
+    /// The parties `parties`, who held the handles `history` says, on a server people open at `public_origin`.
+    pub(crate) fn of(parties: Vec<User>, history: &[crate::handle_history::Held], public_origin: &str) -> Self {
+        let known: Vec<(Id, &str)> = parties.iter().map(|p| (p.id, p.username.as_str())).collect();
+        let holders = Holders::of(history, &known);
+        let host = crate::repos::host_of(public_origin).to_owned();
+        Self { holders, origin: public_origin.to_owned(), host, parties }
+    }
+
+    /// The party who held `handle` (in any case) at `at`, unless they were removed since.
+    pub(crate) fn holder(&self, handle: &str, at: Timestamp) -> Option<&User> {
+        let id = self.holders.holder(handle, at)?;
+        self.parties.iter().find(|p| p.id == id && !p.removed)
+    }
+
+    /// How the commits of `user` name them (`Person::of`), and by each handle they held at the server's host too: what
+    /// they made under one, before they gave it up or in a session begun then, still comes from them.
+    pub(crate) fn person(&self, user: &User) -> Person {
+        let mut person = Person::of(user, &self.origin);
+        for (held, _) in self.holders.of_user(user.id) {
+            if !held.handle.contains('~') {
+                person = person.known_as(&held.handle, &self.host);
+            }
+        }
+        person
+    }
+
+    /// `identity`, the name and address the commits of the party `user` carry now, as it was at `at`: an address at
+    /// the server's host under a handle they held is the one they held then (if any).
+    pub(crate) fn then(&self, user: Id, identity: &Identity, at: Timestamp) -> Identity {
+        let ours = identity.address.rsplit_once('@').filter(|(_, host)| host.eq_ignore_ascii_case(&self.host));
+        let theirs = ours.is_some_and(|(handle, _)| {
+            self.holders.of_user(user).iter().any(|(held, _)| held.handle.eq_ignore_ascii_case(handle))
+        });
+        match self.holders.held_by(user, at).filter(|_| theirs) {
+            Some(handle) => Identity { name: identity.name.clone(), address: format!("{handle}@{}", self.host) },
+            None => identity.clone(),
+        }
+    }
+}
+
 /// A name or an address as git keeps it: without what it drops at either end (spaces and `.,:;<>"\'`).
 fn bare(text: &str) -> &str {
     text.trim_matches(|c: char| c <= ' ' || ".,:;<>\"\\'".contains(c))
@@ -214,6 +293,8 @@ fn bare(text: &str) -> &str {
 struct Commit {
     id: String,
     author: (String, String),
+    /// When its author wrote it, in milliseconds.
+    written: Timestamp,
     committer: (String, String),
     subject: String,
     /// Whom its message credits with the work.
@@ -230,16 +311,21 @@ fn parse(text: &str) -> Result<Vec<Commit>, String> {
         if record.trim().is_empty() {
             continue;
         }
-        let fields: Vec<&str> = record.splitn(7, '\0').collect();
-        let &[id, author_name, author_address, committer_name, committer_address, subject, message] = fields.as_slice() else {
-            return Err("git's list of the new commits could not be read".into());
+        let fields: Vec<&str> = record.splitn(8, '\0').collect();
+        let unreadable = || "git's list of the new commits could not be read".to_owned();
+        let &[id, author_name, author_address, written, committer_name, committer_address, subject, message] =
+            fields.as_slice()
+        else {
+            return Err(unreadable());
         };
         if !is_object_id(id) {
-            return Err("git's list of the new commits could not be read".into());
+            return Err(unreadable());
         }
+        let written = written.trim().parse::<i64>().ok().and_then(|at| at.checked_mul(1000)).ok_or_else(unreadable)?;
         commits.push(Commit {
             id: id.to_owned(),
             author: (author_name.to_owned(), author_address.to_owned()),
+            written,
             committer: (committer_name.to_owned(), committer_address.to_owned()),
             subject: subject.trim_end().to_owned(),
             credit: credit(message),
@@ -435,9 +521,12 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     }
     let ids: Vec<String> = commits.iter().map(|c| c.id.clone()).collect();
     let instructions = instructions_changed(state, repo, &ids).await?;
-    let agent = Person::of(me, &state.public_origin);
-    // The parties as they are now (their roles, not as when the work began), and the channel's members now.
-    let parties = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
+    // The parties as they are now (their roles, not as when the work began), and the channel's members now; a handle in
+    // a commit names whoever held it when the commit was written.
+    let named = Named::load(state).await?;
+    let parties = named.parties.as_slice();
+    // (The agent by the handles it held too: a session begun before it was renamed commits as it was then.)
+    let agent = named.person(me);
     let channel = crate::chat::channel_by_id(&state.db, copy.channel.id)
         .await
         .map_err(|e| e.to_string())?
@@ -458,14 +547,14 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         // For whom it is.
         let asked: Result<User, String> = match commit.asked_by.as_slice() {
             [] => Ok(only.clone().unwrap_or_else(|| me_now.clone())),
-            written => party_asking(written, &parties).cloned(),
+            written => party_asking(written, &named, commit.written).cloned(),
         };
         let party = asked.as_ref().ok();
         if let Some(party) = party
             && !known.contains_key(&party.id)
         {
             let chosen = crate::signing::choices(state, party).await;
-            let person = Person::of(party, &state.public_origin).also(&chosen.identity);
+            let person = named.person(party).also(&chosen.identity);
             known.insert(party.id, (person, !party.is_agent && chosen.sign && chosen.agents_commit));
         }
         let (person, commits_for) = match party {
@@ -481,10 +570,10 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         // Whom it credits, if anyone: the party (and how their commits name them), or what names no one, as written.
         let credited: Result<Option<(&User, Person)>, String> = match &commit.credit {
             Credit::Nobody => Ok(None),
-            Credit::Named(handle) => match parties.iter().find(|p| p.username == *handle) {
+            Credit::Named(handle) => match named.holder(handle, commit.written) {
                 Some(user) => {
                     let chosen = crate::signing::choices(state, user).await;
-                    Ok(Some((user, Person::of(user, &state.public_origin).also(&chosen.identity))))
+                    Ok(Some((user, named.person(user).also(&chosen.identity))))
                 }
                 None => Err(format!("@{handle}")),
             },
@@ -1193,17 +1282,20 @@ mod tests {
     fn git_s_list_is_read_whole_or_not_at_all() {
         let id = "a".repeat(40);
         let text = format!(
-            "{id}\0Ada\0ada@x\0Claude\0claude@x\0fix: one\0fix: one\n\nAuthor: @bo\n\x1e\n{id}\0Bo\0bo@x\0Claude\0claude@x\0\0\x1e\n"
+            "{id}\0Ada\0ada@x\x001700000000\0Claude\0claude@x\0fix: one\0fix: one\n\nAuthor: @bo\n\x1e\n{id}\0Bo\0bo@x\0\
+             1700000001\0Claude\0claude@x\0\0\x1e\n"
         );
         let commits = parse(&text).unwrap();
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].author, ("Ada".to_owned(), "ada@x".to_owned()));
+        assert_eq!((commits[0].written, commits[1].written), (1_700_000_000_000, 1_700_000_001_000));
         assert_eq!(commits[0].committer, ("Claude".to_owned(), "claude@x".to_owned()));
         assert_eq!((commits[0].subject.as_str(), commits[1].subject.as_str()), ("fix: one", ""));
         assert_eq!((commits[0].credit.clone(), commits[1].credit.clone()), (Credit::Named("bo".into()), Credit::Nobody));
         assert!(parse("").unwrap().is_empty());
         assert!(parse(&format!("{id}\0Ada\0ada@x\x1e\n")).is_err());
-        assert!(parse("nope\0Ada\0ada@x\0Claude\0claude@x\0s\0s\x1e").is_err());
+        assert!(parse("nope\0Ada\0ada@x\x001\0Claude\0claude@x\0s\0s\x1e").is_err());
+        assert!(parse(&format!("{id}\0Ada\0ada@x\0soon\0Claude\0claude@x\0s\0s\x1e")).is_err());
     }
 
     #[test]
@@ -1232,10 +1324,11 @@ mod tests {
         ada.id = 1;
         let mut bo = user("bo", "Bo", None);
         bo.id = 2;
-        let parties = [ada, bo];
+        // (Neither has a row: each has always had their handle.)
+        let parties = Named::of(vec![ada, bo], &[], "https://chat.example.com");
         let named = |written: &[&str]| {
             let written: Vec<String> = written.iter().map(|w| (*w).to_owned()).collect();
-            party_asking(&written, &parties).map(|u| u.username.clone())
+            party_asking(&written, &parties, 0).map(|u| u.username.clone())
         };
         // By name or handle, in any case, with or without the @.
         assert_eq!(named(&["ada lovelace"]), Ok("ada".to_owned()));
@@ -1244,6 +1337,49 @@ mod tests {
         // No one, or several.
         assert_eq!(named(&["Cy"]), Err("Cy".to_owned()));
         assert_eq!(named(&["Ada Lovelace", "Bo"]), Err("Ada Lovelace, Bo".to_owned()));
+    }
+
+    #[test]
+    fn a_handle_in_a_commit_names_whoever_held_it_when_it_was_written() {
+        // Ada (1), made @bo at 0, is @ada since 1000; Bo (2) took @bo at 2000; the agent Cy (3), made @cy at 0, is
+        // @cyd since 1500.
+        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+            user,
+            handle: handle.into(),
+            since,
+            until,
+            at_creation: since == 0,
+        };
+        let history = [
+            held(1, "bo", 0, Some(1000)),
+            held(1, "ada", 1000, None),
+            held(2, "bo", 2000, None),
+            held(3, "cy", 0, Some(1500)),
+            held(3, "cyd", 1500, None),
+        ];
+        let (mut ada, mut bo, mut cy) = (user("ada", "Ada", None), user("bo", "Bo", None), user("cyd", "Cy", None));
+        (ada.id, bo.id, cy.id, cy.is_agent) = (1, 2, 3, true);
+        let named = Named::of(vec![ada.clone(), bo, cy.clone()], &history, "https://chat.example.com");
+        let asking = |written: &str, at: Timestamp| {
+            party_asking(&[written.to_owned()], &named, at).map(|u| u.id).map_err(|_| written.to_owned())
+        };
+        assert_eq!(asking("@bo", 500), Ok(1));
+        assert_eq!(asking("@BO", 2500), Ok(2));
+        // (Between, the handle names no one; by name, Bo is still Bo.)
+        assert_eq!(asking("@bo", 1500), Err("@bo".to_owned()));
+        assert_eq!(asking("bo", 1500), Ok(2));
+        assert_eq!(named.holder("cy", 1000).map(|u| u.id), Some(3));
+        assert!(named.holder("cy", 1600).is_none());
+        // The agent's commits by the handles it held too (a session begun before its rename commits as it was then),
+        // and an address at the host as it was when a commit was written.
+        let agent = named.person(&cy);
+        assert!(agent.is("Cy", "cy@chat.example.com") && agent.is("Cy", "cyd@chat.example.com"));
+        let now = Identity::of(&cy, "https://chat.example.com");
+        assert_eq!(named.then(3, &now, 1000).address, "cy@chat.example.com");
+        assert_eq!(named.then(3, &now, 1600).address, "cyd@chat.example.com");
+        let chosen = Identity { name: "Ada".into(), address: "ada@example.com".into() };
+        assert_eq!(named.then(1, &chosen, 500), chosen);
+        assert_eq!(named.then(1, &Identity::of(&ada, "https://chat.example.com"), 500).address, "bo@chat.example.com");
     }
 
     #[test]
