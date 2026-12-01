@@ -1520,9 +1520,10 @@ pub(crate) async fn data_channels(state: &AppState, me: &User) -> Result<Vec<(Ch
 }
 
 /// Someone (`user`) joined or left a channel, or the channel was made with them in it, archived or deleted: if it is an
-/// agent, its session's container is made anew before its next turn (its copies and data folders are those of the
-/// channels it is a member of: its access to a channel is its own membership of it), its conversation going on. Its
-/// tools follow at once (see `agent_tools`). Every change to an agent's channels comes here, wherever its session began.
+/// agent, its session's container is made anew once it is next idle (its copies and data folders are those of the
+/// channels it is a member of: its access to a channel is its own membership of it), its conversation going on: never
+/// sooner, which would cut its background work, so a turn may still begin in the container as it was. Its tools follow
+/// at once (see `agent_tools`). Every change to an agent's channels comes here, wherever its session began.
 pub async fn membership_changed(state: &AppState, user: Id) {
     let agent = crate::auth::user_by_id(&state.db, user).await.ok().flatten().filter(|u| u.is_agent);
     if let Some(agent) = agent

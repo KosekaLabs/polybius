@@ -7,7 +7,7 @@
 //! the one it took last (its focus: its tools follow it, see `agent_tools::Following`), and what
 //! it commits comes in for whom its `Asked-by:` lines name among those with a request open or who asked in the last day
 //! (see `authorship`). Its container is the agent's own: a copy and the data folder of each channel it is a member of,
-//! made anew before its next turn when that changes. The session's own task posts each answer in each place as its turn
+//! made anew once it is next idle when that changes (see `work::membership_changed`). The session's own task posts each answer in each place as its turn
 //! ends, and brings the changes in.
 //!
 //! Its copies are its own clones of those channels, made from each one's main branch when its process starts and
