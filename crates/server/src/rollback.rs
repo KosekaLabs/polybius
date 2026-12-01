@@ -1690,6 +1690,21 @@ pub(crate) mod tests {
         FAILING.lock().unwrap().push((data.to_owned(), "", PathBuf::from(rel), true));
     }
 
+    /// Renames that are made, then say they failed (as one on a disk over the network may), for a test.
+    static MADE_BUT_FAILING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    /// Makes the next rename into `to` be made, then say it failed, for a test.
+    pub(crate) fn made_but_fails(to: &Path) {
+        MADE_BUT_FAILING.lock().unwrap().push(to.to_owned());
+    }
+
+    /// Whether a rename into `to` is made, then says it failed, for a test (see `made_but_fails`): once.
+    pub(crate) fn made_but_failing(to: &Path) -> bool {
+        let mut failing = MADE_BUT_FAILING.lock().unwrap();
+        let found = failing.iter().position(|path| path == to);
+        found.map(|at| failing.remove(at)).is_some()
+    }
+
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
