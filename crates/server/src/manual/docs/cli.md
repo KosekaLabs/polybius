@@ -8,7 +8,7 @@
 - `--data DIR` (or `--data=DIR`) names the workspace's folder; else the environment variable `POLYBIUS_DATA`; else `~/polybius` once installed (`./data` otherwise).
 - With the server running, a command goes through it: through a socket in the program folder's `run/`, which only the server's own user can open. With the server stopped, it works on the workspace directly, holding the workspace's lock so that the two never meet.
 - A server with several workspaces is told which one a workspace's command is for with `--workspace SLUG` (its short name): for `invite`, `workspace`, `channels`, `channel`, `import`, `export`, `memory`, `agent` and `mirror`. With one workspace, it is that one.
-- A few commands are for root only (`sudo polybius …`): making and unmaking admins, setting someone's commit identity. `polybius link` puts the command where `sudo` finds it.
+- A few commands are for root only (`sudo polybius …`): making and unmaking admins, setting someone's commit identity. Installed with `polybius install`, `/usr/local/bin/polybius` is root's launcher: as root, it connects to the server (or, the server stopped, opens a file only root may open) and hands that proof to the installed program, run as the service's user, so nothing it writes belongs to root; run by an admin of the server (the `polybius-admins` group), it runs the program as the service's user through `sudo`. (A user-level install puts the command where `sudo` finds it with `polybius link`.)
 - Each command prints what it did, or why it could not, and exits with a non-zero code when it failed.
 
 ## The server and its program

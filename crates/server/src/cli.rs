@@ -301,9 +301,13 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 words.push(format!("--workspace={slug}"));
             }
             // Making an admin, or unmaking one, takes root on the server (`sudo`): the server is asked as root, then
-            // the command line goes on as the data folder's owner, so nothing it writes belongs to root.
+            // the command line goes on as the data folder's owner, so nothing it writes belongs to root. Through the
+            // launcher (see `launcher`), root asked and handed its proof: the socket it connected as root, or the
+            // root-only proof file it opened, the server being stopped.
             // SAFETY: geteuid has no preconditions and cannot fail.
-            let root = unsafe { libc::geteuid() } == 0;
+            let euid_root = unsafe { libc::geteuid() } == 0;
+            let proof = crate::launcher::handed(&layout.command_socket(), &layout.config().join(crate::launcher::PROOF));
+            let root = euid_root || proof.is_some();
             if !root
                 && words.first().is_some_and(|w| w == "admin")
                 && let Some(verb) = words.get(1).filter(|v| *v == "grant" || *v == "revoke")
@@ -317,8 +321,17 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 );
             }
             let asked = if root {
-                let stream = tokio::net::UnixStream::connect(layout.command_socket()).await.ok();
-                become_owner(&layout)?;
+                let stream = match proof {
+                    Some(crate::launcher::Proof::Socket(stream)) => {
+                        stream.set_nonblocking(true).context("Could not use the server's socket.")?;
+                        tokio::net::UnixStream::from_std(stream).ok()
+                    }
+                    Some(crate::launcher::Proof::File) => None,
+                    None => tokio::net::UnixStream::connect(layout.command_socket()).await.ok(),
+                };
+                if euid_root {
+                    become_owner(&layout)?;
+                }
                 match stream {
                     Some(stream) => Some(ask_on(stream, &words).await?),
                     None => None,
