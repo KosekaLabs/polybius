@@ -116,6 +116,40 @@ pub(crate) fn place_key(agent: Id) -> String {
     format!("agent_wake_place_{agent}")
 }
 
+/// Where the agent's wake-ups' thread is, as kept (`place_key`): its conversation and its first message, if one was made.
+pub(crate) async fn thread_kept(state: &AppState, agent: Id) -> ApiResult<Option<(Id, Id)>> {
+    Ok(crate::db::setting(&state.db, &place_key(agent)).await?.and_then(|place| {
+        let (channel_id, root) = place.split_once(' ')?;
+        Some((channel_id.parse::<Id>().ok()?, root.parse::<Id>().ok()?))
+    }))
+}
+
+/// What the wake-ups' thread is told of a change a head (`head`) made, from `before` to `now`: turned off, turned on
+/// again, or a new interval while on. None when it says nothing new of their rhythm (the same, or still off).
+fn change_words(before: &Plan, now: &Plan, head: &str) -> Option<polybius_protocol::words::Words> {
+    match (before.on, now.on) {
+        (true, false) => Some(words("Wake-ups turned off by {head}.").with("head", head)),
+        (false, true) => Some(words("Wake-ups turned on by {head}: {every}.").with("head", head).with("every", every_words(now.minutes))),
+        (true, true) if before.minutes != now.minutes => {
+            Some(words("Wake-ups now {every}, set by {head}.").with("head", head).with("every", every_words(now.minutes)))
+        }
+        _ => None,
+    }
+}
+
+/// Says a change of the agent's wake-ups (see `change_words`) in their thread, if one was made, so it never states a
+/// stale rhythm (the notice that opens it says the interval it was made with): a notice of Polybius's there.
+async fn say_change(state: &AppState, agent: &User, head: &User, before: &Plan, now: &Plan) {
+    let Some(said) = change_words(before, now, &head.display_name) else { return };
+    let Ok(Some((channel, root))) = thread_kept(state, agent.id).await else { return };
+    if !matches!(crate::chat::message_by_id(&state.db, root).await, Ok(Some(m)) if m.channel_id == channel) {
+        return;
+    }
+    if let Err(e) = crate::chat::post_notice(state, channel, agent, Some(root), &said.into()).await {
+        tracing::warn!("The change of {}'s wake-ups could not be said in their thread: {e}", agent.username);
+    }
+}
+
 async fn stored(state: &AppState, agent: Id) -> ApiResult<Option<Plan>> {
     let kept = crate::db::setting(&state.db, &key(agent)).await?;
     Ok(kept.map(|json| {
@@ -481,6 +515,7 @@ pub async fn edit(
     let before = stored(&state, agent.id).await?.unwrap_or_default();
     let plan = check(&form, &before, me.id)?;
     store(&state, agent.id, &plan).await?;
+    say_change(&state, &agent, &me, &before, &plan).await;
     let tx = PLANS.lock().unwrap_or_else(PoisonError::into_inner).get(&(state.workspace.id, agent.id)).cloned();
     match tx {
         Some(tx) => {
@@ -725,6 +760,38 @@ mod tests {
         assert!(opening.body.contains("wakes up here every 30 minutes"), "{}", opening.body);
         // Made once: the next wake-up goes on in it.
         assert_eq!(crate::agents::wake_thread(&state, claude, ada, 90).await.unwrap().1, root);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_wake_ups_thread_is_told_when_a_head_changes_them() {
+        let (state, data, users) = crate::deploy::tests::people("wakeups-change").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let set = |on: bool, minutes: i64| {
+            let form = AgentWakeUps { on, minutes, ..AgentWakeUps::default() };
+            edit(State(state.clone()), CurrentUser(ada.clone()), Path(claude.id), Json(form))
+        };
+        // Before the thread is made, a change is said nowhere.
+        set(true, 30).await.unwrap();
+        let (channel, root) = crate::agents::wake_thread(&state, claude, ada, 30).await.unwrap();
+        let said = || async {
+            let messages = crate::chat::messages_in(&state.db, channel.id, Some(root), None).await.unwrap();
+            messages.into_iter().filter(|m| m.id != root).map(|m| (m.by_polybius, m.body)).collect::<Vec<_>>()
+        };
+        assert!(said().await.is_empty());
+        // A new interval, then the same again (nothing new), then off, then on again: each change once, by Polybius.
+        set(true, 60).await.unwrap();
+        set(true, 60).await.unwrap();
+        set(false, 60).await.unwrap();
+        set(true, 90).await.unwrap();
+        let notices = said().await;
+        assert!(notices.iter().all(|(by_polybius, _)| *by_polybius), "{notices:?}");
+        let bodies: Vec<&str> = notices.iter().map(|(_, body)| body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            ["Wake-ups now every hour, set by Ada.", "Wake-ups turned off by Ada.", "Wake-ups turned on by Ada: every 90 minutes."]
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
