@@ -73,8 +73,8 @@ pub(crate) fn editor(
 }
 
 /// The workspace's `AGENTS.md`, in its settings (the heads): what every agent here reads first. Whether it begins with
-/// Polybius's default rules (shown, read only, while it does), then the workspace's own, in the field. Turned off, the
-/// default's text goes into the field, to keep as the workspace's own or change; turned on, the field loses it again.
+/// Polybius's default rules (shown, read only, while it does), then the workspace's own, in the field. Turned off, only
+/// the workspace's own rules remain: the default's text is not copied into the field.
 /// Saved, each session of its agents under way is told to read it again; a change made meanwhile (an agent's proposal
 /// approved) is merged in.
 pub fn workspace_card(store: Store) -> View {
@@ -123,19 +123,8 @@ pub fn workspace_card(store: Store) -> View {
             }
         });
     };
-    // (The default's text moves into the field as it is turned off, and out of it as it is turned on.)
-    let set_follows = move |on: bool| {
-        let rules = default.get_clone();
-        let rules = rules.trim_end();
-        let now = text.get_clone();
-        let own = match on {
-            true => now.strip_prefix(rules).map_or(now.clone(), |rest| rest.trim_start_matches('\n').to_owned()),
-            false if now.trim().is_empty() => format!("{rules}\n"),
-            false => format!("{rules}\n\n{now}"),
-        };
-        text.set(own);
-        follows.set(on);
-    };
+    // (The field keeps the workspace's own rules either way: the default's text never moves into it.)
+    let set_follows = move |on: bool| follows.set(on);
     let also = Also { changed: move || follows.get() != followed.get(), undo: move || follows.set(followed.get_untracked()) };
     let shown = move || {
         follows.get().then(|| {
@@ -156,7 +145,7 @@ pub fn workspace_card(store: Store) -> View {
                 li(class="setting-row py-1/2") {
                     span {
                         span(class="block") { (tr("Begin with Polybius's default rules")) }
-                        span(class="block text-xs text-faint") { (tr("General good practice for agents, kept current by Polybius's updates: this workspace's own rules follow them. Turned off, their text becomes the workspace's own, to keep or change.")) }
+                        span(class="block text-xs text-faint") { (tr("General good practice for agents, kept current by Polybius's updates: this workspace's own rules follow them. Turned off, only its own rules remain.")) }
                     }
                     (crate::ui::switch(move || follows.get(), set_follows, tr("Begin with Polybius's default rules")))
                 }
