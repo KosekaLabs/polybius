@@ -23,11 +23,12 @@
 //! - The agent writes to any party (in its direct conversation with them), and in a channel only if it is in it (its
 //!   access to a channel is its own membership), whoever asks; in someone's name, only where they may write
 //!   themselves. At most 10 messages a minute (posted or sent), none empty, each recorded with who asked.
-//! - Each call of its one session is for a request (`for_request`): the one it names (`for`: open, or answered in the
-//!   last day, but open for what acts on the server or outside the workspace with the asker's rights), else the one
-//!   open, else the one it works on now; a call that acts for someone is refused while several people's requests are
-//!   open and it names none, and one that acts with someone's rights while none is open (but within a scheduled
-//!   wake-up's turn, for the head who set it).
+//! - Each call of its one session is for a request (`for_request`), open from when its session is given it until the
+//!   turn that answers it ends: the one it names (`for`: open; or, for what follows a request up, one whose follow-up is
+//!   open, a job's end say, or one answered in the last day), else the one open (a follow-up of someone's work counting
+//!   as theirs for what follows it up), else the agent's own; a call that acts for someone is refused while several
+//!   people's requests are open and it names none, and one that acts with someone's rights while none is open (but
+//!   within a scheduled wake-up's turn, for the head who set it).
 //! - The agent reads only where it is a party (its own direct conversations, the channels it is in, and the archived
 //!   channels the heads let it read), with its own rights, whoever asks: what it may pass on to the person asking is
 //!   its to check (`may`).
