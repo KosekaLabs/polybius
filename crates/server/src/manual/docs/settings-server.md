@@ -1,6 +1,6 @@
 # Server settings
 
-The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, admins, backups, the archive, build folders, transcription, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
+The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, admins, backups, the archive, build folders, transcription, the tools, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
 
 ## Where they are
 
@@ -60,6 +60,15 @@ How voice messages get their transcripts, and agents transcribe audio and video 
 - It says the state of the model: downloading, loading, ready (and the memory it holds), waiting for the busy file, or what failed. A command of the server's may transcribe instead (`POLYBIUS_TRANSCRIBE`).
 - The busy file is set on the server: `polybius transcription busy-file`.
 - **Corrections**: one a line, what the model writes wrongly, then `=>` and what it should be (`Polybus => Polybius`, a name it does not know), applied to every transcript before it is kept (a server command's too): whole words, whatever their case, the punctuation around them kept. **Save** keeps them.
+
+## Tools
+
+The tools that come with Polybius, which the agents' containers are given (see `polybius tools`): Node and npm, Wrangler, uv and Python, Rust and trunk; Playwright and Claude Code, which Polybius itself needs, always (**Included**, no switch); ffmpeg and the Tailscale command line from the system's packages. Admins only.
+
+- Each tool with its version in use (and the others kept), or **Not installed yet**; one from the system says whether the system has it.
+- **Its switch**: turned off, a tool is no longer given to the agents' containers started from then on (one from the system's packages is hidden in them); those running keep what they started with.
+- **Key**, for the tools that take one (Wrangler: a Cloudflare API token; Tailscale: an OAuth client's secret; Node and Python: a private registry's token): sealed on the server, never shown again (only its last characters), and used only by Polybius outside the containers: the agents never see it.
+- **Update now** brings every tool installed and on to its latest version now, as Polybius does each day; **Last checked** says when, and what failed, if anything did.
 
 ## Address
 

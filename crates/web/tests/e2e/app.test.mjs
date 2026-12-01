@@ -1914,6 +1914,44 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
 
+	await test(page, "the server's settings show the tools, one turned off and on again, a key never sent back", async () => {
+		await page.click(".server-pill")
+		await page.until(heading("Server"), "the server's view")
+		// The admin's side, where the server's settings are.
+		await mark("button, [role=radio], [role=tab]", "Admin", "server-admin")
+		await page.click('[data-e2e="server-admin"]')
+		await page.until(`!!document.querySelector('[data-tool="wrangler"] [role=switch]')`, "the Tools card")
+		// Every tool shows; those Polybius needs say they are included, with no switch.
+		const shown = await page.eval(`[...document.querySelectorAll("[data-tool]")].map((t) => t.dataset.tool)`)
+		for (const name of ["node", "wrangler", "uv", "python", "rust", "trunk", "playwright", "claude", "ffmpeg", "tailscale"]) {
+			assert.ok(shown.includes(name), `the Tools card has no ${name}: ${shown}`)
+		}
+		assert.equal(await page.eval(`!!document.querySelector('[data-tool="playwright"] [role=switch]')`), false, "a switch for Playwright, which is always on")
+		// Turned off, the server keeps it off (no container started from then on is given it); then on again.
+		const wranglerOn = async () => (await api(page, "GET", "/api/tools")).said?.tools?.find((t) => t.name === "wrangler")?.on
+		for (const on of [false, true]) {
+			await page.click('[data-tool="wrangler"] [role=switch]')
+			await page.until(`document.querySelector('[data-tool="wrangler"] [role=switch]').getAttribute("aria-checked") === "${on}"`, `Wrangler ${on ? "on" : "off"}`)
+			for (let i = 0; i < 50 && (await wranglerOn()) !== on; i++) await sleep(100)
+			assert.equal(await wranglerOn(), on, `the server keeps Wrangler ${on ? "on" : "off"}`)
+		}
+		// One always on cannot be turned off.
+		const refused = await api(page, "PUT", "/api/tools", {name: "playwright", on: false})
+		assert.equal(refused.status, 400, "Playwright turned off")
+		// A key given is never sent back: only its hint.
+		const secret = "cf-example-token-0123456789"
+		const {status, said} = await api(page, "PUT", "/api/tools", {name: "wrangler", key: secret})
+		assert.equal(status, 200, `the key refused: ${JSON.stringify(said)}`)
+		assert.ok(said.tools.find((t) => t.name === "wrangler").key_hint, "no hint of the key")
+		assert.ok(!JSON.stringify(said).includes(secret) && !JSON.stringify((await api(page, "GET", "/api/tools")).said).includes(secret), "the key sent back")
+		await api(page, "PUT", "/api/tools", {name: "wrangler", key: ""})
+		await blursFollowTheMethod(page)
+		// Back to the conversation.
+		await mark("a, button, [role=button], li", channel, "back-to-channel")
+		await page.click('[data-e2e="back-to-channel"]')
+		await page.until(`!!document.querySelector(".pbx-editor") && !document.querySelector(".pbx-editor").closest(".view-layer.away, [inert]")`, "the conversation again")
+	})
+
 	await test(page, "the settings change the mode and the language", async () => {
 		// The stage's two blurs keep the conversation's heights in the settings, and the settings draw none of their own.
 		const stageBlurs = `[...document.querySelectorAll(".main-area > .stage-blur")].map((b) => getComputedStyle(b).visibility === "hidden" ? 0 : Math.round(b.getBoundingClientRect().height))`

@@ -1335,10 +1335,14 @@ fn contained(
     for bind in &harness.mounts {
         command.args(bind.args());
     }
-    // The tools that come with Polybius, each version's folder read only where containers show them.
+    // The tools that come with Polybius, each version's folder read only where containers show them; those of the
+    // system's packages turned off, hidden.
     for given in tools {
         for (host, inside) in &given.binds {
             command.arg("--ro-bind").arg(host.as_os_str()).arg(inside.as_os_str());
+        }
+        for program in &given.masks {
+            command.arg("--ro-bind").arg("/dev/null").arg(program.as_os_str());
         }
     }
     command.args(tops_args(top));
@@ -4338,6 +4342,9 @@ pub(crate) mod tests {
         assert!(!path.contains("/opt/cargo") && !path.contains("/opt/node"), "no fallback beside the tools: {path}");
         assert!(got.windows(3).any(|w| w == ["--setenv", "RUSTUP_TOOLCHAIN", "1.91.1"]), "{got:?}");
         assert!(!got.iter().any(|a| a == "/opt/cargo/bin" || a.starts_with("/opt/node/")), "{got:?}");
+        // A tool of the system's turned off: its programs covered.
+        let off = crate::tools::Given { tool: "ffmpeg", masks: vec![PathBuf::from("/usr/bin/ffmpeg")], ..Default::default() };
+        assert!(args(&[off]).windows(3).any(|w| w == ["--ro-bind", "/dev/null", "/usr/bin/ffmpeg"]));
         // None: no tool's folder, no tool's variable.
         let none = args(&[]);
         assert!(!none.iter().any(|a| a.starts_with("/opt/polybius/tools")) && !none.iter().any(|a| a == "RUSTUP_TOOLCHAIN"));
