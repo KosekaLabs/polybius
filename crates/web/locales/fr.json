@@ -2163,6 +2163,7 @@
 	"Both are required. The address need not receive mail, but GitHub verifies a signed commit only if its address is your GitHub account's.": "Les deux sont requis. L’adresse n’a pas besoin de recevoir de courrier, mais GitHub ne vérifie un commit signé que si son adresse est celle de votre compte GitHub.",
 	"Give the name your commits will carry.": "Indiquez le nom que porteront vos commits.",
 	"Give the address your commits will carry (it need not receive mail).": "Indiquez l’adresse que porteront vos commits (elle n’a pas besoin de recevoir de courrier).",
+	"An address at this server on your commits is your own handle's.": "Une adresse de ce serveur sur vos commits ne peut être que celle de votre identifiant.",
 	"The voice message could not be uploaded ({problem}). It stays in the message box and on this device, and is tried again when Polybius opens next.": "Le message vocal n’a pas pu être envoyé au serveur ({problem}). Il reste dans la zone de message et sur cet appareil, et sera réessayé à la prochaine ouverture de Polybius.",
 	"Suggestions": "Suggestions",
 	"Suggest as I write": "Suggérer pendant que j’écris",

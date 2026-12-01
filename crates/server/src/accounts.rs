@@ -284,13 +284,17 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     "",
     // 12: which party held which handle, from when until when (see `handle_history`): a handle given up is free for
     // anyone at once, and what was made under it stays its holder's then. Its rows of what came before are brought in
-    // at every start (`handle_history::settle`), as is whatever a version before did on this data.
+    // at every start (`handle_history::settle`), as is whatever a version before did on this data: `guessed`, a row
+    // whose end no record told (a later known time replaces it), and `from_creation`, the handle the account was made
+    // with, written as it was (what was made under it before is theirs too).
     "
     CREATE TABLE handle_history (
         user_id INTEGER NOT NULL,
         handle TEXT NOT NULL,
         since INTEGER NOT NULL,
-        until INTEGER
+        until INTEGER,
+        guessed INTEGER NOT NULL DEFAULT 0,
+        from_creation INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
@@ -1162,20 +1166,21 @@ mod tests {
         };
         let mut removed = std::collections::HashMap::from([(3, 6500), (7, 5000)]);
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 10_000).await.unwrap(), 7);
+        // (None the handle an account was made with, as written then: who held each before is not known.)
         let expected = [
-            (1, "ada", 1000, None, true),
-            (2, "b", 2000, Some(3000), true),
+            (1, "ada", 1000, None, false),
+            (2, "b", 2000, Some(3000), false),
             (2, "bo", 3000, Some(5000), false),
             (2, "bob", 5000, None, false),
-            (3, "aria", 1500, Some(6500), true),
+            (3, "aria", 1500, Some(6500), false),
             (3, "aria~3", 6500, None, false),
-            (4, "aria", 7000, None, true),
+            (4, "aria", 7000, None, false),
             // (Until now, as no removal is known: a guess.)
-            (5, "eve", 1600, Some(10_000), true),
+            (5, "eve", 1600, Some(10_000), false),
             (5, "eve~5", 10_000, None, false),
             // (Di's removal is known, Cy's rename is not: Cy took @x once Di gave it up, as far as anyone knows.)
             (6, "x", 5000, None, false),
-            (7, "x", 100, Some(5000), true),
+            (7, "x", 100, Some(5000), false),
             (7, "x~7", 5000, None, false),
         ];
         assert_eq!(held().await, rows(&expected));
@@ -1202,37 +1207,66 @@ mod tests {
         removed.insert(4, 13_000);
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 20_000).await.unwrap(), 4);
         let expected = [
-            (1, "ada", 1000, Some(12_000), true),
+            (1, "ada", 1000, Some(12_000), false),
             (1, "adele", 12_000, None, false),
-            (2, "b", 2000, Some(3000), true),
+            (2, "b", 2000, Some(3000), false),
             (2, "bo", 3000, Some(5000), false),
             // (Renamed with nothing recorded: held until now, as far as anyone knows.)
             (2, "bob", 5000, Some(20_000), false),
             (2, "bobby", 20_000, None, false),
-            (3, "aria", 1500, Some(6500), true),
+            (3, "aria", 1500, Some(6500), false),
             (3, "aria~3", 6500, None, false),
-            (4, "aria", 7000, Some(13_000), true),
+            (4, "aria", 7000, Some(13_000), false),
             (4, "aria~4", 13_000, None, false),
-            (5, "eve", 1600, Some(10_000), true),
+            (5, "eve", 1600, Some(10_000), false),
             (5, "eve~5", 10_000, None, false),
             (6, "x", 5000, None, false),
-            (7, "x", 100, Some(5000), true),
+            (7, "x", 100, Some(5000), false),
             (7, "x~7", 5000, None, false),
-            (8, "aria", 14_000, None, true),
+            (8, "aria", 14_000, None, false),
         ];
         assert_eq!(held().await, rows(&expected));
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 21_000).await.unwrap(), 0);
+        // What a later start knows puts right what was guessed: Eve's removal at 8000, read once its workspace can be;
+        // and the rename Gil made at 4000, from @g, recorded by the version before, though a row was written for him
+        // before a start brought it in (his rename at 21500, by this version, his account then held to have been @gil
+        // since it was made).
+        accounts
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES
+                    (9, 'gill', 'Gil', 0, NULL, 1000);
+                 INSERT INTO handle_history (user_id, handle, since, until) VALUES
+                    (9, 'gil', 1000, 21500), (9, 'gill', 21500, NULL);
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('g', 9, NULL, {});",
+                4000 + month
+            ))
+            .await
+            .unwrap();
+        removed.insert(5, 8000);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 22_000).await.unwrap(), 2);
+        let put_right: Vec<_> = held().await.into_iter().filter(|h| h.0 == 5 || h.0 == 9).collect();
+        let expected = [
+            (5, "eve", 1600, Some(8000), false),
+            (5, "eve~5", 8000, None, false),
+            (9, "g", 1000, Some(4000), false),
+            (9, "gil", 4000, Some(21_500), false),
+            (9, "gill", 21_500, None, false),
+        ];
+        assert_eq!(put_right, rows(&expected));
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 23_000).await.unwrap(), 0);
         // From then on, every change is kept as it is made.
         let cy = add_person(&*accounts.conn().await, "cy", "Cy", 1, Role::Member, 30_000).await.unwrap();
         change(&accounts, cy, Change { username: Some("cyd"), ..Default::default() }).await.unwrap();
-        let cy_held: Vec<(String, bool)> = crate::handle_history::all(&accounts)
+        let cy_held: Vec<(String, bool, bool)> = crate::handle_history::all(&accounts)
             .await
             .unwrap()
             .into_iter()
             .filter(|h| h.user == cy)
-            .map(|h| (h.handle, h.until.is_none()))
+            .map(|h| (h.handle, h.until.is_none(), h.at_creation))
             .collect();
-        assert_eq!(cy_held, [("cy".to_owned(), false), ("cyd".to_owned(), true)]);
+        assert_eq!(cy_held, [("cy".to_owned(), false, true), ("cyd".to_owned(), true, false)]);
         drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }

@@ -1311,14 +1311,15 @@ pub fn clean_commit_name(raw: &str) -> Result<String, &'static str> {
 }
 
 /// An address on commits as it is kept (trimmed), or what is wrong with it: something@somewhere, 254 characters at
-/// most, without spaces, control characters, quotes, commas, `<` or `>`; empty for the suggested one.
+/// most, without spaces, control characters, quotes, commas, `<`, `>`, or the wildcards of a signers' list (`*`, `?`,
+/// `!`: the address names who signs, see the server's `signing`); empty for the suggested one.
 pub fn clean_commit_email(raw: &str) -> Result<String, &'static str> {
     let address = raw.trim();
     if address.is_empty() {
         return Ok(String::new());
     }
     let well_formed = address.len() <= 254
-        && !address.chars().any(|c| c.is_control() || c.is_whitespace() || "<>\",".contains(c))
+        && !address.chars().any(|c| c.is_control() || c.is_whitespace() || "<>\",*?!".contains(c))
         && address.split_once('@').is_some_and(|(local, host)| !local.is_empty() && !host.is_empty() && !host.contains('@'));
     if !well_formed {
         return Err("An address on commits looks like name@example.com.");
