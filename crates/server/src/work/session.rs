@@ -109,8 +109,9 @@ impl Handle {
     /// Queues `ask` among the messages it is to answer and writes its input in (`write`), as one step, under its sending
     /// lock: no other message is queued or written in between, so the queue is always in the order the session takes its
     /// inputs, which is how each turn's answer finds what it answers (by position, see `Shared::answer`). If the write
-    /// fails, the ask leaves the queue again (the last one: nothing else was queued meanwhile). Every message the session
-    /// answers goes in this way; what to write is made ready before (`write` only writes).
+    /// fails, the ask leaves the queue again (the last one: nothing else was queued meanwhile), unless it was cut off
+    /// midway (`Refused::Cut`): then it may have gone in, and stays, answered as the session it ended closes. Every
+    /// message the session answers goes in this way; what to write is made ready before (`write` only writes).
     async fn send_asked(&self, ask: Ask, write: impl Future<Output = Result<(), Refused>>) -> Result<(), Refused> {
         let _sending = self.sending.lock().await;
         let new = {
@@ -120,13 +121,21 @@ impl Handle {
             shared.asks.push_back(ask);
             new
         };
-        let sent = write.await;
-        if sent.is_err() {
-            let mut shared = self.shared();
-            shared.asks.pop_back();
-            shared.asked.retain(|id| Some(*id) != new);
+        match write.await {
+            // (Cut off midway, it may have gone in, in part: it counts as given, and the session, ended for it, answers
+            // it as it closes, as any it had not answered yet. See `Refused::Cut`.)
+            Err(Refused::Cut(problem)) => {
+                tracing::warn!("Agent {}'s session stopped reading a message ({problem}): it is ended", self.agent);
+                Ok(())
+            }
+            Err(refused) => {
+                let mut shared = self.shared();
+                shared.asks.pop_back();
+                shared.asked.retain(|id| Some(*id) != new);
+                Err(refused)
+            }
+            Ok(()) => Ok(()),
         }
-        sent
     }
 
     /// Those its commits may be for (`Copy::askers`): the people whose requests were open in it during the turns since
@@ -1024,20 +1033,20 @@ async fn start_with(
     let (events, happenings) = mpsc::unbounded_channel();
     let (notes, noted) = mpsc::unbounded_channel();
     let (finished, done) = watch::channel(false);
-    let asks = VecDeque::from([match first {
+    // (Its first message is queued as it is written, as every other: see `Handle::send_asked`.)
+    let first_ask = match first {
         First::Message { message, .. } => {
             Ask::Request { message: message.id, anchor: message.anchor.clone(), place: at.place, asker: asker.id }
         }
         First::Told { kind, .. } => told_ask(kind, at, asker.id),
-    }]);
-    let asked = Shared::asked_in(&asks);
+    };
     let shared = Shared {
         slot: None,
         pending: 1,
         running: false,
         background: false,
-        asks,
-        asked,
+        asks: VecDeque::new(),
+        asked: Vec::new(),
         taken: 0,
         dropped: Default::default(),
     };
@@ -1106,9 +1115,10 @@ async fn start_with(
         own_copies: Some(own_copies),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
-    // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
-    // resumed, say).
-    let began = match send_noted(at, &prompt, resuming).await {
+    // Its first message (written in time, or not at all), queued as it is written: another sent in meanwhile, now its
+    // handle is shared, is queued before it only if written before it. Then it begins, or cannot (a session that cannot
+    // be resumed, say).
+    let began = match handle.send_asked(first_ask, send_noted(at, &prompt, resuming)).await {
         Ok(()) => tokio::time::timeout(BEGINNING, resident::began(at.agent)).await.unwrap_or(false),
         Err(_) => false,
     };
@@ -1455,8 +1465,9 @@ pub(super) async fn cut_all(among: fn(Id) -> bool, within: Duration) {
 /// work are told first, into their turn. Waits until all are let go, `within` at most. Answers how many were.
 pub(super) async fn release_all(among: fn(Id) -> bool, within: Duration, told: &str) -> usize {
     let places: Vec<Seat> = every(among).into_iter().filter(|at| resident::is_kept(at.agent)).collect();
+    // (Queued as it is written, as every other: the record each keeps holds it, for the answer it may get.)
     for at in &places {
-        let _ = resident::slip(at.agent, told).await;
+        slip(*at, told).await;
     }
     let tasks: Vec<Arc<Handle>> = places.iter().filter_map(|at| handle(*at)).collect();
     let releasing = async {
@@ -2550,7 +2561,8 @@ impl Task {
         // Ended on its own while at work (its harness stopped, nothing asking it to): its work is carried on in a new
         // process, as after a restart; once in a while at most, so a harness that keeps stopping is not started again
         // and again.
-        let ended = working && stopped.is_none() && !restarting && why.is_none();
+        // (Ended because a message to it was cut off midway, see `Refused::Cut`: as if it had stopped on its own.)
+        let ended = working && stopped.is_none() && !restarting && matches!(why, None | Some(Why::Cut));
         let carries_on = ended && carry_on_once(self.at);
         let sent_here = wrote.contains(&places[first].place);
         let name = self.me.display_name.as_str();
@@ -3667,9 +3679,17 @@ pub(crate) mod tests {
         }
         handle.send_asked(told_ask("job", me, bo.id), async { Ok(()) }).await.unwrap();
         assert_eq!(handle.askers(), [bo.id]);
+        // One cut off midway may have gone in: it counts as given, and stays to be answered (the session, ended for it,
+        // answers it as it closes).
+        let cut = Ask::Request { message: 4, anchor: None, place: at, asker: cy.id };
+        handle.send_asked(cut, async { Err(Refused::Cut("it took too long".into())) }).await.unwrap();
+        assert_eq!(handle.askers(), [bo.id, cy.id]);
         handle.shared().taken = 1;
         let _ = handle.shared().answer();
-        assert_eq!(handle.askers(), [bo.id], "answered, it still counts until its work came in");
+        assert_eq!(handle.shared().asks.len(), 1);
+        handle.shared().taken = 1;
+        let _ = handle.shared().answer();
+        assert_eq!(handle.askers(), [bo.id, cy.id], "answered, it still counts until its work came in");
         handle.shared().brought_in();
         assert!(handle.askers().is_empty());
         // What it posts through its tools while Cy's request is open is recorded as asked by Cy.
@@ -3695,6 +3715,29 @@ pub(crate) mod tests {
         drop(tools);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_message_written_into_the_session_is_queued_as_it_is_written() {
+        // (Its answers find what they answer by position: anything written in without being queued in the same step,
+        // under the sending lock, puts every answer after it out of step.)
+        let code = include_str!("session.rs");
+        let code = &code[..code.find("#[cfg(test)]\npub(crate) mod tests").expect("its tests")];
+        let lines = |what: &str| -> Vec<&str> {
+            code.lines().map(str::trim).filter(|line| !line.starts_with("//") && line.contains(what)).collect()
+        };
+        // Every write made ready goes in through `send_asked`...
+        for write in ["send_noted(", "resident::compact(", "resident::warm("] {
+            for line in lines(write).into_iter().filter(|line| !line.starts_with("async fn send_noted(")) {
+                assert!(line.contains("send_asked("), "written without being queued: {line}");
+            }
+        }
+        // ... and the only others are `send_noted`'s own and Polybius's words in `say`, which `send_asked` writes.
+        assert_eq!(lines("resident::send(").len(), 1);
+        assert!(lines("resident::send(")[0].starts_with("let sent = resident::send("));
+        assert_eq!(lines("resident::slip("), lines("resident::tell("));
+        assert_eq!(lines("resident::slip(").len(), 1);
+        assert!(code.contains("Some(handle) => handle.send_asked(ask, write).await,"));
     }
 
     #[tokio::test]
