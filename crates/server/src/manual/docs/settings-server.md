@@ -12,9 +12,9 @@ An **admin** is not a role in a workspace but an access to the server itself: it
 
 What runs, what its source has that is not in it yet, and how Polybius updates (see `updates`).
 
-- **Running** `{version}`: what runs now, with what it follows, and **Up to date**, or the new commits (a new version may need care: read what changed before moving to it). A version built by hand says so; a build whose commit is not in the source's history (rewritten) installs the source's latest when updated.
+- **Running** `{version}`: what runs now, with what it follows, and **Up to date**, or the release to install (from releases), or the new commits (a new version may need care: read what changed before moving to it). A version built by hand says so; a build whose commit is not in the source's history (rewritten) installs the source's latest when updated.
 - **Check now**: checks the source at once.
-- Polybius is updated only from a terminal on the server, in the Server view: `polybius update apply` updates it, `polybius rollback` puts the version before back. Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.
+- Polybius is updated only from a terminal on the server, in the Server view: `polybius update apply` updates it, `polybius rollback` puts the version before back. Each builds the version (from releases: downloads the release and checks its signature), backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.
 - **Installs updates by itself** (restarting once no call is under way) or **Installs an update only when someone asks, from the server**.
 - **Updates from**: **Releases** (the project's signed releases, downloaded for this machine: nothing is built on the server) or **Developer mode** (a git repository, built on the server, for those who develop Polybius). Only an admin changes where Polybius updates from.
 - **Repository** (from releases): the repository on GitHub whose releases Polybius installs; empty for the project's own.

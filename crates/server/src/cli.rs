@@ -147,8 +147,8 @@ Commands:
                                the settings do it too, Agents).
   update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
                                last update went.
-  update apply                 Builds the update on the server, then installs it and restarts into it (the server
-                               running).
+  update apply                 Gets the update (a signed release, or in developer mode a build on the server), then
+                               installs it and restarts into it (the server running).
   update source releases [--follow NAME] [--repository URL|default]
                                Polybius installs its releases (the default): the newest release of the version
                                followed (v1; or one tag, v1-alameda.0), signed, downloaded for this machine, nothing
@@ -952,11 +952,18 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             }
             let who = first_admin(state).await?;
             let commit = crate::updates::apply(state, &who, None, None).await.map_err(said)?;
-            let follows = crate::updates::follows(state).await.map_err(said)?.name();
-            Ok(format!(
-                "Updating to {}: it builds on the server, then Polybius restarts into it. `polybius update` follows it.",
-                crate::deploy::named(Some(&follows), &commit)
-            ))
+            let place = crate::updates::place(state).await.map_err(said)?;
+            let version = crate::deploy::named(Some(&place.follow.name()), &commit);
+            Ok(match place.mode {
+                polybius_protocol::UpdateMode::Releases => format!(
+                    "Updating to {version}: it downloads the release and checks its signature, then Polybius restarts \
+                     into it. `polybius update` follows it."
+                ),
+                polybius_protocol::UpdateMode::Developer => format!(
+                    "Updating to {version}: it builds on the server, then Polybius restarts into it. `polybius update` \
+                     follows it."
+                ),
+            })
         }
         ("update", ["source", "releases", options @ ..]) => {
             let mut form = polybius_protocol::EditUpdates {

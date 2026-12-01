@@ -336,7 +336,7 @@ async fn verify_signature(keys: &str, signed: &Path, signature: &Path, work: &Pa
 }
 
 /// Unpacks a tar archive (gzip or xz) into `into`, as the user unpacking it (never the owners it names).
-async fn untar(archive: &Path, into: &Path) -> Result<(), String> {
+pub(crate) async fn untar(archive: &Path, into: &Path) -> Result<(), String> {
     std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
     let out = tokio::process::Command::new("tar")
         .arg("-x")
