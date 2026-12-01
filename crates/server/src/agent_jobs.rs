@@ -669,29 +669,17 @@ async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'stati
     crate::work::note_for(state, standing.place, agent.id, asker.id, &text).await;
 }
 
-/// How a job's or a watch's end (`standing`'s, saying `text`) is told: the agent, for whom (the asker, or the agent itself),
-/// following up which request, and in which words. A follow-up lasts as long as the request it was set for: while it is
-/// open or was answered in the last day (see `pending::followed_up`), the end follows it up, for its asker; past that,
-/// it is a plain notice, the agent's own, which follows no one's request up (a job set again on each follow-up would
-/// otherwise keep its asker's name going for ever). None when the agent or the asker is gone.
+/// How a job's or a watch's end (`standing`'s, saying `text`) is told: the agent, for whom (the asker, or the agent
+/// itself), following up which request, and in which words (see `told::told_for`: a follow-up lasts as long as the
+/// request it was set for, and its asker). None when the agent is gone.
 async fn as_told(state: &AppState, standing: &Standing, text: String) -> Option<(User, User, Option<Id>, String)> {
-    let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
-    let (agent, asker) = (user(standing.agent).await?, user(standing.asker).await?);
-    let Some(request) = standing.request else { return Some((agent, asker, None, text)) };
-    if crate::pending::followed_up(&state.db, agent.id, request).await {
-        let text = format!(
-            "{text}\nIt was set for @{}'s request of message {request}: what follows it up (`log`, `task`, `remember`, \
-             `forget`, `job`, `watch`) names it with `for` ({request}).",
-            asker.username
-        );
-        return Some((agent, asker, Some(request), text));
-    }
-    let text = format!(
-        "{text}\nIt was set for @{}'s request of message {request}, which is no longer open nor answered in the last day: \
-         its end follows no one's request up, and what you do of it is on your own account.",
-        asker.username
-    );
-    Some((agent.clone(), agent, None, text))
+    let agent = crate::auth::user_by_id(&state.db, standing.agent).await.ok().flatten()?;
+    let (asker, request, why) = crate::told::told_for(state, &agent, standing.asker, standing.request).await;
+    let text = match why {
+        Some(why) => format!("{text}\n{why}"),
+        None => text,
+    };
+    Some((agent, asker, request, text))
 }
 
 /// `watch`: waits for a path the container shows to appear, change, disappear or contain a text (see the module's
@@ -1175,6 +1163,11 @@ mod tests {
         // A request never kept (forgotten with its channel): the same.
         assert!(!crate::pending::followed_up(&state.db, kit.id, 99).await);
         assert_eq!(told(Some(99)).await.2, None);
+        // Its asker gone: the agent's own too.
+        let gone = Standing { asker: 99, ..standing(None) };
+        let (agent, asker, request, text) = as_told(&state, &gone, "It ended.".into()).await.unwrap();
+        assert_eq!((agent.id, asker.id, request), (kit.id, kit.id, None));
+        assert!(text.contains("no longer in the workspace"), "{text}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
