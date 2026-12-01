@@ -60,7 +60,7 @@ pub(crate) mod unmerged;
 pub(crate) mod view;
 
 pub(crate) use session::{
-    Membership, OpenAsk, WAKE_UP, adopt_all, membership, no_longer_in, not_known_in, open_for, reviews_kept, sweep_keepers,
+    Membership, OpenAsk, Queued, WAKE_UP, adopt_all, membership, no_longer_in, not_known_in, open_for, reviews_kept, sweep_keepers,
     taken_back, waking_for, works_in,
 };
 pub use session::{resident_told, resident_work};
@@ -4838,11 +4838,13 @@ pub(crate) mod tests {
     async fn a_restart_waits_until_the_agent_is_idle_and_the_conversations_go_on() {
         let _one = one_restart_at_a_time().await;
         let (busy, other): (Id, Id) = (9101, 9104);
+        // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
+        let _bare = (Queued::bare(busy), Queued::bare(other));
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(busy, crate::jobs::Context::new((9101, None), 7, None), fake_claude("safe-point"), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
-        resident::send(busy, "go on in the background").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), busy, "go on in the background").await.unwrap();
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let waiting = {
             let told = told.clone();
@@ -4858,7 +4860,7 @@ pub(crate) mod tests {
         drop(starting().expect("a request is let in while the restart waits"));
         let (sender, mut other_events) = mpsc::unbounded_channel();
         resident::spawn_with(other, crate::jobs::Context::new((9104, None), 7, None), fake_claude("safe-point-other"), sender, QUICK).unwrap();
-        resident::send(other, "hello").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), other, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut other_events).await {
                 assert_eq!(text, "Done.");
@@ -4904,6 +4906,8 @@ pub(crate) mod tests {
         let _one = one_restart_at_a_time().await;
         // One session holds a background task until its next message; the other never reads what it is sent.
         let (held, deaf): (Id, Id) = (9102, 9103);
+        // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
+        let _bare = (Queued::bare(held), Queued::bare(deaf));
         let (sender, mut held_events) = mpsc::unbounded_channel();
         // (It would close on its own once idle, before the end of the wait, with the quick limits.)
         let patient = resident::Limits { idle: Duration::from_secs(30), ..QUICK };
@@ -4912,8 +4916,8 @@ pub(crate) mod tests {
         let mut never_reads = tokio::process::Command::new("sleep");
         never_reads.arg("30");
         resident::spawn_with(deaf, crate::jobs::Context::new((9103, None), 7, None), never_reads, sender, QUICK).unwrap();
-        resident::send(held, "hold it").await.unwrap();
-        resident::send(deaf, "hello").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), held, "hold it").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), deaf, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut held_events).await {
                 assert_eq!(text, "Started it.");
