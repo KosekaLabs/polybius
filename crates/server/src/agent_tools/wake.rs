@@ -5,9 +5,32 @@ use polybius_protocol::{Id, User};
 
 use crate::AppState;
 
+/// Why Polybius's word was not given to the agent's session now (see `wake_kept`).
+#[derive(Debug)]
+pub(crate) struct NotGiven {
+    /// Why, as the agent is told.
+    pub problem: String,
+    /// It was kept, to be given again later (see `told::keep_undelivered`): whoever asked must not give it some other
+    /// way meanwhile, or the agent would hear it twice.
+    pub kept: bool,
+}
+
+impl NotGiven {
+    /// Not given, and not kept either.
+    fn dropped(problem: impl Into<String>) -> Self {
+        Self { problem: problem.into(), kept: false }
+    }
+}
+
+impl std::fmt::Display for NotGiven {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.problem)
+    }
+}
+
 /// Tells the agent's session something of Polybius's own (`said`, logged as `kind`: a job's or a watch's end, a memory
 /// due, an update's word) for a place (`channel`, `thread`) and `asker`: into its turn under way, or waking it if it is
-/// idle, or starting it if it is not live. Answers how it went, as the agent is told.
+/// idle, or starting it if it is not live. Answers how it went, as the agent is told (see `NotGiven`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn wake(
     state: &AppState,
@@ -17,7 +40,7 @@ pub(crate) async fn wake(
     thread: Option<Id>,
     said: String,
     kind: &'static str,
-) -> Result<&'static str, String> {
+) -> Result<&'static str, NotGiven> {
     wake_kept(state, agent, asker, None, channel, thread, said, kind, None).await
 }
 
@@ -33,7 +56,7 @@ pub(crate) async fn wake_for(
     thread: Option<Id>,
     said: String,
     kind: &'static str,
-) -> Result<&'static str, String> {
+) -> Result<&'static str, NotGiven> {
     wake_kept(state, agent, asker, request, channel, thread, said, kind, None).await
 }
 
@@ -51,7 +74,7 @@ pub(crate) async fn wake_kept(
     said: String,
     kind: &'static str,
     kept: Option<Id>,
-) -> Result<&'static str, String> {
+) -> Result<&'static str, NotGiven> {
     let place = (channel.id, thread);
     match crate::work::membership(state, agent.id, channel.id).await {
         crate::work::Membership::Member => {}
@@ -62,7 +85,7 @@ pub(crate) async fn wake_kept(
             if let Some(id) = kept {
                 crate::told::retried(state, id, true).await;
             }
-            return Err(crate::work::no_longer_in(channel));
+            return Err(NotGiven::dropped(crate::work::no_longer_in(channel)));
         }
         // (Nor while whether it works there cannot be told: kept, and given again.)
         crate::work::Membership::Unknown => {
@@ -75,7 +98,7 @@ pub(crate) async fn wake_kept(
                     crate::told::keep_undelivered(state, agent, channel, kept, &said, &problem).await;
                 }
             }
-            return Err(problem);
+            return Err(NotGiven { problem, kept: true });
         }
     }
     if crate::work::message_session_as(place, agent.id, asker, request, channel, &said, kind).await {
@@ -88,7 +111,7 @@ pub(crate) async fn wake_kept(
     // Its session is not live (or is ending): it starts for it, once the one ending has closed.
     let what = "a note from Polybius";
     let Some((own, config)) = crate::told::as_agent(state, agent, what).await else {
-        return Err("Polybius cannot start a session of yours now (you cannot work: see `session`).".into());
+        return Err(NotGiven::dropped("Polybius cannot start a session of yours now (you cannot work: see `session`)."));
     };
     let (agent, asker, channel) = (agent.clone(), asker.clone(), channel.clone());
     tokio::spawn(async move {
