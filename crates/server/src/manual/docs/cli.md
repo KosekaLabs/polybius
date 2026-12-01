@@ -45,6 +45,10 @@ Installs the latest version of each tool installed (or of those named) beside th
 
 Runs each tool in use for its version, and says which fail (exiting with a non-zero code if one does).
 
+### `polybius tools libraries`
+
+Lists the system's packages Playwright's browsers need that the system lacks, read from the Playwright in use (`install-deps --dry-run`): what `sudo polybius install --tools` installs, and why the daily update of the tools keeps Playwright's version before in use while any is missing.
+
 ### `polybius layout`
 
 Says where the workspace's data and the program are kept: the workspace's folder, the database, the files, the repositories, the data folders, the logs, the program and its versions.
