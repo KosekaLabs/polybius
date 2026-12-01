@@ -61,7 +61,7 @@ pub(crate) mod view;
 
 pub(crate) use session::{
     Membership, OpenAsk, Queued, WAKE_UP, adopt_all, membership, no_longer_in, not_known_in, open_for, reviews_kept, sweep_keepers,
-    taken_back, waking_for, works_in,
+    taken_back, waking_for,
 };
 pub use session::{resident_told, resident_work};
 #[cfg(test)]
