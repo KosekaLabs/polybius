@@ -1,16 +1,23 @@
 # Updates
 
-How Polybius updates itself from its source: what it follows, checks, who may update, what an update does step by step, updates by themselves, rolling back, and what people and agents see meanwhile.
+How Polybius updates itself, from its releases or in developer mode from a git repository: what it follows, checks, who may update, what an update does step by step, updates by themselves, rolling back, and what people and agents see meanwhile.
 
-## The source and what is followed
+## Where it updates from, and what is followed
 
-Polybius updates itself from its source, as a project follows a dependency. The source is any git repository, an address (`https://…`, `ssh://…`, `git@host:path`) or a folder on the server: the project's own repository unless an admin chooses another (Updates card, or `polybius update source URL`). What it follows there is chosen by those who may update (Updates card, or `polybius update follow NAME`):
+Polybius updates from one of two places, as an admin chooses (Updates card, or `polybius update source`):
 
-- a **version branch** (`v1`, `v2`…): fixes and features, never a breaking change;
-- **`dev`**: for those who develop Polybius; each new commit is an update;
-- a **tag** (`v1-alameda.0`): one version, kept.
+- **Its releases** (the default for a new installation): the signed releases of the project's repository on GitHub, or of another repository an admin names (`polybius update source releases --repository URL`). It downloads the release built for its machine and checks its signature: nothing is built on the server.
+- **Developer mode**, for those who develop Polybius: a git repository, a folder on the server or any address (`https://…`, `ssh://…`, `git@host:path`), whose branch or tag it builds on the server (`polybius update source local PATH|URL [BRANCH]`).
 
-Unless someone chooses, it follows the version branch the running build came from, else `v1`. When a newer version branch is out than the one followed, it says so, with a move to it that is never made on its own: a new version may need care.
+An installation from before this choice whose source was a repository of its own (a folder on the server, say) stays in developer mode, as it was; one that followed the project's own repository installs its releases.
+
+What it follows is chosen by those who may update (Updates card, or `polybius update follow NAME`):
+
+- a **version** (`v1`, `v2`…): fixes and features, never a breaking change. From releases, the newest release of that version (`v1-…`); in developer mode, its version branch;
+- a **tag** (`v1-alameda.0`): one version, kept;
+- in developer mode, **`dev`**, each new commit an update, or any other branch.
+
+Unless someone chooses, it follows the version the running build came from, else `v1`. When a newer version is out than the one followed, it says so, with a move to it that is never made on its own: a new version may need care.
 
 ## Checks
 

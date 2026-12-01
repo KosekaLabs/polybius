@@ -2995,16 +2995,34 @@ pub struct UpdateNotice {
     pub words: Option<words::Words>,
 }
 
-/// What `GET /api/updates` answers (the admins, and those an admin lets update): the git source Polybius follows and
-/// what it follows there (a version branch `vN`, `dev`, or a tag `vN-phase.i`), the version running, the newest
-/// commit of what it follows when the last check found it, whether that is an update, the new commits (newest first,
-/// the first few) and how many there are in all, the newer versions out (newer version branches when it follows one,
-/// newer tags when it follows a tag), what can be followed, the last check (when, whether one runs now, why it
-/// failed), where an update stands, the last notice, why updates are managed
+/// Where Polybius updates from: the project's signed releases (the default for a new installation: it downloads the
+/// release's archive for its machine and checks its signature, building nothing), or developer mode (a git repository,
+/// a folder on the server or any git address, whose branch or tag it builds on the server).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    #[default]
+    Releases,
+    Developer,
+}
+
+/// What `GET /api/updates` answers (the admins, and those an admin lets update): where Polybius updates from (its
+/// releases, from the repository `releases`; or in developer mode the git source `source`) and what it follows there
+/// (a version `vN`, a tag `vN-phase.i`, and in developer mode `dev` or another branch), the version running, the newest
+/// commit (or release, `release`, its tag) of what it follows when the last check found it, whether that is an update,
+/// the new commits (newest first, the first few; none for a release) and how many there are in all, the newer versions
+/// out (newer versions when it follows one, newer tags when it follows a tag), what can be followed, the last check
+/// (when, whether one runs now, why it failed), where an update stands, the last notice, why updates are managed
 /// outside Polybius here (a package manager), the commit a rollback would put back and whether there is one, and why
 /// an update cannot start, if it cannot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Updates {
+    #[serde(default)]
+    pub mode: UpdateMode,
+    #[serde(default)]
+    pub releases: String,
+    #[serde(default)]
+    pub release: Option<String>,
     pub source: String,
     pub follows: String,
     pub running: RunningVersion,
@@ -3049,10 +3067,15 @@ pub struct UpdateGrant {
     pub may_update: bool,
 }
 
-/// What `PUT /api/updates` takes, each only if given: the source (the admins only; empty: the default), what is followed
-/// (empty: the default).
+/// What `PUT /api/updates` takes, each only if given: where Polybius updates from, its releases or developer mode, the
+/// repository whose releases it installs, and developer mode's source (these three the admins' only; an address left
+/// empty: the default), what is followed (empty: the default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditUpdates {
+    #[serde(default)]
+    pub mode: Option<UpdateMode>,
+    #[serde(default)]
+    pub releases: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]

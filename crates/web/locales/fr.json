@@ -2376,5 +2376,16 @@
 	"Polybius has no such tool.": "Polybius n’a pas cet outil.",
 	"This tool is always on: Polybius itself needs it.": "Cet outil est toujours activé : Polybius lui-même en a besoin.",
 	"This tool takes no key.": "Cet outil ne prend pas de clé.",
-	"The tools are being updated already.": "Les outils sont déjà en cours de mise à jour."
+	"The tools are being updated already.": "Les outils sont déjà en cours de mise à jour.",
+	"Versions": "Versions",
+	"The newest release of {version} is {release}.": "La dernière version publiée de {version} est {release}.",
+	"An update downloads the release and checks its signature, a rollback takes the version before; each backs up the data, then restarts Polybius: everyone is disconnected for a few seconds.": "Une mise à jour télécharge la version publiée et vérifie sa signature, un retour arrière reprend la version précédente ; chacun sauvegarde les données, puis redémarre Polybius : tout le monde est déconnecté quelques secondes.",
+	"Polybius installs the newest release of what it follows, signed, built for this machine: nothing is built on the server. Leave the address empty for the project's own repository on GitHub.": "Polybius installe la dernière version publiée de ce qu’il suit, signée, compilée pour cette machine : rien n’est compilé sur le serveur. Laissez l’adresse vide pour le dépôt du projet lui-même sur GitHub.",
+	"Where Polybius updates from": "D’où Polybius se met à jour",
+	"Releases": "Versions publiées",
+	"Developer mode": "Mode développeur",
+	"Updates from": "Mises à jour depuis",
+	"Releases: the project's signed releases. Developer mode: a git repository, built on the server, for those who develop Polybius.": "Versions publiées : les versions signées du projet. Mode développeur : un dépôt git, compilé sur le serveur, pour qui développe Polybius.",
+	"A version brings its newest release: fixes and features, never a breaking change. A tag stays on one release.": "Une version apporte sa dernière version publiée : corrections et fonctionnalités, jamais de changement incompatible. Un tag reste sur une seule version publiée.",
+	"This version cannot install releases yet: choose developer mode.": "Cette version ne sait pas encore installer les versions publiées : choisissez le mode développeur."
 }
