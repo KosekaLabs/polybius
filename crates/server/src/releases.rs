@@ -541,4 +541,63 @@ pub(crate) mod tests {
         assert!(missing.starts_with("it answered 404"), "{missing}");
         assert_eq!(list(&api_of(&repository).unwrap()).await.unwrap(), Vec::new());
     }
+
+    /// The archive `tools/release-archive.sh` makes, signed with a key `tools/release-key.sh` made (both with
+    /// OpenSSL, as the release workflow does), is one an installation installs. (Without OpenSSL, not checked.)
+    #[tokio::test]
+    async fn the_release_scripts_make_what_an_installation_installs() {
+        if std::process::Command::new("openssl").arg("version").output().is_err() {
+            eprintln!("no OpenSSL: the release scripts are not checked");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("polybius-releases-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
+        let key = root.join("release.pem");
+        let made = std::process::Command::new(tools.join("release-key.sh")).arg(&key).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let public = parse_keys(&String::from_utf8_lossy(&made.stdout));
+        assert_eq!(public.len(), 1);
+        // (A key is never written over.)
+        assert!(!std::process::Command::new(tools.join("release-key.sh")).arg(&key).status().unwrap().success());
+        let commit = "e".repeat(40);
+        let server = root.join("server");
+        std::fs::write(&server, format!("#!/bin/sh\necho 'polybius 0.0.0 (commit {commit}) from v1-cyrus.4'\n")).unwrap();
+        std::fs::write(root.join("web/index.html"), "<!doctype html>").unwrap();
+        let target = target().unwrap();
+        let packed = std::process::Command::new(tools.join("release-archive.sh"))
+            .args(["v1-cyrus.4", "--target", target, "--server"])
+            .arg(&server)
+            .arg("--web")
+            .arg(root.join("web"))
+            .arg("--key")
+            .arg(&key)
+            .arg("--out")
+            .arg(root.join("out"))
+            .output()
+            .unwrap();
+        assert!(packed.status.success(), "{}", String::from_utf8_lossy(&packed.stderr));
+        let name = archive_name("v1-cyrus.4", target);
+        let bytes = std::fs::read(root.join("out").join(&name)).unwrap();
+        let signature = std::fs::read(root.join("out").join(format!("{name}.sig"))).unwrap();
+        let sig = format!("{name}.sig");
+        let repository = stand_in(
+            serde_json::json!([listed("v1-cyrus.4", &commit, &[&name, &sig])]),
+            vec![(name.clone(), bytes), (sig.clone(), signature)],
+        )
+        .await;
+        let releases = list(&api_of(&repository).unwrap()).await.unwrap();
+        let layout = Layout::within(root.join("data"));
+        let fetched = fetch(&layout, &releases[0], &public, |_| {}).await.unwrap();
+        let said = std::process::Command::new(&fetched.binary).output().unwrap();
+        assert!(String::from_utf8_lossy(&said.stdout).contains(&commit));
+        assert!(fetched.test.is_some() && fetched.folder.join("unpacked").join(name.trim_end_matches(".tar.gz")).join("LICENSE").is_file());
+        // Another key than the one it was signed with: refused.
+        assert!(fetch(&layout, &releases[0], &[Signer::new().key()], |_| {}).await.unwrap_err().contains("is refused"));
+        // A tag that is not a release's: no archive.
+        let wrong = std::process::Command::new(tools.join("release-archive.sh")).args(["dev", "--server"]).arg(&server).output().unwrap();
+        assert!(!wrong.status.success());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
