@@ -409,9 +409,10 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     Ok(())
 }
 
-/// What `ask` names, transcribed by `engine`.
+/// What `ask` names, its loudness levelled (`level`), transcribed by `engine`.
 fn heard(engine: &Engine, ask: &Ask) -> Result<Heard, String> {
-    let audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
+    let mut audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
+    super::level::level(&mut audio);
     engine.transcribe(&audio).map(|text| Heard { text }).map_err(|e| e.to_string())
 }
 

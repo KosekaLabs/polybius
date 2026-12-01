@@ -9,8 +9,8 @@
 //!   its own loads it and keeps it (`worker`). Off, that process ends, and voice messages arrive without a transcript;
 //!   their senders can write one.
 //! - **A recording** is decoded (WebM or Ogg with Opus: a computer's or an Android phone's; MP4 with AAC: an iPhone's;
-//!   WAV), made mono at 16 kHz, cut where the model hears no speech into pieces of half a minute at most, and each
-//!   piece transcribed.
+//!   WAV), made mono at 16 kHz, its loudness levelled (`level`), cut where the model hears no speech into pieces of
+//!   25 seconds at most, and each piece transcribed.
 //! - **Agents' files:** an agent transcribes any audio or video file it is given or keeps (`agent_tools::voice`), a part
 //!   of a few minutes at a time (`transcript_of_part`: only that part decoded into memory), and Polybius keeps nothing
 //!   of it.
@@ -25,6 +25,7 @@ use axum::{Json, extract::State};
 use polybius_protocol::{Standing, Transcription, access::Act};
 
 mod kernel;
+mod level;
 pub mod live;
 mod redux;
 mod worker;
@@ -655,7 +656,8 @@ mod tests {
     fn a_recording_is_transcribed() {
         let dir = PathBuf::from(std::env::var("POLYBIUS_REDUX_TEST").expect("POLYBIUS_REDUX_TEST"));
         let engine = Engine::load(&dir).unwrap();
-        let audio = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
+        let mut audio = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
+        level::level(&mut audio);
         let text = engine.transcribe(&audio).unwrap();
         let expected = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
         // (Word for word; models differ in their commas.)
