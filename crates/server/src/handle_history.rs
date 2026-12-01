@@ -930,6 +930,19 @@ impl Holders {
         (!taken).then_some(last.user)
     }
 
+    /// Until when `held` names its holder (see `named`): once given up, until someone else takes its handle (another
+    /// workspace's agent aside, see `may_share`) or its holder takes it back, as `gave_up` tells it. None: with no end,
+    /// held now or never taken since.
+    pub fn named_until(&self, held: &Held) -> Option<Timestamp> {
+        let end = held.until?;
+        self.by_handle
+            .get(&held.handle.to_lowercase())?
+            .iter()
+            .filter(|h| *h != held && h.until.is_none_or(|until| until > end) && !may_share(h.workspace, held.workspace))
+            .map(|h| h.since.max(end))
+            .min()
+    }
+
     /// The handle `user` held at `at`, if any: the one whose holder `holder` says they were then (before their
     /// account was made, the handle it was made with, if it was that handle's first).
     pub fn held_by(&self, user: Id, at: Timestamp) -> Option<&str> {
