@@ -295,6 +295,37 @@ mod tests {
         assert_eq!(kept_live(1, None), None);
     }
 
+    #[tokio::test]
+    async fn a_voice_message_is_transcribed_as_ever_after_an_agent_s_call_is_given_up() {
+        let (state, data, _) = workspace("given-up").await;
+        let heard = r#"{"words":[{"from":0.0,"to":1.0,"text":"Heard"},{"from":1.0,"to":1.5,"text":"again."}],"speech":1.5}"#;
+        let _stand_in = crate::transcribe::StandIn::run(&state, heard, 30, "*slow*").await;
+        let worker = crate::transcribe::StandIn::pid().unwrap();
+        // An agent's call to the model, given up while the model is at it: its work stops.
+        let path = std::path::Path::new("/nowhere/slow.mp3");
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            crate::transcribe::transcript_of_part(&state, path, 0.0, Some(60.0)),
+        )
+        .await;
+        assert!(cut.is_err());
+        assert!(crate::transcribe::StandIn::ended(worker).await);
+        // Ada's voice message (attachment 1) is transcribed in the background as ever, by the model loaded again.
+        transcribe_later(state.clone(), 1, None);
+        let mut kept = None;
+        for _ in 0..100 {
+            let (attachment, _, _) = crate::files::attachment_by_id(&state.db, 1).await.unwrap().unwrap();
+            kept = attachment.transcript.filter(|t| !t.is_empty());
+            if kept.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(kept.as_deref(), Some("Heard again."));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
     /// A workspace of its own: Ada (the admin), Bo and Cy; #general (Ada, Bo) with Ada's voice message (attachment 1),
     /// Bo's file (2) and a voice message in a thread (4); #design (Cy alone) with Cy's voice message (3).
     async fn workspace(name: &str) -> (AppState, std::path::PathBuf, Vec<User>) {

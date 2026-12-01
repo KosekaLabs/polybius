@@ -42,6 +42,8 @@ mod worker;
 pub use blocks::{clock, plain};
 pub use redux::{Said as Heard, Word};
 pub use worker::{WORKER, worker};
+#[cfg(test)]
+pub(crate) use worker::tests::StandIn;
 
 use crate::{
     AppState,
@@ -306,10 +308,11 @@ pub fn lines(words: &[Word]) -> String {
     blocks::lines(&blocks::blocks(words), 0.0)
 }
 
-/// Where to cut what was heard of a part of a file ending at `until` seconds, so the next part starts at a whole
-/// sentence (see `blocks::cut`): how many words to keep, and where the next part starts.
-pub fn cut_at_sentence(words: &[Word], until: f64) -> (usize, f64) {
-    blocks::cut(words, until, 60.0)
+/// Where to cut what was heard of a part of a file, from `from` seconds to `until`, so the next part starts at a whole
+/// sentence (see `blocks::cut`), looked for in its last minute, or its second half if it is shorter than two (a short
+/// part goes on that far at least): how many words to keep, and where the next part starts.
+pub fn cut_at_sentence(words: &[Word], from: f64, until: f64) -> (usize, f64) {
+    blocks::cut(words, until, ((until - from) / 2.0).min(60.0))
 }
 
 /// The transcript of the part of the recording (or video) at `path` from `from` seconds to `to` (its end if none), by
@@ -988,7 +991,8 @@ mod tests {
                 word.from += at;
                 word.to += at;
             }
-            let (kept, next) = if until < total { cut_at_sentence(&heard.words, until) } else { (heard.words.len(), until) };
+            let (kept, next) =
+                if until < total { cut_at_sentence(&heard.words, at, until) } else { (heard.words.len(), until) };
             heard.words.truncate(kept);
             words.append(&mut heard.words);
             at = if next > at { next } else { until };
