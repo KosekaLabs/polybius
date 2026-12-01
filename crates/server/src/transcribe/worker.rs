@@ -20,7 +20,7 @@ use std::{
 use polybius_protocol::Standing;
 use serde::{Deserialize, Serialize};
 
-use super::{Engine, Heard, Word};
+use super::{Engine, Heard, Word, boost::Boost};
 use crate::{
     AppState,
     db::{set_setting, setting},
@@ -132,7 +132,7 @@ fn end(worker: Option<Resident>) {
     }
 }
 
-/// What the worker is asked: the recording at `audio`, from `from` seconds to `to` (its end if none).
+/// What the worker is asked: the recording at `audio`, from `from` seconds to `to` (its end if none), with the hints.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Ask {
     pub audio: String,
@@ -140,6 +140,9 @@ pub struct Ask {
     pub from: f64,
     #[serde(default)]
     pub to: Option<f64>,
+    /// The admins' hints, weighed in as it is decoded (see `boost`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
 }
 
 /// What the worker answers: first that the model is loaded (`ready`), then what each recording says (its words with
@@ -392,7 +395,7 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
         let engine = Engine::load(Path::new(dir)).map_err(|e| e.to_string())?;
         // (So the first voice message does not wait for what a first run sets up.)
-        engine.transcribe(&vec![0.0; 16_000]).map_err(|e| e.to_string())?;
+        engine.transcribe(&vec![0.0; 16_000], &Boost::default()).map_err(|e| e.to_string())?;
         Ok(engine)
     })();
     let engine = match loaded {
@@ -405,10 +408,16 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
             mabe::bail!("{problem}")
         }
     };
+    // (The hints made ready once, until they change.)
+    let mut hints: (Vec<String>, Boost) = (Vec::new(), Boost::default());
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        let answer =
-            match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| heard(&engine, &ask)) {
+        let answer = match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| {
+            if ask.hints != hints.0 {
+                hints = (ask.hints.clone(), engine.boost(&ask.hints));
+            }
+            heard(&engine, &ask, &hints.1)
+        }) {
                 Ok(heard) => Answer { heard, ..Answer::default() },
                 Err(problem) => Answer { problem: Some(problem), ..Answer::default() },
             };
@@ -417,12 +426,12 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     Ok(())
 }
 
-/// What `ask` names, its loudness levelled (`level`), transcribed by `engine`: its words' times from the recording's
-/// start.
-fn heard(engine: &Engine, ask: &Ask) -> Result<Heard, String> {
+/// What `ask` names, its loudness levelled (`level`), transcribed by `engine` with its hints made ready (`boost`): its
+/// words' times from the recording's start.
+fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
     let mut audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
     super::level::level(&mut audio);
-    let mut heard = engine.transcribe(&audio).map_err(|e| e.to_string())?;
+    let mut heard = engine.transcribe(&audio, boost).map_err(|e| e.to_string())?;
     for Word { from, to, .. } in &mut heard.words {
         *from += ask.from;
         *to += ask.from;
