@@ -1,8 +1,7 @@
 //! How long each of an agent's sessions may run: the admin sets it in the settings, for each agent
 //! (`agent_session_limit_{agent}`: a number of hours from 1 to 24, or `none` for no limit; 3 hours until set). A
-//! resident session at work is told twenty minutes before its limit to round things up, told at its limit to finish,
-//! and closed ten minutes later if it has not by then (see `resident`); a piece of work run once is stopped at it. A
-//! change applies at once, to the sessions running too.
+//! session at work is told twenty minutes before its limit to round things up, told at its limit to finish, and closed
+//! ten minutes later if it has not by then (see `resident`). A change applies at once, to the session running too.
 
 use polybius_protocol::words::words;
 use std::time::Duration;
