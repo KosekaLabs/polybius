@@ -50,7 +50,6 @@ mod parties;
 mod passkeys;
 mod pictures;
 mod player;
-mod previews;
 mod profile;
 mod pulls;
 mod reads;

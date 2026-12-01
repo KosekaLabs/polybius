@@ -1,12 +1,12 @@
 # Personal settings
 
-Each person's own settings: their profile, language and clock, what agents may do in their name, the look of Polybius on each device, previews of other interfaces, the on-screen keyboard, suggestions, devices, notifications, passkeys and signing out. They open from the gear at the end of one's own pill, at the bottom of the sidebar, and show in the stage; pressing the gear again closes them. Everyone has them, whatever their role. The workspace's settings (heads) and the server's (admins) are elsewhere: see `settings-workspace` and `settings-server`.
+Each person's own settings: their profile, language and clock, what agents may do in their name, the look of Polybius on each device, the on-screen keyboard, suggestions, devices, notifications, passkeys and signing out. They open from the gear at the end of one's own pill, at the bottom of the sidebar, and show in the stage; pressing the gear again closes them. Everyone has them, whatever their role. The workspace's settings (heads) and the server's (admins) are elsewhere: see `settings-workspace` and `settings-server`.
 
 ## Where they are
 
-The gear at the right end of one's own pill (one's picture and name, at the bottom of the sidebar) opens them in the stage, the space beside the sidebar (under it on a phone). Its header holds the title and a Close button; the cards scroll under the header's blur. The order of the cards is: Profile, In your name, Appearance, Previews, Keyboard, Suggestions, Devices, Notifications, Passkeys, then Account.
+The gear at the right end of one's own pill (one's picture and name, at the bottom of the sidebar) opens them in the stage, the space beside the sidebar (under it on a phone). Its header holds the title and a Close button; the cards scroll under the header's blur. The order of the cards is: Profile, In your name, Appearance, Keyboard, Suggestions, Devices, Notifications, Passkeys, then Account.
 
-Some settings are kept for the person, on the server, and follow them everywhere (profile, language, clock, what agents do in their name, suggestions); others are kept on the device alone and say so ("On this device": appearance's top of the screen, the keyboard, notifications, a preview opened).
+Some settings are kept for the person, on the server, and follow them everywhere (profile, language, clock, what agents do in their name, suggestions); others are kept on the device alone and say so ("On this device": appearance's top of the screen, the keyboard, notifications).
 
 ## Profile
 
@@ -36,15 +36,6 @@ What the agents do in one's name: the commits they make for one, and the message
 - **Top of the screen**, for the app on an iPhone's home screen, on this device: Automatic (the app goes under the status bar in a dark mode only) or Always under the app (in a light mode too). Close the app and open it again for a change to apply. Some versions of iOS draw their status bar above every home-screen app whatever is chosen; the card then says so.
 
 The theme and mode each device shows appear in one's Devices card and on one's profile.
-
-## Previews
-
-Other versions of Polybius's interface, to try before one goes into Polybius. Each branch `design/<name>` of Polybius's own source becomes a preview: an agent makes one when asked.
-
-- Each preview shows its state: Not built yet, Building… (a few minutes), built, its branch changed since (build it again to try what is new), or its branch is gone.
-- **Build** / **Build again**, **Open** (on this device), **Remove**.
-- Opening a preview changes this device only, until one leaves it: the pill at its top, or **Back to the official version**, brings one back. The conversations are the real ones: what one sends from a preview is sent.
-- Who may build and remove previews is set per person by the heads (People, May build previews).
 
 ## Keyboard
 

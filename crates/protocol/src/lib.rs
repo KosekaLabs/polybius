@@ -2904,61 +2904,6 @@ pub struct UpdateNotice {
     pub words: Option<words::Words>,
 }
 
-/// A project's previews (`GET /api/previews` for Polybius's own interface, `GET /api/channels/{id}/previews` for a
-/// channel's): other versions of its web interface, each built from one of its branches (`design/<name>` unless its
-/// recipe says otherwise) and served beside what is official, to try before one is merged. Anyone who sees the project
-/// opens them; who may change it builds and removes them (`may_build`). `app`: opening one replaces Polybius's own
-/// interface on the device (the previews of the source Polybius updates from); else it opens on a page of its own.
-/// `recipe`: the project says how to build one (its `polybius.json`). `problem` says why its branches could not be
-/// read, if they could not (the previews built are listed all the same).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Previews {
-    pub previews: Vec<Preview>,
-    pub may_build: bool,
-    pub problem: Option<String>,
-    #[serde(default)]
-    pub app: bool,
-    #[serde(default)]
-    pub recipe: bool,
-}
-
-/// One preview: its name (its branch's, the recipe's prefix taken off), its branch, what was built of it (if it was),
-/// the commit its branch is at now (if the branch is still there), whether it is being built or its last build failed,
-/// and where it opens, once built.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Preview {
-    pub name: String,
-    pub branch: String,
-    pub built: Option<PreviewBuild>,
-    pub tip: Option<String>,
-    pub state: PreviewState,
-    #[serde(default)]
-    pub link: Option<String>,
-}
-
-/// A preview as it was built: from which commit, when, and by whom (a username).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviewBuild {
-    pub commit: String,
-    pub at: Timestamp,
-    pub by: String,
-}
-
-/// Whether a preview is being built, or why its last build failed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PreviewState {
-    #[default]
-    Idle,
-    Building,
-    Failed {
-        problem: String,
-    },
-}
-
-/// The cookie that says which preview a device shows (its name), served in place of the official web client.
-pub const PREVIEW_COOKIE: &str = "polybius-preview";
-
 /// What `GET /api/updates` answers (the admins, and those an admin lets update): the git source Polybius follows and
 /// what it follows there (a version branch `vN`, `dev`, or a tag `vN-phase.i`), the version running, the newest
 /// commit of what it follows when the last check found it, whether that is an update, the new commits (newest first,
