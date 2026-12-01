@@ -1251,25 +1251,27 @@ fn linked_at(binary: &Path, at: &Path) -> Result<()> {
 
 /// What to do when a rollback stopped in the middle cannot be finished nor undone by a command (see `recover`).
 const WAY_OUT: &str = "To end it: start the server, which finishes or undoes it as the version in place needs; or, if \
-                       it cannot, put back by hand what its journal says, or keep the data as it stands with `polybius \
-                       recover --as-is`.";
+                       neither version it names can, put back by hand what its journal says, or keep the data as it \
+                       stands with `polybius recover --as-is`.";
 
 /// Finishes or undoes a rollback stopped in the middle (`polybius recover`), as the server's start would, the server
-/// stopped; or, `--as-is`, leaves it as it stands (see `rollback::keep_as_is`).
+/// stopped; or, `--as-is`, leaves one neither program it names can end as it stands (see `rollback::keep_as_is`). With
+/// none, removes the copies of a backup a rollback stopped as it copied left beside the data.
 fn recover(layout: &Layout, words: &[String]) -> Result<()> {
     let as_is = match words {
         [] => false,
         [flag] if flag == "--as-is" => true,
         _ => bail!("`polybius recover`, or `polybius recover --as-is`."),
     };
-    if !crate::rollback::journaled(layout.data()) {
-        println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display());
-        return Ok(());
-    }
+    let journaled = crate::rollback::journaled(layout.data());
     let Ok(_lock) = crate::lock_workspace(layout) else {
+        if !journaled {
+            println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display());
+            return Ok(());
+        }
         bail!("Stop the server first (`systemctl --user stop polybius`, say): its start finishes or undoes it too.")
     };
-    if as_is {
+    if as_is && journaled {
         match crate::deploy::keep_as_is(layout) {
             Ok(said) => println!("{said}"),
             Err(problem) => bail!("{problem}"),
@@ -1278,7 +1280,7 @@ fn recover(layout: &Layout, words: &[String]) -> Result<()> {
     }
     match crate::deploy::recover_data(layout, crate::rollback::By::Command) {
         Ok(Some(said)) => println!("{said}"),
-        Ok(None) => {}
+        Ok(None) => println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display()),
         Err(problem) => bail!("{problem} {WAY_OUT}"),
     }
     Ok(())
@@ -1502,10 +1504,11 @@ mod tests {
         let layout = Layout::within(&folder);
         std::fs::create_dir_all(layout.root()).unwrap();
         std::fs::write(layout.database(), "").unwrap();
-        // A rollback stopped in the middle, begun from another program than this one, bringing back yet another.
+        // A rollback stopped in the middle, begun from another program than this one, bringing back yet another, its
+        // accounts neither in place, nor aside, nor in its copies: one neither program could end.
         let identity = |ino: u64| format!(r#"{{"ino": {ino}, "len": 1, "modified": 1, "modified_ns": 0}}"#);
         let journal = format!(
-            r#"{{"staging": ".rolling-back-1", "aside": ".rolled-back-1", "steps": [], "made": [], "before": {}, "after": {}, "set_aside": null, "made_since": []}}"#,
+            r#"{{"staging": ".rolling-back-1", "aside": ".rolled-back-1", "steps": [{{"rel": "accounts.db", "aside": true, "put": true}}], "made": [], "before": {}, "after": {}, "set_aside": null, "made_since": []}}"#,
             identity(1),
             identity(2)
         );
@@ -1531,8 +1534,10 @@ mod tests {
         drop(lock);
         recover(&layout, &words(&["--as-is"])).unwrap();
         assert!(!crate::rollback::journaled(&folder));
-        // Nothing left to do: said, and done.
+        // Nothing left to do: said, and the copies a rollback stopped as it copied left removed.
+        std::fs::create_dir_all(folder.join(".rolling-back-2")).unwrap();
         recover(&layout, &[]).unwrap();
+        assert!(!folder.join(".rolling-back-2").exists());
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
