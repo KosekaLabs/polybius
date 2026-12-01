@@ -13,8 +13,8 @@
 //!   WAV), made mono at 16 kHz, its loudness levelled (`level`), cut where the model hears no speech into pieces of
 //!   25 seconds at most, and each piece transcribed, word by word with their times.
 //! - **Timed blocks** (`blocks`): a transcript is written as its speech and its pauses with their times, a line each,
-//!   for voice messages, files and the agents' `transcribe` alike; a recording heard as one block, with no pause, is
-//!   written as its text alone.
+//!   for voice messages, files and the agents' `transcribe` alike, the quiet before the first word and after the last
+//!   included; a recording heard as one block, with no pause, is written as its text alone.
 //! - **Agents' files:** an agent transcribes any audio or video file it is given or keeps (`agent_tools::voice`), a part
 //!   of a few minutes at a time (`transcript_of_part`: only that part decoded into memory), and Polybius keeps nothing
 //!   of it.
@@ -28,7 +28,7 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use polybius_protocol::{Correction, Standing, Transcription, access::Act};
+use polybius_protocol::{Correction, Standing, Transcription, access::Act, words::words};
 
 mod blocks;
 mod boost;
@@ -124,6 +124,12 @@ pub async fn on(state: &AppState) -> bool {
 /// The folder of the model's files.
 fn folder(models: &Path) -> PathBuf {
     models.join(NAME)
+}
+
+/// The model's tokens' pieces, from its tokenizer, when it is on the disk.
+fn pieces(models: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(folder(models).join("tokenizer.json")).ok()?;
+    redux::vocabulary(&serde_json::from_str(&text).ok()?).ok()
 }
 
 /// Whether the model's files are all on the disk, each of its size (whether each is the right one, `intact` says).
@@ -264,17 +270,23 @@ fn download_soon(models: PathBuf) {
     });
 }
 
-/// What the recording at `path` says, by the model (waiting for it, if it is loading or the busy file keeps it off):
-/// no word when it hears no speech.
-pub async fn transcript(state: &AppState, path: &Path) -> Result<Heard, String> {
+/// What the recording at `path` says, by the model (waiting for it, if it is busy, loading or kept off by the busy
+/// file, until `until`: see `deadline`): no word when it hears no speech.
+pub async fn transcript(state: &AppState, path: &Path, until: tokio::time::Instant) -> Result<Heard, String> {
     let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), ..worker::Ask::default() };
-    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
+    part(state, ask, until).await
+}
+
+/// When a recording that starts waiting for the model now stops waiting for it: a voice message's whole time, its
+/// transcription live and whole together.
+pub fn deadline() -> tokio::time::Instant {
+    worker::deadline()
 }
 
 /// What a recording says, as a voice message keeps it: its blocks of speech and pauses with their times, a line each,
-/// or its text alone when it is one block (see `blocks`).
+/// the quiet at its start and end included, or its text alone when it is one block (see `blocks`).
 pub fn written(heard: &Heard) -> String {
-    blocks::written(&blocks::blocks(&heard.words), 0.0)
+    blocks::written(&blocks::blocks(&heard.words, heard.from, heard.to), 0.0)
 }
 
 /// Fewer words than this a minute of speech is far too few: people say well over a hundred.
@@ -301,9 +313,10 @@ pub fn too_short(heard: &Heard) -> Option<String> {
     })
 }
 
-/// Words heard, as blocks with their times, a line each, even one alone (an agent's `transcribe` of a file).
-pub fn lines(words: &[Word]) -> String {
-    blocks::lines(&blocks::blocks(words), 0.0)
+/// What a stretch of a recording says, as blocks with their times, a line each, the quiet at its edges included, even
+/// one alone (an agent's `transcribe` of a file).
+pub fn lines(heard: &Heard) -> String {
+    blocks::lines(&blocks::blocks(&heard.words, heard.from, heard.to), 0.0)
 }
 
 /// Where to cut what was heard of a part of a file ending at `until` seconds, so the next part starts at a whole
@@ -317,27 +330,25 @@ pub fn cut_at_sentence(words: &[Word], until: f64) -> (usize, f64) {
 /// between two.
 pub async fn transcript_of_part(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> Result<Heard, String> {
     let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), from, to, ..worker::Ask::default() };
-    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
+    part(state, ask, deadline()).await
 }
 
-/// The transcript of what `ask` names (a part of a recording), by the model, with the admins' corrections: if it is
-/// not loaded now, none, unless `wait`, which waits for it (`worker::WAIT` at most).
-async fn part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
-    let mut heard = heard_part(state, ask, wait).await?;
-    if let Some(heard) = heard.as_mut() {
-        corrections::apply(&corrections::kept(state).await, &mut heard.words);
-    }
+/// The transcript of what `ask` names (a part of a recording), by the model, waiting for it until `until`, with the
+/// admins' corrections.
+async fn part(state: &AppState, ask: worker::Ask, until: tokio::time::Instant) -> Result<Heard, String> {
+    let mut heard = heard_part(state, ask, until).await?;
+    corrections::apply(&corrections::kept(state).await, &mut heard.words);
     Ok(heard)
 }
 
 /// The same, as the model heard it (the admins' hints weighed in), without the corrections (a live recording's part:
 /// see `live::finish`).
-async fn heard_part(state: &AppState, mut ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
+async fn heard_part(state: &AppState, mut ask: worker::Ask, until: tokio::time::Instant) -> Result<Heard, String> {
     if !on(state).await {
         return Err("transcription is off".into());
     }
     ask.hints = hints::kept(state).await;
-    worker::transcribe(state, &ask, wait).await
+    worker::transcribe(state, &ask, until).await
 }
 
 /// A transcript in plain text (what the server's command printed), with the admins' corrections (see `corrections`).
@@ -424,8 +435,15 @@ pub async fn edit_hints(
     Json(given): Json<Vec<String>>,
 ) -> ApiResult<Json<Transcription>> {
     crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
-    let given: Vec<String> = given.into_iter().map(|h| h.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    let given: Vec<String> = given.iter().map(|h| hints::cleaned(h)).collect();
     polybius_protocol::check_hints(&given).map_err(|problem| ApiError::BadRequest(problem.into()))?;
+    // (Against the model's own pieces, once it is on the disk: a hint it cannot write would never be weighed.)
+    let models = state.layout.models();
+    if let Ok(Some(vocabulary)) = tokio::task::spawn_blocking(move || pieces(&models)).await
+        && let Some(hint) = boost::unspellable(&given, &vocabulary)
+    {
+        return Err(ApiError::BadRequest(words("“{hint}” holds a character the model never writes.").with("hint", hint)));
+    }
     hints::keep(&state, &given).await?;
     tracing::info!("{} set {} transcription hints", me.username, given.len());
     let text = format!("Set the transcription's hints ({}).", given.len());
@@ -691,10 +709,16 @@ mod tests {
         let heard = |words: usize, speech: f64| Heard {
             words: (0..words).map(|i| Word { from: i as f64, to: i as f64 + 0.5, text: "word".into() }).collect(),
             speech,
+            from: 0.0,
+            to: words as f64,
         };
         // 10 words for a minute of speech: far too few.
         let warning = too_short(&heard(10, 60.0)).unwrap();
         assert!(warning.contains("10 words for 1:00 of speech (10 a minute"), "{warning}");
+        // The same with a long quiet after them: told still, and the quiet is a pause of its own.
+        let quiet = Heard { to: 90.0, ..heard(10, 60.0) };
+        assert_eq!(too_short(&quiet), Some(warning));
+        assert!(written(&quiet).ends_with("\n[0:09–1:30] …"), "{}", written(&quiet));
         // As many as people say, or too little speech to tell: nothing.
         assert_eq!(too_short(&heard(120, 60.0)), None);
         assert_eq!(too_short(&heard(2, 15.0)), None);
@@ -746,8 +770,18 @@ mod tests {
             let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(bad)).await;
             assert!(matches!(set, Err(ApiError::BadRequest(_))));
         }
-        // Kept with their spaces made plain, shown to the admins; all replaced at each change, none taking the setting
-        // away.
+        // Once the model is on the disk, checked against its pieces too: a character none of them has is refused.
+        let tokenizer = folder(&state.layout.models()).join("tokenizer.json");
+        std::fs::create_dir_all(tokenizer.parent().unwrap()).unwrap();
+        let pieces: Vec<&str> = vec!["<unk>", "▁", "▁poly", "bius", "1", "0", "▁l", "'", "homme", "▁caf", "e\u{301}"];
+        let vocab: serde_json::Map<_, _> = pieces.iter().enumerate().map(|(id, p)| ((*p).to_owned(), id.into())).collect();
+        std::fs::write(&tokenizer, serde_json::json!({ "model": { "vocab": vocab } }).to_string()).unwrap();
+        let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(vec!["Polybius".into(), "Zoë".into()])).await;
+        assert!(matches!(set, Err(ApiError::BadRequest(said)) if said.english() == "“Zoë” holds a character the model never writes."));
+        // Kept with their spaces made plain, their accents composed and their apostrophes the model's, shown to the
+        // admins; all replaced at each change, none taking the setting away.
+        let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(vec!["L’homme".into(), "Cafe\u{301}".into()])).await;
+        assert_eq!(set.unwrap().0.hints, ["L'homme".to_owned(), "Caf\u{e9}".into()]);
         let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(wanted)).await.unwrap().0;
         let kept = vec!["Polybius".to_owned(), "100 000".into()];
         assert_eq!(set.hints, kept);
@@ -995,7 +1029,7 @@ mod tests {
         }
         eprintln!("{at:.0} s heard in {:.0} s", started.elapsed().as_secs_f64());
         // The blocks that overlap the stretch, as the transcript writes them.
-        let said = lines_of(&words, stretch[0], stretch[1]);
+        let said = lines_of(&Heard { words, speech: 0.0, from: 0.0, to: at }, stretch[0], stretch[1]);
         eprintln!("{said}");
         for wanted in lines.map(str::trim).filter(|l| !l.is_empty()) {
             assert!(said.contains(wanted), "{wanted:?} is not in {said:?}");
@@ -1003,8 +1037,8 @@ mod tests {
     }
 
     /// The transcript's lines (`lines`) whose blocks overlap `from` to `to`, for a person to read.
-    fn lines_of(words: &[Word], from: f64, to: f64) -> String {
-        lines(words)
+    fn lines_of(heard: &Heard, from: f64, to: f64) -> String {
+        lines(heard)
             .lines()
             .filter(|line| {
                 let times = line.trim_start_matches('[').split(']').next().unwrap_or_default();

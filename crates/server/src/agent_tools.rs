@@ -1886,7 +1886,9 @@ fn workspace_listing() -> Value {
                 own messages included, and what you had read and was edited since): what a notice tells you of, with \
                 the arguments it gives. Without `new` or `before`, what is new if anything is, else the latest messages. \
                 Each message comes with its author, their role and the time, its files where you find them \
-                (`[attached: name, at path]`) and its voice messages' transcripts. A message you had read and was \
+                (`[attached: name, at path]`) and its voice messages' transcripts (timed blocks, a line each: \
+                `[0:12–0:31] what was said`, `[0:31–0:36] …` for a pause, the quiet at the start and end included; one \
+                block with no pause as its text alone). A message you had read and was \
                 edited since comes as how many times it was edited, not its text again: `edits` shows what changed \
                 (or ask with `whole` true for its text).",
             "inputSchema": {
@@ -2289,8 +2291,10 @@ fn workspace_listing() -> Value {
                 shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). A file is heard an hour at \
                 most at a time (`from` and `to` for another stretch; the answer says where to go on from). Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
-                pause. Polybius keeps nothing of it: write the text wherever the work needs it, when the \
-                person you work for wants it kept. Only a message the person you work for can see too.",
+                pause, the quiet at the start and end included (`[0:00–0:04] …`): they span the whole stretch heard. \
+                A stretch with no speech at all comes back empty: no block, not even its quiet. Polybius keeps \
+                nothing of it: write the text wherever the work needs it, when the person you work for wants it kept. \
+                Only a message the person you work for can see too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
