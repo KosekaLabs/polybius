@@ -67,6 +67,8 @@ struct Handle {
     /// It has its workspace tools: people's messages go in as notices, which it reads with them (see `notices`).
     notices: bool,
     shared: Mutex<Shared>,
+    /// Held while a message is queued and written in (see `send_asked`), so the queue keeps the order of the writes.
+    sending: tokio::sync::Mutex<()>,
     /// Whether its task has finished (the session closed, its last changes in).
     done: watch::Receiver<bool>,
     /// Who asked it lately, and the request it works on now.
@@ -107,6 +109,21 @@ impl Handle {
     fn focus(&self) -> (Place, Channel) {
         let people = self.people();
         (people.place, people.channel.clone())
+    }
+
+    /// Queues `ask` among the messages it is to answer and writes its input in (`write`), as one step, under its sending
+    /// lock: no other message is queued or written in between, so the queue is always in the order the session takes its
+    /// inputs, which is how each turn's answer finds what it answers (by position, see `Shared::answer`). If the write
+    /// fails, the ask leaves the queue again (the last one: nothing else was queued meanwhile). Every message the session
+    /// answers goes in this way; what to write is made ready before (`write` only writes).
+    async fn send_asked(&self, ask: Ask, write: impl Future<Output = Result<(), Refused>>) -> Result<(), Refused> {
+        let _sending = self.sending.lock().await;
+        self.shared().asks.push_back(ask);
+        let sent = write.await;
+        if sent.is_err() {
+            self.shared().asks.pop_back();
+        }
+        sent
     }
 
     /// Those its commits may be for: whoever has a request of theirs open in it, or asked it in the last day.
@@ -638,11 +655,8 @@ async fn deliver(
             let Some(taken) = slot.take() else { return Err(Undelivered::Idle) };
             shared.slot = Some(taken);
         }
-        // (Counted before it is sent, so a quick answer finds it counted, and answers where its message asked.)
+        // (Counted before it is sent, so a quick answer finds it counted; queued as it is written in, see `send_asked`.)
         shared.pending += 1;
-        let request =
-            Ask::Request { message: message.id, anchor: message.anchor.clone(), place: at.place, asker: asker.id };
-        shared.asks.push_back(request);
         gave
     };
     let sent = async {
@@ -653,7 +667,9 @@ async fn deliver(
         handle.works_for(at, channel, asker, Some(message.id));
         let (prompt, seen, seen_at) =
             read_in(state, me, asker, channel, message, again, at, marks.as_ref(), handle.notices).await?;
-        send_noted(at, &prompt, true).await.map_err(|refused| match refused {
+        let request =
+            Ask::Request { message: message.id, anchor: message.anchor.clone(), place: at.place, asker: asker.id };
+        handle.send_asked(request, send_noted(at, &prompt, true)).await.map_err(|refused| match refused {
             Refused::Ending => "it is ending".to_owned(),
             refused => refused.to_string(),
         })?;
@@ -664,10 +680,6 @@ async fn deliver(
     if let Err(problem) = sent {
         let mut shared = handle.shared();
         shared.pending = shared.pending.saturating_sub(1);
-        let mine = shared.asks.iter().rposition(|a| matches!(a, Ask::Request { message: m, .. } if *m == message.id));
-        if let Some(mine) = mine {
-            shared.asks.remove(mine);
-        }
         if gave {
             *slot = shared.slot.take();
         }
@@ -981,6 +993,7 @@ async fn start_with(
         notes,
         notices,
         shared: Mutex::new(shared),
+        sending: tokio::sync::Mutex::new(()),
         done,
         people: Mutex::new(people),
         following,
@@ -1282,15 +1295,19 @@ async fn slip(at: Seat, text: &str) -> bool {
 async fn say(at: Seat, text: &str, ask: Ask, turn_only: bool) -> bool {
     let handle = handle(at);
     if let Some(handle) = &handle {
-        let mut shared = handle.shared();
-        shared.pending += 1;
-        shared.asks.push_back(ask.clone());
+        handle.shared().pending += 1;
     }
     // (After what waits for its next input, and Polybius's note if the last turn ended with text outside a tool call.)
     let noted = crate::speaking::take(at.agent);
     let words = take_waiting(at);
     let input = with_waiting(&words, &crate::speaking::with_note(&noted, text));
-    let sent = if turn_only { resident::slip(at.agent, &input).await } else { resident::tell(at.agent, &input).await };
+    let write = async {
+        if turn_only { resident::slip(at.agent, &input).await } else { resident::tell(at.agent, &input).await }
+    };
+    let sent = match &handle {
+        Some(handle) => handle.send_asked(ask, write).await,
+        None => write.await,
+    };
     if sent.is_err() {
         crate::speaking::keep(at.agent, noted);
         keep_waiting(at, words);
@@ -1304,10 +1321,6 @@ async fn say(at: Seat, text: &str, ask: Ask, turn_only: bool) -> bool {
         }
         let mut shared = handle.shared();
         shared.pending = shared.pending.saturating_sub(1);
-        let kind = std::mem::discriminant(&ask);
-        if let Some(told) = shared.asks.iter().rposition(|a| std::mem::discriminant(a) == kind) {
-            shared.asks.remove(told);
-        }
         drop(shared);
         let _ = handle.notes.send(Note::Settle);
     }
@@ -1645,6 +1658,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         notes,
         notices: record.notices,
         shared: Mutex::new(shared),
+        sending: tokio::sync::Mutex::new(()),
         done,
         people: Mutex::new(People { recent, now: now.clone(), place: focus, channel: focus_channel.clone() }),
         following,
@@ -2349,12 +2363,8 @@ impl Task {
         let Ok(_held) = lock.try_lock() else { return };
         let Some(command) = crate::context::idle_compaction(self.me.id, mark) else { return };
         let (place, _) = self.handle.focus();
-        {
-            let mut shared = self.handle.shared();
-            shared.pending += 1;
-            shared.asks.push_back(Ask::Note { place });
-        }
-        match resident::compact(self.me.id, &command).await {
+        self.handle.shared().pending += 1;
+        match self.handle.send_asked(Ask::Note { place }, resident::compact(self.me.id, &command)).await {
             Ok(()) => tracing::info!("{}'s session is idle past its mark: it is asked to compact", self.me.username),
             Err(problem) => {
                 if problem != Refused::Busy {
@@ -2363,9 +2373,6 @@ impl Task {
                 crate::context::unasked(self.me.id);
                 let mut shared = self.handle.shared();
                 shared.pending = shared.pending.saturating_sub(1);
-                if matches!(shared.asks.back(), Some(Ask::Note { .. })) {
-                    shared.asks.pop_back();
-                }
             }
         }
     }
@@ -2635,13 +2642,9 @@ impl Task {
             resident::cool(self.at.agent);
             return;
         };
-        {
-            let mut shared = self.handle.shared();
-            shared.pending += 1;
-            let (place, _) = self.handle.focus();
-            shared.asks.push_back(Ask::Note { place });
-        }
-        match resident::warm(self.at.agent, WARM_NOTE).await {
+        let (place, _) = self.handle.focus();
+        self.handle.shared().pending += 1;
+        match self.handle.send_asked(Ask::Note { place }, resident::warm(self.at.agent, WARM_NOTE)).await {
             Ok(()) => tracing::info!("The agent's session in channel {} is pinged to keep its context warm", self.at.place.0),
             Err(problem) => {
                 if problem != Refused::Busy {
@@ -2649,9 +2652,6 @@ impl Task {
                 }
                 let mut shared = self.handle.shared();
                 shared.pending = shared.pending.saturating_sub(1);
-                if matches!(shared.asks.back(), Some(Ask::Note { .. })) {
-                    shared.asks.pop_back();
-                }
             }
         }
     }
@@ -2905,6 +2905,7 @@ pub(crate) mod tests {
             notes,
             notices: true,
             shared: Mutex::new(shared),
+            sending: tokio::sync::Mutex::new(()),
             done,
             people,
             following,
@@ -3316,6 +3317,102 @@ pub(crate) mod tests {
         handle.works_for(Seat::new(at, agent.id), &team, &bo, Some(1));
         assert_eq!((tools.following().now().id, tools.following().place()), (bo.id, Some(at)));
         drop(tools);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_messages_it_answers_are_queued_in_the_order_they_are_written_in() {
+        let (state, root, _) = crate::agent_tools::tests::workspace("session-order").await;
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let by = |name: &str| users.iter().find(|u| u.username == name).unwrap().clone();
+        let (bo, agent) = (by("bo"), by("claude"));
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let at = (3, None);
+        let handle = handle_for(&state, &team, at, &agent, &bo, Vec::new());
+        // What reaches the session, in order (a request by its message, a note of Polybius's as 0), and what is queued.
+        let written = Arc::new(Mutex::new(Vec::<Id>::new()));
+        let write = |id: Id| {
+            let written = written.clone();
+            async move {
+                written.lock().unwrap().push(id);
+                Ok(())
+            }
+        };
+        let queued = |handle: &Handle| -> Vec<Id> {
+            let shared = handle.shared();
+            shared.asks.iter().map(|ask| if let Ask::Request { message, .. } = ask { *message } else { 0 }).collect()
+        };
+        let request = |message: Id| Ask::Request { message, anchor: None, place: at, asker: bo.id };
+        let note = Ask::Note { place: at };
+        // Until a write holds the session's sending lock.
+        let writing = |handle: Arc<Handle>| async move {
+            while handle.sending.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        // A person's request is being made ready (its notice read) when a note of Polybius's goes in: the note, written
+        // first, is queued first, so the turn that takes it answers it, and the request's answer goes to the request.
+        let (ready, made_ready) = tokio::sync::oneshot::channel::<()>();
+        let delivering = tokio::spawn({
+            let (handle, ask, write) = (handle.clone(), request(1), write(1));
+            async move {
+                made_ready.await.unwrap();
+                handle.send_asked(ask, write).await
+            }
+        });
+        handle.send_asked(note.clone(), write(0)).await.unwrap();
+        ready.send(()).unwrap();
+        assert!(delivering.await.unwrap().is_ok());
+        assert_eq!((queued(&handle), written.lock().unwrap().clone()), (vec![0, 1], vec![0, 1]));
+
+        // A message sent while another is still being written waits for it, and is queued after it.
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
+        let slow = tokio::spawn({
+            let (handle, ask, written) = (handle.clone(), request(2), written.clone());
+            async move {
+                let write = async move {
+                    gate.await.unwrap();
+                    written.lock().unwrap().push(2);
+                    Ok(())
+                };
+                handle.send_asked(ask, write).await
+            }
+        });
+        writing(handle.clone()).await;
+        let quick = tokio::spawn({
+            let (handle, ask, write) = (handle.clone(), note.clone(), write(0));
+            async move { handle.send_asked(ask, write).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(queued(&handle), [0, 1, 2], "the second waits, unqueued");
+        open.send(()).unwrap();
+        assert!(slow.await.unwrap().is_ok() && quick.await.unwrap().is_ok());
+        assert_eq!((queued(&handle), written.lock().unwrap().clone()), (vec![0, 1, 2, 0], vec![0, 1, 2, 0]));
+
+        // One that cannot be written leaves the queue, and the one waiting behind it takes its turn after it.
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
+        let failing = tokio::spawn({
+            let (handle, ask) = (handle.clone(), request(4));
+            async move {
+                let write = async move {
+                    gate.await.unwrap();
+                    Err(Refused::Gone)
+                };
+                handle.send_asked(ask, write).await
+            }
+        });
+        writing(handle.clone()).await;
+        let next = tokio::spawn({
+            let (handle, ask, write) = (handle.clone(), request(5), write(5));
+            async move { handle.send_asked(ask, write).await }
+        });
+        tokio::task::yield_now().await;
+        open.send(()).unwrap();
+        assert!(failing.await.unwrap().is_err() && next.await.unwrap().is_ok());
+        assert_eq!((queued(&handle), written.lock().unwrap().clone()), (vec![0, 1, 2, 0, 5], vec![0, 1, 2, 0, 5]));
+        drop(handle);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
