@@ -2092,14 +2092,14 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     // agents worked unrestricted, with an approvals desk, gets none back: what its harness would ask is refused, until
     // it ends and the next starts unrestricted.)
     let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at.agent), Path::to_path_buf);
-    // (What ran its jobs as kept, without any channel taken from it since its record was written: then its container,
-    // which may show it still, is made anew once it is idle, below.)
-    let (jail, narrowed) = match record.tools.as_ref().and_then(|kept| kept.jail.clone()) {
+    // (What ran its jobs as kept, without any channel taken from it since its record was written: then its containers,
+    // which may show it still, lose it at once, and its session's is made anew once it is idle, below.)
+    let (jail, taken) = match record.tools.as_ref().and_then(|kept| kept.jail.clone()) {
         Some(jail) => {
-            let (jail, narrowed) = kept_jail_now(state, me.id, jail).await;
-            (Some(jail), narrowed)
+            let (jail, taken) = kept_jail_now(state, me.id, jail).await;
+            (Some(jail), taken)
         }
-        None => (None, false),
+        None => (None, Vec::new()),
     };
     let tools = match &record.tools {
         Some(kept) => {
@@ -2220,9 +2220,10 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         own_copies: Some(hold_own_copies(at).await),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
+    take_away_kept(at.agent, &taken).await;
     // A session another version kept renews itself once it has nothing to do: what it reaches of the update (its
     // container, its instructions) comes in then, its conversation going on.
-    if record.version.as_deref() != crate::deploy::COMMIT || narrowed {
+    if record.version.as_deref() != crate::deploy::COMMIT || !taken.is_empty() {
         resident::renew_when_idle(at.agent);
     }
     // It is told, into its turn under way, or with its next input.
@@ -2236,15 +2237,17 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
 
 /// What ran the agent `agent`'s jobs as its kept record says (`jail`), as it is now: without what it binds of a channel
 /// it no longer works in (archived, deleted or taken out of since the record was last written, which a narrowing does
-/// not do: see `Calls::narrow_jail`). Answers it, and whether anything was taken out of it. The channels not known (they
-/// could not be read), it keeps none of them.
-async fn kept_jail_now(state: &AppState, agent: Id, jail: crate::agent_jobs::Jail) -> (crate::agent_jobs::Jail, bool) {
+/// not do: see `Calls::narrow_jail`), the repositories of the archived channels the admin lets it read staying (see
+/// `archive::readable_archived`). Answers it, and what its containers are to lose (see `take_away_kept`): the folder of
+/// each channel it no longer reaches at all, and what else was taken out of the jail. The channels not known (they could
+/// not be read), it keeps none of them.
+async fn kept_jail_now(state: &AppState, agent: Id, jail: crate::agent_jobs::Jail) -> (crate::agent_jobs::Jail, Vec<PathBuf>) {
     let named = state.layout.channels();
     let channels = match std::fs::canonicalize(&named) {
         Ok(real) if real != named => vec![named, real],
         _ => vec![named],
     };
-    let works: Vec<PathBuf> = match crate::chat::all_channels(&state.db).await {
+    let mut works: Vec<PathBuf> = match crate::chat::all_channels(&state.db).await {
         Ok(all) => all
             .iter()
             .filter(|channel| channel.members.contains(&agent))
@@ -2255,16 +2258,54 @@ async fn kept_jail_now(state: &AppState, agent: Id, jail: crate::agent_jobs::Jai
             Vec::new()
         }
     };
-    let gone: Vec<PathBuf> = jail
-        .hosts()
-        .filter(|host| crate::withdraw::among(host, &channels) && !crate::withdraw::among(host, &works))
-        .cloned()
-        .collect();
-    if gone.is_empty() {
-        return (jail, false);
+    for archived in crate::archive::readable_archived(state, agent).await {
+        let repository = state.git.path_of(archived.id);
+        if let Ok(real) = std::fs::canonicalize(&repository)
+            && real != repository
+        {
+            works.push(real);
+        }
+        works.push(repository);
     }
-    tracing::info!("Agent {agent}'s kept jobs' jail bound channels it no longer works in: taken out ({})", gone.len());
-    (jail.without(&gone), true)
+    let lost = |host: &&PathBuf| crate::withdraw::among(host, &channels) && !crate::withdraw::among(host, &works);
+    let gone: Vec<PathBuf> = jail.hosts().filter(lost).cloned().collect();
+    // (A channel's whole folder where nothing of it is reached any more, else only what went: an archived channel's
+    // repository it reads stays bound.)
+    let mut taken: Vec<PathBuf> = Vec::new();
+    for host in &gone {
+        let folder = channels.iter().find_map(|root| Some(root.join(host.strip_prefix(root).ok()?.components().next()?)));
+        let whole = folder.filter(|folder| !works.iter().any(|reached| reached.starts_with(folder)));
+        let one = whole.unwrap_or_else(|| host.clone());
+        if !taken.contains(&one) {
+            taken.push(one);
+        }
+    }
+    if !gone.is_empty() {
+        tracing::info!("Agent {agent}'s kept jobs' jail bound channels it no longer works in: taken out ({})", gone.len());
+    }
+    (jail.without(&gone), taken)
+}
+
+/// Takes what the agent `agent`'s containers still show of the channels it no longer works in (`folders`, see
+/// `kept_jail_now`) away from them as its session is taken back after a restart, as a narrowing does live: a crash
+/// between the change and its withdraw, or a withdraw that failed, may have left it there. A container it cannot be
+/// taken from goes, never left with it: its session stopped (made anew without it when it is next asked), its jobs
+/// stopped (see `agent_jobs::withdraw_from_jobs`).
+async fn take_away_kept(agent: Id, folders: &[PathBuf]) {
+    if folders.is_empty() {
+        return;
+    }
+    let problem = match resident::container_of(agent) {
+        None if !resident::is_live(agent) => None,
+        None => Some("its process is not held".to_owned()),
+        Some(root) => crate::withdraw::withdraw(root, folders.to_vec()).await.err(),
+    };
+    if let Some(problem) = problem {
+        tracing::error!("Agent {agent}'s session is stopped: a channel taken from it stays in its container ({problem})");
+        resident::stop(agent);
+    }
+    let why = "a channel taken from you could not be taken from the job's container as Polybius restarted";
+    crate::agent_jobs::withdraw_from_jobs(agent, folders, why).await;
 }
 
 /// What a session kept through a restart was given and had not answered (`kept`), as it is taken back: a scheduled
@@ -3918,19 +3959,24 @@ pub(crate) mod tests {
         let agent = &users[3];
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
-        let data = |channel: &Channel| crate::withdraw::of_channel(&state.layout, channel)[0].join("data");
-        let (general_data, team_data) = (data(&general), data(&team));
+        let folder = |channel: &Channel| crate::withdraw::of_channel(&state.layout, channel)[0].clone();
+        let (general_folder, team_folder) = (folder(&general), folder(&team));
+        let (general_data, team_data) = (general_folder.join("data"), team_folder.join("data"));
+        let general_repository = state.git.path_of(general.id);
+        assert!(general_repository.starts_with(&general_folder));
         let jail: crate::agent_jobs::Jail = serde_json::from_value(serde_json::json!({
             "program": "sh",
             "args": [
                 "--bind", general_data, "/workspace/general.data",
                 "--bind", team_data, "/workspace/team.data",
+                "--ro-bind", general_repository, "/workspace/general.git",
                 "--bind", "/srv/home", "/home/claude",
                 "true"
             ],
             "binds": [
                 ["/workspace/general.data", general_data],
                 ["/workspace/team.data", team_data],
+                ["/workspace/general.git", general_repository],
                 ["/home/claude", "/srv/home"]
             ],
             "masks": [],
@@ -3938,17 +3984,32 @@ pub(crate) mod tests {
             "hidden": [],
         }))
         .unwrap();
-        assert_eq!(kept_jail_now(&state, agent.id, jail.clone()).await, (jail.clone(), false), "still in both");
+        let kept = async |jail: &crate::agent_jobs::Jail| kept_jail_now(&state, agent.id, jail.clone()).await;
+        assert_eq!(kept(&jail).await, (jail.clone(), Vec::new()), "still in both: nothing taken");
         let run = async |sql: &str| state.db.conn().await.execute(sql, [agent.id]).await.unwrap();
+        // Taken out of #team: its folder goes whole from its containers.
         run("DELETE FROM members WHERE channel_id = 3 AND user_id = ?1").await;
         let without_team = jail.without(std::slice::from_ref(&team_data));
-        assert_eq!(kept_jail_now(&state, agent.id, jail.clone()).await, (without_team.clone(), true));
+        assert_eq!(kept(&jail).await, (without_team.clone(), vec![team_folder.clone()]));
         assert_ne!(without_team, jail);
+        // #general archived: gone too, all of it, the agent reading no archived channel.
         run("UPDATE channels SET archived_at = 1 WHERE id = 1 AND ?1 > 0").await;
-        let (now, narrowed) = kept_jail_now(&state, agent.id, jail.clone()).await;
-        assert!(narrowed);
+        let (now, taken) = kept(&jail).await;
+        assert_eq!(taken, [general_folder.clone(), team_folder.clone()]);
         assert_eq!(now.hosts().collect::<Vec<_>>(), [&PathBuf::from("/srv/home")], "its own folders stay");
+        assert_eq!(now, jail.without(&[general_folder, team_folder.clone()]));
+        // The admin lets it read the archived channels: #general's repository stays, its data folder alone goes.
+        crate::db::set_setting(&state.db, &format!("agent_archived_{}", agent.id), Some("all")).await.unwrap();
+        let (now, taken) = kept(&jail).await;
+        assert_eq!(taken, [general_data.clone(), team_folder]);
         assert_eq!(now, jail.without(&[general_data, team_data]));
+        assert!(now.hosts().any(|host| *host == general_repository), "the repository it reads stays");
+        // Its containers lose them at once: none here, no session of its live, nothing stopped. (Told by a number no
+        // other test's agent has: what is live, sessions and jobs, is known server-wide by the agent's number, and the
+        // test workspaces number their agents alike.)
+        let apart: Id = 900_000 + agent.id;
+        take_away_kept(apart, &taken).await;
+        assert!(!resident::is_live(apart), "none started");
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
