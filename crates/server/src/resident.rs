@@ -390,8 +390,9 @@ struct Session {
     kept: bool,
     /// Its keeper's process, when its socket said.
     keeper: Option<u32>,
-    /// The process its container runs under (its own, or its keeper's), when known: see `container_of`.
-    root: Option<u32>,
+    /// The process its container runs under (its own, or its keeper's), when known, held from its spawn or its socket
+    /// on (never another's given its number since): see `container_of`.
+    root: Option<crate::processes::Held>,
     /// Its reader looks again at whether it should close.
     check: Notify,
     phase: watch::Sender<Phase>,
@@ -530,8 +531,8 @@ pub fn is_kept(agent: Id) -> bool {
 
 /// The process the agent's live session's container runs under (its own, or its keeper's), if known: what is bound into
 /// that container may be taken away at once (see `withdraw`).
-pub fn container_of(agent: Id) -> Option<u32> {
-    find(agent).and_then(|session| session.root)
+pub fn container_of(agent: Id) -> Option<crate::processes::Held> {
+    find(agent).and_then(|session| session.root.clone())
 }
 
 /// The processes of the keepers holding the live sessions (see `keeper::sweep`).
@@ -660,8 +661,10 @@ pub fn spawn(
         let _ = child.start_kill();
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
+    // (Held at once: not waited for yet, its number is its own.)
+    let root = child.id().and_then(crate::processes::Held::open);
     let session =
-        new_session(agent, focus, limits, protocol, Input::Pipe(stdin), child.id(), State::new(Instant::now()), events.clone());
+        new_session(agent, focus, limits, protocol, Input::Pipe(stdin), root, State::new(Instant::now()), events.clone());
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
         let session = session.clone();
@@ -694,7 +697,7 @@ fn new_session(
     limits: Limits,
     protocol: Box<dyn Protocol>,
     input: Input,
-    root: Option<u32>,
+    root: Option<crate::processes::Held>,
     state: State,
     events: mpsc::UnboundedSender<(Id, Happening)>,
 ) -> Arc<Session> {
@@ -765,7 +768,8 @@ pub(crate) async fn attach(
         return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
     }
     let input = link.input();
-    let session = new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), input.pid(), state, events.clone());
+    let session =
+        new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), input.process(), state, events.clone());
     if adopted {
         session.phase.send_replace(Phase::Began);
     }

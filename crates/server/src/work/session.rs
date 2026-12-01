@@ -75,6 +75,8 @@ struct Handle {
     people: Mutex<People>,
     /// What follows the request it works on: its tools.
     following: Vec<crate::agent_tools::Following>,
+    /// What its tools' calls share: what runs its jobs among it (see `jail_of`).
+    calls: Vec<std::sync::Arc<crate::agent_tools::Calls>>,
 }
 
 /// What a session works on now.
@@ -1258,6 +1260,7 @@ async fn start_with(
         left: Default::default(),
     };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
+    let calls = tools.iter().map(crate::agent_tools::Tools::calls).collect();
     let people = People { now: asker.clone(), place: at.place, channel: channel.clone() };
     let handle = Arc::new(Handle {
         agent: me.id,
@@ -1270,6 +1273,7 @@ async fn start_with(
         done,
         people: Mutex::new(people),
         following,
+        calls,
     });
     let request = match first {
         First::Message { message, .. } => Some(message.id),
@@ -1410,20 +1414,45 @@ pub(super) async fn let_go_of(agent: Id, channel_id: Id) {
     let_go_in(session, channel_id, true).await;
 }
 
+/// How long a session's task is given to take a channel away from its containers before the caller takes it from its
+/// jobs' at once (see `withdraw_of`): its task is busy meanwhile (bringing in a copy, say).
+const WITHDRAW_WITHIN: Duration = Duration::from_secs(2);
+
+/// What became of what the agent's containers show of a channel, asked of its session's task (see `withdraw_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Withdrawn {
+    /// Its task took it away.
+    Done,
+    /// Its task was busy for `WITHDRAW_WITHIN`: it takes it away once free, in order with what brings it back; the
+    /// caller takes it from its jobs' containers meanwhile.
+    Busy,
+    /// No session of its, or one that finished first: the caller takes it away from them all.
+    Nobody,
+}
+
 /// Has the agent `agent`'s session take what its containers show of `channel`, which it was taken out of, away from
-/// them at once, in order with what brings it back (see `Task::withdraw`). Answers whether its task did: false with no
-/// session of its, or one that finished first (the caller does it then).
-pub(super) async fn withdraw_of(agent: Id, channel: &Channel) -> bool {
-    let Some(handle) = handles().get(&agent).cloned() else { return false };
+/// them at once, in order with what brings it back (see `Task::withdraw`). Answers whether its task did, within
+/// `WITHDRAW_WITHIN` (see `Withdrawn`).
+pub(super) async fn withdraw_of(agent: Id, channel: &Channel) -> Withdrawn {
+    let Some(handle) = handles().get(&agent).cloned() else { return Withdrawn::Nobody };
     let (done, said) = tokio::sync::oneshot::channel();
     if handle.notes.send(Note::Withdraw { channel: Box::new(channel.clone()), done }).is_err() {
-        return false;
+        return Withdrawn::Nobody;
     }
     let mut finished = handle.done.clone();
-    tokio::select! {
-        said = said => said.is_ok(),
-        _ = finished.wait_for(|done| *done) => false,
-    }
+    let answered = async {
+        tokio::select! {
+            said = said => if said.is_ok() { Withdrawn::Done } else { Withdrawn::Nobody },
+            _ = finished.wait_for(|done| *done) => Withdrawn::Nobody,
+        }
+    };
+    tokio::time::timeout(WITHDRAW_WITHIN, answered).await.unwrap_or(Withdrawn::Busy)
+}
+
+/// What runs the agent `agent`'s jobs from its live session (see `agent_jobs::Jail`), as set now: none with no session,
+/// or none whose container is made.
+pub(super) fn jail_of(agent: Id) -> Option<std::sync::Arc<crate::agent_jobs::Jail>> {
+    handles().get(&agent)?.calls.iter().find_map(|calls| calls.jail())
 }
 
 /// `let_go`, for the sessions `sessions`.
@@ -2103,6 +2132,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         left,
     };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
+    let calls = tools.iter().map(crate::agent_tools::Tools::calls).collect();
     let handle = Arc::new(Handle {
         agent: me.id,
         place: at.place,
@@ -2114,6 +2144,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         done,
         people: Mutex::new(People { now: now.clone(), place: focus, channel: focus_channel.clone() }),
         following,
+        calls,
     });
     for following in &handle.following {
         following.set(&now, focus);
@@ -2722,11 +2753,13 @@ impl Task {
 
     /// Takes what the agent's containers show of `channel`, which it was taken out of, away from them at once (its
     /// session's and its jobs', see `work::withdraw_channel`), and keeps the jobs it starts from now on from having it,
-    /// in order with what brings it back (`back_in`, `let_go`): its membership read just before, added back meanwhile
-    /// (or whether it works there not known), nothing is taken. Added back while it was taken away (its membership read
-    /// again after), its jobs have it again, and its container is made anew showing it once it is idle.
+    /// in order with what brings it back (`back_in`, `let_go`): its membership read just before, added back meanwhile,
+    /// nothing is taken. Whether it works there not known (its records could not be read), it is taken all the same:
+    /// what is not known to be its is never left in its reach. Known to be in it again while it was taken away (its
+    /// membership read again after), its jobs have it again, and its container is made anew showing it once it is
+    /// idle.
     async fn withdraw(&self, channel: &Channel) {
-        if membership(&self.state, self.me.id, channel.id).await != Membership::Out {
+        if membership(&self.state, self.me.id, channel.id).await == Membership::Member {
             return;
         }
         let folders = crate::withdraw::of_channel(&self.state.layout, channel);
@@ -2734,7 +2767,7 @@ impl Task {
         if let (Some(tools), Some(jail)) = (&self.tools, &jail) {
             tools.set_jail(Some(jail.without(&folders)));
         }
-        super::withdraw_channel(&self.state, self.me.id, channel, &folders).await;
+        super::withdraw_channel(&self.state, self.me.id, channel, &folders, super::Containers::All).await;
         if membership(&self.state, self.me.id, channel.id).await == Membership::Member {
             tracing::info!(
                 "{} works in channel {} again, added back while it was taken away: its container is made anew once idle",
@@ -3682,6 +3715,7 @@ pub(crate) mod tests {
             done,
             people,
             following,
+            calls: Vec::new(),
         })
     }
 
@@ -3758,10 +3792,15 @@ pub(crate) mod tests {
             let _ = done.send(());
             channel.id
         });
-        assert!(withdraw_of(agent.id, &team).await);
+        assert_eq!(withdraw_of(agent.id, &team).await, Withdrawn::Done);
         assert_eq!(answered.await.unwrap(), team.id);
+        // A task busy elsewhere: the caller takes it from the jobs' containers meanwhile, the task once it is free.
+        let (notes, _noted) = mpsc::unbounded_channel();
+        let (_finished, done) = watch::channel(false);
+        handles().insert(agent.id, handle_with(&state, &general, (general.id, None), agent, ada, Vec::new(), notes, done));
+        assert_eq!(withdraw_of(agent.id, &team).await, Withdrawn::Busy);
         handles().remove(&agent.id);
-        assert!(!withdraw_of(agent.id, &team).await, "no session: the caller does it");
+        assert_eq!(withdraw_of(agent.id, &team).await, Withdrawn::Nobody, "no session: the caller does it");
         drop(task);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
