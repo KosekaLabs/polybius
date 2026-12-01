@@ -346,6 +346,7 @@ async fn join_space(state: &AppState) -> bool {
                         .await
                         .is_ok()
                 {
+                    crate::signing::write_allowed_signers(state).await;
                     if let Ok(Some(user)) = user_where(&state.db, "username = ?1", username.as_str()).await {
                         state.live.send_all(Event::UserJoined(user));
                     }
@@ -883,6 +884,7 @@ pub async fn rename(state: &AppState, me: &User, agent: &User, form: &polybius_p
             let change = crate::accounts::Change { username: Some(&handle), ..Default::default() };
             crate::accounts::change(&state.accounts, agent.id, change).await?;
             crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(agent.id)).await?;
+            crate::signing::write_allowed_signers(state).await;
         }
         crate::auth::user_by_id(&state.db, agent.id).await?.ok_or(ApiError::Internal)?
     };
@@ -913,6 +915,7 @@ pub async fn remove(state: &AppState, me: &User, agent: &User, erase_memory: boo
     {
         let _gate = state.writes.lock().await;
         crate::accounts::remove_agent(&state.accounts, &state.db, state.workspace.id, agent.id).await?;
+        crate::signing::write_allowed_signers(state).await;
         // Out of every channel (its direct conversations stay, read only, with what was said there).
         let channels = crate::chat::all_channels(&state.db).await?;
         for channel in channels.into_iter().filter(|c| c.kind == ChannelKind::Channel && c.members.contains(&agent.id)) {
