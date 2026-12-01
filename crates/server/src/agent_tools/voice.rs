@@ -9,7 +9,8 @@
 //!   (each ending at a whole sentence), so that voice messages are heard between two. Polybius keeps nothing of it:
 //!   the text is the agent's, to write wherever its work needs it.
 //!
-//! Both come as timed blocks (`transcribe::blocks`): speech and pauses with their times, a line each.
+//! Both come as timed blocks (`transcribe::blocks`): speech and pauses with their times, a line each, the quiet at
+//! the start and end of what was heard included.
 //!
 //! **Within the call's time** (`listen`): a call answers before the longest a workspace tool's call may take
 //! (`LONGEST_CALL`), with what it heard and where to go on from (`from`), however long the file and however loaded the
@@ -272,16 +273,17 @@ fn voice_entry(
             entry["next"] = json!(format!("Not heard: this call's time ran out before it. Ask again with `file` \"{name}\"."));
         }
         Some(Err(problem)) => entry["problem"] = json!(problem),
-        Some(Ok((total, listened))) => {
-            let heard = Heard { words: listened.words, speech: listened.speech };
+        Some(Ok((total, Listened { words, speech, reached, stopped, .. }))) => {
+            // (Heard from its start to where it got: its quiet at either end shown as pauses.)
+            let heard = Heard { words, speech, from: 0.0, to: reached };
             entry["heard"] = json!(crate::transcribe::written(&heard));
             if let Some(warning) = crate::transcribe::too_short(&heard) {
                 entry["warning"] = json!(warning);
             }
-            if let Some(stopped) = &listened.stopped {
-                entry["next"] = json!(more_follows(stopped, 0.0, listened.reached, !heard.words.is_empty(), &again));
-            } else if total.is_some_and(|total| listened.reached < total) {
-                entry["next"] = json!(beyond_the_hour(listened.reached, &again));
+            if let Some(stopped) = &stopped {
+                entry["next"] = json!(more_follows(stopped, 0.0, reached, !heard.words.is_empty(), &again));
+            } else if total.is_some_and(|total| reached < total) {
+                entry["next"] = json!(beyond_the_hour(reached, &again));
             }
         }
     }
@@ -316,14 +318,17 @@ async fn heard_in(
 /// the call's time ran out before it was measured), and what was `listened` of it: its blocks of speech and pauses with
 /// their times, the file's length, and where to go on from if there is more.
 fn file_answer(total: Option<f64>, from: f64, to: Option<f64>, listened: Listened) -> Value {
-    let heard = Heard { words: listened.words, speech: listened.speech };
+    let Listened { words, speech, reached, stopped, .. } = listened;
+    // (The stretch heard, from where it was asked to where it got: its quiet at either end shown as pauses.)
+    let heard = Heard { words, speech, from, to: reached };
     let mut answer = json!({
         "model": crate::transcribe::MODEL,
         "from": moment(from),
-        "to": moment(listened.reached),
-        "transcript": crate::transcribe::lines(&heard.words),
+        "to": moment(reached),
+        "transcript": crate::transcribe::lines(&heard),
         "note": "Polybius keeps none of this: write it wherever the work needs it. Each line is a block, its times \
-            first: what was said, or `…` for a pause (no one spoke for two seconds or more).",
+            first: what was said, or `…` for a pause (no one spoke for two seconds or more, the stretch's start and \
+            end included).",
     });
     if let Some(total) = total {
         answer["length"] = json!(length(Some(total)));
@@ -332,10 +337,10 @@ fn file_answer(total: Option<f64>, from: f64, to: Option<f64>, listened: Listene
         answer["warning"] = json!(warning);
     }
     let again = to.map(|to| format!(" and the same `to` (\"{}\")", moment(to))).unwrap_or_default();
-    if let Some(stopped) = &listened.stopped {
-        answer["next"] = json!(more_follows(stopped, from, listened.reached, !heard.words.is_empty(), &again));
-    } else if total.is_some_and(|total| listened.reached < to.unwrap_or(total).min(total)) {
-        answer["next"] = json!(beyond_the_hour(listened.reached, &again));
+    if let Some(stopped) = &stopped {
+        answer["next"] = json!(more_follows(stopped, from, reached, !heard.words.is_empty(), &again));
+    } else if total.is_some_and(|total| reached < to.unwrap_or(total).min(total)) {
+        answer["next"] = json!(beyond_the_hour(reached, &again));
     }
     answer
 }
@@ -638,7 +643,7 @@ mod tests {
                 tokio::time::sleep(held).await;
                 let hearing = Duration::from_secs_f64((until - from) / speed);
                 tokio::time::sleep(hearing).await;
-                Ok((Heard { words: talk(from, until), speech: until - from }, hearing))
+                Ok((Heard { words: talk(from, until), speech: until - from, from, to: until }, hearing))
             }) as Hearing
         };
         (hear, parts)
