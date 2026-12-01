@@ -311,8 +311,10 @@ pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
 
 /// Takes `folders` away from the containers of the agent `agent`'s jobs at once (see `withdraw`): a job whose container
 /// they cannot be taken from (its keeper not held, or the withdraw failed) is stopped (`why`), never left with them.
-/// Answers how many were stopped.
+/// Answers how many were stopped. (As the server starts, once the jobs open then are taken back, none missed: see
+/// `taken_back`.)
 pub async fn withdraw_from_jobs(agent: Id, folders: &[PathBuf], why: &str) -> usize {
+    taken_back().await;
     let jobs: Vec<(i64, Option<crate::processes::Held>)> = live()
         .iter()
         .filter(|((of, _), _)| *of == agent)
@@ -349,6 +351,35 @@ struct Live {
 }
 
 static LIVE: LazyLock<Mutex<HashMap<(Id, i64), Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How many workspaces' jobs, open as the server started, are still being taken back (see `start`).
+static TAKING_BACK: LazyLock<tokio::sync::watch::Sender<usize>> = LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// One workspace's jobs being taken back as the server starts, until it is dropped (its task ended, however it did).
+struct TakingBack;
+
+impl TakingBack {
+    fn begin() -> TakingBack {
+        TAKING_BACK.send_modify(|taking| *taking += 1);
+        TakingBack
+    }
+}
+
+impl Drop for TakingBack {
+    fn drop(&mut self) {
+        TAKING_BACK.send_modify(|taking| *taking = taking.saturating_sub(1));
+    }
+}
+
+/// Once every job open as the server started is live again (its keeper reached), or known lost: what is taken from an
+/// agent's jobs then reaches them all (see `withdraw_from_jobs`). Never endless: each keeper is waited for at most
+/// `REACH`, all at once.
+pub async fn taken_back() {
+    let _ = TAKING_BACK.subscribe().wait_for(|taking| *taking == 0).await;
+}
+
+/// How long a job's keeper is waited for, as the job is followed (see `join_job`).
+const REACH: Duration = Duration::from_secs(10);
 
 fn live() -> MutexGuard<'static, HashMap<(Id, i64), Live>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -696,15 +727,22 @@ async fn start_job(state: &AppState, jail: &Jail, agent: Id, id: i64, spec: &mut
 
 /// Follows a job's keeper from now on, until the job ends (its keeper reached, else the job is told as lost).
 async fn follow_job(state: &AppState, standing: Standing) {
-    let Spec::Job(spec) = &standing.spec else { return };
+    if let Some(lost) = join_job(state, standing).await {
+        finish(lost, Ending::Lost).await;
+    }
+}
+
+/// Makes a job live, its keeper followed from now on until the job ends, within `REACH`: answers the job's key when its
+/// keeper could not be reached (it is live, without a way to its keeper, to be told as lost: see `finish`).
+async fn join_job(state: &AppState, standing: Standing) -> Option<(Id, i64)> {
+    let Spec::Job(spec) = &standing.spec else { return None };
     let key = (standing.agent, standing.id);
-    let link = tokio::time::timeout(Duration::from_secs(10), crate::keeper::Link::connect(&spec.socket)).await;
+    let link = tokio::time::timeout(REACH, crate::keeper::Link::connect(&spec.socket)).await;
     let mut link = match link {
         Ok(Ok((link, _))) => link,
         _ => {
             live().insert(key, Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
-            finish(key, Ending::Lost).await;
-            return;
+            return Some(key);
         }
     };
     let input = link.input();
@@ -740,6 +778,7 @@ async fn follow_job(state: &AppState, standing: Standing) {
             }
         }
     });
+    None
 }
 
 /// How a job ended.
@@ -1262,22 +1301,30 @@ fn stop_where(agent: Id, which: impl Fn(&Standing) -> bool, why: &str) -> usize 
     stopped
 }
 
-/// Takes the workspace's jobs and watches going on again as the server starts: each job's keeper reached (it says how
-/// the job ended if it did meanwhile; a job whose keeper is gone is told as lost), each watch looked at again.
+/// Takes the workspace's jobs and watches going on again as the server starts: each job's keeper reached, all at once (it
+/// says how the job ended if it did meanwhile; a job whose keeper is gone is told as lost), each watch looked at again.
+/// Until each job is live again or known lost, what is taken from the agents' jobs waits (see `taken_back`).
 pub fn start(state: &AppState) {
     let state = state.clone();
+    let taking = TakingBack::begin();
     tokio::spawn(async move {
         let open = rows(&state, "ended_at IS NULL", None).await;
         let mut watching = false;
+        let mut jobs = Vec::new();
         for standing in open {
             match &standing.spec {
-                Spec::Job(_) => follow_job(&state, standing).await,
+                Spec::Job(_) => jobs.push(join_job(&state, standing)),
                 Spec::Watch(_) => {
                     let key = (standing.agent, standing.id);
                     live().insert(key, Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
                     watching = true;
                 }
             }
+        }
+        let lost = futures_util::future::join_all(jobs).await;
+        drop(taking);
+        for key in lost.into_iter().flatten() {
+            finish(key, Ending::Lost).await;
         }
         if watching {
             poll_watches();
@@ -1694,6 +1741,22 @@ mod tests {
         assert!(running_jobs(here.agent.id).iter().any(|(id, ..)| *id == held), "the other goes on");
         run(&calls, "jobs", json!({ "stop": held })).await.unwrap();
         ended(held).await;
+        // As the server starts: what is taken from the jobs waits until every job open then is taken back, and reaches
+        // one taken back meanwhile (here, one whose keeper is not held, stopped).
+        let late = json!({ "command": "sleep 600", "for": "taken back late", "folder": root.join("home") });
+        let late = run(&calls, "job", late).await.unwrap()["job"].as_i64().unwrap();
+        let away = live().remove(&(here.agent.id, late)).unwrap();
+        let taking = TakingBack::begin();
+        let agent = here.agent.id;
+        let folders = vec![channel.clone()];
+        let mut waiting = tokio::spawn(async move { withdraw_from_jobs(agent, &folders, "it could not lose #garden").await });
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut waiting).await.is_err(), "it waits for the jobs");
+        let input = away.input.as_ref().map(crate::keeper::Input::unheld);
+        live().insert((agent, late), Live { input, ..away });
+        drop(taking);
+        let stopped = tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("not once they are back");
+        assert_eq!(stopped.unwrap(), 1);
+        assert_eq!(ended(late).await["state"], "was stopped: it could not lose #garden");
         let _ = std::fs::remove_dir_all(&data);
     }
 
