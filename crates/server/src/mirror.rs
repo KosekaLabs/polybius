@@ -56,7 +56,7 @@ use polybius_protocol::{
     access::{self, Act, Standing},
     mirror::{
         AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
-        FindingKind, GITHUB, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
+        FindingKind, GITHUB, GITHUB_OF, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
         MirrorBaseCheck, PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
     },
     words::{Words, words},
@@ -120,7 +120,11 @@ pub fn defaults(state: &AppState) -> MirrorSettings {
         repository: String::new(),
         branches: owned(&DEFAULT_BRANCHES),
         exclude: owned(&DEFAULT_EXCLUDE),
-        rewrites: vec![AddressRewrite { from: format!("*@{}", host_of(&state.public_origin)), to: GITHUB.to_owned() }],
+        rewrites: vec![AddressRewrite {
+            from: format!("*@{}", host_of(&state.public_origin)),
+            to: GITHUB.to_owned(),
+            party: None,
+        }],
         fallback: DEFAULT_FALLBACK.to_owned(),
         replacements: Vec::new(),
         words: Vec::new(),
@@ -145,6 +149,18 @@ async fn write<T: serde::Serialize>(state: &AppState, key: &str, value: &T) -> A
 /// How a channel's code is published, as set (the defaults until a head changes them).
 pub async fn settings_of(state: &AppState, channel: Id) -> MirrorSettings {
     read(state, &settings_key(channel)).await.unwrap_or_else(|| defaults(state))
+}
+
+/// `settings` as shown: each rewrite naming someone by their id (see `AddressRewrite::party`) names them by their
+/// username now, whatever they were called when it was kept.
+async fn as_shown(state: &AppState, mut settings: MirrorSettings) -> MirrorSettings {
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    for rule in &mut settings.rewrites {
+        if let Some(user) = rule.party.and_then(|party| users.iter().find(|u| u.id == party)) {
+            rule.to = format!("{GITHUB_OF}{}", user.username.to_lowercase());
+        }
+    }
+    settings
 }
 
 /// Where a channel's code was last published.
@@ -950,7 +966,7 @@ async fn view_of(state: &AppState, channel: &Channel, standing: &Standing) -> Mi
     let with_workspace_key = aim(settings.clone(), channel, &base).key == Key::Workspace;
     Mirror {
         channel_id: channel.id,
-        settings,
+        settings: as_shown(state, settings).await,
         defaults: defaults(state),
         base: (!base.address.is_empty()).then(|| base.address.clone()),
         suggested: suggested(channel),
@@ -1036,7 +1052,9 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
         settings.exclude = rules::clean_patterns(exclude).map_err(bad)?;
     }
     if let Some(rewrites) = &form.rewrites {
-        settings.rewrites = rules::clean_rewrites(rewrites).map_err(bad)?;
+        let users = crate::auth::all_users(&state.db).await?;
+        let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+        settings.rewrites = rules::clean_rewrites(rewrites, &settings.rewrites, &parties).map_err(bad)?;
     }
     if let Some(fallback) = &form.fallback {
         settings.fallback = rules::clean_fallback(fallback).map_err(bad)?;
@@ -1531,7 +1549,8 @@ pub async fn shown(state: &AppState, id: Id) -> Result<String, String> {
         Key::Workspace => format!("Workspace key (its account on the host writes to the repository): {key}"),
         Key::Channel => format!("Deploy key (add it to the repository, with write access): {key}"),
     };
-    let rewrites: Vec<String> = settings.rewrites.iter().map(|r| format!("{} → {}", r.from, r.to)).collect();
+    let rewrites: Vec<String> =
+        as_shown(state, settings.clone()).await.rewrites.iter().map(|r| format!("{} → {}", r.from, r.to)).collect();
     let replacements: Vec<String> =
         settings.replacements.iter().map(|r| format!("{}{} → {}", if r.regex { "re:" } else { "" }, r.from, r.to)).collect();
     let none = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };
