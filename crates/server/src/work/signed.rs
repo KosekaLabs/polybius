@@ -91,9 +91,10 @@ struct Credited {
 }
 
 impl Signer {
-    /// Who signs a commit by `name` and `address` (as git gives its author), if anyone: the agent its own.
-    fn of_author(&self, name: &str, address: &str) -> Option<&Signs> {
-        self.agent.who.is(name, address).then_some(&self.agent)
+    /// Who signs a commit by `name` and `address` (as git gives its author, written at `at`), if anyone: the agent its
+    /// own.
+    fn of_author(&self, name: &str, address: &str, at: i64) -> Option<&Signs> {
+        self.agent.who.is(name, address, at).then_some(&self.agent)
     }
 
     /// The person a commit (by `name` and `address`, as git gives its author, written at `at`) is for: whom its
@@ -106,7 +107,7 @@ impl Signer {
             let parties = &self.named.parties;
             for party in parties.iter().filter(|u| self.people.contains(&u.id) && !u.is_agent && u.id != self.agent_id) {
                 let who = whose(state, &self.named, party).await;
-                if who.is(name, address) {
+                if who.is(name, address, at) {
                     return Some((party.clone(), who));
                 }
             }
@@ -371,43 +372,49 @@ async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, paren
         },
         Credit::Unclear(_) => None,
         Credit::Nobody => match signer.person_for(state, &message, name, address, at).await {
-            Some((party, who)) if signer.agent.who.is(name, address) || who.is(name, address) => {
+            Some((party, who)) if signer.agent.who.is(name, address, at) || who.is(name, address, at) => {
                 signer.credited(state, &party).await
             }
             _ => None,
         },
     };
     // Its author as they were when it was written: an address at the server's host is under the handle they held then
-    // (the agent's commits from a session begun before it was renamed come in under its handle since).
+    // (the agent's commits from a session begun before it was renamed come in under its handle since). Whoever held
+    // none then is not made its author (the guard let in only what was theirs then).
+    let credited = credited.and_then(|c| Some((signer.named.then(c.party, &c.author, at)?, c.signs)));
     let (author, signs) = match &credited {
-        Some(credited) => {
-            let then = signer.named.then(credited.party, &credited.author, at);
+        Some((then, signs)) => {
             let line = format!("{} <{}> {written}", then.name, then.address);
-            (Some(line).filter(|line| *line != author), credited.signs.as_ref())
+            (Some(line).filter(|line| *line != author), signs.as_ref())
         }
-        None => match signer.of_author(name, address) {
-            Some(signs) => {
-                let as_written = Identity { name: name.to_owned(), address: address.to_owned() };
-                let then = signer.named.then(signer.agent_id, &as_written, at);
-                let moved = !then.address.eq_ignore_ascii_case(address);
-                (moved.then(|| format!("{name} <{}> {written}", then.address)), Some(signs))
+        None => {
+            let as_written = Identity { name: name.to_owned(), address: address.to_owned() };
+            match signer.of_author(name, address, at).zip(signer.named.then(signer.agent_id, &as_written, at)) {
+                Some((signs, then)) => {
+                    let moved = !then.address.eq_ignore_ascii_case(address);
+                    (moved.then(|| format!("{name} <{}> {written}", then.address)), Some(signs))
+                }
+                None => (None, None),
             }
-            None => (None, None),
-        },
+        }
     };
-    if signs.is_none() && author.is_none() && was == parents {
-        return Ok(id.to_owned());
-    }
-    // Its committer the one who signs, as they were when it was committed.
-    let committer = match signs {
+    // Its committer the one who signs, as they were when it was committed (unsigned, as it was, when they held no
+    // handle then for the address they commit with).
+    let signed = match signs {
         Some(signs) => {
             let line = raw.field("committer").unwrap_or_default();
             let (_, _, committed) = person_in(&line).ok_or("a commit's committer could not be read")?;
-            let then = signer.named.then(signs.party, &signs.identity, when(&line).unwrap_or_default());
-            Some(format!("{} <{}> {committed}", then.name, then.address))
+            signer
+                .named
+                .then(signs.party, &signs.identity, when(&line).unwrap_or_default())
+                .map(|then| (signs, format!("{} <{}> {committed}", then.name, then.address)))
         }
         None => None,
     };
+    let (signs, committer) = signed.unzip();
+    if signs.is_none() && author.is_none() && was == parents {
+        return Ok(id.to_owned());
+    }
     let payload = raw.again(parents, author.as_deref(), committer.as_deref());
     let object = match signs {
         Some(signs) => with_signature(&payload, &crate::signing::sign(&signs.key, &payload).await?, id.len() == 64),
