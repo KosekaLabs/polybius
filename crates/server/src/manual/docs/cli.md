@@ -21,6 +21,10 @@ Runs the server: what `polybius` alone does. It serves the web app and its API o
 
 Installs Polybius on the server, as root (`sudo polybius install`), and repairs or upgrades an installation when run again: the service's user (`polybius`, a system user whose password is locked, in the groups that open the graphics cards and read the journal), its six folders (`/opt/polybius` the program and its tools, `/etc/polybius` its settings, root's and readable by its user, `/var/lib/polybius` the data, `/var/cache/polybius`, `/var/log/polybius`, `/run/polybius`), the mark that names them, the systemd unit, the system's packages (bubblewrap, git, ffmpeg, gnupg, and those Playwright's browsers need), the sudoers rule that lets the `polybius-admins` group run the command line as its user, lingering, then, as its user and never as root, the tools and the program (built from `--source URL|DIR`, given with `--binary FILE` and `--web DIR`, or this very binary); then it starts the service. `--prefix DIR` installs under a root of its own, `--no-system` leaves the system alone (as yourself, under a prefix), `--dry-run` says each step, `--check` says whether all is as it should be, `--tools` only installs the libraries the tools' browsers need.
 
+### `polybius serve --inert [PORT]`
+
+Runs the server for a rehearsal on a copy of the data: on the loopback's `PORT` (3600 by default) alone, it opens the workspaces and answers, and does nothing else that touches the world or the live installation: no agent, no session or job taken back, no request run again, no backup, update, clean, terminal, transcription, call relay, command socket, Tailscale serve, notification or publication.
+
 ### `polybius link`
 
 Puts the command line where every `PATH` finds it, `sudo`'s too: `/usr/local/bin/polybius`, a link to the installed binary that follows its updates. Run as root, once: `sudo ~/.polybius/bin/polybius link`.

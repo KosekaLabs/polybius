@@ -814,6 +814,9 @@ async fn push(state: &AppState, channel: Id, going: &Going, made: &Made, moving:
 /// an admin confirms it (`admin`: one of them asks, and `confirmed` the number of commits the dry run said), and if the
 /// scan finds anything. Answers what it did; what it did or why it did not is kept as the last run.
 pub async fn publish(state: &AppState, channel: &Channel, admin: bool, confirmed: Option<u64>) -> Result<String, String> {
+    if crate::inert() {
+        return Err("This server runs inert (a rehearsal): it publishes nothing.".into());
+    }
     let lock = run_lock(channel.id);
     let _one = lock.lock().await;
     let done = publish_now(state, channel, admin, confirmed).await;
@@ -908,6 +911,10 @@ static WAITING: LazyLock<std::sync::Mutex<HashSet<Id>>> = LazyLock::new(Default:
 /// Tells the channel's publication that `branches` moved: if it is on, was published to its repository before, and
 /// publishes one of them, it publishes once changes settle. The first publication is never made by itself.
 pub async fn moved(state: &AppState, channel: Id, branches: &[String]) {
+    // (Inert, nothing is published: see `serve`.)
+    if crate::inert() {
+        return;
+    }
     let Some(settings) = read::<MirrorSettings>(state, &settings_key(channel)).await else { return };
     if !settings.on || !branches.iter().any(|b| rules::branch_chosen(&settings.branches, b)) {
         return;
