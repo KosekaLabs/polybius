@@ -1819,7 +1819,7 @@ mod tests {
             let ada = ada.clone();
             async move {
                 let form = Json(AddMember { user_id: user });
-                invite_member(State(state), CurrentUser(ada), Path(channel.id), form).await.unwrap();
+                invite_member(State(state), CurrentUser(ada), Path(channel.id), form).await.unwrap().0
             }
         };
         let removed = |user: Id| {
