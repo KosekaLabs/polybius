@@ -1,6 +1,7 @@
 //! A rollback's data (see `deploy::roll_back`): the version before comes back with the data as the update's backup
-//! holds it, so a migration may change or drop anything. Every update backs up before it installs (see
-//! `deploy::back_up`), and `update.json` names that backup; a rollback puts back from it the records: the installation's
+//! holds it, so a migration may change or drop anything. Every update backs the records up at its restart, once the
+//! calls and the agents are done and nothing is written (see `deploy::restart_with`), and `update.json` names that
+//! backup; a rollback puts back from it the records: the installation's
 //! accounts and every workspace's database (the agents' memory is in it), the attachments, the pictures, the
 //! workspaces' instructions and their history, and the layout's record. What people and agents make stays as it is:
 //! the channels' repositories, their data folders and the agents' homes, which no migration touches and which

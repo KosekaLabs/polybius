@@ -267,7 +267,7 @@ Checks Polybius's source for an update, and says what runs, what is out (the com
 
 ### `polybius update apply`
 
-Builds the update on the server, then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and backs the installation up first, for a rollback to put back.
+Builds the update on the server, then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and at the restart, once the calls and the agents are done, backs the installation's records up for a rollback to put back.
 
 ### `polybius update source URL|default`
 

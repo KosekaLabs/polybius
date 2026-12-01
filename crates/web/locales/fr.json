@@ -186,7 +186,7 @@
 	"Auto": "Auto",
 	"Automatic follows the language of the interface: AZERTY in French, QWERTY in English. Hold a letter for its accents.": "Automatique suit la langue de l’interface : AZERTY en français, QWERTY en anglais. Maintenez une lettre pour ses accents.",
 	"Back": "Retour",
-	"Backing up the database": "Sauvegarde de la base de données",
+	"Backing up the data for a rollback": "Sauvegarde des données pour un retour en arrière",
 	"Backups cannot go where the web client is served from.": "Les sauvegardes ne peuvent pas aller là d’où le client web est servi.",
 	"Backups go outside the workspace's own folder.": "Les sauvegardes vont hors du dossier de l’espace de travail lui-même.",
 	"Base": "Base",

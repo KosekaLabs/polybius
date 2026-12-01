@@ -540,8 +540,11 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     }
     let name = stamp(made_at);
     let target = folder.join(format!("{name}.partial"));
-    // (Linked to the last that holds everything, the files a backup of the records alone lacks included.)
-    let last = list(folder).into_iter().map(|b| folder.join(&b.name)).find(|b| about_of(b).is_some_and(|(_, scope)| scope == Scope::Whole));
+    // (Linked to the last that holds all it holds: a whole backup's to the last whole one, the records' to the last.)
+    let last = list(folder)
+        .into_iter()
+        .map(|b| folder.join(&b.name))
+        .find(|b| made.scope == Scope::Records || about_of(b).is_some_and(|(_, scope)| scope == Scope::Whole));
     tokio::fs::create_dir_all(&target).await.map_err(|e| failed(words("make its folder"), e))?;
     *started = Some(target.clone());
     {
