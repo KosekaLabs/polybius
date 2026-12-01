@@ -845,15 +845,12 @@ Expired: nobody answered in time.'
         updated_at INTEGER NOT NULL
     );
     ",
-    // No permission modes and no reading only the asker's channels any more: who approved what an agent asked as it
-    // worked (`agent_approvals`), the choice that kept an agent to the channels of the person asking
-    // (`agent_reads_own_channels`) and each agent's permission mode (`permissions` in `agent_harness_<id>`) go. The
-    // cards of what agents no longer ask for (a command under a permission mode, a read of a terminal) still waiting
-    // are retired, each saying so: nobody can decide them any more.
+    // No permission modes any more: the cards of what agents no longer ask for (a command under a permission mode, a
+    // read of a terminal) still waiting are retired, each saying so: nobody can decide them any more. (The settings of
+    // the modes and of asker-scoped reading, `agent_approvals`, `agent_reads_own_channels` and `permissions` in
+    // `agent_harness_<id>`, are read by no code now but stay this round: the live version's rollback puts the old
+    // program back on this data, without a backup, and it reads them. A later migration deletes them.)
     "
-    DELETE FROM settings WHERE key IN ('agent_approvals', 'agent_reads_own_channels');
-    UPDATE settings SET value = json_remove(value, '$.permissions')
-        WHERE key LIKE 'agent_harness_%' AND json_valid(value) AND json_extract(value, '$.permissions') IS NOT NULL;
     UPDATE messages SET body = body || '
 
 Retired: agents no longer ask for this, so nothing was done.'

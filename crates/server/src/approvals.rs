@@ -1432,7 +1432,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-retired-cards-{}", std::process::id()));
         let (state, ada, bo, claude, _) = people(&data, true).await;
         // A command asked about under a permission mode, and a read of a terminal, both still waiting, and one decided;
-        // the settings of before (who approved them, what the agent read, its permission mode).
+        // the settings of before (who approved them, what the agent read, its permission mode), which stay.
         state
             .db
             .conn()
@@ -1455,9 +1455,10 @@ mod tests {
         let retiring = crate::db::MIGRATIONS.iter().find(|m| m.contains("Retired: agents no longer ask")).unwrap();
         state.db.conn().await.execute_batch(retiring).await.unwrap();
         for (key, value) in [
-            ("agent_approvals", None),
-            ("agent_reads_own_channels", None),
-            ("agent_harness_4", Some(r#"{"effort":"high"}"#)),
+            // (The settings stay this round, for the live version a rollback without a backup puts back.)
+            ("agent_approvals", Some("heads")),
+            ("agent_reads_own_channels", Some("0")),
+            ("agent_harness_4", Some(r#"{"effort":"high","permissions":"plan"}"#)),
             ("agent_harness_5", Some(r#"{"model":"m"}"#)),
         ] {
             assert_eq!(crate::db::setting(&state.db, key).await.unwrap().as_deref(), value, "{key}");

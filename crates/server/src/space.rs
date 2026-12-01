@@ -1,6 +1,8 @@
 //! The space everyone here belongs to: its name and its icon, which the admin sets, the branch its new repositories
-//! start on (`default_branch`, see `repos::default_branch`). (Which channels an agent reads is its own membership.) Its
-//! icon is kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
+//! start on (`default_branch`, see `repos::default_branch`). (Which channels an agent reads is its own membership: the
+//! setting that once kept it to the channels of the person asking, `agent_reads_own_channels`, is left unread.) Its
+//! icon is
+//! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
 //! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
 //! workspace no longer uploads any. A workspace that did keeps its `space_font` setting and the files in its data
 //! folder's `fonts/`, both unused.
