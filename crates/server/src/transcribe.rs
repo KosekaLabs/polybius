@@ -44,7 +44,7 @@ mod redux;
 mod worker;
 pub use blocks::{clock, plain};
 pub use redux::{Said as Heard, Word};
-pub use worker::{WORKER, worker};
+pub use worker::{Part, WORKER, worker};
 #[cfg(test)]
 pub(crate) use worker::{pass, receive, socket_pair};
 #[cfg(test)]
@@ -362,7 +362,7 @@ pub async fn heard_of_part(
     from: f64,
     to: Option<f64>,
     hints: &[String],
-) -> Result<(Heard, std::time::Duration), String> {
+) -> Result<Part, String> {
     let ask = worker::Ask {
         audio: name.to_owned(),
         from,
@@ -549,20 +549,21 @@ fn in_words(standing: &Standing) -> String {
 
 /// Past this moment of a recording, in seconds, a part is reached by seeking in it (by the container's index, or its
 /// frames' headers), not by decoding all that comes before it: a part late in an hour of sound costs what the part does.
-const SEEK_PAST: f64 = 10.0;
+pub(crate) const SEEK_PAST: f64 = 10.0;
 /// How long before a part a seek lands, in seconds, so the decoder has settled when the part begins (an MP3's bit
 /// reservoir, Opus's pre-roll): decoded, not kept.
 const SETTLE: f64 = 1.0;
 
 /// The part of a recording from `from` seconds to `to` (its end if none), decoded, mono at the model's 16 kHz. (Only that
 /// part is kept and resampled: a part of a long recording, or of an hour of video, costs the memory the part does, not
-/// the whole; and a part far into it is sought, not decoded from the start, where the recording allows it.)
-fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<Vec<f32>, String> {
+/// the whole; and a part far into it is sought, not decoded from the start, where the recording allows it.) With
+/// whether it was decoded from the recording's start to reach the part all the same (see `decode_opened`).
+fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<(Vec<f32>, bool), String> {
     decode_opened(|| std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}")), from, to)
 }
 
 /// The same, of a recording open (handed to the worker: see `worker::pass`), read from its start each time.
-fn decode_file(file: &std::fs::File, from: f64, to: Option<f64>) -> Result<Vec<f32>, String> {
+fn decode_file(file: &std::fs::File, from: f64, to: Option<f64>) -> Result<(Vec<f32>, bool), String> {
     use std::io::{Seek, SeekFrom};
     let open = || {
         let mut file = file.try_clone().map_err(|e| format!("Could not read the recording: {e}"))?;
@@ -572,28 +573,29 @@ fn decode_file(file: &std::fs::File, from: f64, to: Option<f64>) -> Result<Vec<f
     decode_opened(open, from, to)
 }
 
-/// The same, of the recording `open` opens, at its start (once, or twice when the seek fails).
+/// The same, of the recording `open` opens, at its start (once, or twice when the seek fails); with whether a part far
+/// into it was decoded from its start, the seek having failed (the recording cannot be sought in, there at least).
 fn decode_opened(
     open: impl Fn() -> Result<std::fs::File, String>,
     from: f64,
     to: Option<f64>,
-) -> Result<Vec<f32>, String> {
+) -> Result<(Vec<f32>, bool), String> {
     // (A little more on each side, so the filter has what it weighs at the part's edges; cut off once resampled.)
     let margin = 0.05;
     let start = (from - margin).max(0.0);
     let end = to.map(|to| to + margin);
-    let decoded = match decode_part(Box::new(open()?), start, end, true) {
+    let (decoded, fell_back) = match decode_part(Box::new(open()?), start, end, true) {
         // (One that cannot be sought in, or not to before the part, or that fails once sought in: decoded from its
         // start, as any short one is.)
-        Err(_) if start > SEEK_PAST => decode_part(Box::new(open()?), start, end, false),
-        decoded => decoded,
+        Err(_) if start > SEEK_PAST => (decode_part(Box::new(open()?), start, end, false), true),
+        decoded => (decoded, false),
     };
     let (wider, rate) = decoded.map_err(|e| format!("Could not decode the recording: {e}"))?;
     let target = redux::RATE as u32;
     let before = from.max(0.0) - start;
     let resampled = resample(&wider, rate, target);
     let length = to.map(|to| (to - from).max(0.0));
-    Ok(between(&resampled, target, before, length.map(|length| before + length)).to_vec())
+    Ok((between(&resampled, target, before, length.map(|length| before + length)).to_vec(), fell_back))
 }
 
 /// The part of `audio` (mono, at `rate` Hz) from `from` seconds to `to` (its end if none).
@@ -1039,16 +1041,16 @@ mod tests {
         wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
         let path = dir.join("part.wav");
         std::fs::write(&path, wav).unwrap();
-        let whole = decode(&path, 0.0, None).unwrap();
+        let (whole, _) = decode(&path, 0.0, None).unwrap();
         assert_eq!(whole.len(), 48_000);
-        let part = decode(&path, 1.0, Some(2.0)).unwrap();
+        let (part, _) = decode(&path, 1.0, Some(2.0)).unwrap();
         assert_eq!(part.len(), 16_000);
         // (The same samples as the whole one's, but at its edges.)
         for i in (100..15_900).step_by(50) {
             assert!((part[i] - whole[16_000 + i]).abs() < 1e-3, "{i}: {} against {}", part[i], whole[16_000 + i]);
         }
         // (To its end: half a second, give or take the resampler's last sample.)
-        assert!((7_999..=8_001).contains(&decode(&path, 2.5, None).unwrap().len()));
+        assert!((7_999..=8_001).contains(&decode(&path, 2.5, None).unwrap().0.len()));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1387,7 +1389,7 @@ mod tests {
     fn a_recording_is_transcribed() {
         let dir = PathBuf::from(std::env::var("POLYBIUS_REDUX_TEST").expect("POLYBIUS_REDUX_TEST"));
         let engine = Engine::load(&dir).unwrap();
-        let mut audio = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
+        let (mut audio, _) = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
         level::level(&mut audio);
         let heard = engine.transcribe(&audio, &boost::Boost::default()).unwrap();
         let text = heard.text();
@@ -1434,7 +1436,7 @@ mod tests {
         // (Up to the part that holds the stretch's end: those after it change nothing in it.)
         while at < total && at < stretch[1] {
             let until = (at + part).min(total);
-            let mut audio = decode(&recording, at, Some(until)).unwrap();
+            let (mut audio, _) = decode(&recording, at, Some(until)).unwrap();
             level::level(&mut audio);
             let mut heard = engine.transcribe(&audio, &boost).unwrap();
             for word in &mut heard.words {
