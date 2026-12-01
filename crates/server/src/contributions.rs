@@ -110,8 +110,8 @@ impl Whom {
 }
 
 /// Which party each address belongs to, to tell who wrote a commit and who committed it: the addresses Polybius gives
-/// each party's commits. One at the server's host (`handle@host`) is the party's who held that handle at the time
-/// (see `handle_history`); the others (their GitHub account's, in either of GitHub's forms, and the one a person chose
+/// each party's commits. One at the server's host (`handle@host`) is the party's who held that handle at the time, or
+/// gave it up last while no one has taken it since (see `handle_history::Holders::named`); the others (their GitHub account's, in either of GitHub's forms, and the one a person chose
 /// for their commits) are theirs whenever, and one two parties would share names neither.
 #[derive(Clone, Debug, Default)]
 pub struct Authors {
@@ -187,20 +187,21 @@ impl Authors {
         }
     }
 
-    /// The party whose address `address` was at `at`.
+    /// The party whose address `address` was at `at` (one at the server's host, as `Holders::named` tells it).
     pub fn party(&self, address: &str, at: Timestamp) -> Option<Id> {
         let address = address.trim().to_lowercase();
         if let Some(handle) = address.strip_suffix(self.host.as_str()).and_then(|a| a.strip_suffix('@'))
             && self.holders.known(handle)
         {
-            return self.holders.holder(handle, at);
+            return self.holders.named(handle, at);
         }
         self.fixed.get(&address).copied().flatten()
     }
 
-    /// The party who held `handle` (`@handle` too) at `at`.
+    /// The party `handle` (`@handle` too) names at `at`: who held it then, or gave it up last if no one took it since
+    /// (see `Holders::named`).
     pub fn holder(&self, handle: &str, at: Timestamp) -> Option<Id> {
-        self.holders.holder(handle.trim().trim_start_matches('@'), at)
+        self.holders.named(handle.trim().trim_start_matches('@'), at)
     }
 
     /// Everything it tells apart, in a stable order (what the published copies are made from: see `mirror`).
@@ -429,29 +430,50 @@ mod tests {
 
     #[test]
     fn each_workspace_s_agent_keeps_its_commits_though_another_s_shares_its_handle() {
-        // This workspace's agent Aria (1) was made @aria at 0; another workspace's (9) at 1000 s, under the same handle
-        // (each workspace's first agent is made under one).
-        let agent = |user: Id, workspace: Id, since: Timestamp| Held {
+        // This workspace's agent Aria (1) was made @aria at 1000 s, and is @ari since 3000 s; another workspace's (9)
+        // was made @aria at 500 s, under the same handle (each workspace's first agent is made under one), and holds it
+        // still.
+        let agent = |user: Id, workspace: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
             user,
-            handle: "aria".into(),
+            handle: handle.into(),
             since,
-            until: None,
-            at_creation: true,
+            until,
+            at_creation: handle == "aria",
             workspace: Some(workspace),
         };
-        let history = [agent(1, 1, 0), agent(9, 2, 1_000_000)];
-        let aria = User { id: 1, ..someone("aria", "Aria", true, None) };
+        let history = vec![
+            agent(1, 1, "aria", 1_000_000, Some(3_000_000)),
+            agent(1, 1, "ari", 3_000_000, None),
+            agent(9, 2, "aria", 500_000, None),
+        ];
+        let aria = User { id: 1, ..someone("ari", "Aria", true, None) };
         let other = User { id: 9, ..someone("aria", "Aria", true, None) };
         let here = Authors::of(std::slice::from_ref(&aria), &history, "https://host.example");
         let there = Authors::of(std::slice::from_ref(&other), &history, "https://host.example");
-        // Each workspace's commits under @aria its own agent's, from before the other was made and since.
-        assert_eq!(here.party("aria@host.example", 500_000), Some(1));
-        assert_eq!(
-            (here.party("aria@host.example", 1_500_000), there.party("aria@host.example", 1_500_000)),
-            (Some(1), Some(9))
+        let party = |authors: &Authors, at: Timestamp| authors.party("aria@host.example", at);
+        // Before Aria was made, though the other workspace's agent held @aria then: Aria's, as the handle its account
+        // was made with (the other's row could be held at once).
+        assert_eq!((party(&here, 700_000), party(&there, 700_000)), (Some(1), Some(9)));
+        // While both held it, each workspace's its own agent's.
+        assert_eq!((party(&here, 2_000_000), party(&there, 2_000_000)), (Some(1), Some(9)));
+        // Once Aria gave it up, what a session begun before still makes under it is Aria's, in an address as in an
+        // `Asked-by:` line: the other workspace's agent holding it takes nothing from it.
+        assert_eq!((party(&here, 4_000_000), party(&there, 4_000_000)), (Some(1), Some(9)));
+        assert_eq!(here.holder("@aria", 4_000_000), Some(1));
+        let (made_before, given_up) = (
+            commit_at(700_000, "aria@host.example", "aria@host.example", &[]),
+            commit_at(4_000_000, "aria@host.example", "aria@host.example", &[]),
         );
-        let commit = commit_at(1_500_000, "aria@host.example", "aria@host.example", &[]);
-        assert!(Whom::of(&aria, here).counts(&commit) && Whom::of(&other, there).counts(&commit));
+        let whom = |authors: &Authors| Whom::of(&aria, authors.clone());
+        assert!(whom(&here).counts(&made_before) && whom(&here).counts(&given_up));
+        assert!(Whom::of(&other, there.clone()).counts(&given_up));
+        // But once a person (5) takes @aria, at 5000 s, it is no longer Aria's after it gave it up (whose it was would
+        // change with someone taking it), nor, in this workspace, anyone's from then.
+        let mut retaken = history.clone();
+        retaken.push(Held { workspace: None, at_creation: false, ..agent(5, 0, "aria", 5_000_000, None) });
+        let here = Authors::of(std::slice::from_ref(&aria), &retaken, "https://host.example");
+        assert_eq!((party(&here, 4_000_000), party(&here, 6_000_000), here.holder("aria", 4_000_000)), (None, None, None));
+        assert!(whom(&here).counts(&made_before) && !whom(&here).counts(&given_up));
     }
 
     /// Git in a repository of a test's own, as a person or the agent.

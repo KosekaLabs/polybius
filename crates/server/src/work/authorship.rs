@@ -128,7 +128,7 @@ impl Person {
         let at_host = self.hosted.as_ref().and_then(|hosted| {
             let (handle, host) = address.rsplit_once('@')?;
             let holders = &hosted.holders;
-            let theirs = || holders.holder(handle, at).or_else(|| holders.gave_up(handle, at)) == Some(hosted.user);
+            let theirs = || holders.named(handle, at) == Some(hosted.user);
             host.eq_ignore_ascii_case(&hosted.host).then(theirs)
         });
         self.names.iter().any(|n| n == bare(name))
@@ -196,7 +196,8 @@ pub(crate) fn asked_by(message: &str) -> Vec<String> {
 }
 
 /// The party `Asked-by:` lines name (`written`, as `asked_by` reads them), in a commit written at `at`: each by the
-/// handle they held then (with or without its `@`, see `Named::holder`) or their name, in any case. An error, as
+/// handle they held then, or gave up last if no one took it since (with or without its `@`, see `Named::holder`), or
+/// their name, in any case. An error, as
 /// written, when they name no party, or several.
 pub(crate) fn party_asking<'a>(written: &[String], named: &'a Named, at: Timestamp) -> Result<&'a User, String> {
     let mut found: Vec<&User> = Vec::new();
@@ -251,9 +252,11 @@ impl Named {
         Self { holders, origin: public_origin.to_owned(), host, parties }
     }
 
-    /// The party who held `handle` (in any case) at `at`, unless they were removed since.
+    /// The party `handle` (in any case) names in what was written at `at`, unless they were removed since: who held
+    /// it then, or who gave it up last if no one took it since (a session begun before they were renamed still writes
+    /// it), as `Holders::named` tells it.
     pub(crate) fn holder(&self, handle: &str, at: Timestamp) -> Option<&User> {
-        let id = self.holders.holder(handle, at)?;
+        let id = self.holders.named(handle, at)?;
         self.parties.iter().find(|p| p.id == id && !p.removed)
     }
 
@@ -1412,7 +1415,10 @@ mod tests {
         assert_eq!(asking("@bo", 1500), Err("@bo".to_owned()));
         assert_eq!(asking("bo", 1500), Err("bo".to_owned()));
         assert_eq!(named.holder("cy", 1000).map(|u| u.id), Some(3));
-        assert!(named.holder("cy", 1600).is_none());
+        // (Given up, and no one took it since: still Cy's, in an `Author:` or `Asked-by:` line as in an address, as a
+        // session begun before its rename writes it.)
+        assert_eq!(named.holder("cy", 1600).map(|u| u.id), Some(3));
+        assert_eq!(asking("@cy", 1600), Ok(3));
         // The agent's commits by the handles it held too (a session begun before its rename commits as it was then),
         // and an address at the host as it was when a commit was written.
         let agent = named.person(&cy);

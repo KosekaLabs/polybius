@@ -606,6 +606,13 @@ impl Holders {
                 .all(|other| other == held || other.since >= held.since || may_share(other.workspace, held.workspace))
     }
 
+    /// Whom `handle` names in what was made at `at`, if one of them: its holder then (see `holder`), else who gave it up
+    /// last if no one has taken it since (see `gave_up`: a session begun before they were renamed still writes it).
+    /// What every commit's handle is read by, in an address at the server's host or an `Author:`/`Asked-by:` line.
+    pub fn named(&self, handle: &str, at: Timestamp) -> Option<Id> {
+        self.holder(handle, at).or_else(|| self.gave_up(handle, at))
+    }
+
     /// Who of them gave up `handle` last, at or before `at`, if no one has held it after them, nor holds it now
     /// (another workspace's agent aside, see `may_share`): what they still make under it (in a session begun before)
     /// is theirs. Once anyone takes it, never: whose a commit dated in between was would change when someone did.
@@ -784,6 +791,30 @@ mod tests {
         let before = spans.clone();
         untangle(&mut spans);
         assert_eq!(spans, before);
+    }
+
+    #[test]
+    fn a_handle_given_up_names_its_last_holder_until_someone_takes_it() {
+        // Ada (1), made @ada at 100, is @adele since 1000. Bo (2) takes @ada at 2000.
+        let given_up = [held(1, "ada", 100, Some(1000), true), held(1, "adele", 1000, None, false)];
+        let holders = Holders::of(&given_up, &[(1, "adele"), (2, "bo")]);
+        // Until anyone takes it, what is made under it is hers (a session begun before her rename still writes it).
+        assert_eq!(
+            (holders.holder("ada", 1500), holders.gave_up("ada", 1500), holders.named("ada", 1500)),
+            (None, Some(1), Some(1))
+        );
+        assert_eq!((holders.gave_up("ada", 999), holders.named("ada", 999)), (None, Some(1)));
+        let mut retaken = given_up.to_vec();
+        retaken.push(held(2, "ada", 2000, None, false));
+        let holders = Holders::of(&retaken, &[(1, "adele"), (2, "bo")]);
+        // Once Bo took it, never hers after she gave it up, before he took it or since: Bo's from then.
+        assert_eq!((holders.gave_up("ada", 1500), holders.named("ada", 1500)), (None, None));
+        assert_eq!((holders.gave_up("ada", 2500), holders.named("ada", 2500)), (None, Some(2)));
+        assert_eq!(holders.named("ada", 500), Some(1));
+        // Bo giving it up in turn: his, while no one takes it.
+        retaken[2].until = Some(3000);
+        let holders = Holders::of(&retaken, &[(1, "adele"), (2, "bo")]);
+        assert_eq!((holders.named("ada", 1500), holders.named("ada", 3500)), (None, Some(2)));
     }
 
     fn span(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
