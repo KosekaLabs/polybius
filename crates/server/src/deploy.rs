@@ -2136,21 +2136,28 @@ fn stamped(web: &Path) -> Option<String> {
 /// start putting the version before back, stopped between the program's and the web client's), or where an exchange by
 /// renames set it aside (`.rollback`, `.new.rollback`, on a disk that cannot exchange two folders at once: see
 /// `exchange_by_renames`). Then the one before, built from the commit of the program beside the one in place
-/// (`previous`), goes beside it as `.old`, from wherever such a stop left it. Any other stays where it is (a newer
-/// build staged and left there, say: the next update's staging replaces it). (A program that does not know its commit,
-/// a local build, leaves the web client as it is.)
+/// (`previous`), goes beside it as `.old`, from wherever such a stop left it, what was there set aside
+/// (`.rollback-<moment>`): a start never removes a web client. Any other stays where it is (a newer build staged and
+/// left there, say: the next update's staging replaces it). When no web client is in place and none bears the stamp of
+/// the program in place (one installed by hand, or a program that does not know its commit, a local build), the one
+/// left goes in place, by elimination (see `by_elimination`). A web client in place without a stamp is stamped for the
+/// program in place, if it knows its commit: so the next swap stopped in the middle can tell it.
 fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
-    let Some(commit) = commit else { return };
     let web = web(layout);
     let old = beside(&web, ".old");
     let log = layout.update_log();
     let found = |stamp: &str, but: &Path| {
         beside_web(&web).into_iter().find(|place| place != but && stamped(place).as_deref() == Some(stamp))
     };
-    if stamped(&web).as_deref() != Some(commit)
-        && let Some(from) = found(commit, &web)
-    {
-        let put = if std::fs::symlink_metadata(&web).is_ok() { exchange_paths(&from, &web) } else { renamed(&from, &web) };
+    let missing = std::fs::symlink_metadata(&web).is_err();
+    let from = match commit {
+        Some(commit) if stamped(&web).as_deref() != Some(commit) => found(commit, &web),
+        _ => None,
+    };
+    // (None stamped for the program in place, and none in place: the one no update set beside it, by elimination.)
+    let from = from.or_else(|| missing.then(|| by_elimination(&web, commit, previous)).flatten());
+    if let Some(from) = from {
+        let put = if missing { renamed(&from, &web) } else { exchange_paths(&from, &web) };
         match put {
             Ok(()) => {
                 sync_folder(&web);
@@ -2160,17 +2167,101 @@ fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
             Err(e) => tracing::error!("The web client that goes with the version in place could not be put in place: {e}"),
         }
     }
-    let Some(previous) = previous.filter(|previous| *previous != commit) else { return };
-    if stamped(&old).as_deref() == Some(previous) {
+    // (Never the web client of a development checkout, served from its sources' build when no other is there.)
+    let given = std::env::var("POLYBIUS_WEB").is_ok_and(|given| !given.trim().is_empty());
+    if let Some(commit) = commit
+        && (given || layout.home().join("web").is_dir())
+        && web.is_dir()
+        && stamped(&web).is_none()
+        && let Err(e) = stamp(&web, commit)
+    {
+        tracing::warn!("The web client in place could not be stamped with the version it goes with: {e}");
+    }
+    // Then the one before beside it, never removing anything: what was there is set aside. Not while none is in place
+    // (the one beside may be all there is), nor when the one beside is the one in place's.
+    let Some(previous) = previous.filter(|previous| Some(*previous) != commit) else { return };
+    let beside_it = stamped(&old);
+    if !web.is_dir() || beside_it.as_deref() == Some(previous) || (beside_it.is_some() && beside_it.as_deref() == commit) {
         return;
     }
     let Some(from) = found(previous, &old) else { return };
-    match remove(&old).and_then(|()| renamed(&from, &old)) {
+    let aside = beside(&web, &format!(".rollback-{}", now()));
+    let set_aside = || if std::fs::symlink_metadata(&old).is_ok() { renamed(&old, &aside) } else { Ok(()) };
+    match set_aside().and_then(|()| renamed(&from, &old)) {
         Ok(()) => {
             sync_folder(&web);
             note(&log, "The web client before is kept beside the one in place: a swap stopped before it was.");
         }
         Err(e) => tracing::error!("The web client before could not be kept beside the one in place: {e}"),
+    }
+}
+
+/// Where a swap stopped in the middle left the web client that goes with the program in place, when none bears its
+/// stamp (`commit`: a web client installed by hand, never by an update, or a program that does not know its commit), by
+/// elimination: beside its place `web`, never what an update staged (`.new`), nor the one before (stamped `previous`),
+/// nor, the program knowing its commit, one stamped for another; `.old` first.
+fn by_elimination(web: &Path, commit: Option<&str>, previous: Option<&str>) -> Option<PathBuf> {
+    let staged = format!("{}.new", web.file_name()?.to_string_lossy());
+    beside_web(web).into_iter().find(|place| {
+        let stamp = stamped(place);
+        !place.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&staged))
+            && (stamp.is_none() || (commit.is_none() && stamp.as_deref() != previous))
+    })
+}
+
+/// Stamps the web client in the folder `web` with the commit it was built from, written to the disk.
+fn stamp(web: &Path, commit: &str) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(web.join(STAMP))?;
+    file.write_all(format!("{commit}\n").as_bytes())?;
+    file.sync_all()?;
+    crate::rollback::sync_dir(web)
+}
+
+/// What exchanges by renames and swaps stopped in the middle set aside beside the program (`exe`) and its web client
+/// (`.rollback`, `.rollback-<moment>`, `.new.rollback`…), removed once a start finds no more need of them: the
+/// programs in place and beside it there, nothing left aside by an exchange of programs, the web client in place
+/// stamped for the program in place (`commit`) and the one beside it for the one before (`previous`), and no rollback
+/// stopped in the middle. Anything else stays.
+fn tidy_aside(layout: &Layout, exe: &Path, commit: Option<&str>, previous: Option<&str>) {
+    let Some(commit) = commit else { return };
+    let old = beside(exe, ".old");
+    if crate::rollback::journaled(layout.data())
+        || !exe.is_file()
+        || !old.is_file()
+        || std::fs::symlink_metadata(beside(exe, ".swap")).is_ok()
+    {
+        return;
+    }
+    let web = web(layout);
+    let previous = previous.filter(|previous| *previous != commit);
+    if stamped(&web).as_deref() != Some(commit) || previous.is_some_and(|previous| stamped(&beside(&web, ".old")).as_deref() != Some(previous)) {
+        return;
+    }
+    let aside = |of: &Path| {
+        let Some(name) = of.file_name().map(|name| name.to_string_lossy().into_owned()) else { return Vec::new() };
+        let names = [format!("{name}.rollback"), format!("{name}.new.rollback")];
+        std::fs::read_dir(of.parent().unwrap_or(Path::new(".")))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|place| {
+                let found = place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                names.iter().any(|name| found == *name || found.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('-')))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut gone = 0;
+    for place in aside(exe).into_iter().chain(aside(&web)) {
+        match remove(&place) {
+            Ok(()) => gone += 1,
+            Err(e) => tracing::warn!("{} (set aside by a swap stopped in the middle) could not be removed: {e}", place.display()),
+        }
+    }
+    if gone > 0 {
+        sync_folder(exe);
+        sync_folder(&web);
+        note(&layout.update_log(), "What swaps stopped in the middle set aside beside the program and its web client, needed no more, goes.");
     }
 }
 
@@ -2221,6 +2312,12 @@ fn not_beside_itself(layout: &Layout, exe: &Path) {
     }
     let swap = beside(exe, ".swap");
     if std::fs::symlink_metadata(&swap).is_err() {
+        // (Where a version before this one exchanged the programs by renames: the one that was in place, set aside.)
+        let aside = beside(exe, ".rollback");
+        if std::fs::symlink_metadata(&old).is_err() && aside.is_file() && renamed(&aside, &old).is_ok() {
+            sync_folder(exe);
+            note(&log, "Polybius stopped as it exchanged the program in place with the one beside it: the one that was in place goes beside it.");
+        }
         return;
     }
     if same_program(exe, &swap) {
@@ -2265,7 +2362,13 @@ fn recover_with(
     }
     let data = recover_data_with(layout, exe, crate::rollback::By::Start);
     let in_place = exe.and_then(|exe| record_follows(layout, exe));
-    web_follows(layout, commit, read_record(layout).previous.as_deref());
+    let previous = read_record(layout).previous;
+    web_follows(layout, commit, previous.as_deref());
+    if let Some(exe) = exe
+        && data.is_ok()
+    {
+        tidy_aside(layout, exe, commit, previous.as_deref());
+    }
     let Some(exe) = exe else { return data.map(drop) };
     // (Data that cannot be made whole never keeps a version just installed from its rollback by itself.)
     if let Err(problem) = data {
@@ -3744,6 +3847,122 @@ pub(crate) mod tests {
         moved(&old, &aside);
         web_follows(&layout, Some(two), Some(one));
         assert_eq!(places(), after(two, one));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_start_never_removes_a_web_client_and_tidies_what_swaps_left_aside_once_none_is_needed() {
+        let root = std::env::temp_dir().join(format!("polybius-deploy-tidy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = crate::layout::Layout::within(root.join("data"));
+        let (one, two, three) = (
+            "0123456789abcdef0123456789abcdef01234567",
+            "89abcdef0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210fedcba98",
+        );
+        let site = layout.home().join("web");
+        let (old, aside, new) = (beside(&site, ".old"), beside(&site, ".rollback"), beside(&site, ".new"));
+        let made = |web: &Path, commit: Option<&str>| {
+            let _ = std::fs::remove_dir_all(web);
+            std::fs::create_dir_all(web).unwrap();
+            std::fs::write(web.join("index.html"), "a page").unwrap();
+            if let Some(commit) = commit {
+                std::fs::write(web.join(STAMP), format!("{commit}\n")).unwrap();
+            }
+        };
+        let names = || {
+            let mut left: Vec<String> = beside_web(&site)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .map(|name| if name.starts_with("web.rollback-") { "web.rollback-".to_owned() } else { name })
+                .collect();
+            left.sort();
+            left
+        };
+        // The one before set beside the one in place where a third was (installed by hand, unstamped): that one is set
+        // aside, never removed.
+        made(&site, Some(two));
+        made(&old, None);
+        made(&aside, Some(one));
+        web_follows(&layout, Some(two), Some(one));
+        assert_eq!((stamped(&site), stamped(&old)), (Some(two.to_owned()), Some(one.to_owned())));
+        assert_eq!(names(), ["web.old", "web.rollback-"]);
+        for place in beside_web(&site).into_iter().filter(|place| place.to_string_lossy().contains("web.rollback-")) {
+            assert!(stamped(&place).is_none() && reads(&place.join("index.html")).is_some());
+            remove(&place).unwrap();
+        }
+        // The one beside is the one in place's (a copy): nothing moves.
+        made(&old, Some(two));
+        made(&aside, Some(one));
+        web_follows(&layout, Some(two), Some(one));
+        assert_eq!((stamped(&old), stamped(&aside)), (Some(two.to_owned()), Some(one.to_owned())));
+        // None in place, none stamped for the program in place (installed by hand), the one before aside: the one left
+        // goes in place, by elimination (never the one staged), and is stamped; the one before goes beside it.
+        remove(&site).unwrap();
+        made(&old, None);
+        made(&new, None);
+        web_follows(&layout, Some(two), Some(one));
+        assert_eq!((stamped(&site), stamped(&old)), (Some(two.to_owned()), Some(one.to_owned())));
+        assert!(stamped(&new).is_none() && reads(&site.join("index.html")).is_some());
+        // The same for a program that does not know its commit: the one not stamped for the program before.
+        remove(&site).unwrap();
+        remove(&new).unwrap();
+        std::fs::rename(&old, &aside).unwrap();
+        made(&old, Some(three));
+        web_follows(&layout, None, Some(one));
+        assert_eq!((stamped(&site), stamped(&old)), (Some(three.to_owned()), Some(one.to_owned())));
+        assert!(!aside.exists());
+        // Nothing for it, the one before beside it all there is: it stays there.
+        remove(&site).unwrap();
+        web_follows(&layout, Some(two), Some(one));
+        assert!(!site.exists() && stamped(&old).as_deref() == Some(one));
+
+        // Once all is where it belongs, what swaps left aside goes; what a staging left stays (the next one replaces it).
+        made(&site, Some(two));
+        let exe = root.join("bin/polybius");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "new binary").unwrap();
+        std::fs::write(beside(&exe, ".old"), "old binary").unwrap();
+        let left = [
+            beside(&exe, ".rollback"),
+            beside(&exe, ".rollback-17"),
+            aside.clone(),
+            beside(&site, ".rollback-17"),
+            beside(&site, ".new.rollback"),
+        ];
+        let leave = || {
+            for place in &left {
+                if place.starts_with(exe.parent().unwrap()) {
+                    std::fs::write(place, "a program").unwrap();
+                } else {
+                    made(place, Some(three));
+                }
+            }
+            made(&new, Some(three));
+        };
+        let there = || left.iter().filter(|place| place.exists()).count();
+        leave();
+        // Not while something may still need them: a program left aside by an exchange, a web client out of place, a
+        // program that does not know its commit, a rollback stopped in the middle.
+        std::fs::write(beside(&exe, ".swap"), "a program").unwrap();
+        tidy_aside(&layout, &exe, Some(two), Some(one));
+        std::fs::remove_file(beside(&exe, ".swap")).unwrap();
+        tidy_aside(&layout, &exe, Some(two), Some(three));
+        tidy_aside(&layout, &exe, Some(one), Some(two));
+        tidy_aside(&layout, &exe, None, Some(one));
+        std::fs::create_dir_all(layout.data()).unwrap();
+        std::fs::write(layout.data().join(".rollback-journal.json"), "{}").unwrap();
+        tidy_aside(&layout, &exe, Some(two), Some(one));
+        std::fs::remove_file(layout.data().join(".rollback-journal.json")).unwrap();
+        assert_eq!(there(), left.len());
+        tidy_aside(&layout, &exe, Some(two), Some(one));
+        assert_eq!(there(), 0);
+        assert!(new.exists() && exe.exists() && beside(&exe, ".old").exists() && old.exists() && site.exists());
+        // A start does it once the data is whole.
+        leave();
+        write_record(&layout, &Record { previous: Some(one.to_owned()), ..Record::default() }).unwrap();
+        assert_eq!(recover_with(&layout, Some(&exe), Some(two), || std::io::Error::other("no restart in a test")), Ok(()));
+        assert_eq!(there(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
