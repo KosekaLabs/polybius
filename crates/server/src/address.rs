@@ -63,6 +63,18 @@ fn port_of_url(url: &str) -> Option<u16> {
     }
 }
 
+/// The port Polybius listens on by default (`DEFAULT_ADDR`'s).
+pub fn own_default_port() -> u16 {
+    crate::DEFAULT_ADDR.parse::<SocketAddr>().map_or(3500, |addr| addr.port())
+}
+
+/// The port an address shows (`https://host:8443/` → 8443), if any: none when it shows the scheme's own (443 for HTTPS,
+/// 80 for HTTP), written or not.
+pub fn shown_port(url: &str) -> Option<u16> {
+    let scheme = url.split_once("://")?.0.to_ascii_lowercase();
+    port_of_url(url).filter(|port| !matches!((scheme.as_str(), port), ("https", 443) | ("http", 80)))
+}
+
 /// An address with another port (left out when it is the scheme's own).
 fn with_port(url: &str, port: u16) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
@@ -234,7 +246,9 @@ pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
     if port != old {
         tracing::info!("Polybius moved from port {old} to port {port}.");
     }
-    url_in(&state.accounts).await
+    let url = url_in(&state.accounts).await?;
+    crate::auth::name_session_cookie(&url);
+    Ok(url)
 }
 
 /// What an admin sees of the address.
@@ -277,5 +291,10 @@ mod tests {
         assert_eq!(with_port("https://host.example.net:4443", 443), "https://host.example.net");
         assert_eq!(with_port("http://[::1]:8080/x", 9000), "http://[::1]:9000/x");
         assert_eq!(with_port("http://polybius.test", 3500), "http://polybius.test:3500");
+        assert_eq!(shown_port("https://host.example.net:8443/"), Some(8443));
+        assert_eq!(shown_port("https://host.example.net:443"), None);
+        assert_eq!(shown_port("HTTPS://host.example.net"), None);
+        assert_eq!(shown_port("http://127.0.0.1:3500"), Some(3500));
+        assert_eq!(shown_port("http://[::1]:80/"), None);
     }
 }

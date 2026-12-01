@@ -652,6 +652,11 @@ pub async fn serve(layout: Layout) -> Result<()> {
     call_relay::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;
+    // (Before the first request: the session cookie's name follows the address people open, see `auth`.)
+    match address::url_in(&state.accounts).await {
+        Ok(url) => auth::name_session_cookie(&url),
+        Err(e) => tracing::error!("The session cookie keeps its plain name: the address could not be read ({e:?})."),
+    }
 
     let app = workspaces::app(install.clone())
         .fallback_service(static_files::site(web.clone()))
