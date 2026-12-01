@@ -368,6 +368,7 @@ fn api() -> Router<AppState> {
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
         .route("/archive-folder", get(archiving::view).put(archiving::edit))
         .route("/transcription", get(transcribe::view).put(transcribe::edit))
+        .route("/transcription/corrections", put(transcribe::edit_corrections))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit))

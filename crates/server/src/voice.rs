@@ -21,6 +21,7 @@ use crate::{
     db::{Db, now},
     error::{ApiError, ApiResult},
     files::file_path,
+    transcribe::Heard,
 };
 
 /// The farthest a position goes (a day): a voice message is never longer.
@@ -28,9 +29,9 @@ const LONGEST_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What was heard of the voice message `id` while it was recorded live, unless that went amiss (or there was none): it
 /// is transcribed whole then, never left with no transcript.
-fn kept_live(id: Id, heard_live: Option<Result<String, String>>) -> Option<String> {
+fn kept_live(id: Id, heard_live: Option<Result<Heard, String>>) -> Option<Heard> {
     match heard_live? {
-        Ok(text) => Some(text),
+        Ok(heard) => Some(heard),
         Err(problem) => {
             tracing::warn!("The live transcription of {id} failed ({problem}): it is transcribed whole");
             None
@@ -51,13 +52,15 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
             }
             _ => None,
         };
-        let transcript = if let Some(text) = kept_live(id, heard_live) {
-            text
+        // (What the model heard, if it did: for the warning of a text far too short.)
+        let mut heard = None;
+        let transcript = if let Some(live) = kept_live(id, heard_live) {
+            crate::transcribe::written(heard.insert(live))
         } else if crate::transcribe::by_command() {
             by_command(id, &path).await
         } else if crate::transcribe::on(&state).await {
             match crate::transcribe::transcript(&state, &path).await {
-                Ok(text) => text,
+                Ok(whole) => crate::transcribe::written(heard.insert(whole)),
                 Err(problem) => {
                     tracing::warn!("The transcription of {id} failed: {problem}");
                     String::new()
@@ -71,7 +74,11 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
         let text = if transcript.trim().is_empty() {
             format!("File {id}: no transcript (the transcription failed, or heard nothing).")
         } else {
-            format!("File {id} transcribed ({} characters).", transcript.chars().count())
+            let said = format!("File {id} transcribed ({} characters).", transcript.chars().count());
+            match heard.as_ref().and_then(crate::transcribe::too_short) {
+                Some(warning) => format!("{said} {warning}"),
+                None => said,
+            }
         };
         crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::VOICE, "Polybius", text)).await;
         if let Err(e) = crate::files::set_transcript(&state, id, &transcript).await {
@@ -281,7 +288,8 @@ mod tests {
     // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
     #[test]
     fn a_live_transcription_amiss_is_transcribed_whole() {
-        assert_eq!(kept_live(1, Some(Ok("Heard live.".into()))).as_deref(), Some("Heard live."));
+        let heard = Heard { words: vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }], speech: 1.0 };
+        assert_eq!(kept_live(1, Some(Ok(heard.clone()))), Some(heard));
         assert_eq!(kept_live(1, Some(Err("nothing heard".into()))), None);
         assert_eq!(kept_live(1, None), None);
     }

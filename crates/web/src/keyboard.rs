@@ -91,9 +91,18 @@ fn keep(prefs: Prefs) {
     }
 }
 
-/// The keyboard's card in the settings, for this device.
+/// The keyboard's card in the settings, for this device: on a computer, the key that records a voice message first
+/// (`record_key::record_key_controls`).
 pub fn keyboard_card() -> View {
-    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, for every field on a phone or a tablet, unless a keyboard is connected. On this device."), keyboard_controls())
+    if crate::record_key::System::here() == crate::record_key::System::Touch {
+        return crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, for every field on a phone or a tablet, unless a keyboard is connected. On this device."), keyboard_controls());
+    }
+    let content = view! { (crate::record_key::record_key_controls()) (keyboard_controls()) };
+    crate::settings::card(
+        tr("Keyboard"),
+        tr("The key that records a voice message, and Polybius's keyboard for a phone or a tablet. On this device."),
+        content,
+    )
 }
 
 /// The keyboard's choices for this device (its layout and its haptics), each applied at once: in its card in the

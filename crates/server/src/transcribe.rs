@@ -10,7 +10,10 @@
 //!   their senders can write one.
 //! - **A recording** is decoded (WebM or Ogg with Opus: a computer's or an Android phone's; MP4 with AAC: an iPhone's;
 //!   WAV), made mono at 16 kHz, its loudness levelled (`level`), cut where the model hears no speech into pieces of
-//!   25 seconds at most, and each piece transcribed.
+//!   25 seconds at most, and each piece transcribed, word by word with their times.
+//! - **Timed blocks** (`blocks`): a transcript is written as its speech and its pauses with their times, a line each,
+//!   for voice messages, files and the agents' `transcribe` alike; a recording heard as one block, with no pause, is
+//!   written as its text alone.
 //! - **Agents' files:** an agent transcribes any audio or video file it is given or keeps (`agent_tools::voice`), a part
 //!   of a few minutes at a time (`transcript_of_part`: only that part decoded into memory), and Polybius keeps nothing
 //!   of it.
@@ -22,20 +25,24 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use polybius_protocol::{Standing, Transcription, access::Act};
+use polybius_protocol::{Correction, Standing, Transcription, access::Act};
 
+mod blocks;
+mod corrections;
 mod kernel;
 mod level;
 pub mod live;
 mod redux;
 mod worker;
+pub use blocks::{clock, plain};
+pub use redux::{Said as Heard, Word};
 pub use worker::worker;
 
 use crate::{
     AppState,
     auth::CurrentUser,
     db::{set_setting, setting},
-    error::ApiResult,
+    error::{ApiError, ApiResult},
 };
 
 /// The model, as its folder is named.
@@ -177,17 +184,52 @@ fn download_soon(models: PathBuf) {
     });
 }
 
-/// The transcript of the recording at `path`, by the model (waiting for it, if it is loading or the busy file keeps it
-/// off). Empty when it hears no speech.
-pub async fn transcript(state: &AppState, path: &Path) -> Result<String, String> {
+/// What the recording at `path` says, by the model (waiting for it, if it is loading or the busy file keeps it off):
+/// no word when it hears no speech.
+pub async fn transcript(state: &AppState, path: &Path) -> Result<Heard, String> {
     let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), ..worker::Ask::default() };
-    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into())).map(|h| h.text)
+    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
 }
 
-/// A recording's transcript.
-#[derive(Debug)]
-pub struct Heard {
-    pub text: String,
+/// What a recording says, as a voice message keeps it: its blocks of speech and pauses with their times, a line each,
+/// or its text alone when it is one block (see `blocks`).
+pub fn written(heard: &Heard) -> String {
+    blocks::written(&blocks::blocks(&heard.words), 0.0)
+}
+
+/// Fewer words than this a minute of speech is far too few: people say well over a hundred.
+const FEWEST_A_MINUTE: f64 = 40.0;
+/// Less speech than this, in seconds, is too little to tell.
+const ENOUGH_SPEECH: f64 = 20.0;
+
+/// A warning, when what was heard is far too short for how long the model's voice detector heard speech in it (fewer
+/// than `FEWEST_A_MINUTE` words a minute of it, over `ENOUGH_SPEECH` seconds at least): much of what was said was
+/// likely missed.
+#[allow(clippy::cast_precision_loss)]
+pub fn too_short(heard: &Heard) -> Option<String> {
+    if heard.speech < ENOUGH_SPEECH {
+        return None;
+    }
+    let words = heard.words.len();
+    let a_minute = words as f64 / (heard.speech / 60.0);
+    (a_minute < FEWEST_A_MINUTE).then(|| {
+        format!(
+            "Far too short for its length: {words} words for {} of speech ({a_minute:.0} a minute, where people say over \
+             a hundred). Much of what was said may be missing.",
+            clock(heard.speech)
+        )
+    })
+}
+
+/// Words heard, as blocks with their times, a line each, even one alone (an agent's `transcribe` of a file).
+pub fn lines(words: &[Word]) -> String {
+    blocks::lines(&blocks::blocks(words), 0.0)
+}
+
+/// Where to cut what was heard of a part of a file ending at `until` seconds, so the next part starts at a whole
+/// sentence (see `blocks::cut`): how many words to keep, and where the next part starts.
+pub fn cut_at_sentence(words: &[Word], until: f64) -> (usize, f64) {
+    blocks::cut(words, until, 60.0)
 }
 
 /// The transcript of the part of the recording (or video) at `path` from `from` seconds to `to` (its end if none), by
@@ -204,7 +246,12 @@ async fn part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<H
     if !on(state).await {
         return Err("transcription is off".into());
     }
-    worker::transcribe(state, &ask, wait).await
+    let mut heard = worker::transcribe(state, &ask, wait).await?;
+    // (The admins' corrections, on every transcript as it is heard.)
+    if let Some(heard) = heard.as_mut() {
+        corrections::apply(&corrections::kept(state).await, &mut heard.words);
+    }
+    Ok(heard)
 }
 
 /// Where transcription stands now.
@@ -228,7 +275,12 @@ async fn standing(state: &AppState) -> Standing {
 
 /// What the admins see.
 async fn overview(state: &AppState) -> Transcription {
-    Transcription { on: switched_on(state).await, stands: standing(state).await, busy_file: worker::busy_file(state).await }
+    Transcription {
+        on: switched_on(state).await,
+        stands: standing(state).await,
+        busy_file: worker::busy_file(state).await,
+        corrections: corrections::kept(state).await,
+    }
 }
 
 /// `GET /api/transcription`: how voice messages are transcribed (the admins).
@@ -248,6 +300,25 @@ pub async fn edit(
     switch(&state, form.on).await?;
     tracing::info!("{} turned transcription {}", me.username, if form.on { "on" } else { "off" });
     let text = format!("Turned transcription {}.", if form.on { "on" } else { "off" });
+    crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text))
+        .await;
+    Ok(Json(overview(&state).await))
+}
+
+/// `PUT /api/transcription/corrections`: an admin sets the corrections applied to every transcript (all of them: those
+/// left out go).
+pub async fn edit_corrections(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(given): Json<Vec<Correction>>,
+) -> ApiResult<Json<Transcription>> {
+    crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
+    let given: Vec<Correction> =
+        given.into_iter().map(|c| Correction { wrong: c.wrong.trim().to_owned(), right: c.right.trim().to_owned() }).collect();
+    polybius_protocol::check_corrections(&given).map_err(|problem| ApiError::BadRequest(problem.into()))?;
+    corrections::keep(&state, &given).await?;
+    tracing::info!("{} set {} transcription corrections", me.username, given.len());
+    let text = format!("Set the transcription's corrections ({}).", given.len());
     crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text))
         .await;
     Ok(Json(overview(&state).await))
@@ -506,6 +577,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_text_far_too_short_for_its_speech_is_told() {
+        let heard = |words: usize, speech: f64| Heard {
+            words: (0..words).map(|i| Word { from: i as f64, to: i as f64 + 0.5, text: "word".into() }).collect(),
+            speech,
+        };
+        // 10 words for a minute of speech: far too few.
+        let warning = too_short(&heard(10, 60.0)).unwrap();
+        assert!(warning.contains("10 words for 1:00 of speech (10 a minute"), "{warning}");
+        // As many as people say, or too little speech to tell: nothing.
+        assert_eq!(too_short(&heard(120, 60.0)), None);
+        assert_eq!(too_short(&heard(2, 15.0)), None);
+    }
+
+    #[tokio::test]
+    async fn only_the_admins_keep_the_corrections() {
+        let (state, data, users) = crate::deploy::tests::people("transcription-corrections").await;
+        let (admin, member, agent) = (&users[0], &users[1], &users[3]);
+        let correction = |wrong: &str, right: &str| Correction { wrong: wrong.into(), right: right.into() };
+        let wanted = vec![correction(" Polybus ", "Polybius"), correction("bo cy", "Bocy")];
+        for who in [member, agent] {
+            let set = edit_corrections(State(state.clone()), CurrentUser(who.clone()), Json(wanted.clone())).await;
+            assert!(matches!(set, Err(ApiError::Forbidden(_))));
+        }
+        assert!(corrections::kept(&state).await.is_empty());
+        // Checked: a wrong spelling twice (whatever its case and spaces), a side with no word.
+        for bad in [vec![correction("Bo  Cy", "x"), correction("bo cy", "y")], vec![correction("Bo", "...")]] {
+            let set = edit_corrections(State(state.clone()), CurrentUser(admin.clone()), Json(bad)).await;
+            assert!(matches!(set, Err(ApiError::BadRequest(_))));
+        }
+        // Kept trimmed, and shown to the admins; all of them replaced at each change, none taking the setting away.
+        let set = edit_corrections(State(state.clone()), CurrentUser(admin.clone()), Json(wanted)).await.unwrap().0;
+        let kept = vec![correction("Polybus", "Polybius"), correction("bo cy", "Bocy")];
+        assert_eq!(set.corrections, kept);
+        assert_eq!(view(State(state.clone()), CurrentUser(admin.clone())).await.unwrap().0.corrections, kept);
+        let mut heard = vec![Word { from: 0.0, to: 0.4, text: "polybus!".into() }];
+        corrections::apply(&corrections::kept(&state).await, &mut heard);
+        assert_eq!(heard[0].text, "Polybius!");
+        let cleared = edit_corrections(State(state.clone()), CurrentUser(admin.clone()), Json(vec![])).await.unwrap().0;
+        assert!(cleared.corrections.is_empty());
+        assert!(corrections::kept(&state).await.is_empty());
+        assert_eq!(setting(&state.accounts, corrections::SETTING).await.unwrap(), None);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
     fn resampling_by_tables_weighs_each_sample_as_one_by_one() {
         // (Noise, at the rates recordings come in: each output sample as the sinc worked out for it alone gives it.)
         let mut seed = 7_u64;
@@ -658,7 +774,12 @@ mod tests {
         let engine = Engine::load(&dir).unwrap();
         let mut audio = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
         level::level(&mut audio);
-        let text = engine.transcribe(&audio).unwrap();
+        let heard = engine.transcribe(&audio).unwrap();
+        let text = heard.text();
+        // Each word in its place: in order, within the recording, none longer than a few seconds.
+        let length = audio.len() as f64 / 16_000.0;
+        assert!(heard.words.windows(2).all(|w| w[0].from <= w[1].from), "{:?}", heard.words);
+        assert!(heard.words.iter().all(|w| w.from >= 0.0 && w.to <= length + 0.2 && w.to - w.from < 5.0), "{:?}", heard.words);
         let expected = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
         // (Word for word; models differ in their commas.)
         let words = |text: &str| -> Vec<String> {
@@ -668,5 +789,64 @@ mod tests {
                 .collect()
         };
         assert_eq!(words(&text), words(&expected), "{text}");
+    }
+
+    /// A long recording transcribed for real as the agents' `transcribe` hears a file, in parts of five minutes each
+    /// ending at a whole sentence, when one is at hand (`POLYBIUS_REDUX_LONG`: a folder with the recording, `long.*`,
+    /// and `expected.txt`: a stretch, `FROM TO` in seconds, on its first line, then what its blocks must hold, a line
+    /// each), with the model's files (`POLYBIUS_REDUX_TEST`).
+    #[test]
+    #[ignore = "needs the model's files and a long recording"]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_long_recording_holds_what_was_said() {
+        let model = PathBuf::from(std::env::var("POLYBIUS_REDUX_TEST").expect("POLYBIUS_REDUX_TEST"));
+        let dir = PathBuf::from(std::env::var("POLYBIUS_REDUX_LONG").expect("POLYBIUS_REDUX_LONG"));
+        let recording = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_stem().is_some_and(|s| s == "long"))
+            .expect("long.*");
+        let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
+        let mut lines = expected.lines();
+        let stretch: Vec<f64> = lines.next().unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
+        let engine = Engine::load(&model).unwrap();
+        let total = measure(&recording).unwrap() as f64 / 1000.0;
+        let (part, started) = (5.0 * 60.0, std::time::Instant::now());
+        let (mut at, mut words) = (0.0, Vec::new());
+        // (Up to the part that holds the stretch's end: those after it change nothing in it.)
+        while at < total && at < stretch[1] {
+            let until = (at + part).min(total);
+            let mut audio = decode(&recording, at, Some(until)).unwrap();
+            level::level(&mut audio);
+            let mut heard = engine.transcribe(&audio).unwrap();
+            for word in &mut heard.words {
+                word.from += at;
+                word.to += at;
+            }
+            let (kept, next) = if until < total { cut_at_sentence(&heard.words, until) } else { (heard.words.len(), until) };
+            heard.words.truncate(kept);
+            words.append(&mut heard.words);
+            at = if next > at { next } else { until };
+        }
+        eprintln!("{at:.0} s heard in {:.0} s", started.elapsed().as_secs_f64());
+        // The blocks that overlap the stretch, as the transcript writes them.
+        let said = lines_of(&words, stretch[0], stretch[1]);
+        eprintln!("{said}");
+        for wanted in lines.map(str::trim).filter(|l| !l.is_empty()) {
+            assert!(said.contains(wanted), "{wanted:?} is not in {said:?}");
+        }
+    }
+
+    /// The transcript's lines (`lines`) whose blocks overlap `from` to `to`, for a person to read.
+    fn lines_of(words: &[Word], from: f64, to: f64) -> String {
+        lines(words)
+            .lines()
+            .filter(|line| {
+                let times = line.trim_start_matches('[').split(']').next().unwrap_or_default();
+                let seconds = |t: &str| t.split(':').fold(0.0, |all, n| all * 60.0 + n.parse::<f64>().unwrap_or(0.0));
+                times.split_once('–').is_some_and(|(a, b)| seconds(b) > from && seconds(a) < to)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }

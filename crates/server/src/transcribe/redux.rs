@@ -299,8 +299,9 @@ impl Redux {
         Ok((x, sub))
     }
 
-    /// Greedy TDT decoding of the encoder's output: the tokens.
-    pub fn decode(&self, encoded: &Tensor) -> Result<Vec<usize>> {
+    /// Greedy TDT decoding of the encoder's output: the tokens, each with the frame it was heard at and the frames it
+    /// lasts (its duration, a frame at least).
+    pub fn decode(&self, encoded: &Tensor) -> Result<Vec<(usize, usize, usize)>> {
         let projected = self.linear(encoded, "encoder_projector")?; // [T, 640]
         let (t_len, width) = projected.dims2()?;
         let projected = projected.flatten_all()?.to_vec1::<f32>()?;
@@ -322,7 +323,7 @@ impl Redux {
             if k == self.blank {
                 d = d.max(1);
             } else {
-                tokens.push(k);
+                tokens.push((k, t, d.max(1)));
                 g = predictor.step(k, &mut state);
                 on_frame += 1;
             }
@@ -337,51 +338,63 @@ impl Redux {
         Ok(tokens)
     }
 
-    /// The text the tokens say.
-    pub fn text(&self, tokens: &[usize]) -> String {
-        let mut out = String::new();
-        for &id in tokens {
+    /// The words the tokens say, each with when it was said: a token whose piece starts with the word mark (`▁`)
+    /// starts a word, the others go on the one before. `offset`: where the tokens' first frame is, in seconds.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn words(&self, tokens: &[(usize, usize, usize)], offset: f64) -> Vec<Word> {
+        let mut words: Vec<Word> = Vec::new();
+        for &(id, frame, frames) in tokens {
             // (The control tokens and language tags come first in the vocabulary; never text.)
-            if let Some(piece) = self.vocabulary.get(id).filter(|p| !(p.starts_with('<') && p.ends_with('>'))) {
-                out.push_str(&piece.replace('\u{2581}', " "));
+            let Some(piece) = self.vocabulary.get(id).filter(|p| !(p.starts_with('<') && p.ends_with('>'))) else {
+                continue;
+            };
+            let to = offset + (frame + frames) as f64 * FRAME;
+            match words.last_mut() {
+                Some(word) if !piece.starts_with('\u{2581}') => {
+                    word.text.push_str(piece);
+                    word.to = to;
+                }
+                _ => words.push(Word {
+                    from: offset + frame as f64 * FRAME,
+                    to,
+                    text: piece.trim_start_matches('\u{2581}').to_owned(),
+                }),
             }
         }
-        out.trim_start().to_owned()
+        words.retain(|w| !w.text.trim().is_empty());
+        words
     }
 
-    /// What a recording (mono, 16 kHz) says: a short one heard whole, a long one piece by piece (`pieces`). Empty for
-    /// one too short to hear.
-    pub fn transcribe(&self, audio: &[f32]) -> Result<String> {
+    /// What a recording (mono, 16 kHz) says, word by word with their times: a short one heard whole, a long one piece
+    /// by piece (`pieces`); and how much of it the voice detector holds for speech. Nothing for one too short to hear.
+    pub fn transcribe(&self, audio: &[f32]) -> Result<Said> {
         if audio.len() < RATE / 4 {
-            return Ok(String::new());
+            return Ok(Said::default());
         }
         #[allow(clippy::cast_precision_loss)]
         let seconds = audio.len() as f64 / RATE as f64;
         if seconds <= PIECE {
-            return self.heard(audio);
+            return self.heard(audio, 0.0);
         }
         let sub = self.subsampling(&self.features(audio)?)?;
         let speech = self.speech(&sub)?;
-        let mut texts = Vec::new();
+        let mut said = Said { words: Vec::new(), speech: spoken(&speech) };
         for (from, to) in pieces(&speech, seconds) {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let at = |s: f64| ((s * RATE as f64) as usize).min(audio.len());
-            let text = self.heard(&audio[at(from)..at(to)])?;
-            if !text.is_empty() {
-                texts.push(text);
-            }
+            said.words.extend(self.heard(&audio[at(from)..at(to)], from)?.words);
         }
-        Ok(texts.join(" "))
+        Ok(said)
     }
 
-    /// What a piece says, heard whole.
-    fn heard(&self, audio: &[f32]) -> Result<String> {
+    /// What a piece says, heard whole, its words' times from `offset` seconds.
+    fn heard(&self, audio: &[f32], offset: f64) -> Result<Said> {
         if audio.len() < RATE / 4 {
-            return Ok(String::new());
+            return Ok(Said::default());
         }
         let features = self.features(audio)?;
-        let (encoded, _) = self.encode(&features, &mut |_, _| {})?;
-        Ok(self.text(&self.decode(&encoded)?))
+        let (encoded, sub) = self.encode(&features, &mut |_, _| {})?;
+        Ok(Said { words: self.words(&self.decode(&encoded)?, offset), speech: spoken(&self.speech(&sub)?) })
     }
 
     /// A speech probability per 80 ms frame, from the subsampling's output.
@@ -395,6 +408,39 @@ impl Redux {
         let h = conv(&h, "ctx", 2)?.relu()?;
         candle_nn::ops::sigmoid(&conv(&h, "out", 0)?)?.flatten_all()?.to_vec1::<f32>()
     }
+}
+
+/// A word heard, with when it was said, in seconds from the start of what was heard.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Word {
+    pub from: f64,
+    pub to: f64,
+    pub text: String,
+}
+
+/// What a recording says: its words, and how many seconds of it the voice detector holds for speech.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Said {
+    pub words: Vec<Word>,
+    pub speech: f64,
+}
+
+impl Said {
+    /// What was said, as one text.
+    pub fn text(&self) -> String {
+        text_of(&self.words)
+    }
+}
+
+/// The words as one text, a space between two.
+pub fn text_of(words: &[Word]) -> String {
+    words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// The seconds of speech the voice detector's probabilities hold (one per frame).
+#[allow(clippy::cast_precision_loss)]
+fn spoken(speech: &[f32]) -> f64 {
+    speech.iter().filter(|p| **p > SPEECH).count() as f64 * FRAME
 }
 
 /// Where a recording of `seconds` is heard, given its voice detector's probability per frame (`speech`): its runs of

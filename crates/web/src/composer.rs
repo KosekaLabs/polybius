@@ -1154,14 +1154,14 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             };
             set("placeholder", &JsValue::from_str(&placeholder));
             set("look", &JsValue::from_str("bubble"));
-            let system = crate::record_key::System::here();
+            let (system, record_key) = (crate::record_key::System::here(), crate::record_key::current());
             set(
                 "labels",
                 &to_js(&serde_json::json!({
                     "attach": tr("Attach a file"), "record": tr("Record a voice message"),
                     "recording": tr("Recording {time}"), "send": tr("Send"), "pause": tr("Pause"), "resume": tr("Resume"),
                     "parties": tr("Parties to mention"),
-                    "recordKey": system.start_hint(), "stopKey": system.stop_hint()
+                    "recordKey": record_key.start_hint(system), "stopKey": record_key.stop_hint(system)
                 })),
             );
             let first = content_of(&draft);

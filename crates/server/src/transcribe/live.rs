@@ -63,7 +63,7 @@ struct Live {
     early: BTreeMap<u32, Bytes>,
     /// Up to where it is transcribed (seconds), and what was heard so far.
     done: f64,
-    texts: Vec<String>,
+    heard: Heard,
     /// A part being transcribed.
     working: bool,
     /// Something went amiss: transcribed whole once sent.
@@ -140,7 +140,7 @@ pub async fn piece(
             next: 0,
             early: BTreeMap::new(),
             done: 0.0,
-            texts: Vec::new(),
+            heard: Heard::default(),
             working: false,
             broken: false,
             touched: Instant::now(),
@@ -211,7 +211,7 @@ pub async fn discard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> A
 /// `GET /api/voice/live/{key}`: what is heard so far of a recording under way (`{"text": …}`, empty before its first
 /// part is transcribed, or for a recording unknown here).
 pub async fn heard(CurrentUser(me): CurrentUser, Path(key): Path<String>) -> axum::Json<serde_json::Value> {
-    let text = if valid(&key) { live().get(&slot(me.id, &key)).map(|l| l.texts.join(" ")) } else { None };
+    let text = if valid(&key) { live().get(&slot(me.id, &key)).map(|l| l.heard.text()) } else { None };
     axum::Json(serde_json::json!({ "text": text.unwrap_or_default() }))
 }
 
@@ -239,9 +239,8 @@ async fn advance(state: AppState, slot: String) {
             // (More may be there already.)
             Ok(Some((cut, heard))) => {
                 entry.done = cut;
-                if !heard.text.is_empty() {
-                    entry.texts.push(heard.text);
-                }
+                entry.heard.words.extend(heard.words);
+                entry.heard.speech += heard.speech;
             }
             Ok(None) => return,
             Err(problem) => {
@@ -305,7 +304,7 @@ fn cut_after(samples: &[f32], rate: u32, done: f64) -> Option<f64> {
 /// The transcript of voice message `path`, sent from the live recording `key` of `owner`: the parts heard while it
 /// was recorded, and what is left after them. None if there is no such recording, or it went amiss (it is transcribed
 /// whole then).
-pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Path) -> Option<Result<String, String>> {
+pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Path) -> Option<Result<Heard, String>> {
     if !valid(key) {
         return None;
     }
@@ -326,21 +325,23 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     let _ = tokio::fs::remove_file(&entry.file).await;
-    if entry.broken || entry.working || (entry.texts.is_empty() && entry.done == 0.0) {
+    if entry.broken || entry.working || (entry.heard.words.is_empty() && entry.done == 0.0) {
         return None;
     }
     let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None };
-    Some(joined(entry.texts, super::part(state, ask, false).await))
+    Some(joined(entry.heard, super::part(state, ask, false).await))
 }
 
-/// The transcript of a voice message recorded live: the parts heard while it was recorded (`texts`), then what was
-/// heard in the rest after them. A rest with no speech in it (a silence at the end: none heard) leaves the parts as they
-/// are; only a rest that failed fails it all (and the voice message is transcribed whole).
-fn joined(mut texts: Vec<String>, rest: Result<Option<super::Heard>, String>) -> Result<String, String> {
-    if let Some(rest) = rest?.filter(|rest| !rest.text.is_empty()) {
-        texts.push(rest.text);
+/// What a voice message recorded live says: the parts heard while it was recorded (`parts`, their words' times from
+/// its start), then what was heard in the rest after them. A rest with no speech in it (a silence at the end: none
+/// heard) leaves the parts as they are; only a rest that failed fails it all (and the voice message is transcribed
+/// whole).
+fn joined(mut parts: Heard, rest: Result<Option<Heard>, String>) -> Result<Heard, String> {
+    if let Some(rest) = rest? {
+        parts.words.extend(rest.words);
+        parts.speech += rest.speech;
     }
-    Ok(texts.join(" "))
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -362,7 +363,7 @@ mod tests {
             next: 3,
             early: BTreeMap::new(),
             done: 0.0,
-            texts: Vec::new(),
+            heard: Heard::default(),
             working: false,
             broken: false,
             touched: Instant::now(),
@@ -383,12 +384,18 @@ mod tests {
     // A regression (2026-11-22): a silence after the last part, heard as nothing, threw away the whole transcript.
     #[test]
     fn a_silent_rest_keeps_the_parts_heard_live() {
-        let parts = || vec!["First part.".to_owned(), "Second part.".to_owned()];
-        let heard = |text: &str| Ok(Some(crate::transcribe::Heard { text: text.into() }));
-        assert_eq!(joined(parts(), Ok(None)).unwrap(), "First part. Second part.");
-        assert_eq!(joined(parts(), heard("")).unwrap(), "First part. Second part.");
-        assert_eq!(joined(parts(), heard("The end.")).unwrap(), "First part. Second part. The end.");
-        assert_eq!(joined(Vec::new(), heard("All of it.")).unwrap(), "All of it.");
+        let said = |words: &[(f64, &str)]| Heard {
+            words: words.iter().map(|(at, text)| crate::transcribe::Word { from: *at, to: at + 0.5, text: (*text).into() }).collect(),
+            speech: words.len() as f64 * 0.5,
+        };
+        let parts = || said(&[(0.0, "First"), (0.5, "part."), (9.0, "Second"), (9.5, "part.")]);
+        let text = |heard: Result<Heard, String>| heard.unwrap().text();
+        assert_eq!(text(joined(parts(), Ok(None))), "First part. Second part.");
+        assert_eq!(text(joined(parts(), Ok(Some(Heard::default())))), "First part. Second part.");
+        let all = joined(parts(), Ok(Some(said(&[(12.0, "The"), (12.5, "end.")])))).unwrap();
+        assert_eq!(all.text(), "First part. Second part. The end.");
+        assert_eq!((all.words[4].from, all.speech), (12.0, 3.0));
+        assert_eq!(text(joined(Heard::default(), Ok(Some(said(&[(0.0, "All.")]))))), "All.");
         assert!(joined(parts(), Err("the model failed".into())).is_err());
     }
 
