@@ -1102,10 +1102,11 @@ fn remove(path: &Path) -> std::io::Result<()> {
 }
 
 /// Puts the program `new` in place of `current`, which stays beside it as `current.old` (what is there goes: an
-/// update's swap holds it aside first, see `hold_aside`): kept
-/// there first, the very file (see `keep_beside`), written to the disk, then `new` renamed over `current` in one rename,
-/// so a stop never leaves no program in place (a stop in between leaves the program in place beside itself, which the
-/// next start removes: see `not_beside_itself`). If it fails, `current` is as it was.
+/// update's swap holds it aside first, see `hold_aside`): kept there first, the very file (see `keep_beside`), written
+/// to the disk, then `new` renamed over `current` in one rename, so a stop never leaves no program in place (a stop in
+/// between leaves the program in place beside itself, which the next start removes: see `not_beside_itself`). If it
+/// fails, `current` is as it was. A rename said to have failed but made all the same (`new` gone, another program in
+/// place) is the swap done: what was kept beside is then the only one left of the program that was in place, and stays.
 fn swap_in(new: &Path, current: &Path) -> std::io::Result<()> {
     let old = beside(current, ".old");
     remove(&old)?;
@@ -1114,7 +1115,21 @@ fn swap_in(new: &Path, current: &Path) -> std::io::Result<()> {
         sync_folder(current);
     }
     if let Err(e) = renamed(new, current) {
-        let _ = remove(&old);
+        // (Made all the same, on a disk over the network say: the swap is done, and an undo would lose the program.)
+        if std::fs::symlink_metadata(new).is_err() && std::fs::symlink_metadata(current).is_ok() && !same_program(current, &old)
+        {
+            sync_folder(current);
+            tracing::warn!(
+                "{} said it could not go to {} ({e}), but it went: the swap is done",
+                new.display(),
+                current.display()
+            );
+            return Ok(());
+        }
+        // (Only a second link to, or a copy of, the program still in place.)
+        if same_program(current, &old) {
+            let _ = remove(&old);
+        }
         return Err(e);
     }
     sync_folder(current);
@@ -1476,25 +1491,26 @@ struct Staged {
     web: PathBuf,
     /// The commit the build is from (its web client's stamp).
     commit: String,
-    /// What was set aside before the staging, beside the program and the web client (see `displaced`), which goes once
-    /// the new version serves (see `set_aside`).
+    /// What was set aside before the staging, beside the program and the web client (see `displaced`, `held`), which
+    /// goes once the new version serves (see `set_aside`).
     earlier: Vec<PathBuf>,
-    /// Where the program and the web client before (`.old`) are held aside while the build goes in place (free places
-    /// beside each: see `displaced_place`), so a swap that fails puts them back.
+    /// Where the program and the web client before (`.old`) are held aside while the build goes in place (`.held-<moment>`,
+    /// one moment for both: see `hold_place`), so a swap that fails puts them back.
     held: [PathBuf; 2],
 }
 
 impl Staged {
     /// A build staged for the program `exe` and the web client `web` from `commit`, `earlier` set aside before it.
     fn at(exe: &Path, web: &Path, commit: &str, earlier: Vec<PathBuf>) -> Staged {
-        let held = [displaced_place(exe), displaced_place(web)];
+        let held = hold_place(exe, web);
         Staged { exe: exe.to_owned(), web: web.to_owned(), commit: commit.to_owned(), earlier, held }
     }
 
     /// What the update sets aside, which goes once the version it installs serves (see `started`), never before (the
     /// restart may fail, and the version that runs come back): what was set aside before its staging, and the program
     /// and the web client before the ones that run, held aside as the build goes in place (from then on, the ones that
-    /// go with the programs are the one in place and the one beside it). What the staging set aside stays.
+    /// go with the programs are the one in place and the one beside it). What the staging set aside stays. (Both places
+    /// of the holds, whether or not there is a program or a web client to hold: a name only holds take, see `held`.)
     fn set_aside(&self) -> Vec<PathBuf> {
         self.earlier.iter().chain(&self.held).cloned().collect()
     }
@@ -1502,28 +1518,23 @@ impl Staged {
     /// Puts the build in place, the binary then the web client, each keeping what was there as `.old`: each in one
     /// step (see `swap_in`, `swap_in_folder`), so a stop never leaves either missing; one between the two leaves the
     /// web client before in place, which the next start puts right (see `web_follows`). The ones before those (`.old`)
-    /// are held aside first (see `held`), never removed here: they go once the new version serves (see `set_aside`). If
-    /// anything fails, what runs is as it was, the ones before beside it again, and the copies go; but for the program
-    /// before, if it cannot be put back once the web client could not be put in place: the build is then installed as
-    /// a stop between the two leaves it (its record kept, the web client that goes with it put in place at its start),
-    /// and the restart goes on.
+    /// are held aside first, both before anything goes in place (see `held`), never removed here: they go once the new
+    /// version serves (see `set_aside`), and a start puts them back beside the ones in place if a stop left none there
+    /// (see `held_back`). If anything fails, what runs is as it was, the ones before beside it again, and the copies
+    /// go; but for the program before, if it cannot be put back once the web client could not be put in place: the
+    /// build is then installed as a stop between the two leaves it (its record kept, the web client that goes with it
+    /// put in place at its start), and the restart goes on.
     fn swap_in(self) -> std::io::Result<Installed> {
         let (exe_new, web_new) = (beside(&self.exe, ".new"), beside(&self.web, ".new"));
-        let failed = |e: std::io::Error| {
+        let held = hold_aside(&self.exe, &self.held[0])
+            .and_then(|()| hold_aside(&self.web, &self.held[1]))
+            .and_then(|()| swap_in(&exe_new, &self.exe));
+        if let Err(e) = held {
             let _ = remove(&exe_new);
             let _ = remove(&web_new);
             put_back_held(&self.exe, &self.held[0]);
-            Err(e)
-        };
-        if let Err(e) = hold_aside(&self.exe, &self.held[0]).and_then(|()| swap_in(&exe_new, &self.exe)) {
-            return failed(e);
-        }
-        if let Err(e) = hold_aside(&self.web, &self.held[1]) {
-            if let Err(back) = renamed(&beside(&self.exe, ".old"), &self.exe) {
-                tracing::error!("The program before could not be put back ({back}) once the web client before could not be held aside ({e})");
-                return Ok(Installed { exe: self.exe, web: self.web, with_web: false, held: self.held });
-            }
-            return failed(e);
+            put_back_held(&self.web, &self.held[1]);
+            return Err(e);
         }
         if let Err(e) = swap_in_folder(&web_new, &self.web) {
             if let Err(back) = renamed(&beside(&self.exe, ".old"), &self.exe) {
@@ -1625,9 +1636,9 @@ impl Installed {
 }
 
 /// Holds the program or web client beside `current` (`.old`), if one is there, aside at `held` (a free place: see
-/// `displaced_place`), written to the disk: an update's swap makes room for the one in place there, never removing the
-/// one before until the new version serves (see `Staged::set_aside`). A stop after it leaves it there: the next start
-/// puts a program back (see `not_beside_itself`), and a web client by its stamp (see `web_follows`).
+/// `hold_place`), written to the disk: an update's swap makes room for the one in place there, never removing the one
+/// before until the new version serves (see `Staged::set_aside`). A stop after it leaves it there, and the next start
+/// puts it back beside the one in place if none is there (see `held_back`, `web_held_back`).
 fn hold_aside(current: &Path, held: &Path) -> std::io::Result<()> {
     let old = beside(current, ".old");
     if std::fs::symlink_metadata(&old).is_err() {
@@ -1642,7 +1653,8 @@ fn hold_aside(current: &Path, held: &Path) -> std::io::Result<()> {
 }
 
 /// Puts what `hold_aside` held aside at `held` back beside `current` (`.old`), if that place is free; else it stays aside,
-/// never removed but with what the update set aside (see `Staged::set_aside`).
+/// never removed but with what the update set aside (see `Staged::set_aside`), or by the next update that goes through
+/// (see `stage`).
 fn put_back_held(current: &Path, held: &Path) {
     let old = beside(current, ".old");
     if std::fs::symlink_metadata(held).is_err() || std::fs::symlink_metadata(&old).is_ok() {
@@ -1654,15 +1666,70 @@ fn put_back_held(current: &Path, held: &Path) {
     }
 }
 
-/// Removes what an update set aside, once the version it installed serves (see `Staged::set_aside`).
+/// Free places to hold the program `exe` and the web client `web` before aside (`.held-<moment>` beside each: see
+/// `held`), one moment for both: now in milliseconds, or the first after it that neither took.
+fn hold_place(exe: &Path, web: &Path) -> [PathBuf; 2] {
+    let mut moment = now();
+    loop {
+        let places = [exe, web].map(|of| beside(of, &format!(".held-{moment}")));
+        if places.iter().all(|place| std::fs::symlink_metadata(place).is_err()) {
+            return places;
+        }
+        moment += 1;
+    }
+}
+
+/// What updates' swaps held aside beside the program or the web client `of` (`.held-<moment>`: see `hold_aside`), the
+/// last held first. No other takes that name.
+fn held(of: &Path) -> Vec<PathBuf> {
+    let mut found = set_aside(of, &[".held"]);
+    found.sort_by_key(|place| std::cmp::Reverse(moment_of(place)));
+    found
+}
+
+/// The moment in the name of what was set aside (`<name><suffix>-<moment>`: see `set_aside`), 0 if none.
+fn moment_of(place: &Path) -> u128 {
+    let name = place.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    name.rsplit('-').next().and_then(|moment| moment.parse().ok()).unwrap_or(0)
+}
+
+/// Added to the name of what goes (`<name>.going`), renamed so before it is removed: a removal cut short by a stop leaves
+/// it under a name no start takes for a web client or a program (see `beside_web`, `set_aside`), and the next start
+/// finishes it (see `gone`).
+const GOING: &str = ".going";
+
+/// Removes what an update set aside, once the version it installed serves (see `Staged::set_aside`): each renamed
+/// first (see `GOING`), written to the disk, so a removal cut short never leaves a web client in part where a start
+/// could take it.
 fn let_go(set_aside: &[PathBuf]) {
     for place in set_aside {
         if std::fs::symlink_metadata(place).is_err() {
             continue;
         }
-        match remove(place) {
+        let going = beside(place, GOING);
+        let gone = remove(&going).and_then(|()| renamed(place, &going)).and_then(|()| {
+            sync_folder(place);
+            remove(&going)
+        });
+        match gone {
             Ok(()) => tracing::info!("{} (set aside by the update) goes, the new version serving", place.display()),
             Err(e) => tracing::warn!("{} (set aside by the update) could not be removed: {e}", place.display()),
+        }
+    }
+}
+
+/// Finishes what a stop cut short as it removed something set aside beside the program or the web client `of` (see
+/// `GOING`).
+fn gone(of: &Path) {
+    let (Some(folder), Some(name)) = (of.parent(), of.file_name()) else { return };
+    let prefix = format!("{}.", name.to_string_lossy());
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let found = entry.file_name().to_string_lossy().into_owned();
+        if found.starts_with(&prefix) && found.ends_with(GOING) {
+            match remove(&entry.path()) {
+                Ok(()) => tracing::info!("{} (cut short as it went) goes", entry.path().display()),
+                Err(e) => tracing::warn!("{} (cut short as it went) could not be removed: {e}", entry.path().display()),
+            }
         }
     }
 }
@@ -1676,13 +1743,14 @@ fn let_go(set_aside: &[PathBuf]) {
 /// staging left there is its own and goes: a build stamped for a commit that is none of `theirs` (the version that runs
 /// and the one before). Anything else at `.new` is a web client a swap left there, the one before, say, which may be
 /// the only copy of what it holds: it goes aside (`.displaced-<moment>`), never removed, nor beside the one in place,
-/// where the swap would replace it. What was set aside before it goes only once the new version serves (see
-/// `Staged::set_aside`).
+/// where the swap would replace it. What was set aside before it, and what the swaps of updates that did not go
+/// through held aside (see `held`), goes only once the new version serves (see `Staged::set_aside`).
 fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str, theirs: &[String]) -> std::io::Result<Staged> {
     use std::os::unix::fs::PermissionsExt;
     let (exe_new, web_new, web_part) = (beside(exe, ".new"), beside(web, ".new"), beside(web, ".new.part"));
-    // (What was set aside before this staging, which goes once the new version serves: not what it sets aside now.)
-    let earlier: Vec<PathBuf> = displaced(exe).into_iter().chain(displaced(web)).collect();
+    // (What was set aside before this staging, which goes once the new version serves: not what it sets aside now. With
+    // it, what the swaps of updates that did not go through held aside: the one before is the one beside it now.)
+    let earlier: Vec<PathBuf> = displaced(web).into_iter().chain(held(exe)).chain(held(web)).collect();
     remove(&exe_new)?;
     remove(&web_part)?;
     if std::fs::symlink_metadata(&web_new).is_ok() {
@@ -1712,13 +1780,13 @@ fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str, their
     Ok(Staged::at(exe, web, commit, earlier))
 }
 
-/// What was set aside beside the web client's folder or the program (`web`; `.displaced-<moment>`): web clients, by a
+/// What was set aside beside the web client's folder (`web`; `.displaced-<moment>`): web clients, by a
 /// start, to put the one before beside the one in place, or one it found where it has no place to stay (see
 /// `web_follows`, `keep_web_client`), and by a staging, one it found where it stages (see `stage`), one installed by
-/// hand, say, which may be the only copy of what it holds; and the program and the web client before, held aside by an
-/// update's swap (see `hold_aside`). No start removes them (see `tidy_aside`); an update does, once the version it installed
-/// serves, those set aside before its staging and those its swap held aside (see `Staged::set_aside`): from then on,
-/// the ones that go with the programs are the one in place and the one beside it.
+/// hand, say, which may be the only copy of what it holds. No start removes them (see `tidy_aside`); an update does,
+/// once the version it installed serves, those set aside before its staging (see `Staged::set_aside`): from then on,
+/// the ones that go with the programs are the one in place and the one beside it. (What an update's swap holds aside
+/// has a name of its own: see `held`.)
 fn displaced(web: &Path) -> Vec<PathBuf> {
     set_aside(web, &[".displaced"])
 }
@@ -2341,34 +2409,62 @@ pub fn keep_as_is(layout: &Layout) -> Result<String, String> {
 }
 
 /// `recover_data`, the program in place being `exe`: the programs beside it put right first (see `not_beside_itself`,
-/// `held_back`), as a rollback stopped in the middle is judged by the one in place and the one beside it.
+/// `held_back`), as a rollback stopped in the middle is judged by the one in place and the one beside it; and what a
+/// stop cut short as it went goes (see `gone`).
 fn recover_data_at(layout: &Layout, exe: Option<&Path>, by: crate::rollback::By) -> Result<Option<String>, String> {
     if let Some(exe) = exe {
+        gone(exe);
+        gone(&web(layout));
         not_beside_itself(layout, exe);
         held_back(layout, exe);
     }
     recover_data_with(layout, exe, by)
 }
 
-/// The program before, held aside by an update's swap that stopped before the program in place went beside it (see
-/// `hold_aside`), goes back beside it (`.old`) when none is there: the last one held (by its moment).
+/// The program before, held aside by an update's swap that stopped before the program in place went beside it, or by
+/// one whose undo stopped before it put it back (see `hold_aside`), goes back beside it (`.old`) when none is there:
+/// the last one held.
 fn held_back(layout: &Layout, exe: &Path) {
     let old = beside(exe, ".old");
     if std::fs::symlink_metadata(&old).is_ok() {
         return;
     }
-    let Some(last) = displaced(exe).into_iter().filter(|place| place.is_file()).max_by_key(|place| {
-        let name = place.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        name.rsplit('-').next().and_then(|moment| moment.parse::<u128>().ok()).unwrap_or(0)
-    }) else {
-        return;
-    };
+    let Some(last) = held(exe).into_iter().find(|place| place.is_file()) else { return };
     match renamed(&last, &old) {
         Ok(()) => {
             sync_folder(exe);
             note(&layout.update_log(), "Polybius stopped as an update held the program before aside: it goes back beside the one in place.");
         }
         Err(e) => tracing::error!("{} (the program before, held aside) could not be put back beside the one in place: {e}", last.display()),
+    }
+}
+
+/// The web client before, held aside by an update's swap that stopped before the one in place went beside it, or by
+/// one whose undo stopped before it put it back (see `hold_aside`), goes back beside the one in place (`.old`) once the
+/// start put that one right (see `web_follows`), when none is there: the last one held, unless its stamp says it goes
+/// with another program than the one before (`previous`, if known), or with the one in place (`commit`).
+fn web_held_back(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
+    let web = web(layout);
+    let old = beside(&web, ".old");
+    if !web.is_dir() || std::fs::symlink_metadata(&old).is_ok() {
+        return;
+    }
+    let Some(last) = held(&web).into_iter().find(|place| place.is_dir()) else { return };
+    let previous = previous.filter(|previous| Some(*previous) != commit);
+    if let Some(stamp) = stamped(&last)
+        && (Some(stamp.as_str()) == commit || previous.is_some_and(|previous| previous != stamp))
+    {
+        return;
+    }
+    match renamed(&last, &old) {
+        Ok(()) => {
+            sync_folder(&web);
+            note(
+                &layout.update_log(),
+                "Polybius stopped as an update held the web client before aside: it goes back beside the one in place.",
+            );
+        }
+        Err(e) => tracing::error!("{} (the web client before, held aside) could not be put back: {e}", last.display()),
     }
 }
 
@@ -2539,11 +2635,14 @@ fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
 /// with a stamp), nor what an exchange by renames of its swap set aside (`.new.rollback`, also with `-<moment>`), nor
 /// the one before (stamped `previous`), nor, the program knowing its commit, one stamped for another; `.old` first
 /// (where a rollback's exchange stopped half way left it), then `.new` (a web client a swap left there, whole: see
-/// `stage`), and last what was set aside (see `displaced`: it was not in place then).
+/// `stage`) and what an exchange set aside, then what updates' swaps held aside, the last held first (see `held`), and
+/// last, only while no web client is in place, what was set aside (see `displaced`: it was not in place then). One in
+/// place, of another version, never gives way to one set aside so (one installed by hand long before, say).
 fn by_elimination(web: &Path, commit: Option<&str>, previous: Option<&str>) -> Option<PathBuf> {
+    let missing = std::fs::symlink_metadata(web).is_err();
     let (staged, staging) = (beside(web, ".new"), beside(web, ".new.part"));
     let builds = set_aside(web, &[".new.rollback"]);
-    let displaced = displaced(web);
+    let (held, displaced) = (held(web), displaced(web));
     let mut left: Vec<PathBuf> = beside_web(web)
         .into_iter()
         .filter(|place| {
@@ -2551,12 +2650,14 @@ fn by_elimination(web: &Path, commit: Option<&str>, previous: Option<&str>) -> O
             *place != staging
                 && !builds.contains(place)
                 && !(*place == staged && stamp.is_some())
+                && (missing || !displaced.contains(place))
                 && (stamp.is_none() || (commit.is_none() && stamp.as_deref() != previous))
         })
         .collect();
-    // (A stable sort: `.old` first, then the order `beside_web` gives, what was set aside last.)
+    // (A stable sort: `.old` first, then the order `beside_web` gives, then what was held, the last first, what was set
+    // aside last.)
     let old = beside(web, ".old");
-    left.sort_by_key(|place| (displaced.contains(place), *place != old));
+    left.sort_by_key(|place| (displaced.contains(place), held.iter().position(|one| one == place), *place != old));
     left.into_iter().next()
 }
 
@@ -2616,7 +2717,8 @@ fn tidy_aside(layout: &Layout, exe: &Path, commit: Option<&str>, previous: Optio
 }
 
 /// The folders beside the web client's folder `web` named after it (`.new`, `.old`, `.rollback`, `.new.rollback`…),
-/// where a swap or an exchange stopped in the middle may have left one: `.new` first, then `.old`, then the others.
+/// where a swap or an exchange stopped in the middle may have left one: `.new` first, then `.old`, then the others;
+/// never what goes (see `GOING`).
 fn beside_web(web: &Path) -> Vec<PathBuf> {
     let (Some(folder), Some(name)) = (web.parent(), web.file_name()) else { return Vec::new() };
     let prefix = format!("{}.", name.to_string_lossy());
@@ -2624,7 +2726,10 @@ fn beside_web(web: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix) && entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|entry| {
+            let found = entry.file_name().to_string_lossy().into_owned();
+            found.starts_with(&prefix) && !found.ends_with(GOING) && entry.file_type().is_ok_and(|t| t.is_dir())
+        })
         .map(|entry| entry.path())
         .collect();
     let (new, old) = (beside(web, ".new"), beside(web, ".old"));
@@ -2712,6 +2817,7 @@ fn recover_with(
     let in_place = exe.and_then(|exe| record_follows(layout, exe));
     let previous = read_record(layout).previous;
     web_follows(layout, commit, previous.as_deref());
+    web_held_back(layout, commit, previous.as_deref());
     if let Some(exe) = exe
         && data.is_ok()
     {
@@ -4355,6 +4461,20 @@ pub(crate) mod tests {
         stamp(&old, three);
         web_follows(&layout, Some(one), Some(two));
         assert_eq!((stamped(&site), stamped(&old)), (Some(two.to_owned()), Some(three.to_owned())));
+        // Nor for one set aside long before (installed by hand, say): only for one an update's swap held aside, the last
+        // held first.
+        remove(&old).unwrap();
+        let long_before = beside(&site, ".displaced-17");
+        marked(&long_before, "long before");
+        web_follows(&layout, Some(one), Some(two));
+        assert_eq!((stamped(&site), page(&long_before).as_deref()), (Some(two.to_owned()), Some("long before")));
+        assert!(!old.exists());
+        let (earlier, later) = (beside(&site, ".held-17"), beside(&site, ".held-18"));
+        marked(&earlier, "held earlier");
+        marked(&later, "held later");
+        web_follows(&layout, Some(one), Some(two));
+        assert_eq!((page(&site).as_deref(), stamped(&old)), (Some("held later"), Some(two.to_owned())));
+        assert_eq!((page(&earlier).as_deref(), page(&long_before).as_deref()), (Some("held earlier"), Some("long before")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4583,7 +4703,7 @@ pub(crate) mod tests {
         crate::rollback::tests::fail_once(&folder, "web.old");
         assert!(staged.swap_in().is_err());
         assert_eq!(before(), as_before);
-        assert!(displaced(&site) == by_hand && displaced(&exe).is_empty());
+        assert!(displaced(&site) == by_hand && held(&exe).is_empty() && held(&site).is_empty());
         // One whose web client cannot go in place, nor the program before back: the new version stays, and so does
         // what was set aside, the ones before held aside with it; undone, all is as it was.
         crate::rollback::tests::fail_once(&folder, "web.old");
@@ -4593,7 +4713,7 @@ pub(crate) mod tests {
         assert!(by_hand.iter().all(|place| place.exists()));
         done.undo().unwrap();
         assert_eq!(before(), as_before);
-        assert!(displaced(&site) == by_hand && displaced(&exe).is_empty());
+        assert!(displaced(&site) == by_hand && held(&exe).is_empty() && held(&site).is_empty());
         // One that goes through: what was set aside before the staging stays, and the ones before the ones that ran are
         // held aside, until the new version serves (see `started`).
         let staged = next();
@@ -4601,11 +4721,30 @@ pub(crate) mod tests {
         staged.swap_in().unwrap();
         assert_eq!((reads(&exe), reads(&exe_old), stamped(&site), stamped(&old)), (Some("newer binary".into()), Some("new binary".into()), Some(three.to_owned()), Some(two.to_owned())));
         assert!(!new.exists() && by_hand.iter().all(|place| place.exists() && set_aside.contains(place)));
-        let held = (displaced(&exe), displaced(&site));
-        assert_eq!((held.0.len(), held.1.len()), (1, 2));
-        assert!(reads(&held.0[0]).as_deref() == Some("old binary") && held.1.iter().any(|place| stamped(place).as_deref() == Some(one)));
+        let holds = (held(&exe), held(&site));
+        assert_eq!((holds.0.len(), holds.1.len(), displaced(&site)), (1, 1, by_hand.clone()));
+        assert!(reads(&holds.0[0]).as_deref() == Some("old binary") && stamped(&holds.1[0]).as_deref() == Some(one));
         let_go(&set_aside);
-        assert!(displaced(&site).is_empty() && displaced(&exe).is_empty());
+        assert!(displaced(&site).is_empty() && held(&exe).is_empty() && held(&site).is_empty());
+        let left = std::fs::read_dir(&folder).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
+        assert!(left.into_iter().all(|name| !name.ends_with(GOING)));
+
+        // The places an update's swap holds the ones before at are its own, whether or not there was one to hold: a
+        // web client a start sets aside never takes one, and the update that goes through removes only its own.
+        remove(&exe_old).unwrap();
+        remove(&old).unwrap();
+        let staged = next();
+        let set_aside = staged.set_aside();
+        assert!(set_aside.iter().all(|place| place.file_name().unwrap().to_string_lossy().contains(".held-")));
+        staged.swap_in().unwrap();
+        assert!(held(&exe).is_empty() && held(&site).is_empty());
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("index.html"), "kept by a start").unwrap();
+        keep_web_client(&site, &aside).unwrap();
+        let kept = displaced(&site);
+        assert_eq!(kept.len(), 1);
+        let_go(&set_aside);
+        assert_eq!(reads(&kept[0].join("index.html")).as_deref(), Some("kept by a start"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4650,6 +4789,15 @@ pub(crate) mod tests {
         // Undone (the restart failed): both as they were.
         done.undo().unwrap();
         assert_eq!((reads(&exe), served_in(&site)), (Some("old binary".into()), one.to_owned()));
+        // The program's rename said to have failed, but made all the same (on a disk over the network, say): the swap
+        // is done, and the program before, then its only copy, stays beside it, never removed; undone, all is as it was.
+        crate::rollback::tests::made_but_fails(&exe);
+        let done = staged().swap_in().unwrap();
+        assert_eq!((reads(&exe), reads(&exe_old)), (Some("new binary".into()), Some("old binary".into())));
+        assert_eq!(crate::rollback::Identity::of(&exe_old), before);
+        assert_eq!((served_in(&site), served_in(&site_old)), (two.to_owned(), one.to_owned()));
+        done.undo().unwrap();
+        assert_eq!((reads(&exe), served_in(&site), exe_old.exists()), (Some("old binary".into()), one.to_owned(), false));
         // The web client's swap fails as the one before goes beside it: its exchange undone, and the program back as
         // it was too, the copies gone.
         let folder = site.parent().unwrap().to_owned();
@@ -4814,7 +4962,7 @@ pub(crate) mod tests {
         // A stop after an update's swap held the program before aside, before the program in place went beside it (or
         // once it was there, the very program in place, which goes): the start puts the one before back beside it.
         for kept in [false, true] {
-            let held = displaced_place(&exe);
+            let [held, _] = hold_place(&exe, &site);
             hold_aside(&exe, &held).unwrap();
             assert!(!exe_old.exists() && reads(&held).as_deref() == Some("old binary"));
             if kept {
@@ -4842,6 +4990,68 @@ pub(crate) mod tests {
         stamp(&site_new, three);
         web_follows(&layout, Some(two), Some(one));
         assert_eq!((served_in(&site), served_in(&site_old), served_in(&site_new)), (two.to_owned(), one.to_owned(), three.to_owned()));
+
+        // A stop after an update's swap held both the ones before aside, before anything went in place (both are held
+        // first), or as its undo put the program before back, not yet the web client before: the start puts each back
+        // beside the one in place, the web client before with no stamp too; never one stamped for the one in place, nor,
+        // the one before known, for another.
+        let marked = |web: &Path, text: &str| {
+            let _ = std::fs::remove_dir_all(web);
+            std::fs::create_dir_all(web).unwrap();
+            std::fs::write(web.join("index.html"), text).unwrap();
+        };
+        remove(&site_new).unwrap();
+        marked(&site_old, "before");
+        let [held_exe, held_web] = hold_place(&exe, &site);
+        hold_aside(&exe, &held_exe).unwrap();
+        hold_aside(&site, &held_web).unwrap();
+        assert!(!exe_old.exists() && !site_old.exists());
+        assert_eq!(recover_with(&layout, Some(&exe), Some(two), || std::io::Error::other("no restart in a test")), Ok(()));
+        assert!(exe_old.exists() && page(&site_old).as_deref() == Some("before"));
+        assert!(held(&exe).is_empty() && held(&site).is_empty());
+        let cases = [(two, None, false), (three, Some(one), false), (one, Some(one), true), (three, None, true)];
+        for (stamped_for, previous, back) in cases {
+            marked(&site_old, "before");
+            let [_, held_web] = hold_place(&exe, &site);
+            hold_aside(&site, &held_web).unwrap();
+            stamp(&held_web, stamped_for);
+            web_held_back(&layout, Some(two), previous);
+            assert_eq!((site_old.exists(), held_web.exists()), (back, !back), "stamped {stamped_for}, before {previous:?}");
+            remove(&site_old).unwrap();
+            remove(&held_web).unwrap();
+        }
+        // A stop after the program's swap, both the ones before held aside first: the web client in place (by hand, no
+        // stamp) goes beside the build's, as the program in place went beside the build; the one held stays held,
+        // never beside a program it does not go with, until the update goes through.
+        by_hand(&site);
+        marked(&site_old, "before");
+        let staging = staged();
+        hold_aside(&exe, &staging.held[0]).unwrap();
+        hold_aside(&site, &staging.held[1]).unwrap();
+        swap_in(&exe_new, &exe).unwrap();
+        held_back(&layout, &exe);
+        web_follows(&layout, Some(two), None);
+        web_held_back(&layout, Some(two), None);
+        assert_eq!((served_in(&site), page(&site_old)), (two.to_owned(), Some("by hand".into())));
+        assert_eq!(page(&staging.held[1]).as_deref(), Some("before"));
+        let_go(&staging.set_aside());
+        assert!(held(&exe).is_empty() && held(&site).is_empty());
+
+        // What goes is renamed first: a removal cut short by a stop leaves it under a name no start takes for a web
+        // client, even with none in place, and the next start finishes it; one left there keeps no other from going.
+        for place in [&site, &site_old] {
+            remove(place).unwrap();
+        }
+        let going = beside(&beside(&site, ".held-17"), GOING);
+        marked(&going, "in part");
+        assert!(beside_web(&site).is_empty() && by_elimination(&site, None, None).is_none());
+        gone(&site);
+        assert!(!going.exists());
+        let next = beside(&site, ".held-18");
+        marked(&next, "held");
+        marked(&beside(&next, GOING), "in part");
+        let_go(std::slice::from_ref(&next));
+        assert!(!next.exists() && !beside(&next, GOING).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
