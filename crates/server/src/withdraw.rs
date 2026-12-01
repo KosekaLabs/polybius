@@ -58,6 +58,11 @@ const LOCKED: &str = "is locked there (a namespace made inside the container hol
 const COVERED: &str = "is under another mount there (something else is mounted over it, or was moved there meanwhile), \
     which is never detached in its stead";
 
+/// Why a mount stays where it was to be detached: what the name of its place reaches there could not be looked at
+/// (`statx` failed, or told no mount's number), and nothing is detached unseen.
+const UNSEEN: &str = "could not be looked at in its place there (what its name reaches could not be told), and is never \
+    detached unseen";
+
 /// A namespace as the kernel tells it apart: its file's device and inode.
 type Namespace = (u64, u64);
 
@@ -266,7 +271,7 @@ impl Container {
     }
 
     /// Detaches `points` there, entering it through the first of its processes still there under `root` that lets it.
-    /// Answers why one of them stays there, if one does (see `LOCKED`, `COVERED`).
+    /// Answers why one of them stays there, if one does (see `LOCKED`, `COVERED`, `UNSEEN`).
     fn detach(&self, root: &Held, own: &Own, points: &[Bound]) -> Result<Option<&'static str>, String> {
         let mut problem = None;
         for member in self.pids.iter().filter_map(|&pid| Member::open(pid, root, self.namespace, own)) {
@@ -357,7 +362,7 @@ impl Member {
 
     /// Enters its container (its user namespace, when not the server's own, and its mount namespace, at once, through
     /// its pidfd) in a process forked for it, and detaches each of `points` there, in their order (the deepest first).
-    /// Answers why one stays there, if one does (see `LOCKED`, `COVERED`).
+    /// Answers why one stays there, if one does (see `LOCKED`, `COVERED`, `UNSEEN`).
     fn detach(&self, own: &Own, points: &[Bound]) -> Result<Option<&'static str>, String> {
         // (Read again now, while it is known to be this process: never the server's own mount namespace.)
         let read = |kind: &str| namespace(&format!("/proc/{}/ns/{kind}", self.pid));
@@ -423,11 +428,20 @@ impl Member {
                             mask,
                             &raw mut seen,
                         );
-                        if asked != 0 || seen.stx_mask & mask == 0 || seen.stx_mnt_id != *id {
-                            // (Not the mount read: another over it, or it moved meanwhile. Said, unless one is locked.)
+                        let unseen = asked != 0 || seen.stx_mask & mask == 0;
+                        if unseen || seen.stx_mnt_id != *id {
+                            let errno = if asked != 0 { *libc::__errno_location() } else { 0 };
                             libc::close(folder);
-                            if code == 0 {
-                                code = 2;
+                            match (unseen, errno) {
+                                // (Gone meanwhile, with what it was under: the table read again tells.)
+                                (true, libc::ENOENT) => {}
+                                // (Not told: said, unless another reason is.)
+                                (true, _) if code == 0 => code = 3,
+                                (true, _) => {}
+                                // (Not the mount read: another over it, or it moved meanwhile. Said, unless one is
+                                // locked.)
+                                (false, _) if code == 0 || code == 3 => code = 2,
+                                (false, _) => {}
                             }
                             continue;
                         }
@@ -444,7 +458,7 @@ impl Member {
                             // (Gone meanwhile, with what it was under.)
                             libc::ENOENT => {}
                             // (Not a mount there any more, or locked there: the table read again tells.)
-                            libc::EINVAL if code <= 2 => code = 1,
+                            libc::EINVAL if code <= 3 => code = 1,
                             libc::EINVAL => {}
                             errno => code = DETACH + errno.clamp(1, 127),
                         }
@@ -465,6 +479,7 @@ impl Member {
             0 => Ok(None),
             1 => Ok(Some(LOCKED)),
             2 => Ok(Some(COVERED)),
+            3 => Ok(Some(UNSEEN)),
             ENTER..DETACH => Err(format!("its namespaces could not be entered ({})", error(code - ENTER))),
             DETACH..=255 => Err(format!("a mount could not be detached there ({})", error(code - DETACH))),
             _ => Err("its process ended badly".into()),
