@@ -27,12 +27,13 @@
 //! waits for a head's card, and comes in as that party's once approved. A line that names no party of the workspace
 //! (or several) is held the same way, and the notice says so.
 //!
-//! **A commit that changes an `AGENTS.md`** (the channel's instructions, at the repository's root or in any folder) is
-//! held the same way, whoever it is for and however it is attributed (see `instructions_changed`): its card is decided
-//! by those who decide a proposal for the channel's instructions (its leads and the workspace's heads), and sits in the
-//! channel. Approved, it comes in as above; denied, it stays out, and the agent is told. Held for both reasons, the card
-//! is the heads' (they decide both). A proposal the agent makes with its `propose` tool (see `approvals`) is another
-//! way, which this does not change.
+//! **A commit that changes an agent's instructions** (an `AGENTS.md` or a `CLAUDE.md`, at the repository's root or in
+//! any folder, or anything in a `.claude` folder: see `is_instructions`) is held the same way, whoever it is for and
+//! however it is attributed (see `instructions_changed`): its card is decided by those who decide a proposal for the
+//! channel's instructions (its leads and the workspace's heads), and sits in the channel. Approved, it comes in as
+//! above; denied, it stays out, and the agent is told. Held for both reasons, the card is the heads' (they decide
+//! both). A proposal the agent makes with its `propose` tool (see `approvals`) is another way, which this does not
+//! change.
 //!
 //! The guard is for the agent's work only: people's pushes, imports, merges from the web and pull requests keep their
 //! own rules (people push their own commits).
@@ -55,12 +56,23 @@ use crate::{
 /// Why a branch holds the agent's commits for their authorship (see `unmerged`): waiting for a head, or denied.
 pub(crate) const HELD: &str = "authorship";
 pub(crate) const DENIED: &str = "authorship-denied";
-/// Why a branch holds the agent's commits that change an `AGENTS.md` (and nothing else held them): waiting for the
-/// channel's leads or a head, or denied.
+/// Why a branch holds the agent's commits that change instructions (`is_instructions`; and nothing else held them):
+/// waiting for the channel's leads or a head, or denied.
 pub(crate) const INSTRUCTIONS_HELD: &str = "instructions";
 pub(crate) const INSTRUCTIONS_DENIED: &str = "instructions-denied";
-/// The file a channel's instructions are, at its repository's root or in any folder.
-const INSTRUCTIONS_FILE: &str = "AGENTS.md";
+/// The files that are an agent's instructions, at a repository's root or in any folder: a channel's own (`AGENTS.md`),
+/// and those Claude Code reads (`CLAUDE.md`).
+const INSTRUCTIONS_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// The folder whose every file Claude Code reads as its settings, commands, skills, hooks or agents, wherever it is.
+const INSTRUCTIONS_FOLDER: &str = ".claude";
+
+/// Whether the file at `path` (in a repository) instructs an agent: an `AGENTS.md` or a `CLAUDE.md` anywhere, or any
+/// file in a `.claude` folder anywhere. A commit changing one is held for a card (see `instructions_changed`).
+fn is_instructions(path: &str) -> bool {
+    let path = FsPath::new(path);
+    path.file_name().is_some_and(|name| INSTRUCTIONS_FILES.iter().any(|file| name == *file))
+        || path.parent().is_some_and(|folder| folder.components().any(|part| part.as_os_str() == INSTRUCTIONS_FOLDER))
+}
 /// A branch held only for commits another card held, which a head approved since: the agent merges it as any other.
 const RELEASED: &str = "approved";
 
@@ -300,7 +312,7 @@ async fn unknown(
     Ok(ids.iter().filter(|id| listed.contains(*id)).cloned().collect())
 }
 
-/// The `AGENTS.md` files (at the root or in any folder) that `commit` changes against `parent` (none: the empty tree).
+/// The instructions (`is_instructions`) that `commit` changes against `parent` (none: the empty tree).
 /// (Every file it changes is listed, then those kept: Polybius runs git with its pathspecs literal, never globbed.)
 async fn instructions_between(state: &AppState, repo: &FsPath, parent: Option<&str>, commit: &str) -> Result<Vec<String>, String> {
     let args: Vec<&str> = match parent {
@@ -314,13 +326,13 @@ async fn instructions_between(state: &AppState, repo: &FsPath, parent: Option<&s
     let text = ran.text();
     Ok(text
         .split('\0')
-        .filter(|path| FsPath::new(path).file_name().is_some_and(|name| name == INSTRUCTIONS_FILE))
+        .filter(|path| is_instructions(path))
         .map(str::to_owned)
         .collect())
 }
 
-/// Which of the commits `new` (those bringing the work in would add) change an `AGENTS.md`, at the repository's root or
-/// in any folder, with the files each changes: a commit against its parent; a merge against each of its parents the
+/// Which of the commits `new` (those bringing the work in would add) change instructions (`is_instructions`), with the
+/// files each changes: a commit against its parent; a merge against each of its parents the
 /// repository has already (what it would change in the channel), or, when every parent is new too, the files it changes
 /// against all of them (what the merge itself wrote).
 async fn instructions_changed(
@@ -391,7 +403,7 @@ pub(super) struct Hold {
     unknown_asked: Vec<String>,
     /// For whom commits were made who may not change the channel (each `Name (@username)`, in order).
     not_allowed: Vec<String>,
-    /// The `AGENTS.md` files the held commits change (in order, each once).
+    /// The instructions (`is_instructions`) the held commits change (in order, each once).
     instructions: Vec<String>,
 }
 
@@ -413,7 +425,7 @@ fn add_once(list: &mut Vec<String>, who: &str) {
 /// whose own work is its own decision), and may change the channel (`access::may_change_channel`; never for another
 /// agent: the agent names the person a request came from). Its author must be the agent or that party, and its committer the agent (or that party, when
 /// Polybius commits for them what it signs); a commit crediting someone else by its `Author:` line (see `credit`) must
-/// have been asked for by a head, or credit that party or the agent. A commit that changes an `AGENTS.md` is held
+/// have been asked for by a head, or credit that party or the agent. A commit that changes instructions is held
 /// whatever else holds it (see `instructions_changed`). What was found, if anything is held.
 pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &User, tip: &str) -> Result<Option<Hold>, String> {
     let held: HashSet<String> = unmerged::held(state, copy.channel.id).await.into_iter().map(|u| u.branch).collect();
@@ -493,7 +505,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         let (committer_name, committer_address) = (&commit.committer.0, &commit.committer.1);
         let committer_fits =
             agent.is(committer_name, committer_address) || (commits_for && is_party(committer_name, committer_address));
-        // (Each `AGENTS.md` it changes holds it, whatever else.)
+        // (Each instructions file it changes holds it, whatever else.)
         let changes = instructions.get(&commit.id);
         for file in changes.into_iter().flatten() {
             add_once(&mut hold.instructions, file);
@@ -575,7 +587,7 @@ pub(crate) struct Held {
     /// For whom they were made who may not change the channel (`Name (@username)`).
     #[serde(default)]
     pub not_allowed: Vec<String>,
-    /// The `AGENTS.md` files they change (each held for it, whatever else).
+    /// The instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/…`) they change (each held for it, whatever else).
     #[serde(default)]
     pub instructions: Vec<String>,
     /// Once approved, where they went.
@@ -601,7 +613,7 @@ impl Held {
         }
     }
 
-    /// Whether they are held only for the `AGENTS.md` files they change: the channel's leads and the heads decide them,
+    /// Whether they are held only for the instructions they change: the channel's leads and the heads decide them,
     /// in the channel, as a proposal for its instructions. (Held for their authorship too, the heads decide.)
     pub(crate) fn for_instructions_only(&self) -> bool {
         !self.instructions.is_empty()
@@ -779,7 +791,7 @@ pub(super) async fn hold(
     let ids: Vec<String> = hold.commits.iter().map(|c| c.id.clone()).collect();
     let again = ids.iter().all(|id| waiting.contains(id) || denied.contains(id));
     let refused = again && ids.iter().any(|id| denied.contains(id));
-    // (Held only for the `AGENTS.md` files they change: the channel's leads and the heads decide.)
+    // (Held only for the instructions they change: the channel's leads and the heads decide.)
     let instructions_only = !hold.instructions.is_empty()
         && hold.attributed_to.is_empty()
         && hold.not_allowed.is_empty()
@@ -1163,6 +1175,18 @@ mod tests {
         let bo = Person::of(&user("bo", "Bo", None), "https://chat.example.com");
         assert!(bo.is("Bo", "bo@chat.example.com"));
         assert!(!bo.is("Bo", "42+adagh@users.noreply.github.com"));
+    }
+
+    #[test]
+    fn an_agents_instructions_are_its_md_files_and_claude_folders_anywhere() {
+        for held in
+            ["AGENTS.md", "docs/AGENTS.md", "CLAUDE.md", "a/b/CLAUDE.md", ".claude/settings.json", "web/.claude/agents/x.md"]
+        {
+            assert!(is_instructions(held), "{held}");
+        }
+        for free in ["README.md", "agents.md", "claude.md", "src/claude.rs", ".claude", "x/.claudeignore", "my.claude/a"] {
+            assert!(!is_instructions(free), "{free}");
+        }
     }
 
     #[test]

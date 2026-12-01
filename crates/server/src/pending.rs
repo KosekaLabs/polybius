@@ -85,6 +85,17 @@ pub async fn forget_channel(db: &Db, channel_id: Id) {
     }
 }
 
+/// Forgets what was asked of the agent `agent` in a channel's places (it was taken out of the channel); what was
+/// asked of the others there stays.
+pub async fn forget_channel_of(db: &Db, agent: Id, channel_id: Id) {
+    let conn = db.conn().await;
+    let forgotten =
+        conn.execute("DELETE FROM agent_pending WHERE channel_id = ?1 AND agent_id = ?2", (channel_id, agent)).await;
+    if let Err(e) = forgotten {
+        tracing::error!("Could not forget the requests to agent {agent} in channel {channel_id}: {e}");
+    }
+}
+
 /// Every request kept, oldest first.
 pub async fn all(db: &Db) -> Vec<Pending> {
     let conn = db.conn().await;

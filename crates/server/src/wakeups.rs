@@ -363,6 +363,11 @@ async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs:
     let Some((own, config)) = crate::told::as_agent(state, agent, what).await else { return };
     let Ok(Some(asker)) = crate::auth::user_by_id(&own.db, asker).await else { return };
     let Ok(Some(channel)) = crate::chat::channel_by_id(&own.db, place.0).await else { return };
+    // (Never in a channel archived since, or one it was taken out of: nothing of it runs there again.)
+    if channel.archived_at.is_some() || !channel.members.contains(&agent.id) {
+        tracing::info!("{} no longer works in channel {}: it does not carry on there", agent.username, channel.id);
+        return;
+    }
     let words = |_: bool| words.to_owned();
     crate::told::deliver_as_work(&own, &config, agent, &asker, &channel, place.1, &words, SERVING_WAIT, what).await;
 }
