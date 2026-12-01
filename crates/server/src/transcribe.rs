@@ -25,9 +25,10 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use polybius_protocol::{Standing, Transcription, access::Act};
+use polybius_protocol::{Correction, Standing, Transcription, access::Act};
 
 mod blocks;
+mod corrections;
 mod kernel;
 mod level;
 pub mod live;
@@ -41,7 +42,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     db::{set_setting, setting},
-    error::ApiResult,
+    error::{ApiError, ApiResult},
 };
 
 /// The model, as its folder is named.
@@ -245,7 +246,12 @@ async fn part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<H
     if !on(state).await {
         return Err("transcription is off".into());
     }
-    worker::transcribe(state, &ask, wait).await
+    let mut heard = worker::transcribe(state, &ask, wait).await?;
+    // (The admins' corrections, on every transcript as it is heard.)
+    if let Some(heard) = heard.as_mut() {
+        corrections::apply(&corrections::kept(state).await, &mut heard.words);
+    }
+    Ok(heard)
 }
 
 /// Where transcription stands now.
@@ -269,7 +275,12 @@ async fn standing(state: &AppState) -> Standing {
 
 /// What the admins see.
 async fn overview(state: &AppState) -> Transcription {
-    Transcription { on: switched_on(state).await, stands: standing(state).await, busy_file: worker::busy_file(state).await }
+    Transcription {
+        on: switched_on(state).await,
+        stands: standing(state).await,
+        busy_file: worker::busy_file(state).await,
+        corrections: corrections::kept(state).await,
+    }
 }
 
 /// `GET /api/transcription`: how voice messages are transcribed (the admins).
@@ -289,6 +300,25 @@ pub async fn edit(
     switch(&state, form.on).await?;
     tracing::info!("{} turned transcription {}", me.username, if form.on { "on" } else { "off" });
     let text = format!("Turned transcription {}.", if form.on { "on" } else { "off" });
+    crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text))
+        .await;
+    Ok(Json(overview(&state).await))
+}
+
+/// `PUT /api/transcription/corrections`: an admin sets the corrections applied to every transcript (all of them: those
+/// left out go).
+pub async fn edit_corrections(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(given): Json<Vec<Correction>>,
+) -> ApiResult<Json<Transcription>> {
+    crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
+    let given: Vec<Correction> =
+        given.into_iter().map(|c| Correction { wrong: c.wrong.trim().to_owned(), right: c.right.trim().to_owned() }).collect();
+    polybius_protocol::check_corrections(&given).map_err(|problem| ApiError::BadRequest(problem.into()))?;
+    corrections::keep(&state, &given).await?;
+    tracing::info!("{} set {} transcription corrections", me.username, given.len());
+    let text = format!("Set the transcription's corrections ({}).", given.len());
     crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text))
         .await;
     Ok(Json(overview(&state).await))
@@ -558,6 +588,37 @@ mod tests {
         // As many as people say, or too little speech to tell: nothing.
         assert_eq!(too_short(&heard(120, 60.0)), None);
         assert_eq!(too_short(&heard(2, 15.0)), None);
+    }
+
+    #[tokio::test]
+    async fn only_the_admins_keep_the_corrections() {
+        let (state, data, users) = crate::deploy::tests::people("transcription-corrections").await;
+        let (admin, member, agent) = (&users[0], &users[1], &users[3]);
+        let correction = |wrong: &str, right: &str| Correction { wrong: wrong.into(), right: right.into() };
+        let wanted = vec![correction(" Polybus ", "Polybius"), correction("bo cy", "Bocy")];
+        for who in [member, agent] {
+            let set = edit_corrections(State(state.clone()), CurrentUser(who.clone()), Json(wanted.clone())).await;
+            assert!(matches!(set, Err(ApiError::Forbidden(_))));
+        }
+        assert!(corrections::kept(&state).await.is_empty());
+        // Checked: a wrong spelling twice (whatever its case and spaces), a side with no word.
+        for bad in [vec![correction("Bo  Cy", "x"), correction("bo cy", "y")], vec![correction("Bo", "...")]] {
+            let set = edit_corrections(State(state.clone()), CurrentUser(admin.clone()), Json(bad)).await;
+            assert!(matches!(set, Err(ApiError::BadRequest(_))));
+        }
+        // Kept trimmed, and shown to the admins; all of them replaced at each change, none taking the setting away.
+        let set = edit_corrections(State(state.clone()), CurrentUser(admin.clone()), Json(wanted)).await.unwrap().0;
+        let kept = vec![correction("Polybus", "Polybius"), correction("bo cy", "Bocy")];
+        assert_eq!(set.corrections, kept);
+        assert_eq!(view(State(state.clone()), CurrentUser(admin.clone())).await.unwrap().0.corrections, kept);
+        let mut heard = vec![Word { from: 0.0, to: 0.4, text: "polybus!".into() }];
+        corrections::apply(&corrections::kept(&state).await, &mut heard);
+        assert_eq!(heard[0].text, "Polybius!");
+        let cleared = edit_corrections(State(state.clone()), CurrentUser(admin.clone()), Json(vec![])).await.unwrap().0;
+        assert!(cleared.corrections.is_empty());
+        assert!(corrections::kept(&state).await.is_empty());
+        assert_eq!(setting(&state.accounts, corrections::SETTING).await.unwrap(), None);
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]

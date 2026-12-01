@@ -6,6 +6,10 @@ How voice messages get their transcripts on the server itself: the model, turnin
 
 Voice messages are transcribed on the server itself, so no recording leaves it: Parakeet Redux (Parakeet TDT 0.6B v3 with ternary weights, open weights under CC BY 4.0), run by Polybius's own code on the server's processor, two of its cores at the lowest priority; no graphics card is needed. It hears some twenty-five European languages (English, French, German, Spanish, Dutch, Italian, Portuguese, Polish and others), and finds the one spoken by itself. An admin turns it on or off in the server's settings (Transcription card) or with `polybius transcription on|off`: on, the model's files (about 180 MB) are downloaded if need be and the model is loaded in a process of its own, which keeps it; off, that process ends. `polybius transcription` says where it stands. A command of the server's may transcribe instead, when its configuration names one (`POLYBIUS_TRANSCRIBE`).
 
+## Corrections
+
+An admin keeps corrections in the server's settings (Transcription card): one a line, what the model writes wrongly, then `=>` and what it should be, a name it does not know say. They are applied to every transcript the model makes, as it is made (voice messages, files, agents' transcriptions; not to a server command's): whole words in a row, whatever their case, the punctuation around them kept.
+
 ## The busy file
 
 The processor is shared with other work (a training that times itself, say). `polybius transcription busy-file PATH` names a file: while it exists, the model is not loaded, and voice messages wait for it; once it is gone, they are transcribed. `none` takes it back.

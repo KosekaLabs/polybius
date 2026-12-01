@@ -2425,5 +2425,12 @@
 	"How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, sessions and rights.": "Le nom par lequel on le mentionne, en @identifiant : lettres minuscules, chiffres, points, tirets et tirets bas. Il a ses propres dossiers, sa mémoire, ses sessions et ses droits.",
 	"Once it is made, set up its provider, its key and its model in its setup.": "Une fois créé, réglez son fournisseur, sa clé et son modèle dans sa configuration.",
 	"Once it is made, sign it in to its own Claude account in its setup.": "Une fois créé, connectez-le à son propre compte Claude dans sa configuration.",
-	"my provider could not be read on this server (it is said in its log)": "mon fournisseur n’a pas pu être lu sur ce serveur (son journal dit pourquoi)"
+	"my provider could not be read on this server (it is said in its log)": "mon fournisseur n’a pas pu être lu sur ce serveur (son journal dit pourquoi)",
+	"Corrections": "Corrections",
+	"One a line: what the model writes wrongly, then => and what it should be (a name it does not know, say). Applied to every transcript as it is made, whole words whatever their case.": "Une par ligne : ce que le modèle écrit mal, puis => et ce qu’il faut écrire (un nom qu’il ne connaît pas, par exemple). Appliquées à chaque transcription à mesure qu’elle se fait, à des mots entiers, quelle que soit leur casse.",
+	"Each line is a correction: what the model writes, then => and what it should be.": "Chaque ligne est une correction : ce que le modèle écrit, puis => et ce qu’il faut écrire.",
+	"500 corrections at most.": "500 corrections au plus.",
+	"Each side of a correction holds a word at least.": "Chaque côté d’une correction contient au moins un mot.",
+	"Each side of a correction is 100 characters at most.": "Chaque côté d’une correction fait 100 caractères au plus.",
+	"Each wrong spelling is corrected once.": "Chaque faute n’est corrigée qu’une fois."
 }
