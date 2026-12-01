@@ -53,6 +53,11 @@ const PASSES: usize = 3;
 const LOCKED: &str = "is locked there (a namespace made inside the container holds its own copy of it, which cannot be \
     undone from outside): it stays until the processes in that namespace end";
 
+/// Why a mount stays where it was to be detached: what the name of its place reaches there is another mount (one
+/// mounted over it, or moved there meanwhile), which is never detached in its stead.
+const COVERED: &str = "is under another mount there (something else is mounted over it, or was moved there meanwhile), \
+    which is never detached in its stead";
+
 /// A namespace as the kernel tells it apart: its file's device and inode.
 type Namespace = (u64, u64);
 
@@ -109,9 +114,13 @@ fn withdraw_now(root: &Held, folders: &[PathBuf]) -> Result<usize, String> {
         }
         for (container, points) in &bound {
             taken.insert(container.namespace);
-            match container.detach(root, &own, points) {
-                Ok(true) => why.insert(container.namespace, LOCKED.to_owned()),
-                Ok(false) => why.remove(&container.namespace),
+            // (One under another mount is never reached by its name: what is over it stays, and so does it, said.)
+            let open: Vec<Bound> = points.iter().filter(|p| !p.covered).cloned().collect();
+            let covered = points.iter().any(|p| p.covered).then_some(COVERED);
+            let detached = if open.is_empty() { Ok(None) } else { container.detach(root, &own, &open) };
+            match detached.map(|stays| stays.or(covered)) {
+                Ok(Some(stays)) => why.insert(container.namespace, stays.to_owned()),
+                Ok(None) => why.remove(&container.namespace),
                 Err(problem) => why.insert(container.namespace, format!("could not be detached: {problem}")),
             };
         }
@@ -153,6 +162,8 @@ fn namespace(path: &str) -> std::io::Result<Namespace> {
 struct Mount {
     /// Its number in the table, as `statx` tells it (`STATX_MNT_ID`).
     id: u64,
+    /// The number of the mount it is mounted on.
+    parent: u64,
     device: String,
     root: PathBuf,
     point: PathBuf,
@@ -163,10 +174,10 @@ fn mounts(mountinfo: &str) -> Vec<Mount> {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(' ');
-            let id = fields.next()?.parse().ok()?;
-            let (device, root, point) = (fields.nth(1)?, fields.next()?, fields.next()?);
+            let (id, parent) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+            let (device, root, point) = (fields.next()?, fields.next()?, fields.next()?);
             let unescaped = |field: &str| PathBuf::from(crate::monitor::unescape(field));
-            Some(Mount { id, device: device.to_owned(), root: unescaped(root), point: unescaped(point) })
+            Some(Mount { id, parent, device: device.to_owned(), root: unescaped(root), point: unescaped(point) })
         })
         .collect()
 }
@@ -198,25 +209,29 @@ fn sources_in(mountinfo: &str, folders: &[PathBuf]) -> Vec<Source> {
     sources
 }
 
-/// A mount of a container's that shows something of a channel: where, and its number in the table.
-#[derive(Debug, PartialEq, Eq)]
+/// A place in a container where a mount shows something of a channel: the number in the table of the mount on top
+/// there (the one its name reaches), and whether that one is another (`covered`: something else mounted over it).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Bound {
     id: u64,
     point: PathBuf,
+    covered: bool,
 }
 
-/// Where a container's mount table (`mountinfo`) shows something of `sources`, the deepest first: at each place, the
-/// last of those mounted there (over the others, the one its name reaches).
+/// Where a container's mount table (`mountinfo`) shows something of `sources`, the deepest first, with the mount on top
+/// at each place: the one mounted there that no other mounted there is mounted on (told by their parents, never by
+/// their order in the table, which a mount moved beneath another does not keep).
 fn bound(mountinfo: &str, sources: &[Source]) -> Vec<Bound> {
+    let mounts = mounts(mountinfo);
+    let of = |mount: &Mount| sources.iter().any(|s| s.device == mount.device && mount.root.starts_with(&s.root));
     let mut points: Vec<Bound> = Vec::new();
-    for mount in mounts(mountinfo) {
-        if !sources.iter().any(|s| s.device == mount.device && mount.root.starts_with(&s.root)) {
+    for mount in mounts.iter().filter(|m| of(m)) {
+        if points.iter().any(|p| p.point == mount.point) {
             continue;
         }
-        match points.iter_mut().find(|p| p.point == mount.point) {
-            Some(over) => over.id = mount.id,
-            None => points.push(Bound { id: mount.id, point: mount.point }),
-        }
+        let here: Vec<&Mount> = mounts.iter().filter(|m| m.point == mount.point).collect();
+        let top = here.iter().copied().rfind(|m| !here.iter().any(|over| over.parent == m.id)).unwrap_or(mount);
+        points.push(Bound { id: top.id, point: mount.point.clone(), covered: !of(top) });
     }
     points.sort_by_key(|p| std::cmp::Reverse(p.point.components().count()));
     points
@@ -251,12 +266,12 @@ impl Container {
     }
 
     /// Detaches `points` there, entering it through the first of its processes still there under `root` that lets it.
-    /// Answers whether one of them stays locked there (see `LOCKED`).
-    fn detach(&self, root: &Held, own: &Own, points: &[Bound]) -> Result<bool, String> {
+    /// Answers why one of them stays there, if one does (see `LOCKED`, `COVERED`).
+    fn detach(&self, root: &Held, own: &Own, points: &[Bound]) -> Result<Option<&'static str>, String> {
         let mut problem = None;
         for member in self.pids.iter().filter_map(|&pid| Member::open(pid, root, self.namespace, own)) {
             match member.detach(own, points) {
-                Ok(locked) => return Ok(locked),
+                Ok(stays) => return Ok(stays),
                 Err(e) => {
                     problem.get_or_insert(format!("through process {}, {e}", member.pid));
                 }
@@ -342,8 +357,8 @@ impl Member {
 
     /// Enters its container (its user namespace, when not the server's own, and its mount namespace, at once, through
     /// its pidfd) in a process forked for it, and detaches each of `points` there, in their order (the deepest first).
-    /// Answers whether one stays locked there (see `LOCKED`).
-    fn detach(&self, own: &Own, points: &[Bound]) -> Result<bool, String> {
+    /// Answers why one stays there, if one does (see `LOCKED`, `COVERED`).
+    fn detach(&self, own: &Own, points: &[Bound]) -> Result<Option<&'static str>, String> {
         // (Read again now, while it is known to be this process: never the server's own mount namespace.)
         let read = |kind: &str| namespace(&format!("/proc/{}/ns/{kind}", self.pid));
         let (mount, user) = (read("mnt"), read("user"));
@@ -358,7 +373,7 @@ impl Member {
         let flags = libc::CLONE_NEWNS | if user == own.user { 0 } else { libc::CLONE_NEWUSER };
         // (Each by the folder it lies in, its name there and its number: see `Member::detach`'s steps in the child.)
         let mut targets: Vec<(CString, CString, u64)> = Vec::new();
-        for Bound { id, point } in points {
+        for Bound { id, point, .. } in points {
             let (Some(parent), Some(name)) = (point.parent(), point.file_name()) else { continue };
             let text = |part: &[u8]| CString::new(part).map_err(|e| e.to_string());
             targets.push((text(parent.as_os_str().as_bytes())?, text(name.as_bytes())?, *id));
@@ -409,7 +424,11 @@ impl Member {
                             &raw mut seen,
                         );
                         if asked != 0 || seen.stx_mask & mask == 0 || seen.stx_mnt_id != *id {
+                            // (Not the mount read: another over it, or it moved meanwhile. Said, unless one is locked.)
                             libc::close(folder);
+                            if code == 0 {
+                                code = 2;
+                            }
                             continue;
                         }
                         libc::umount2(name.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW)
@@ -425,7 +444,7 @@ impl Member {
                             // (Gone meanwhile, with what it was under.)
                             libc::ENOENT => {}
                             // (Not a mount there any more, or locked there: the table read again tells.)
-                            libc::EINVAL if code == 0 => code = 1,
+                            libc::EINVAL if code <= 2 => code = 1,
                             libc::EINVAL => {}
                             errno => code = DETACH + errno.clamp(1, 127),
                         }
@@ -443,8 +462,9 @@ impl Member {
         };
         let error = |code: i32| std::io::Error::from_raw_os_error(code);
         match code {
-            0 => Ok(false),
-            1 => Ok(true),
+            0 => Ok(None),
+            1 => Ok(Some(LOCKED)),
+            2 => Ok(Some(COVERED)),
             ENTER..DETACH => Err(format!("its namespaces could not be entered ({})", error(code - ENTER))),
             DETACH..=255 => Err(format!("a mount could not be detached there ({})", error(code - DETACH))),
             _ => Err("its process ended badly".into()),
@@ -533,19 +553,31 @@ mod tests {
         let abc = sources_in(OWN, &[PathBuf::from("/srv/ws/channels/abc")]);
         assert_eq!(bound(table, &abc), [PathBuf::from("/workspace/team.data")]);
         assert!(bound(table, &sources).is_empty());
-        // Each with its number in the table; two mounted at one place, the last (over the other, what its name reaches).
+        // Each with the number of the mount on top at its place, told by parents, never by order: the one no other
+        // mounted there is mounted on (listed first here, as a mount moved beneath another leaves it); another's mount
+        // over the channel's, said covered, and never detached in its stead.
         let table = "\
             1 0 0:50 / / rw - tmpfs tmpfs rw\n\
+            57 41 8:3 /ws/channels/abcd/copies/ada@team-2 /workspace/team rw - ext4 /dev/sdb1 rw\n\
             41 1 8:3 /ws/channels/abcd/copies/ada@team-1 /workspace/team rw - ext4 /dev/sdb1 rw\n\
-            57 1 8:3 /ws/channels/abcd/copies/ada@team-2 /workspace/team rw - ext4 /dev/sdb1 rw\n\
-            60 1 8:3 /ws/channels/abcd/data /workspace/team.data rw - ext4 /dev/sdb1 rw\n";
+            60 1 8:3 /ws/channels/abcd/data /workspace/team.data rw - ext4 /dev/sdb1 rw\n\
+            70 60 8:2 /elsewhere /workspace/team.data rw - ext4 /dev/sda2 rw\n\
+            80 1 8:3 /ws/channels/abcd/repository.git /workspace/team.git ro - ext4 /dev/sdb1 rw\n\
+            81 80 8:3 /ws/channels/abcd/repository.git /workspace/team.git ro - ext4 /dev/sdb1 rw\n";
         assert_eq!(
             super::bound(table, &sources),
             [
-                Bound { id: 57, point: PathBuf::from("/workspace/team") },
-                Bound { id: 60, point: PathBuf::from("/workspace/team.data") }
+                Bound { id: 57, point: PathBuf::from("/workspace/team"), covered: false },
+                Bound { id: 70, point: PathBuf::from("/workspace/team.data"), covered: true },
+                Bound { id: 81, point: PathBuf::from("/workspace/team.git"), covered: false },
             ]
         );
+        // Another's mount under the channel's: the channel's on top, detached alone.
+        let table = "\
+            1 0 0:50 / / rw - tmpfs tmpfs rw\n\
+            90 1 8:2 /elsewhere /workspace/team rw - ext4 /dev/sda2 rw\n\
+            91 90 8:3 /ws/channels/abcd /workspace/team rw - ext4 /dev/sdb1 rw\n";
+        assert_eq!(super::bound(table, &sources), [Bound { id: 91, point: PathBuf::from("/workspace/team"), covered: false }]);
         assert!(among(Path::new("/srv/ws/channels/abc/data/out.json"), &[PathBuf::from("/srv/ws/channels/abc")]));
         assert!(!among(Path::new("/srv/ws/channels/abcd"), &[PathBuf::from("/srv/ws/channels/abc")]));
     }
@@ -559,7 +591,7 @@ mod tests {
         let held = Held::open(std::process::id()).unwrap();
         assert!(containers_under(&held, &own).iter().all(|c| !c.pids.contains(&me) && c.namespace != own.mount));
         assert!(Member::open(me, &held, own.mount, &own).is_none(), "never opened as a container's");
-        let tmp = [Bound { id: 1, point: PathBuf::from("/tmp") }];
+        let tmp = [Bound { id: 1, point: PathBuf::from("/tmp"), covered: false }];
         assert!(Member::opened(me).unwrap().detach(&own, &tmp).unwrap_err().contains("server's own"));
         let folder = std::env::temp_dir().join(format!("polybius-withdraw-own-{me}"));
         std::fs::create_dir_all(&folder).unwrap();
