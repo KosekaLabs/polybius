@@ -309,6 +309,33 @@ pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
     held
 }
 
+/// Takes `folders` away from the containers of the agent `agent`'s jobs at once (see `withdraw`): a job whose container
+/// they cannot be taken from (its keeper not held, or the withdraw failed) is stopped (`why`), never left with them.
+/// Answers how many were stopped.
+pub async fn withdraw_from_jobs(agent: Id, folders: &[PathBuf], why: &str) -> usize {
+    let jobs: Vec<(i64, Option<crate::processes::Held>)> = live()
+        .iter()
+        .filter(|((of, _), _)| *of == agent)
+        .filter_map(|((_, id), job)| Some((*id, job.input.as_ref()?.process())))
+        .collect();
+    let mut failed = Vec::new();
+    for (id, held) in jobs {
+        let problem = match held {
+            None => "its keeper is not held".to_owned(),
+            Some(held) => match crate::withdraw::withdraw(held, folders.to_vec()).await {
+                Ok(_) => continue,
+                Err(problem) => problem,
+            },
+        };
+        tracing::error!("Agent {agent}'s job {id} is stopped: what was taken from it could not be ({problem})");
+        failed.push(id);
+    }
+    if failed.is_empty() {
+        return 0;
+    }
+    stop_where(agent, |standing| failed.contains(&standing.id), why)
+}
+
 /// A job or a watch going on in this server, by its agent and its id.
 struct Live {
     state: AppState,
@@ -1586,6 +1613,43 @@ mod tests {
         assert_eq!(stop_in(here.agent.id, 99, folders, None, why), 0, "no jail: told only by where it was set");
         assert_eq!(stop_in(here.agent.id, 99, folders, Some(&bare(&root)), why), 1);
         assert_eq!(ended(before).await["state"], "was stopped: Ada took you out of #garden");
+        calls.set_jail(Some(bare(&root)));
+        let listed = run(&calls, "jobs", json!({})).await.unwrap();
+        let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside).cloned().unwrap();
+        assert_eq!(other["state"], "running", "the other goes on");
+        run(&calls, "jobs", json!({ "stop": outside })).await.unwrap();
+        ended(outside).await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn what_is_taken_from_a_job_is_taken_from_its_container_or_it_stops() {
+        use crate::agent_tools::{
+            Calls, call,
+            tests::{caller, workspace},
+        };
+        // (Apart from the test above, which this one would overflow the stack of: its jobs numbered apart too.)
+        let (state, data, users) = workspace("agent-jobs-taken").await;
+        let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 2000)";
+        state.db.conn().await.execute(apart, ()).await.unwrap();
+        let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let calls = Calls::default();
+        let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
+        let ended = async |id: i64| {
+            for _ in 0..100 {
+                let listed = run(&calls, "jobs", json!({})).await.unwrap();
+                let job = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned().unwrap();
+                if job["state"] != "running" {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("job {id} did not end");
+        };
+        let root = data.join("jail");
+        let channel = root.join("channel");
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(&channel).unwrap();
         // The channel taken as a job begins (what runs the jobs narrowed between its being read and the job being live):
         // a job working in it is stopped at once, with an error; one elsewhere goes on, what was taken taken from it.
         let mut wide = bare(&root);
@@ -1616,12 +1680,20 @@ mod tests {
         let refused = settle_job(here.agent.id, unheld, std::slice::from_ref(&channel)).await.unwrap_err();
         assert!(refused.contains("could not be taken from the job's"), "{refused}");
         assert!(ended(unheld).await["state"].as_str().unwrap().contains("could not be taken from the job's"));
-        calls.set_jail(Some(bare(&root)));
-        let listed = run(&calls, "jobs", json!({})).await.unwrap();
-        let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside).cloned().unwrap();
-        assert_eq!(other["state"], "running", "the other goes on");
-        run(&calls, "jobs", json!({ "stop": outside })).await.unwrap();
-        ended(outside).await;
+        // Taken from all its jobs' containers at once (a session taken back after a restart): one whose keeper is not
+        // held is stopped, the others go on.
+        let held = json!({ "command": "sleep 600", "for": "held", "folder": root.join("home") });
+        let held = run(&calls, "job", held).await.unwrap()["job"].as_i64().unwrap();
+        let lost = json!({ "command": "sleep 600", "for": "lost", "folder": root.join("home") });
+        let lost = run(&calls, "job", lost).await.unwrap()["job"].as_i64().unwrap();
+        if let Some(job) = live().get_mut(&(here.agent.id, lost)) {
+            job.input = job.input.as_ref().map(crate::keeper::Input::unheld);
+        }
+        assert_eq!(withdraw_from_jobs(here.agent.id, std::slice::from_ref(&channel), "it could not lose #garden").await, 1);
+        assert_eq!(ended(lost).await["state"], "was stopped: it could not lose #garden");
+        assert!(running_jobs(here.agent.id).iter().any(|(id, ..)| *id == held), "the other goes on");
+        run(&calls, "jobs", json!({ "stop": held })).await.unwrap();
+        ended(held).await;
         let _ = std::fs::remove_dir_all(&data);
     }
 
