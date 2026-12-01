@@ -293,7 +293,15 @@ impl Standing {
 /// The processes the agent `agent`'s jobs going on in this server run their containers under (their keepers'): what is
 /// bound into them may be taken away at once (see `withdraw`).
 pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
-    live().iter().filter(|((of, _), _)| *of == agent).filter_map(|(_, job)| job.input.as_ref()?.process()).collect()
+    let mut held = Vec::new();
+    for ((_, id), job) in live().iter().filter(|((of, _), _)| *of == agent) {
+        let Some(input) = &job.input else { continue };
+        match input.process() {
+            Some(process) => held.push(process),
+            None => tracing::warn!("Agent {agent}'s job {id} has no keeper held: nothing can be taken from its container"),
+        }
+    }
+    held
 }
 
 /// A job or a watch going on in this server, by its agent and its id.
@@ -484,6 +492,43 @@ fn jail_of(calls: &crate::agent_tools::Calls) -> Result<std::sync::Arc<Jail>, St
     calls.jail().ok_or_else(|| "Jobs and watches need a session working in its container: this one has none.".into())
 }
 
+/// What `jail` (read as a job or a watch was being set) bound, on the server, that what runs the agent's jobs now
+/// (`calls`) no longer does: a channel taken from it meanwhile (see `work::withdraw_channel`, which narrows what runs
+/// the jobs before it looks at their containers). Read once the job or watch is in `live()`: so whichever comes first,
+/// the one that comes second sees the other, and nothing set while a channel is taken away keeps it.
+fn taken_since(jail: &std::sync::Arc<Jail>, calls: &crate::agent_tools::Calls) -> Vec<PathBuf> {
+    let Some(now) = calls.jail() else { return Vec::new() };
+    if std::sync::Arc::ptr_eq(jail, &now) {
+        return Vec::new();
+    }
+    let kept = |host: &PathBuf| now.binds.iter().any(|(_, bound)| bound == host);
+    jail.binds.iter().map(|(_, host)| host).filter(|host| !kept(host)).cloned().collect()
+}
+
+/// A job just begun (its id `id`) whose jail lost `taken` meanwhile (see `taken_since`): stopped if it works in what
+/// was taken (an error then, for the agent), else what was taken is taken from its container too.
+async fn settle_job(agent: Id, id: i64, taken: &[PathBuf]) -> Result<(), String> {
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let why = "the folder it was started in was taken from your container as it began";
+    if stop_where(agent, |standing| standing.id == id && standing.lies_in(taken, None), why) > 0 {
+        return Err(format!("The job could not start: {why}."));
+    }
+    let held = live().get(&(agent, id)).and_then(|job| job.input.as_ref()?.process());
+    let Some(held) = held else {
+        tracing::warn!("Agent {agent}'s job {id} has no keeper held: what was taken from it meanwhile stays in it");
+        return Ok(());
+    };
+    match crate::withdraw::withdraw(held, taken.to_vec()).await {
+        Ok(_) => Ok(()),
+        Err(problem) => {
+            tracing::error!("What was taken from agent {agent}'s container as its job {id} began stays in it: {problem}");
+            Ok(())
+        }
+    }
+}
+
 /// Whether a job of `agent` started from `place` still runs: that session's own copies stay while one does, as its
 /// container shows them (removed, its folder would be pulled from under it; see `Session::close`).
 pub fn runs_from(agent: Id, place: Place) -> bool {
@@ -564,6 +609,7 @@ pub(crate) async fn job(
         outcome: None,
     };
     follow_job(state, standing).await;
+    settle_job(caller.agent.id, id, &taken_since(&jail, calls)).await?;
     tracing::info!("{} started job {id} in channel {}", caller.agent.username, place.0);
     Ok(json!({
         "job": id,
@@ -825,6 +871,14 @@ pub(crate) async fn watch(
         outcome: None,
     };
     live().insert((caller.agent.id, id), Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
+    // (What it looks at taken from its container as it was set: it ends at once.)
+    let taken = taken_since(&jail, calls);
+    let why = "what it looks at was taken from your container as it was set";
+    if !taken.is_empty()
+        && stop_where(caller.agent.id, |standing| standing.id == id && standing.lies_in(&taken, None), why) > 0
+    {
+        return Err(format!("The watch could not be set: {why}."));
+    }
     poll_watches();
     Ok(json!({
         "watch": id,
@@ -1514,6 +1568,26 @@ mod tests {
         assert_eq!(stop_in(here.agent.id, 99, folders, None, why), 0, "no jail: told only by where it was set");
         assert_eq!(stop_in(here.agent.id, 99, folders, Some(&bare(&root)), why), 1);
         assert_eq!(ended(before).await["state"], "was stopped: Ada took you out of #garden");
+        // The channel taken as a job begins (what runs the jobs narrowed between its being read and the job being live):
+        // a job working in it is stopped at once, with an error; one elsewhere goes on, what was taken taken from it.
+        let mut wide = bare(&root);
+        wide.binds.push((channel.clone(), channel.clone()));
+        calls.set_jail(Some(wide));
+        let read = calls.jail().unwrap();
+        assert!(taken_since(&read, &calls).is_empty(), "nothing taken meanwhile");
+        calls.narrow_jail(std::slice::from_ref(&channel));
+        assert_eq!(taken_since(&read, &calls), std::slice::from_ref(&channel));
+        let caught = run(&calls, "job", json!({ "command": "sleep 600", "for": "as it is taken", "folder": channel })).await;
+        let caught = caught.unwrap()["job"].as_i64().unwrap();
+        let refused = settle_job(here.agent.id, caught, std::slice::from_ref(&channel)).await.unwrap_err();
+        assert!(refused.contains("taken from your container as it began"), "{refused}");
+        assert!(ended(caught).await["state"].as_str().unwrap().contains("taken from your container as it began"));
+        let spared = json!({ "command": "sleep 600", "for": "beside it", "folder": root.join("home") });
+        let spared = run(&calls, "job", spared).await.unwrap()["job"].as_i64().unwrap();
+        assert_eq!(settle_job(here.agent.id, spared, std::slice::from_ref(&channel)).await, Ok(()));
+        run(&calls, "jobs", json!({ "stop": spared })).await.unwrap();
+        ended(spared).await;
+        calls.set_jail(Some(bare(&root)));
         let listed = run(&calls, "jobs", json!({})).await.unwrap();
         let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside).cloned().unwrap();
         assert_eq!(other["state"], "running", "the other goes on");

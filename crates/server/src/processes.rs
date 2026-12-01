@@ -45,10 +45,18 @@ impl Held {
         self.fd.as_raw_fd()
     }
 
-    /// Whether it is still there (it may be signalled: a signal of none only asks).
+    /// Whether it is still there: a signal of none only asks, and only its having ended (`ESRCH`) says it is gone (one
+    /// the server may not signal is there all the same).
     pub fn alive(&self) -> bool {
         // SAFETY: `pidfd_send_signal` with no signal sends nothing; its fd is ours, and open.
-        unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.fd(), 0, std::ptr::null::<()>(), 0) == 0 }
+        let asked = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.fd(), 0, std::ptr::null::<()>(), 0) };
+        asked == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    /// The same pidfd under another number: what a process held looks like once its number is another's.
+    #[cfg(test)]
+    pub fn numbered(&self, pid: u32) -> Held {
+        Held { pid, fd: self.fd.clone() }
     }
 }
 

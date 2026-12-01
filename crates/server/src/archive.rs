@@ -207,6 +207,11 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 /// requests, the agent's records there, the drafts and read marks, who was and is in it, its repository with what
 /// lies beside it, its picture, its data folder, and the agent's copies of it. The agent's work there is stopped
 /// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
+///
+/// Should its rows fail to go (all of them go together, or none), the channel stays as it was, files included, and so
+/// do what was asked of its agents there and their copies of it (on disk, as they were; their sessions let go of
+/// them, nothing of them brought in). What was stopped stays stopped: their pieces of work and jobs there, and what
+/// their containers showed of it, until those are made anew showing it again, once they are idle.
 pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     heads_only(me, Act::DeleteChannel)?;
     // Nothing the agent does there lands in what goes. (Who is in it now: an archived channel's were taken out of it
@@ -220,20 +225,12 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         // Nothing writes in its repository meanwhile (what is being written there is dropped with it).
         let lock = state.git.push_lock(id);
         let _held = lock.lock().await;
-        let messages: Vec<Id> = {
-            let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT id FROM messages WHERE channel_id = ?1", [id]).await?;
-            let mut messages = Vec::new();
-            while let Some(row) = rows.next().await? {
-                messages.push(row.get(0)?);
-            }
-            messages
-        };
-        crate::files::delete_for(&state.db, &state.layout.files(), &messages).await?;
-        crate::comments::forget(&state.db, &messages).await?;
         let conn = state.db.conn().await;
         conn.execute("BEGIN", ()).await?;
+        let mut attachments = Vec::new();
         let done = async {
+            // (Its files' rows go with the rest; the files themselves once that is in.)
+            attachments = crate::files::take_off_channel(&conn, id).await?;
             let in_channel = "SELECT id FROM messages WHERE channel_id = ?1";
             let pulls = "SELECT id FROM pull_requests WHERE channel_id = ?1";
             for statement in [
@@ -244,12 +241,14 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
                 format!("DELETE FROM agent_requests WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM message_edits WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM line_comments WHERE pull_id IN ({pulls})"),
+                format!("DELETE FROM line_comments WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM reviews WHERE pull_id IN ({pulls})"),
                 "DELETE FROM pull_requests WHERE channel_id = ?1".into(),
                 "DELETE FROM messages WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_sessions WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_posts WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_pending WHERE channel_id = ?1".into(),
+                "DELETE FROM agent_answered WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_branches WHERE channel_id = ?1".into(),
                 // (Work asked here that went onto another channel's branch stays listed there, asked nowhere now.)
                 "UPDATE agent_branches SET place_channel = 0, place_thread = 0 WHERE place_channel = ?1".into(),
@@ -267,6 +266,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         .await;
         finish(&conn, done).await?;
         drop(conn);
+        crate::files::remove_stored(&state.layout.files(), &attachments).await;
         forget_in_access(&state.db, id).await;
         crate::agent_access::forget_channel(state, id).await;
         // (Its messages are no one's words any more, for the suggestions.)

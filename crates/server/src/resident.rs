@@ -663,6 +663,9 @@ pub fn spawn(
     };
     // (Held at once: not waited for yet, its number is its own.)
     let root = child.id().and_then(crate::processes::Held::open);
+    if root.is_none() {
+        tracing::warn!("Agent {agent}'s session process could not be held: nothing can be taken from its container at once");
+    }
     let session =
         new_session(agent, focus, limits, protocol, Input::Pipe(stdin), root, State::new(Instant::now()), events.clone());
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
@@ -768,6 +771,9 @@ pub(crate) async fn attach(
         return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
     }
     let input = link.input();
+    if input.process().is_none() {
+        tracing::warn!("Agent {agent}'s session keeper could not be held: nothing can be taken from its container at once");
+    }
     let session =
         new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), input.process(), state, events.clone());
     if adopted {
