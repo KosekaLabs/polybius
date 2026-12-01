@@ -94,7 +94,10 @@ pub async fn choices(state: &AppState, user: &User) -> Choices {
     let get = |key: String| async move { crate::db::setting(&state.accounts, &key).await.ok().flatten() };
     let name = get(name_key(user.id)).await.filter(|n| !n.is_empty()).unwrap_or(derived.name);
     let host = crate::repos::host_of(&state.public_origin);
-    let chosen = get(email_key(user.id)).await.filter(|a| !a.is_empty());
+    // (One kept before what an address may be was narrowed, which it no longer may be, is as if not chosen: it never
+    // reaches the signers' list.)
+    let chosen =
+        get(email_key(user.id)).await.filter(|a| polybius_protocol::clean_commit_email(a).is_ok_and(|a| !a.is_empty()));
     let address = match chosen {
         Some(chosen) if at_host(&chosen, host).is_some() => format!("{}@{host}", user.username),
         Some(chosen) => chosen,
@@ -803,6 +806,50 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn agents_of_two_workspaces_sign_under_one_handle_each_with_its_own_key() {
+        let two = crate::workspaces::tests::two("same-agent").await;
+        // Each workspace's agent made @aria (as each workspace's first agent is), each with its own key.
+        let mut agents = Vec::new();
+        for state in [&two.first, &two.second] {
+            let id = crate::accounts::add_agent(&state.accounts, state.workspace.id, "aria", "Aria").await.unwrap();
+            crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await.unwrap();
+            let aria = crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
+            ensure_key(state, &aria).await.unwrap();
+            agents.push((state, aria));
+        }
+        write_allowed_signers(&two.first).await;
+        let text = std::fs::read_to_string(allowed_signers_file(&two.first.layout)).unwrap();
+        let work = two.root.join("same-agent");
+        std::fs::create_dir_all(&work).unwrap();
+        assert!(git(&work, &["init", "--quiet"]).status.success());
+        let signers = format!("gpg.ssh.allowedSignersFile={}", allowed_signers_file(&two.first.layout).display());
+        for (state, aria) in &agents {
+            let host = crate::repos::host_of(&state.public_origin);
+            // Its line names its address, valid from the start (each the first to hold @aria in its workspace), with
+            // its own key.
+            let key = public_key(&state.layout, aria.id).unwrap();
+            let bare = key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+            let lines: Vec<&str> = text.lines().filter(|l| l.ends_with(&bare)).collect();
+            assert_eq!(lines, [format!("aria@{host} namespaces=\"git\" {bare}")], "{text}");
+            // And what it signs verifies, its signer named by that address.
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=Aria", "-c", &format!("user.email=aria@{host}"), "-c", "gpg.format=ssh"])
+                .args(["-c", &format!("user.signingkey={}", private_key(&state.layout, aria.id).display())])
+                .args(["commit", "--quiet", "--allow-empty", "-S", "-m", "Aria's"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let out = git(&work, &["-c", &signers, "log", "-1", "--format=%G? %GS"]);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("G aria@{host}"));
+        }
+    }
+
+    #[tokio::test]
     async fn a_person_chooses_how_their_commits_are_made() {
         let (state, data, users) = crate::deploy::tests::people("signing-choices").await;
         let (ada, claude) = (&users[0], &users[3]);
@@ -850,6 +897,10 @@ pub(crate) mod tests {
         assert_eq!(choices(&state, ada).await.identity.address, format!("ada@{host}"));
         let renamed = User { username: "adele".into(), ..ada.clone() };
         assert_eq!(choices(&state, &renamed).await.identity.address, format!("adele@{host}"));
+        // One kept before wildcards were refused is as if not chosen: it never names a signer.
+        crate::db::set_setting(&state.accounts, &email_key(ada.id), Some("*@example.com")).await.unwrap();
+        assert_eq!(choices(&state, ada).await.identity.address, derived.address);
+        crate::db::set_setting(&state.accounts, &email_key(ada.id), None).await.unwrap();
         // An agent's are its own, signed.
         let agent = choices(&state, claude).await;
         assert!(agent.sign && !agent.agents_commit);
