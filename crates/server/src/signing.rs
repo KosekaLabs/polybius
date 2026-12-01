@@ -94,7 +94,10 @@ pub async fn choices(state: &AppState, user: &User) -> Choices {
     let get = |key: String| async move { crate::db::setting(&state.accounts, &key).await.ok().flatten() };
     let name = get(name_key(user.id)).await.filter(|n| !n.is_empty()).unwrap_or(derived.name);
     let host = crate::repos::host_of(&state.public_origin);
-    let chosen = get(email_key(user.id)).await.filter(|a| !a.is_empty());
+    // (One kept before what an address may be was narrowed, which it no longer may be, is as if not chosen: it never
+    // reaches the signers' list.)
+    let chosen =
+        get(email_key(user.id)).await.filter(|a| polybius_protocol::clean_commit_email(a).is_ok_and(|a| !a.is_empty()));
     let address = match chosen {
         Some(chosen) if at_host(&chosen, host).is_some() => format!("{}@{host}", user.username),
         Some(chosen) => chosen,
@@ -850,6 +853,10 @@ pub(crate) mod tests {
         assert_eq!(choices(&state, ada).await.identity.address, format!("ada@{host}"));
         let renamed = User { username: "adele".into(), ..ada.clone() };
         assert_eq!(choices(&state, &renamed).await.identity.address, format!("adele@{host}"));
+        // One kept before wildcards were refused is as if not chosen: it never names a signer.
+        crate::db::set_setting(&state.accounts, &email_key(ada.id), Some("*@example.com")).await.unwrap();
+        assert_eq!(choices(&state, ada).await.identity.address, derived.address);
+        crate::db::set_setting(&state.accounts, &email_key(ada.id), None).await.unwrap();
         // An agent's are its own, signed.
         let agent = choices(&state, claude).await;
         assert!(agent.sign && !agent.agents_commit);
