@@ -79,7 +79,7 @@ fn withdraw_now(root: &Held, folders: &[PathBuf]) -> Result<usize, String> {
         if !root.alive() {
             return Ok(taken.len());
         }
-        let mut bound: Vec<(Container, Vec<PathBuf>)> = Vec::new();
+        let mut bound: Vec<(Container, Vec<Bound>)> = Vec::new();
         for container in containers_under(root, &own) {
             let Some(table) = container.table(root, &own) else { continue };
             if pass == 0 {
@@ -119,8 +119,8 @@ fn withdraw_now(root: &Held, folders: &[PathBuf]) -> Result<usize, String> {
     unreachable!("the last pass answers")
 }
 
-fn shown(paths: &[PathBuf]) -> String {
-    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+fn shown(points: &[Bound]) -> String {
+    points.iter().map(|p| p.point.display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
 /// The server's own: its mount and user namespaces, and its mount table.
@@ -151,6 +151,8 @@ fn namespace(path: &str) -> std::io::Result<Namespace> {
 /// A mount of a mount table (`/proc/<pid>/mountinfo`): its disk (`major:minor`), the folder of that disk it shows, and
 /// where it shows it.
 struct Mount {
+    /// Its number in the table, as `statx` tells it (`STATX_MNT_ID`).
+    id: u64,
     device: String,
     root: PathBuf,
     point: PathBuf,
@@ -160,10 +162,11 @@ fn mounts(mountinfo: &str) -> Vec<Mount> {
     mountinfo
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split(' ').skip(2);
-            let (device, root, point) = (fields.next()?, fields.next()?, fields.next()?);
+            let mut fields = line.split(' ');
+            let id = fields.next()?.parse().ok()?;
+            let (device, root, point) = (fields.nth(1)?, fields.next()?, fields.next()?);
             let unescaped = |field: &str| PathBuf::from(crate::monitor::unescape(field));
-            Some(Mount { device: device.to_owned(), root: unescaped(root), point: unescaped(point) })
+            Some(Mount { id, device: device.to_owned(), root: unescaped(root), point: unescaped(point) })
         })
         .collect()
 }
@@ -195,16 +198,27 @@ fn sources_in(mountinfo: &str, folders: &[PathBuf]) -> Vec<Source> {
     sources
 }
 
-/// Where a container's mount table (`mountinfo`) shows something of `sources`, the deepest first.
-fn bound(mountinfo: &str, sources: &[Source]) -> Vec<PathBuf> {
-    let mut points: Vec<PathBuf> = Vec::new();
+/// A mount of a container's that shows something of a channel: where, and its number in the table.
+#[derive(Debug, PartialEq, Eq)]
+struct Bound {
+    id: u64,
+    point: PathBuf,
+}
+
+/// Where a container's mount table (`mountinfo`) shows something of `sources`, the deepest first: at each place, the
+/// last of those mounted there (over the others, the one its name reaches).
+fn bound(mountinfo: &str, sources: &[Source]) -> Vec<Bound> {
+    let mut points: Vec<Bound> = Vec::new();
     for mount in mounts(mountinfo) {
-        let of = sources.iter().any(|s| s.device == mount.device && mount.root.starts_with(&s.root));
-        if of && !points.contains(&mount.point) {
-            points.push(mount.point);
+        if !sources.iter().any(|s| s.device == mount.device && mount.root.starts_with(&s.root)) {
+            continue;
+        }
+        match points.iter_mut().find(|p| p.point == mount.point) {
+            Some(over) => over.id = mount.id,
+            None => points.push(Bound { id: mount.id, point: mount.point }),
         }
     }
-    points.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    points.sort_by_key(|p| std::cmp::Reverse(p.point.components().count()));
     points
 }
 
@@ -238,7 +252,7 @@ impl Container {
 
     /// Detaches `points` there, entering it through the first of its processes still there under `root` that lets it.
     /// Answers whether one of them stays locked there (see `LOCKED`).
-    fn detach(&self, root: &Held, own: &Own, points: &[PathBuf]) -> Result<bool, String> {
+    fn detach(&self, root: &Held, own: &Own, points: &[Bound]) -> Result<bool, String> {
         let mut problem = None;
         for member in self.pids.iter().filter_map(|&pid| Member::open(pid, root, self.namespace, own)) {
             match member.detach(own, points) {
@@ -329,7 +343,7 @@ impl Member {
     /// Enters its container (its user namespace, when not the server's own, and its mount namespace, at once, through
     /// its pidfd) in a process forked for it, and detaches each of `points` there, in their order (the deepest first).
     /// Answers whether one stays locked there (see `LOCKED`).
-    fn detach(&self, own: &Own, points: &[PathBuf]) -> Result<bool, String> {
+    fn detach(&self, own: &Own, points: &[Bound]) -> Result<bool, String> {
         // (Read again now, while it is known to be this process: never the server's own mount namespace.)
         let read = |kind: &str| namespace(&format!("/proc/{}/ns/{kind}", self.pid));
         let (mount, user) = (read("mnt"), read("user"));
@@ -342,21 +356,23 @@ impl Member {
             return Err("it is the server's own mount namespace".into());
         }
         let flags = libc::CLONE_NEWNS | if user == own.user { 0 } else { libc::CLONE_NEWUSER };
-        // (Each by the folder it lies in and its name there: see `Member::detach`'s steps in the child.)
-        let mut targets: Vec<(CString, CString)> = Vec::new();
-        for point in points {
+        // (Each by the folder it lies in, its name there and its number: see `Member::detach`'s steps in the child.)
+        let mut targets: Vec<(CString, CString, u64)> = Vec::new();
+        for Bound { id, point } in points {
             let (Some(parent), Some(name)) = (point.parent(), point.file_name()) else { continue };
             let text = |part: &[u8]| CString::new(part).map_err(|e| e.to_string());
-            targets.push((text(parent.as_os_str().as_bytes())?, text(name.as_bytes())?));
+            targets.push((text(parent.as_os_str().as_bytes())?, text(name.as_bytes())?, *id));
         }
         // SAFETY: `open_how` is plain numbers, all of them zero a valid value.
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags = u64::try_from(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC).map_err(|e| e.to_string())?;
         how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: `statx` is plain numbers, all of them zero a valid value.
+        let mut seen: libc::statx = unsafe { std::mem::zeroed() };
         let pidfd = self.held.fd();
-        // SAFETY: the child forked here calls only `prctl`, `setns`, `openat2`, `fchdir`, `umount2` and `_exit`, plain
-        // system calls, on what was made before the fork (the pidfd, `how` and the paths, kept alive by this frame until
-        // it has been waited for).
+        // SAFETY: the child forked here calls only `prctl`, `setns`, `openat2`, `fchdir`, `statx`, `umount2`, `close`
+        // and `_exit`, plain system calls, on what was made before the fork (the pidfd, `how`, `seen` and the paths, kept
+        // alive by this frame until it has been waited for).
         let code = unsafe {
             let child = libc::fork();
             if child < 0 {
@@ -374,19 +390,38 @@ impl Member {
                 let mut code = 0;
                 // Each mount by a path followed through no link there (the container's own, which what runs in it may
                 // change at will, to have another detached instead): the folder it lies in opened through none
-                // (`RESOLVE_NO_SYMLINKS`), made the working folder, and the mount detached by its name in it, never
-                // following it if it is a link (`UMOUNT_NOFOLLOW`).
+                // (`RESOLVE_NO_SYMLINKS`) and made the working folder; then what its name there reaches, never
+                // following it if it is a link, is detached (`UMOUNT_NOFOLLOW`) only if it is the very mount read in
+                // the table (`statx`'s `STATX_MNT_ID`): folders above it renamed or moved meanwhile, it is left to the
+                // table read again.
                 let size = std::mem::size_of::<libc::open_how>();
-                for (parent, name) in &targets {
+                for (parent, name, id) in &targets {
                     let folder = libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, parent.as_ptr(), &raw const how, size);
-                    let detached = match libc::c_int::try_from(folder) {
-                        Ok(folder) if folder >= 0 && libc::fchdir(folder) == 0 => {
-                            libc::umount2(name.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW)
+                    let folder = libc::c_int::try_from(folder).unwrap_or(-1);
+                    let detached = if folder >= 0 && libc::fchdir(folder) == 0 {
+                        let mask = libc::STATX_MNT_ID;
+                        let asked = libc::syscall(
+                            libc::SYS_statx,
+                            libc::AT_FDCWD,
+                            name.as_ptr(),
+                            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+                            mask,
+                            &raw mut seen,
+                        );
+                        if asked != 0 || seen.stx_mask & mask == 0 || seen.stx_mnt_id != *id {
+                            libc::close(folder);
+                            continue;
                         }
-                        _ => -1,
+                        libc::umount2(name.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW)
+                    } else {
+                        -1
                     };
+                    let errno = if detached == 0 { 0 } else { *libc::__errno_location() };
+                    if folder >= 0 {
+                        libc::close(folder);
+                    }
                     if detached != 0 {
-                        match *libc::__errno_location() {
+                        match errno {
                             // (Gone meanwhile, with what it was under.)
                             libc::ENOENT => {}
                             // (Not a mount there any more, or locked there: the table read again tells.)
@@ -464,6 +499,7 @@ mod tests {
 
     #[test]
     fn what_is_bound_is_told_by_where_it_comes_from_never_by_its_name_there() {
+        let bound = |table: &str, sources: &[Source]| bound(table, sources).into_iter().map(|b| b.point).collect::<Vec<_>>();
         let sources = sources_in(OWN, &[PathBuf::from("/srv/ws/channels/abcd")]);
         // A container made while the channel was named `team`: renamed since, it is found all the same.
         let table = "\
@@ -497,6 +533,19 @@ mod tests {
         let abc = sources_in(OWN, &[PathBuf::from("/srv/ws/channels/abc")]);
         assert_eq!(bound(table, &abc), [PathBuf::from("/workspace/team.data")]);
         assert!(bound(table, &sources).is_empty());
+        // Each with its number in the table; two mounted at one place, the last (over the other, what its name reaches).
+        let table = "\
+            1 0 0:50 / / rw - tmpfs tmpfs rw\n\
+            41 1 8:3 /ws/channels/abcd/copies/ada@team-1 /workspace/team rw - ext4 /dev/sdb1 rw\n\
+            57 1 8:3 /ws/channels/abcd/copies/ada@team-2 /workspace/team rw - ext4 /dev/sdb1 rw\n\
+            60 1 8:3 /ws/channels/abcd/data /workspace/team.data rw - ext4 /dev/sdb1 rw\n";
+        assert_eq!(
+            super::bound(table, &sources),
+            [
+                Bound { id: 57, point: PathBuf::from("/workspace/team") },
+                Bound { id: 60, point: PathBuf::from("/workspace/team.data") }
+            ]
+        );
         assert!(among(Path::new("/srv/ws/channels/abc/data/out.json"), &[PathBuf::from("/srv/ws/channels/abc")]));
         assert!(!among(Path::new("/srv/ws/channels/abcd"), &[PathBuf::from("/srv/ws/channels/abc")]));
     }
@@ -510,7 +559,8 @@ mod tests {
         let held = Held::open(std::process::id()).unwrap();
         assert!(containers_under(&held, &own).iter().all(|c| !c.pids.contains(&me) && c.namespace != own.mount));
         assert!(Member::open(me, &held, own.mount, &own).is_none(), "never opened as a container's");
-        assert!(Member::opened(me).unwrap().detach(&own, &[PathBuf::from("/tmp")]).unwrap_err().contains("server's own"));
+        let tmp = [Bound { id: 1, point: PathBuf::from("/tmp") }];
+        assert!(Member::opened(me).unwrap().detach(&own, &tmp).unwrap_err().contains("server's own"));
         let folder = std::env::temp_dir().join(format!("polybius-withdraw-own-{me}"));
         std::fs::create_dir_all(&folder).unwrap();
         assert_eq!(withdraw(held.clone(), vec![folder.clone()]).await, Ok(0));

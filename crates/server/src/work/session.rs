@@ -2092,6 +2092,15 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     // agents worked unrestricted, with an approvals desk, gets none back: what its harness would ask is refused, until
     // it ends and the next starts unrestricted.)
     let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at.agent), Path::to_path_buf);
+    // (What ran its jobs as kept, without any channel taken from it since its record was written: then its container,
+    // which may show it still, is made anew once it is idle, below.)
+    let (jail, narrowed) = match record.tools.as_ref().and_then(|kept| kept.jail.clone()) {
+        Some(jail) => {
+            let (jail, narrowed) = kept_jail_now(state, me.id, jail).await;
+            (Some(jail), narrowed)
+        }
+        None => (None, false),
+    };
     let tools = match &record.tools {
         Some(kept) => {
             let caller = crate::agent_tools::Caller {
@@ -2102,7 +2111,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
                 request: None,
             };
             let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))?;
-            tools.set_jail(kept.jail.clone());
+            tools.set_jail(jail);
             Some(tools.reading_server(kept.reads_server).remembering(kept.memory))
         }
         None => None,
@@ -2213,7 +2222,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     tokio::spawn(task.follow(happenings, noted, finished));
     // A session another version kept renews itself once it has nothing to do: what it reaches of the update (its
     // container, its instructions) comes in then, its conversation going on.
-    if record.version.as_deref() != crate::deploy::COMMIT {
+    if record.version.as_deref() != crate::deploy::COMMIT || narrowed {
         resident::renew_when_idle(at.agent);
     }
     // It is told, into its turn under way, or with its next input.
@@ -2223,6 +2232,39 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     );
     note_for(Seat::new(focus, me.id), &told).await;
     Ok(())
+}
+
+/// What ran the agent `agent`'s jobs as its kept record says (`jail`), as it is now: without what it binds of a channel
+/// it no longer works in (archived, deleted or taken out of since the record was last written, which a narrowing does
+/// not do: see `Calls::narrow_jail`). Answers it, and whether anything was taken out of it. The channels not known (they
+/// could not be read), it keeps none of them.
+async fn kept_jail_now(state: &AppState, agent: Id, jail: crate::agent_jobs::Jail) -> (crate::agent_jobs::Jail, bool) {
+    let named = state.layout.channels();
+    let channels = match std::fs::canonicalize(&named) {
+        Ok(real) if real != named => vec![named, real],
+        _ => vec![named],
+    };
+    let works: Vec<PathBuf> = match crate::chat::all_channels(&state.db).await {
+        Ok(all) => all
+            .iter()
+            .filter(|channel| channel.members.contains(&agent))
+            .flat_map(|channel| crate::withdraw::of_channel(&state.layout, channel))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("Agent {agent}'s channels could not be read: what ran its jobs keeps none of them ({e})");
+            Vec::new()
+        }
+    };
+    let gone: Vec<PathBuf> = jail
+        .hosts()
+        .filter(|host| crate::withdraw::among(host, &channels) && !crate::withdraw::among(host, &works))
+        .cloned()
+        .collect();
+    if gone.is_empty() {
+        return (jail, false);
+    }
+    tracing::info!("Agent {agent}'s kept jobs' jail bound channels it no longer works in: taken out ({})", gone.len());
+    (jail.without(&gone), true)
 }
 
 /// What a session kept through a restart was given and had not answered (`kept`), as it is taken back: a scheduled
@@ -2736,11 +2778,9 @@ impl Task {
             Membership::Out => {}
         }
         // (What its containers showed of it was taken away already, see `withdraw`: the jobs it starts from now on never
-        // have it either.)
-        if let Some(tools) = &self.tools
-            && let Some(jail) = tools.jail()
-        {
-            tools.set_jail(Some(jail.without(&crate::withdraw::of_channel(&self.state.layout, &self.copies[index].channel))));
+        // have it either: narrowed in one step, never undoing a narrowing from elsewhere meanwhile.)
+        if let Some(tools) = &self.tools {
+            tools.calls().narrow_jail(&crate::withdraw::of_channel(&self.state.layout, &self.copies[index].channel));
         }
         let marked = self.marked.contains(&channel_id);
         let commits = if marked { Landing::Branch("stopped") } else { Landing::Main };
@@ -3866,6 +3906,49 @@ pub(crate) mod tests {
         handles().remove(&agent.id);
         assert_eq!(withdraw_of(agent.id, &team).await, Withdrawn::Nobody, "no session: the caller does it");
         drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A session taken back after a restart: what ran its jobs, as its record kept it, loses each channel taken from it
+    /// since the record was written (which a narrowing does not do), and nothing else.
+    #[tokio::test]
+    async fn a_kept_jail_loses_the_channels_taken_from_the_agent_since_it_was_kept() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-kept-jail").await;
+        let agent = &users[3];
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let data = |channel: &Channel| crate::withdraw::of_channel(&state.layout, channel)[0].join("data");
+        let (general_data, team_data) = (data(&general), data(&team));
+        let jail: crate::agent_jobs::Jail = serde_json::from_value(serde_json::json!({
+            "program": "sh",
+            "args": [
+                "--bind", general_data, "/workspace/general.data",
+                "--bind", team_data, "/workspace/team.data",
+                "--bind", "/srv/home", "/home/claude",
+                "true"
+            ],
+            "binds": [
+                ["/workspace/general.data", general_data],
+                ["/workspace/team.data", team_data],
+                ["/home/claude", "/srv/home"]
+            ],
+            "masks": [],
+            "home": "/home/claude",
+            "hidden": [],
+        }))
+        .unwrap();
+        assert_eq!(kept_jail_now(&state, agent.id, jail.clone()).await, (jail.clone(), false), "still in both");
+        let run = async |sql: &str| state.db.conn().await.execute(sql, [agent.id]).await.unwrap();
+        run("DELETE FROM members WHERE channel_id = 3 AND user_id = ?1").await;
+        let without_team = jail.without(std::slice::from_ref(&team_data));
+        assert_eq!(kept_jail_now(&state, agent.id, jail.clone()).await, (without_team.clone(), true));
+        assert_ne!(without_team, jail);
+        run("UPDATE channels SET archived_at = 1 WHERE id = 1 AND ?1 > 0").await;
+        let (now, narrowed) = kept_jail_now(&state, agent.id, jail.clone()).await;
+        assert!(narrowed);
+        assert_eq!(now.hosts().collect::<Vec<_>>(), [&PathBuf::from("/srv/home")], "its own folders stay");
+        assert_eq!(now, jail.without(&[general_data, team_data]));
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
