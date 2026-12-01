@@ -108,6 +108,8 @@ mod tools;
 mod transcribe;
 mod under_way;
 mod updates;
+#[cfg(test)]
+mod upgrade;
 mod usage;
 mod versioning;
 mod voice;
