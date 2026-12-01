@@ -275,9 +275,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX providers_one_per_agent ON providers(workspace_id, agent_id) WHERE agent_id IS NOT NULL;
     ",
     // 11: a handle given up is free for anyone at once (see `mentions`): nothing reads the handles renamed a while ago
-    // (migration 7) any more. Their table stays, rows and all, for an older version a rollback brings back onto this
-    // data (an update run by the deploy code of before records no backup to restore): a later migration drops it, once
-    // every rollback restores the update's backup.
+    // (migration 7) any more. Their table stays, rows and all, for the version before brought back onto this data: an
+    // update run by the deploy code of before records no backup, so its rollback puts the program back alone, on the
+    // data as it is, and an older version opens newer data without a word (`Db::open` runs what it lacks and refuses
+    // nothing; only an update's rehearsal refuses data newer than its version), then reads this table. A later
+    // migration drops it, once every rollback restores the update's backup.
     "",
 ];
 
@@ -1039,7 +1041,8 @@ mod tests {
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
         assert!(!username_taken(&accounts, "bo", None).await.unwrap());
         assert!(username_taken(&accounts, "bob", None).await.unwrap());
-        // (The table stays, rows and all, for an older version brought back onto this data.)
+        // (The table stays, rows and all, for the version before, brought back onto this data by a rollback with no
+        // backup to restore: it reads it.)
         let mut kept = accounts.conn().await.query("SELECT handle FROM retired_handles", ()).await.unwrap();
         assert_eq!(kept.next().await.unwrap().unwrap().get::<String>(0).unwrap(), "bo");
         drop(kept);
