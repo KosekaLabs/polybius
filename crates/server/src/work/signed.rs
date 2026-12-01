@@ -381,7 +381,7 @@ async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, paren
     // Its author as they were when it was written: an address at the server's host is under the handle they held then
     // (the agent's commits from a session begun before it was renamed come in under its handle since), as `holder`
     // tells it. Whoever held none then is not made its author, and the commit stays as written: the guard, which ran
-    // before, lets in an address at the host only for whom `holder` or `gave_up` names, who held a handle then, so only
+    // before, lets in an address at the host only for whom `Holders::named` names, who held a handle then, so only
     // a commit a head approved comes here so.
     let credited = credited.and_then(|c| Some((signer.named.then(c.party, &c.author, at)?, c.signs)));
     let (author, signs) = match &credited {

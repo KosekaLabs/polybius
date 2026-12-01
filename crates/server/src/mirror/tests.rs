@@ -397,6 +397,92 @@ async fn twins_of_signed_commits_are_signed_again_and_verify() {
 }
 
 #[tokio::test]
+async fn what_a_party_made_under_the_handle_their_account_was_made_with_stays_theirs_once_brought_in() {
+    let (state, data, users, channel, host) = workspace("brought-in").await;
+    let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+    let mut keys = Vec::new();
+    for user in [ada, bo, claude] {
+        let user = crate::auth::user_by_id(&state.db, user.id).await.unwrap().unwrap();
+        keys.push(crate::signing::ensure_key(&state, &user).await.unwrap());
+    }
+    // As a version before this table left them: Ada, Bo and Claude made two hours ago, with no row of which handle
+    // each held; Bo renamed @bob an hour ago, which only that version's record of renames tells (kept 30 days).
+    let now = crate::db::now();
+    let (made, renamed, month) = (now - 2 * 3_600_000, now - 3_600_000, 30 * 24 * 3_600_000_i64);
+    state
+        .accounts
+        .conn()
+        .await
+        .execute_batch(&format!(
+            "DELETE FROM handle_history;
+             UPDATE users SET created_at = {made} WHERE id IN ({}, {}, {});
+             UPDATE users SET username = 'bob' WHERE id = {};
+             INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('bo', {}, NULL, {});",
+            ada.id,
+            bo.id,
+            claude.id,
+            bo.id,
+            bo.id,
+            renamed + month
+        ))
+        .await
+        .unwrap();
+    crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(bo.id)).await.unwrap();
+    // (Each person's GitHub account, which the published copy names them by.)
+    for (user, login, id) in [(ada, "ada-gh", 7), (bo, "bo-gh", 8)] {
+        let set = "UPDATE users SET github_login = ?2, github_id = ?3 WHERE id = ?1";
+        state.db.conn().await.execute(set, (user.id, login, id)).await.unwrap();
+    }
+    let none = HashMap::new();
+    assert!(crate::handle_history::reconcile(&state.accounts, &none, &HashMap::new(), now).await.unwrap() > 0);
+    crate::signing::write_allowed_signers(&state).await;
+    // Each made a signed commit a day before, as `<handle>@host`, the handle their account was made with.
+    let work = clone(&state, &data);
+    let day_before = format!("@{} +0000", now / 1000 - 86_400);
+    let mut made_then = Vec::new();
+    for ((user, handle), key) in [(ada, "ada"), (bo, "bo"), (claude, "claude")].into_iter().zip(&keys) {
+        std::fs::write(work.join(format!("{handle}.txt")), "theirs\n").unwrap();
+        run(&work, &["add", "-A"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&work)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_DATE", &day_before)
+            .env("GIT_COMMITTER_DATE", &day_before)
+            .args(["-c", &format!("user.name={}", user.display_name), "-c", &format!("user.email={handle}@{host}")])
+            .args(["-c", "gpg.format=ssh", "-c", &format!("user.signingkey={}", key.display())])
+            .args(["commit", "--quiet", "-S", "-m", &format!("feat: {handle}'s")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        made_then.push((user.id, handle, run(&work, &["rev-parse", "HEAD"])));
+    }
+    // Credited to them (as the contributions and the mirror tell whose an address was), and signed by them.
+    let (owners, _) = people(&state).await;
+    let signers = format!("gpg.ssh.allowedSignersFile={}", crate::signing::allowed_signers_file(&state.layout).display());
+    let then = (now / 1000 - 86_400) * 1000;
+    for (id, handle, commit) in &made_then {
+        assert_eq!(owners.party(&format!("{handle}@{host}"), then), Some(*id), "{handle}");
+        assert_eq!(run(&work, &["-c", &signers, "log", "-1", "--format=%G? %GS", commit]), format!("G {handle}@{host}"));
+    }
+    // And the published copy rewrites each person's address to theirs.
+    push_in(&work, &["dev"]);
+    let public = remote(&data);
+    let ada = crate::auth::user_by_id(&state.db, ada.id).await.unwrap().unwrap();
+    aim(&state, &ada, &public).await;
+    dry_run(&state, &channel).await.unwrap();
+    let copy = state.layout.mirror_repository(&channel).unwrap();
+    let log = run(&copy, &["log", "--format=%ae|%s", "dev"]);
+    assert!(log.contains("7+ada-gh@users.noreply.github.com|feat: ada's"), "{log}");
+    assert!(log.contains("8+bo-gh@users.noreply.github.com|feat: bo's"), "{log}");
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&public);
+}
+
+#[tokio::test]
 async fn only_heads_set_it_and_a_head_or_an_admin_turns_it_on() {
     let (state, data, users, _, _) = workspace("rights").await;
     let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
