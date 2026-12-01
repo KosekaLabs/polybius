@@ -4245,6 +4245,17 @@ pub(crate) mod tests {
         let woken = crate::agent_tools::wake(&state, agent, ada, &team, None, said.into(), "job").await;
         let not = woken.unwrap_err();
         assert!(not.problem.contains("could not tell") && not.kept, "kept, to be given again: {not}");
+        // One that cannot be kept either (its notices cannot be written) is said not kept: whoever asked gives it some
+        // other way.
+        let away = |from: &'static str, to: &'static str| {
+            let state = &state;
+            async move { state.db.conn().await.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ()).await.unwrap() }
+        };
+        away("agent_notices", "agent_notices_away").await;
+        let woken = crate::agent_tools::wake(&state, agent, ada, &team, None, "Your job 10 ended.".into(), "job").await;
+        let not = woken.unwrap_err();
+        assert!(not.problem.contains("could not tell") && !not.kept, "not kept: {not}");
+        away("agent_notices_away", "agent_notices").await;
         // Its session keeps its copy, and its work there lands nowhere yet.
         task.let_go(team.id, true).await;
         assert_eq!(task.copies.len(), 1, "its copy stays");
