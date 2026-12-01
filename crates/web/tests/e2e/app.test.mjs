@@ -1996,6 +1996,16 @@ async function steps(page) {
 		const session = {name, value, domain, path, expires, httpOnly, secure, ...(sameSite ? {sameSite} : {})}
 		const port = new URL(site).port
 		assert.equal(found?.name, port === "3500" ? "polybius_session" : `polybius_session_${port}`, "the session cookie's name")
+		// (The page was just loaded again, for the language set back: what it asks the server as it starts (and its live
+		// connection, opened once that is in) would meet the session ended before the action does. Once a second passes
+		// with nothing asked, it has started.)
+		await page.until(
+			`(() => { const asked = performance.getEntriesByType("resource").filter((e) => new URL(e.name).pathname.startsWith("/api/"));
+				const last = Math.max(0, ...asked.map((e) => e.responseEnd || e.startTime));
+				return document.readyState === "complete" && performance.now() - last > 1000 })()`,
+			"the page started, asking nothing more",
+			LOAD_MS
+		)
 		// The session ends under the open app (as when another server on the host took its cookie): the next action meets
 		// it, here a language chosen in the settings, and the sign-in shows at once, never an action failing without a word.
 		await page.send("Network.setCookie", {...session, value: "no-one-s"})
