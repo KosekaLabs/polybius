@@ -297,7 +297,9 @@ pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(Id, &str)]) -> boo
 /// Address rewrites as kept: each pattern an address's (`*@host.example`), each target `github`, `github:username` or
 /// an address. A `github:username` names, by their id (`AddressRewrite::party`), the party it named as it was kept
 /// before (`before`, the same pattern and target), else the one who has that username now (`parties`: each one's id
-/// and username), so that it follows them through renames and never names whoever takes their old username.
+/// and username), so that it follows them through renames and never names whoever takes their old username. A rule
+/// given back as it is shown, by its party's username now, stays as it was kept, whatever that username is (a removed
+/// agent's, `name~id`, is none anyone could give).
 pub fn clean_rewrites(
     given: &[AddressRewrite],
     before: &[AddressRewrite],
@@ -314,6 +316,20 @@ pub fn clean_rewrites(
             return Err(format!("{from} is not an address's pattern (say *@host.example)."));
         }
         let named = to.get(..GITHUB_OF.len()).filter(|p| p.eq_ignore_ascii_case(GITHUB_OF)).map(|_| &to[GITHUB_OF.len()..]);
+        let shown = named.and_then(|name| {
+            before.iter().find(|b| {
+                b.from == from
+                    && b.party.is_some_and(|party| {
+                        parties.iter().any(|(id, username)| *id == party && username.eq_ignore_ascii_case(name))
+                    })
+            })
+        });
+        if let Some(shown) = shown {
+            if !kept.iter().any(|k| k.from == from) {
+                kept.push(shown.clone());
+            }
+            continue;
+        }
         if let Some(name) = named {
             if !username_like(name) {
                 return Err(format!("{to}: github: is followed by someone's username."));
@@ -915,6 +931,18 @@ mod tests {
             let rule = AddressRewrite { from: "x@y.example".into(), to: bad.into(), party: None };
             assert!(clean_rewrites(&[rule], &[], &[]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_rewrite_naming_an_agent_since_removed_is_kept_as_it_was() {
+        // The agent Aria (3) was @aria when the rule was kept; removed, it is `aria~3`, and the rule is shown so.
+        let rule = |to: &str| AddressRewrite { from: "aria@old.example".into(), to: to.into(), party: None };
+        let kept = clean_rewrites(&[rule("github:aria")], &[], &[(3, "aria")]).unwrap();
+        assert_eq!(kept[0].party, Some(3));
+        let now = [(3, "aria~3")];
+        assert_eq!(clean_rewrites(&[rule("github:aria~3")], &kept, &now).unwrap(), kept);
+        // Given anew, such a name is no username.
+        assert!(clean_rewrites(&[rule("github:aria~3")], &[], &now).is_err());
     }
 
     #[test]
