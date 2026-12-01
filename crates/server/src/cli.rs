@@ -31,6 +31,17 @@ Commands:
   tools update [NAME...]       Installs the latest version of each tool installed (or those named) beside the one in
                                use, and makes it the one in use.
   tools check                  Runs each tool in use for its version, and says which fail.
+  tools libraries              Lists the system's packages Playwright's browsers need that the system lacks (which
+                               `sudo polybius install --tools` installs).
+  install [--prefix DIR] [--no-system] [--dry-run] [--check] [--user NAME] [--tools]
+          [--source URL|DIR | --binary FILE [--web DIR]]
+                               Installs Polybius on the server, as root (`sudo polybius install`): its user, its six
+                               folders (/opt/polybius, /etc/polybius, /var/lib/polybius, /var/cache/polybius,
+                               /var/log/polybius, /run/polybius), its service, the system's packages, the tools and
+                               the program (built from a source, given, or this binary). Run again, it repairs or
+                               upgrades the system's part. --prefix: under a root of its own; --no-system: no user,
+                               packages or service, as yourself; --dry-run: says each step; --check: says whether
+                               all is as it should be; --tools: only the tools' system part.
   invite                       Prints a link that makes one account (valid a week), or brings someone who has one
                                into the workspace.
   admin                        Lists the admins: those with access to the server from the web app (its terminal,
@@ -203,6 +214,19 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         }
         Some("version" | "--version" | "-V") => {
             println!("{}", crate::deploy::version());
+            return Ok(());
+        }
+        Some("install") => {
+            if let Err(e) = crate::install::run(&words[1..]) {
+                bail!("{e}");
+            }
+            return Ok(());
+        }
+        Some("install-build") => {
+            let [source] = &words[1..] else { bail!("`polybius install-build` takes the source.") };
+            if let Err(e) = crate::install::build_first(source).await {
+                bail!("{e}");
+            }
             return Ok(());
         }
         Some("self-test") => {
@@ -1274,6 +1298,15 @@ async fn tools(layout: &Layout, words: &[String]) -> Result<()> {
                 bail!("{failed} tools could not be installed.");
             }
             Ok(())
+        }
+        Some("libraries") => {
+            match crate::tools::libraries_missing(layout).await {
+                Ok(missing) => {
+                    println!("{}", missing.join(" "));
+                    Ok(())
+                }
+                Err(e) => bail!("{e}"),
+            }
         }
         Some("check") => {
             let mut failed = 0;
