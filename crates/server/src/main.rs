@@ -73,6 +73,7 @@ mod order;
 mod parties;
 mod pending;
 mod presence;
+mod processes;
 mod passkeys;
 mod profile;
 mod profiles;
