@@ -59,8 +59,10 @@ pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
-pub(crate) use session::{adopt_all, reviews_kept, sweep_keepers, taken_back};
+pub(crate) use session::{WAKE_UP, adopt_all, reviews_kept, sweep_keepers, taken_back, waking_for};
 pub use session::{resident_told, resident_work};
+#[cfg(test)]
+pub(crate) use session::tests::OpenWakeUp;
 
 /// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
@@ -869,9 +871,10 @@ struct Copy {
     /// That person's account: whose name, besides the agent's, the commits brought in from it may carry (see
     /// `authorship`).
     asked_for: Option<User>,
-    /// Everyone the work in it is for, by id: whoever asked this piece of work (a scheduled look's person too), or each
-    /// person whose message a resident session took. A commit's `Asked-by:` line must name one of them (or the agent),
-    /// and one naming no one is for the only one, if there is only one (see `authorship`).
+    /// Everyone the work in it is for, by id: whoever asked this piece of work (a scheduled look's person too), or, in
+    /// a resident session, each person whose request was open during the turns that made what comes in (since all its
+    /// copies held last came in: see `session::Handle::askers`). A commit's `Asked-by:` line must name one of them (or
+    /// the agent), and one naming no one is for the only one, if there is only one (see `authorship`).
     askers: Vec<Id>,
     /// Whether the agent's commits for them come in as theirs (see `signed`): work a person asked for by a message,
     /// not a scheduled look nor what Polybius told the agent, whose commits are the agent's own.
@@ -1292,9 +1295,9 @@ async fn note_asked_for(state: &AppState, copy: &Copy) {
 }
 
 /// Sets a copy of the agent's session up for everyone who asks it, whoever started its process (`asker`, in `place`):
-/// the agent commits as itself, and each commit comes in for whom its `Asked-by:` line names among those who asked the
-/// session lately (`askers`, which the session refreshes at each bringing in), as theirs when they are a person who
-/// asked for that work, by their settings and rights then (see `authorship`, `signed`).
+/// the agent commits as itself, and each commit comes in for whom its `Asked-by:` line names among those whose requests
+/// were open in the turns that made it (`askers`, which the session refreshes at each bringing in), as theirs when they
+/// are a person who asked for that work, by their settings and rights then (see `authorship`, `signed`).
 fn for_everyone(copy: &mut Copy, asker: &User, place: crate::jobs::Place) {
     copy.author = None;
     copy.asked_for = None;
@@ -1665,6 +1668,27 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
     if tokio::time::timeout(within, ended).await.is_err() {
         tracing::warn!("The agent's work in channel {channel_id} did not end in time: it ends on its own");
     }
+}
+
+/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`, as `leave_channel` does
+/// for a channel archived: what was asked of it there and not answered yet is forgotten, its pieces of work under way
+/// there are stopped (its other requests going on), and its session lets go of its copy of the channel, what it holds
+/// there coming in first, onto a branch of its own (it is no longer a member: nothing of it lands on the main branch
+/// any more, see `REMOVED`). Then its container is made anew once it is idle (see `membership_changed`). Waits until its
+/// work there has ended, `within` at most. Its tools refuse the channel from the moment its membership's row is gone.
+pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
+    crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
+    crate::jobs::stop_agent_in(agent, channel_id, who);
+    let ended = async {
+        session::let_go_of(agent, channel_id).await;
+        while crate::jobs::agent_under_way_in(agent, channel_id) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(within, ended).await.is_err() {
+        tracing::warn!("Agent {agent}'s work in channel {channel_id} did not end in time: it ends on its own");
+    }
+    membership_changed(state, agent).await;
 }
 
 /// Ends all of an agent's work (it is being removed): its pieces of work under way are stopped (what they did comes in
@@ -2071,6 +2095,10 @@ async fn bring_in(
     bring_in_as(state, copy, me, asker, landing, true).await.map(|brought| brought.said)
 }
 
+/// Why a branch holds the agent's commits into a channel it is no longer a member of (taken out of it while it
+/// worked): they never land on its main branch (see `session::landing_in`).
+pub(crate) const REMOVED: &str = "removed";
+
 /// Who asked, as said when no one is known (work kept from an earlier request).
 const SOMEONE_EARLIER: &str = "someone, earlier";
 
@@ -2472,6 +2500,18 @@ fn aside_words(why: &str, commits: u64, files: Said) -> (Words, Words) {
                 commits,
                 "{agent}'s {n} commit (asked by {asked}) came from an earlier request that did not finish, so it is on the branch {branch}",
                 "{agent}'s {n} commits (asked by {asked}) came from an earlier request that did not finish, so they are on the branch {branch}",
+            ),
+        ),
+        REMOVED => (
+            counted(
+                commits,
+                "{agent}'s {n} commit in {place} came after it was taken out of the channel, so it is on the branch {branch}",
+                "{agent}'s {n} commits in {place} came after it was taken out of the channel, so they are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit (asked by {asked}) came after it was taken out of the channel, so it is on the branch {branch}",
+                "{agent}'s {n} commits (asked by {asked}) came after it was taken out of the channel, so they are on the branch {branch}",
             ),
         ),
         _ => (
@@ -3183,7 +3223,7 @@ pub(crate) mod tests {
         assert_eq!(file_at(&repo, "dev:AGENTS.md"), "# Rules\n\nTest first.");
         assert!(unmerged::held(&state, channel.id).await.is_empty());
         let told = told_of(id).await.unwrap().words;
-        assert!(told.contains("for the AGENTS.md files they change were decided") && told.contains("Approved by Bo"), "{told}");
+        assert!(told.contains("for the instructions they change were decided") && told.contains("Approved by Bo"), "{told}");
         let now = tip;
 
         // One that changes an AGENTS.md in a folder is held too; denied (by a head), it stays out, and the agent is told.
@@ -3211,6 +3251,17 @@ pub(crate) mod tests {
         let request = card_of(id).await.permission.unwrap();
         assert_eq!(request.deciders, "heads");
         assert!(matches!(decide_as(&bo, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
+
+        // A CLAUDE.md in a folder, or anything in a `.claude` folder, is held the same way, with the same card.
+        let changes = [(".claude/commands/ship.md", "Ship it.\n"), ("web/CLAUDE.md", "# Web\n")];
+        let tip = agent_commits(&tree, &repo, &own, &now, &[(&changes, "docs: claude's own")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        assert!(done.said.english().contains(".claude/commands/ship.md and web/CLAUDE.md"), "{}", done.said.english());
+        let request = card_of(newest_held_card(&state).await.unwrap()).await.permission.unwrap();
+        assert_eq!(request.deciders, "leads");
+        assert_eq!(request.authorship.unwrap().instructions, [".claude/commands/ship.md", "web/CLAUDE.md"]);
         assert_eq!(dev().await, became(&state, &channel, &now).await);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

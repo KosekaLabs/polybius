@@ -32,8 +32,9 @@ use crate::{
     error::{ApiError, ApiResult, to_completion},
 };
 
-/// How long a deletion waits for the agent's work in the channel to end, before it removes the channel all the same.
-const WORK_ENDS_WITHIN: Duration = Duration::from_secs(30);
+/// How long a deletion waits for the agent's work in the channel to end, before it removes the channel all the same (an
+/// archive, or an agent taken out of a channel, waits as long in the background).
+pub(crate) const WORK_ENDS_WITHIN: Duration = Duration::from_secs(30);
 
 /// Refuses anyone who may not do `act` (an act of the workspace: a head's), saying who may.
 fn heads_only(me: &User, act: Act) -> ApiResult<()> {

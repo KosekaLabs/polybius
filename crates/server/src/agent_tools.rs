@@ -26,7 +26,8 @@
 //! - Each call of its one session is for a request (`for_request`): the one it names (`for`: open, or answered in the
 //!   last day, but open for what acts on the server or outside the workspace with the asker's rights), else the one
 //!   open, else the one it works on now; a call that acts for someone is refused while several people's requests are
-//!   open and it names none.
+//!   open and it names none, and one that acts with someone's rights while none is open (but within a scheduled
+//!   wake-up's turn, for the head who set it).
 //! - The agent reads only where it is a party (its own direct conversations, the channels it is in, and the archived
 //!   channels the heads let it read), with its own rights, whoever asks: what it may pass on to the person asking is
 //!   its to check (`may`).
@@ -648,9 +649,13 @@ fn for_someone(tool: &str) -> bool {
 /// The request a call of the agent's session is for, as its caller (whose rights, in which place):
 /// - the one its `for` names: a request of the agent's open, or answered in the last day, but then never to write in
 ///   someone's name, nor for a tool that acts with the asker's rights (`WITH_ASKERS_RIGHTS`);
-/// - without it, the one request open if there is only one;
-/// - otherwise what the session works on now (its focus, as `Following` has it), but a call that acts for someone
-///   (`for_someone`, or a post in someone's name) is refused while several people's requests are open.
+/// - without it, the one open (or those open, all one person's in one place);
+/// - with several people's open, a call that acts for someone (`for_someone`, or a post in someone's name) is refused;
+///   any other goes on with what the session works on now (its focus, as `Following` has it);
+/// - with none open, a call that acts with someone's rights (`WITH_ASKERS_RIGHTS`, or a post in someone's name) is
+///   refused, but within a scheduled wake-up's turn, which acts for the head who set it, where it was set (see
+///   `work::waking_for`); any other goes on with the focus. (The focus is the last request taken, never cleared when
+///   answered: it gives no rights of its own, or a turn begun for a job's end acted as whoever asked last.)
 async fn for_request(
     state: &AppState,
     caller: &Caller,
@@ -691,11 +696,23 @@ async fn for_request(
                 Some(lately)
             }
         },
-        None if open.len() == 1 => open.first().cloned(),
         None => {
             let mut whose: Vec<(Place, Id)> = open.iter().map(|p| (p.place, p.asker)).collect();
             whose.sort_unstable();
             whose.dedup();
+            // (One person's requests in one place: whichever is named, the call is for them, there.)
+            if whose.len() == 1 {
+                return as_asker_of(state, caller, open.last().map(|p| (p.asker, p.place))).await;
+            }
+            if whose.is_empty() && (WITH_ASKERS_RIGHTS.contains(&tool) || in_name) {
+                let Some((head, place)) = crate::work::waking_for(agent) else {
+                    return Err(format!(
+                        "No request of yours is open: `{tool}` acts with its asker's rights, so only for a request \
+                         still open (the work under way, not yet answered), or within a scheduled wake-up's turn."
+                    ));
+                };
+                return as_asker_of(state, caller, Some((head, place))).await;
+            }
             if whose.len() > 1 && (for_someone(tool) || in_name) {
                 let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
                 let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
@@ -710,9 +727,14 @@ async fn for_request(
             None
         }
     };
-    let Some(request) = request else { return Ok(caller.clone()) };
-    let asker = crate::auth::user_by_id(&state.db, request.asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
-    Ok(Caller { asker, place: Some(request.place), ..caller.clone() })
+    as_asker_of(state, caller, request.map(|p| (p.asker, p.place))).await
+}
+
+/// `caller`, for `whose` (an asker, in a place) if any, else as it is.
+async fn as_asker_of(state: &AppState, caller: &Caller, whose: Option<(Id, Place)>) -> Result<Caller, String> {
+    let Some((asker, place)) = whose else { return Ok(caller.clone()) };
+    let asker = crate::auth::user_by_id(&state.db, asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
+    Ok(Caller { asker, place: Some(place), ..caller.clone() })
 }
 
 /// Does what a tool is called for, for `caller`: what it answers, or why it cannot.
@@ -2680,21 +2702,46 @@ pub(crate) mod tests {
         let (state, data, users) = workspace("for-requests").await;
         let calls = Calls::default();
         let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
+        // (Its session's handle, for a wake-up, is the agent's: no other test's meanwhile.)
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
         // Its session works for Cy now (its focus), in #team.
         let working = Caller { place: Some((3, None)), ..caller(&users, 2) };
         let call = |tool: &'static str, arguments: Value| {
             let (state, working, calls) = (&state, working.clone(), &calls);
             async move { for_request(state, &working, calls, tool, &arguments).await }
         };
-        // No request open: what its session works on now (Cy's, in #team), for every tool.
-        for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP).chain(["read", "post"]) {
+        // No request open: what its session works on now (Cy's, in #team), but never with Cy's rights: the focus is
+        // only the last request taken, answered maybe long ago.
+        for tool in FOLLOWING_UP.into_iter().chain(["read", "post"]) {
             let got = call(tool, json!({})).await.unwrap();
             assert_eq!((got.asker.id, got.place), (users[2].id, Some((3, None))), "{tool}");
         }
+        for tool in WITH_ASKERS_RIGHTS {
+            assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
+        }
+        assert!(call("post", json!({ "in_their_name": true })).await.err().unwrap_or_default().contains("No request"));
+        // Within a scheduled wake-up's turn, for the head who set it, where it was set: with their rights, until that
+        // turn ends.
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let waking = crate::work::OpenWakeUp::new(&state, &general, (1, Some(9)), agent, ada);
+        for tool in WITH_ASKERS_RIGHTS {
+            let got = call(tool, json!({})).await.unwrap();
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((1, Some(9)))), "{tool}");
+        }
+        waking.answered();
+        assert!(call("server_run", json!({})).await.err().unwrap_or_default().contains("No request of yours is open"));
+        drop(waking);
         // One open: that one's person and place.
         crate::pending::accept(&state.db, 101, (3, Some(5)), ada.id, agent.id).await;
         let got = call("post", json!({})).await.unwrap();
         assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))));
+        // Two of the same person's in the same place: theirs too, for every tool, never the focus.
+        crate::pending::accept(&state.db, 100, (3, Some(5)), ada.id, agent.id).await;
+        for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP).chain(["read", "post"]) {
+            let got = call(tool, json!({})).await.unwrap();
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))), "{tool}");
+        }
+        crate::pending::answered(&state.db, agent.id, &[100]).await;
         // Two people's open: what acts for someone needs `for`, whichever group it is in; anything else goes on with
         // its focus.
         crate::pending::accept(&state.db, 102, (3, None), bo.id, agent.id).await;
@@ -2735,6 +2782,12 @@ pub(crate) mod tests {
         }
         // While open, the same tools go for it.
         assert_eq!(call("server_read", json!({ "for": 102 })).await.unwrap().asker.id, bo.id);
+        // Once Bo's is answered too, nothing is open: a later turn (a job's end) acts with no one's rights, Ada's (who
+        // asked last) no more than his.
+        crate::pending::answered(&state.db, agent.id, &[102]).await;
+        for tool in WITH_ASKERS_RIGHTS {
+            assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
+        }
         // Every workspace tool may name it.
         let listed = listing(false, Offered::WithMemory);
         assert!(listed["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "post").all(|t| t["inputSchema"]["properties"]["for"].is_object()));
