@@ -494,6 +494,16 @@ impl Holders {
         self.parties.contains(&user).then_some(user)
     }
 
+    /// Who gave up `handle` last before `at`, if one of them and no one held it at `at` (free since they gave it up).
+    pub fn gave_up(&self, handle: &str, at: Timestamp) -> Option<Id> {
+        let rows = self.by_handle.get(&handle.to_lowercase())?;
+        if rows.iter().any(|h| h.since <= at && h.until.is_none_or(|until| at < until)) {
+            return None;
+        }
+        let user = rows.iter().filter(|h| h.until.is_some_and(|until| until <= at)).max_by_key(|h| h.until)?.user;
+        self.parties.contains(&user).then_some(user)
+    }
+
     /// The handle `user` held at `at`, if any.
     pub fn held_by(&self, user: Id, at: Timestamp) -> Option<&str> {
         self.by_handle
@@ -566,6 +576,9 @@ mod tests {
         assert_eq!(holders.holder("nobody", 0), None);
         assert_eq!(holders.holder("eve", 20), None);
         assert!(holders.known("aria") && !holders.known("nobody") && !holders.known("eve"));
+        // Free between Aria and Bo: last Aria's; never while anyone holds it, nor before anyone did.
+        assert_eq!(holders.gave_up("aria", 250), Some(1));
+        assert_eq!((holders.gave_up("aria", 150), holders.gave_up("aria", 300), holders.gave_up("ari", 0)), (None, None, None));
         let aria: Vec<(&str, bool)> = holders.of_user(1).into_iter().map(|(h, first)| (h.handle.as_str(), first)).collect();
         assert_eq!(aria, [("aria", true), ("ari", false)]);
         assert_eq!(holders.of_user(2).into_iter().map(|(_, first)| first).collect::<Vec<_>>(), [false]);

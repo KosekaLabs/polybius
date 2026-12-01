@@ -3567,6 +3567,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_commit_dated_when_someone_else_held_a_handle_is_never_theirs() {
+        let (state, data) = landing_workspace("backdated").await;
+        let (channel, repo, tree, base) = channel_with(&state, "backdated", &[("a.rs", "fn a() {}\n")]).await;
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
+        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let host = crate::repos::host_of(&state.public_origin).to_owned();
+        // Ada held @bo until a minute ago, when she became @ada and Bo (once @b) took it. A commit for Bo as
+        // `bo@host`, dated an hour before, is not Bo's: its address was Ada's then.
+        let took = crate::db::now() - 60_000;
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO handle_history (user_id, handle, since, until, from_creation) VALUES
+                    (1, 'bo', 0, ?1, 1), (1, 'ada', ?1, NULL, 0), (2, 'b', 0, ?1, 1), (2, 'bo', ?1, NULL, 0)",
+                [took],
+            )
+            .await
+            .unwrap();
+        let made = took / 1000 - 3600;
+        let as_bo = Identity { name: "Bo".into(), address: format!("bo@{host}") };
+        let mut backdated = agent_as(&state, Some(&as_bo)).await;
+        backdated.extend(["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|key| (key.to_owned(), format!("@{made} +0000"))));
+        let tip = agent_commits(&tree, &repo, &backdated, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
+        let place = (channel.id, None);
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        // Dated now, it is his.
+        let now = agent_as(&state, Some(&as_bo)).await;
+        let tip = agent_commits(&tree, &repo, &now, &base, &[(&[("a.rs", "fn a() { 2 }\n")], "fix: a")]);
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn a_session_another_agent_started_brings_a_persons_commits_in_in_their_name() {
         let (state, data) = landing_workspace("for-everyone").await;
         let added = "INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('aria', 'Aria', 'agent', 1, 0)";
