@@ -274,6 +274,12 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     DROP INDEX providers_by_agent;
     CREATE UNIQUE INDEX providers_one_per_agent ON providers(workspace_id, agent_id) WHERE agent_id IS NOT NULL;
     ",
+    // 11: a handle given up is free for anyone at once (see `mentions`): the handles renamed a while ago, kept as still
+    // their party's (migration 7), go.
+    "
+    DROP INDEX retired_handles_by_handle;
+    DROP TABLE retired_handles;
+    ",
 ];
 
 /// The powers over the server, kept here.
@@ -596,7 +602,7 @@ pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Opti
 }
 
 /// Whether a person's username is taken on the server (by anyone but `except`), or a workspace's agent has it as its
-/// handle.
+/// handle. One given up is free at once.
 pub async fn username_taken(accounts: &Db, username: &str, except: Option<Id>) -> ApiResult<bool> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT id FROM users WHERE username = ?1", [username]).await?;
@@ -605,10 +611,7 @@ pub async fn username_taken(accounts: &Db, username: &str, except: Option<Id>) -
             return Ok(true);
         }
     }
-    drop(rows);
-    drop(conn);
-    // (A handle renamed a while ago is still its party's: see `mentions::RETIRED_FOR`.)
-    Ok(crate::mentions::retired_holder(accounts, username, None, except).await?.is_some())
+    Ok(false)
 }
 
 /// How many people the installation has.
@@ -765,8 +768,6 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
     let kept = if handle.contains('~') { handle } else { format!("{handle}~{agent}") };
     conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
     conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
-    // (Its handles are free again, those it had before too.)
-    conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
     drop(conn);
     db.conn()
         .await
@@ -998,6 +999,32 @@ mod tests {
         assert!(conn.execute("UPDATE providers SET agent_id = 7 WHERE id = 8", ()).await.is_err());
         drop(conn);
         assert_eq!(ids().await, [1, 3, 4, 5, 6, 8, 9]);
+        drop(accounts);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn a_handle_held_before_is_free_once_migrated() {
+        let folder = std::env::temp_dir().join(format!("polybius-handles-free-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(FILE).to_string_lossy().into_owned();
+        // Before migration 11: Bo, once @bo, is @bob, and @bo was kept as still his for a while.
+        let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 11).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, is_agent, created_at) VALUES ('bob', 'Bo', 0, 1);
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('bo', 1, NULL, 9999999999999);",
+            )
+            .await
+            .unwrap();
+        drop(older);
+        let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        assert!(!username_taken(&accounts, "bo", None).await.unwrap());
+        assert!(username_taken(&accounts, "bob", None).await.unwrap());
+        assert!(accounts.conn().await.query("SELECT 1 FROM retired_handles", ()).await.is_err());
         drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }

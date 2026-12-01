@@ -3,18 +3,14 @@
 //! (`show`, as it is read: by the app, the agents, the search, the notifications), so renaming a party renames every
 //! mention of it. The messages kept before are turned so once (`convert`).
 //!
-//! A handle renamed stays the party's a while (`RETIRED_FOR`): no one else may take it meanwhile, and a mention typed
-//! with it still reaches that party (it is kept as its reference). The handles retired are the installation's
-//! (`retired_handles`): a person's username is the server's, an agent's handle its workspace's.
+//! A handle given up is free for anyone at once: the mentions written before stay their party's (they are kept by
+//! id), and a mention typed with it afterwards names whoever holds it then, if anyone.
 
 use std::collections::HashMap;
 
 use polybius_protocol::{Id, Message};
 
-use crate::{AppState, db::Db, error::ApiResult};
-
-/// How long a handle renamed stays its party's: 30 days.
-pub const RETIRED_FOR: i64 = 30 * 24 * 60 * 60 * 1000;
+use crate::{AppState, db::Db};
 
 /// The setting that says a workspace's messages are kept with their mentions by id.
 const CONVERTED: &str = "mentions_by_id";
@@ -30,18 +26,10 @@ pub async fn handles(db: &Db) -> HashMap<Id, String> {
     }
 }
 
-/// The parties a mention may name in the workspace, by handle (lowercase): each party's handle now, and the handles
-/// retired a while ago that no party holds now (see `RETIRED_FOR`).
+/// The parties a mention may name in the workspace, by handle (lowercase): each party's handle now.
 pub async fn parties(state: &AppState) -> HashMap<String, Id> {
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let mut by_handle: HashMap<String, Id> =
-        users.iter().filter(|u| !u.removed).map(|u| (u.username.to_lowercase(), u.id)).collect();
-    for (handle, id) in retired(&state.accounts, Some(state.workspace.id)).await {
-        if users.iter().any(|u| u.id == id && !u.removed) {
-            by_handle.entry(handle).or_insert(id);
-        }
-    }
-    by_handle
+    users.iter().filter(|u| !u.removed).map(|u| (u.username.to_lowercase(), u.id)).collect()
 }
 
 /// `body` as a message keeps it: each mention of a party of the workspace as a reference to its id.
@@ -69,63 +57,6 @@ pub async fn show(db: &Db, messages: &mut [Message]) {
             message.body = shown(&message.body, &handles);
         }
     }
-}
-
-/// The handles retired that are still their party's (lowercase), with whose: a person's (anywhere on the server), and
-/// the workspace `workspace`'s agents' (if given).
-pub async fn retired(accounts: &Db, workspace: Option<Id>) -> Vec<(String, Id)> {
-    let conn = accounts.conn().await;
-    let rows = conn
-        .query(
-            "SELECT handle, user_id FROM retired_handles WHERE until > ?1 AND (workspace_id IS NULL OR workspace_id = ?2)
-             ORDER BY until DESC",
-            (crate::db::now(), workspace.unwrap_or(-1)),
-        )
-        .await;
-    let mut found = Vec::new();
-    let Ok(mut rows) = rows else { return found };
-    while let Ok(Some(row)) = rows.next().await {
-        if let (Ok(handle), Ok(id)) = (row.get::<String>(0), row.get::<Id>(1)) {
-            found.push((handle, id));
-        }
-    }
-    found
-}
-
-/// Whose a handle retired is still, if a party's other than `except` (a person's anywhere; an agent's in the workspace
-/// `workspace`, when given: then a person's too).
-pub async fn retired_holder(accounts: &Db, handle: &str, workspace: Option<Id>, except: Option<Id>) -> ApiResult<Option<Id>> {
-    let conn = accounts.conn().await;
-    let mut rows = conn
-        .query(
-            "SELECT user_id FROM retired_handles WHERE handle = ?1 AND until > ?2
-             AND (workspace_id IS NULL OR workspace_id = ?3 OR ?3 = -1)",
-            (handle.to_lowercase(), crate::db::now(), workspace.unwrap_or(-1)),
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let id: Id = row.get(0)?;
-        if Some(id) != except {
-            return Ok(Some(id));
-        }
-    }
-    Ok(None)
-}
-
-/// Keeps `old`, the handle `user` had, as retired: still theirs for `RETIRED_FOR` (an agent's in the workspace
-/// `workspace`; a person's, none, on the whole server). A handle they take again is theirs again, not retired.
-pub async fn retire(accounts: &Db, user: Id, workspace: Option<Id>, old: &str, new: &str) -> ApiResult<()> {
-    let conn = accounts.conn().await;
-    let (old, new) = (old.to_lowercase(), new.to_lowercase());
-    conn.execute("DELETE FROM retired_handles WHERE handle = ?1 OR handle = ?2", (old.as_str(), new.as_str())).await?;
-    if old != new {
-        conn.execute(
-            "INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES (?1, ?2, ?3, ?4)",
-            (old.as_str(), user, workspace, crate::db::now() + RETIRED_FOR),
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 /// Keeps the workspace's messages with their mentions by id, once: those kept before held `@handle` as written. Each
@@ -186,30 +117,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mentions_are_kept_by_id_read_with_the_handle_now_and_a_retired_handle_stays_its_party_s() {
+    async fn mentions_are_kept_by_id_read_with_the_handle_now_and_a_handle_given_up_is_free_at_once() {
         let (state, data, users) = crate::agent_tools::tests::workspace("mentions-by-id").await;
-        let (ada, bo) = (&users[0], &users[1]);
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let rename = |state: &AppState, id: Id, handle: &'static str| {
+            let state = state.clone();
+            async move {
+                let change = crate::accounts::Change { username: Some(handle), ..Default::default() };
+                crate::accounts::change(&state.accounts, id, change).await.unwrap();
+                crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await.unwrap();
+            }
+        };
         let kept = keep(&state, "Hi @Bo and @ada, not @nobody.").await;
         assert_eq!(kept, format!("Hi <@{}> and <@{}>, not @nobody.", bo.id, ada.id));
         assert_eq!(shown(&kept, &handles(&state.db).await), "Hi @bo and @ada, not @nobody.");
-        // Bo becomes @bob: the message reads so; @bo stays Bo's a while, and is no one else's.
-        crate::accounts::change(
-            &state.accounts,
-            bo.id,
-            crate::accounts::Change { username: Some("bob"), ..Default::default() },
-        )
-        .await
-        .unwrap();
-        crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(bo.id)).await.unwrap();
-        retire(&state.accounts, bo.id, None, "bo", "bob").await.unwrap();
+        // Bo becomes @bob: the message reads so, and @bo is free at once: typed now, it names no one.
+        rename(&state, bo.id, "bob").await;
         assert_eq!(shown(&kept, &handles(&state.db).await), "Hi @bob and @ada, not @nobody.");
-        assert_eq!(keep(&state, "@bo?").await, format!("<@{}>?", bo.id));
-        assert_eq!(retired_holder(&state.accounts, "bo", None, None).await.unwrap(), Some(bo.id));
-        assert_eq!(retired_holder(&state.accounts, "bo", None, Some(bo.id)).await.unwrap(), None);
-        // Taken back, it is no longer retired.
-        retire(&state.accounts, bo.id, None, "bob", "bo").await.unwrap();
-        assert_eq!(retired_holder(&state.accounts, "bo", None, None).await.unwrap(), None);
-        assert_eq!(retired_holder(&state.accounts, "bob", None, None).await.unwrap(), Some(bo.id));
+        assert_eq!(keep(&state, "@bo? @bob?").await, format!("@bo? <@{}>?", bo.id));
+        assert!(!crate::accounts::username_taken(&state.accounts, "bo", None).await.unwrap());
+        // Cy takes it at once: a mention typed with it names Cy now, and the one written before is still Bo's.
+        rename(&state, cy.id, "bo").await;
+        assert_eq!(keep(&state, "@bo?").await, format!("<@{}>?", cy.id));
+        assert_eq!(shown(&kept, &handles(&state.db).await), "Hi @bob and @ada, not @nobody.");
+        rename(&state, cy.id, "cy").await;
         // Messages kept before are turned once.
         state.db.conn().await.execute("UPDATE messages SET body = 'Lunch, @cy?' WHERE id = 1", ()).await.unwrap();
         convert(&state).await;
