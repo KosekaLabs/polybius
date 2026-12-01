@@ -363,13 +363,7 @@ fn reap() -> Vec<(libc::pid_t, String)> {
 
 /// Every process below `me` (its children, theirs…), as `/proc` lists them.
 fn descendants(me: libc::pid_t) -> Vec<libc::pid_t> {
-    let mut parents: HashMap<libc::pid_t, libc::pid_t> = HashMap::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else { continue };
-        if let Some(parent) = parent_of(pid) {
-            parents.insert(pid, parent);
-        }
-    }
+    let parents = crate::processes::parents();
     let below = |mut pid: libc::pid_t| {
         for _ in 0..64 {
             match parents.get(&pid) {
@@ -381,13 +375,6 @@ fn descendants(me: libc::pid_t) -> Vec<libc::pid_t> {
         false
     };
     parents.keys().copied().filter(|&pid| pid != me && below(pid)).collect()
-}
-
-/// A process's parent, from `/proc/<pid>/stat` (its fourth field, after the name in brackets).
-fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Whether a process has a file open.
@@ -447,13 +434,6 @@ mod tests {
         std::fs::write(folders.join("3-0-3").join(DONE), "done\n").unwrap();
         assert_eq!(under_way(&folders, 1_000), vec![running]);
         let _ = std::fs::remove_dir_all(&folders);
-    }
-
-    #[test]
-    fn a_process_s_parent_is_read_from_its_stat() {
-        let me = std::process::id() as libc::pid_t;
-        // SAFETY: getppid only reads.
-        assert_eq!(parent_of(me), Some(unsafe { libc::getppid() }));
     }
 
     /// The supervisor itself, as the test program runs it (this test, named, in a process of its own).
