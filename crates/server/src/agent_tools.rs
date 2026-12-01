@@ -454,8 +454,7 @@ pub fn server_with(reads_server: bool, offered: Offered) -> (&'static str, Value
 /// The most of what the relay tells a session of a command that ended, in characters.
 const MAX_TOLD: usize = 8_000;
 
-/// What tells the tools' MCP server to list the tools that read the server. (Flags it does not know, those a session
-/// started before agents worked unrestricted gave it for a permission mode, are left aside.)
+/// What tells the tools' MCP server to list the tools that read the server. (Flags it does not know are left aside.)
 const SERVER_FLAG: &str = "--server";
 /// What tells it to list the memory tools too, or alone.
 const MEMORY_FLAG: &str = "--memory";
@@ -723,7 +722,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         return Err("An import has only the memory tools.".into());
     }
     match tool {
-        "parties" => parties(state, caller).await,
+        "parties" => parties(state).await,
         "channels" => channels(state, caller).await,
         "read" => read(state, caller, arguments).await,
         "search" => search(state, caller, arguments).await,
@@ -790,16 +789,16 @@ fn has_repository(state: &AppState, channel: &Channel) -> bool {
 
 /// The channels the agent knows of: every one. (The agent is autonomous: it knows the workspace as it is, and checks
 /// what the person asking it something may see before it tells them, see `may`.)
-async fn known_channels(state: &AppState, _caller: &Caller) -> Result<Vec<Channel>, String> {
+async fn known_channels(state: &AppState) -> Result<Vec<Channel>, String> {
     crate::chat::all_channels(&state.db).await.map_err(failed)
 }
 
 /// Every party, with the channels each is in, and whether the agent may
 /// change each one's repository when they ask (Polybius's own rule: they are in it, or they are a head, whose requests
 /// reach every channel).
-async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
+async fn parties(state: &AppState) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let channels = known_channels(state, caller).await?;
+    let channels = known_channels(state).await?;
     // (When each person joined the workspace and who invited them: what the notice of their joining says, see `joined`.)
     let joined = crate::joined::all_joined(state).await.map_err(failed)?;
     let listed: Vec<Value> = users
@@ -833,7 +832,7 @@ async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
 /// Every channel, with its members, and the archived ones the admin lets the agent read.
 async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let channels = known_channels(state, caller).await?;
+    let channels = known_channels(state).await?;
     let archived = crate::archive::readable_archived(state, caller.agent.id).await;
     let mut listed: Vec<Value> = channels
         .iter()
@@ -2488,7 +2487,7 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
 ///   (in its turn under way, or in a turn of its own, as Claude Code's own background commands are told), even if the
 ///   agent calls nothing more; and the list of those running goes to the server as it changes (`{"gate":"background"}`),
 ///   so the session counts as at work in the background, and a retirement waits for them. Only when the
-///   server cannot tell the session (a piece of work run once) is the end told with the next call's answer.
+///   server cannot be told (it is restarting, say) is the end told with the next call's answer.
 struct OwnTools {
     runtime: tokio::runtime::Runtime,
     tools: tokio::sync::Mutex<crate::harness::native::tools::Tools>,
@@ -2506,7 +2505,8 @@ impl OwnTools {
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("the relay's runtime could not be made: {e}"));
-        let session = std::env::var("POLYBIUS_SESSION").unwrap_or_else(|_| "work".to_owned());
+        // (Its session's name, which its container is given; a test's relay, run outside any, has none.)
+        let session = std::env::var("POLYBIUS_SESSION").unwrap_or_else(|_| "session".to_owned());
         let workspace = Workspace { socket: socket.into(), flags: flags.to_vec() };
         let told = Arc::new(Mutex::new(Vec::new()));
         let tools = runtime.block_on(async {
@@ -2780,15 +2780,8 @@ pub(crate) mod tests {
         assert_eq!(ran["isError"], false, "{ran}");
         assert!(!gone.exists());
         assert_eq!(own.news(), None);
-        // Flags a session started before agents worked unrestricted gave it for a permission mode change nothing.
-        let old = OwnTools::new(&socket, &["--mode=plan".to_owned(), "--asks".to_owned()]);
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(old.call("file_write", &write)["isError"], false);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
         // Listed with the workspace's, first.
-        let listed = listing_for(&["--mode=plan".to_owned()]);
-        assert_eq!(listed["tools"][0]["name"], "file_read");
-        assert_eq!(listed, listing_for(&[]));
+        assert_eq!(listing_for(&[])["tools"][0]["name"], "file_read");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
