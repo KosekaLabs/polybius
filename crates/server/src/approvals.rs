@@ -14,9 +14,9 @@
 //!   (short hash, subject, author) and who asked, and is posted where the work was asked, with a copy in each head's
 //!   own conversation with the agent when no head is in that conversation. Only a head decides it, and it waits until
 //!   one does: approved, the commits come in as they would have; denied, they stay on their branch.
-//! - **Commits that change instructions** (an `AGENTS.md` or a `CLAUDE.md`, at its repository's root or in any folder,
-//!   or anything in a `.claude` folder), held
-//!   the same way when nothing else held them: their card is Polybius's too, sits in the channel, and is decided as a
+//! - **Commits that change instructions** (an `AGENTS.md`, a `CLAUDE.md` or a `CLAUDE.local.md` in any folder, anything
+//!   in a `.claude` folder, or the root's `.mcp.json`: see `work::authorship`), held the same way when nothing else held
+//!   them: their card is Polybius's too, sits in the channel, and is decided as a
 //!   proposal for its instructions is, by its leads and the workspace's heads. Held for their authorship too, theirs
 //!   is the card above, which only a head decides.
 //!
