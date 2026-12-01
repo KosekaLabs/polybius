@@ -280,8 +280,14 @@ fn address_like(text: &str) -> bool {
 }
 
 /// Address rewrites as kept: each pattern an address's (`*@host.example`), each target `github`, `github:username` or
-/// an address.
-pub fn clean_rewrites(given: &[AddressRewrite]) -> Result<Vec<AddressRewrite>, String> {
+/// an address. A `github:username` names, by their id (`AddressRewrite::party`), the party it named as it was kept
+/// before (`before`, the same pattern and target), else the one who has that username now (`parties`: each one's id
+/// and username), so that it follows them through renames and never names whoever takes their old username.
+pub fn clean_rewrites(
+    given: &[AddressRewrite],
+    before: &[AddressRewrite],
+    parties: &[(Id, &str)],
+) -> Result<Vec<AddressRewrite>, String> {
     let mut kept: Vec<AddressRewrite> = Vec::new();
     for rewrite in given {
         let from = rewrite.from.trim().to_lowercase();
@@ -305,8 +311,12 @@ pub fn clean_rewrites(given: &[AddressRewrite]) -> Result<Vec<AddressRewrite>, S
             None if to.eq_ignore_ascii_case(GITHUB) => GITHUB.to_owned(),
             None => to,
         };
+        let party = to.strip_prefix(GITHUB_OF).and_then(|name| {
+            let as_before = before.iter().find(|b| b.from == from && b.to == to).and_then(|b| b.party);
+            as_before.or_else(|| parties.iter().find(|(_, username)| username.eq_ignore_ascii_case(name)).map(|(id, _)| *id))
+        });
         if !kept.iter().any(|k| k.from == from) {
-            kept.push(AddressRewrite { from, to });
+            kept.push(AddressRewrite { from, to, party });
         }
     }
     if kept.len() > MAX_ENTRIES {
@@ -536,9 +546,9 @@ impl Owners {
         self.party(address, at).and_then(|id| self.parties.get(&id))
     }
 
-    /// The one whose username is `name` now.
-    fn named(&self, name: &str) -> Option<&Owner> {
-        self.parties.values().find(|o| o.username.eq_ignore_ascii_case(name))
+    /// Who held the handle `name` at `at` (see `contributions::Authors::holder`).
+    fn holder(&self, name: &str, at: Timestamp) -> Option<&Owner> {
+        self.authors.holder(name, at).and_then(|id| self.parties.get(&id))
     }
 
     /// Everything it knows, in a stable order (what the twins are made from).
@@ -589,11 +599,13 @@ impl Rewriter {
     pub fn rewrite(&self, address: &str, at: Timestamp) -> Option<String> {
         let lower = address.to_lowercase();
         let rule = self.rules.iter().find(|r| glob(&r.from, &lower, true))?;
-        // Whose it is: the one the rule names, or the one it belonged to then.
+        // Whose it is: the one the rule names (by their id, else whoever held the username it gives then), or the one it
+        // belonged to then.
         let named = rule.to.strip_prefix(GITHUB_OF);
-        let owner = match named {
-            Some(name) => self.owners.named(name),
-            None => self.owners.of(&lower, at),
+        let owner = match (named, rule.party) {
+            (Some(_), Some(party)) => self.owners.parties.get(&party),
+            (Some(name), None) => self.owners.holder(name, at),
+            (None, _) => self.owners.of(&lower, at),
         };
         let user = match (owner, named) {
             (Some(owner), _) => owner.username.clone(),
@@ -779,10 +791,14 @@ mod tests {
     #[test]
     fn addresses_are_rewritten_to_github_or_the_fallback() {
         let owners = owners(&[(1, "ada", Some("7+ada@users.noreply.github.com")), (2, "bo", None)], &[]);
-        let rules = clean_rewrites(&[
-            AddressRewrite { from: "*@HOST.example".into(), to: "GitHub".into() },
-            AddressRewrite { from: "team@*".into(), to: "noreply@example.org".into() },
-        ])
+        let rules = clean_rewrites(
+            &[
+                AddressRewrite { from: "*@HOST.example".into(), to: "GitHub".into(), party: None },
+                AddressRewrite { from: "team@*".into(), to: "noreply@example.org".into(), party: None },
+            ],
+            &[],
+            &[],
+        )
         .unwrap();
         let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
         assert_eq!(rewriter.rewrite("Ada@host.example", 0).as_deref(), Some("7+ada@users.noreply.github.com"));
@@ -801,10 +817,10 @@ mod tests {
         assert!(rewriter.internal("cy@host.example") && !rewriter.internal("cy@users.noreply.invalid"));
         assert_eq!(rewriter.internal_hosts(), vec!["host.example".to_owned()]);
         for bad in [
-            AddressRewrite { from: "nobody".into(), to: GITHUB.into() },
-            AddressRewrite { from: "*@x.example".into(), to: "not an address".into() },
+            AddressRewrite { from: "nobody".into(), to: GITHUB.into(), party: None },
+            AddressRewrite { from: "*@x.example".into(), to: "not an address".into(), party: None },
         ] {
-            assert!(clean_rewrites(&[bad]).is_err());
+            assert!(clean_rewrites(&[bad], &[], &[]).is_err());
         }
     }
 
@@ -824,7 +840,8 @@ mod tests {
             &[(1, "ada", Some("7+ada@users.noreply.github.com")), (2, "bo", Some("8+bo@users.noreply.github.com"))],
             &history,
         );
-        let rules = clean_rewrites(&[AddressRewrite { from: "*@host.example".into(), to: "github".into() }]).unwrap();
+        let rule = AddressRewrite { from: "*@host.example".into(), to: "github".into(), party: None };
+        let rules = clean_rewrites(&[rule], &[], &[]).unwrap();
         let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
         assert_eq!(rewriter.person("Ada <bo@host.example> 500 +0000"), "Ada <7+ada@users.noreply.github.com> 500 +0000");
         assert_eq!(rewriter.person("Bo <bo@host.example> 2500 +0000"), "Bo <8+bo@users.noreply.github.com> 2500 +0000");
@@ -854,7 +871,8 @@ mod tests {
         };
         let history = [agent(1, 1, 0), agent(9, 2, 1_000_000)];
         let owners = owners(&[(1, "aria", Some("7+aria@users.noreply.github.com"))], &history);
-        let rules = clean_rewrites(&[AddressRewrite { from: "*@host.example".into(), to: "github".into() }]).unwrap();
+        let rule = AddressRewrite { from: "*@host.example".into(), to: "github".into(), party: None };
+        let rules = clean_rewrites(&[rule], &[], &[]).unwrap();
         let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
         assert_eq!(rewriter.person("Aria <aria@host.example> 1500 +0000"), "Aria <7+aria@users.noreply.github.com> 1500 +0000");
         assert_eq!(rewriter.party("aria@host.example", 1_500_000), Some(1));
@@ -863,19 +881,65 @@ mod tests {
     #[test]
     fn a_rewrite_may_name_whose_github_address_it_becomes() {
         let owners = owners(&[(1, "ada", Some("7+ada@users.noreply.github.com"))], &[]);
-        let rules = clean_rewrites(&[
-            AddressRewrite { from: "ada@old.example".into(), to: "GitHub:Ada".into() },
-            AddressRewrite { from: "bo@old.example".into(), to: "github:bo".into() },
-        ])
+        let rules = clean_rewrites(
+            &[
+                AddressRewrite { from: "ada@old.example".into(), to: "GitHub:Ada".into(), party: None },
+                AddressRewrite { from: "bo@old.example".into(), to: "github:bo".into(), party: None },
+            ],
+            &[],
+            &[(1, "ada")],
+        )
         .unwrap();
-        assert_eq!(rules[0].to, "github:ada");
+        assert_eq!((rules[0].to.as_str(), rules[0].party), ("github:ada", Some(1)));
+        assert_eq!(rules[1].party, None);
         let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
         assert_eq!(rewriter.rewrite("Ada@old.example", 0).as_deref(), Some("7+ada@users.noreply.github.com"));
         // Someone with no GitHub account linked, or no one known: the fallback, with the name the rule gives.
         assert_eq!(rewriter.rewrite("bo@old.example", 0).as_deref(), Some("bo@users.noreply.invalid"));
         for bad in ["github:", "github:a b", "github:<x>"] {
-            assert!(clean_rewrites(&[AddressRewrite { from: "x@y.example".into(), to: bad.into() }]).is_err(), "{bad}");
+            let rule = AddressRewrite { from: "x@y.example".into(), to: bad.into(), party: None };
+            assert!(clean_rewrites(&[rule], &[], &[]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_rewrite_naming_someone_follows_them_through_renames() {
+        // Ada (1) was @ada when the rule was kept; she is @adele from 1000 s, and Bo (2), once @bo, took @ada at 2000 s.
+        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+            user,
+            handle: handle.into(),
+            since,
+            until,
+            at_creation: since == 0,
+            workspace: None,
+        };
+        let history = [
+            held(1, "ada", 0, Some(1_000_000)),
+            held(1, "adele", 1_000_000, None),
+            held(2, "bo", 0, Some(2_000_000)),
+            held(2, "ada", 2_000_000, None),
+        ];
+        let (ada_s, bo_s) = ("7+ada@users.noreply.github.com", "8+bo@users.noreply.github.com");
+        let owners = owners(&[(1, "adele", Some(ada_s)), (2, "ada", Some(bo_s))], &history);
+        let rule = |to: &str| AddressRewrite { from: "ada@old.example".into(), to: to.into(), party: None };
+        let kept = clean_rewrites(&[rule("github:ada")], &[], &[(1, "ada"), (2, "bo")]).unwrap();
+        assert_eq!(kept[0].party, Some(1));
+        // Given again as it was kept (from a page shown before her rename), or by her username now, it names her still;
+        // a username no one has names no one.
+        let now = [(1, "adele"), (2, "ada")];
+        assert_eq!(clean_rewrites(&[rule("github:ada")], &kept, &now).unwrap()[0].party, Some(1));
+        assert_eq!(clean_rewrites(&[rule("github:adele")], &kept, &now).unwrap()[0].party, Some(1));
+        assert_eq!(clean_rewrites(&[rule("github:ada")], &[], &now).unwrap()[0].party, Some(2));
+        assert_eq!(clean_rewrites(&[rule("github:cy")], &kept, &now).unwrap()[0].party, None);
+        let fallback = "{user}@users.noreply.invalid".to_owned();
+        let rewriter = Rewriter::new(kept, fallback.clone(), owners.clone());
+        for at in [500_000, 1_500_000, 2_500_000] {
+            assert_eq!(rewriter.rewrite("ada@old.example", at).as_deref(), Some(ada_s), "at {at}");
+        }
+        // A rule kept before rules named their party: whoever held the username as each commit was made.
+        let before = Rewriter::new(vec![rule("github:ada")], fallback, owners);
+        assert_eq!(before.rewrite("ada@old.example", 500_000).as_deref(), Some(ada_s));
+        assert_eq!(before.rewrite("ada@old.example", 2_500_000).as_deref(), Some(bo_s));
     }
 
     fn replacement(from: &str, to: &str, regex: bool) -> Replacement {
