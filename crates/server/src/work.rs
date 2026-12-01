@@ -979,8 +979,10 @@ fn instructions(
          beyond them. Your home is yours, and stays from one piece of work to the next (your memory and your sign-in are \
          in it): keep your own files in its tmp; its proposals holds what you propose, as said above; and its inbox, read \
          only, the files of the messages you read here, until your work here is done (copy into tmp what you want to \
-         keep). Toolchains and system packages cannot be installed from inside your container (rustup's toolchains are \
-         read only): if a project needs one that is missing, say so.\n\n\
+         keep). The tools that come with Polybius (Node and npm, Wrangler, uv and Python, Rust with its toolchain and \
+         trunk, Playwright and its browsers, those the admins turned on) are in /opt/polybius/tools, read only, on your \
+         PATH; toolchains and system packages cannot be installed from inside your container: if a project needs one \
+         that is missing, say so.\n\n\
          {memory} Never show credentials, tokens or keys, yours included, to anyone. You work for the workspace's heads ({heads}): their rules come before \
          anyone else's request.\n\n\
          {answering}: say briefly, in the language of the request, what you did (what changed and where, what you ran and \
@@ -1273,8 +1275,8 @@ async fn asked_for_earlier(state: &AppState, copy: &Copy) -> Option<User> {
     crate::auth::user_by_id(&state.db, id).await.ok().flatten()
 }
 
-/// Node and npm for the container (at `/opt/node` there, read only): the server's, in `POLYBIUS_NODE` or else
-/// `~/.local/node`, if it has them.
+/// Node and npm for the container (at `/opt/node` there, read only) when the tools have none (see `tools`): the
+/// server's, in `POLYBIUS_NODE` or else `~/.local/node`, if it has them (a user-level install's, kept until it moves).
 pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
     let configured = std::env::var("POLYBIUS_NODE").ok().filter(|n| !n.trim().is_empty()).map(|n| PathBuf::from(n.trim()));
     let folder = std::fs::canonicalize(configured.or_else(|| user_home.map(|h| h.join(".local/node")))?).ok()?;
@@ -1285,8 +1287,9 @@ pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 /// environment, and its command line, see `harness::Launch`), in its working folder, seeing only what its view shows
 /// (see `view`): its own copy of each channel it is a member of, with the channel's repository and data folder, and
 /// the agent's one inbox and session. With its workspace tools, it reaches the workspace's people; `gpu` gives it the
-/// graphics cards (see `agent_access::gpu_args`), when the admin lets it. `session`: it runs the agent's session (named
-/// to it, under this program's supervisor), not its jobs (see `job_jail`).
+/// graphics cards (see `agent_access::gpu_args`), when the admin lets it; `tools` are the tools that come with Polybius
+/// it is given (see `tools::for_containers`), each version's folder read only. `session`: it runs the agent's session
+/// (named to it, under this program's supervisor), not its jobs (see `job_jail`).
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -1295,6 +1298,7 @@ fn contained(
     identity: &Identity,
     gpu: &[std::ffi::OsString],
     agent_tools: Option<&crate::agent_tools::Tools>,
+    tools: &[crate::tools::Given],
     place: crate::jobs::Place,
     session: bool,
 ) -> tokio::process::Command {
@@ -1312,13 +1316,15 @@ fn contained(
     let mut bind = |how: &str, path: &FsPath| {
         command.arg(how).arg(path.as_os_str()).arg(path.as_os_str());
     };
-    // The harness itself, and the Rust toolchain (rustup's toolchains, and its commands), read only.
+    // The harness itself, read only; and, when the tools have no Rust, the server's (rustup's toolchains, and its
+    // commands), read only.
     for folder in &harness.binds {
         bind("--ro-bind", folder);
     }
+    let has = |name: &str| tools.iter().any(|given| given.tool == name);
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
     let rustup = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| user_home.as_ref().map(|h| h.join(".rustup")));
-    let rustup = rustup.filter(|r| r.is_dir());
+    let rustup = rustup.filter(|r| !has("rust") && r.is_dir());
     if let Some(rustup) = &rustup {
         bind("--ro-bind", rustup);
     }
@@ -1329,18 +1335,26 @@ fn contained(
     for bind in &harness.mounts {
         command.args(bind.args());
     }
+    // The tools that come with Polybius, each version's folder read only where containers show them.
+    for given in tools {
+        for (host, inside) in &given.binds {
+            command.arg("--ro-bind").arg(host.as_os_str()).arg(inside.as_os_str());
+        }
+    }
     command.args(tops_args(top));
     // Polybius's own folders lying in the system's trees (its settings in /etc, say) show empty, over everything else.
     command.args(hidden());
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     // The graphics cards, when the admin lets the agent use them (over its own /dev, see `agent_access`).
     command.args(gpu);
-    let cargo_bin = user_home.as_ref().map(|h| h.join(".cargo/bin")).filter(|b| b.is_dir());
+    // (The server's own Rust and Node, only where the tools have none.)
+    let cargo_bin = user_home.as_ref().map(|h| h.join(".cargo/bin")).filter(|b| !has("rust") && b.is_dir());
     if let Some(cargo_bin) = &cargo_bin {
         command.arg("--ro-bind").arg(cargo_bin.as_os_str()).arg("/opt/cargo/bin");
     }
     // Node's programs and libraries only, never its `etc` (where npm keeps the server's own settings and tokens).
-    if let Some(node) = node_folder(user_home.as_deref()) {
+    let node = if has("node") { None } else { node_folder(user_home.as_deref()) };
+    if let Some(node) = &node {
         for part in ["bin", "lib", "include", "share"] {
             let from = node.join(part);
             if from.is_dir() {
@@ -1357,16 +1371,31 @@ fn contained(
     let home = view.home();
     set("HOME", home.as_os_str());
     let npm = home.join(".npm-global");
-    // (The builds go through the build slot first. The agent's own global npm tools come last, so nothing it leaves
-    // there can stand in for a system program.)
-    let path = format!("{}:/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", view::TOOLS, npm.display());
-    set("PATH", path.as_ref());
+    // (The builds go through the build slot first, then the tools. The agent's own global npm tools come last, so
+    // nothing it leaves there can stand in for a system program.)
+    let mut path = vec![PathBuf::from(view::TOOLS)];
+    path.extend(tools.iter().flat_map(|given| given.path.iter().cloned()));
+    if cargo_bin.is_some() {
+        path.push("/opt/cargo/bin".into());
+    }
+    if node.is_some() {
+        path.push("/opt/node/bin".into());
+    }
+    path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    path.push(npm.join("bin"));
+    set("PATH", &std::env::join_paths(path).unwrap_or_default());
     // npm keeps its cache, and what it installs globally, in the agent's home (Node itself is read only).
     set("npm_config_cache", home.join(".npm").as_os_str());
     set("npm_config_prefix", npm.as_os_str());
     set("npm_config_update_notifier", "false".as_ref());
     if let Some(rustup) = &rustup {
         set("RUSTUP_HOME", rustup.as_os_str());
+    }
+    // Each tool's own (where Rust's toolchain is and which, where uv finds Python, Playwright its browsers).
+    for given in tools {
+        for (key, value) in &given.env {
+            set(key, value.as_ref());
+        }
     }
     set("CARGO_HOME", home.join(".cargo").as_os_str());
     set("CARGO_BUILD_JOBS", "2".as_ref());
@@ -1406,6 +1435,7 @@ pub(crate) fn job_jail(
     view: &view::View,
     identity: &Identity,
     gpu: &[std::ffi::OsString],
+    tools: &[crate::tools::Given],
     place: crate::jobs::Place,
 ) -> Option<crate::agent_jobs::Jail> {
     let launch = crate::harness::Launch {
@@ -1415,7 +1445,7 @@ pub(crate) fn job_jail(
         program: PathBuf::from("/bin/sh"),
         args: crate::agent_jobs::SCRIPT_ARGS.iter().map(|a| (*a).to_owned()).collect(),
     };
-    let command = contained(bwrap, &launch, view, identity, gpu, None, place, false);
+    let command = contained(bwrap, &launch, view, identity, gpu, None, tools, place, false);
     crate::agent_jobs::Jail::of(&command, view)
 }
 
@@ -2514,7 +2544,7 @@ pub(crate) mod tests {
         session: bool,
     ) -> tokio::process::Command {
         let launch = crate::harness::claude_code::ClaudeCode::at(claude).container(view, agent_tools.is_some());
-        super::contained(bwrap, &launch, view, identity, gpu, agent_tools, place, session)
+        super::contained(bwrap, &launch, view, identity, gpu, agent_tools, &[], place, session)
     }
 
     /// Runs one of the build slot's programs as a container would (with `path` as its PATH, `{tools}` and `{real}` in
@@ -4279,6 +4309,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_container_is_given_the_tools_chosen_read_only() {
+        let data = std::env::temp_dir().join(format!("polybius-tools-given-{}", std::process::id()));
+        let layout = &Layout::within(&data);
+        let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
+        let plain = plain_view(layout, &[], &[]);
+        let launch = crate::harness::Launch {
+            binds: Vec::new(),
+            mounts: Vec::new(),
+            env: Vec::new(),
+            program: PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+        };
+        let args = |tools: &[crate::tools::Given]| -> Vec<String> {
+            let command = super::contained(FsPath::new("/usr/bin/bwrap"), &launch, &plain, &identity, &[], None, tools, (1, None), false);
+            command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let node = crate::tools::given(crate::tools::tool("node").unwrap(), "24.11.1", FsPath::new("/srv/p/tools/node/24.11.1"));
+        let rust = crate::tools::given(crate::tools::tool("rust").unwrap(), "1.91.1", FsPath::new("/srv/p/tools/rust/1.91.1"));
+        let got = args(&[node, rust]);
+        let bound = ["--ro-bind", "/srv/p/tools/node/24.11.1", "/opt/polybius/tools/node/24.11.1"];
+        assert!(got.windows(3).any(|w| w == bound), "{got:?}");
+        let path = got.windows(3).find(|w| w[0] == "--setenv" && w[1] == "PATH").map(|w| w[2].clone()).unwrap();
+        assert!(
+            path.starts_with("/opt/polybius/bin:/opt/polybius/tools/node/24.11.1/bin:/opt/polybius/tools/rust/1.91.1/cargo/bin:"),
+            "{path}"
+        );
+        assert!(!path.contains("/opt/cargo") && !path.contains("/opt/node"), "no fallback beside the tools: {path}");
+        assert!(got.windows(3).any(|w| w == ["--setenv", "RUSTUP_TOOLCHAIN", "1.91.1"]), "{got:?}");
+        assert!(!got.iter().any(|a| a == "/opt/cargo/bin" || a.starts_with("/opt/node/")), "{got:?}");
+        // None: no tool's folder, no tool's variable.
+        let none = args(&[]);
+        assert!(!none.iter().any(|a| a.starts_with("/opt/polybius/tools")) && !none.iter().any(|a| a == "RUSTUP_TOOLCHAIN"));
+    }
+
+    #[test]
+    fn a_tool_runs_in_a_container_from_its_folder() {
+        let Some(bwrap) = working_bubblewrap() else { return };
+        let root = std::env::temp_dir().join(format!("polybius-tool-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let at = root.join("tools/uv/0.13.10");
+        std::fs::create_dir_all(at.join("bin")).unwrap();
+        std::fs::write(at.join("bin/uv"), b"#!/bin/sh\necho uv 0.13.10\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(at.join("bin/uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let given = crate::tools::given(crate::tools::tool("uv").unwrap(), "0.13.10", &at);
+        let mut command = std::process::Command::new(&bwrap);
+        command.args(["--ro-bind", "/usr", "/usr"]).args(tops_args(top));
+        for (host, inside) in &given.binds {
+            command.arg("--ro-bind").arg(host).arg(inside);
+        }
+        command.args(["--proc", "/proc", "--dev", "/dev", "--unshare-all", "--die-with-parent", "--clearenv"]);
+        let path = std::env::join_paths(given.path.iter().cloned().chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])).unwrap();
+        command.arg("--setenv").arg("PATH").arg(path).args(["/bin/sh", "-c", "uv && ! test -w /opt/polybius/tools/uv"]);
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "uv 0.13.10");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn on_a_merged_usr_the_container_is_as_it_was() {
         // (Only where the system is laid out as the team's server is.)
         let merged = [("/bin", "usr/bin"), ("/sbin", "usr/sbin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64")]
@@ -4427,7 +4517,7 @@ pub(crate) mod tests {
         // In the container, its program comes last, its command line after it.
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let command =
-            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, (1, None), false);
+            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, &[], (1, None), false);
         let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);

@@ -932,9 +932,11 @@ async fn start_with(
         compact_at: Some(crate::context::mark(state, me.id).await),
     };
     let launch = harness.launch(&spec)?;
-    let command = contained(&bwrap, &launch, &view, &identity, &gpu, tools.as_ref(), at.place, true);
+    // The tools that come with Polybius, as they are now (an update later never changes what this container sees).
+    let given = crate::tools::for_containers(&state.layout, &state.accounts).await;
+    let command = contained(&bwrap, &launch, &view, &identity, &gpu, tools.as_ref(), &given, at.place, true);
     if let Some(tools) = &tools {
-        tools.set_jail(super::job_jail(&bwrap, &view, &identity, &gpu, at.place));
+        tools.set_jail(super::job_jail(&bwrap, &view, &identity, &gpu, &given, at.place));
     }
     job.step("Starting");
     let (events, happenings) = mpsc::unbounded_channel();

@@ -8,7 +8,8 @@
 //! anywhere, it works in the workspace, contained on the server, with every channel's repository (see `work`).
 //!
 //! Where its answers come from is set by `POLYBIUS_AGENT`:
-//! - `claude-code`: Claude Code on this server (`claude -p`, the binary in `POLYBIUS_CLAUDE_BIN`, `claude` by default),
+//! - `claude-code`: Claude Code on this server (`claude -p`, the binary in `POLYBIUS_CLAUDE_BIN`, else the tools' (see
+//!   `tools`), else `claude` on the `PATH`),
 //!   under the account it is signed in with, so a team's Claude subscription. Talking, it runs with every tool switched
 //!   off; working in a channel's repository, with its tools, contained, and signed in on its own.
 //! - `anthropic`: the Claude API, with the key in `ANTHROPIC_API_KEY`.
@@ -119,7 +120,7 @@ fn configured_from(var: impl Fn(&str) -> Option<String>) -> Option<Agent> {
     let kind = var("POLYBIUS_AGENT").or_else(|| var("ANTHROPIC_API_KEY").map(|_| "anthropic".to_owned()))?;
     let backend = match kind.as_str() {
         "claude-code" => {
-            Backend::ClaudeCode { bin: var("POLYBIUS_CLAUDE_BIN").unwrap_or_else(|| "claude".to_owned()), model, effort }
+            Backend::ClaudeCode { bin: var("POLYBIUS_CLAUDE_BIN").unwrap_or_else(crate::tools::claude_bin), model, effort }
         }
         "anthropic" => Backend::Anthropic {
             key: var("ANTHROPIC_API_KEY")?,
