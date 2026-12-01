@@ -1164,6 +1164,18 @@ pub(super) async fn close(at: Seat) {
 /// the session ends: its conversation and its other work go on. Waits until each has let go, or has finished.
 pub(super) async fn let_go(channel_id: Id, bring: bool) {
     let sessions: Vec<Arc<Handle>> = handles().values().cloned().collect();
+    let_go_in(sessions, channel_id, bring).await;
+}
+
+/// Has the agent `agent`'s session let go of its copy of a channel it was taken out of, as `let_go` does, what it holds
+/// there coming in first (onto a branch of its own, see `landing_in`: it is no longer a member). Waits until it has.
+pub(super) async fn let_go_of(agent: Id, channel_id: Id) {
+    let session: Vec<Arc<Handle>> = handles().get(&agent).cloned().into_iter().collect();
+    let_go_in(session, channel_id, true).await;
+}
+
+/// `let_go`, for the sessions `sessions`.
+async fn let_go_in(sessions: Vec<Arc<Handle>>, channel_id: Id, bring: bool) {
     let each = sessions.into_iter().map(|handle| async move {
         let (done, said) = tokio::sync::oneshot::channel();
         if handle.notes.send(Note::LetGo { channel: channel_id, bring, done }).is_err() {
@@ -1493,6 +1505,32 @@ async fn remove_own_copies(state: &AppState, place: Place) {
     }
 }
 
+/// Whether the agent `agent` still works in the channel `channel_id`: it is there, not archived, and the agent is a
+/// member of it (a channel it could not be looked up in is taken as it was).
+async fn works_in(state: &AppState, agent: Id, channel_id: Id) -> bool {
+    match crate::chat::channel_by_id(&state.db, channel_id).await {
+        Ok(Some(channel)) => channel.archived_at.is_none() && channel.members.contains(&agent),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Where the agent `agent`'s work in `copy` lands, asked to land as `landing`: never onto the main branch of a channel
+/// it is no longer a member of (taken out of it while it worked, see `work::agent_left_channel`), but onto a branch of
+/// its own (`work::REMOVED`). An archived channel keeps no members: what the agent held there comes in as it lets go
+/// (see `let_go`).
+async fn landing_in(state: &AppState, agent: Id, copy: &Copy, landing: Landing) -> Landing {
+    if !matches!(landing, Landing::Main) {
+        return landing;
+    }
+    match crate::chat::channel_by_id(&state.db, copy.channel.id).await {
+        Ok(Some(channel)) if channel.archived_at.is_none() && !channel.members.contains(&agent) => {
+            Landing::Branch(super::REMOVED)
+        }
+        _ => landing,
+    }
+}
+
 /// What the agent's one session is told, with its next input, of the places' own sessions the version before kept
 /// through the update (see `finish_legacy`).
 const LEGACY_NOTE: &str = "Polybius now gives you a single session, whichever place you are asked in. Your sessions \
@@ -1684,6 +1722,14 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     for id in Shared::asked_in(&asks) {
         add_once(&mut asked, id);
     }
+    // (What it was asked in a channel archived or deleted while the server was away, or one it was taken out of, is
+    // answered there no more, as when it is stopped there.)
+    let mut dropped = std::collections::HashSet::new();
+    for place in asks.iter().filter_map(Ask::place) {
+        if !dropped.contains(&place) && !works_in(state, me.id, place.0).await {
+            dropped.insert(place);
+        }
+    }
     let shared = Shared {
         slot: None,
         pending: record.task_pending,
@@ -1692,7 +1738,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         asks,
         asked,
         taken: record.taken,
-        dropped: Default::default(),
+        dropped,
     };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
     let handle = Arc::new(Handle {
@@ -1729,6 +1775,14 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         crate::context::began(me.id, &session, harness.kind());
     }
     handles().insert(at.agent, handle.clone());
+    // (Its copy of a channel archived while the server was away, or of one it was taken out of, is let go at once, as it
+    // would have been.)
+    for copy in &copies {
+        if !works_in(state, me.id, copy.channel.id).await {
+            let (done, _) = tokio::sync::oneshot::channel();
+            let _ = handle.notes.send(Note::LetGo { channel: copy.channel.id, bring: true, done });
+        }
+    }
     let task = Task {
         state: state.clone(),
         me: me.clone(),
@@ -2134,9 +2188,10 @@ impl Task {
         }
     }
 
-    /// Lets go of its copy of the channel `channel_id`, no longer the agent's (archived or deleted; see `let_go`): what
-    /// it holds there comes in first when asked (`bring`), then the copy is no longer its, and its container is made
-    /// anew once it is idle. Nothing is posted: no one is in that channel any more, and its requests there were stopped.
+    /// Lets go of its copy of the channel `channel_id`, no longer the agent's (archived or deleted, or the agent taken
+    /// out of it; see `let_go`): what it holds there comes in first when asked (`bring`; onto a branch of its own for a
+    /// channel it was taken out of, see `landing_in`), then the copy is no longer its, and its container is made anew
+    /// once it is idle. Nothing is posted: its requests there were stopped.
     async fn let_go(&mut self, channel_id: Id, bring: bool) {
         let Some(index) = self.copies.iter().position(|c| c.channel.id == channel_id) else { return };
         let mut copy = self.copies.remove(index);
@@ -2144,6 +2199,7 @@ impl Task {
         if bring && copy.writable {
             copy.askers = self.handle.askers();
             let commits = if marked { Landing::Branch("stopped") } else { Landing::Main };
+            let commits = landing_in(&self.state, self.me.id, &copy, commits).await;
             for (landing, leftovers) in [(commits, false), (Landing::Branch("stopped"), true)] {
                 if let Err(problem) = bring_in_as(&self.state, &copy, &self.me, None, landing, leftovers).await {
                     tracing::warn!("{}'s work in channel {channel_id} could not come in as it left it: {problem}", self.me.username);
@@ -2599,6 +2655,7 @@ impl Task {
                 continue;
             }
             let landing = if marked { Landing::Branch("stopped") } else { landing };
+            let landing = landing_in(&self.state, self.me.id, copy, landing).await;
             match bring_in_as(&self.state, copy, &self.me, asker, landing, leftovers).await {
                 Ok(brought) if (brought.branched || marked) && !leftovers => {
                     self.marked.insert(copy.channel.id);
@@ -3093,6 +3150,67 @@ pub(crate) mod tests {
         task.let_go(99, false).await;
         assert_eq!(task.copies.len(), 1);
         drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_agent_taken_out_of_a_channel_lets_go_of_it_and_its_work_there_never_lands_on_main() {
+        use axum::extract::{Path, State};
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-taken-out").await;
+        let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let copy = Copy {
+            channel: team.clone(),
+            repo: state.git.path_of(team.id),
+            path: root.join("team"),
+            name: super::super::view::name(&team),
+            main: "dev".into(),
+            base: String::new(),
+            writable: true,
+            author: None,
+            asked_for: None,
+            askers: Vec::new(),
+            in_their_name: true,
+            place: None,
+            own: None,
+        };
+        let lands = |landing: Landing| {
+            let (state, copy) = (&state, &copy);
+            async move {
+                match landing_in(state, agent.id, copy, landing).await {
+                    Landing::Main => "main",
+                    Landing::Branch(why) => why,
+                }
+            }
+        };
+        // A member, its work lands as asked.
+        assert!(works_in(&state, agent.id, team.id).await);
+        assert_eq!(lands(Landing::Main).await, "main");
+        // What was asked of it in #team, and of another agent there (Bo's account standing in for one).
+        crate::pending::accept(&state.db, 1, (team.id, None), bo.id, agent.id).await;
+        crate::pending::accept(&state.db, 2, (team.id, Some(1)), bo.id, bo.id).await;
+        // Ada takes it out of #team: what was asked of it there is forgotten (the other agent's stays), and from then on
+        // nothing of its work there lands on the main branch, but onto a branch of its own.
+        let me = crate::auth::CurrentUser(ada.clone());
+        crate::chat::remove_member(State(state.clone()), me, Path((team.id, agent.id))).await.unwrap();
+        let mine = || async { crate::pending::all(&state.db).await.iter().filter(|p| p.agent == agent.id).count() };
+        let gone = async {
+            while mine().await > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone).await.expect("its requests there are forgotten");
+        let kept: Vec<Id> = crate::pending::all(&state.db).await.iter().map(|p| p.message).collect();
+        assert_eq!(kept, [2]);
+        assert!(!works_in(&state, agent.id, team.id).await);
+        assert_eq!(lands(Landing::Main).await, crate::work::REMOVED);
+        assert_eq!(lands(Landing::Branch("stopped")).await, "stopped");
+        assert!(works_in(&state, agent.id, 1).await, "its other channels are its still");
+        // An archived channel keeps no members: what the agent held there comes in as it lets go.
+        state.db.conn().await.execute("UPDATE channels SET archived_at = 1 WHERE id = ?1", [team.id]).await.unwrap();
+        assert_eq!(lands(Landing::Main).await, "main");
+        assert!(!works_in(&state, agent.id, team.id).await);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
