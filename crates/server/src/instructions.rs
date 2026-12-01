@@ -213,7 +213,7 @@ pub fn merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
 }
 
 /// For each line of `old`, the line of `new` it stays as, if it does (the longest common run of lines, see `script`).
-fn matched(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
+pub(crate) fn matched(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     let mut stays = vec![None; old.len()];
     let (mut i, mut j) = (0, 0);
     for (line, _) in script(old, new) {
@@ -740,7 +740,8 @@ mod tests {
         let own = "# Rules\n\nBe brief.\nBe kind.\n";
         assert_eq!(apply(&layout, Some(own), own, Some(false), 5_000), Ok(Applied::Written));
         assert_eq!(read().as_deref(), Some(own));
-        // The default's text kept as its own (the settings offer it so): it stays, as its own, and the line never.
+        // A head who writes the default's text as its own (the settings no longer copy it there): it stays, as its own,
+        // and the line never.
         let kept = format!("{DEFAULT}\n{MARK}\n{own}");
         assert_eq!(apply(&layout, Some(own), &kept, Some(false), 6_000), Ok(Applied::Written));
         assert_eq!(read().as_deref(), Some(format!("{DEFAULT}\n{own}").as_str()));

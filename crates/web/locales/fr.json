@@ -2399,7 +2399,7 @@
 	"Polybius's default rules": "Les règles par défaut de Polybius",
 	"This workspace's own rules, after the default's, in Markdown…": "Les règles propres à cet espace de travail, après celles par défaut, en Markdown…",
 	"Begin with Polybius's default rules": "Commencer par les règles par défaut de Polybius",
-	"General good practice for agents, kept current by Polybius's updates: this workspace's own rules follow them. Turned off, their text becomes the workspace's own, to keep or change.": "Les bonnes pratiques générales des agents, tenues à jour par les mises à jour de Polybius : les règles propres à cet espace de travail les suivent. Désactivées, leur texte devient celui de l’espace de travail, à garder ou à changer.",
+	"General good practice for agents, kept current by Polybius's updates: this workspace's own rules follow them. Turned off, only its own rules remain.": "Les bonnes pratiques générales des agents, tenues à jour par les mises à jour de Polybius : les règles propres à cet espace de travail les suivent. Désactivées, seules ses propres règles restent.",
 	"someone gone": "une personne partie",
 	"Last changed by {name}, {when}.": "Changé en dernier par {name}, {when}.",
 	"The local system prompt is saved: its session reads it again.": "Le prompt système local est enregistré : sa session le relit.",
