@@ -83,7 +83,8 @@ Commands:
                                where backups go nowhere, or what a rollback set aside) puts back only those.
   recover [--as-is]            Finishes or undoes a rollback stopped in the middle, as the server's start would (the
                                server stopped); --as-is leaves one no start can end as it stands, its journal
-                               removed and what it set aside kept whole.
+                               removed and what it set aside put back where nothing stands, or drops the journal of
+                               one taken to its end that a version from before journals ran on.
   transcription                Says whether voice messages are transcribed (Parakeet Redux, on the processor), where
                                that stands, and the busy file.
   transcription on|off         Turns transcription on (the model downloaded if need be, and loaded) or off (it is let
@@ -267,8 +268,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         Some("restore") => restore(&layout, &words[1..]).await,
         Some("recover") => recover(&layout, &words[1..]),
         Some("rehearse-migration") => {
-            // (A copy of data a rollback left half put back says nothing of the data: the next start makes it whole.)
-            if crate::rollback::journaled(layout.data()) {
+            // (A copy of data a rollback left half put back says nothing of the data: the next start makes it whole.
+            // An update's own copies are its to judge: the version in place made them, and one from before journals,
+            // brought back by a rollback, leaves its journal there for good, which the next version's start drops.)
+            if words.get(1).is_none_or(|w| w != "--copies") && crate::rollback::journaled(layout.data()) {
                 bail!(
                     "A rollback stopped in the middle is in {}: the next start finishes or undoes it (or `polybius \
                      recover`, the server stopped). Rehearse the migration once it has.",
@@ -1742,6 +1745,10 @@ mod tests {
         let data = folder.to_string_lossy();
         let refused = super::run(words(&["--data", &data, "rehearse-migration"])).await.err().unwrap().to_string();
         assert!(refused.contains("A rollback stopped in the middle") && refused.contains("polybius recover"), "{refused}");
+        // (An update's rehearsal, on the copies it made, is not refused for it.)
+        let copies = folder.join("copies").to_string_lossy().into_owned();
+        let failed = super::run(words(&["--data", &data, "rehearse-migration", "--copies", &copies])).await.err().unwrap().to_string();
+        assert!(!failed.contains("A rollback stopped in the middle"), "{failed}");
         assert_eq!(std::fs::read(layout.database()).unwrap(), b"");
         // `polybius recover` acts only as one of the two programs, as the others do.
         assert!(recover(&layout, &words(&["--now"])).is_err());
