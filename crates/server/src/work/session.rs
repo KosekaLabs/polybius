@@ -933,7 +933,11 @@ async fn start_with(
     };
     let launch = harness.launch(&spec)?;
     // The tools that come with Polybius, as they are now (an update later never changes what this container sees).
-    let given = crate::tools::for_containers(&state.layout, &state.accounts).await;
+    let mut given = crate::tools::for_containers(&state.layout, &state.accounts).await;
+    // (With a keyed tool's key given, its requests go through the agent's key broker: see `broker`.)
+    if let Some(broker) = crate::broker::for_agent(state, me.id).await {
+        given.push(broker);
+    }
     let command = contained(&bwrap, &launch, &view, &identity, &gpu, tools.as_ref(), &given, at.place, true);
     if let Some(tools) = &tools {
         tools.set_jail(super::job_jail(&bwrap, &view, &identity, &gpu, &given, at.place));
