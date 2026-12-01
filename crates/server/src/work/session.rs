@@ -874,9 +874,8 @@ async fn start_with(
     for copy in copies.iter().filter(|c| c.writable) {
         real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel))?;
     }
-    let author = super::author_for(asker, me, false);
     let Setup { copies, identity, tools, system, view, gpu, speaks, .. } =
-        set_up_with(state, agent, me, channel, asker, author, job, copies).await?;
+        set_up_with(state, agent, me, channel, asker, job, copies).await?;
     // Its inbox is the agent's, outside the agent's folder, and given to it read only.
     crate::inbox::empty(&state.layout)?;
     real_folders(state.layout.root(), &state.layout.agent_inbox())?;
