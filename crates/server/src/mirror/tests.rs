@@ -497,6 +497,29 @@ async fn what_a_party_made_under_the_handle_their_account_was_made_with_stays_th
 }
 
 #[tokio::test]
+async fn a_rule_kept_before_rules_named_their_party_names_whoever_has_the_username_at_the_next_start() {
+    let (state, data, users, _, _) = workspace("parties").await;
+    let ada = &users[0];
+    let rule = |from: &str, to: &str| AddressRewrite { from: from.into(), to: to.into(), party: None };
+    let kept = MirrorSettings {
+        rewrites: vec![
+            rule("ada@old.example", &format!("{GITHUB_OF}{}", ada.username)),
+            rule("x@old.example", "github:nobody"),
+            rule("y@old.example", GITHUB),
+        ],
+        ..defaults(&state)
+    };
+    write(&state, &settings_key(1), &kept).await.unwrap();
+    assert_eq!(name_parties(&state).await.unwrap(), 1);
+    let named: Vec<Option<Id>> = settings_of(&state, 1).await.rewrites.iter().map(|r| r.party).collect();
+    assert_eq!(named, [Some(ada.id), None, None]);
+    // Named once: the next start has nothing more to do.
+    assert_eq!(name_parties(&state).await.unwrap(), 0);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
 async fn only_heads_set_it_and_a_head_or_an_admin_turns_it_on() {
     let (state, data, users, _, _) = workspace("rights").await;
     let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);

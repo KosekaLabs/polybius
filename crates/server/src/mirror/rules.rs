@@ -279,6 +279,21 @@ fn address_like(text: &str) -> bool {
         && !plain.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | '"'))
 }
 
+/// Names, by their id, the party of each `github:username` rule that names none (kept before rules named theirs, or
+/// naming a username no one had then): whoever has that username now (`parties`: each one's id and username), as such
+/// a rule is read until then (see `Rewriter::rewrite`). Whether any changed.
+pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(Id, &str)]) -> bool {
+    let mut changed = false;
+    for rule in rules.iter_mut().filter(|r| r.party.is_none()) {
+        let Some(name) = rule.to.strip_prefix(GITHUB_OF) else { continue };
+        if let Some((id, _)) = parties.iter().find(|(_, username)| username.eq_ignore_ascii_case(name)) {
+            rule.party = Some(*id);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Address rewrites as kept: each pattern an address's (`*@host.example`), each target `github`, `github:username` or
 /// an address. A `github:username` names, by their id (`AddressRewrite::party`), the party it named as it was kept
 /// before (`before`, the same pattern and target), else the one who has that username now (`parties`: each one's id
@@ -546,9 +561,9 @@ impl Owners {
         self.party(address, at).and_then(|id| self.parties.get(&id))
     }
 
-    /// Who held the handle `name` at `at` (see `contributions::Authors::holder`).
-    fn holder(&self, name: &str, at: Timestamp) -> Option<&Owner> {
-        self.authors.holder(name, at).and_then(|id| self.parties.get(&id))
+    /// Who has the username `name` now.
+    fn named(&self, name: &str) -> Option<&Owner> {
+        self.parties.values().find(|o| o.username.eq_ignore_ascii_case(name))
     }
 
     /// Everything it knows, in a stable order (what the twins are made from).
@@ -599,12 +614,12 @@ impl Rewriter {
     pub fn rewrite(&self, address: &str, at: Timestamp) -> Option<String> {
         let lower = address.to_lowercase();
         let rule = self.rules.iter().find(|r| glob(&r.from, &lower, true))?;
-        // Whose it is: the one the rule names (by their id, else whoever held the username it gives then), or the one it
-        // belonged to then.
+        // Whose it is: the one the rule names (by their id, else whoever has the username it gives now, until a start
+        // names them: see `with_parties`), or the one it belonged to then.
         let named = rule.to.strip_prefix(GITHUB_OF);
         let owner = match (named, rule.party) {
             (Some(_), Some(party)) => self.owners.parties.get(&party),
-            (Some(name), None) => self.owners.holder(name, at),
+            (Some(name), None) => self.owners.named(name),
             (None, _) => self.owners.of(&lower, at),
         };
         let user = match (owner, named) {
@@ -936,10 +951,16 @@ mod tests {
         for at in [500_000, 1_500_000, 2_500_000] {
             assert_eq!(rewriter.rewrite("ada@old.example", at).as_deref(), Some(ada_s), "at {at}");
         }
-        // A rule kept before rules named their party: whoever held the username as each commit was made.
-        let before = Rewriter::new(vec![rule("github:ada")], fallback, owners);
-        assert_eq!(before.rewrite("ada@old.example", 500_000).as_deref(), Some(ada_s));
-        assert_eq!(before.rewrite("ada@old.example", 2_500_000).as_deref(), Some(bo_s));
+        // A rule kept before rules named their party names whoever has the username now, as it did then, until a start
+        // names them by their id (see `mirror::settle`): from then on, it follows them.
+        let mut before = vec![rule("github:ada"), rule("github:cy"), rule("github")];
+        let unnamed = Rewriter::new(before.clone(), fallback, owners);
+        for at in [500_000, 2_500_000] {
+            assert_eq!(unnamed.rewrite("ada@old.example", at).as_deref(), Some(bo_s), "at {at}");
+        }
+        assert!(with_parties(&mut before, &now));
+        assert_eq!(before.iter().map(|r| r.party).collect::<Vec<_>>(), [Some(2), None, None]);
+        assert!(!with_parties(&mut before, &now));
     }
 
     fn replacement(from: &str, to: &str, regex: bool) -> Replacement {
