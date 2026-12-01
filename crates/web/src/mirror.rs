@@ -43,15 +43,17 @@ fn rewrites_text(rewrites: &[AddressRewrite]) -> String {
     rewrites.iter().map(|r| format!("{} {}", r.from, r.to)).collect::<Vec<_>>().join("\n")
 }
 
-/// The address rewrites written one a line (a pattern alone becomes GitHub's address for the person).
-fn rewrites_of(text: &str) -> Vec<AddressRewrite> {
+/// The address rewrites written one a line (a pattern alone becomes GitHub's address for the person). A line as it was
+/// `shown` names whom it did then (`AddressRewrite::party`), whatever their username is now; whom one typed or changed
+/// names is found by the server, as it keeps it: whoever has that username now.
+fn rewrites_of(text: &str, shown: &[AddressRewrite]) -> Vec<AddressRewrite> {
     text.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let from = words.next()?.to_owned();
             let to = words.next().unwrap_or(GITHUB).to_owned();
-            // (Whom a `github:username` names is found by the server, as it keeps it.)
-            Some(AddressRewrite { from, to, party: None })
+            let party = shown.iter().find(|s| s.from == from && s.to == to).and_then(|s| s.party);
+            Some(AddressRewrite { from, to, party })
         })
         .collect()
 }
@@ -151,7 +153,8 @@ impl Form {
         };
         let branches = differs(self.branches.get_clone(), lines_of(&saved.branches)).map(|t| list_of(&t));
         let exclude = differs(self.exclude.get_clone(), lines_of(&saved.exclude)).map(|t| list_of(&t));
-        let rewrites = differs(self.rewrites.get_clone(), rewrites_text(&saved.rewrites)).map(|t| rewrites_of(&t));
+        let rewrites =
+            differs(self.rewrites.get_clone(), rewrites_text(&saved.rewrites)).map(|t| rewrites_of(&t, &saved.rewrites));
         let fallback = differs(self.fallback.get_clone(), saved.fallback.clone());
         let replacements =
             differs(self.replacements.get_clone(), replacements_text(&saved.replacements)).map(|t| replacements_of(&t));
@@ -982,7 +985,7 @@ mod tests {
     #[test]
     fn lists_and_rewrites_read_one_a_line() {
         assert_eq!(list_of(" dev \n\nv[0-9]*\n"), ["dev", "v[0-9]*"]);
-        let rewrites = rewrites_of("*@host.example github\nteam@* noreply@example.org\n*@other.example\n");
+        let rewrites = rewrites_of("*@host.example github\nteam@* noreply@example.org\n*@other.example\n", &[]);
         assert_eq!(
             rewrites,
             [
@@ -992,6 +995,12 @@ mod tests {
             ]
         );
         assert_eq!(rewrites_text(&rewrites[..2]), "*@host.example github\nteam@* noreply@example.org");
+        // A line left as it was shown names whom it did; one changed, whoever has the username now (found by the server).
+        let shown = |to: &str| AddressRewrite { from: "ada@old.example".into(), to: to.into(), party: Some(1) };
+        let given = rewrites_of("ada@old.example github:adele\nbo@old.example github:bo", &[shown("github:adele")]);
+        assert_eq!(given[0], shown("github:adele"));
+        assert_eq!(given[1].party, None);
+        assert_eq!(rewrites_of("ada@old.example github:ada", &[shown("github:adele")])[0].party, None);
         assert_eq!(short("0123456789abcdef"), "0123456");
     }
 
