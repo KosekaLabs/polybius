@@ -876,10 +876,10 @@ fn instructions(
          repository's own conventions, as its {INSTRUCTIONS} says, ending with the line {asked_by} \
          (Polybius reads it); leave nothing uncommitted that should not go in, stay on its main branch, and build on \
          what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings your \
-         commits into the channels' repositories and tells each channel. To try another version of a project's \
-         interface beside its main branch (a preview), make a local branch `design/<name>` from the main branch, commit \
-         there, and come back to the main branch before you finish: it comes into the channel's branch of the same \
-         name, never onto its main branch."
+         commits into the channels' repositories and tells each channel. To keep work beside the main branch, for \
+         the team to try or review before it is merged, make a local branch `design/<name>` from the main branch, \
+         commit there, and come back to the main branch before you finish: it comes into the channel's branch of the \
+         same name, never onto its main branch."
     );
     // It works unrestricted in its container; what it cannot run there, people run.
     let doing = format!(
@@ -2854,12 +2854,12 @@ pub(crate) mod tests {
         unmerged::after_change(&state, channel.id, &claude).await;
         assert!(told_of("deleted your branch").await.is_empty());
         assert!(unmerged::told(&state, &claude, &admin, here).await.is_none());
-        // A preview's work kept on a branch of its own, once on its preview branch (`design/…`), has its home: no longer
+        // A design's work kept on a branch of its own, once on its design branch (`design/…`), has its home: no longer
         // listed, though never on dev, and the agent told where it went.
         let git_dir = repo.to_string_lossy().into_owned();
         let dev_tree = git_in(&repo, &["--git-dir", &git_dir, "rev-parse", "dev^{tree}"]);
-        let preview = git_in(&repo, &["--git-dir", &git_dir, "commit-tree", &dev_tree, "-p", "dev", "-m", "a preview's"]);
-        git_in(&repo, &["--git-dir", &git_dir, "update-ref", "refs/heads/claude/kept-9", &preview]);
+        let design = git_in(&repo, &["--git-dir", &git_dir, "commit-tree", &dev_tree, "-p", "dev", "-m", "a design's"]);
+        git_in(&repo, &["--git-dir", &git_dir, "update-ref", "refs/heads/claude/kept-9", &design]);
         let kept = unmerged::Unmerged {
             channel: channel.id,
             branch: "claude/kept-9".into(),
@@ -2869,7 +2869,7 @@ pub(crate) mod tests {
         };
         unmerged::record(&state, &kept).await;
         assert!(unmerged::told(&state, &claude, &admin, here).await.is_some_and(|t| t.contains("claude/kept-9")));
-        git_in(&repo, &["--git-dir", &git_dir, "update-ref", "refs/heads/design/look", &preview]);
+        git_in(&repo, &["--git-dir", &git_dir, "update-ref", "refs/heads/design/look", &design]);
         unmerged::after_change(&state, channel.id, &admin).await;
         assert!(unmerged::told(&state, &claude, &admin, here).await.is_none());
         let filed = told_of("into design/look").await;

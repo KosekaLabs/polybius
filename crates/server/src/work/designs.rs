@@ -1,6 +1,5 @@
-//! The agent's design branches: work on another version of a project's interface, kept beside its main branch for the
-//! team to try before it is merged (Polybius's own previews are built from such branches, see `previews`). The agent
-//! makes one in its copy as a local branch `design/<name>` (from the main branch as it came in), commits there, and
+//! The agent's design branches: work on another version of a project (a new look, a new feature), kept beside its main
+//! branch for the team to try or review before it is merged. The agent makes one in its copy as a local branch `design/<name>` (from the main branch as it came in), commits there, and
 //! goes back to the main branch; as its work comes in, each such branch comes into the channel's repository onto the
 //! branch of the same name: made there the first time, then moved forward only (never forced: a branch that moved
 //! elsewhere meanwhile is left as it is, and the agent told so). Its commits are checked and signed as those that come
@@ -23,8 +22,20 @@ use crate::{
 
 /// What a design branch's name starts with.
 pub(super) const PREFIX: &str = "design/";
+/// The longest name a design branch may have, after its prefix.
+const LONGEST: usize = 48;
 
-/// The design branches in a copy, with the commit each is at: `design/<name>`, its name one a preview may have.
+/// Whether `name` (after the prefix) may name a design branch that comes in: letters, digits, `-`, `_` and `.` (never
+/// first, never two in a row), not too long. A branch whose name is not one stays in the copy.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= LONGEST
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The design branches in a copy, with the commit each is at: `design/<name>`, its name a valid one.
 async fn designs_in(state: &AppState, copy: &Copy) -> Vec<(String, String)> {
     let listed = copy_git(
         state,
@@ -45,7 +56,7 @@ fn branches_in(listed: &str) -> Vec<(String, String)> {
         .filter_map(|line| {
             let (branch, commit) = line.trim().split_once(' ')?;
             let name = branch.strip_prefix(PREFIX)?;
-            (crate::previews::valid_name(name) && is_object_id(commit)).then(|| (branch.to_owned(), commit.to_owned()))
+            (valid_name(name) && is_object_id(commit)).then(|| (branch.to_owned(), commit.to_owned()))
         })
         .collect()
 }
@@ -237,6 +248,16 @@ async fn level(state: &AppState, copy: &Copy, repo: &FsPath, branch: &str, was: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_names_are_design_branches() {
+        for name in ["sidebar", "floating-sidebar", "v2_look", "a.b", "X1"] {
+            assert!(valid_name(name), "{name}");
+        }
+        for name in ["", ".hidden", "a..b", "a/b", "a b", "é", "x\"", &"a".repeat(LONGEST + 1)] {
+            assert!(!valid_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn only_design_branches_with_a_plain_name_come_in() {

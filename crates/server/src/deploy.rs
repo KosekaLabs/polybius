@@ -51,9 +51,9 @@ use crate::{
 };
 
 /// How long each build (the server's, the web client's) may take.
-pub(crate) const BUILD_TIME: Duration = Duration::from_secs(3 * 60 * 60);
+const BUILD_TIME: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long getting the source may take.
-pub(crate) const SOURCE_TIME: Duration = Duration::from_secs(10 * 60);
+const SOURCE_TIME: Duration = Duration::from_secs(10 * 60);
 /// How many of its log's last lines a failed update shows.
 const TAIL: usize = 25;
 /// How many copies of the database updates keep in the workspace's folder (when backups go nowhere).
@@ -228,7 +228,7 @@ fn remember(layout: &Layout, said: &Words) {
 }
 
 /// Adds a line to an update's log.
-pub(crate) fn note(log: &Path, line: &str) {
+fn note(log: &Path, line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(file, "{line}");
     }
@@ -344,7 +344,7 @@ fn watcher(state: &AppState, doing: Words) -> impl FnMut(crate::work::Waiting) +
 }
 
 /// `path` with `suffix` added to its name (`polybius.old`, `web.new`).
-pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
+fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().map(OsString::from).unwrap_or_default();
     name.push(suffix);
     path.with_file_name(name)
@@ -361,7 +361,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// The `PATH` builds run with: the toolchain's usual places first (a service's `PATH` lacks them), then the server's.
-pub(crate) fn build_path() -> OsString {
+fn build_path() -> OsString {
     let mut dirs = Vec::new();
     if let Some(home) = home() {
         dirs.push(home.join(".cargo/bin"));
@@ -379,7 +379,7 @@ pub(crate) fn build_path() -> OsString {
 }
 
 /// Where the builds in `build` put what they make: `CARGO_TARGET_DIR` if it is set, else the build's `target`.
-pub(crate) fn target_of(build: &Path) -> PathBuf {
+fn target_of(build: &Path) -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR").filter(|t| !t.is_empty()).map(PathBuf::from);
     match target {
         Some(target) if target.is_absolute() => target,
@@ -401,15 +401,6 @@ pub(crate) fn update_target(layout: &Layout) -> Option<PathBuf> {
     (build.join(".git").join(MARK).is_file() && target.starts_with(&build) && target != build).then_some(target)
 }
 
-/// The Cargo target previews build in (see `previews`): their build folder's own `target`, beside the updates' build
-/// folder, once Polybius made that folder. Never the updates' target: two checkouts building in one target are taken by
-/// Cargo for the same crates, and what one built could be taken for the other's (a preview built against the protocol
-/// of the last update, or an update against a preview's).
-pub(crate) fn previews_target(layout: &Layout) -> Option<PathBuf> {
-    let build = beside(&layout.build()?, "-previews");
-    build.join(".git").join(MARK).is_file().then(|| build.join("target"))
-}
-
 /// Whether an update (or a rollback) is under way.
 pub(crate) fn under_way() -> bool {
     RUNNING.try_lock().is_err()
@@ -419,13 +410,7 @@ pub(crate) fn under_way() -> bool {
 /// Polybius (marked so) or empty (a build cleans its folder). Else why not.
 pub(crate) fn usable_build_folder(layout: &Layout) -> Result<PathBuf, String> {
     let build = layout.build().ok_or("There is no folder to build in: set POLYBIUS_BUILD.")?;
-    usable_as_build(layout, build)
-}
-
-/// `build`, if Polybius may build there: outside the workspace's folder, and either made by Polybius (marked so) or
-/// empty. Else why not.
-pub(crate) fn usable_as_build(layout: &Layout, build: PathBuf) -> Result<PathBuf, String> {
-    if !layout.may_build_in(&build) {
+    if layout.overlaps(&build) {
         return Err("The build folder (POLYBIUS_BUILD) must be outside the workspace's folder.".into());
     }
     let ours = build.join(".git").join(MARK).is_file();
@@ -756,7 +741,7 @@ async fn check_out(state: &AppState, ready: &Ready, log: &Path) -> Result<(), St
 }
 
 /// Runs git in a folder, what it says going to the log.
-pub(crate) async fn git(state: &AppState, dir: &Path, args: &[&str], log: &Path) -> Result<(), String> {
+async fn git(state: &AppState, dir: &Path, args: &[&str], log: &Path) -> Result<(), String> {
     let mut command = state.git.command();
     command.arg("-C").arg(dir).args(args);
     logged(&mut command, log)?;
@@ -830,7 +815,7 @@ async fn build_with(ready: &Ready, dir: &Path, args: &[&str], env: &[(&str, &str
 
 /// A build's command, to run in `dir`: at the lowest priority and on two cores, with `path` as its `PATH` and nothing
 /// else of the server's environment (its secrets stay out of the build) but what the toolchain reads.
-pub(crate) fn build_command(path: &std::ffi::OsStr, dir: &Path, args: &[&str]) -> Command {
+fn build_command(path: &std::ffi::OsStr, dir: &Path, args: &[&str]) -> Command {
     const KEPT: [&str; 18] = [
         "HOME",
         "USER",
@@ -871,7 +856,7 @@ pub(crate) fn build_command(path: &std::ffi::OsStr, dir: &Path, args: &[&str]) -
 }
 
 /// Sends what a command prints, and its errors, to the log.
-pub(crate) fn logged(command: &mut Command, log: &Path) -> Result<(), String> {
+fn logged(command: &mut Command, log: &Path) -> Result<(), String> {
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(log);
     let file = opened.map_err(|e| format!("its log could not be opened ({e})"))?;
     let errors = file.try_clone().map_err(|e| format!("its log could not be opened ({e})"))?;
@@ -880,7 +865,7 @@ pub(crate) fn logged(command: &mut Command, log: &Path) -> Result<(), String> {
 }
 
 /// Waits for a command to end, within `limit` (beyond it, the command and what it started are stopped).
-pub(crate) async fn finish(mut command: Command, limit: Duration, what: &str) -> Result<(), String> {
+async fn finish(mut command: Command, limit: Duration, what: &str) -> Result<(), String> {
     let mut child = command.spawn().map_err(|e| format!("{what} could not start: {e}"))?;
     match tokio::time::timeout(limit, child.wait()).await {
         Ok(Ok(status)) if status.success() => Ok(()),
@@ -1519,16 +1504,6 @@ pub fn started(state: &AppState) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    #[test]
-    fn the_previews_build_beside_the_updates_in_the_programs_folder() {
-        let root = std::env::temp_dir().join(format!("polybius-previews-folder-{}", std::process::id()));
-        let (home, data) = (root.join("program"), root.join("data"));
-        let layout = Layout::new(&home, &data, "atlas", "claude");
-        let previews = beside(&home.join("build"), "-previews");
-        assert_eq!(usable_as_build(&layout, previews.clone()), Ok(previews));
-        assert!(usable_as_build(&layout, home.join("keys")).is_err());
-    }
 
     #[test]
     fn the_card_s_kernels_are_built_for_what_its_driver_runs() {
