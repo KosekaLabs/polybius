@@ -201,6 +201,23 @@ pub fn session_ended_carries_on(agent: &str) -> Words {
         .with("agent", agent)
 }
 
+/// `agent`'s session stopped reading what Polybius wrote to it while it was at work, and Polybius ended it (see
+/// `resident::Refused::Cut`).
+pub fn session_cut(agent: &str) -> Words {
+    words("{agent}'s session stopped reading what Polybius sent it, so Polybius ended it before its turn was over.")
+        .with("agent", agent)
+}
+
+/// `agent`'s session stopped reading what Polybius wrote to it while it was at work, Polybius ended it, and `agent`
+/// carries on: the same conversation, in a new process.
+pub fn session_cut_carries_on(agent: &str) -> Words {
+    words(
+        "{agent}'s session stopped reading what Polybius sent it, so Polybius ended it: {agent} carries on with the same \
+         conversation in a new process.",
+    )
+    .with("agent", agent)
+}
+
 /// `agent`'s session closed, with nothing under way.
 pub fn session_closed(agent: &str) -> Words {
     words("{agent}'s session closed.").with("agent", agent)
