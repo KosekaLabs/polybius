@@ -631,8 +631,11 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     }
     // (No container the server starts sees its own folders, should one lie in a tree of the system they show.)
     work::hide_from_containers(&layout);
-    // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
-    deploy::recover(&layout);
+    // (A rollback stopped in the middle is finished or undone, and a version just installed that already failed to
+    // start is rolled back, here, before anything opens the workspace.)
+    if let Err(problem) = deploy::recover(&layout) {
+        mabe::bail!("Polybius does not start: {problem}");
+    }
     // The installation's first workspace (the one its accounts adopted), then every other it has.
     let state = open_workspace(layout.clone()).await?;
     let install = state.install();
