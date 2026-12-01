@@ -95,6 +95,10 @@ const RELEASED: &str = "approved";
 const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s%x00%B%x1e";
 /// The most git may say of the new commits, in bytes (more and the work does not come in).
 const MAX_LOG: usize = 16 << 20;
+/// How far ahead of the server's clock a commit may be dated, in milliseconds (a clock's drift): one dated later is
+/// held, as an address at the server's host names whoever holds its handle at a commit's date, and no one knows who
+/// that will be.
+const DRIFT: Timestamp = 5 * 60 * 1000;
 /// How many held commits a card's text names (the others are counted).
 const SHOWN: usize = 20;
 /// The longest subject kept, in characters.
@@ -295,8 +299,9 @@ impl Named {
     }
 
     /// `identity`, the name and address the commits of the party `user` carry now, as it was at `at`: an address at
-    /// the server's host is the one under the handle they held then. None when they held none then: no address at the
-    /// host was theirs.
+    /// the server's host is the one under the handle they held then, as `Holders::holder` tells it (before their
+    /// account was made, the one it was made with, if it was that handle's first). None when they held none then: no
+    /// address at the host was theirs.
     pub(crate) fn then(&self, user: Id, identity: &Identity, at: Timestamp) -> Option<Identity> {
         let at_host = identity.address.rsplit_once('@').is_some_and(|(_, host)| host.eq_ignore_ascii_case(&self.host));
         if !at_host {
@@ -520,6 +525,8 @@ pub(super) struct Hold {
     not_allowed: Vec<String>,
     /// The instructions (`is_instructions`) the held commits change (in order, each once).
     instructions: Vec<String>,
+    /// The held commits dated later than they came (see `DRIFT`), by their short ids.
+    ahead: Vec<String>,
 }
 
 /// Someone an `Author:` line credits, as a card names them: `Name (@username)`.
@@ -572,6 +579,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     // commits for them (they sign, and let the agents commit in their name).
     let mut known: std::collections::HashMap<Id, (Person, bool)> = std::collections::HashMap::new();
     let mut hold = Hold::default();
+    let latest = crate::db::now().saturating_add(DRIFT);
     for commit in commits {
         // For whom it is.
         let asked: Result<User, String> = match commit.asked_by.as_slice() {
@@ -620,11 +628,17 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         let is_party = |name: &str, address: &str, at| person.is_some_and(|p| p.is(name, address, at));
         let is_credited =
             |name: &str, address: &str| credit_fits && matches!(&credited, Ok(Some((_, p))) if p.is(name, address, at));
-        let author_fits = agent.is(name, address, at) || is_party(name, address, at) || is_credited(name, address);
+        // (Dated later than now, it names no one yet.)
+        let author_fits =
+            at <= latest && (agent.is(name, address, at) || is_party(name, address, at) || is_credited(name, address));
         // (Committed by the agent, or by whom it is for, as Polybius commits what it signs for them.)
         let ((committer_name, committer_address), at) = (&commit.committer, commit.committed);
-        let committer_fits =
-            agent.is(committer_name, committer_address, at) || (commits_for && is_party(committer_name, committer_address, at));
+        let committer_fits = at <= latest
+            && (agent.is(committer_name, committer_address, at)
+                || (commits_for && is_party(committer_name, committer_address, at)));
+        if commit.written.max(commit.committed) > latest {
+            add_once(&mut hold.ahead, &commit.id.chars().take(7).collect::<String>());
+        }
         // (Each instructions file it changes holds it, whatever else.)
         let changes = instructions.get(&commit.id);
         for file in changes.into_iter().flatten() {
@@ -710,6 +724,9 @@ pub(crate) struct Held {
     /// The instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/…`, see `is_instructions`) they change (each held for it).
     #[serde(default)]
     pub instructions: Vec<String>,
+    /// Those dated later than they came, by their short ids.
+    #[serde(default)]
+    pub ahead: Vec<String>,
     /// Once approved, where they went.
     #[serde(default)]
     pub outcome: Option<String>,
@@ -825,10 +842,21 @@ impl Held {
             let named = names_in_words(&self.unknown_asked);
             text.push_str(&format!("\nAn `Asked-by:` line names {named}: no party of the workspace goes by that."));
         }
+        if !self.ahead.is_empty() {
+            let (ids, verb) = (ahead_in_words(&self.ahead), if self.ahead.len() == 1 { "is" } else { "are" });
+            text.push_str(&format!(
+                "\n{ids} {verb} dated later than now: an address at this server names whoever holds its handle at a commit's date."
+            ));
+        }
         let wait = if n + self.others == 1 { "It waits" } else { "They wait" };
         text.push_str(&format!("\n{wait} on the branch {}.", self.branch));
         text
     }
+}
+
+/// Commits by their short ids, in words: `` `abc1234` ``, `` `abc1234` and `def5678` ``…
+fn ahead_in_words(ids: &[String]) -> String {
+    names_in_words(&ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>())
 }
 
 /// `1 commit`, `2 commits`.
@@ -968,6 +996,7 @@ pub(super) async fn hold(
         unknown_asked: hold.unknown_asked,
         not_allowed: hold.not_allowed,
         instructions: hold.instructions,
+        ahead: hold.ahead,
         outcome: None,
     };
     // Said where the work was asked and in the channel, in Polybius's words, of the agent in the third person.
@@ -1064,6 +1093,15 @@ pub(super) async fn hold(
         }
         if !instructions_only && !held.instructions.is_empty() {
             let more = words("The work also changes {files}.").with("files", files.clone());
+            said = words("{said} {more}").with("said", said).with("more", more);
+        }
+        if !held.ahead.is_empty() {
+            let more = counted(
+                held.ahead.len(),
+                "{commits} is dated later than now: an address at this server names whoever holds its handle at a commit's date.",
+                "{commits} are dated later than now: an address at this server names whoever holds its handle at a commit's date.",
+            )
+            .with("commits", ahead_in_words(&held.ahead));
             said = words("{said} {more}").with("said", said).with("more", more);
         }
         said
@@ -1391,13 +1429,15 @@ mod tests {
     #[test]
     fn a_handle_in_a_commit_names_whoever_held_it_when_it_was_written() {
         // Ada (1), made @bo at 0, is @ada since 1000; Bo (2) took @bo at 2000; the agent Cy (3), made @cy at 0, is
-        // @cyd since 1500.
+        // @cyd since 1500; the agent Eve (4) was made @eve at 3000; Di (5) was made @zo at 3000, which Gil (6, not
+        // here) held from 100 to 200.
         let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
             user,
             handle: handle.into(),
             since,
             until,
             at_creation: since == 0,
+            workspace: None,
         };
         let history = [
             held(1, "bo", 0, Some(1000)),
@@ -1405,10 +1445,15 @@ mod tests {
             held(2, "bo", 2000, None),
             held(3, "cy", 0, Some(1500)),
             held(3, "cyd", 1500, None),
+            crate::handle_history::Held { at_creation: true, ..held(4, "eve", 3000, None) },
+            held(6, "zo", 100, Some(200)),
+            crate::handle_history::Held { at_creation: true, ..held(5, "zo", 3000, None) },
         ];
         let (mut ada, mut bo, mut cy) = (user("ada", "Ada", None), user("bo", "Bo", None), user("cyd", "Cy", None));
-        (ada.id, bo.id, cy.id, cy.is_agent) = (1, 2, 3, true);
-        let named = Named::of(vec![ada.clone(), bo, cy.clone()], &history, "https://chat.example.com");
+        let (mut eve, mut di) = (user("eve", "Eve", None), user("zo", "Di", None));
+        (ada.id, bo.id, cy.id, cy.is_agent, eve.id, eve.is_agent, di.id) = (1, 2, 3, true, 4, true, 5);
+        let parties = vec![ada.clone(), bo, cy.clone(), eve.clone(), di.clone()];
+        let named = Named::of(parties, &history, "https://chat.example.com");
         let asking = |written: &str, at: Timestamp| {
             party_asking(&[written.to_owned()], &named, at).map(|u| u.id).map_err(|_| written.to_owned())
         };
@@ -1423,12 +1468,12 @@ mod tests {
         // and an address at the host as it was when a commit was written.
         let agent = named.person(&cy);
         assert!(agent.is("Cy", "cy@chat.example.com", 1000) && agent.is("Cy", "cyd@chat.example.com", 1600));
-        // Each address at the host only while its handle was theirs, or free since they gave it up (a session begun
-        // before their rename): a commit dated when another held it, or before they took it, is not theirs, backdated
-        // or not.
+        // Each address at the host only while its handle was theirs, or since they gave it up if no one took it after
+        // (a session begun before their rename): a commit dated when another held it, before they took it, or once
+        // another took it after them (whose it is would change with its date), is not theirs, backdated or not.
         assert!(agent.is("Cy", "cy@chat.example.com", 1600) && !agent.is("Cy", "cyd@chat.example.com", 1000));
         let (ada_s, bo_s) = (named.person(&ada), named.person(&named.parties[1]));
-        assert!(ada_s.is("Ada", "bo@chat.example.com", 500) && ada_s.is("Ada", "bo@chat.example.com", 1500));
+        assert!(ada_s.is("Ada", "bo@chat.example.com", 500) && !ada_s.is("Ada", "bo@chat.example.com", 1500));
         assert!(!ada_s.is("Ada", "bo@chat.example.com", 2500) && !ada_s.is("Ada", "ada@chat.example.com", 500));
         assert!(bo_s.is("Bo", "bo@chat.example.com", 2500) && !bo_s.is("Bo", "bo@chat.example.com", 500));
         let now = Identity::of(&cy, "https://chat.example.com");
@@ -1440,6 +1485,18 @@ mod tests {
         assert_eq!(named.then(1, &ada_now, 500).map(|i| i.address), Some("bo@chat.example.com".to_owned()));
         // Bo held no handle before 2000: no address at the host was his then.
         assert_eq!(named.then(2, &Identity::of(&named.parties[1], "https://chat.example.com"), 1500), None);
+        // A commit dated before an account was made (brought in from elsewhere) is its own under the handle it was
+        // made with, if no one held that handle before: Eve's, and signed as such; not Di's, @zo once Gil's.
+        assert_eq!(named.holder("eve", 2500).map(|u| u.id), Some(4));
+        assert!(named.person(&eve).is("Eve", "eve@chat.example.com", 2500));
+        let eve_now = Identity::of(&eve, "https://chat.example.com");
+        assert_eq!(named.then(4, &eve_now, 2500).map(|i| i.address), Some("eve@chat.example.com".to_owned()));
+        assert!(named.holder("zo", 2500).is_none() && !named.person(&di).is("Di", "zo@chat.example.com", 2500));
+        assert_eq!(named.then(5, &Identity::of(&di, "https://chat.example.com"), 2500), None);
+        assert_eq!(
+            named.then(5, &Identity::of(&di, "https://chat.example.com"), 3500).map(|i| i.address),
+            Some("zo@chat.example.com".to_owned())
+        );
     }
 
     #[test]
