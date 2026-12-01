@@ -109,7 +109,6 @@ mod voice;
 mod wake;
 mod wakeups;
 mod whereabouts;
-mod whisper;
 mod work;
 mod workspaces;
 mod writing;
@@ -783,8 +782,8 @@ fn main() -> Result<()> {
         Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
         // Polybius's own harness, in the agent's container (see `harness::native`).
         Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),
-        // One voice message transcribed on the graphics card, in a process of its own (see `transcribe`).
-        Some("whisper-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
+        // The speech-to-text model in a process of its own, one voice message at a time (see `transcribe`).
+        Some("redux-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}
     }
     // The program's environment file, for what the environment does not set (a command typed in a terminal).

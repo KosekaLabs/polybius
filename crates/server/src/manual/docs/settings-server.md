@@ -56,8 +56,8 @@ Only Polybius's own build folders: the agent's builds and the updates'. Whole pi
 
 How voice messages get their transcripts, and agents transcribe audio and video files (see `transcription`).
 
-- **Transcribe speech**: on, voice messages get their transcript as they arrive, and agents transcribe audio and video files when asked (Polybius keeps nothing of those). Whisper large v3 turbo, on the server's graphics card: no recording leaves the server. Off, voice messages arrive without a transcript (their senders can write one), and agents cannot transcribe files.
-- It says the state of the model, the server's graphics cards and their free memory; when Polybius was built without CUDA, or no card answered, it says so. A command of the server's may transcribe instead (`POLYBIUS_TRANSCRIBE`).
+- **Transcribe speech**: on, voice messages get their transcript as they arrive, and agents transcribe audio and video files when asked (Polybius keeps nothing of those). Parakeet Redux, on the server's processor: no recording leaves the server. Off, voice messages arrive without a transcript (their senders can write one), and agents cannot transcribe files.
+- It says the state of the model: downloading, loading, ready (and the memory it holds), waiting for the busy file, or what failed. A command of the server's may transcribe instead (`POLYBIUS_TRANSCRIBE`).
 - The busy file is set on the server: `polybius transcription busy-file`.
 
 ## Address
