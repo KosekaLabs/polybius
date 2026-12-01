@@ -75,6 +75,14 @@ pub async fn post(
     anchor: Option<LineAnchor>,
     ending: Ending,
 ) {
+    // (Never in a channel the agent is known no longer to work in, taken out of it or archived, whatever was under way
+    // there: nothing of its is said there any more. A direct conversation is its own.)
+    if channel.kind == ChannelKind::Channel
+        && crate::work::membership(state, agent.id, channel.id).await == crate::work::Membership::Out
+    {
+        tracing::info!("{}'s work in channel {} ended: nothing is posted, it no longer works there", agent.username, channel.id);
+        return;
+    }
     let notice = ending.notice_in(channel.kind);
     // The log says it ended, with all Polybius had to say of it (where its changes went too, whatever of it is posted).
     let said = ending.notice_in(ChannelKind::Channel).map(|n| n.english().trim().to_owned()).unwrap_or_default();

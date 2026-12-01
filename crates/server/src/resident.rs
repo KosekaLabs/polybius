@@ -390,6 +390,9 @@ struct Session {
     kept: bool,
     /// Its keeper's process, when its socket said.
     keeper: Option<u32>,
+    /// The process its container runs under (its own, or its keeper's), when known, held from its spawn or its socket
+    /// on (never another's given its number since): see `container_of`.
+    root: Option<crate::processes::Held>,
     /// Its reader looks again at whether it should close.
     check: Notify,
     phase: watch::Sender<Phase>,
@@ -526,6 +529,12 @@ pub fn is_kept(agent: Id) -> bool {
     find(agent).is_some_and(|session| session.kept)
 }
 
+/// The process the agent's live session's container runs under (its own, or its keeper's), if known: what is bound into
+/// that container may be taken away at once (see `withdraw`).
+pub fn container_of(agent: Id) -> Option<crate::processes::Held> {
+    find(agent).and_then(|session| session.root.clone())
+}
+
 /// The processes of the keepers holding the live sessions (see `keeper::sweep`).
 pub fn keepers() -> std::collections::HashSet<u32> {
     live().values().filter_map(|session| session.keeper).collect()
@@ -652,8 +661,13 @@ pub fn spawn(
         let _ = child.start_kill();
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
+    // (Held at once: not waited for yet, its number is its own.)
+    let root = child.id().and_then(crate::processes::Held::open);
+    if root.is_none() {
+        tracing::warn!("Agent {agent}'s session process could not be held: nothing can be taken from its container at once");
+    }
     let session =
-        new_session(agent, focus, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()), events.clone());
+        new_session(agent, focus, limits, protocol, Input::Pipe(stdin), root, State::new(Instant::now()), events.clone());
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
         let session = session.clone();
@@ -678,13 +692,15 @@ pub fn spawn(
     Ok(())
 }
 
-/// A session's state and ways in, as `spawn` and `spawn_kept` make it.
+/// A session's state and ways in, as `spawn` and `spawn_kept` make it (`root`: the process its container runs under).
+#[allow(clippy::too_many_arguments)]
 fn new_session(
     agent: Id,
     focus: Context,
     limits: Limits,
     protocol: Box<dyn Protocol>,
     input: Input,
+    root: Option<crate::processes::Held>,
     state: State,
     events: mpsc::UnboundedSender<(Id, Happening)>,
 ) -> Arc<Session> {
@@ -707,6 +723,7 @@ fn new_session(
         release: Notify::new(),
         kept,
         keeper,
+        root,
         check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
@@ -754,7 +771,11 @@ pub(crate) async fn attach(
         return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
     }
     let input = link.input();
-    let session = new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), state, events.clone());
+    if input.process().is_none() {
+        tracing::warn!("Agent {agent}'s session keeper could not be held: nothing can be taken from its container at once");
+    }
+    let session =
+        new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), input.process(), state, events.clone());
     if adopted {
         session.phase.send_replace(Phase::Began);
     }

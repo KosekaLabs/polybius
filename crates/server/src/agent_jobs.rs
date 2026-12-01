@@ -15,6 +15,13 @@
 //!
 //! Both are kept in the workspace's database (`agent_jobs`, migration 42), so the server back from a restart takes them
 //! again: a job's keeper says how it ended if it did meanwhile.
+//!
+//! When the agent no longer works in a channel (taken out of it, or the channel archived or deleted), its jobs and
+//! watches set there end, and so do those working in the channel's folders wherever they were set (see `stop_in`): a
+//! job by the folder it was started in, a watch by the path it looks at. A known limit: a job started in another folder
+//! whose command goes into the channel's (`cd` into it) is not told by its folder; what its container shows of the
+//! channel is taken away all the same (see `withdraw`), and only what it already holds open there stays in its reach
+//! until it ends.
 
 use std::{
     collections::HashMap,
@@ -86,6 +93,33 @@ impl Jail {
             home: view.home().to_owned(),
             hidden: vec![view.config().to_owned()],
         })
+    }
+
+    /// What it binds, as the server has it.
+    pub fn hosts(&self) -> impl Iterator<Item = &PathBuf> {
+        self.binds.iter().map(|(_, host)| host)
+    }
+
+    /// The jail without what it binds from `folders` on the server, or from within them: what a channel the agent no
+    /// longer works in showed (its folder, see `withdraw::of_channel`), whatever the container names it, so a job
+    /// started from now on never has it, nor may a watch look there.
+    pub fn without(&self, folders: &[PathBuf]) -> Jail {
+        const BINDS: [&str; 5] = ["--bind", "--ro-bind", "--dev-bind", "--bind-try", "--ro-bind-try"];
+        let mut args = Vec::with_capacity(self.args.len());
+        let mut rest = self.args.iter();
+        while let Some(arg) = rest.next() {
+            if BINDS.contains(&arg.as_str()) {
+                let (host, container) = (rest.next(), rest.next());
+                if host.is_some_and(|h| crate::withdraw::among(Path::new(h), folders)) {
+                    continue;
+                }
+                args.extend([Some(arg), host, container].into_iter().flatten().cloned());
+            } else {
+                args.push(arg.clone());
+            }
+        }
+        let binds = self.binds.iter().filter(|(_, host)| !crate::withdraw::among(host, folders)).cloned().collect();
+        Jail { args, binds, ..self.clone() }
     }
 
     /// A path the agent names, as its container shows it: absolute, from its working folder, or from `~`; no `..`.
@@ -179,6 +213,10 @@ struct JobSpec {
     purpose: String,
     /// Its folder and its log, as the container shows them, and the log on the server.
     folder: PathBuf,
+    /// Its folder on the server, where the container binds it (see `stop_in`). None where it binds none, or for a job
+    /// set before this was kept.
+    #[serde(default)]
+    folder_host: Option<PathBuf>,
     log: PathBuf,
     log_host: PathBuf,
     /// The folder bound the log lies in, on the server.
@@ -242,6 +280,64 @@ struct Standing {
     outcome: Option<String>,
 }
 
+impl Standing {
+    /// Whether it works in `folders` (on the server): a job's folder, or what a watch looks at. A job set before its
+    /// folder on the server was kept has it worked out through `jail` (its session's, as its container shows its
+    /// folders), and with none is told only by where it was set.
+    fn lies_in(&self, folders: &[PathBuf], jail: Option<&Jail>) -> bool {
+        match &self.spec {
+            Spec::Job(job) => {
+                let host = job.folder_host.clone().or_else(|| Some(jail?.host_of(&job.folder)?.0));
+                host.is_some_and(|host| crate::withdraw::among(&host, folders))
+            }
+            Spec::Watch(watch) => crate::withdraw::among(&watch.host, folders),
+        }
+    }
+}
+
+/// The processes the agent `agent`'s jobs going on in this server run their containers under (their keepers'): what is
+/// bound into them may be taken away at once (see `withdraw`).
+pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
+    let mut held = Vec::new();
+    for ((_, id), job) in live().iter().filter(|((of, _), _)| *of == agent) {
+        let Some(input) = &job.input else { continue };
+        match input.process() {
+            Some(process) => held.push(process),
+            None => tracing::warn!("Agent {agent}'s job {id} has no keeper held: nothing can be taken from its container"),
+        }
+    }
+    held
+}
+
+/// Takes `folders` away from the containers of the agent `agent`'s jobs at once (see `withdraw`): a job whose container
+/// they cannot be taken from (its keeper not held, or the withdraw failed) is stopped (`why`), never left with them.
+/// Answers how many were stopped. (As the server starts, once the jobs open then are taken back, none missed: see
+/// `taken_back`.)
+pub async fn withdraw_from_jobs(agent: Id, folders: &[PathBuf], why: &str) -> usize {
+    taken_back().await;
+    let jobs: Vec<(i64, Option<crate::processes::Held>)> = live()
+        .iter()
+        .filter(|((of, _), _)| *of == agent)
+        .filter_map(|((_, id), job)| Some((*id, job.input.as_ref()?.process())))
+        .collect();
+    let mut failed = Vec::new();
+    for (id, held) in jobs {
+        let problem = match held {
+            None => "its keeper is not held".to_owned(),
+            Some(held) => match crate::withdraw::withdraw(held, folders.to_vec()).await {
+                Ok(_) => continue,
+                Err(problem) => problem,
+            },
+        };
+        tracing::error!("Agent {agent}'s job {id} is stopped: what was taken from it could not be ({problem})");
+        failed.push(id);
+    }
+    if failed.is_empty() {
+        return 0;
+    }
+    stop_where(agent, |standing| failed.contains(&standing.id), why)
+}
+
 /// A job or a watch going on in this server, by its agent and its id.
 struct Live {
     state: AppState,
@@ -255,6 +351,35 @@ struct Live {
 }
 
 static LIVE: LazyLock<Mutex<HashMap<(Id, i64), Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How many workspaces' jobs, open as the server started, are still being taken back (see `start`).
+static TAKING_BACK: LazyLock<tokio::sync::watch::Sender<usize>> = LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// One workspace's jobs being taken back as the server starts, until it is dropped (its task ended, however it did).
+struct TakingBack;
+
+impl TakingBack {
+    fn begin() -> TakingBack {
+        TAKING_BACK.send_modify(|taking| *taking += 1);
+        TakingBack
+    }
+}
+
+impl Drop for TakingBack {
+    fn drop(&mut self) {
+        TAKING_BACK.send_modify(|taking| *taking = taking.saturating_sub(1));
+    }
+}
+
+/// Once every job open as the server started is live again (its keeper reached), or known lost: what is taken from an
+/// agent's jobs then reaches them all (see `withdraw_from_jobs`). Never endless: each keeper is waited for at most
+/// `REACH`, all at once.
+pub async fn taken_back() {
+    let _ = TAKING_BACK.subscribe().wait_for(|taking| *taking == 0).await;
+}
+
+/// How long a job's keeper is waited for, as the job is followed (see `join_job`).
+const REACH: Duration = Duration::from_secs(10);
 
 fn live() -> MutexGuard<'static, HashMap<(Id, i64), Live>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -430,6 +555,56 @@ fn jail_of(calls: &crate::agent_tools::Calls) -> Result<std::sync::Arc<Jail>, St
     calls.jail().ok_or_else(|| "Jobs and watches need a session working in its container: this one has none.".into())
 }
 
+/// What `jail` (read as a job or a watch was being set) bound of the channels' folders (`channels`, see
+/// `layout::channels`), on the server, that what runs the agent's jobs now (`calls`) no longer does: a channel taken
+/// from it meanwhile (see `work::withdraw_channel`, which narrows what runs the jobs before it looks at their
+/// containers). Its other binds (its session's own folders, what it masks) may differ in a container made anew, and are
+/// never counted. Read once the job or watch is in `live()`: so whichever comes first, the one that comes second sees
+/// the other, and nothing set while a channel is taken away keeps it.
+fn taken_since(jail: &std::sync::Arc<Jail>, calls: &crate::agent_tools::Calls, channels: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(now) = calls.jail() else { return Vec::new() };
+    if std::sync::Arc::ptr_eq(jail, &now) {
+        return Vec::new();
+    }
+    let kept = |host: &PathBuf| now.hosts().any(|bound| bound == host);
+    jail.hosts().filter(|host| crate::withdraw::among(host, channels) && !kept(host)).cloned().collect()
+}
+
+/// Where the channels' folders lie on the server (see `taken_since`): as the layout names them, and as the disk has
+/// them, when that differs.
+fn channels_on(state: &AppState) -> Vec<PathBuf> {
+    let named = state.layout.channels();
+    match std::fs::canonicalize(&named) {
+        Ok(real) if real != named => vec![named, real],
+        _ => vec![named],
+    }
+}
+
+/// A job just begun (its id `id`) whose jail lost `taken` meanwhile (see `taken_since`): stopped if it works in what
+/// was taken, else what was taken is taken from its container too; and stopped as well if that cannot be done (its
+/// keeper not held, or the withdraw failed), never left with it. Stopped, it is an error for the agent.
+async fn settle_job(agent: Id, id: i64, taken: &[PathBuf]) -> Result<(), String> {
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let why = "the folder it was started in was taken from your container as it began";
+    if stop_where(agent, |standing| standing.id == id && standing.lies_in(taken, None), why) > 0 {
+        return Err(format!("The job could not start: {why}."));
+    }
+    let held = live().get(&(agent, id)).and_then(|job| job.input.as_ref()?.process());
+    let problem = match held {
+        None => "its keeper is not held".to_owned(),
+        Some(held) => match crate::withdraw::withdraw(held, taken.to_vec()).await {
+            Ok(_) => return Ok(()),
+            Err(problem) => problem,
+        },
+    };
+    tracing::error!("Agent {agent}'s job {id} is stopped: what was taken from it as it began could not be ({problem})");
+    let why = "a folder taken from your container as it began could not be taken from the job's";
+    stop_where(agent, |standing| standing.id == id, why);
+    Err(format!("The job could not start: {why}."))
+}
+
 /// Whether a job of `agent` started from `place` still runs: that session's own copies stay while one does, as its
 /// container shows them (removed, its folder would be pulled from under it; see `Session::close`).
 pub fn runs_from(agent: Id, place: Place) -> bool {
@@ -475,6 +650,7 @@ pub(crate) async fn job(
             shown
         }
     };
+    let folder_host = jail.host_of(&folder).map(|(host, _)| host);
     if running_of(caller.agent.id, "job") >= JOBS_AT_MOST {
         return Err(format!("{JOBS_AT_MOST} jobs of yours run already: wait for one to end, or stop one (`jobs`)."));
     }
@@ -483,6 +659,7 @@ pub(crate) async fn job(
         command: command.to_owned(),
         purpose,
         folder,
+        folder_host,
         log: PathBuf::new(),
         log_host: PathBuf::new(),
         log_root: PathBuf::new(),
@@ -508,6 +685,7 @@ pub(crate) async fn job(
         outcome: None,
     };
     follow_job(state, standing).await;
+    settle_job(caller.agent.id, id, &taken_since(&jail, calls, &channels_on(state))).await?;
     tracing::info!("{} started job {id} in channel {}", caller.agent.username, place.0);
     Ok(json!({
         "job": id,
@@ -549,15 +727,22 @@ async fn start_job(state: &AppState, jail: &Jail, agent: Id, id: i64, spec: &mut
 
 /// Follows a job's keeper from now on, until the job ends (its keeper reached, else the job is told as lost).
 async fn follow_job(state: &AppState, standing: Standing) {
-    let Spec::Job(spec) = &standing.spec else { return };
+    if let Some(lost) = join_job(state, standing).await {
+        finish(lost, Ending::Lost).await;
+    }
+}
+
+/// Makes a job live, its keeper followed from now on until the job ends, within `REACH`: answers the job's key when its
+/// keeper could not be reached (it is live, without a way to its keeper, to be told as lost: see `finish`).
+async fn join_job(state: &AppState, standing: Standing) -> Option<(Id, i64)> {
+    let Spec::Job(spec) = &standing.spec else { return None };
     let key = (standing.agent, standing.id);
-    let link = tokio::time::timeout(Duration::from_secs(10), crate::keeper::Link::connect(&spec.socket)).await;
+    let link = tokio::time::timeout(REACH, crate::keeper::Link::connect(&spec.socket)).await;
     let mut link = match link {
         Ok(Ok((link, _))) => link,
         _ => {
             live().insert(key, Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
-            finish(key, Ending::Lost).await;
-            return;
+            return Some(key);
         }
     };
     let input = link.input();
@@ -593,6 +778,7 @@ async fn follow_job(state: &AppState, standing: Standing) {
             }
         }
     });
+    None
 }
 
 /// How a job ended.
@@ -621,13 +807,14 @@ async fn finish(key: (Id, i64), ending: Ending) {
     if let Some(folder) = spec.socket.parent() {
         let _ = std::fs::remove_dir_all(folder);
     }
-    let mut text = format!(
+    let short = format!(
         "A note from Polybius: your job {} ({}) {how}, at {}, after {}.",
         standing.id,
         spec.purpose,
         crate::agent_tools::time(now, false),
         lasted(now - standing.started_at)
     );
+    let mut text = short.clone();
     if let Ending::Exit(_, said) = &ending
         && !said.trim().is_empty()
     {
@@ -641,23 +828,37 @@ async fn finish(key: (Id, i64), ending: Ending) {
     }
     let wake = stopping.is_none_or(|(_, wake)| wake);
     tracing::info!("Agent {}'s job {} {how}", standing.agent, standing.id);
-    tell(&state, &standing, text, "job", wake).await;
+    tell(&state, &standing, Told { text, short }, "job", wake).await;
 }
 
-/// Tells the agent's session where a job or watch was set (`standing`) something of it, naming the request it was set
-/// for while that request is still followed up (see `as_told`): waking it (or starting one there) if `wake` and the agent still works there (see `work::works_in`), the turn
-/// it begins following that request up; kept to be given again if whether it works there cannot be told; else into its
-/// turn under way or with its next input, which never wakes it.
-async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'static str, wake: bool) {
-    let Some((agent, asker, request, text)) = as_told(state, standing, text).await else { return };
+/// What a job's or a watch's end says (`text`), and what of it is said when it was set in a channel the agent no longer
+/// works in (`short`: only that it ended, nothing of what it did or saw there, see `tell`).
+struct Told {
+    text: String,
+    short: String,
+}
+
+/// Tells the agent's session where a job or watch was set (`standing`) of its end (`told`), naming the request it was
+/// set for while that request is still followed up (see `as_told`): waking it (or starting one there) if `wake` and the
+/// agent still works there (see `work::works_in`), the turn it begins following that request up; kept to be given again
+/// if whether it works there cannot be told; else into its turn under way or with its next input, which never wakes it.
+/// Set in a channel the agent no longer works in (taken out of it, or the channel archived or gone), only its short
+/// words are told, as the agent's own notice (see `left_behind`).
+async fn tell(state: &AppState, standing: &Standing, told: Told, kind: &'static str, wake: bool) {
+    let Told { text, short } = told;
+    let Some(agent) = crate::auth::user_by_id(&state.db, standing.agent).await.ok().flatten() else { return };
+    if crate::work::membership(state, agent.id, standing.place.0).await == crate::work::Membership::Out {
+        return left_behind(state, standing, &agent, &short).await;
+    }
+    let (asker, request, text) = as_told(state, &agent, standing, text).await;
     let standing = &Standing { asker: asker.id, request, ..standing.clone() };
     // (Whether the agent still works there is read once, as it is woken: kept to be given again when that cannot be
     // told, it is not given some other way meanwhile, or it would hear it twice.)
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
     if wake && let Some(channel) = channel {
         let (thread, request) = (standing.place.1, standing.request);
-        let told = crate::agent_tools::wake_for(state, &agent, &asker, request, &channel, thread, text.clone(), kind);
-        match told.await {
+        let woken = crate::agent_tools::wake_for(state, &agent, &asker, request, &channel, thread, text.clone(), kind);
+        match woken.await {
             Ok(_) => return,
             Err(not) if not.kept => {
                 tracing::info!("{} is told its {kind} later: {not}", agent.username);
@@ -665,33 +866,39 @@ async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'stati
             }
             Err(not) => tracing::info!("{} could not be woken for its {kind}: {not}", agent.username),
         }
+        // (Taken out of it meanwhile: as above.)
+        if crate::work::membership(state, agent.id, standing.place.0).await == crate::work::Membership::Out {
+            return left_behind(state, standing, &agent, &short).await;
+        }
     }
     crate::work::note_for(state, standing.place, agent.id, asker.id, &text).await;
 }
 
-/// How a job's or a watch's end (`standing`'s, saying `text`) is told: the agent, for whom (the asker, or the agent itself),
-/// following up which request, and in which words. A follow-up lasts as long as the request it was set for: while it is
-/// open or was answered in the last day (see `pending::followed_up`), the end follows it up, for its asker; past that,
-/// it is a plain notice, the agent's own, which follows no one's request up (a job set again on each follow-up would
-/// otherwise keep its asker's name going for ever). None when the agent or the asker is gone.
-async fn as_told(state: &AppState, standing: &Standing, text: String) -> Option<(User, User, Option<Id>, String)> {
-    let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
-    let (agent, asker) = (user(standing.agent).await?, user(standing.asker).await?);
-    let Some(request) = standing.request else { return Some((agent, asker, None, text)) };
-    if crate::pending::followed_up(&state.db, agent.id, request).await {
-        let text = format!(
-            "{text}\nIt was set for @{}'s request of message {request}: what follows it up (`log`, `task`, `remember`, \
-             `forget`, `job`, `watch`) names it with `for` ({request}).",
-            asker.username
-        );
-        return Some((agent, asker, Some(request), text));
-    }
-    let text = format!(
-        "{text}\nIt was set for @{}'s request of message {request}, which is no longer open nor answered in the last day: \
-         its end follows no one's request up, and what you do of it is on your own account.",
-        asker.username
-    );
-    Some((agent.clone(), agent, None, text))
+/// Tells the agent of its job's or watch's end (`standing`'s, in its `short` words) set in a channel it no longer works
+/// in: as its own notice, following no one's request up, saying nothing of what it did or saw there (its log, its
+/// output, what changed there are the channel's, no longer in its reach), into its turn under way or with its next input.
+async fn left_behind(state: &AppState, standing: &Standing, agent: &User, short: &str) {
+    let named = match crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten() {
+        Some(channel) => crate::agent_tools::named_place(&channel),
+        None => "a channel that is gone".to_owned(),
+    };
+    let (who, id) = (&agent.username, standing.id);
+    tracing::info!("{who} is told of its job or watch {id} set in {named}, which it no longer works in");
+    let text =
+        format!("{short} It was set in {named}, which you no longer work in: nothing of what it did or saw there is told.");
+    crate::work::note_for(state, standing.place, agent.id, agent.id, &text).await;
+}
+
+/// How a job's or a watch's end (`standing`'s, saying `text`) is told to the agent `agent`: for whom (the asker, or the
+/// agent itself), following up which request, and in which words (see `told::told_for`: a follow-up lasts as long as
+/// the request it was set for, and its asker's place in the channel).
+async fn as_told(state: &AppState, agent: &User, standing: &Standing, text: String) -> (User, Option<Id>, String) {
+    let (asker, request, why) = crate::told::told_for(state, agent, standing.asker, standing.request, standing.place.0).await;
+    let text = match why {
+        Some(why) => format!("{text}\n{why}"),
+        None => text,
+    };
+    (asker, request, text)
 }
 
 /// `watch`: waits for a path the container shows to appear, change, disappear or contain a text (see the module's
@@ -748,6 +955,14 @@ pub(crate) async fn watch(
         outcome: None,
     };
     live().insert((caller.agent.id, id), Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
+    // (What it looks at taken from its container as it was set: it ends at once.)
+    let taken = taken_since(&jail, calls, &channels_on(state));
+    let why = "what it looks at was taken from your container as it was set";
+    if !taken.is_empty()
+        && stop_where(caller.agent.id, |standing| standing.id == id && standing.lies_in(&taken, None), why) > 0
+    {
+        return Err(format!("The watch could not be set: {why}."));
+    }
     poll_watches();
     Ok(json!({
         "watch": id,
@@ -827,7 +1042,8 @@ async fn look_at_watches() {
             if let Some(note) = &spec.note {
                 text.push_str(&format!(" Your note: {note}"));
             }
-            tell(&state, &standing, text, "watch", true).await;
+            let short = format!("A note from Polybius: your watch {} on {} ended.", standing.id, spec.path.display());
+            tell(&state, &standing, Told { text, short }, "watch", true).await;
         } else if now >= ends_at {
             let Some(Live { state, standing, .. }) = live().remove(&key) else { continue };
             end_row(&state, standing.id, "ended at its time, unfired").await;
@@ -839,7 +1055,8 @@ async fn look_at_watches() {
                 lasted(now - standing.started_at)
             );
             // (What it waited for never came: worth a turn, so nothing waits on it unseen.)
-            tell(&state, &standing, text, "watch", true).await;
+            let short = format!("A note from Polybius: your watch {} on {} ended.", standing.id, spec.path.display());
+            tell(&state, &standing, Told { text, short }, "watch", true).await;
         } else if let Some(live) = live().get_mut(&key) {
             live.seen = Some(stamp_now);
         }
@@ -1037,11 +1254,14 @@ pub fn stop_all(agent: Id, who: &str) -> usize {
     stop_where(agent, |_| true, &format!("{who} stopped all your work"))
 }
 
-/// Stops `agent`'s jobs set in the channel `channel` (`named` as the agent is told it), and ends its watches set there,
-/// as `who` took it out of the channel: their ends are told to it quietly (never waking it there, see `tell`). Answers
-/// how many there were.
-pub fn stop_in(agent: Id, channel: Id, named: &str, who: &str) -> usize {
-    stop_where(agent, |standing| standing.place.0 == channel, &format!("{who} took you out of {named}"))
+/// Stops `agent`'s jobs set in the channel `channel`, or working in its `folders` (on the server, see
+/// `withdraw::of_channel`) wherever they were set, and ends its watches set there or looking there, saying `why` (the
+/// agent taken out of it, or the channel archived or deleted): what they hold open there would keep it in reach once
+/// the container no longer shows it (see `withdraw`). A job set before its folder on the server was kept has it worked
+/// out through `jail`, its session's as it was before the channel was taken from it (see `Standing::lies_in`). Their
+/// ends are told to it quietly, never waking it (see `tell`). Answers how many there were.
+pub fn stop_in(agent: Id, channel: Id, folders: &[PathBuf], jail: Option<&Jail>, why: &str) -> usize {
+    stop_where(agent, |standing| standing.place.0 == channel || standing.lies_in(folders, jail), why)
 }
 
 /// Stops `agent`'s jobs, and ends its watches, that `which` picks, saying `why`. Answers how many there were.
@@ -1081,22 +1301,30 @@ fn stop_where(agent: Id, which: impl Fn(&Standing) -> bool, why: &str) -> usize 
     stopped
 }
 
-/// Takes the workspace's jobs and watches going on again as the server starts: each job's keeper reached (it says how
-/// the job ended if it did meanwhile; a job whose keeper is gone is told as lost), each watch looked at again.
+/// Takes the workspace's jobs and watches going on again as the server starts: each job's keeper reached, all at once (it
+/// says how the job ended if it did meanwhile; a job whose keeper is gone is told as lost), each watch looked at again.
+/// Until each job is live again or known lost, what is taken from the agents' jobs waits (see `taken_back`).
 pub fn start(state: &AppState) {
     let state = state.clone();
+    let taking = TakingBack::begin();
     tokio::spawn(async move {
         let open = rows(&state, "ended_at IS NULL", None).await;
         let mut watching = false;
+        let mut jobs = Vec::new();
         for standing in open {
             match &standing.spec {
-                Spec::Job(_) => follow_job(&state, standing).await,
+                Spec::Job(_) => jobs.push(join_job(&state, standing)),
                 Spec::Watch(_) => {
                     let key = (standing.agent, standing.id);
                     live().insert(key, Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
                     watching = true;
                 }
             }
+        }
+        let lost = futures_util::future::join_all(jobs).await;
+        drop(taking);
+        for key in lost.into_iter().flatten() {
+            finish(key, Ending::Lost).await;
         }
         if watching {
             poll_watches();
@@ -1121,7 +1349,8 @@ mod tests {
             .execute_batch(
                 "INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('kit', 'Kit', 'agent', 1, 0);
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);",
+                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0);",
             )
             .await
             .unwrap();
@@ -1149,32 +1378,51 @@ mod tests {
             ended_at: None,
             outcome: None,
         };
-        let told = async |request| as_told(&state, &standing(request), "It ended.".into()).await.unwrap();
+        let told = async |request| as_told(&state, &kit, &standing(request), "It ended.".into()).await;
 
         // Set for no request: told for its asker, as it was.
-        let (_, asker, request, text) = told(None).await;
+        let (asker, request, text) = told(None).await;
         assert_eq!((asker.id, request, text.as_str()), (ada.id, None, "It ended."));
         // Set for a request still open: it follows it up, for its asker.
         crate::pending::accept(&state.db, 41, place, ada.id, kit.id).await;
-        let (agent, asker, request, text) = told(Some(41)).await;
-        assert_eq!((agent.id, asker.id, request), (kit.id, ada.id, Some(41)));
+        let (asker, request, text) = told(Some(41)).await;
+        assert_eq!((asker.id, request), (ada.id, Some(41)));
         assert!(text.contains("names it with `for` (41)"), "{text}");
         // Answered within the day: still.
         crate::pending::answered(&state.db, kit.id, &[41]).await;
         assert!(crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (_, asker, request, _) = told(Some(41)).await;
+        let (asker, request, _) = told(Some(41)).await;
         assert_eq!((asker.id, request), (ada.id, Some(41)));
         // Answered more than a day ago: a plain notice, the agent's own (`told_ask` makes it a note), its request named
         // only as what it was set for.
         crate::pending::backdate(&state.db, kit.id, 41, 25 * 3_600_000).await;
         assert!(!crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (agent, asker, request, text) = told(Some(41)).await;
-        assert_eq!((agent.id, asker.id, request), (kit.id, kit.id, None));
+        let (asker, request, text) = told(Some(41)).await;
+        assert_eq!((asker.id, request), (kit.id, None));
         assert!(text.contains("no longer open nor answered in the last day"), "{text}");
         assert!(!text.contains("names it with `for`"), "{text}");
         // A request never kept (forgotten with its channel): the same.
         assert!(!crate::pending::followed_up(&state.db, kit.id, 99).await);
-        assert_eq!(told(Some(99)).await.2, None);
+        assert_eq!(told(Some(99)).await.1, None);
+        // Its asker gone: the agent's own too.
+        let gone = Standing { asker: 99, ..standing(None) };
+        let (asker, request, text) = as_told(&state, &kit, &gone, "It ended.".into()).await;
+        assert_eq!((asker.id, request), (kit.id, None));
+        assert!(text.contains("no longer in the workspace"), "{text}");
+        // Its asker taken out of the channel it was set in: the agent's own.
+        let out = "DELETE FROM members WHERE channel_id = 1 AND user_id = ?1";
+        state.db.conn().await.execute(out, [ada.id]).await.unwrap();
+        let (asker, request, text) = told(None).await;
+        assert_eq!((asker.id, request), (kit.id, None));
+        assert!(text.contains("no longer in #general"), "{text}");
+        // The agent taken out of it: only its short words, as its own notice, nothing of what it did or saw there.
+        state.db.conn().await.execute(out, [kit.id]).await.unwrap();
+        let ended = Told { text: "It ended. Its log ends with: what the channel holds".into(), short: "It ended.".into() };
+        tell(&state, &standing(Some(41)), ended, "watch", true).await;
+        let notice = crate::told::logged(&state, kit.id, None, None, 1).await.pop().unwrap();
+        assert_eq!((notice.asker, notice.place, notice.kind.as_str()), (kit.id, place, "told"));
+        assert!(notice.words.starts_with("It ended. It was set in #general, which you no longer work in"), "{}", notice.words);
+        assert!(!notice.words.contains("what the channel holds"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1209,6 +1457,67 @@ mod tests {
             home: PathBuf::from("/home/ada"),
             hidden: vec![PathBuf::from("/home/ada/.claude")],
         }
+    }
+
+    /// Without a channel the agent no longer works in, a jail binds none of it into the jobs it starts, nor lets a watch
+    /// look there; the rest stays as it was.
+    #[test]
+    fn a_jail_without_a_channel_binds_none_of_it() {
+        let mut jail = jail(Path::new("/srv"));
+        jail.binds[0].1 = PathBuf::from("/srv/garden/data");
+        let words = |w: &[&str]| w.iter().map(|a| (*a).to_owned()).collect::<Vec<String>>();
+        jail.args = words(&[
+            "-n",
+            "10",
+            "/usr/bin/bwrap",
+            "--tmpfs",
+            "/workspace",
+            "--bind",
+            "/srv/garden/copies/ada@garden-1",
+            "/workspace/garden",
+            "--bind",
+            "/srv/garden/copies/ada@cache",
+            "/workspace/garden/target",
+            "--ro-bind",
+            "/srv/garden/repository.git",
+            "/workspace/garden.git",
+            "--bind",
+            "/srv/garden/data",
+            "/workspace/garden.data",
+            "--bind",
+            "/srv/gardening/copies/ada@gardening-1",
+            "/workspace/gardening",
+            "--remount-ro",
+            "/workspace",
+            "--bind",
+            "/srv/home",
+            "/home/ada",
+            "/bin/sh",
+        ]);
+        // (Told by its folder on the server, whatever the container names it: renamed since, it goes all the same.)
+        let without = jail.without(&[PathBuf::from("/srv/garden")]);
+        assert_eq!(
+            without.args,
+            words(&[
+                "-n",
+                "10",
+                "/usr/bin/bwrap",
+                "--tmpfs",
+                "/workspace",
+                "--bind",
+                "/srv/gardening/copies/ada@gardening-1",
+                "/workspace/gardening",
+                "--remount-ro",
+                "/workspace",
+                "--bind",
+                "/srv/home",
+                "/home/ada",
+                "/bin/sh",
+            ])
+        );
+        assert!(without.host_of(Path::new("/workspace/garden.data/out.json")).is_none(), "no watch there");
+        assert!(without.host_of(Path::new("/home/ada/tmp/x")).is_some());
+        assert_eq!((without.program.as_str(), &without.home, &without.masks), ("nice", &jail.home, &jail.masks));
     }
 
     #[test]
@@ -1331,6 +1640,124 @@ mod tests {
         assert_eq!(ended(long).await["state"], "was stopped: you stopped it");
         assert!(!runs_from(here.agent.id, (1, None)), "no job runs from here any more");
         assert!(!state.layout.job_sockets().join(format!("job-{}-{long}", users[3].id)).exists());
+        // Taken out of a channel: a job working in its folder stops, wherever it was set; one elsewhere goes on.
+        let channel = root.join("channel");
+        std::fs::create_dir_all(&channel).unwrap();
+        let inside = run(&calls, "job", json!({ "command": "sleep 600", "for": "in it", "folder": channel })).await;
+        let inside = inside.unwrap()["job"].as_i64().unwrap();
+        let elsewhere = json!({ "command": "sleep 600", "for": "elsewhere", "folder": root.join("home") });
+        let outside = run(&calls, "job", elsewhere).await;
+        let outside = outside.unwrap()["job"].as_i64().unwrap();
+        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
+        assert_eq!(ended(inside).await["state"], "was stopped: Ada took you out of #garden");
+        // One set before its folder on the server was kept: worked out through its session's jail.
+        let before = run(&calls, "job", json!({ "command": "sleep 600", "for": "from before", "folder": channel })).await;
+        let before = before.unwrap()["job"].as_i64().unwrap();
+        if let Some(Live { standing: Standing { spec: Spec::Job(job), .. }, .. }) = live().get_mut(&(here.agent.id, before)) {
+            job.folder_host = None;
+        }
+        let (folders, why) = (std::slice::from_ref(&channel), "Ada took you out of #garden");
+        assert_eq!(stop_in(here.agent.id, 99, folders, None, why), 0, "no jail: told only by where it was set");
+        assert_eq!(stop_in(here.agent.id, 99, folders, Some(&bare(&root)), why), 1);
+        assert_eq!(ended(before).await["state"], "was stopped: Ada took you out of #garden");
+        calls.set_jail(Some(bare(&root)));
+        let listed = run(&calls, "jobs", json!({})).await.unwrap();
+        let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside).cloned().unwrap();
+        assert_eq!(other["state"], "running", "the other goes on");
+        run(&calls, "jobs", json!({ "stop": outside })).await.unwrap();
+        ended(outside).await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn what_is_taken_from_a_job_is_taken_from_its_container_or_it_stops() {
+        use crate::agent_tools::{
+            Calls, call,
+            tests::{caller, workspace},
+        };
+        // (Apart from the test above, which this one would overflow the stack of: its jobs numbered apart too.)
+        let (state, data, users) = workspace("agent-jobs-taken").await;
+        let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 2000)";
+        state.db.conn().await.execute(apart, ()).await.unwrap();
+        // (From #team, for Bo: the test above tells whether a job runs from #general.)
+        let here = Caller { place: Some((3, None)), ..caller(&users, 1) };
+        let calls = Calls::default();
+        let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
+        let ended = async |id: i64| {
+            for _ in 0..100 {
+                let listed = run(&calls, "jobs", json!({})).await.unwrap();
+                let job = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned().unwrap();
+                if job["state"] != "running" {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("job {id} did not end");
+        };
+        let root = data.join("jail");
+        let channel = root.join("channel");
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(&channel).unwrap();
+        // The channel taken as a job begins (what runs the jobs narrowed between its being read and the job being live):
+        // a job working in it is stopped at once, with an error; one elsewhere goes on, what was taken taken from it.
+        let mut wide = bare(&root);
+        wide.binds.push((channel.clone(), channel.clone()));
+        calls.set_jail(Some(wide));
+        let read = calls.jail().unwrap();
+        let channels = [root.clone()];
+        assert!(taken_since(&read, &calls, &channels).is_empty(), "nothing taken meanwhile");
+        calls.narrow_jail(std::slice::from_ref(&channel));
+        assert_eq!(taken_since(&read, &calls, &channels), std::slice::from_ref(&channel));
+        assert!(taken_since(&read, &calls, &[data.join("channels")]).is_empty(), "only what lies in a channel's folder");
+        let caught = run(&calls, "job", json!({ "command": "sleep 600", "for": "as it is taken", "folder": channel })).await;
+        let caught = caught.unwrap()["job"].as_i64().unwrap();
+        let refused = settle_job(here.agent.id, caught, std::slice::from_ref(&channel)).await.unwrap_err();
+        assert!(refused.contains("taken from your container as it began"), "{refused}");
+        assert!(ended(caught).await["state"].as_str().unwrap().contains("taken from your container as it began"));
+        let spared = json!({ "command": "sleep 600", "for": "beside it", "folder": root.join("home") });
+        let spared = run(&calls, "job", spared).await.unwrap()["job"].as_i64().unwrap();
+        assert_eq!(settle_job(here.agent.id, spared, std::slice::from_ref(&channel)).await, Ok(()));
+        run(&calls, "jobs", json!({ "stop": spared })).await.unwrap();
+        ended(spared).await;
+        // One whose container what was taken cannot be taken from (its keeper not held): stopped, never left with it.
+        let unheld = json!({ "command": "sleep 600", "for": "unheld", "folder": root.join("home") });
+        let unheld = run(&calls, "job", unheld).await.unwrap()["job"].as_i64().unwrap();
+        if let Some(job) = live().get_mut(&(here.agent.id, unheld)) {
+            job.input = job.input.as_ref().map(crate::keeper::Input::unheld);
+        }
+        let refused = settle_job(here.agent.id, unheld, std::slice::from_ref(&channel)).await.unwrap_err();
+        assert!(refused.contains("could not be taken from the job's"), "{refused}");
+        assert!(ended(unheld).await["state"].as_str().unwrap().contains("could not be taken from the job's"));
+        // Taken from all its jobs' containers at once (a session taken back after a restart): one whose keeper is not
+        // held is stopped, the others go on.
+        let held = json!({ "command": "sleep 600", "for": "held", "folder": root.join("home") });
+        let held = run(&calls, "job", held).await.unwrap()["job"].as_i64().unwrap();
+        let lost = json!({ "command": "sleep 600", "for": "lost", "folder": root.join("home") });
+        let lost = run(&calls, "job", lost).await.unwrap()["job"].as_i64().unwrap();
+        if let Some(job) = live().get_mut(&(here.agent.id, lost)) {
+            job.input = job.input.as_ref().map(crate::keeper::Input::unheld);
+        }
+        assert_eq!(withdraw_from_jobs(here.agent.id, std::slice::from_ref(&channel), "it could not lose #garden").await, 1);
+        assert_eq!(ended(lost).await["state"], "was stopped: it could not lose #garden");
+        assert!(running_jobs(here.agent.id).iter().any(|(id, ..)| *id == held), "the other goes on");
+        run(&calls, "jobs", json!({ "stop": held })).await.unwrap();
+        ended(held).await;
+        // As the server starts: what is taken from the jobs waits until every job open then is taken back, and reaches
+        // one taken back meanwhile (here, one whose keeper is not held, stopped).
+        let late = json!({ "command": "sleep 600", "for": "taken back late", "folder": root.join("home") });
+        let late = run(&calls, "job", late).await.unwrap()["job"].as_i64().unwrap();
+        let away = live().remove(&(here.agent.id, late)).unwrap();
+        let taking = TakingBack::begin();
+        let agent = here.agent.id;
+        let folders = vec![channel.clone()];
+        let mut waiting = tokio::spawn(async move { withdraw_from_jobs(agent, &folders, "it could not lose #garden").await });
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut waiting).await.is_err(), "it waits for the jobs");
+        let input = away.input.as_ref().map(crate::keeper::Input::unheld);
+        live().insert((agent, late), Live { input, ..away });
+        drop(taking);
+        let stopped = tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("not once they are back");
+        assert_eq!(stopped.unwrap(), 1);
+        assert_eq!(ended(late).await["state"], "was stopped: it could not lose #garden");
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -1367,6 +1794,25 @@ mod tests {
         run("watches", json!({ "stop": id })).await.unwrap();
         assert!(run("watches", json!({ "stop": id })).await.is_err());
         assert_eq!(run("watches", json!({})).await.unwrap()["watches"][0]["state"], "stopped by you");
+        // Taken out of a channel: a watch looking in its folder ends, wherever it was set; one elsewhere goes on.
+        let channel = root.join("channel");
+        std::fs::create_dir_all(&channel).unwrap();
+        let inside = run("watch", json!({ "path": channel.join("out.json") })).await.unwrap()["watch"].as_i64().unwrap();
+        let outside = run("watch", json!({ "path": root.join("kept.json") })).await.unwrap()["watch"].as_i64().unwrap();
+        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
+        let state_of = async |id: i64| {
+            for _ in 0..100 {
+                let listed = run("watches", json!({})).await.unwrap();
+                let watch = listed["watches"].as_array().unwrap().iter().find(|w| w["watch"] == id).cloned().unwrap();
+                if watch["state"] != "waiting" || id == outside {
+                    return watch["state"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("watch {id} did not end");
+        };
+        assert_eq!(state_of(inside).await, "ended: Ada took you out of #garden");
+        assert_eq!(state_of(outside).await, "waiting");
         let _ = std::fs::remove_dir_all(&data);
     }
 
