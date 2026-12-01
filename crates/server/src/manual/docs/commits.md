@@ -16,7 +16,7 @@ A commit may credit someone else with the work, the person whose idea or request
 
 Anything else (a commit attributed to someone who did not ask, made for someone who may not change that channel, or naming no party of the workspace) does not land: the commits go onto a branch of their own, are not told as pushed, and Polybius puts them to the heads on a card where the work was asked (and in each head's own conversation with the agent, if no head is in that one), naming each commit (short hash, subject, author) and who asked. Only a head decides, and the card waits until one does: approved, the commits come in as they would have; denied, they stay on their branch, which the agent is told to leave.
 
-A commit that changes an `AGENTS.md` (the channel's instructions, at its repository's root or in any folder) is held the same way, whoever it is for: with the rest of that work, on a branch of its own, for a card in the channel that its leads and the workspace's heads decide, as they decide a proposal for its `AGENTS.md`. Approved, it comes in; denied, it stays out, and the agent is told. (Held for its authorship too, the card is the heads'.)
+A commit that changes an agent's instructions (an `AGENTS.md` or a `CLAUDE.md`, at its repository's root or in any folder, or anything in a `.claude` folder) is held the same way, whoever it is for: with the rest of that work, on a branch of its own, for a card in the channel that its leads and the workspace's heads decide, as they decide a proposal for its `AGENTS.md`. Approved, it comes in; denied, it stays out, and the agent is told. (Held for its authorship too, the card is the heads'.)
 
 ## Signing
 
