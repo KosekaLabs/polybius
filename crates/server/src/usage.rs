@@ -183,7 +183,7 @@ pub async fn of_agent(state: &AppState, agent: Id) -> ApiResult<AgentUsage> {
     for (channel_id, thread, counts) in places.into_iter().take(PLACES) {
         let place = match crate::chat::channel_by_id(&state.db, channel_id).await? {
             Some(channel) => crate::agent_tools::place_name(state, &channel, agent).await.unwrap_or(format!("#{channel_id}")),
-            None => "a conversation since deleted".to_owned(),
+            None => polybius_protocol::words::phrase("a conversation since deleted").to_owned(),
         };
         named.push(UsagePlace {
             place,
