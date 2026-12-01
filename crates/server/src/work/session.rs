@@ -106,33 +106,6 @@ impl Handle {
         (people.place, people.channel.clone())
     }
 
-    /// Queues `ask` among the messages it is to answer and writes its input in (`write`), as one step, under its sending
-    /// lock: no other message is queued or written in between, so the queue is always in the order the session takes its
-    /// inputs, which is how each turn's answer finds what it answers (by position, see `Shared::answer`). If the write
-    /// fails, the ask leaves the queue again (the last one: nothing else was queued meanwhile), the message not given:
-    /// cut off midway too (`Refused::Cut`), since a line never finished is never read, and the session is ended for it.
-    /// Every message the session answers goes in this way; what to write is made ready before (`write` only writes).
-    async fn send_asked(&self, ask: Ask, write: impl Future<Output = Result<(), Refused>>) -> Result<(), Refused> {
-        let _sending = self.sending.lock().await;
-        let new = {
-            let mut shared = self.shared();
-            let new = ask.for_whom().filter(|id| !shared.asked.contains(id));
-            shared.asked.extend(new);
-            shared.asks.push_back(ask);
-            new
-        };
-        let written = write.await;
-        if let Err(refused) = &written {
-            if let Refused::Cut(problem) = refused {
-                tracing::warn!("Agent {}'s session stopped reading a message ({problem}): it is ended", self.agent);
-            }
-            let mut shared = self.shared();
-            shared.asks.pop_back();
-            shared.asked.retain(|id| Some(*id) != new);
-        }
-        written
-    }
-
     /// Those its commits may be for (`Copy::askers`): the people whose requests were open in it during the turns since
     /// all its copies held last came in (see `Shared::asked`), whoever has one open now included. Someone whose request
     /// was answered before that is not among them, even if the agent follows it up later.
@@ -371,6 +344,107 @@ enum Note {
     /// A channel is no longer the agent's (archived or deleted): the session lets go of its copy of it, bringing in
     /// first what it holds when asked (`bring`: the channel stays, archived), and says so on `done` (see `let_go`).
     LetGo { channel: Id, bring: bool, done: tokio::sync::oneshot::Sender<()> },
+}
+
+pub(crate) use queued::Queued;
+
+/// Writing into an agent's session only as what is written is queued: a `Queued` is made here alone, by `send_asked` as
+/// it queues what it writes (and for the self-test's stand-ins, which no task follows, and the tests).
+mod queued {
+    use super::{Ask, Handle, Id, Refused, handles};
+
+    /// Leave to write into an agent's session (`resident::send`, `tell`, `slip`, `warm`, `compact`): made only as what is
+    /// written is queued among what the session is to answer, in the same step (see `Handle::send_asked`), so nothing
+    /// goes in that its task does not know it answers.
+    pub(crate) struct Queued(());
+
+    impl Queued {
+        /// For a session no task follows, so that nothing is queued for it: one of the self-test's stand-ins (see
+        /// `selftest`), or in the tests one spawned bare (`Queued::bare`). None for any other agent's, nor while a task
+        /// follows it.
+        pub(crate) fn stand_in(agent: Id) -> Option<Self> {
+            (unfollowed(agent) && !handles().contains_key(&agent)).then_some(Self(()))
+        }
+
+        /// For the tests, which write into sessions they spawned themselves.
+        #[cfg(test)]
+        pub(crate) fn for_tests() -> Self {
+            Self(())
+        }
+
+        /// Takes `agent`'s session, which a test spawned with no task to follow it, as one of the self-test's stand-ins
+        /// is (see `stand_in`), until what it answers is dropped: what Polybius tells it goes in, queued nowhere.
+        #[cfg(test)]
+        pub(crate) fn bare(agent: Id) -> Bare {
+            bare_ones().insert(agent);
+            Bare(agent)
+        }
+    }
+
+    /// Whether no task is to follow `agent`'s session: one of the self-test's stand-ins.
+    #[cfg(not(test))]
+    fn unfollowed(agent: Id) -> bool {
+        crate::selftest::stands_in(agent)
+    }
+
+    /// Whether no task is to follow `agent`'s session: one of the self-test's stand-ins, or one a test spawned bare.
+    #[cfg(test)]
+    fn unfollowed(agent: Id) -> bool {
+        crate::selftest::stands_in(agent) || bare_ones().contains(&agent)
+    }
+
+    /// The agents whose sessions the tests spawned bare (see `Queued::bare`).
+    #[cfg(test)]
+    fn bare_ones() -> std::sync::MutexGuard<'static, std::collections::HashSet<Id>> {
+        static BARE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Id>>> =
+            std::sync::LazyLock::new(Default::default);
+        BARE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A session a test spawned bare, until dropped (see `Queued::bare`).
+    #[cfg(test)]
+    pub(crate) struct Bare(Id);
+
+    #[cfg(test)]
+    impl Drop for Bare {
+        fn drop(&mut self) {
+            bare_ones().remove(&self.0);
+        }
+    }
+
+    impl Handle {
+        /// Queues `ask` among the messages it is to answer and writes its input in (`write`, given the leave to), as
+        /// one step, under its sending lock: no other message is queued or written in between, so the queue is always
+        /// in the order the session takes its inputs, which is how each turn's answer finds what it answers (by
+        /// position, see `Shared::answer`). If the write fails, the ask leaves the queue again (the last one: nothing
+        /// else was queued meanwhile), the message not given: cut off midway too (`Refused::Cut`), since a line never
+        /// finished is never read, and the session is ended for it. Every message the session answers goes in this
+        /// way, and only this way (no other code can make a `Queued`); what to write is made ready before (`write`
+        /// only writes).
+        pub(super) async fn send_asked<W>(&self, ask: Ask, write: impl FnOnce(Queued) -> W) -> Result<(), Refused>
+        where
+            W: Future<Output = Result<(), Refused>>,
+        {
+            let _sending = self.sending.lock().await;
+            let new = {
+                let mut shared = self.shared();
+                let new = ask.for_whom().filter(|id| !shared.asked.contains(id));
+                shared.asked.extend(new);
+                shared.asks.push_back(ask);
+                new
+            };
+            let written = write(Queued(())).await;
+            if let Err(refused) = &written {
+                if let Refused::Cut(problem) = refused {
+                    tracing::warn!("Agent {}'s session stopped reading a message ({problem}): it is ended", self.agent);
+                }
+                let mut shared = self.shared();
+                shared.asks.pop_back();
+                shared.asked.retain(|id| Some(*id) != new);
+            }
+            written
+        }
+    }
 }
 
 static HANDLES: LazyLock<Mutex<HashMap<Id, Arc<Handle>>>> = LazyLock::new(Default::default);
@@ -755,7 +829,7 @@ async fn deliver(
             read_in(state, me, asker, channel, message, again, at, marks.as_ref(), handle.notices).await?;
         let request =
             Ask::Request { message: message.id, anchor: message.anchor.clone(), place: at.place, asker: asker.id };
-        handle.send_asked(request, send_noted(at, &prompt, true)).await.map_err(|refused| match refused {
+        handle.send_asked(request, |queued| send_noted(queued, at, &prompt, true)).await.map_err(|refused| match refused {
             Refused::Ending => "it is ending".to_owned(),
             refused => refused.to_string(),
         })?;
@@ -1156,7 +1230,7 @@ async fn start_with(
     // Its first message (written in time, or not at all), queued as it is written: another sent in meanwhile, now its
     // handle is shared, is queued before it only if written before it. Then it begins, or cannot (a session that cannot
     // be resumed, say).
-    let began = match handle.send_asked(first_ask, send_noted(at, &prompt, resuming)).await {
+    let began = match handle.send_asked(first_ask, |queued| send_noted(queued, at, &prompt, resuming)).await {
         Ok(()) => tokio::time::timeout(BEGINNING, resident::began(at.agent)).await.unwrap_or(false),
         Err(_) => false,
     };
@@ -1198,10 +1272,10 @@ async fn seed(state: &AppState, me: &User) -> String {
 /// Sends an input into the place's session, after Polybius's note if its last turn ended with text outside a tool call
 /// (see `speaking`): only into a session that goes on (`goes_on`; a new one has no such turn behind it, and the note is
 /// dropped). If it cannot be sent, the note waits for the next input.
-async fn send_noted(at: Seat, input: &str, goes_on: bool) -> Result<(), Refused> {
+async fn send_noted(queued: Queued, at: Seat, input: &str, goes_on: bool) -> Result<(), Refused> {
     let noted = if goes_on { crate::speaking::take(at.agent) } else { crate::speaking::Due::default() };
     let words = take_waiting(at);
-    let sent = resident::send(at.agent, &with_waiting(&words, &crate::speaking::with_note(&noted, input))).await;
+    let sent = resident::send(queued, at.agent, &with_waiting(&words, &crate::speaking::with_note(&noted, input))).await;
     if sent.is_err() {
         crate::speaking::keep(at.agent, noted);
         keep_waiting(at, words);
@@ -1413,7 +1487,9 @@ async fn slip(at: Seat, text: &str) -> bool {
 }
 
 /// Writes Polybius's own word (`ask`, saying `text`) into a place's session, as `tell` and `slip` do (`turn_only`: only
-/// into the turn under way). Answers whether it was sent.
+/// into the turn under way), queued as it is written. Answers whether it was sent: never into a session whose task is
+/// not following it (just started or finishing: nothing would queue what it is told), but the self-test's stand-ins,
+/// which none follows (see `Queued::stand_in`).
 async fn say(at: Seat, text: &str, ask: Ask, turn_only: bool) -> bool {
     let handle = handle(at);
     if let Some(handle) = &handle {
@@ -1423,12 +1499,16 @@ async fn say(at: Seat, text: &str, ask: Ask, turn_only: bool) -> bool {
     let noted = crate::speaking::take(at.agent);
     let words = take_waiting(at);
     let input = with_waiting(&words, &crate::speaking::with_note(&noted, text));
-    let write = async {
-        if turn_only { resident::slip(at.agent, &input).await } else { resident::tell(at.agent, &input).await }
+    let write = |queued| async move {
+        match turn_only {
+            true => resident::slip(queued, at.agent, &input).await,
+            false => resident::tell(queued, at.agent, &input).await,
+        }
     };
-    let sent = match &handle {
-        Some(handle) => handle.send_asked(ask, write).await,
-        None => write.await,
+    let sent = match (&handle, Queued::stand_in(at.agent)) {
+        (Some(handle), _) => handle.send_asked(ask, write).await,
+        (None, Some(queued)) => write(queued).await,
+        (None, None) => Err(Refused::Gone),
     };
     if sent.is_err() {
         crate::speaking::keep(at.agent, noted);
@@ -2709,7 +2789,7 @@ impl Task {
         let Some(command) = crate::context::idle_compaction(self.me.id, mark) else { return };
         let (place, _) = self.handle.focus();
         self.handle.shared().pending += 1;
-        match self.handle.send_asked(Ask::Note { place }, resident::compact(self.me.id, &command)).await {
+        match self.handle.send_asked(Ask::Note { place }, |queued| resident::compact(queued, self.me.id, &command)).await {
             Ok(()) => tracing::info!("{}'s session is idle past its mark: it is asked to compact", self.me.username),
             Err(problem) => {
                 if problem != Refused::Busy {
@@ -3011,7 +3091,7 @@ impl Task {
         };
         let (place, _) = self.handle.focus();
         self.handle.shared().pending += 1;
-        match self.handle.send_asked(Ask::Note { place }, resident::warm(self.at.agent, WARM_NOTE)).await {
+        match self.handle.send_asked(Ask::Note { place }, |queued| resident::warm(queued, self.at.agent, WARM_NOTE)).await {
             Ok(()) => tracing::info!("The agent's session in channel {} is pinged to keep its context warm", self.at.place.0),
             Err(problem) => {
                 if problem != Refused::Busy {
@@ -3198,11 +3278,13 @@ pub(crate) mod tests {
             lines.lines().map(|line| content(line).as_str().unwrap().to_owned()).collect()
         };
         let changed = crate::instructions::changed("Ada", false);
+        // (Spawned bare, no task following it: what Polybius tells it goes in, queued nowhere.)
+        let _bare = Queued::bare(place.agent);
         // An idle session: nothing goes in now, and no turn begins for it.
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
         resident::spawn_with(place.agent, crate::jobs::Context::new(place.place, 7, None), fake_claude("tell-all"), sender, limits).unwrap();
-        resident::send(place.agent, "hello").await.unwrap();
+        resident::send(Queued::for_tests(), place.agent, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert_eq!(tell_among(ours, &changed).await, 1);
         let quiet_for = tokio::time::Instant::now() + Duration::from_millis(300);
@@ -3211,14 +3293,14 @@ pub(crate) mod tests {
         }
         assert_eq!(said(), ["hello"]);
         // Its next input carries it, first, once.
-        send_noted(place, "Ada wrote to you.", true).await.unwrap();
+        send_noted(Queued::for_tests(), place, "Ada wrote to you.", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert_eq!(said()[1], format!("A note from Polybius: {changed}\n\nAda wrote to you."));
-        send_noted(place, "Bo wrote to you.", true).await.unwrap();
+        send_noted(Queued::for_tests(), place, "Bo wrote to you.", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert_eq!(said()[2], "Bo wrote to you.");
         // Only its background task running, no turn: no turn begins for it either, and its next input carries it.
-        send_noted(place, "hold", true).await.unwrap();
+        send_noted(Queued::for_tests(), place, "hold", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         while !resident::in_background(place.agent) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3229,13 +3311,13 @@ pub(crate) mod tests {
             assert!(!matches!(happening, Happening::Turn | Happening::Taken), "{happening:?}");
         }
         assert_eq!(said().len(), 4);
-        send_noted(place, "Cy wrote to you.", true).await.unwrap();
+        send_noted(Queued::for_tests(), place, "Cy wrote to you.", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert_eq!(said()[4], format!("A note from Polybius: {changed}\n\nCy wrote to you."));
         // (That message ended the held task, whose news begins a turn by itself.)
         while !matches!(next(&mut events).await, Happening::Result { text, .. } if text == "It finished.") {}
         // A session at work takes it into its turn under way, at once.
-        send_noted(place, "slow", true).await.unwrap();
+        send_noted(Queued::for_tests(), place, "slow", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Turn) {}
         assert_eq!(tell_among(ours, "The rules changed.").await, 1);
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
@@ -3336,7 +3418,7 @@ pub(crate) mod tests {
         let (sender, mut events) = mpsc::unbounded_channel();
         let context = crate::jobs::Context::new(home, ada.id, None);
         resident::spawn_with(agent.id, context, fake_claude("let-go"), sender, QUICK).unwrap();
-        resident::send(agent.id, "hold it in the background").await.unwrap();
+        resident::send(Queued::for_tests(), agent.id, "hold it in the background").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         // Its task answers what it is told, as its loop does.
         let (notes, mut noted) = mpsc::unbounded_channel();
@@ -3379,7 +3461,7 @@ pub(crate) mod tests {
         assert_eq!(told.await.unwrap(), [(general.id, true), (3, false)]);
         // Its channels changed: once idle (its background task done with the next message), it closes, to resume its
         // conversation in a container made anew.
-        resident::send(agent.id, "hello").await.unwrap();
+        resident::send(Queued::for_tests(), agent.id, "hello").await.unwrap();
         loop {
             if let Happening::Closed { why } = next(&mut events).await {
                 assert_eq!(why, Some(Why::Retired));
@@ -3395,6 +3477,8 @@ pub(crate) mod tests {
     async fn a_session_lets_go_of_one_channels_copy_and_keeps_the_others() {
         let (state, root, users) = crate::agent_tools::tests::workspace("session-let-go-copy").await;
         let (ada, agent) = (&users[0], &users[3]);
+        // (Letting go renews the agent's live session: none of another test's meanwhile.)
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
         let channel = |id: Id| {
             let state = &state;
             async move { crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap() }
@@ -3513,7 +3597,7 @@ pub(crate) mod tests {
         let (sender, mut events) = mpsc::unbounded_channel();
         let context = crate::jobs::Context::new(home, ada.id, None);
         resident::spawn_with(agent.id, context, fake_claude("taken-out-work"), sender, QUICK).unwrap();
-        resident::send(agent.id, "hold it in the background").await.unwrap();
+        resident::send(Queued::for_tests(), agent.id, "hold it in the background").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         let (notes, mut noted) = mpsc::unbounded_channel();
         let (finished, done) = watch::channel(false);
@@ -3960,7 +4044,7 @@ pub(crate) mod tests {
         // A live session there, its turn just ended with words written outside a tool call.
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(place.agent, crate::jobs::Context::new(place.place, ada.id, None), fake_claude("free-text"), sender, QUICK).unwrap();
-        resident::send(place.agent, "hello").await.unwrap();
+        resident::send(Queued::for_tests(), place.agent, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         let mut task = task_for(&state, agent, ada, &direct, place, true);
         task.answered(&mut HashMap::new(), "Done: here is the logo.".into(), false, false).await;
@@ -3977,14 +4061,14 @@ pub(crate) mod tests {
         assert!(due.any());
         crate::speaking::keep(place.agent, due);
         if resident::is_live(place.agent) {
-            send_noted(place, "Ada wrote to you.", true).await.unwrap();
+            send_noted(Queued::for_tests(), place, "Ada wrote to you.", true).await.unwrap();
             assert!(!crate::speaking::take(place.agent).any(), "told once");
         }
         resident::close(place.agent).await;
         let _ = std::fs::remove_dir_all(folder("free-text"));
         // An input that cannot go in (no session any more) leaves the note for the next one.
         crate::speaking::turn_ended(place.agent, "Again words.");
-        assert!(send_noted(place, "Bo wrote to you.", true).await.is_err());
+        assert!(send_noted(Queued::for_tests(), place, "Bo wrote to you.", true).await.is_err());
         assert!(crate::speaking::take(place.agent).any());
         // A turn that ends quiet, or with nothing, leaves no note; one that failed is said by Polybius, and leaves none.
         task.answered(&mut HashMap::new(), "quiet".into(), false, false).await;
@@ -4022,7 +4106,7 @@ pub(crate) mod tests {
         };
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(place.agent, crate::jobs::Context::new(place.place, ada.id, None), fake_claude("warm-task"), sender, limits).unwrap();
-        resident::send(place.agent, "hold").await.unwrap();
+        resident::send(Queued::for_tests(), place.agent, "hold").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         let task = task_for(&state, agent, ada, &direct, place, true);
         {
@@ -4133,9 +4217,9 @@ pub(crate) mod tests {
         let _turn = crate::resident::tests::agent_turn(agent.id).await;
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(place.agent, crate::jobs::Context::new(place.place, ada.id, None), fake_claude("notice"), sender, QUICK).unwrap();
-        resident::send(place.agent, "slow down").await.unwrap();
+        resident::send(Queued::for_tests(), place.agent, "slow down").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Step(_)) {}
-        resident::send(place.agent, &sent).await.unwrap();
+        resident::send(Queued::for_tests(), place.agent, &sent).await.unwrap();
         let mut answers = Vec::new();
         while answers.is_empty() {
             match next(&mut events).await {
@@ -4190,7 +4274,7 @@ pub(crate) mod tests {
         assert!(handle.askers().is_empty());
         for (message, asker) in [(1, &bo), (2, &cy)] {
             let ask = Ask::Request { message, anchor: None, place: at, asker: asker.id };
-            handle.send_asked(ask, async { Ok(()) }).await.unwrap();
+            handle.send_asked(ask, |_| async { Ok(()) }).await.unwrap();
         }
         assert_eq!(handle.askers(), [bo.id, cy.id]);
         handle.shared().taken = 1;
@@ -4200,9 +4284,9 @@ pub(crate) mod tests {
         assert_eq!(handle.askers(), [cy.id], "once its work came in, only Cy's, still open");
         // One that could not be sent in was never open; a wake-up's head counts as its asker.
         let ask = Ask::Request { message: 3, anchor: None, place: at, asker: 1 };
-        assert!(handle.send_asked(ask, async { Err(Refused::Gone) }).await.is_err());
+        assert!(handle.send_asked(ask, |_| async { Err(Refused::Gone) }).await.is_err());
         assert_eq!(handle.askers(), [cy.id]);
-        handle.send_asked(Ask::WakeUp { place: at, head: 1 }, async { Ok(()) }).await.unwrap();
+        handle.send_asked(Ask::WakeUp { place: at, head: 1 }, |_| async { Ok(()) }).await.unwrap();
         assert_eq!(handle.askers(), [cy.id, 1]);
         handle.shared().taken = 2;
         let _ = handle.shared().answer();
@@ -4216,12 +4300,12 @@ pub(crate) mod tests {
             let told = told_ask(kind, me, bo.id, Some(1));
             assert!(matches!(told, Ask::FollowUp { asker, request: Some(1), .. } if asker == bo.id), "{kind}");
         }
-        handle.send_asked(told_ask("job", me, bo.id, None), async { Ok(()) }).await.unwrap();
+        handle.send_asked(told_ask("job", me, bo.id, None), |_| async { Ok(()) }).await.unwrap();
         assert_eq!(handle.askers(), [bo.id]);
         // One cut off midway never went in (a line never finished is never read): it leaves the queue, as one that
         // failed, to be given to the next process.
         let cut = Ask::Request { message: 4, anchor: None, place: at, asker: cy.id };
-        let refused = handle.send_asked(cut, async { Err(Refused::Cut("it took too long".into())) }).await;
+        let refused = handle.send_asked(cut, |_| async { Err(Refused::Cut("it took too long".into())) }).await;
         assert_eq!(refused, Err(Refused::Cut("it took too long".into())));
         assert_eq!(handle.askers(), [bo.id]);
         assert_eq!(handle.shared().asks.len(), 1);
@@ -4258,29 +4342,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn every_message_written_into_the_session_is_queued_as_it_is_written() {
-        // (Its answers find what they answer by position: anything written in without being queued in the same step,
-        // under the sending lock, puts every answer after it out of step.)
-        let code = include_str!("session.rs");
-        let code = &code[..code.find("#[cfg(test)]\npub(crate) mod tests").expect("its tests")];
-        let lines = |what: &str| -> Vec<&str> {
-            code.lines().map(str::trim).filter(|line| !line.starts_with("//") && line.contains(what)).collect()
-        };
-        // Every write made ready goes in through `send_asked`...
-        for write in ["send_noted(", "resident::compact(", "resident::warm("] {
-            for line in lines(write).into_iter().filter(|line| !line.starts_with("async fn send_noted(")) {
-                assert!(line.contains("send_asked("), "written without being queued: {line}");
-            }
-        }
-        // ... and the only others are `send_noted`'s own and Polybius's words in `say`, which `send_asked` writes.
-        assert_eq!(lines("resident::send(").len(), 1);
-        assert!(lines("resident::send(")[0].starts_with("let sent = resident::send("));
-        assert_eq!(lines("resident::slip("), lines("resident::tell("));
-        assert_eq!(lines("resident::slip(").len(), 1);
-        assert!(code.contains("Some(handle) => handle.send_asked(ask, write).await,"));
-    }
-
     #[tokio::test]
     async fn the_messages_it_answers_are_queued_in_the_order_they_are_written_in() {
         let (state, root, _) = crate::agent_tools::tests::workspace("session-order").await;
@@ -4312,19 +4373,37 @@ pub(crate) mod tests {
             }
         };
 
-        // A person's request is being made ready (its notice read) when a note of Polybius's goes in: the note, written
-        // first, is queued first, so the turn that takes it answers it, and the request's answer goes to the request.
+        // A person's request is being made ready (its notice read) while a note of Polybius's is being written in: ready
+        // midway, the request waits for the note, written first and queued first, so the turn that takes the note answers
+        // it, and the request's answer goes to the request.
         let (ready, made_ready) = tokio::sync::oneshot::channel::<()>();
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
         let delivering = tokio::spawn({
             let (handle, ask, write) = (handle.clone(), request(1), write(1));
             async move {
                 made_ready.await.unwrap();
-                handle.send_asked(ask, write).await
+                handle.send_asked(ask, |_| write).await
             }
         });
-        handle.send_asked(note.clone(), write(0)).await.unwrap();
+        let noting = tokio::spawn({
+            let (handle, ask, written) = (handle.clone(), note.clone(), written.clone());
+            async move {
+                let write = async move {
+                    gate.await.unwrap();
+                    written.lock().unwrap().push(0);
+                    Ok(())
+                };
+                handle.send_asked(ask, |_| write).await
+            }
+        });
+        writing(handle.clone()).await;
         ready.send(()).unwrap();
-        assert!(delivering.await.unwrap().is_ok());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(queued(&handle), [0], "the request, ready while the note is written, waits unqueued");
+        open.send(()).unwrap();
+        assert!(noting.await.unwrap().is_ok() && delivering.await.unwrap().is_ok());
         assert_eq!((queued(&handle), written.lock().unwrap().clone()), (vec![0, 1], vec![0, 1]));
 
         // A message sent while another is still being written waits for it, and is queued after it.
@@ -4337,13 +4416,13 @@ pub(crate) mod tests {
                     written.lock().unwrap().push(2);
                     Ok(())
                 };
-                handle.send_asked(ask, write).await
+                handle.send_asked(ask, |_| write).await
             }
         });
         writing(handle.clone()).await;
         let quick = tokio::spawn({
             let (handle, ask, write) = (handle.clone(), note.clone(), write(0));
-            async move { handle.send_asked(ask, write).await }
+            async move { handle.send_asked(ask, |_| write).await }
         });
         tokio::task::yield_now().await;
         assert_eq!(queued(&handle), [0, 1, 2], "the second waits, unqueued");
@@ -4360,13 +4439,13 @@ pub(crate) mod tests {
                     gate.await.unwrap();
                     Err(Refused::Gone)
                 };
-                handle.send_asked(ask, write).await
+                handle.send_asked(ask, |_| write).await
             }
         });
         writing(handle.clone()).await;
         let next = tokio::spawn({
             let (handle, ask, write) = (handle.clone(), request(5), write(5));
-            async move { handle.send_asked(ask, write).await }
+            async move { handle.send_asked(ask, |_| write).await }
         });
         tokio::task::yield_now().await;
         open.send(()).unwrap();

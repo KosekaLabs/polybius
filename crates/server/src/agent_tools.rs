@@ -3117,7 +3117,7 @@ pub(crate) mod tests {
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let focus = crate::jobs::Context::new(place.place, users[0].id, None);
         crate::resident::spawn_with(place.agent, focus, fake_claude("update"), sender, QUICK).unwrap();
-        crate::resident::send(place.agent, "hold it").await.unwrap();
+        crate::resident::send(crate::work::Queued::for_tests(), place.agent, "hold it").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Background { running: true }) {}
         let busy = Caller { place: Some(place.place), ..ada.clone() };
         let refused = update(&busy).await;
