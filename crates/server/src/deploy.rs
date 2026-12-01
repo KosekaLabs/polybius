@@ -1503,7 +1503,7 @@ pub fn started(state: &AppState) {
             Some(id) => crate::auth::user_by_id(&state.db, id).await.ok().flatten(),
             None => None,
         };
-        // Every agent is woken, told what the restart was and who did it (see `wakeups::after_restart`).
+        // What the restart was and who did it, told to each agent carried on after it (see `wakeups::after_restart`).
         let who = crate::auth::user_by_id(&state.db, restart.by).await.ok().flatten();
         let what = body.english();
         let what = match &who {
