@@ -532,6 +532,14 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     }
     let ids: Vec<String> = commits.iter().map(|c| c.id.clone()).collect();
     let instructions = instructions_changed(state, repo, &ids).await?;
+    // No commit is dated later than now: an address at the server's host names whoever holds its handle at a commit's
+    // date, and no one knows who that will be. No drift is allowed for: the copies are on the server's own machine
+    // and read its one clock, and git dates in whole seconds, rounded down, so a commit made before it came is never
+    // dated after; one that is was dated by hand, and is held for a head, who knows who it is for. Any allowance
+    // would let a commit dated just before a rename be read as the new holder's.
+    // Taken before the holders are read: a rename they do not show was made after it, so after every commit let
+    // through.
+    let latest = crate::db::now();
     // The parties as they are now (their roles, not as when the work began), and the channel's members now; a handle in
     // a commit names whoever held it when the commit was written.
     let named = Named::load(state).await?;
@@ -554,12 +562,6 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     // commits for them (they sign, and let the agents commit in their name).
     let mut known: std::collections::HashMap<Id, (Person, bool)> = std::collections::HashMap::new();
     let mut hold = Hold::default();
-    // No commit is dated later than now: an address at the server's host names whoever holds its handle at a commit's
-    // date, and no one knows who that will be. No drift is allowed for: the copies are on the server's own machine
-    // and read its one clock, and git dates in whole seconds, rounded down, so a commit made before it came is never
-    // dated after; one that is was dated by hand, and is held for a head, who knows who it is for. Any allowance
-    // would let a commit dated just before a rename be read as the new holder's.
-    let latest = crate::db::now();
     for commit in commits {
         // For whom it is.
         let asked: Result<User, String> = match commit.asked_by.as_slice() {
