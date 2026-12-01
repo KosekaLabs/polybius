@@ -267,7 +267,7 @@ async fn next_part(state: &AppState, file: &std::path::Path, done: f64) -> Resul
     .map_err(|e| e.to_string())?;
     // (Not decodable yet, a recording's first seconds, is no fault.)
     let Ok(Some(cut)) = cut else { return Ok(None) };
-    let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut) };
+    let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut), ..Ask::default() };
     // (As heard: the corrections are applied to the whole once it is joined, so one may span two parts.)
     match super::heard_part(state, ask, true).await? {
         Some(heard) => Ok(Some((cut, heard))),
@@ -330,7 +330,7 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
     if entry.broken || entry.working || (entry.heard.words.is_empty() && entry.done == 0.0) {
         return None;
     }
-    let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, to: None };
+    let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, ..Ask::default() };
     let rest = super::heard_part(state, ask, false).await;
     Some(joined(entry.heard, rest, &super::corrections::kept(state).await))
 }
