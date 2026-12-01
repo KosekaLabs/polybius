@@ -28,6 +28,7 @@
 //! | `updates.rs` `may_update`, view, apply, check, rollback; the agent's `update` tool | `Update` | admins, and those granted it (an agent: it and its asker) |
 //! | `updates.rs` `set_grant`, `cli.rs` `update allow/deny` | `GrantUpdate` | admins (the command line: the server's holder) |
 //! | `backups.rs` | `SetBackups` | admins |
+//! | `tools.rs` the tools: which are on, their keys, updating them now | `SetTools` | admins |
 //! | `archiving.rs` the archive's folder | `SetArchive` | admins |
 //! | `builds.rs` | `CleanBuilds` | admins |
 //! | `address.rs` | `SetAddress` | admins |
@@ -181,6 +182,7 @@ pub enum Act {
     AllowMirror,
     CreateWorkspace,
     SetTranscription,
+    SetTools,
     // The workspace's.
     EditWorkspace,
     Invite,
@@ -227,7 +229,8 @@ impl Act {
             | WatchServer
             | AllowMirror
             | CreateWorkspace
-            | SetTranscription => Scope::Installation,
+            | SetTranscription
+            | SetTools => Scope::Installation,
             EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
             | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
             | SetMirror => Scope::Workspace,
@@ -256,6 +259,7 @@ impl Act {
             AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it by hand"),
             CreateWorkspace => words("make a workspace"),
             SetTranscription => words("choose how voice messages are transcribed"),
+            SetTools => words("choose the tools the agents are given"),
             EditWorkspace => words("change the workspace"),
             Invite => words("invite people"),
             SeeParties => words("see everyone's channels"),
@@ -382,7 +386,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 16] = [
+    const INSTALLATION: [Act; 17] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -399,6 +403,7 @@ mod tests {
         Act::AllowMirror,
         Act::CreateWorkspace,
         Act::SetTranscription,
+        Act::SetTools,
     ];
     const WORKSPACE: [Act; 15] = [
         Act::EditWorkspace,
