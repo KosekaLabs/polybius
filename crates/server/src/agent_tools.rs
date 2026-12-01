@@ -1909,7 +1909,9 @@ fn workspace_listing() -> Value {
                 own messages included, and what you had read and was edited since): what a notice tells you of, with \
                 the arguments it gives. Without `new` or `before`, what is new if anything is, else the latest messages. \
                 Each message comes with its author, their role and the time, its files where you find them \
-                (`[attached: name, at path]`) and its voice messages' transcripts. A message you had read and was \
+                (`[attached: name, at path]`) and its voice messages' transcripts (timed blocks, a line each: \
+                `[0:12–0:31] what was said`, `[0:31–0:36] …` for a pause, the quiet at the start and end included; one \
+                block with no pause as its text alone). A message you had read and was \
                 edited since comes as how many times it was edited, not its text again: `edits` shows what changed \
                 (or ask with `whole` true for its text).",
             "inputSchema": {
@@ -2316,8 +2318,10 @@ fn workspace_listing() -> Value {
                 (or a long stretch, an hour at most) takes several calls, its answer's `next` saying so and where to go \
                 on from (`from` \"12:34.56\", no word lost or repeated); `from` and `to` choose any stretch. Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
-                pause. Polybius keeps nothing of it: write the text wherever the work needs it, when the \
-                person you work for wants it kept. Only a message the person you work for can see too.",
+                pause, the quiet at the start and end included (`[0:00–0:04] …`): they span the whole stretch heard. \
+                A stretch with no speech at all comes back empty: no block, not even its quiet. Polybius keeps \
+                nothing of it: write the text wherever the work needs it, when the person you work for wants it kept. \
+                Only a message the person you work for can see too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3193,7 +3197,7 @@ pub(crate) mod tests {
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
         assert_eq!(required(&with, "server_run"), json!(["command"]));
-        assert_eq!(required(&listed, "job"), json!(["command", "for"]));
+        assert_eq!(required(&listed, "job"), json!(["command", "purpose"]));
         assert_eq!(required(&listed, "watch"), json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
