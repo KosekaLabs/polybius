@@ -1544,15 +1544,24 @@ pub async fn membership_changed(state: &AppState, user: Id) {
     }
 }
 
-/// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what was asked there
-/// and not answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on),
-/// and each agent's session lets go of its copy of the channel (what it holds there coming in first, while the
-/// repository stays: archived), wherever its process began. Waits until the work there has ended, `within` at most.
-/// The agents' channels are changed by the caller (see `membership_changed`), once the channel's rows say it is
-/// archived or gone: a container made anew earlier would still show it, and nothing would make it anew again.
-pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who: &str, within: Duration) {
+/// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what its `members`
+/// (as they were before it was archived: its rows hold none by then) showed of it in their containers is taken away at
+/// once (see `withdraw_channel`), their jobs and watches set there or working in it end, what was asked there and not
+/// answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on), and
+/// each agent's session lets go of its copy of the channel (what it holds there coming in first, while the repository
+/// stays: archived), wherever its process began. Waits until the work there has ended, `within` at most. The agents'
+/// channels are changed by the caller (see `membership_changed`), once the channel's rows say it is archived or gone: a
+/// container made anew earlier would still show it, and nothing would make it anew again.
+pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
     if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await {
-        futures_util::future::join_all(channel.members.iter().map(|member| withdraw_channel(*member, &channel))).await;
+        let folders = crate::withdraw::of_channel(&state.layout, &channel);
+        let each = members.iter().map(|member| withdraw_channel(state, *member, &channel, &folders));
+        futures_util::future::join_all(each).await;
+        let done = if deleted { "deleted" } else { "archived" };
+        let why = format!("{who} {done} {}", crate::agent_tools::named_place(&channel));
+        for member in members {
+            crate::agent_jobs::stop_in(*member, channel_id, &folders, &why);
+        }
     }
     crate::pending::forget_channel(&state.db, channel_id).await;
     crate::jobs::stop_in(channel_id, who);
@@ -1567,15 +1576,17 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
     }
 }
 
-/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`: what was asked of it there
-/// and not answered yet is forgotten, its pieces of work under way there end quietly, nothing said in the channel (its
-/// session, its other requests and its background work going on, see `Task::leave`), and its session lets go of its
-/// copy of the channel, what it holds
-/// there coming in first, onto a branch of its own (it is no longer a member: nothing of it lands on the main branch
-/// any more, see `REMOVED`). Its own jobs and watches set there end too (see `agent_jobs::stop_in`). Then its container is
-/// made anew once it is idle (see `membership_changed`). Waits until its work there has ended, `within` at most. Its
-/// tools refuse the channel from the moment its membership's row is gone. Added back before this runs, it changes
-/// nothing; added back while its session lets go, its copy stays (see `Task::let_go`).
+/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`: what its containers show of
+/// the channel is taken away at once (through its session's task, in order with what brings it back, see
+/// `Task::withdraw`), what was asked of it there and not answered yet is forgotten, its pieces of work under way there
+/// end quietly, nothing said in the channel (its session, its other requests and its background work going on, see
+/// `Task::leave`), and its session lets go of its copy of the channel, what it holds there coming in first, onto a
+/// branch of its own (it is no longer a member: nothing of it lands on the main branch any more, see `REMOVED`). Its
+/// own jobs and watches set there, or working in the channel's folders wherever they were set, end too (what they hold
+/// open there would keep it in reach, see `agent_jobs::stop_in`). Then its container is made anew once it is idle (see
+/// `membership_changed`). Waits until its work there has ended, `within` at most. Its tools refuse the channel from the
+/// moment its membership's row is gone. Added back before this runs, it changes nothing; added back while its session
+/// lets go, its copy stays (see `Task::let_go`).
 pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
     // (Its membership's row was just removed: unless it is known to be back, its work there stops. Its session keeps its
     // copy until it can tell, see `Task::let_go`.)
@@ -1585,8 +1596,15 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
         return;
     }
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
-    if let Some(channel) = &channel {
-        withdraw_channel(agent, channel).await;
+    let folders = channel.as_ref().map(|c| crate::withdraw::of_channel(&state.layout, c)).unwrap_or_default();
+    // (With no session of its, nothing brings it back meanwhile: what its jobs' containers show goes here.)
+    if let Some(channel) = &channel
+        && !session::withdraw_of(agent, channel).await
+    {
+        withdraw_channel(state, agent, channel, &folders).await;
+        if session::works_in(state, agent, channel_id).await {
+            tracing::info!("Agent {agent} works in channel {channel_id} again, added back while it was taken away");
+        }
     }
     crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
     crate::jobs::stop_agent_in(agent, channel_id, who);
@@ -1594,7 +1612,7 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
         Some(channel) => crate::agent_tools::named_place(channel),
         None => format!("channel {channel_id}"),
     };
-    crate::agent_jobs::stop_in(agent, channel_id, &named, who);
+    crate::agent_jobs::stop_in(agent, channel_id, &folders, &format!("{who} took you out of {named}"));
     let ended = async {
         session::let_go_of(agent, channel_id).await;
         while crate::jobs::agent_under_way_in(agent, channel_id) {
@@ -1607,15 +1625,28 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
     membership_changed(state, agent).await;
 }
 
-/// Takes what the agent `agent`'s containers show of `channel` (its copy, repository and data folder) away from them at
+/// Takes what the agent `agent`'s containers show of `channel` (from its `folders` on the server, see
+/// `withdraw::of_channel`: its copies, repository and data folder, whatever the container names them) away from them at
 /// once, whatever they are doing: its session's, and its jobs' (see `withdraw`). Its session's container is made anew
 /// all the same once it is idle (see `membership_changed`), and the jobs it starts from now on never have it (see
-/// `Task::let_go`). What cannot be taken away is said in the error log: it stays only until the container is made anew.
-async fn withdraw_channel(agent: Id, channel: &Channel) {
-    let paths = crate::withdraw::of_channel(&view::name(channel));
-    let roots = crate::resident::container_of(agent).into_iter().chain(crate::agent_jobs::containers_of(agent));
-    for root in roots {
-        match crate::withdraw::withdraw(root, paths.clone()).await {
+/// `Task::withdraw`). What cannot be taken away is said in the error log: it stays only until the container is made
+/// anew. Not for a person, who has no container.
+async fn withdraw_channel(state: &AppState, agent: Id, channel: &Channel, folders: &[PathBuf]) {
+    if !crate::auth::user_by_id(&state.db, agent).await.ok().flatten().is_some_and(|user| user.is_agent) {
+        return;
+    }
+    #[cfg(test)]
+    withdrawn::record(state, agent, channel.id, folders);
+    let session = crate::resident::container_of(agent);
+    for root in session.into_iter().chain(crate::agent_jobs::containers_of(agent)) {
+        match crate::withdraw::withdraw(root, folders.to_vec()).await {
+            // (A live session's container that shows nothing of it: made before the agent was in it, or it was never
+            // bound there as a channel's folder is.)
+            Ok(0) if session == Some(root) => tracing::warn!(
+                "Nothing of channel {} was found in agent {agent}'s session container to take away (its folders: {})",
+                channel.id,
+                folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")
+            ),
             Ok(0) => {}
             Ok(n) => tracing::info!("Channel {} is taken away from {n} container(s) of agent {agent}", channel.id),
             Err(problem) => tracing::error!(
@@ -1624,6 +1655,27 @@ async fn withdraw_channel(agent: Id, channel: &Channel) {
                 channel.id
             ),
         }
+    }
+}
+
+/// Which agents had which channel's folders taken away from their containers, in the tests: by workspace, as the
+/// tests share one server.
+#[cfg(test)]
+pub(crate) mod withdrawn {
+    use super::{AppState, Id, PathBuf};
+
+    type Taken = (PathBuf, Id, Id, Vec<PathBuf>);
+
+    static TAKEN: std::sync::Mutex<Vec<Taken>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record(state: &AppState, agent: Id, channel: Id, folders: &[PathBuf]) {
+        TAKEN.lock().unwrap().push((state.layout.root().to_owned(), agent, channel, folders.to_vec()));
+    }
+
+    /// The (agent, channel, folders) taken away in the workspace `state`, in order.
+    pub(crate) fn of(state: &AppState) -> Vec<(Id, Id, Vec<PathBuf>)> {
+        let root = state.layout.root();
+        TAKEN.lock().unwrap().iter().filter(|t| t.0 == root).map(|t| (t.1, t.2, t.3.clone())).collect()
     }
 }
 

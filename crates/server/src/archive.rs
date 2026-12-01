@@ -140,7 +140,8 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
     crate::pending::forget_channel(&state.db, id).await;
     let (state, who, members) = (state.clone(), me.display_name.clone(), channel.members.clone());
     tokio::spawn(async move {
-        crate::work::leave_channel(&state, id, false, &who, WORK_ENDS_WITHIN).await;
+        // (Its members, as they were: its rows hold none any more.)
+        crate::work::leave_channel(&state, id, &members, false, &who, WORK_ENDS_WITHIN).await;
         // (Its rows say it is archived already: a container made anew from now on shows it no more.)
         for member in members {
             crate::work::membership_changed(&state, member).await;
@@ -208,8 +209,10 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 /// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
 pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     heads_only(me, Act::DeleteChannel)?;
-    // Nothing the agent does there lands in what goes.
-    crate::work::leave_channel(state, id, true, &me.display_name, WORK_ENDS_WITHIN).await;
+    // Nothing the agent does there lands in what goes. (Who is in it now: an archived channel's were taken out of it
+    // as it was archived.)
+    let members = crate::chat::channel_by_id(&state.db, id).await.ok().flatten().map(|c| c.members).unwrap_or_default();
+    crate::work::leave_channel(state, id, &members, true, &me.display_name, WORK_ENDS_WITHIN).await;
     let channel = {
         let _gate = state.writes.lock().await;
         // (Read again: deleted meanwhile, it is gone already.)
@@ -723,6 +726,40 @@ mod tests {
         let next = make_channel(&state, ada, "Design", "", None, Vec::new()).await.unwrap();
         assert!(next.id > id && next.id > kept.id);
         assert_eq!(next.name, "design");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Archived or deleted, a channel is taken away from the containers of the agents who were in it, by its folder:
+    /// those of its agents alone, as they were before its rows lost them, and nothing of another channel.
+    #[tokio::test]
+    async fn a_channel_archived_or_deleted_is_taken_away_from_its_agents_containers() {
+        let (state, data, users) = crate::deploy::tests::people("archive-withdraw").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let design = make_channel(&state, ada, "Design", "", None, vec![bo.id, claude.id]).await.unwrap();
+        let garden = make_channel(&state, ada, "Garden", "", None, vec![claude.id]).await.unwrap();
+        let other = make_channel(&state, ada, "Other", "", None, vec![claude.id]).await.unwrap();
+        let of = |channel: &Channel| crate::withdraw::of_channel(&state.layout, channel);
+        let (design_folders, garden_folders) = (of(&design), of(&garden));
+        assert!(design_folders[0].ends_with(crate::layout::channel_folder(design.id)));
+        // Archived: in the background, once its rows say so.
+        archive(&state, ada, design.id).await.unwrap();
+        let mut taken = Vec::new();
+        for _ in 0..100 {
+            taken = crate::work::withdrawn::of(&state);
+            if !taken.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(taken, [(claude.id, design.id, design_folders)]);
+        // Deleted: before it goes.
+        delete(&state, ada, garden.id).await.unwrap();
+        assert_eq!(crate::work::withdrawn::of(&state)[1..], [(claude.id, garden.id, garden_folders)]);
+        // Deleted once archived: no one is in it any more, and nothing is taken again.
+        delete(&state, ada, design.id).await.unwrap();
+        assert_eq!(crate::work::withdrawn::of(&state).len(), 2);
+        assert!(crate::work::withdrawn::of(&state).iter().all(|(_, channel, _)| *channel != other.id));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

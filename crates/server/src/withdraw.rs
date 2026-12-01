@@ -6,180 +6,370 @@
 //! A container is a set of namespaces bubblewrap made, the agent's user namespace owning them: the server's user owns
 //! that namespace, so a process of the server's may enter it with every power there. Each container under a process of
 //! the server's (a session's, or a job's keeper) is found by its mount namespace (a descendant's that is not the
-//! server's own); a process forked for it (one thread, as entering a user namespace needs) enters it and detaches each
-//! folder there (`umount2` with `MNT_DETACH`: gone from every path at once, even while something in it is open). What
-//! is left is read back from the container's own mount table: only what is no longer there counts as taken away.
+//! server's own), with every process of it there, so one that ends meanwhile leaves the others to enter it by.
+//!
+//! What is taken away is told by where it comes from on the server, never by where the container shows it: the
+//! channel's folder (its repository, its copies and their build caches, its data folder) as the server's own mount
+//! table places it on its disks (that disk, and that folder in it), matched against each mount of the container's own
+//! table. So a channel renamed since the container was made (which shows it under its old name) is found all the same.
+//!
+//! A process is entered only by a pidfd opened on it (`pidfd_open`), and only once that pidfd is open is it checked
+//! again: still under the process asked of, in the namespace it was found in, never the server's own, and still there
+//! after these were read (so they were read of that very process, its number not taken again by another's meanwhile). A
+//! process forked for it (one thread, as entering a user namespace needs) enters its namespaces through that pidfd at
+//! once (`setns` with `CLONE_NEWUSER | CLONE_NEWNS`) and detaches each mount found there (`umount2` with `MNT_DETACH`:
+//! gone from every path at once, even while something in it is open: what keeps it open, a job working in it, is
+//! stopped by the caller, see `work::agent_left_channel`). Then the container's table is read again, and what is still
+//! bound (a mount bound again meanwhile, one under another, a container begun meanwhile) detached again, until a pass
+//! finds nothing bound, `PASSES` at most.
 //!
 //! The server's own mount namespace is never entered, whatever is asked: only a namespace that is not its own is.
 
 use std::{
     collections::{HashMap, HashSet},
     ffi::CString,
-    os::unix::ffi::OsStrExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 
-/// Takes `paths` (as the container shows them) away from every container under the process `root` (the session's or a
-/// job keeper's process). Answers how many containers it took something from, or what is still bound, and where.
-pub async fn withdraw(root: u32, paths: Vec<PathBuf>) -> Result<usize, String> {
-    tokio::task::spawn_blocking(move || withdraw_now(root, &paths)).await.map_err(|e| e.to_string())?
+/// How many times what is bound is detached, before what is still bound is said.
+const PASSES: usize = 3;
+
+/// Why a mount stays where it was detached: a namespace made inside the container (an agent's own sandbox, say) holds
+/// a copy of it, locked there, which only that namespace may undo.
+const LOCKED: &str = "is locked there (a namespace made inside the container holds its own copy of it, which cannot be \
+    undone from outside): it stays until the processes in that namespace end";
+
+/// A namespace as the kernel tells it apart: its file's device and inode.
+type Namespace = (u64, u64);
+
+/// Takes what lies in `folders` (on the server) away from every container under the process `root` (the session's or
+/// a job keeper's process). Answers how many containers it took something from, or what is still bound, and where.
+pub async fn withdraw(root: u32, folders: Vec<PathBuf>) -> Result<usize, String> {
+    let root = i32::try_from(root).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || withdraw_now(root, &folders)).await.map_err(|e| e.to_string())?
 }
 
-fn withdraw_now(root: u32, paths: &[PathBuf]) -> Result<usize, String> {
-    let (mut taken, mut left) = (0, Vec::new());
-    for pid in containers_under(root) {
-        // (A process that ended meanwhile took its container with it: nothing is bound there any more.)
-        let bound = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).map(|m| mounted(&m, paths));
-        // (Nothing of it there: nothing to enter it for.)
-        if !bound(pid).is_ok_and(|there| !there.is_empty()) {
-            continue;
+fn withdraw_now(root: i32, folders: &[PathBuf]) -> Result<usize, String> {
+    let own = Own::read()?;
+    // (A folder that is not there was bound nowhere.)
+    let folders: Vec<PathBuf> = folders.iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
+    let sources = sources_in(&own.mountinfo, &folders);
+    if sources.is_empty() {
+        return Ok(0);
+    }
+    let (mut taken, mut why) = (HashSet::new(), HashMap::new());
+    for pass in 0..=PASSES {
+        let bound: Vec<(Container, Vec<PathBuf>)> = containers_under(root, &own)
+            .into_iter()
+            .filter_map(|container| {
+                let points = container.bound(root, &own, &sources)?;
+                (!points.is_empty()).then_some((container, points))
+            })
+            .collect();
+        if bound.is_empty() {
+            return Ok(taken.len());
         }
-        if let Err(problem) = detach_in(pid, paths) {
-            left.push(format!("process {pid}: {problem}"));
-            continue;
+        if pass == PASSES {
+            let left = bound.iter().map(|(container, points)| {
+                let why = why.get(&container.namespace).map_or("is still bound", String::as_str);
+                format!("process {}: {} {why}", container.pids[0], shown(points))
+            });
+            return Err(left.collect::<Vec<_>>().join("; "));
         }
-        match bound(pid) {
-            Ok(there) if !there.is_empty() => left.push(format!("process {pid}: {} still bound", shown(&there))),
-            _ => taken += 1,
+        for (container, points) in &bound {
+            taken.insert(container.namespace);
+            match container.detach(root, &own, points) {
+                Ok(true) => why.insert(container.namespace, LOCKED.to_owned()),
+                Ok(false) => why.remove(&container.namespace),
+                Err(problem) => why.insert(container.namespace, format!("could not be detached: {problem}")),
+            };
         }
     }
-    match left.is_empty() {
-        true => Ok(taken),
-        false => Err(left.join("; ")),
-    }
+    unreachable!("the last pass answers")
 }
 
 fn shown(paths: &[PathBuf]) -> String {
     paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
-/// The containers under the process `root`: for each mount namespace among its descendants (itself included) that is
-/// not the server's own, the process nearest `root` in it, outermost first.
-fn containers_under(root: u32) -> Vec<u32> {
-    let Ok(own) = std::fs::read_link("/proc/self/ns/mnt") else { return Vec::new() };
-    let children = children_of(&parents());
-    let mut seen: HashSet<PathBuf> = HashSet::from([own]);
-    let mut found = Vec::new();
+/// The server's own: its mount and user namespaces, and its mount table.
+struct Own {
+    mount: Namespace,
+    user: Namespace,
+    mountinfo: String,
+}
+
+impl Own {
+    fn read() -> Result<Own, String> {
+        let read = |kind: &str| {
+            namespace(&format!("/proc/self/ns/{kind}"))
+                .map_err(|e| format!("the server's own {kind} namespace could not be read ({e})"))
+        };
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("the server's own mount table could not be read ({e})"))?;
+        Ok(Own { mount: read("mnt")?, user: read("user")?, mountinfo })
+    }
+}
+
+/// The namespace a `/proc/…/ns/…` file stands for.
+fn namespace(path: &str) -> std::io::Result<Namespace> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// A mount of a mount table (`/proc/<pid>/mountinfo`): its disk (`major:minor`), the folder of that disk it shows, and
+/// where it shows it.
+struct Mount {
+    device: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+fn mounts(mountinfo: &str) -> Vec<Mount> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(2);
+            let (device, root, point) = (fields.next()?, fields.next()?, fields.next()?);
+            let unescaped = |field: &str| PathBuf::from(crate::monitor::unescape(field));
+            Some(Mount { device: device.to_owned(), root: unescaped(root), point: unescaped(point) })
+        })
+        .collect()
+}
+
+/// Where a folder of the server's lies on its disks: a disk, and a folder of it.
+#[derive(Debug, PartialEq, Eq)]
+struct Source {
+    device: String,
+    root: PathBuf,
+}
+
+/// Where `folders` lie on the server's disks, as its own mount table (`mountinfo`) says: each on the mount it lies on
+/// (the deepest above it, the last listed of those: mounted over the others), and every mount within it.
+fn sources_in(mountinfo: &str, folders: &[PathBuf]) -> Vec<Source> {
+    let mounts = mounts(mountinfo);
+    let mut sources = Vec::new();
+    for folder in folders {
+        let on = mounts.iter().filter(|m| folder.starts_with(&m.point)).max_by_key(|m| m.point.components().count());
+        if let Some(on) = on
+            && let Ok(rest) = folder.strip_prefix(&on.point)
+        {
+            let root = if rest.as_os_str().is_empty() { on.root.clone() } else { on.root.join(rest) };
+            sources.push(Source { device: on.device.clone(), root });
+        }
+        for within in mounts.iter().filter(|m| m.point.starts_with(folder) && m.point != *folder) {
+            sources.push(Source { device: within.device.clone(), root: within.root.clone() });
+        }
+    }
+    sources
+}
+
+/// Where a container's mount table (`mountinfo`) shows something of `sources`, the deepest first.
+fn bound(mountinfo: &str, sources: &[Source]) -> Vec<PathBuf> {
+    let mut points: Vec<PathBuf> = Vec::new();
+    for mount in mounts(mountinfo) {
+        let of = sources.iter().any(|s| s.device == mount.device && mount.root.starts_with(&s.root));
+        if of && !points.contains(&mount.point) {
+            points.push(mount.point);
+        }
+    }
+    points.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    points
+}
+
+/// A container: a mount namespace, and the processes found in it (nearest the process asked of first).
+struct Container {
+    namespace: Namespace,
+    pids: Vec<i32>,
+}
+
+impl Container {
+    /// Where it shows something of `sources`, read through the first of its processes still there under `root`. None if
+    /// none is.
+    fn bound(&self, root: i32, own: &Own, sources: &[Source]) -> Option<Vec<PathBuf>> {
+        self.pids.iter().filter_map(|&pid| Member::open(pid, root, self.namespace, own)).find_map(|m| m.bound(sources))
+    }
+
+    /// Detaches `points` there, entering it through the first of its processes still there under `root` that lets it.
+    /// Answers whether one of them stays locked there (see `LOCKED`).
+    fn detach(&self, root: i32, own: &Own, points: &[PathBuf]) -> Result<bool, String> {
+        let mut problem = None;
+        for member in self.pids.iter().filter_map(|&pid| Member::open(pid, root, self.namespace, own)) {
+            match member.detach(own, points) {
+                Ok(locked) => return Ok(locked),
+                Err(e) => {
+                    problem.get_or_insert(format!("through process {}, {e}", member.pid));
+                }
+            }
+        }
+        Err(problem.unwrap_or_else(|| "none of its processes is there any more".to_owned()))
+    }
+}
+
+/// The containers under the process `root`: each mount namespace among its descendants (itself included) that is not
+/// the server's own, with its processes, outermost first. Read from `/proc` as it is: each is checked again as it is
+/// entered (see `Member::open`).
+fn containers_under(root: i32, own: &Own) -> Vec<Container> {
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (pid, parent) in crate::processes::parents() {
+        children.entry(parent).or_default().push(pid);
+    }
+    let mut found: Vec<Container> = Vec::new();
     let mut next = vec![root];
     while !next.is_empty() {
         let mut deeper = Vec::new();
         for pid in next {
-            if let Ok(namespace) = std::fs::read_link(format!("/proc/{pid}/ns/mnt"))
-                && seen.insert(namespace)
+            if let Ok(namespace) = namespace(&format!("/proc/{pid}/ns/mnt"))
+                && namespace != own.mount
             {
-                found.push(pid);
+                match found.iter_mut().find(|c| c.namespace == namespace) {
+                    Some(container) => container.pids.push(pid),
+                    None => found.push(Container { namespace, pids: vec![pid] }),
+                }
             }
-            deeper.extend(children.get(&pid).into_iter().flatten().copied());
+            let mut below = children.get(&pid).cloned().unwrap_or_default();
+            below.sort_unstable();
+            deeper.extend(below);
         }
         next = deeper;
     }
     found
 }
 
-/// Each process's parent, as `/proc` says.
-fn parents() -> HashMap<u32, u32> {
-    let Ok(entries) = std::fs::read_dir("/proc") else { return HashMap::new() };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter_map(|pid| Some((pid, parent_in(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?)))
-        .collect()
-}
-
-/// A process's parent, from its `/proc/<pid>/stat` (its name, in parentheses, may hold anything: what follows its last
-/// parenthesis is read).
-fn parent_in(stat: &str) -> Option<u32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(1)?.parse().ok()
-}
-
-fn children_of(parents: &HashMap<u32, u32>) -> HashMap<u32, Vec<u32>> {
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (&pid, &parent) in parents {
-        children.entry(parent).or_default().push(pid);
-    }
-    for list in children.values_mut() {
-        list.sort_unstable();
-    }
-    children
-}
-
-/// Which of `paths` a mount table (`/proc/<pid>/mountinfo`) has a mount at, or under.
-fn mounted(mountinfo: &str, paths: &[PathBuf]) -> Vec<PathBuf> {
-    let points: Vec<PathBuf> = mountinfo
-        .lines()
-        .filter_map(|line| line.split(' ').nth(4))
-        .map(|point| PathBuf::from(crate::monitor::unescape(point)))
-        .collect();
-    paths.iter().filter(|path| points.iter().any(|point| point.starts_with(path))).cloned().collect()
-}
-
-/// Enters the container of the process `pid` (its user namespace, then its mount namespace) in a process forked for it,
-/// and detaches each of `paths` there, the deepest first. One not mounted there is passed over.
-fn detach_in(pid: u32, paths: &[PathBuf]) -> Result<(), String> {
-    let open = |kind: &str| {
-        std::fs::File::open(format!("/proc/{pid}/ns/{kind}"))
-            .map_err(|e| format!("its {kind} namespace could not be opened ({e})"))
-    };
-    let (user, mount) = (open("user")?, open("mnt")?);
-    // (Never the server's own mount namespace.)
-    let own = std::fs::read_link("/proc/self/ns/mnt").map_err(|e| e.to_string())?;
-    if std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok().as_ref() == Some(&own) {
-        return Err("it is the server's own mount namespace".into());
-    }
-    let mut paths: Vec<&PathBuf> = paths.iter().collect();
-    paths.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    let paths: Vec<CString> =
-        paths.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-    let (user, mount) = (std::os::fd::AsRawFd::as_raw_fd(&user), std::os::fd::AsRawFd::as_raw_fd(&mount));
-    // SAFETY: the child forked here calls only `setns`, `umount2` and `_exit`, which are async-signal-safe, on what was
-    // made before the fork (the files and the paths, kept alive by this frame until it has been waited for).
-    let code = unsafe {
-        let child = libc::fork();
-        if child < 0 {
-            return Err(format!("no process could be forked ({})", std::io::Error::last_os_error()));
+/// Whether the process `pid` is `root` or under it, as `/proc` says now.
+fn descends(pid: i32, root: i32) -> bool {
+    let mut at = pid;
+    for _ in 0..64 {
+        if at == root {
+            return true;
         }
-        if child == 0 {
-            if libc::setns(user, libc::CLONE_NEWUSER) != 0 {
-                libc::_exit(2);
+        match crate::processes::parent_of(at) {
+            Some(parent) if parent > 0 && parent != at => at = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A process of a container, held by a pidfd: while that is open, its number is never another's.
+struct Member {
+    pid: i32,
+    pidfd: OwnedFd,
+}
+
+impl Member {
+    /// The process `pid`, held by a pidfd, then checked again: still `root` or under it, still in the mount namespace
+    /// `namespace`, which is not the server's own, and still there once those were read (so they were its). None if
+    /// any of that fails.
+    fn open(pid: i32, root: i32, namespace: Namespace, own: &Own) -> Option<Member> {
+        let member = Member::opened(pid)?;
+        let there = self::namespace(&format!("/proc/{pid}/ns/mnt")).ok()?;
+        (there == namespace && there != own.mount && descends(pid, root) && member.alive()).then_some(member)
+    }
+
+    /// The process `pid`, held by a pidfd, unchecked.
+    fn opened(pid: i32) -> Option<Member> {
+        // SAFETY: `pidfd_open` takes a number and flags, and answers a new file descriptor, ours alone, or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let fd = i32::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: `fd` was just opened, and nothing else owns it.
+        Some(Member { pid, pidfd: unsafe { OwnedFd::from_raw_fd(fd) } })
+    }
+
+    /// Whether the process is still there (it may be signalled: a signal of none only asks).
+    fn alive(&self) -> bool {
+        // SAFETY: `pidfd_send_signal` with no signal sends nothing; its fd is ours, and open.
+        unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.pidfd.as_raw_fd(), 0, std::ptr::null::<()>(), 0) == 0 }
+    }
+
+    /// Where its container shows something of `sources`, read while it is known to be this process. None if it is gone.
+    fn bound(&self, sources: &[Source]) -> Option<Vec<PathBuf>> {
+        let table = std::fs::read_to_string(format!("/proc/{}/mountinfo", self.pid)).ok()?;
+        self.alive().then(|| bound(&table, sources))
+    }
+
+    /// Enters its container (its user namespace, when not the server's own, and its mount namespace, at once, through
+    /// its pidfd) in a process forked for it, and detaches each of `points` there, in their order (the deepest first).
+    /// Answers whether one stays locked there (see `LOCKED`).
+    fn detach(&self, own: &Own, points: &[PathBuf]) -> Result<bool, String> {
+        // (Read again now, while it is known to be this process: never the server's own mount namespace.)
+        let read = |kind: &str| namespace(&format!("/proc/{}/ns/{kind}", self.pid));
+        let (mount, user) = (read("mnt"), read("user"));
+        if !self.alive() {
+            return Err("it ended".into());
+        }
+        let mount = mount.map_err(|e| format!("its mount namespace could not be read ({e})"))?;
+        let user = user.map_err(|e| format!("its user namespace could not be read ({e})"))?;
+        if mount == own.mount {
+            return Err("it is the server's own mount namespace".into());
+        }
+        let flags = libc::CLONE_NEWNS | if user == own.user { 0 } else { libc::CLONE_NEWUSER };
+        let points: Vec<CString> =
+            points.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        let pidfd = self.pidfd.as_raw_fd();
+        // SAFETY: the child forked here calls only `setns`, `umount2` and `_exit`, which are async-signal-safe, on what was
+        // made before the fork (the pidfd and the paths, kept alive by this frame until it has been waited for).
+        let code = unsafe {
+            let child = libc::fork();
+            if child < 0 {
+                return Err(format!("no process could be forked ({})", std::io::Error::last_os_error()));
             }
-            if libc::setns(mount, libc::CLONE_NEWNS) != 0 {
-                libc::_exit(3);
-            }
-            let mut code = 0;
-            for path in &paths {
-                if libc::umount2(path.as_ptr(), libc::MNT_DETACH) != 0 {
-                    let errno = *libc::__errno_location();
-                    // (Not mounted there, or not there at all: nothing to take away.)
-                    if errno != libc::EINVAL && errno != libc::ENOENT {
-                        code = 4;
+            if child == 0 {
+                if libc::setns(pidfd, flags) != 0 {
+                    libc::_exit(ENTER + (*libc::__errno_location()).clamp(1, 63));
+                }
+                let mut code = 0;
+                for point in &points {
+                    if libc::umount2(point.as_ptr(), libc::MNT_DETACH) != 0 {
+                        match *libc::__errno_location() {
+                            // (Gone meanwhile, with what it was under.)
+                            libc::ENOENT => {}
+                            // (Not a mount there any more, or locked there: the table read again tells.)
+                            libc::EINVAL if code == 0 => code = 1,
+                            libc::EINVAL => {}
+                            errno => code = DETACH + errno.clamp(1, 127),
+                        }
                     }
                 }
+                libc::_exit(code);
             }
-            libc::_exit(code);
-        }
-        let mut status = 0;
-        while libc::waitpid(child, &raw mut status, 0) < 0 {
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return Err(format!("its process could not be waited for ({})", std::io::Error::last_os_error()));
+            let mut status = 0;
+            while libc::waitpid(child, &raw mut status, 0) < 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return Err(format!("its process could not be waited for ({})", std::io::Error::last_os_error()));
+                }
             }
+            if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -1 }
+        };
+        let error = |code: i32| std::io::Error::from_raw_os_error(code);
+        match code {
+            0 => Ok(false),
+            1 => Ok(true),
+            ENTER..DETACH => Err(format!("its namespaces could not be entered ({})", error(code - ENTER))),
+            DETACH..=255 => Err(format!("a mount could not be detached there ({})", error(code - DETACH))),
+            _ => Err("its process ended badly".into()),
         }
-        if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -1 }
-    };
-    match code {
-        0 => Ok(()),
-        2 => Err("its user namespace could not be entered".into()),
-        3 => Err("its mount namespace could not be entered".into()),
-        4 => Err("a folder could not be detached there".into()),
-        _ => Err("its process ended badly".into()),
     }
 }
 
-/// What the container shows of the channel whose copy is named `name` (see `work::view`): its copy (with its build
-/// cache), its repository and its data folder.
-pub fn of_channel(name: &str) -> Vec<PathBuf> {
-    let copy = crate::work::view::copy(name);
-    vec![copy.join("target"), copy, crate::work::view::repository(name), crate::work::view::data(name)]
+/// How the process forked to detach says it could not enter the container (`ENTER` + its error) or detach a mount there
+/// (`DETACH` + its error).
+const ENTER: i32 = 64;
+const DETACH: i32 = 128;
+
+/// The folders on the server of `channel`'s that its containers show (see `work::view`): its own folder, which holds
+/// its repository, its copies and their build caches, and its data folder (as the layout names it, and as the disk
+/// has it, when that differs). None for a direct conversation, which has none.
+pub fn of_channel(layout: &crate::layout::Layout, channel: &polybius_protocol::Channel) -> Vec<PathBuf> {
+    let Some(folder) = layout.channel(channel) else { return Vec::new() };
+    match std::fs::canonicalize(&folder) {
+        Ok(real) if real != folder => vec![folder, real],
+        _ => vec![folder],
+    }
 }
 
 /// Whether `path` is one of `paths`, or in one.
@@ -191,42 +381,115 @@ pub fn among(path: &Path, paths: &[PathBuf]) -> bool {
 mod tests {
     use super::*;
 
+    /// The server's own mount table: its workspace on a disk of its own, one channel's folder on another (mounted over
+    /// what was there), and that channel's data folder on a third.
+    const OWN: &str = "\
+        22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+        30 22 8:3 / /srv rw - ext4 /dev/sdb1 rw\n\
+        31 30 8:3 /old /srv/ws/channels/abc rw - ext4 /dev/sdb1 rw\n\
+        32 30 8:5 /chan /srv/ws/channels/abc rw - ext4 /dev/sdd1 rw\n\
+        33 32 8:4 /vol /srv/ws/channels/abc/data rw - ext4 /dev/sdc1 rw\n";
+
     #[test]
-    fn a_processs_parent_is_read_past_its_name() {
-        assert_eq!(parent_in("1234 (polybius) S 77 1234 1234 0 -1"), Some(77));
-        assert_eq!(parent_in("9 (a) b (c) S 3 9 9"), Some(3), "a name with parentheses and spaces");
-        assert_eq!(parent_in("garbled"), None);
-        let parents = HashMap::from([(2, 1), (3, 1), (4, 3)]);
-        let children = children_of(&parents);
-        assert_eq!((children[&1].as_slice(), children[&3].as_slice()), ([2, 3].as_slice(), [4].as_slice()));
+    fn a_folder_is_placed_on_the_servers_disks_by_its_own_mount_table() {
+        let abc = PathBuf::from("/srv/ws/channels/abc");
+        let source = |device: &str, root: &str| Source { device: device.into(), root: root.into() };
+        // (On the mount over the others there, and with the mount within it.)
+        assert_eq!(sources_in(OWN, std::slice::from_ref(&abc)), [source("8:5", "/chan"), source("8:4", "/vol")]);
+        assert_eq!(sources_in(OWN, &[abc.join("copies")]), [source("8:5", "/chan/copies")]);
+        assert_eq!(sources_in(OWN, &[PathBuf::from("/srv/ws/channels/abcd")]), [source("8:3", "/ws/channels/abcd")]);
+        assert_eq!(sources_in(OWN, &[PathBuf::from("/home/x")]), [source("8:2", "/home/x")]);
     }
 
     #[test]
-    fn what_is_still_bound_is_read_from_the_containers_mount_table() {
+    fn what_is_bound_is_told_by_where_it_comes_from_never_by_its_name_there() {
+        let sources = sources_in(OWN, &[PathBuf::from("/srv/ws/channels/abcd")]);
+        // A container made while the channel was named `team`: renamed since, it is found all the same.
         let table = "\
-            1 0 0:5 / / rw - tmpfs tmpfs rw\n\
-            2 1 8:2 /srv/copies/team /workspace/team rw - ext4 /dev/sda2 rw\n\
-            3 2 8:2 /srv/cache /workspace/team/target rw - ext4 /dev/sda2 rw\n\
-            4 1 8:2 /srv/data/my\\040dir /workspace/my\\040notes.data rw - ext4 /dev/sda2 rw\n\
-            5 1 8:2 /srv/copies/teamwork /workspace/teamwork rw - ext4 /dev/sda2 rw\n";
-        let paths = of_channel("team");
-        assert_eq!(mounted(table, &paths), [PathBuf::from("/workspace/team/target"), PathBuf::from("/workspace/team")]);
-        assert_eq!(mounted(table, &of_channel("my notes")), [PathBuf::from("/workspace/my notes.data")], "escapes read");
-        assert!(mounted(table, &of_channel("gone")).is_empty(), "a name only beginning the same is another channel's");
-        assert!(among(Path::new("/workspace/team.data/out.json"), &paths));
-        assert!(!among(Path::new("/workspace/teamwork"), &paths));
+            1 0 0:50 / / rw - tmpfs tmpfs rw\n\
+            2 1 8:3 /ws/channels/abcd/copies/ada@team-1 /workspace/team rw - ext4 /dev/sdb1 rw\n\
+            3 2 8:3 /ws/channels/abcd/copies/ada@cache /workspace/team/target rw - ext4 /dev/sdb1 rw\n\
+            4 1 8:3 /ws/channels/abcd/repository.git /workspace/team.git ro - ext4 /dev/sdb1 rw\n\
+            5 1 8:3 /ws/channels/abcde/copies/ada@other-1 /workspace/other rw - ext4 /dev/sdb1 rw\n\
+            6 1 8:2 /ws/channels/abcd /workspace/elsewhere rw - ext4 /dev/sda2 rw\n\
+            7 1 8:3 /ws/channels/abcd/data/my\\040dir /workspace/my\\040notes.data rw - ext4 /dev/sdb1 rw\n\
+            8 1 8:3 /ws /workspace/all rw - ext4 /dev/sdb1 rw\n";
+        assert_eq!(
+            bound(table, &sources),
+            ["/workspace/team/target", "/workspace/team", "/workspace/team.git", "/workspace/my notes.data"].map(PathBuf::from),
+            "deepest first; another channel's (a name only beginning the same), another disk's, and a folder holding it \
+             whole are not its"
+        );
+        // Its data folder on a disk of its own.
+        let table = "1 0 0:50 / / rw - tmpfs tmpfs rw\n2 1 8:4 /vol/x /workspace/team.data rw - ext4 /dev/sdc1 rw\n";
+        let abc = sources_in(OWN, &[PathBuf::from("/srv/ws/channels/abc")]);
+        assert_eq!(bound(table, &abc), [PathBuf::from("/workspace/team.data")]);
+        assert!(bound(table, &sources).is_empty());
+        assert!(among(Path::new("/srv/ws/channels/abc/data/out.json"), &[PathBuf::from("/srv/ws/channels/abc")]));
+        assert!(!among(Path::new("/srv/ws/channels/abcd"), &[PathBuf::from("/srv/ws/channels/abc")]));
     }
 
     /// The server's own process has no container: it is never entered, and nothing is taken away from it.
     #[tokio::test]
     async fn the_servers_own_mount_namespace_is_never_entered() {
-        let own = std::process::id();
+        let own = Own::read().unwrap();
+        let me = i32::try_from(std::process::id()).unwrap();
         // (Its children may have containers of their own, another test's: never itself.)
-        assert!(!containers_under(own).contains(&own));
-        let paths = of_channel("no-such-channel");
-        assert_eq!(withdraw(own, paths.clone()).await, Ok(0));
-        assert!(detach_in(own, &paths).unwrap_err().contains("server's own"));
-        // (A process gone: nothing.)
-        assert!(containers_under(u32::MAX).is_empty());
+        assert!(containers_under(me, &own).iter().all(|c| !c.pids.contains(&me) && c.namespace != own.mount));
+        assert!(Member::open(me, me, own.mount, &own).is_none(), "never opened as a container's");
+        assert!(Member::opened(me).unwrap().detach(&own, &[PathBuf::from("/tmp")]).unwrap_err().contains("server's own"));
+        let folder = std::env::temp_dir().join(format!("polybius-withdraw-own-{me}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(withdraw(std::process::id(), vec![folder.clone()]).await, Ok(0));
+        // (A process gone, or a folder that is not there: nothing.)
+        assert!(containers_under(i32::MAX, &own).is_empty());
+        assert!(Member::opened(i32::MAX).is_none());
+        assert_eq!(withdraw(std::process::id(), vec![folder.join("none")]).await, Ok(0));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A container of user and mount namespaces of its own, a channel's folder bound in it beside another's: the
+    /// channel's alone is taken away, the other's stays. (Only where user namespaces may be made: a sandbox that forbids
+    /// them, as some test runners are, has no containers to take anything from.)
+    #[tokio::test]
+    async fn a_channels_folder_is_taken_away_from_a_live_container_and_nothing_else() {
+        let base = std::env::temp_dir().join(format!("polybius-withdraw-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for folder in ["channel", "view", "other", "kept"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        let at = |folder: &str| base.join(folder).display().to_string();
+        let script = format!(
+            "mount --bind '{}' '{}' && mount --bind '{}' '{}' && echo ready && exec sleep 60",
+            at("channel"),
+            at("view"),
+            at("other"),
+            at("kept")
+        );
+        let mut container = tokio::process::Command::new("unshare")
+            .args(["--user", "--map-current-user", "--mount", "--propagation", "private", "sh", "-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let out = container.stdout.take().unwrap();
+        let _ = tokio::io::AsyncReadExt::read_to_string(&mut tokio::io::AsyncReadExt::take(out, 6), &mut said).await;
+        if said != "ready\n" {
+            eprintln!("No user namespace could be made here: nothing to take away");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let pid = container.id().unwrap();
+        let table = || std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap();
+        assert!(table().contains(&at("view")) && table().contains(&at("kept")));
+        assert_eq!(withdraw(pid, vec![base.join("channel")]).await, Ok(1));
+        assert!(!table().contains(&at("view")), "the channel's folder is gone from it");
+        assert!(table().contains(&at("kept")), "the other's stays");
+        assert_eq!(withdraw(pid, vec![base.join("channel")]).await, Ok(0), "nothing of it is left to take");
+        let _ = container.kill().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
