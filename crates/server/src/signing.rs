@@ -299,25 +299,56 @@ pub async fn sign(key: &Path, payload: &[u8]) -> Result<String, String> {
 }
 
 /// Who signs with which key, as `ssh-keygen` reads it (`allowed_signers`): each person's and agent's address on their
-/// commits, with their key and the keys they retired (what those signed still verifies).
+/// commits, with their key and the keys they retired (what those signed still verifies); and before it, with the same
+/// keys, each handle they held at the server's host (`handle@host`) for the time they held it (`valid-after`, but for
+/// its first holder, and `valid-before`, as `handle_history` says). Git verifies a commit at its committer's time and
+/// names as its signer the first line with its key valid then: so what a party signed under a handle names that
+/// handle, theirs then, and what the next holder signs under it names it only from when they took it.
 pub async fn allowed_signers(state: &AppState) -> String {
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let history = crate::handle_history::all(&state.accounts).await.unwrap_or_default();
+    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    let holders = crate::handle_history::Holders::of(&history, &parties);
+    let host = crate::repos::host_of(&state.public_origin);
+    // (A time as `ssh-keygen` reads one, in UTC, to the second: `valid-before` rounded up, so a commit made in the
+    // second the handle was given up still verifies.)
+    let stamp =
+        |ms: i64| jiff::Timestamp::from_second(ms.div_euclid(1000)).map(|t| t.strftime("%Y%m%d%H%M%SZ").to_string()).ok();
     let mut lines = String::new();
-    for user in crate::auth::all_users(&state.db).await.unwrap_or_default() {
-        let address = choices(state, &user).await.identity.address;
+    for user in &users {
+        let address = choices(state, user).await.identity.address;
+        let mut principals = Vec::new();
+        for (held, first) in holders.of_user(user.id) {
+            let at = format!("{}@{host}", held.handle);
+            if held.until.is_none() && at.eq_ignore_ascii_case(&address) {
+                continue;
+            }
+            let mut options = String::new();
+            if let Some(after) = (!first).then(|| stamp(held.since)).flatten() {
+                options.push_str(&format!(",valid-after=\"{after}\""));
+            }
+            if let Some(before) = held.until.and_then(|until| stamp(until + 999)) {
+                options.push_str(&format!(",valid-before=\"{before}\""));
+            }
+            principals.push((at, options));
+        }
+        principals.push((address, String::new()));
         let keys =
             public_key(&state.layout, user.id).into_iter().chain(retired(&state.layout, user.id).into_iter().map(|k| k.key));
         for key in keys {
             // (The key's type and its base64, without its comment.)
             let bare: Vec<&str> = key.split_whitespace().take(2).collect();
             if bare.len() == 2 {
-                lines.push_str(&format!("{address} namespaces=\"git\" {} {}\n", bare[0], bare[1]));
+                for (principal, options) in &principals {
+                    lines.push_str(&format!("{principal} namespaces=\"git\"{options} {} {}\n", bare[0], bare[1]));
+                }
             }
         }
     }
     lines
 }
 
-/// Writes `allowed_signers` anew (after a key or an address changed).
+/// Writes `allowed_signers` anew (after a key, an address or a handle changed).
 pub async fn write_allowed_signers(state: &AppState) {
     let text = allowed_signers(state).await;
     let path = allowed_signers_file(&state.layout);
@@ -618,6 +649,57 @@ pub(crate) mod tests {
         let signers = format!("gpg.ssh.allowedSignersFile={}", allowed_signers_file(&state.layout).display());
         let verified = git(&work, &["-c", &signers, "verify-commit", "HEAD"]);
         assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn what_was_signed_under_a_handle_names_its_holder_then_as_its_signer() {
+        let (state, data, users) = crate::deploy::tests::people("signing-renamed").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        ensure_key(&state, ada).await.unwrap();
+        ensure_key(&state, bo).await.unwrap();
+        let host = crate::repos::host_of(&state.public_origin);
+        let work = data.join("renamed");
+        std::fs::create_dir_all(&work).unwrap();
+        assert!(git(&work, &["init", "--quiet"]).status.success());
+        // A commit signed with `whose` key, committed as `handle@host` at `at` (seconds).
+        let commit = |whose: Id, handle: &str, at: i64, message: &str| {
+            let date = format!("@{at} +0000");
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .args(["-c", "user.name=Someone", "-c", &format!("user.email={handle}@{host}"), "-c", "gpg.format=ssh"])
+                .args(["-c", &format!("user.signingkey={}", private_key(&state.layout, whose).display())])
+                .args(["commit", "--quiet", "--allow-empty", "-S", "-m", message])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned()
+        };
+        let now = crate::db::now() / 1000;
+        let before = commit(ada.id, "ada", now - 86_400, "Ada's, as @ada");
+        // Ada becomes @ade, and Bo takes @ada.
+        for (user, handle) in [(ada, "ade"), (bo, "ada")] {
+            let change = crate::accounts::Change { username: Some(handle), ..Default::default() };
+            crate::accounts::change(&state.accounts, user.id, change).await.unwrap();
+            crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(user.id)).await.unwrap();
+        }
+        write_allowed_signers(&state).await;
+        let bo_s = commit(bo.id, "ada", now + 86_400, "Bo's, as @ada");
+        let ada_s = commit(ada.id, "ade", now + 86_400, "Ada's, as @ade");
+        let signers = format!("gpg.ssh.allowedSignersFile={}", allowed_signers_file(&state.layout).display());
+        // Each verifies, its signer named by the handle it was made under, its signer's then.
+        for (id, handle) in [(&before, "ada"), (&bo_s, "ada"), (&ada_s, "ade")] {
+            let out = git(&work, &["-c", &signers, "log", "-1", "--format=%G? %GS", id]);
+            let shown = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(shown.trim(), format!("G {handle}@{host}"), "{}", String::from_utf8_lossy(&out.stderr));
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
