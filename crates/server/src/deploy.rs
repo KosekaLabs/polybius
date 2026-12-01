@@ -746,7 +746,18 @@ async fn run(
         let layout = &state.layout;
         let done = with_record(layout, &record, &beside(&staged.exe, ".new"), || staged.swap_in())
             .map_err(|e| format!("it could not be installed ({e})"))?;
-        note(&log, &format!("Installed {} and {}: restarting.", done.exe.display(), done.web.display()));
+        note(
+            &log,
+            &if done.with_web {
+                format!("Installed {} and {}: restarting.", done.exe.display(), done.web.display())
+            } else {
+                format!(
+                    "Installed {}, not yet {}, which the start puts in place: restarting.",
+                    done.exe.display(),
+                    done.web.display()
+                )
+            },
+        );
         Ok(move || {
             with_record(layout, &Record { last: read_record(layout).last, ..before }, &beside(&done.exe, ".old"), || done.undo())
                 .map_err(|e| format!("{} could not be put back ({e})", done.exe.display()))?;
@@ -1444,12 +1455,12 @@ impl Staged {
                      version stays in place, the web client that goes with it put in place at its start"
                 );
                 self.web_left(false);
-                return Ok(Installed { exe: self.exe, web: self.web });
+                return Ok(Installed { exe: self.exe, web: self.web, with_web: false });
             }
             self.web_left(true);
             return Err(e);
         }
-        Ok(Installed { exe: self.exe, web: self.web })
+        Ok(Installed { exe: self.exe, web: self.web, with_web: true })
     }
 
     /// What a web client's swap that failed left at `.new` (see `swap_in_folder`), the program before back in place
@@ -1485,10 +1496,12 @@ impl Staged {
     }
 }
 
-/// What an install put in place: the server's binary and the web client's folder.
+/// What an install put in place: the server's binary and the web client's folder (`with_web`: the web client that goes
+/// with it too, else the next start puts it in place).
 struct Installed {
     exe: PathBuf,
     web: PathBuf,
+    with_web: bool,
 }
 
 impl Installed {
@@ -2404,6 +2417,12 @@ fn recover_with(
         }
         // Another program than the one the update installed (put in place by hand, say): not one to roll back.
         Some(installed) if in_place != Some(installed) => {
+            let _ = write_record(layout, &record);
+            return Ok(());
+        }
+        // A record from before records named the program (see `refused`): the one installed is the one built from its
+        // commit, which only a program that knows its own can tell.
+        None if commit.is_none() || restart.commit.as_deref() != commit => {
             let _ = write_record(layout, &record);
             return Ok(());
         }
@@ -4338,6 +4357,38 @@ pub(crate) mod tests {
         std::fs::create_dir_all(record.join("in the way")).unwrap();
         assert!(put_back_program(&layout, &exe, None, &back).unwrap_err().contains("record could not be written"));
         assert_eq!(reads(&exe).as_deref(), Some("old binary"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_record_naming_no_program_rolls_back_only_the_program_built_from_its_commit() {
+        let _update = one_update_at_a_time().await;
+        let no_restart = || std::io::Error::other("no restart in a test");
+        let unnamed = |layout: &crate::layout::Layout| {
+            let mut record = read_record(layout);
+            record.restart.as_mut().unwrap().program = None;
+            write_record(layout, &record).unwrap();
+        };
+        // A program that does not know its commit, or knows another: not the one installed, its start only counted.
+        for commit in [None, Some("fedcba9876543210fedcba9876543210fedcba98")] {
+            let (root, layout, exe) = just_installed("unnamed", true);
+            unnamed(&layout);
+            assert_eq!(recover_with(&layout, Some(&exe), commit, no_restart), Ok(()));
+            assert_eq!(reads(&exe).as_deref(), Some("new binary"));
+            assert!(read_record(&layout).restart.is_some_and(|r| r.why == Why::Update && r.starts == 2));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // The one built from it: it did not start, and the version before comes back.
+        let (root, layout, exe) = just_installed("unnamed", true);
+        unnamed(&layout);
+        let mut at_exec = None;
+        let done = recover_with(&layout, Some(&exe), Some("89abcdef0123456789abcdef0123456789abcdef"), || {
+            at_exec = reads(&exe);
+            no_restart()
+        });
+        assert_eq!(done, Ok(()));
+        assert_eq!(at_exec.as_deref(), Some("old binary"));
+        set_phase(UpdateState::Idle);
         let _ = std::fs::remove_dir_all(&root);
     }
 
