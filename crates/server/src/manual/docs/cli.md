@@ -289,13 +289,17 @@ Checks Polybius's source for an update, and says what runs, what is out (the com
 
 Builds the update on the server, then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and at the restart, once the calls and the agents are done, backs the installation's records up for a rollback to put back.
 
-### `polybius update source URL|default`
+### `polybius update source releases [--follow NAME] [--repository URL|default]`
 
-Sets the git source Polybius updates from: an address (https, ssh) or a folder on the server. `default`: the project's own repository.
+Polybius installs its releases (the default for a new installation): the newest release of the version followed (`v1`, the default: the version it runs; or one tag, `v1-alameda.0`), signed, downloaded for this machine; nothing is built on the server. `--repository`: another repository's releases on GitHub (`default`: the project's own).
+
+### `polybius update source local PATH|URL [BRANCH]`
+
+Developer mode: Polybius builds `BRANCH` (or a tag; without one, the version it runs) of a git repository, a folder on the server or an address (https, ssh), on the server.
 
 ### `polybius update follow NAME|default`
 
-Sets what is followed there: a version branch (`v1`), `dev`, or a tag (`v1-alameda.0`).
+Sets what is followed: a version (`v1`) or a tag (`v1-alameda.0`), and in developer mode `dev` or any other branch.
 
 ### `polybius update auto on|off`
 

@@ -149,9 +149,15 @@ Commands:
                                last update went.
   update apply                 Builds the update on the server, then installs it and restarts into it (the server
                                running).
-  update source URL|default    Sets the git source Polybius updates from: an address (https, ssh) or a folder on
-                               the server (default: the project's own repository).
-  update follow NAME|default   Sets what is followed there: a version branch (v1), dev, or a tag (v1-alameda.0).
+  update source releases [--follow NAME] [--repository URL|default]
+                               Polybius installs its releases (the default): the newest release of the version
+                               followed (v1; or one tag, v1-alameda.0), signed, downloaded for this machine, nothing
+                               built. URL: another repository's releases on GitHub (default: the project's own).
+  update source local PATH|URL [BRANCH]
+                               Developer mode: Polybius builds BRANCH (or a tag; else the version it runs) of a git
+                               repository, a folder on the server or an address (https, ssh), on the server.
+  update follow NAME|default   Sets what is followed: a version (v1) or a tag (v1-alameda.0), and in developer mode
+                               dev or another branch.
   update auto on|off           Whether Polybius installs an update by itself once a check finds it (off by default);
                                its restart waits for the calls under way to end, and for the agents.
   update every MINUTES|default How often Polybius checks its source (default: every 360 minutes; 5 at least).
@@ -299,10 +305,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
             // A source given as a folder here (not an address) is the command line's too.
-            if let [command, verb, source] = words.as_mut_slice()
+            if let [command, verb, kind, source, ..] = words.as_mut_slice()
                 && command == "update"
                 && verb == "source"
-                && source != "default"
+                && kind == "local"
                 && !source.contains(':')
                 && !source.starts_with('/')
             {
@@ -627,6 +633,10 @@ fn workspace_for(state: &AppState, words: &[String]) -> std::result::Result<(App
     }
 }
 
+/// How `polybius update source` is said.
+const SOURCE_USAGE: &str = "polybius update source releases [--follow NAME] [--repository URL|default], or polybius \
+                            update source local PATH|URL [BRANCH]";
+
 /// Does a command (not `serve`, `help` or `restore`), through the server (`serving`) or on the workspace directly, in
 /// the workspace it is for (see `workspace_for`).
 async fn execute(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
@@ -948,12 +958,37 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 crate::deploy::named(Some(&follows), &commit)
             ))
         }
-        ("update", ["source", source]) => {
-            let source = if *source == "default" { "" } else { source };
-            let form = polybius_protocol::EditUpdates { source: Some(source.to_owned()), ..Default::default() };
+        ("update", ["source", "releases", options @ ..]) => {
+            let mut form = polybius_protocol::EditUpdates {
+                mode: Some(polybius_protocol::UpdateMode::Releases),
+                follows: Some(String::new()),
+                ..Default::default()
+            };
+            let mut given = options.iter();
+            while let Some(option) = given.next() {
+                let value = given.next().filter(|v| !v.starts_with("--"));
+                match (*option, value) {
+                    ("--follow", Some(name)) => form.follows = Some(if *name == "default" { "" } else { name }.to_owned()),
+                    ("--repository", Some(url)) => form.releases = Some(if *url == "default" { "" } else { url }.to_owned()),
+                    _ => return Err(SOURCE_USAGE.into()),
+                }
+            }
             crate::updates::choose(state, None, &form).await.map_err(said)?;
-            Ok(format!("Polybius updates from {}.", crate::updates::source(state).await.map_err(said)?))
+            let place = crate::updates::place(state).await.map_err(said)?;
+            Ok(format!("Polybius installs the releases of {}, following {}.", place.source, place.follow.name()))
         }
+        ("update", ["source", "local", source, branch @ ..]) if branch.len() <= 1 => {
+            let form = polybius_protocol::EditUpdates {
+                mode: Some(polybius_protocol::UpdateMode::Developer),
+                source: Some((*source).to_owned()),
+                follows: Some(branch.first().map(|b| (*b).to_owned()).unwrap_or_default()),
+                ..Default::default()
+            };
+            crate::updates::choose(state, None, &form).await.map_err(said)?;
+            let place = crate::updates::place(state).await.map_err(said)?;
+            Ok(format!("Polybius is in developer mode: it builds {} of {}.", place.follow.name(), place.source))
+        }
+        ("update", ["source", ..]) => Err(SOURCE_USAGE.into()),
         ("update", ["follow", name]) => {
             let name = if *name == "default" { "" } else { name };
             let form = polybius_protocol::EditUpdates { follows: Some(name.to_owned()), ..Default::default() };
@@ -1009,9 +1044,9 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 ["rollback"] => vec!["rollback".into()],
                 [verb @ ("allow" | "deny"), username] => vec!["update".into(), (*verb).into(), (*username).into()],
                 ["channel" | "branch", ..] => {
-                    return Err("Polybius no longer deploys from a channel: it follows a git source. Set it with \
-                                `polybius update source URL`, and what it follows there with `polybius update follow \
-                                NAME`."
+                    return Err("Polybius no longer deploys from a channel: it installs its releases, or in developer \
+                                mode builds a git repository. Set it with `polybius update source local PATH|URL \
+                                [BRANCH]`, and what it follows there with `polybius update follow NAME`."
                         .into());
                 }
                 _ => return Err("`polybius deploy` is now `polybius update`: see `polybius help`.".into()),
@@ -1450,7 +1485,29 @@ mod tests {
         };
         let missing = data.join("nowhere.git");
         let missing = missing.to_string_lossy();
-        assert_eq!(run(&["update", "source", &missing]).await.unwrap(), format!("Polybius updates from {missing}."));
+        // Its releases (the default), and developer mode, back and forth.
+        assert_eq!(
+            run(&["update", "source", "releases"]).await.unwrap(),
+            "Polybius installs the releases of https://github.com/KosekaLabs/polybius, following v1."
+        );
+        assert_eq!(
+            run(&["update", "source", "releases", "--follow", "v2", "--repository", "https://github.com/ada/polybius"])
+                .await
+                .unwrap(),
+            "Polybius installs the releases of https://github.com/ada/polybius, following v2."
+        );
+        assert!(run(&["update", "source", "releases", "--follow", "dev"]).await.unwrap_err().starts_with("Polybius installs releases"));
+        assert!(run(&["update", "source", "releases", "--follow"]).await.unwrap_err().starts_with("polybius update source"));
+        assert!(run(&["update", "source", "elsewhere"]).await.unwrap_err().starts_with("polybius update source"));
+        assert_eq!(
+            run(&["update", "source", "local", &missing, "dev"]).await.unwrap(),
+            format!("Polybius is in developer mode: it builds dev of {missing}.")
+        );
+        assert!(run(&["update"]).await.unwrap().starts_with(&format!("Polybius is in developer mode: it builds dev of {missing}.")));
+        assert_eq!(
+            run(&["update", "source", "local", &missing]).await.unwrap(),
+            format!("Polybius is in developer mode: it builds v1 of {missing}.")
+        );
         assert_eq!(run(&["update", "follow", "dev"]).await.unwrap(), "Polybius follows dev.");
         assert!(run(&["update", "follow", "../x"]).await.unwrap_err().starts_with("../x is neither"));
         assert!(run(&["update", "auto", "on"]).await.unwrap().starts_with("Polybius installs its updates by itself now"));
@@ -1487,7 +1544,7 @@ mod tests {
         );
         assert!(run(&["deploy", "status"]).await.unwrap().starts_with("(`polybius deploy` is now `polybius update`.)\n"));
         assert!(run(&["deploy"]).await.unwrap_err().contains("The server is not running"));
-        assert!(run(&["deploy", "channel", "polybius"]).await.unwrap_err().contains("polybius update source URL"));
+        assert!(run(&["deploy", "channel", "polybius"]).await.unwrap_err().contains("polybius update source local"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
