@@ -316,7 +316,7 @@ mod tests {
         let told = notice(&state, agent, &direct, place, ada, &second, false).await.unwrap();
         assert!(told.starts_with("Ada wrote to you in your direct conversation (2 new messages, the last at "), "{told}");
         assert!(told.contains("{\"from\": \"@ada\", \"new\": true}") && !told.contains("First") && !told.contains("Second"));
-        assert!(!told.contains("Your session there is new"), "nothing was read there before: {told}");
+        assert!(!told.contains("Your session is new"), "nothing was read there before: {told}");
         // Being told moves no mark: what is new is all there to read, then nothing once read.
         assert!(crate::reads::last_read(&state.db, agent.id, direct.id, None).await.unwrap().is_none());
         let got = news(&state, agent.id, place, 50).await.unwrap();
