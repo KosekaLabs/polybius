@@ -1041,7 +1041,7 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
             if kind.is_dir() {
                 copy_plain(from, &to)?;
             } else if kind.is_file() {
-                std::fs::copy(from, &to)?;
+                copy_timed(from, &to)?;
             }
         }
         // What is swapped: each part (one in another comes with it), and each channel's repository and data folder
@@ -1093,7 +1093,7 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     Ok(set_aside)
 }
 
-/// Copies a folder as it is (no links), for a restore.
+/// Copies a folder as it is (no links, each file with its time), for a restore.
 pub fn copy_plain(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)?.flatten() {
@@ -1102,10 +1102,18 @@ pub fn copy_plain(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
         if kind.is_dir() {
             copy_plain(&source, &target)?;
         } else if kind.is_file() {
-            std::fs::copy(&source, &target)?;
+            copy_timed(&source, &target)?;
         }
     }
     Ok(())
+}
+
+/// Copies a file with its time (when it was last written), as a backup keeps it: what reads that time reads the same
+/// once restored (a signing key's tells when it was made, see `handle_history::Sign`).
+fn copy_timed(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let modified = std::fs::metadata(from)?.modified()?;
+    std::fs::File::open(to)?.set_modified(modified)
 }
 
 /// How long ago a moment was, for the command line.
@@ -1394,6 +1402,9 @@ mod tests {
         std::fs::write(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1))), b"weights").unwrap();
         std::fs::create_dir_all(from.layout.signing_keys()).unwrap();
         std::fs::write(from.layout.signing_keys().join("1"), b"key").unwrap();
+        // (Made long ago: its time tells when, and comes back with it.)
+        let made_at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(from.layout.signing_keys().join("1")).unwrap().set_modified(made_at).unwrap();
         let place = from_root.join("backups/polybius");
         std::fs::create_dir_all(&place).unwrap();
         let backup = made(&from, &place).await;
@@ -1415,6 +1426,7 @@ mod tests {
         assert_eq!(std::fs::read(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1)))).unwrap(), b"weights");
         assert_eq!(std::fs::read(layout.push_key()).unwrap(), push);
         assert_eq!(std::fs::read(layout.signing_keys().join("1")).unwrap(), b"key");
+        assert_eq!(std::fs::metadata(layout.signing_keys().join("1")).unwrap().modified().unwrap(), made_at);
         assert_eq!(std::fs::read(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1)))).unwrap(), b"wip", "the copies stay");
         assert!(layout.database().is_file() && layout.accounts().is_file());
         // The workspace opens again on what came back.
