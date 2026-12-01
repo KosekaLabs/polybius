@@ -20,6 +20,7 @@ mod auth;
 mod backups;
 mod bash_gate;
 mod browser;
+mod broker;
 mod builds;
 mod call_relay;
 mod calls;
@@ -641,6 +642,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     // Each workspace's own: its agent, its looks, who is here, the time spent, the drafts.
     for workspace in install.all() {
         workspaces::start(&workspace).await;
+        // (The agents' key brokers, on the ports the sessions that lived through the restart know.)
+        broker::restart_kept(&workspace).await;
     }
     // The installation's own, run once: backups, builds, the server's resources, the terminals, updates, the command
     // line, the address.
