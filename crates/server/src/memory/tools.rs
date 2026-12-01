@@ -324,10 +324,8 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
     if kind == MemoryKind::Skill && key.is_none() {
         return Err("A skill needs a slug, as its `key` (`deploy-the-website`).".into());
     }
-    // An episode has no key: it is never replaced. (`handoff`, which an agent may still write by habit, keeps it as an
-    // ordinary episode: nothing rolls over any more.)
+    // An episode has no key: it is never replaced.
     let key = match (kind, key) {
-        (MemoryKind::Episode, Some(key)) if key == "handoff" => None,
         (MemoryKind::Episode, Some(_)) => return Err("An episode has no key: it is never replaced.".into()),
         (_, key) => key,
     };

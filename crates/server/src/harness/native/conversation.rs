@@ -1,8 +1,7 @@
 //! The conversation of a session of Polybius's harness: its messages in a form of its own, whatever API its model
 //! speaks (see `model`), so a session goes on when its model or its provider changes. Kept as it grows, one JSON line
-//! for each message (and for each change of its plan, see `tools::todo`, and of a model's window learnt, see `run`;
-//! a line of a permission mode, from when agents had them, is read and left aside), in the place's own folder outside the agent's (`harness::native`, bound
-//! into the container): a process killed mid-step (a Stop, a restart) leaves the conversation as it was after its last
+//! for each message (and for each change of its plan, see `tools::todo`, and of a model's window learnt, see `run`), in
+//! the session's own folder outside the agent's home (`harness::native`, bound into the container): a process killed mid-step (a Stop, a restart) leaves the conversation as it was after its last
 //! whole line, and a resumed session loads it, mended (`Conversation::load`: a torn last line cut off, every tool use
 //! left unanswered answered as interrupted).
 //!
@@ -121,11 +120,6 @@ enum Line {
     },
     Todos {
         todos: Value,
-    },
-    /// The permission mode it switched to, from when agents had modes: read, and left aside.
-    Mode {
-        #[allow(dead_code)]
-        mode: String,
     },
     /// The conversation was compacted (see `Compaction`).
     Compacted {
@@ -258,7 +252,6 @@ impl Conversation {
             match serde_json::from_slice::<Line>(line) {
                 Ok(Line::Message { message }) => conversation.messages.push(message),
                 Ok(Line::Todos { todos }) => conversation.todos = todos,
-                Ok(Line::Mode { .. }) => {}
                 Ok(Line::Compacted { compacted }) => compacted.apply(&mut conversation.messages),
                 Ok(Line::Mended { mended }) => {
                     conversation.messages.truncate(mended.from);
@@ -531,9 +524,8 @@ mod tests {
         let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(last["mended"]["from"], 2);
         assert_eq!(Conversation::load(middle).unwrap().messages, mended.messages, "nothing more to mend");
-        // A window learnt is kept; a mode it switched to, from when agents had modes, is left aside.
+        // A window learnt is kept.
         let mut switched = Conversation::load(path.clone()).unwrap();
-        switched.keep(&Line::Mode { mode: "accept-edits".into() });
         switched.set_window("kimi-k3.1-pro", 131_072);
         let reloaded = Conversation::load(path.clone()).unwrap();
         assert!(reloaded.unread.is_empty());

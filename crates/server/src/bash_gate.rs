@@ -567,7 +567,7 @@ pub fn answer(hook: &Value, ceiling_ms: u64) -> Option<Value> {
         }
     };
     // (No permission decision: the gate never allows anything, it only rewrites; Claude Code takes the rewritten input
-    // as it is, checked against the tool's schema, and its permission mode decides as before. Seen with 2.1.318.)
+    // as it is, checked against the tool's schema. Seen with 2.1.318.)
     Some(json!({ "hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "updatedInput": updated,
@@ -686,10 +686,6 @@ mod tests {
         assert_eq!(out["updatedInput"]["run_in_background"], true);
         assert_eq!(out["updatedInput"]["command"], "cargo test");
         assert_eq!(out["updatedInput"]["description"], "d");
-        // In a mode that asks, the command is asked about as it now is: the gate never allows it on its own.
-        let asked = answer(&hook("cargo test", "default"), CEILING_MS).unwrap();
-        assert!(asked["hookSpecificOutput"].get("permissionDecision").is_none());
-        assert_eq!(asked["hookSpecificOutput"]["updatedInput"]["run_in_background"], true);
         let bounded = answer(&hook("ls", "bypassPermissions"), CEILING_MS).unwrap();
         assert_eq!(bounded["hookSpecificOutput"]["updatedInput"]["timeout"], CEILING_MS);
         assert!(bounded["hookSpecificOutput"]["updatedInput"].get("run_in_background").is_none());
