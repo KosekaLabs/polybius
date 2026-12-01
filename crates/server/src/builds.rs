@@ -472,10 +472,11 @@ fn remove(removal: &Removal) -> std::io::Result<()> {
 // A clean.
 
 /// The build slot's lock, held while it lives.
-struct Slot(#[allow(dead_code)] std::fs::File);
+pub(crate) struct Slot(#[allow(dead_code)] std::fs::File);
 
-/// Takes the build slot's lock without waiting: none if a build holds it.
-fn take_slot(layout: &Layout) -> Result<Option<Slot>, String> {
+/// Takes the build slot's lock without waiting: none if a build holds it (a clean, and the tools' update, see
+/// `tools::update_all`).
+pub(crate) fn take_slot(layout: &Layout) -> Result<Option<Slot>, String> {
     use std::os::fd::AsRawFd;
     let lock = layout.build_lock();
     if let Some(locks) = lock.parent() {

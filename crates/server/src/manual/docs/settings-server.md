@@ -68,7 +68,7 @@ The tools that come with Polybius, which the agents' containers are given (see `
 - Each tool with its version in use (and the others kept), or **Not installed yet**; one from the system says whether the system has it.
 - **Its switch**: turned off, a tool is no longer given to the agents' containers started from then on (one from the system's packages is hidden in them); those running keep what they started with.
 - **Key**, for the tools that take one (Wrangler: a Cloudflare API token; Tailscale: an OAuth client's secret; Node and Python: a private registry's token): sealed on the server, never shown again (only its last characters), and used only by Polybius outside the containers: the agents never see it.
-- **Update now** brings every tool installed and on to its latest version now, as Polybius does each day; **Last checked** says when, and what failed, if anything did.
+- **Update now** brings every tool installed and on to its latest version now, as Polybius does each day and after each update of Polybius (never while something builds): each new version is installed beside the one in use, tried in a container, and only then used; the version before is kept, older ones go once no agent's container uses them. Playwright's version moves with Polybius's; when its browsers need libraries the system lacks, the card says to run `sudo polybius install --tools`, and the version before stays in use. **Last checked** says when, and what failed, if anything did.
 
 ## Address
 
