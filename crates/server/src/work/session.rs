@@ -350,6 +350,11 @@ pub(super) async fn tell_all(text: &str) -> usize {
     tell_among(|_| !cfg!(test), text).await
 }
 
+/// `tell_all`, for the agent `agent`'s session alone (none in the tests, as `tell_all`).
+pub(super) async fn tell_one(agent: Id, text: &str) -> usize {
+    tell_among(|at| at == agent && !cfg!(test), text).await
+}
+
 /// `tell_all`, among the places `among` takes.
 async fn tell_among(among: impl Fn(Id) -> bool, text: &str) -> usize {
     let mut reached = 0;
