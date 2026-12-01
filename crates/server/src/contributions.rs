@@ -111,8 +111,9 @@ impl Whom {
 
 /// Which party each address belongs to, to tell who wrote a commit and who committed it: the addresses Polybius gives
 /// each party's commits. One at the server's host (`handle@host`) is the party's who held that handle at the time, or
-/// gave it up last while no one has taken it since (see `handle_history::Holders::named`); the others (their GitHub account's, in either of GitHub's forms, and the one a person chose
-/// for their commits) are theirs whenever, and one two parties would share names neither.
+/// gave it up last before then, if no one took it in between (see `handle_history::Holders::named`); the others (their
+/// GitHub account's, in either of GitHub's forms, and the one a person chose for their commits) are theirs whenever,
+/// and one two parties would share names neither.
 #[derive(Clone, Debug, Default)]
 pub struct Authors {
     /// The server's host, in lowercase.
@@ -198,7 +199,7 @@ impl Authors {
         self.fixed.get(&address).copied().flatten()
     }
 
-    /// The party `handle` (`@handle` too) names at `at`: who held it then, or gave it up last if no one took it since
+    /// The party `handle` (`@handle` too) names at `at`: who held it then, or gave it up last before then if no one took it in between
     /// (see `Holders::named`).
     pub fn holder(&self, handle: &str, at: Timestamp) -> Option<Id> {
         self.holders.named(handle.trim().trim_start_matches('@'), at)
@@ -395,7 +396,8 @@ mod tests {
         let cy = User { id: 4, ..someone("bo", "Cy", false, Some(("cy-gh", 9))) };
         let authors = Authors::of(&[ari.clone(), aria.clone(), bob.clone(), cy.clone()], &history, "https://host.example");
         assert_eq!(authors.party("Aria@Host.example", 500_000), Some(1));
-        assert_eq!(authors.party("aria@host.example", 1_500_000), None);
+        // (Given up, and no one took it before 1500 s: still Aria's, as a session begun before writes it.)
+        assert_eq!(authors.party("aria@host.example", 1_500_000), Some(1));
         assert_eq!(authors.party("aria@host.example", 2_500_000), Some(2));
         assert_eq!(authors.party("9+cy-gh@users.noreply.github.com", 0), Some(4));
         assert_eq!(authors.holder("@bo", 500_000), Some(3));
@@ -467,13 +469,14 @@ mod tests {
         let whom = |authors: &Authors| Whom::of(&aria, authors.clone());
         assert!(whom(&here).counts(&made_before) && whom(&here).counts(&given_up));
         assert!(Whom::of(&other, there.clone()).counts(&given_up));
-        // But once a person (5) takes @aria, at 5000 s, it is no longer Aria's after it gave it up (whose it was would
-        // change with someone taking it), nor, in this workspace, anyone's from then.
+        // A person (5) taking @aria, at 5000 s, takes nothing it made before then (whose a commit is never changes
+        // after it was made), but no one's in this workspace from then.
         let mut retaken = history.clone();
         retaken.push(Held { workspace: None, at_creation: false, ..agent(5, 0, "aria", 5_000_000, None) });
         let here = Authors::of(std::slice::from_ref(&aria), &retaken, "https://host.example");
-        assert_eq!((party(&here, 4_000_000), party(&here, 6_000_000), here.holder("aria", 4_000_000)), (None, None, None));
-        assert!(whom(&here).counts(&made_before) && !whom(&here).counts(&given_up));
+        assert_eq!((party(&here, 4_000_000), party(&here, 6_000_000), here.holder("aria", 4_000_000)), (Some(1), None, Some(1)));
+        let taken = commit_at(6_000_000, "aria@host.example", "aria@host.example", &[]);
+        assert!(whom(&here).counts(&made_before) && whom(&here).counts(&given_up) && !whom(&here).counts(&taken));
     }
 
     /// Git in a repository of a test's own, as a person or the agent.

@@ -607,15 +607,18 @@ impl Holders {
     }
 
     /// Whom `handle` names in what was made at `at`, if one of them: its holder then (see `holder`), else who gave it up
-    /// last if no one has taken it since (see `gave_up`: a session begun before they were renamed still writes it).
-    /// What every commit's handle is read by, in an address at the server's host or an `Author:`/`Asked-by:` line.
+    /// last before then, if no one took it in between (see `gave_up`: a session begun before they were renamed still
+    /// writes it). What every commit's handle is read by, in an address at the server's host or an `Author:`/`Asked-by:`
+    /// line.
     pub fn named(&self, handle: &str, at: Timestamp) -> Option<Id> {
         self.holder(handle, at).or_else(|| self.gave_up(handle, at))
     }
 
-    /// Who of them gave up `handle` last, at or before `at`, if no one has held it after them, nor holds it now
-    /// (another workspace's agent aside, see `may_share`): what they still make under it (in a session begun before)
-    /// is theirs. Once anyone takes it, never: whose a commit dated in between was would change when someone did.
+    /// Who of them gave up `handle` last, at or before `at`, if no one else took it from then until `at` (another
+    /// workspace's agent aside, see `may_share`): what they still made under it then (in a session begun before) is
+    /// theirs. It stays so once someone takes it: whoever takes it later names it only from when they took it, so
+    /// whose a commit is never changes after it was made. Their own later rows of it (a handle taken back) take nothing
+    /// from them.
     pub fn gave_up(&self, handle: &str, at: Timestamp) -> Option<Id> {
         let rows = self.by_handle.get(&handle.to_lowercase())?;
         let last = rows
@@ -623,9 +626,9 @@ impl Holders {
             .filter(|h| self.parties.contains(&h.user) && h.until.is_some_and(|until| until <= at))
             .max_by_key(|h| h.until)?;
         let end = last.until?;
-        let taken = rows
-            .iter()
-            .any(|h| h != last && h.until.is_none_or(|until| until > end) && !may_share(h.workspace, last.workspace));
+        let taken = rows.iter().any(|h| {
+            h.user != last.user && h.since <= at && h.until.is_none_or(|until| until > end) && !may_share(h.workspace, last.workspace)
+        });
         (!taken).then_some(last.user)
     }
 
@@ -702,9 +705,9 @@ mod tests {
         assert_eq!((first.held_by(1, 50), second.held_by(2, 150)), (Some("aria"), Some("aria")));
         // What Xi still makes under @x is its own: the other workspace's agent taking it takes nothing of the first's.
         assert_eq!(first.gave_up("x", 500), Some(5));
-        // But a person taking @z did: no one's in the first workspace from then on, nor before (who held it after Zed
-        // gave it up).
-        assert_eq!((first.gave_up("z", 350), first.gave_up("z", 500), first.holder("z", 500)), (None, None, None));
+        // But a person taking @z did: no one's in the first workspace from then on, Zed's still before (what it made
+        // under it after it gave it up, and before Pat took it).
+        assert_eq!((first.gave_up("z", 350), first.gave_up("z", 500), first.holder("z", 500)), (Some(8), None, None));
         // Across the workspaces (the signers' list), each agent's @aria its first.
         let both = Holders::of(&history, &[(1, "ari"), (2, "aria")]);
         assert_eq!(
@@ -754,8 +757,9 @@ mod tests {
         assert_eq!(holders.holder("nobody", 0), None);
         assert_eq!(holders.holder("eve", 20), None);
         assert!(holders.known("aria") && !holders.known("nobody") && !holders.known("eve"));
-        // Free between Aria and Bo: no one's since Aria gave it up, until Bo took it.
-        assert_eq!(holders.gave_up("aria", 250), None);
+        // Free between Aria and Bo: held by no one since Aria gave it up, until Bo took it, and what was made under it
+        // then is hers (her last).
+        assert_eq!((holders.gave_up("aria", 250), holders.named("aria", 250)), (Some(1), Some(1)));
         assert_eq!((holders.gave_up("aria", 150), holders.gave_up("aria", 300), holders.gave_up("ari", 0)), (None, None, None));
         let aria: Vec<(&str, bool)> = holders.of_user(1).into_iter().map(|(h, first)| (h.handle.as_str(), first)).collect();
         assert_eq!(aria, [("aria", true), ("ari", false)]);
@@ -794,11 +798,11 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_given_up_names_its_last_holder_until_someone_takes_it() {
+    fn a_handle_given_up_names_its_last_holder_until_the_next_took_it() {
         // Ada (1), made @ada at 100, is @adele since 1000. Bo (2) takes @ada at 2000.
         let given_up = [held(1, "ada", 100, Some(1000), true), held(1, "adele", 1000, None, false)];
         let holders = Holders::of(&given_up, &[(1, "adele"), (2, "bo")]);
-        // Until anyone takes it, what is made under it is hers (a session begun before her rename still writes it).
+        // While no one has taken it, what is made under it is hers (a session begun before her rename still writes it).
         assert_eq!(
             (holders.holder("ada", 1500), holders.gave_up("ada", 1500), holders.named("ada", 1500)),
             (None, Some(1), Some(1))
@@ -807,14 +811,36 @@ mod tests {
         let mut retaken = given_up.to_vec();
         retaken.push(held(2, "ada", 2000, None, false));
         let holders = Holders::of(&retaken, &[(1, "adele"), (2, "bo")]);
-        // Once Bo took it, never hers after she gave it up, before he took it or since: Bo's from then.
-        assert_eq!((holders.gave_up("ada", 1500), holders.named("ada", 1500)), (None, None));
+        // Once Bo took it, what was made under it before he did is still hers, as it was the moment it was made: whose
+        // a commit is never changes after. Bo's from when he took it.
+        assert_eq!((holders.gave_up("ada", 1500), holders.named("ada", 1500)), (Some(1), Some(1)));
+        assert_eq!((holders.gave_up("ada", 1999), holders.named("ada", 2000)), (Some(1), Some(2)));
         assert_eq!((holders.gave_up("ada", 2500), holders.named("ada", 2500)), (None, Some(2)));
         assert_eq!(holders.named("ada", 500), Some(1));
-        // Bo giving it up in turn: his, while no one takes it.
+        // Bo giving it up in turn: his from then, Ada's before he took it.
         retaken[2].until = Some(3000);
         let holders = Holders::of(&retaken, &[(1, "adele"), (2, "bo")]);
-        assert_eq!((holders.named("ada", 1500), holders.named("ada", 3500)), (None, Some(2)));
+        assert_eq!((holders.named("ada", 1500), holders.named("ada", 3500)), (Some(1), Some(2)));
+        // Someone who is no party here taking it ends hers all the same: from then, no one's here.
+        let mut elsewhere = given_up.to_vec();
+        elsewhere.push(held(5, "ada", 2000, None, false));
+        let holders = Holders::of(&elsewhere, &[(1, "adele"), (2, "bo")]);
+        assert_eq!((holders.named("ada", 1500), holders.named("ada", 2500)), (Some(1), None));
+    }
+
+    #[test]
+    fn a_handle_taken_back_by_its_holder_stays_theirs_in_between() {
+        // Ada (1), made @ada at 100, is @adele from 1000 until 2000, then @ada again.
+        let history = [
+            held(1, "ada", 100, Some(1000), true),
+            held(1, "adele", 1000, Some(2000), false),
+            held(1, "ada", 2000, None, false),
+        ];
+        let holders = Holders::of(&history, &[(1, "ada"), (2, "bo")]);
+        // A commit made as @ada while she was @adele (a session begun before) is hers: her own later row of it takes
+        // nothing from her.
+        assert_eq!((holders.holder("ada", 1500), holders.named("ada", 1500)), (None, Some(1)));
+        assert_eq!((holders.named("ada", 500), holders.named("ada", 2500), holders.named("adele", 2500)), (Some(1), Some(1), Some(1)));
     }
 
     fn span(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
