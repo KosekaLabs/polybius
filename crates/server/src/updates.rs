@@ -1608,6 +1608,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[tokio::test]
+    async fn an_installation_on_a_repository_of_its_own_updates_as_before() {
+        let _one = one_update_at_a_time().await;
+        let (state, data, _) = people("updates-developer-as-before").await;
+        // A repository on the server, followed on dev, as an installation from before the choice has it in its
+        // settings (no mode among them).
+        let source = data.join("polybius.git");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "--quiet", "--initial-branch=dev"]);
+        git(&source, &["commit", "--quiet", "--allow-empty", "-m", "feat: one"]);
+        let one = git(&source, &["rev-parse", "HEAD"]);
+        git(&source, &["commit", "--quiet", "--allow-empty", "-m", "fix: two"]);
+        let two = git(&source, &["rev-parse", "HEAD"]);
+        set_setting(&state.accounts, SOURCE, Some(&source.to_string_lossy())).await.unwrap();
+        set_setting(&state.accounts, FOLLOWS, Some("dev")).await.unwrap();
+        // At the start, nothing changes: developer mode, the same source, the same branch.
+        establish(&state).await.unwrap();
+        let place = place(&state).await.unwrap();
+        assert_eq!((place.mode, place.source.as_str()), (UpdateMode::Developer, source.to_string_lossy().as_ref()));
+        assert_eq!(place.follow, Follow::Branch("dev".into()));
+        // A check reads the repository as before: the new commit, listed; no release asked for.
+        let found = checked_with(&state, Some(&one), Some("dev")).await;
+        assert_eq!(found.problem, None);
+        assert_eq!(found.target.as_ref().map(|t| t.id.as_str()), Some(two.as_str()));
+        assert!(found.update() && found.release.is_none());
+        assert_eq!(found.commits.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["fix: two"]);
+        // An update builds it, as before: what it needs is a build's (never a release key).
+        let shown = overview(&state).await.unwrap();
+        assert_eq!((shown.mode, shown.source.as_str()), (UpdateMode::Developer, source.to_string_lossy().as_ref()));
+        if let Some(problem) = deploy::cannot_start(&state, UpdateMode::Developer).await {
+            assert!(!problem.contains("key"), "{problem}");
+        }
+        assert!(described(&state).await.unwrap().starts_with(&format!(
+            "Polybius is in developer mode: it builds dev of {}.",
+            source.display()
+        )));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::within("/nonexistent")).unwrap_or_default());
+    }
+
     #[test]
     fn release_repositories_are_addresses_on_github() {
         for (given, kept) in [
