@@ -14,7 +14,8 @@
 //!   (short hash, subject, author) and who asked, and is posted where the work was asked, with a copy in each head's
 //!   own conversation with the agent when no head is in that conversation. Only a head decides it, and it waits until
 //!   one does: approved, the commits come in as they would have; denied, they stay on their branch.
-//! - **Commits that change an `AGENTS.md`** (a channel's instructions, at its repository's root or in any folder), held
+//! - **Commits that change instructions** (an `AGENTS.md` or a `CLAUDE.md`, at its repository's root or in any folder,
+//!   or anything in a `.claude` folder), held
 //!   the same way when nothing else held them: their card is Polybius's too, sits in the channel, and is decided as a
 //!   proposal for its instructions is, by its leads and the workspace's heads. Held for their authorship too, theirs
 //!   is the card above, which only a head decides.
@@ -329,7 +330,7 @@ pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary
     Ok(id)
 }
 
-/// Posts the card of commits held only for the `AGENTS.md` files they change (see `work::authorship`; `action`: its
+/// Posts the card of commits held only for the instructions they change (see `work::authorship`; `action`: its
 /// title, `summary`: what is kept of them, `text`: what it says of them), as Polybius's, in `channel`, mentioning its
 /// leads, for them and the workspace's heads to decide, as a proposal for its instructions is (`place`: where the work
 /// was asked, where the agent is told what became of it). It waits until one decides. Answers its id.
@@ -1028,7 +1029,7 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     };
     let told = if held.for_instructions_only() {
         format!(
-            "Your commits held on {branch} in #{} for the AGENTS.md files they change were decided (request {id}). \
+            "Your commits held on {branch} in #{} for the instructions they change were decided (request {id}). \
              {said}{leave}",
             held.channel_name
         )
