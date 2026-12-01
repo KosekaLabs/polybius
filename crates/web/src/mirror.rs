@@ -50,7 +50,8 @@ fn rewrites_of(text: &str) -> Vec<AddressRewrite> {
             let mut words = line.split_whitespace();
             let from = words.next()?.to_owned();
             let to = words.next().unwrap_or(GITHUB).to_owned();
-            Some(AddressRewrite { from, to })
+            // (Whom a `github:username` names is found by the server, as it keeps it.)
+            Some(AddressRewrite { from, to, party: None })
         })
         .collect()
 }
@@ -985,9 +986,9 @@ mod tests {
         assert_eq!(
             rewrites,
             [
-                AddressRewrite { from: "*@host.example".into(), to: "github".into() },
-                AddressRewrite { from: "team@*".into(), to: "noreply@example.org".into() },
-                AddressRewrite { from: "*@other.example".into(), to: "github".into() },
+                AddressRewrite { from: "*@host.example".into(), to: "github".into(), party: None },
+                AddressRewrite { from: "team@*".into(), to: "noreply@example.org".into(), party: None },
+                AddressRewrite { from: "*@other.example".into(), to: "github".into(), party: None },
             ]
         );
         assert_eq!(rewrites_text(&rewrites[..2]), "*@host.example github\nteam@* noreply@example.org");
