@@ -538,8 +538,8 @@ impl Journal {
     /// which it was); something where it set a part aside (but for a folder made again where one was set aside whole,
     /// which goes aside beside it); a database's log or index beside a database it put in place, where it had none. (A
     /// step never taken, its copy gone, is none: what is there is what was, see `lost`; nor a copy put where nothing
-    /// was, gone both from its place and from beside the data: none can tell whether it was ever put there, and the
-    /// step stands as no rollback leaves it.)
+    /// was, gone both from its place and from beside the data: the step then stands as no rollback leaves it, and an
+    /// undo never runs over it.)
     fn written_since(&self, data: &Path) -> Vec<PathBuf> {
         let mut written = Vec::new();
         for step in &self.steps {
@@ -567,18 +567,19 @@ impl Journal {
     }
 
     /// Whether the rollback was taken to its end, every step of it (an undo stopped half way takes some back, in any
-    /// order): every copy gone from beside the data into its place (that folder goes only once the rollback settles),
-    /// none of them a step never taken (see `lost`), and one put where nothing was still there (gone from both, none
-    /// can tell it was ever put there); every folder made since gone from its place, or aside; and nothing
-    /// else set aside back in its place, the very one it was. What else is in the data's places since is not looked at,
-    /// nor the rest of what is aside: a program that ran on the data may have made a database's log anew, and a version
-    /// that knew no journal may have tidied the rollback's folder.
+    /// order), as judged for a journal out of date, a program having run on the data since (see `stale`): every copy
+    /// gone from beside the data into its place (that folder goes only once the rollback settles, and loses a copy only
+    /// by the rename that puts it in place), none of them a step never taken (see `lost`), whatever became of it since
+    /// (one put where nothing was, gone from its place too, was removed by the program that ran since: a channel or a
+    /// workspace deleted again); every folder made since gone from its place, or aside; and nothing else set aside back
+    /// in its place, the very one it was. What else is in the data's places since is not looked at, nor the rest of what
+    /// is aside: a program that ran on the data may have made a database's log anew, and a version that knew no journal
+    /// may have tidied the rollback's folder.
     fn fully_forward(&self, data: &Path) -> bool {
         self.steps.iter().all(|step| {
             let (live, away, staged) = self.paths(data, step);
             if step.put {
-                // (A copy put where nothing was, gone from its place too: none can tell it was ever put there.)
-                !exists(&staged) && !self.lost(data, step) && (step.aside || exists(&live))
+                !exists(&staged) && !self.lost(data, step)
             } else if step.whole {
                 exists(&away) || !exists(&live)
             } else {
@@ -1031,6 +1032,15 @@ pub fn recover(data: &Path, program: Option<&Path>, by: By) -> Result<Option<Str
 /// finishes or undoes (see `recover`).
 pub fn journaled(data: &Path) -> bool {
     exists(&data.join(JOURNAL))
+}
+
+/// Whether the journal of a rollback stopped in the middle, in the data folder `data`, names `program` as the program it
+/// began from or the one it brings back (for a program an update just copied in place, a journal written since: a copy
+/// has an identity of its own). None if there is no journal, it cannot be read, or the program cannot be told.
+pub fn journal_names(data: &Path, program: Option<Identity>) -> Option<bool> {
+    let program = program?;
+    let journal = Journal::read(data).ok()??;
+    Some(journal.before == program || journal.after == program)
 }
 
 /// Whether a rollback left anything in the data folder `data`: its journal, or its folder of what it set aside
@@ -2268,30 +2278,41 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_copy_put_where_nothing_was_and_gone_since_is_never_taken_for_one_in_place_nor_written_in_since() {
+    fn a_copy_put_where_nothing_was_and_gone_since_is_taken_once_a_version_ran_but_never_for_one_written_in_since() {
         let root = std::env::temp_dir().join(format!("polybius-rollback-put-gone-{}", std::process::id()));
         let other = root.join("polybius.later");
-        // Everything put in place, then the deleted workspace's database it brought back gone (by hand, say): no start
-        // takes the rollback for one taken to its end, nor that database for one written in since; nothing moves.
+        // Everything put in place, then the deleted workspace's database it brought back gone again (the copies' folder
+        // loses a copy only as it goes in place, so it was put there, then removed: the workspace deleted once more).
+        // Never that database taken for one written in since, and neither program the rollback names takes it either
+        // way: the step stands as no rollback leaves it; nothing moves.
         let (data, new, old, plan, set_aside) = fresh(&root);
         write(&other, "a later binary");
         let done = put_back(&data, &plan, "gone", Some(&set_aside)).unwrap();
         std::fs::remove_file(data.join("workspaces/gone/workspace.db")).unwrap();
         assert!(done.journal.written_since(&data).is_empty());
-        assert!(!done.journal.fully_forward(&data));
-        let problem = recover(&data, Some(other.as_path()), By::Start).unwrap_err();
-        assert!(problem.contains("did not put everything in place"), "{problem}");
         for program in [&new, &old] {
             let problem = recover(&data, Some(program.as_path()), By::Start).unwrap_err();
             assert!(problem.contains("workspaces/gone/workspace.db stands as no rollback leaves it"), "{problem}");
         }
         assert!(data.join(JOURNAL).is_file());
         assert_eq!(reads(&data), as_read(THEN));
-        // Left as it stands, by a person's decision: allowed, what it set aside where nothing stands now put back.
+        // Out of date (another version ran on the data since): the rollback was taken to its end, so the journal
+        // goes, the data as it is, its folder noted for `tidy`.
+        assert!(done.journal.fully_forward(&data));
+        let said = recover(&data, Some(other.as_path()), By::Start).unwrap().unwrap();
+        assert!(said.contains("was out of date") && said.contains("names neither"), "{said}");
+        assert_eq!(reads(&data), as_read(THEN));
+        assert!(!data.join(JOURNAL).exists() && done.aside.join(ASIDE).is_file());
+        assert!(!data.join("workspaces/gone/workspace.db").exists());
+        // Left as it stands, by a person's decision: likewise, nothing it set aside put back (the attachment added
+        // since stays aside).
+        let (data, _, _, plan, set_aside) = fresh(&root);
+        let done = put_back(&data, &plan, "gone-as-is", Some(&set_aside)).unwrap();
+        std::fs::remove_file(data.join("workspaces/gone/workspace.db")).unwrap();
         let said = keep_as_is(&data).unwrap();
-        assert!(said.contains("left as it stands"), "{said}");
-        assert!(said.contains("Put back from what it set aside, nothing standing in its place: workspaces/atlas/files."), "{said}");
-        assert_eq!(reads(&data), as_read([Some("accounts then"), Some("db then"), Some("three"), None]));
+        assert!(said.contains("the data stays as it is"), "{said}");
+        assert_eq!(reads(&data), as_read(THEN));
+        assert_eq!(std::fs::read_to_string(done.aside.join("workspaces/atlas/files/3")).unwrap(), "three");
         assert!(!data.join(JOURNAL).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
