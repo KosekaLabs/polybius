@@ -600,8 +600,11 @@ pub async fn serve(layout: Layout) -> Result<()> {
     let data = layout.data();
     layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
-    // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
-    deploy::recover(&layout);
+    // (A rollback stopped in the middle is finished or undone, and a version just installed that already failed to
+    // start is rolled back, here, before anything opens the workspace.)
+    if let Err(problem) = deploy::recover(&layout) {
+        mabe::bail!("Polybius does not start: {problem}");
+    }
     // The installation's first workspace (the one its accounts adopted), then every other it has.
     let state = open_workspace(layout.clone()).await?;
     let install = state.install();
