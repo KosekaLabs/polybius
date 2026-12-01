@@ -721,6 +721,84 @@ fn rust_env(version: &str, at: &Path) -> Vec<(String, String)> {
     ]
 }
 
+/// Where a container shows the tools: `/opt/polybius/tools/<tool>/<version>`, whatever the program's folder is on the
+/// server (the same path, once installed in `/opt/polybius`).
+pub const IN_CONTAINER: &str = "/opt/polybius/tools";
+
+/// The setting that lists the tools an admin turned off (JSON, their names): none, until one is.
+pub const OFF: &str = "tools_off";
+
+/// What a container is given of a tool's version: its folder bound read only (from the server's, to the container's),
+/// the folders put on the `PATH`, and the variables set, in the container's paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Given {
+    pub tool: &'static str,
+    pub binds: Vec<(PathBuf, PathBuf)>,
+    pub path: Vec<PathBuf>,
+    pub env: Vec<(String, String)>,
+}
+
+/// What a container is given of `tool`, its version `version` being in `at` on the server (nothing for a tool from the
+/// system's packages, which is in `/usr` already).
+pub fn given(tool: &Tool, version: &str, at: &Path) -> Given {
+    let inside = Path::new(IN_CONTAINER).join(tool.name).join(version);
+    let shown = |p: &Path| p.to_string_lossy().into_owned();
+    let (path, env): (Vec<PathBuf>, Vec<(String, String)>) = match tool.name {
+        "node" | "uv" | "trunk" | "claude" => (vec![inside.join("bin")], Vec::new()),
+        "wrangler" => (vec![inside.join("node_modules/.bin")], Vec::new()),
+        "python" => (
+            Vec::new(),
+            vec![("UV_PYTHON_INSTALL_DIR".into(), shown(&inside)), ("UV_PYTHON_DOWNLOADS".into(), "never".into())],
+        ),
+        "rust" => (vec![inside.join("cargo/bin")], rust_env(version, &inside)),
+        "playwright" => (
+            vec![inside.join("node_modules/.bin")],
+            vec![("PLAYWRIGHT_BROWSERS_PATH".into(), shown(&inside.join("browsers")))],
+        ),
+        _ => return Given { tool: tool.name, ..Given::default() },
+    };
+    Given { tool: tool.name, binds: vec![(at.to_owned(), inside)], path, env }
+}
+
+/// The tools an admin turned off (the setting `OFF`; never one that is always on).
+pub async fn turned_off(accounts: &crate::db::Db) -> Vec<String> {
+    let kept = crate::db::setting(accounts, OFF).await.ok().flatten().unwrap_or_default();
+    let names: Vec<String> = serde_json::from_str(&kept).unwrap_or_default();
+    names.into_iter().filter(|name| tool(name).is_some_and(|t| !t.always)).collect()
+}
+
+/// What every container started now is given of the tools: each one on (not turned off) whose version is installed,
+/// that version's folder as it is now (an update later never changes what a running container sees).
+pub async fn for_containers(layout: &Layout, accounts: &crate::db::Db) -> Vec<Given> {
+    let off = turned_off(accounts).await;
+    TOOLS
+        .iter()
+        .filter(|tool| !off.iter().any(|name| name == tool.name))
+        .filter_map(|tool| current(layout, tool.name).map(|(version, at)| given(tool, &version, &at)))
+        .filter(|given| !given.binds.is_empty())
+        .collect()
+}
+
+/// What a tool's version in `at` adds to a program run on the server itself (an update's build): the folders on its
+/// `PATH`, and its variables, in the server's paths.
+pub fn on_server(tool: &Tool, version: &str, at: &Path) -> (Vec<PathBuf>, Vec<(String, String)>) {
+    match tool.name {
+        "rust" => (vec![at.join("cargo/bin")], rust_env(version, at)),
+        "wrangler" | "playwright" => (vec![at.join("node_modules/.bin")], Vec::new()),
+        "python" => (Vec::new(), Vec::new()),
+        _ => (vec![at.join("bin")], Vec::new()),
+    }
+}
+
+/// Claude Code's binary when `POLYBIUS_CLAUDE_BIN` names none: the tools' (the version in use, through its `current`
+/// link, which the harness resolves as it starts a session), else `claude` on the `PATH`.
+pub fn claude_bin() -> String {
+    let installed = crate::layout::program::roots_given()
+        .map(|roots| roots.program.join(FOLDER).join("claude").join(CURRENT).join("bin/claude"))
+        .filter(|bin| bin.is_file());
+    installed.map_or_else(|| "claude".to_owned(), |bin| bin.to_string_lossy().into_owned())
+}
+
 /// A tool's check: its program, what it is asked, and the variables it needs.
 pub type Check = (PathBuf, Vec<&'static str>, Vec<(String, String)>);
 
@@ -864,6 +942,23 @@ mod tests {
         }
         assert!(tool("playwright").unwrap().always && tool("claude").unwrap().always);
         assert!(TOOLS.iter().filter(|t| t.always).all(|t| !matches!(t.how, How::System(_))));
+    }
+
+    #[test]
+    fn a_container_is_given_each_tools_version_folder_and_its_variables() {
+        let at = Path::new("/home/ada/.polybius/tools/rust/1.91.1");
+        let rust = given(tool("rust").unwrap(), "1.91.1", at);
+        let inside = Path::new("/opt/polybius/tools/rust/1.91.1");
+        assert_eq!(rust.binds, vec![(at.to_owned(), inside.to_owned())]);
+        assert_eq!(rust.path, vec![inside.join("cargo/bin")]);
+        assert!(rust.env.contains(&("RUSTUP_TOOLCHAIN".into(), "1.91.1".into())));
+        assert!(rust.env.contains(&("RUSTUP_HOME".into(), "/opt/polybius/tools/rust/1.91.1/rustup".into())));
+        let python = given(tool("python").unwrap(), "3.14.0", Path::new("/t/python/3.14.0"));
+        assert!(python.path.is_empty() && python.env.contains(&("UV_PYTHON_DOWNLOADS".into(), "never".into())));
+        let playwright = given(tool("playwright").unwrap(), PLAYWRIGHT, Path::new("/t/playwright/1"));
+        let browsers = format!("/opt/polybius/tools/playwright/{PLAYWRIGHT}/browsers");
+        assert_eq!(playwright.env, vec![("PLAYWRIGHT_BROWSERS_PATH".into(), browsers)]);
+        assert!(given(tool("ffmpeg").unwrap(), "", Path::new("/x")).binds.is_empty());
     }
 
     /// A source on the loopback: each path's bytes, served over HTTP until the test ends.
