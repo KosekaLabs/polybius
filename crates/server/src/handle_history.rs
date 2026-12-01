@@ -281,8 +281,8 @@ async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<Timestamp>)>
 /// until the first time something tells it was the taker's (see `between`); and a row brought in is never the handle
 /// the account was made with (what was made under it before the account was, brought in from elsewhere, would be
 /// theirs: see `Holders::holder`) unless this version wrote it so, or their first signing key, made as they signed
-/// up, says it (see `Sign::made_with`). Running it again changes nothing. The number of parties whose rows changed (no
-/// one's, `UNKNOWN`, counted as one).
+/// up, says it (see `Sign::made_with`). Running it again changes nothing but `seen` (written only where it changes).
+/// The number of parties whose rows changed (no one's, `UNKNOWN`, counted as one).
 pub async fn reconcile(
     accounts: &Db,
     removed: &HashMap<Id, Timestamp>,
@@ -333,12 +333,16 @@ pub async fn reconcile(
     let rebuilt = rebuilt(&users, &stored, &renames, removed, signs, now);
     let changed: Vec<Id> =
         users.iter().map(|u| u.id).chain([UNKNOWN]).filter(|id| spans_of(&stored, *id) != spans_of(&rebuilt, *id)).collect();
-    // The rows of the handles held now, seen held still (see `Span::seen`).
+    // The rows of the handles held now, seen held still (see `Span::seen`): those not said so as of `now` already.
     let held_now: Vec<(Id, Timestamp)> = rebuilt
         .iter()
-        .filter(|s| s.until.is_none() && users.iter().any(|u| u.id == s.user && u.handle == s.handle))
+        .filter(|s| s.until.is_none() && s.seen != Some(now))
+        .filter(|s| users.iter().any(|u| u.id == s.user && u.handle == s.handle))
         .map(|s| (s.user, s.since))
         .collect();
+    if changed.is_empty() && held_now.is_empty() {
+        return Ok(0);
+    }
     conn.execute("BEGIN", ()).await?;
     let written = async {
         for user in &changed {
