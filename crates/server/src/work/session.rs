@@ -2666,6 +2666,13 @@ impl Task {
             Membership::Unknown => return self.let_go_later(channel_id, bring),
             Membership::Out => {}
         }
+        // (What its containers showed of it was taken away already, see `work::withdraw_channel`: the jobs it starts from
+        // now on never have it either.)
+        if let Some(tools) = &self.tools
+            && let Some(jail) = tools.jail()
+        {
+            tools.set_jail(Some(jail.without(&crate::withdraw::of_channel(&self.copies[index].name))));
+        }
         let marked = self.marked.contains(&channel_id);
         let commits = if marked { Landing::Branch("stopped") } else { Landing::Main };
         let commits = match bring && self.copies[index].writable {

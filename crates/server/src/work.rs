@@ -1551,6 +1551,9 @@ pub async fn membership_changed(state: &AppState, user: Id) {
 /// The agents' channels are changed by the caller (see `membership_changed`), once the channel's rows say it is
 /// archived or gone: a container made anew earlier would still show it, and nothing would make it anew again.
 pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who: &str, within: Duration) {
+    if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await {
+        futures_util::future::join_all(channel.members.iter().map(|member| withdraw_channel(*member, &channel))).await;
+    }
     crate::pending::forget_channel(&state.db, channel_id).await;
     crate::jobs::stop_in(channel_id, who);
     let ended = async {
@@ -1581,11 +1584,15 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
         membership_changed(state, agent).await;
         return;
     }
+    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
+    if let Some(channel) = &channel {
+        withdraw_channel(agent, channel).await;
+    }
     crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
     crate::jobs::stop_agent_in(agent, channel_id, who);
-    let named = match crate::chat::channel_by_id(&state.db, channel_id).await {
-        Ok(Some(channel)) => crate::agent_tools::named_place(&channel),
-        _ => format!("channel {channel_id}"),
+    let named = match &channel {
+        Some(channel) => crate::agent_tools::named_place(channel),
+        None => format!("channel {channel_id}"),
     };
     crate::agent_jobs::stop_in(agent, channel_id, &named, who);
     let ended = async {
@@ -1598,6 +1605,26 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
         tracing::warn!("Agent {agent}'s work in channel {channel_id} did not end in time: it ends on its own");
     }
     membership_changed(state, agent).await;
+}
+
+/// Takes what the agent `agent`'s containers show of `channel` (its copy, repository and data folder) away from them at
+/// once, whatever they are doing: its session's, and its jobs' (see `withdraw`). Its session's container is made anew
+/// all the same once it is idle (see `membership_changed`), and the jobs it starts from now on never have it (see
+/// `Task::let_go`). What cannot be taken away is said in the error log: it stays only until the container is made anew.
+async fn withdraw_channel(agent: Id, channel: &Channel) {
+    let paths = crate::withdraw::of_channel(&view::name(channel));
+    let roots = crate::resident::container_of(agent).into_iter().chain(crate::agent_jobs::containers_of(agent));
+    for root in roots {
+        match crate::withdraw::withdraw(root, paths.clone()).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Channel {} is taken away from {n} container(s) of agent {agent}", channel.id),
+            Err(problem) => tracing::error!(
+                "Channel {} could not be taken away at once from a container of agent {agent}, which keeps it until it is \
+                 made anew: {problem}",
+                channel.id
+            ),
+        }
+    }
 }
 
 /// Ends all of an agent's work (it is being removed): its pieces of work under way are stopped (what they did comes in
