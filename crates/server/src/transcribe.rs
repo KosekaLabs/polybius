@@ -28,7 +28,7 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use polybius_protocol::{Correction, Standing, Transcription, access::Act};
+use polybius_protocol::{Correction, Standing, Transcription, access::Act, words::words};
 
 mod blocks;
 mod boost;
@@ -124,6 +124,12 @@ pub async fn on(state: &AppState) -> bool {
 /// The folder of the model's files.
 fn folder(models: &Path) -> PathBuf {
     models.join(NAME)
+}
+
+/// The model's tokens' pieces, from its tokenizer, when it is on the disk.
+fn pieces(models: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(folder(models).join("tokenizer.json")).ok()?;
+    redux::vocabulary(&serde_json::from_str(&text).ok()?).ok()
 }
 
 /// Whether the model's files are all on the disk, each of its size (whether each is the right one, `intact` says).
@@ -424,8 +430,15 @@ pub async fn edit_hints(
     Json(given): Json<Vec<String>>,
 ) -> ApiResult<Json<Transcription>> {
     crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
-    let given: Vec<String> = given.into_iter().map(|h| h.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    let given: Vec<String> = given.iter().map(|h| hints::cleaned(h)).collect();
     polybius_protocol::check_hints(&given).map_err(|problem| ApiError::BadRequest(problem.into()))?;
+    // (Against the model's own pieces, once it is on the disk: a hint it cannot write would never be weighed.)
+    let models = state.layout.models();
+    if let Ok(Some(vocabulary)) = tokio::task::spawn_blocking(move || pieces(&models)).await
+        && let Some(hint) = boost::unspellable(&given, &vocabulary)
+    {
+        return Err(ApiError::BadRequest(words("“{hint}” holds a character the model never writes.").with("hint", hint)));
+    }
     hints::keep(&state, &given).await?;
     tracing::info!("{} set {} transcription hints", me.username, given.len());
     let text = format!("Set the transcription's hints ({}).", given.len());
@@ -746,8 +759,18 @@ mod tests {
             let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(bad)).await;
             assert!(matches!(set, Err(ApiError::BadRequest(_))));
         }
-        // Kept with their spaces made plain, shown to the admins; all replaced at each change, none taking the setting
-        // away.
+        // Once the model is on the disk, checked against its pieces too: a character none of them has is refused.
+        let tokenizer = folder(&state.layout.models()).join("tokenizer.json");
+        std::fs::create_dir_all(tokenizer.parent().unwrap()).unwrap();
+        let pieces: Vec<&str> = vec!["<unk>", "▁", "▁poly", "bius", "1", "0", "▁l", "'", "homme", "▁caf", "e\u{301}"];
+        let vocab: serde_json::Map<_, _> = pieces.iter().enumerate().map(|(id, p)| ((*p).to_owned(), id.into())).collect();
+        std::fs::write(&tokenizer, serde_json::json!({ "model": { "vocab": vocab } }).to_string()).unwrap();
+        let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(vec!["Polybius".into(), "Zoë".into()])).await;
+        assert!(matches!(set, Err(ApiError::BadRequest(said)) if said.to_string() == "“Zoë” holds a character the model never writes."));
+        // Kept with their spaces made plain, their accents composed and their apostrophes the model's, shown to the
+        // admins; all replaced at each change, none taking the setting away.
+        let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(vec!["L’homme".into(), "Cafe\u{301}".into()])).await;
+        assert_eq!(set.unwrap().0.hints, ["L'homme".to_owned(), "Caf\u{e9}".into()]);
         let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(wanted)).await.unwrap().0;
         let kept = vec!["Polybius".to_owned(), "100 000".into()];
         assert_eq!(set.hints, kept);
