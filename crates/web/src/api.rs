@@ -41,6 +41,11 @@ async fn read<T: DeserializeOwned>(response: Response) -> ApiResult<T> {
         Ok(problem) => problem_said(&problem),
         Err(_) => trf("The server answered with an error ({status}).", &[("status", &response.status())]),
     };
+    if response.status() == 401
+        && let Some(then) = SIGNED_OUT.with(|s| s.borrow().clone())
+    {
+        then();
+    }
     Err(ApiError { status: response.status(), message })
 }
 
@@ -61,6 +66,15 @@ thread_local! {
     /// The workspace this page shows (its slug), once known: from the address (`?w=<slug>`), else the one this device
     /// showed last, else the one the server answers first. Every call to the API goes to it.
     static WORKSPACE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// What to do when the server answers that no one is signed in (see `when_signed_out`).
+    static SIGNED_OUT: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Calls `then` whenever the server answers a call that no one is signed in (the session ended: signed out on another
+/// device, expired, or taken by another server on the same host). Every answer passes here, so no action fails without
+/// a word, whatever the code that made it does with its error.
+pub fn when_signed_out(then: impl Fn() + 'static) {
+    SIGNED_OUT.with(|s| *s.borrow_mut() = Some(std::rc::Rc::new(then)));
 }
 
 /// Where this device keeps the workspace it showed last.
