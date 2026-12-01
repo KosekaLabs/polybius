@@ -446,6 +446,7 @@ pub(crate) async fn job(
 ) -> Result<Value, String> {
     let jail = jail_of(calls)?;
     let place = caller.place.ok_or("A job reports to the place it is started from: this work has none.")?;
+    crate::agent_tools::working_in(state, caller.agent.id, place.0).await?;
     let command = arguments["command"].as_str().unwrap_or_default().trim();
     if command.is_empty() {
         return Err("Say what to run in `command`.".into());
@@ -638,12 +639,14 @@ async fn finish(key: (Id, i64), ending: Ending) {
 }
 
 /// Tells the agent's session where a job or watch was set (`standing`) something of it: waking it (or starting one
-/// there) if `wake`, else into its turn under way or with its next input.
+/// there) if `wake` and the agent still works there (see `work::works_in`), else into its turn under way or with its
+/// next input, which never wakes it.
 async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'static str, wake: bool) {
     let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
     let (Some(agent), Some(asker)) = (user(standing.agent).await, user(standing.asker).await) else { return };
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
-    if wake && let Some(channel) = channel {
+    let works_there = crate::work::works_in(state, agent.id, standing.place.0).await;
+    if wake && works_there && let Some(channel) = channel {
         let told = crate::agent_tools::wake(state, &agent, &asker, &channel, standing.place.1, text.clone(), kind);
         match told.await {
             Ok(_) => return,
@@ -663,6 +666,7 @@ pub(crate) async fn watch(
 ) -> Result<Value, String> {
     let jail = jail_of(calls)?;
     let place = caller.place.ok_or("A watch reports to the place it is set from: this work has none.")?;
+    crate::agent_tools::working_in(state, caller.agent.id, place.0).await?;
     let given = arguments["path"].as_str().unwrap_or_default();
     let path = jail.shown(given)?;
     let (host, root) = jail.host_of(&path).ok_or_else(|| format!("{given} is not something your container shows."))?;
@@ -991,16 +995,28 @@ pub async fn stop_job(agent: Id, id: i64, who: &str) -> bool {
 /// Stops all of `agent`'s jobs, and ends its watches, as `who` (a head stopped all its work, or it is being removed).
 /// Answers how many there were.
 pub fn stop_all(agent: Id, who: &str) -> usize {
+    stop_where(agent, |_| true, &format!("{who} stopped all your work"))
+}
+
+/// Stops `agent`'s jobs set in the channel `channel_id`, and ends its watches set there, as `who` took it out of the
+/// channel: their ends are told to it quietly (never waking it there, see `tell`). Answers how many there were.
+pub fn stop_in(agent: Id, channel_id: Id, who: &str) -> usize {
+    stop_where(agent, |standing| standing.place.0 == channel_id, &format!("{who} took you out of its channel"))
+}
+
+/// Stops `agent`'s jobs, and ends its watches, that `which` picks, saying `why`. Answers how many there were.
+fn stop_where(agent: Id, which: impl Fn(&Standing) -> bool, why: &str) -> usize {
     let mut stopped = 0;
     let mut ended = Vec::new();
     {
         let mut live = live();
-        let keys: Vec<(Id, i64)> = live.keys().filter(|(a, _)| *a == agent).copied().collect();
+        let keys: Vec<(Id, i64)> =
+            live.iter().filter(|((a, _), l)| *a == agent && which(&l.standing)).map(|(key, _)| *key).collect();
         for key in keys {
             let Some(l) = live.get_mut(&key) else { continue };
             match &l.standing.spec {
                 Spec::Job(_) => {
-                    l.stopping = Some((format!("{who} stopped all your work"), false));
+                    l.stopping = Some((why.to_owned(), false));
                     if let Some(input) = l.input.clone() {
                         tokio::spawn(async move {
                             let _ = input.kill().await;
@@ -1016,10 +1032,10 @@ pub fn stop_all(agent: Id, who: &str) -> usize {
             stopped += 1;
         }
     }
-    let who = who.to_owned();
+    let why = why.to_owned();
     tokio::spawn(async move {
         for l in ended {
-            end_row(&l.state, l.standing.id, &format!("ended: {who} stopped all your work")).await;
+            end_row(&l.state, l.standing.id, &format!("ended: {why}")).await;
         }
     });
     stopped

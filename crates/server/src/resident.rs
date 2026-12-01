@@ -221,6 +221,9 @@ pub enum Why {
     Retired,
     /// It was stopped, and killed.
     Stopped,
+    /// A message being written to it was cut off midway, its process not reading (see `Refused::Cut`): killed, as what
+    /// it read last can no longer be told.
+    Cut,
     /// The server let it go for a restart, its keeper holding it on (see `keeper`): it did not close, and the server
     /// back from the restart takes it again.
     Released,
@@ -235,8 +238,14 @@ pub enum Refused {
     Ending,
     /// No turn runs, and what was to go into one would begin one.
     NoTurn,
-    /// The message could not be written to it.
+    /// The message could not be written to it: none of it went in (another write held its input too long), or its
+    /// process no longer reads anything (its input closed), so nothing will answer it.
     Failed(String),
+    /// The message was being written when its process, still running, stopped reading, and its write was cut off in
+    /// time: some of it may be in its input already, and what it reads next would be garbled or answered out of step.
+    /// The session is ended (killed, see `Why::Cut`) and the message counts as given: its close answers it, and its work
+    /// goes on in a new process (see `work::session`).
+    Cut(String),
     /// A ping to keep it warm is no longer due: a turn runs or a message waits.
     Busy,
 }
@@ -248,6 +257,7 @@ impl std::fmt::Display for Refused {
             Refused::Ending => f.write_str("the session is ending"),
             Refused::NoTurn => f.write_str("no turn is under way"),
             Refused::Failed(problem) => write!(f, "the message could not be written: {problem}"),
+            Refused::Cut(problem) => write!(f, "the session stopped reading the message ({problem}), and is ended"),
             Refused::Busy => f.write_str("it is busy"),
         }
     }
@@ -365,6 +375,8 @@ struct Session {
     state: Mutex<State>,
     /// It is asked to end once idle, taking no more messages meanwhile.
     retiring: AtomicBool,
+    /// A message's write to it was cut off midway (see `Refused::Cut`): it is stopped for that (`Why::Cut`).
+    cut: AtomicBool,
     /// It renews itself once idle (taken back from another version, see `renew_when_idle`): it closes then, as a
     /// retiring one does, but takes messages until then.
     renewing: AtomicBool,
@@ -687,6 +699,7 @@ fn new_session(
         stdin: tokio::sync::Mutex::new(Some(input)),
         state: Mutex::new(state),
         retiring: AtomicBool::new(false),
+        cut: AtomicBool::new(false),
         renewing: AtomicBool::new(false),
         awaited: AtomicBool::new(false),
         stop: Notify::new(),
@@ -904,8 +917,15 @@ async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
     let written = tokio::time::timeout(limits.write, pipe.send(&line)).await;
     let problem = match written {
         Ok(Ok(())) => return Ok(()),
+        // (Its input is closed: nothing reads it, whatever went in.)
         Ok(Err(e)) => e.to_string(),
-        Err(_) => "it took too long".to_owned(),
+        // Its process lives but reads no more, and part of the message may be in its input: the session is ended, the
+        // message counted as given (still counted here).
+        Err(_) => {
+            session.cut.store(true, Ordering::SeqCst);
+            session.stop.notify_one();
+            return Err(Refused::Cut("it took too long".to_owned()));
+        }
     };
     let mut state = session.state();
     state.pending = state.pending.saturating_sub(1);
@@ -1199,7 +1219,7 @@ async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc:
         // turn it begins for it come together, and it is idle only in between.)
         let due = tokio::select! {
             biased;
-            () = session.stop.notified() => Some(Why::Stopped),
+            () = session.stop.notified() => Some(if session.cut.load(Ordering::SeqCst) { Why::Cut } else { Why::Stopped }),
             () = session.release.notified(), if session.kept => Some(Why::Released),
             line = output.next(&session) => {
                 let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
@@ -1226,7 +1246,7 @@ async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc:
         }
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
         // messages: one being written is taken (it made the session busy again), and the session looked at again.
-        if why == Why::Stopped {
+        if matches!(why, Why::Stopped | Why::Cut) {
             output.kill();
             break (Some(why), session.stdin.lock().await.take());
         }
@@ -2028,6 +2048,22 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_millis(1500), close(place)).await.expect("a stop in time");
         assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Stopped) });
         assert!(matches!(writing.await.unwrap(), Err(Refused::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn a_write_cut_off_midway_ends_the_session_and_counts_as_given() {
+        let place = 9005008;
+        let (sender, mut events) = mpsc::unbounded_channel();
+        // It lives but never reads its input, so a long message fills the pipe and its write is cut off in time, maybe
+        // partly written.
+        let mut deaf = Command::new("sleep");
+        deaf.arg("30");
+        let limits = Limits { write: Duration::from_millis(300), ..QUICK };
+        spawn_with(place, asked(place, 7), deaf, sender, limits).unwrap();
+        let long = "x".repeat(1 << 20);
+        assert_eq!(send(place, &long).await, Err(Refused::Cut("it took too long".into())));
+        assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Cut) });
+        assert!(!is_live(place));
     }
 
     #[tokio::test]
