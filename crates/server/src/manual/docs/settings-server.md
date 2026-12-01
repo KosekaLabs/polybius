@@ -59,6 +59,7 @@ How voice messages get their transcripts, and agents transcribe audio and video 
 - **Transcribe speech**: on, voice messages get their transcript as they arrive, and agents transcribe audio and video files when asked (Polybius keeps nothing of those). Parakeet Redux, on the server's processor: no recording leaves the server. Off, voice messages arrive without a transcript (their senders can write one), and agents cannot transcribe files.
 - It says the state of the model: downloading, loading, ready (and the memory it holds), waiting for the busy file, or what failed. A command of the server's may transcribe instead (`POLYBIUS_TRANSCRIBE`).
 - The busy file is set on the server: `polybius transcription busy-file`.
+- **Corrections**: one a line, what the model writes wrongly, then `=>` and what it should be (`Polybus => Polybius`, a name it does not know), applied to every transcript as it is made: whole words, whatever their case, the punctuation around them kept. **Save** keeps them.
 
 ## Address
 
