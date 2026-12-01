@@ -2600,8 +2600,10 @@ impl Task {
     }
 
     /// Moves what it works on now out of the channel `channel_id` it was taken out of (see `leave`): to the first request
-    /// or follow-up still open elsewhere, else to the place its process began in; that one out too, it stays, but nothing
-    /// of it shows or is said there (see `busy`, `answered`). Its tools follow.
+    /// or follow-up still open elsewhere, for its person, else to the place its process began in, for no one but the
+    /// agent itself (whoever asked in the channel it left lends nothing at home: not their rights, nor their name on
+    /// what comes in or carries on there); that one out too, it stays, but nothing of it shows or is said there (see
+    /// `busy`, `answered`). Its tools follow.
     async fn refocus(&mut self, channel_id: Id) {
         if self.handle.focus().0.0 != channel_id {
             return;
@@ -2625,7 +2627,7 @@ impl Task {
             Some(id) => crate::auth::user_by_id(&self.state.db, id).await.ok().flatten(),
             None => None,
         };
-        let asker = asker.unwrap_or_else(|| self.handle.asker());
+        let asker = asker.unwrap_or_else(|| self.me.clone());
         self.handle.works_for(Seat::new(place, self.me.id), &channel, &asker, request);
     }
 
@@ -4031,6 +4033,9 @@ pub(crate) mod tests {
         let mut jobs = HashMap::new();
         task.leave(team.id, &mut jobs).await;
         assert_eq!(task.handle.focus().0, home);
+        // For no one but itself: Ada, who asked in #team, lends nothing at home (her rights, her name on what comes in
+        // or carries on there).
+        assert_eq!((task.handle.asker().id, task.asker_in(home)), (agent.id, agent.id));
         // And were it set in #team again all the same, no piece of work begins there.
         task.handle.works_for(Seat::new(top, agent.id), &team, ada, None);
         assert!(task.busy(&mut jobs).is_none() && jobs.is_empty());
