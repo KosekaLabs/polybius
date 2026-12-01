@@ -10,6 +10,10 @@
 //! - **A failure** (the model would not load, or the worker ended) is said in the settings, and the model is loaded
 //!   again after `AFTER_FAILURE`; a voice message that cannot be transcribed arrives without a transcript, and its
 //!   sender can write one.
+//! - **Work given up stops**: when what waits for a transcript goes away while the worker is at it (an agent's call cut
+//!   or cancelled, its session ended), the worker is ended at once, so the processor is free and nothing is left
+//!   queued behind it, and the model is loaded again straight away for what comes next. A voice message's own
+//!   transcription is never given up: it runs in the background until it ends.
 
 use std::{
     path::Path,
@@ -42,6 +46,11 @@ const WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// The worker, while the model is loaded. Its lock is the one voice message at a time (and is held while it loads).
 static RESIDENT: tokio::sync::Mutex<Option<Resident>> = tokio::sync::Mutex::const_new(None);
+/// Wakes the look after the worker before its time (`LOOK`): a worker ended because its work was given up, to be
+/// loaded again at once.
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Tells what waits for the model that a worker was just loaded.
+static LOADED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Where the worker stands now, seen without waiting for a voice message to end.
 #[derive(Default)]
@@ -163,9 +172,17 @@ pub fn start(state: &AppState) {
     tokio::spawn(async move {
         loop {
             follow(&state).await;
-            tokio::time::sleep(LOOK).await;
+            next_look().await;
         }
     });
+}
+
+/// Waits for the next look after the worker: `LOOK`, or sooner when a worker was ended for work given up (`WAKE`).
+async fn next_look() {
+    tokio::select! {
+        () = tokio::time::sleep(LOOK) => {}
+        () = WAKE.notified() => {}
+    }
 }
 
 /// When the model was last let go of after a failure (it is not loaded again before `AFTER_FAILURE`).
@@ -217,8 +234,13 @@ pub async fn follow(state: &AppState) {
         super::download_soon(models);
         return;
     }
+    load_into(&mut resident, &super::folder(&models)).await;
+}
+
+/// Loads the model in `dir` into a worker of its own, kept in `resident` (its lock held).
+async fn load_into(resident: &mut Option<Resident>, dir: &Path) {
     now().loading = true;
-    let loaded = spawn(&super::folder(&models)).await;
+    let loaded = spawn(dir).await;
     now().loading = false;
     match loaded {
         Ok(loaded) => {
@@ -235,6 +257,7 @@ pub async fn follow(state: &AppState) {
             failed(format!("it could not be loaded: {problem}"));
         }
     }
+    LOADED.notify_waiters();
 }
 
 /// Whether `AFTER_FAILURE` has passed since the last failure (of a load, or a download), if there was one.
@@ -272,12 +295,15 @@ fn release(why: &str) {
 }
 
 /// Transcribes what `ask` names. If the model is not loaded now: none, unless `wait`, which waits for it (`WAIT` at
-/// most, while transcription stays on).
+/// most, while transcription stays on). Dropped while the worker is at it (what waits for it went away), the worker is
+/// ended at once and loaded again (see `Asking`).
 pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Option<Heard>, String> {
     let waited = tokio::time::Instant::now();
     loop {
+        // (Told of the next load from now on, so none is missed between the look and the wait.)
+        let loaded = LOADED.notified();
         {
-            let mut resident = if wait {
+            let resident = if wait {
                 RESIDENT.lock().await
             } else {
                 match RESIDENT.try_lock() {
@@ -285,13 +311,22 @@ pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Optio
                     Err(_) => return Ok(None),
                 }
             };
-            if let Some(worker) = resident.as_mut() {
-                match ask_worker(worker, ask).await {
+            #[cfg(test)]
+            if !tests::serves(state) {
+                // (Another test's stand-in is loaded: to this workspace, the model is not.)
+                drop(resident);
+                return if wait { std::future::pending().await } else { Ok(None) };
+            }
+            let mut asking = Asking { resident: Some(resident), settled: false };
+            if let Some(worker) = asking.worker() {
+                let answered = ask_worker(worker, ask).await;
+                asking.settled = true;
+                match answered {
                     Ok(Ok(heard)) => return Ok(Some(heard)),
                     // (The worker is well: the recording was not.)
                     Ok(Err(problem)) => return Err(problem),
                     Err(problem) => {
-                        end(resident.take());
+                        end(asking.take());
                         // (Unless the busy file or the switch ended it, which said why.)
                         if now().held.is_some() {
                             tracing::warn!("Transcription failed: {problem}");
@@ -310,7 +345,51 @@ pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Optio
         if waited.elapsed() > WAIT {
             return Err(format!("the model was not loaded after {} minutes", WAIT.as_secs() / 60));
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = loaded => {}
+        }
+    }
+}
+
+/// The worker's lock, held while it is asked for a transcript: let go of before its answer came (the future that asked
+/// dropped: an agent's call cut or cancelled, its session ended), the worker is still at work no one waits for, and
+/// would answer it to the next who asks. It is ended at once (the processor is free), its lock let go of, and the
+/// model loaded again straight away (`WAKE`).
+struct Asking {
+    resident: Option<tokio::sync::MutexGuard<'static, Option<Resident>>>,
+    /// The worker answered (or failed): nothing to stop.
+    settled: bool,
+}
+
+impl Asking {
+    fn worker(&mut self) -> Option<&mut Resident> {
+        self.resident.as_mut().and_then(|r| r.as_mut())
+    }
+
+    fn take(&mut self) -> Option<Resident> {
+        self.resident.as_mut().and_then(|r| r.take())
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Some(mut worker) = self.take() else { return };
+        tracing::info!("A transcription was given up while the model was at it: its worker is ended, and loaded again");
+        // (At once, without waiting: the signal is sent here, the process reaped in the background.)
+        let _ = worker.child.start_kill();
+        now().held = None;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = worker.child.wait().await;
+            });
+        }
+        // (The lock let go of before the look is woken, so it finds the worker gone and loads it again.)
+        self.resident = None;
+        WAKE.notify_one();
     }
 }
 
@@ -319,11 +398,8 @@ pub const WORKER: &str = "redux-worker";
 
 /// Starts a worker, and waits for the model to be loaded.
 async fn spawn(dir: &Path) -> Result<Resident, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut command = tokio::process::Command::new(exe);
+    let mut command = worker_command(dir)?;
     command
-        .arg(WORKER)
-        .arg(dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -358,6 +434,20 @@ async fn spawn(dir: &Path) -> Result<Resident, String> {
         }
     });
     Ok(Resident { child, input, output })
+}
+
+/// The command a worker runs: this very program, as `redux-worker`, on the model's folder (in a test, its stand-in,
+/// when one is set: see `tests::StandIn`).
+fn worker_command(dir: &Path) -> Result<tokio::process::Command, String> {
+    #[cfg(test)]
+    if let Some(script) = tests::STAND_IN.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(script);
+        return Ok(command);
+    }
+    let mut command = tokio::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    command.arg(WORKER).arg(dir);
+    Ok(command)
 }
 
 /// Asks the worker, and reads its answer: the transcript, or the problem it had with the recording; or what went wrong
@@ -443,8 +533,157 @@ fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// The stand-in's script, while a test runs one in the model's place (see `worker_command`).
+    pub(super) static STAND_IN: Mutex<Option<String>> = Mutex::new(None);
+    /// The workspace (its files' folder) of the test running the stand-in: the only one it serves, so that the
+    /// transcriptions of other tests running meanwhile (a voice message sent, say) never take it.
+    static SERVED: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+    /// Whether the worker serves the workspace of `state`: always, but while a test's stand-in serves its own.
+    pub(super) fn serves(state: &AppState) -> bool {
+        SERVED.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_none_or(|served| *served == state.layout.files())
+    }
+    /// One test at a time runs a stand-in: the worker is the server's one.
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A stand-in for the model's process, run as the worker: a script that says it is ready, then answers each
+    /// recording it is asked with `heard` (a `Heard`, as JSON), after `slow` seconds when what it is asked matches
+    /// `when` (a shell pattern: `*slow*`, a recording whose path says so; `*`, all). Loaded again as `start` would (at
+    /// once, when its work is given up); ended when dropped. It serves only the workspace of `state`.
+    pub(crate) struct StandIn {
+        _turn: tokio::sync::MutexGuard<'static, ()>,
+        looking: tokio::task::JoinHandle<()>,
+    }
+
+    impl StandIn {
+        pub(crate) async fn run(state: &AppState, heard: &str, slow: u32, when: &str) -> StandIn {
+            let turn = TURN.lock().await;
+            *SERVED.lock().unwrap_or_else(PoisonError::into_inner) = Some(state.layout.files());
+            let script = format!(
+                "echo '{{\"ready\":true}}'; while read -r line; do case \"$line\" in {when}) sleep {slow};; esac; \
+                 echo '{{\"heard\":{heard}}}'; done"
+            );
+            *STAND_IN.lock().unwrap_or_else(PoisonError::into_inner) = Some(script);
+            let dir = Path::new("/nowhere");
+            load_into(&mut *RESIDENT.lock().await, dir).await;
+            assert!(StandIn::pid().is_some(), "the stand-in is loaded");
+            let looking = tokio::spawn(async move {
+                loop {
+                    next_look().await;
+                    if let Ok(mut resident) = RESIDENT.try_lock()
+                        && resident.is_none()
+                    {
+                        load_into(&mut resident, dir).await;
+                    }
+                }
+            });
+            StandIn { _turn: turn, looking }
+        }
+
+        /// The stand-in's process, while one is loaded.
+        pub(crate) fn pid() -> Option<u32> {
+            now().held.map(|(_, pid)| pid)
+        }
+
+        /// Whether the process `pid` runs (not ended, nor ended and not yet reaped).
+        pub(crate) fn running(pid: u32) -> bool {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next()))
+                .is_some_and(|state| !matches!(state, 'Z' | 'X'))
+        }
+
+        /// Waits (five seconds at most) for the stand-in `pid` to be at work on something slow (waiting, as its
+        /// `sleep`): whether it was.
+        pub(crate) async fn at_work(pid: u32) -> bool {
+            for _ in 0..100 {
+                let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+                if !children.trim().is_empty() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+
+        /// Waits (two seconds at most) for the process `pid` to end: whether it did.
+        pub(crate) async fn ended(pid: u32) -> bool {
+            for _ in 0..40 {
+                if !StandIn::running(pid) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            self.looking.abort();
+            if let Ok(mut resident) = RESIDENT.try_lock()
+                && let Some(mut worker) = resident.take()
+            {
+                let _ = worker.child.start_kill();
+            }
+            now().held = None;
+            *STAND_IN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            *SERVED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
+    const HEARD: &str = r#"{"words":[{"from":0.0,"to":1.0,"text":"Heard."}],"speech":1.0}"#;
+
+    fn ask(audio: &str) -> Ask {
+        Ask { audio: audio.into(), ..Ask::default() }
+    }
+
+    #[tokio::test]
+    async fn work_given_up_stops_at_once_and_the_next_is_heard_straight_away() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("worker-given-up").await;
+        let _stand_in = StandIn::run(&state, HEARD, 30, "*slow*").await;
+        let first = StandIn::pid().unwrap();
+        // A call cut while the worker is at it (its future dropped): the worker's process is ended at once.
+        let cut = tokio::time::timeout(Duration::from_millis(300), transcribe(&state, &ask("slow.wav"), true)).await;
+        assert!(cut.is_err(), "cut while at work");
+        assert!(StandIn::ended(first).await, "the work given up still runs");
+        // The next is heard straight away, by a worker loaded again (never the answer owed to the one given up).
+        let asked = tokio::time::Instant::now();
+        let heard = transcribe(&state, &ask("next.wav"), true).await.unwrap().unwrap();
+        assert_eq!(heard.text(), "Heard.");
+        assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+        assert_ne!(StandIn::pid(), Some(first));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn a_call_given_up_while_it_waits_leaves_a_voice_message_s_transcription_be() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("worker-waiting").await;
+        let _stand_in = StandIn::run(&state, HEARD, 1, "*slow*").await;
+        let worker = StandIn::pid().unwrap();
+        // A voice message's own transcription (in the background, as `voice::transcribe_later` runs it) holds the
+        // worker; an agent's call waiting behind it is given up.
+        let voice = tokio::spawn({
+            let state = state.clone();
+            async move { transcribe(&state, &ask("slow-voice.webm"), true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let cut = tokio::time::timeout(Duration::from_millis(200), transcribe(&state, &ask("file.mp3"), true)).await;
+        assert!(cut.is_err(), "it waited for the worker");
+        // The voice message's goes on to its end, by the same worker; nothing of the call given up is left queued.
+        assert_eq!(voice.await.unwrap().unwrap().unwrap().text(), "Heard.");
+        assert_eq!(StandIn::pid(), Some(worker));
+        assert!(StandIn::running(worker));
+        let asked = tokio::time::Instant::now();
+        assert_eq!(transcribe(&state, &ask("next.wav"), true).await.unwrap().unwrap().text(), "Heard.");
+        assert!(asked.elapsed() < Duration::from_millis(900), "{:?}", asked.elapsed());
+        drop(state);
+        let _ = std::fs::remove_dir_all(data);
+    }
 
     #[test]
     fn a_busy_file_naming_an_ended_process_is_no_longer_busy() {
@@ -462,5 +701,4 @@ mod tests {
         assert!(busy(&name), "no process named: there is enough");
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
 }

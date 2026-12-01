@@ -574,11 +574,16 @@ pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id
     })
 }
 
+/// The tools whose work serves only their answer: a call of theirs given up (its connection closed, as the relay closes
+/// it when Claude Code cancels the call or gives up waiting, or as it ends with its session) stops its work at once.
+const GIVEN_UP_WITH_THEIR_CALL: [&str; 1] = ["transcribe"];
+
 /// One call from the container: read (within the size cap), done, answered.
 async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::net::UnixStream) {
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
-    let read = BufReader::new(reader.take(MAX_CALL + 1)).read_line(&mut line).await;
+    let mut reader = BufReader::new(reader.take(MAX_CALL + 1));
+    let read = reader.read_line(&mut line).await;
     let request = match read {
         Ok(n) if n as u64 <= MAX_CALL => serde_json::from_str::<Value>(&line).ok(),
         _ => None,
@@ -639,13 +644,31 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         return;
     }
     let tool = request.as_ref().and_then(|r| r["tool"].as_str()).unwrap_or_default().to_owned();
-    let answer = match request {
-        // (Each call is for a request of the agent's: the one it names, else the one open, else what it works on.)
-        Some(request) => match for_request(state, caller, calls, &tool, &request["arguments"]).await {
-            Ok(caller) => call(state, &caller, calls, &tool, &request["arguments"]).await,
-            Err(problem) => Err(problem),
-        },
-        None => Err("The call was too large or could not be read.".to_owned()),
+    let work = async {
+        match request {
+            // (Each call is for a request of the agent's: the one it names, else the one open, else what it works on.)
+            Some(request) => match for_request(state, caller, calls, &tool, &request["arguments"]).await {
+                Ok(caller) => call(state, &caller, calls, &tool, &request["arguments"]).await,
+                Err(problem) => Err(problem),
+            },
+            None => Err("The call was too large or could not be read.".to_owned()),
+        }
+    };
+    let answer = if GIVEN_UP_WITH_THEIR_CALL.contains(&tool.as_str()) {
+        // (The caller writes nothing more: its connection's end is the call given up, and the work is dropped.)
+        let given_up = async {
+            let mut byte = [0; 1];
+            while reader.read(&mut byte).await.is_ok_and(|n| n > 0) {}
+        };
+        tokio::select! {
+            answer = work => answer,
+            () = given_up => {
+                tracing::info!("{}'s call to `{tool}` was given up: its work is stopped", caller.agent.username);
+                return;
+            }
+        }
+    } else {
+        work.await
     };
     let answer = match answer {
         Ok(result) => json!({ "ok": true, "text": result.to_string() }),
@@ -2286,8 +2309,11 @@ fn workspace_listing() -> Value {
                 by another model, or cut short, and this gives what was said; the message keeps its own transcript (its \
                 sender corrects theirs). Or any audio or video file (MP3, M4A, \
                 MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
-                shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). A file is heard an hour at \
-                most at a time (`from` and `to` for another stretch; the answer says where to go on from). Both come \
+                shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). \
+                Hearing takes the processor half a minute to a minute per minute of sound (the busier the server, the \
+                longer), so a call answers within two and a half minutes with what was heard by then: a longer file \
+                (or a long stretch, an hour at most) takes several calls, its answer's `next` saying so and where to go \
+                on from (`from` \"12:34.56\", no word lost or repeated); `from` and `to` choose any stretch. Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
                 pause. Polybius keeps nothing of it: write the text wherever the work needs it, when the \
                 person you work for wants it kept. Only a message the person you work for can see too.",
@@ -2301,7 +2327,7 @@ fn workspace_listing() -> Value {
                         copies, your inbox, your home) or in a channel's data folder (read only ones too), as your \
                         container shows it." },
                     "from": { "type": ["number", "string"], "description": "Where to start in a file: seconds (`90`) or \
-                        `m:ss` / `h:mm:ss` (`1:30`). Its start if not given." },
+                        `m:ss` / `h:mm:ss` (`1:30`, `12:34.56`), as an answer's `next` gives it. Its start if not given." },
                     "to": { "type": ["number", "string"], "description": "Where to stop in a file, as `from`. Its end \
                         (an hour after `from` at most) if not given." },
                 },
@@ -2536,7 +2562,9 @@ fn workspace_listing() -> Value {
 /// `polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]`, run by Claude Code in the container: the MCP
 /// server (over its standard input and output) of the workspace tools (with `--server`, those that read the server too;
 /// with `--memory`, the memory tools too; with `--memory-only`, those alone). Each call goes to Polybius through
-/// `SOCKET`, in a thread of its own, and its answer comes back as the tool's result.
+/// `SOCKET`, in a thread of its own, and its answer comes back as the tool's result. A call Claude Code gives up
+/// (`notifications/cancelled`: it was interrupted, or waited as long as it is told to) has its connection closed, which
+/// stops its work on the server for the tools whose work serves only their answer (see `serve`), and is not answered.
 pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
     let Some(socket) = socket.cloned() else {
         mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]")
@@ -2548,10 +2576,15 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
         let mut out = held(out);
         let _ = writeln!(out, "{message}").and_then(|()| out.flush());
     };
+    let under_way = UnderWay::default();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-        // (A notification, `notifications/initialized` say, is answered by nothing.)
+        if message["method"] == "notifications/cancelled" {
+            under_way.cancel(&message["params"]["requestId"]);
+            continue;
+        }
+        // (Another notification, `notifications/initialized` say, is answered by nothing.)
         let Some(id) = message.get("id").cloned() else { continue };
         let result = match message["method"].as_str().unwrap_or_default() {
             "initialize" => json!({
@@ -2562,13 +2595,23 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
             "tools/list" => listing(reads_server, offered),
             "tools/call" => {
                 let (out, socket, params, own) = (out.clone(), socket.clone(), message["params"].clone(), own.clone());
+                let name = params["name"].as_str().unwrap_or_default().to_owned();
+                // Polybius's own tools run here, in the container; the others on the server.
+                let here = crate::harness::native::tools::is_own(&name) && offered != Offered::MemoryOnly;
+                if !here {
+                    // (Before the next line is read, so that a cancel that follows finds it.)
+                    under_way.begin(&id);
+                }
+                let under_way = under_way.clone();
                 std::thread::spawn(move || {
-                    let name = params["name"].as_str().unwrap_or_default().to_owned();
-                    // Polybius's own tools run here, in the container; the others on the server.
-                    let mut result = if crate::harness::native::tools::is_own(&name) && offered != Offered::MemoryOnly {
+                    let mut result = if here {
                         own.call(&name, &params["arguments"])
                     } else {
-                        let (ok, text) = call_through(&socket, &params);
+                        let (ok, text) = call_through(&socket, &params, |stream| under_way.connected(&id, stream));
+                        if !under_way.end(&id) {
+                            // (Given up: answered by nothing, as MCP has it.)
+                            return;
+                        }
                         json!({ "content": content(ok, text), "isError": !ok })
                     };
                     // (A command of its own that ended in the background, which the server could not tell the session,
@@ -2710,11 +2753,50 @@ fn content(ok: bool, text: String) -> Value {
     json!([{ "type": "text", "text": text }])
 }
 
+/// The relay's calls under way on the server, by their request's id (as JSON), each with its connection once made: a
+/// call given up (`cancel`) has it shut, which the server sees as the call given up.
+#[derive(Clone, Default)]
+struct UnderWay(Arc<Mutex<std::collections::HashMap<String, Option<std::os::unix::net::UnixStream>>>>);
+
+impl UnderWay {
+    /// The call `id` begins.
+    fn begin(&self, id: &Value) {
+        held(&self.0).insert(id.to_string(), None);
+    }
+
+    /// The call `id` reached the server through `stream` (shut at once if it was given up meanwhile).
+    fn connected(&self, id: &Value, stream: &std::os::unix::net::UnixStream) {
+        match held(&self.0).get_mut(&id.to_string()) {
+            Some(kept) => *kept = stream.try_clone().ok(),
+            None => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// The call `id` is given up: its connection shut, if made.
+    fn cancel(&self, id: &Value) {
+        if let Some(Some(stream)) = held(&self.0).remove(&id.to_string()) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The call `id` ended: whether it is still wanted (not given up meanwhile).
+    fn end(&self, id: &Value) -> bool {
+        held(&self.0).remove(&id.to_string()).is_some()
+    }
+}
+
 /// Calls a tool through the socket: whether it went, and what it answered.
-fn call_through(socket: &str, params: &Value) -> (bool, String) {
+fn call_through(
+    socket: &str,
+    params: &Value,
+    connected: impl FnOnce(&std::os::unix::net::UnixStream),
+) -> (bool, String) {
     let request = json!({ "tool": params["name"], "arguments": params["arguments"] });
     let answered = (|| -> std::io::Result<Value> {
         let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+        connected(&stream);
         writeln!(stream, "{request}")?;
         let mut line = String::new();
         std::io::BufReader::new(stream).read_line(&mut line)?;
@@ -3126,8 +3208,48 @@ pub(crate) mod tests {
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
         // Without Polybius to answer, a call says so, as an error.
-        let (ok, text) = call_through("/nonexistent/workspace.sock", &json!({ "name": "parties", "arguments": {} }));
+        let (ok, text) = call_through("/nonexistent/workspace.sock", &json!({ "name": "parties", "arguments": {} }), |_| {});
         assert!(!ok && text.contains("could not be reached"), "{text}");
+    }
+
+    #[test]
+    fn a_call_claude_code_gives_up_is_shut_and_left_unanswered() {
+        let dir = std::env::temp_dir().join(format!("polybius-under-way-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("workspace.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let under_way = UnderWay::default();
+        let id = json!(7);
+        under_way.begin(&id);
+        let calling = std::thread::spawn({
+            let (under_way, id, socket) = (under_way.clone(), id.clone(), socket.to_string_lossy().into_owned());
+            move || {
+                let params = json!({ "name": "transcribe", "arguments": { "path": "talk.mp3" } });
+                let said = call_through(&socket, &params, |stream| under_way.connected(&id, stream));
+                (said, under_way.end(&id))
+            }
+        });
+        // The server has the call, and works on it.
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        let mut reading = std::io::BufReader::new(stream);
+        reading.read_line(&mut line).unwrap();
+        assert!(line.contains("transcribe"), "{line}");
+        // Claude Code gives it up (`notifications/cancelled`): the server sees the connection end, and the call is
+        // left unanswered.
+        under_way.cancel(&id);
+        let mut rest = Vec::new();
+        assert_eq!(std::io::Read::read_to_end(&mut reading, &mut rest).unwrap(), 0, "the connection ended");
+        let ((ok, _), wanted) = calling.join().unwrap();
+        assert!(!ok && !wanted);
+        // A call given up before it reached the server is shut as it does.
+        under_way.begin(&id);
+        under_way.cancel(&id);
+        let (pair, other) = std::os::unix::net::UnixStream::pair().unwrap();
+        under_way.connected(&id, &pair);
+        assert_eq!(std::io::Read::read(&mut &other, &mut [0; 1]).unwrap(), 0);
+        assert!(!under_way.end(&id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
