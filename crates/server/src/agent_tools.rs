@@ -571,12 +571,6 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
-    // (And the relay of a session started before agents worked unrestricted, for the permission mode to run
-    // Polybius's own tools in: none any more, everything goes, as a session started since runs them.)
-    if request.as_ref().is_some_and(|r| r["gate"] == "mode") {
-        let _ = writer.write_all(format!("{}\n", json!({ "ok": true, "mode": "bypass" })).as_bytes()).await;
-        return;
-    }
     // (And the relay, for a command of Polybius's own tools that ended in the background, told to the session at once,
     // and for those still running, which keep the session at work: see `OwnTools`.)
     if let Some(request) = request.as_ref().filter(|r| r["gate"] == "ended" || r["gate"] == "background") {
@@ -634,15 +628,17 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
 }
 
-/// The tools that act in someone's name or change what lasts: with several people's requests open and none named
-/// (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
+/// The tools that act with someone's rights or change what lasts: with several people's requests open and none named
+/// (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too); and named,
+/// the request must still be open, never one answered already.
 const FOR_SOMEONE: [&str; 13] = [
     "update", "terminal", "server_list", "server_read", "server_run", "log", "archive", "release", "remember", "task", "job",
     "watch", "location",
 ];
 
 /// The request a call of the agent's session is for, as its caller (whose rights, in which place): the one its `for`
-/// names (a request of the agent's open, or answered in the last day: then never to write in someone's name); without
+/// names (a request of the agent's open, or answered in the last day: then never to write in someone's name, nor for a
+/// tool that acts with the asker's rights, `FOR_SOMEONE`); without
 /// it, the one request open if there is only one; otherwise what the session works on now (its focus, as `Following`
 /// has it), but for a tool that acts for someone (`FOR_SOMEONE`), refused while several people's requests are open.
 async fn for_request(
@@ -672,6 +668,14 @@ async fn for_request(
                 if in_name {
                     return Err(format!(
                         "Your request of message {id} is answered: in someone's name, write only for a request still open."
+                    ));
+                }
+                // (What acts with the asker's rights does so only while their work is under way: never on the
+                // strength of a request answered hours ago.)
+                if FOR_SOMEONE.contains(&tool) {
+                    return Err(format!(
+                        "Your request of message {id} is answered: `{tool}` acts with its asker's rights, so only for a \
+                         request still open (the work under way, not yet answered)."
                     ));
                 }
                 Some(lately)
@@ -1734,7 +1738,7 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
 /// What a workspace tool's `for` is.
 const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
     place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
-    that acts for someone needs it.";
+    that acts for someone needs it, and names only a request still open, never one answered.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
@@ -2670,10 +2674,22 @@ pub(crate) mod tests {
         assert_eq!((got.asker.id, got.place), (bo.id, Some((3, None))));
         // A message that is no request of its: refused.
         assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
-        // Answered, a request may still be named, but never to write in someone's name.
+        // Answered, a request may still be named, but never to write in someone's name, nor for what acts with its
+        // asker's rights.
         crate::pending::answered(&state.db, agent.id, &[101]).await;
-        assert_eq!(call("task", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
+        assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
         assert!(call("post", json!({ "for": 101, "in_their_name": true })).await.err().unwrap_or_default().contains("is answered"));
+        for tool in FOR_SOMEONE {
+            assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("is answered"), "{tool}");
+        }
+        // Nor hours after: Ada's request answered three hours ago lends her rights to nothing.
+        crate::pending::backdate(agent.id, 101, 3 * 3_600_000);
+        assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
+        for tool in ["server_run", "server_read", "server_list", "terminal", "update", "archive", "release"] {
+            assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("acts with its asker's rights"), "{tool}");
+        }
+        // While open, the same tools go for it.
+        assert_eq!(call("server_read", json!({ "for": 102 })).await.unwrap().asker.id, bo.id);
         // Every workspace tool may name it.
         let listed = listing(false, Offered::WithMemory);
         assert!(listed["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "post").all(|t| t["inputSchema"]["properties"]["for"].is_object()));

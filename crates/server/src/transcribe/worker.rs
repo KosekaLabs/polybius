@@ -207,6 +207,13 @@ pub async fn follow(state: &AppState) {
     if resident.is_some() {
         return;
     }
+    // (Each file is checked as it is loaded: one that is not the model's, as its revision has it, is removed and fetched
+    // again.)
+    if !super::intact(&models).await {
+        drop(resident);
+        super::download_soon(models);
+        return;
+    }
     now().loading = true;
     let loaded = spawn(&super::folder(&models)).await;
     now().loading = false;

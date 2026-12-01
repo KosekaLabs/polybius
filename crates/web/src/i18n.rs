@@ -681,6 +681,10 @@ mod tests {
     #[test]
     fn every_sentence_has_its_translations() {
         let mut used: HashMap<String, String> = HashMap::new();
+        // (This file's own sentences, which its scan leaves aside with its tests' examples: `compact`'s units.)
+        for key in ["{n}K", "{n}M"] {
+            used.insert(key.to_owned(), "i18n.rs".to_owned());
+        }
         for (path, source) in sources() {
             if path.ends_with("i18n.rs") {
                 continue;
@@ -706,14 +710,12 @@ mod tests {
             assert!(missing.is_empty(), "sentences without a translation in locales/{}.json:\n{}", language.code(), {
                 missing.into_iter().collect::<Vec<_>>().join("\n")
             });
-            // An entry no code asks for any more is only a warning: it may come back, or be one a branch adds.
+            // An entry no code asks for any more fails too (CI passes with no warning, and a test's warning is never
+            // seen): it goes, and comes back with the code that says it again.
             let unused: BTreeSet<&String> = table.keys().filter(|k| !used.contains_key(*k)).collect();
-            if !unused.is_empty() {
-                eprintln!("warning: entries of locales/{}.json no code uses ({}):", language.code(), unused.len());
-                for key in unused {
-                    eprintln!("  {key:?}");
-                }
-            }
+            assert!(unused.is_empty(), "entries of locales/{}.json no code uses ({}):\n{}", language.code(), unused.len(), {
+                unused.iter().map(|key| format!("  {key:?}")).collect::<Vec<_>>().join("\n")
+            });
         }
     }
 

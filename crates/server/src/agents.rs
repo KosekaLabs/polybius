@@ -621,7 +621,7 @@ async fn choose_with(
             return Err(ApiError::BadRequest(if api {
                 words("This model offers no effort {effort}.").with("effort", effort)
             } else {
-                "The effort is low, medium, high, xhigh (extra) or max.".into()
+                words("The effort is low, medium, high, xhigh (extra) or max.")
             }));
         }
     }

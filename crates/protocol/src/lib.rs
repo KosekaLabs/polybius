@@ -615,7 +615,7 @@ pub fn clean_clock(raw: &str) -> Result<String, &'static str> {
     match raw.trim() {
         "" => Ok(String::new()),
         code @ ("24" | "12") => Ok(code.to_owned()),
-        _ => Err("A clock is 24 or 12 hours."),
+        _ => Err(crate::words::phrase("A clock is 24 or 12 hours.")),
     }
 }
 

@@ -1,8 +1,9 @@
 //! The agent at work in the workspace. It lives in the workspace: asked in a channel or in a direct conversation, the
 //! agent (Claude Code on the server) starts there, with the whole picture: the workspace's own instructions
-//! (`AGENTS.md` at its root, read before anything else), every channel's repository with its history (read only), and
-//! its own copy of every channel's repository (`copies/<agent>` in the channel's folder, on the main branch), where it
-//! reads and changes files, runs commands, builds and tests. What it commits then comes into the channels'
+//! (`AGENTS.md` at its root, read before anything else), and for each channel it is a member of the channel's
+//! repository with its history (read only) and its own copy of it (`copies/<agent>@<place>` in the channel's folder,
+//! named after the place its session's process began in, on the main branch), where it reads and changes files, runs
+//! commands, builds and tests. What it commits then comes into the channels'
 //! repositories (onto their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each
 //! channel like any push, and its answer is posted where it was asked. Only commits for someone who asked for the work
 //! and may change the channel, authored by them or by the agent, come in so; any other waits on a branch of its own
@@ -815,7 +816,6 @@ fn instructions(
     agent: &Agent,
     workspace: &str,
     own: &Identity,
-    in_name_of: Option<&str>,
     copies: &[Copy],
     view: &view::View,
     heads: &str,
@@ -841,19 +841,15 @@ fn instructions(
     // (The agent's one session works for many people: each commit names the person whose request it carries out.)
     let asked_by = "`Asked-by:` and the name of the person whose request it carries out (the notice's who)";
     // Who its commits are by: the agent, as git is set; Polybius makes each the person's its `Asked-by:` names, when
-    // they asked for the work (see `signed`), and holds for the heads anything else (see `authorship`).
-    let authored = match in_name_of {
-        Some(person) => format!(
-            "Your commits are authored by you, as git is set ({} <{}>), and come in as the person's their `Asked-by:` \
-             line names, when that person asked you for the work ({person} here): authored by them, by the name, address \
-             and key they chose for the agents' commits in their name, with you as the committer. What you commit on \
-             your own initiative, credit to yourself with a trailer line `Author: @{}`: it comes in as yours. ",
-            own.name, own.address, agent.username
-        ),
-        None => {
-            format!("Your commits are your own: git is set so that they are authored by you ({} <{}>). ", own.name, own.address)
-        }
-    };
+    // they asked for the work (see `signed`), and holds for the heads anything else (see `authorship`). (Nothing of one
+    // person's: the session works for everyone who asks it, and each request says who.)
+    let authored = format!(
+        "Your commits are authored by you, as git is set ({} <{}>), and come in as the person's their `Asked-by:` line \
+         names, when that person asked you for the work: authored by them, by the name, address and key they chose for \
+         the agents' commits in their name, with you as the committer. What you commit on your own initiative, credit to \
+         yourself with a trailer line `Author: @{}`: it comes in as yours. ",
+        own.name, own.address, agent.username
+    );
     let authored = format!(
         "{authored}Never set another author or committer, and never change who a commit is by. Attributing commits to \
          anyone else, re-attributing them or rewriting history is the workspace's heads' decision: if someone asks you \
@@ -1212,17 +1208,23 @@ async fn note_asked_for(state: &AppState, copy: &Copy) {
     }
 }
 
+/// Sets a copy of the agent's session up for everyone who asks it, whoever started its process (`asker`, in `place`):
+/// the agent commits as itself, and each commit comes in for whom its `Asked-by:` line names among those who asked the
+/// session lately (`askers`, which the session refreshes at each bringing in), as theirs when they are a person who
+/// asked for that work, by their settings and rights then (see `authorship`, `signed`).
+fn for_everyone(copy: &mut Copy, asker: &User, place: crate::jobs::Place) {
+    copy.author = None;
+    copy.asked_for = None;
+    copy.askers = vec![asker.id];
+    copy.in_their_name = true;
+    copy.place = Some(place);
+}
+
 /// For whom the last piece of work in a copy was, as noted (none: no person, or not known).
 async fn asked_for_earlier(state: &AppState, copy: &Copy) -> Option<User> {
     let noted = crate::db::setting(&state.db, &asked_for_key(copy)).await.ok().flatten()?;
     let id = noted.parse::<Id>().ok()?;
     crate::auth::user_by_id(&state.db, id).await.ok().flatten()
-}
-
-/// Whom the agent's commits are by, for work `asker` asked (`standing`: on its own schedule, in the admin's name):
-/// whoever asked, unless no person did (a scheduled wake-up, or the agent itself).
-fn author_for<'a>(asker: &'a User, me: &User, standing: bool) -> Option<&'a User> {
-    (!standing && !asker.is_agent && asker.id != me.id).then_some(asker)
 }
 
 /// Node and npm for the container (at `/opt/node` there, read only): the server's, in `POLYBIUS_NODE` or else
@@ -1235,9 +1237,9 @@ pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 
 /// The container's command: the agent's harness inside bubblewrap (what `harness` adds: its program, its folder and its
 /// environment, and its command line, see `harness::Launch`), in its working folder, seeing only what its view shows
-/// (see `view`): the copies of channels the asker may not change read only, its place's own inbox and sessions, a
-/// resident session's own copies. With its workspace tools, it reaches the
-/// workspace's people; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin lets it.
+/// (see `view`): its own copy of each channel it is a member of, with the channel's repository and data folder, and
+/// the agent's one inbox and session. With its workspace tools, it reaches the workspace's people; `gpu` gives it the
+/// graphics cards (see `agent_access::gpu_args`), when the admin lets it.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -1514,9 +1516,10 @@ pub(crate) async fn data_channels(state: &AppState, me: &User) -> Result<Vec<(Ch
         .collect())
 }
 
-/// Someone (`user`) joined or left a channel: if it is an agent, its session's container is made anew before its next
-/// turn (its copies and data folders are those of the channels it is a member of: its access to a channel is its own
-/// membership of it), its conversation going on. Its tools follow at once (see `agent_tools`).
+/// Someone (`user`) joined or left a channel, or the channel was made with them in it, archived or deleted: if it is an
+/// agent, its session's container is made anew before its next turn (its copies and data folders are those of the
+/// channels it is a member of: its access to a channel is its own membership of it), its conversation going on. Its
+/// tools follow at once (see `agent_tools`). Every change to an agent's channels comes here, wherever its session began.
 pub async fn membership_changed(state: &AppState, user: Id) {
     let agent = crate::auth::user_by_id(&state.db, user).await.ok().flatten().filter(|u| u.is_agent);
     if let Some(agent) = agent
@@ -1526,21 +1529,25 @@ pub async fn membership_changed(state: &AppState, user: Id) {
     }
 }
 
-/// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
-/// answered yet is forgotten, its pieces of work under way there are stopped (what they did comes in onto a branch of
-/// its own, as with any stop, while the repository is there) and its sessions there closed. Waits until they have
-/// ended, `within` at most.
-pub async fn leave_channel(state: &AppState, channel_id: Id, who: &str, within: Duration) {
+/// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what was asked there
+/// and not answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on),
+/// and each agent's session lets go of its copy of the channel (what it holds there coming in first, while the
+/// repository stays: archived), wherever its process began; then every agent that was in it (`members`) has its
+/// channels changed (see `membership_changed`). Waits until the work there has ended, `within` at most.
+pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
     crate::pending::forget_channel(&state.db, channel_id).await;
     crate::jobs::stop_in(channel_id, who);
     let ended = async {
-        session::close_in(channel_id).await;
+        session::let_go(channel_id, !deleted).await;
         while crate::jobs::under_way_in(channel_id) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
     if tokio::time::timeout(within, ended).await.is_err() {
         tracing::warn!("The agent's work in channel {channel_id} did not end in time: it ends on its own");
+    }
+    for member in members {
+        membership_changed(state, *member).await;
     }
 }
 
@@ -1619,23 +1626,17 @@ async fn set_up_with(
     me: &User,
     channel: &Channel,
     asker: &User,
-    author: Option<&User>,
     job: &crate::jobs::Job,
     mut copies: Vec<Copy>,
 ) -> Result<Setup, String> {
     ready_tools(&state.layout)?;
     let identity = Identity::of(me, &state.public_origin);
-    // What it commits in the copies it may change is by whoever asked (if anyone did), by the name and address they
-    // chose, the agent the committer; unless they would rather the agents commit in their own names (see `signing`).
-    // The agent commits as itself; each commit is for whom its `Asked-by:` line names, and comes in as theirs when
-    // they asked for the work (see `authorship`, `signed`).
-    let asked_for = author.cloned();
+    // The agent commits as itself, in every copy. Each commit is for whom its `Asked-by:` line names, decided as it
+    // comes in, among those who asked the session lately (refreshed at each bringing in): it comes in as theirs when
+    // they are a person who asked for that work, by the name, address and key they chose, as their settings and rights
+    // are then (see `authorship`, `signed`); never fixed by whoever started the session's process.
     for copy in copies.iter_mut().filter(|c| c.writable) {
-        copy.author = None;
-        copy.asked_for = asked_for.clone();
-        copy.askers = vec![asker.id];
-        copy.in_their_name = asked_for.is_some();
-        copy.place = Some(job.place());
+        for_everyone(copy, asker, job.place());
         if let Err(problem) = sign(state, copy).await {
             tracing::warn!("The agent's copy of channel {} does not name who asked: {problem}", copy.channel.id);
         }
@@ -1645,11 +1646,10 @@ async fn set_up_with(
     // opens them again there (see `keeper`).
     let thread_root = job.place().1;
     let sockets = state.layout.session_sockets(job.seat().agent);
-    // What its container shows (see `view`): its copies; the server folders the admin lets it reach (see
-    // `agent_access`), Polybius's own backups (its database and keys) hidden even inside them; the archived channels
-    // the admin lets it read for this request, their repositories alone (never a copy); each channel's data folder,
-    // written to for those who may change it, read only for its other people (see `channel_data`); and this place's
-    // own sessions, no other place's (a conversation never reads another's).
+    // What its container shows (see `view`): its copies of the channels it is a member of; the server folders the
+    // admin lets it reach (see `agent_access`), Polybius's own backups (its database and keys) hidden even inside them;
+    // the archived channels the admins let it read, their repositories alone (never a copy); the data folder of each
+    // channel it is a member of (see `channel_data`); and the agent's one session.
     let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
     let folders = crate::agent_access::folders(state, me.id).await;
     let mounts = crate::agent_access::mounts(&state.layout, &me.username, &channels, &folders);
@@ -1685,11 +1685,11 @@ async fn set_up_with(
         Some(memory) => view.with_memory(&memory.core, &memory.hidden),
         None => view,
     };
-    // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
+    // Its workspace tools, each call for a request of its (see `agent_tools`), and where it answers through them.
     let folders = view.folders(&state.layout);
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
-    // (With those that read the server, when an admin lets it and lets it for this asker: see `server_read`.)
-    let reads_server = crate::server_read::offered(state, me, asker).await;
+    // (With those that read the server, when an admin lets it at all, whoever started it: see `server_read`.)
+    let reads_server = crate::server_read::offered(state, me).await;
     let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok()
@@ -1735,7 +1735,6 @@ async fn set_up_with(
         agent,
         &workspace,
         &identity,
-        author.map(|person| person.display_name.as_str()),
         &copies,
         &view,
         &heads,
@@ -3493,6 +3492,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_another_agent_started_brings_a_persons_commits_in_in_their_name() {
+        let (state, data) = landing_workspace("for-everyone").await;
+        let added = "INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('aria', 'Aria', 'agent', 1, 0)";
+        state.db.conn().await.execute(added, ()).await.unwrap();
+        let (channel, repo, tree, base) = channel_with(&state, "everyone", &[("a.rs", "fn a() {}\n")]).await;
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
+        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let user = |id: Id| {
+            let state = &state;
+            async move { crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap() }
+        };
+        let (bo, claude, aria) = (user(2).await, user(3).await, user(4).await);
+        let place = (channel.id, None);
+        // The session's process began with another agent's message, Aria's: its copy as `set_up_with` makes it.
+        let mut copy = Copy {
+            channel: channel.clone(),
+            repo: repo.clone(),
+            path: repo.clone(),
+            name: view::name(&channel),
+            main: "dev".into(),
+            base: base.clone(),
+            writable: true,
+            author: None,
+            asked_for: None,
+            askers: Vec::new(),
+            in_their_name: false,
+            place: None,
+            own: None,
+        };
+        for_everyone(&mut copy, &aria, place);
+        // Then Bo asks the same session: those it works for, as it brings its work in.
+        copy.askers = vec![aria.id, bo.id];
+        let message = "fix: a, for Bo\n\nAsked-by: Bo";
+        let tip = agent_commits(&tree, &repo, &agent_as(&state, None).await, &base, &[(&[("a.rs", "fn a() { 1 }\n")], message)]);
+        let identity = Identity::of(&claude, &state.public_origin);
+        let now = dev_as_it_is(&state, &channel, &repo, &base).await;
+        let done = land(&state, &repo, &copy, &claude, "Bo", &identity, &now, &tip, Landing::Main).await.unwrap();
+        assert!(done.onto_main, "{}", done.said.english());
+        // His commit comes in as his, signed with his key, as his settings say.
+        let bo_at = Identity::of(&bo, &state.public_origin);
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Bo|{a}|Bo|{a}|G", a = bo_at.address));
+        assert_eq!(message_of(&repo, "dev"), message);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn an_author_line_credits_whom_it_names_at_once_when_a_head_asked() {
         use axum::{
             Json,
@@ -4451,7 +4498,6 @@ pub(crate) mod tests {
             &agent,
             "",
             &own,
-            None,
             std::slice::from_ref(&copy),
             &shown,
             "",
@@ -4484,33 +4530,19 @@ pub(crate) mod tests {
         for gone in ["Phased Versioning", "Conventional Commits", "on dev", "no main or master", "plan mode", "ExitPlanMode"] {
             assert!(!bypass.contains(gone), "{gone}");
         }
-        // Whom its commits are by: whoever asked or itself, never anyone else, which the admin alone decides.
+        // Whom its commits are by: whoever asked or itself, never anyone else, which the admin alone decides; and
+        // nothing of one person's, whoever started the session.
         let host = own.address.clone();
-        assert!(
-            bypass
-                .contains(&format!("Your commits are your own: git is set so that they are authored by you (Claude <{host}>)"))
-        );
-        let for_ada = instructions(
-            &agent,
-            "",
-            &own,
-            Some("Ada"),
-            std::slice::from_ref(&copy),
-            &shown,
-            "",
-            None,
-            None,
-        );
-        assert!(for_ada.contains(&format!("Your commits are authored by you, as git is set (Claude <{host}>)")));
-        assert!(for_ada.contains("when that person asked you for the work (Ada here)"), "{for_ada}");
-        assert!(for_ada.contains("credit to yourself with a trailer line `Author: @claude`"), "{for_ada}");
-        for words in [&bypass, &for_ada] {
-            assert!(words.contains("Never set another author or committer"), "{words}");
-            assert!(words.contains("re-attributing them or rewriting history is the workspace's heads' decision"), "{words}");
-            assert!(words.contains("waits on a branch of its own, on a card, until a head approves or denies it"));
-            assert!(words.contains("made for someone who may not change the channel"), "{words}");
-            assert!(words.contains("It only ever adds to a channel's history, never rewrites it."));
-        }
+        assert!(bypass.contains(&format!("Your commits are authored by you, as git is set (Claude <{host}>)")));
+        assert!(bypass.contains("when that person asked you for the work: authored by them"), "{bypass}");
+        assert!(!bypass.contains(" here)"), "{bypass}");
+        assert!(bypass.contains("credit to yourself with a trailer line `Author: @claude`"), "{bypass}");
+        let words = &bypass;
+        assert!(words.contains("Never set another author or committer"), "{words}");
+        assert!(words.contains("re-attributing them or rewriting history is the workspace's heads' decision"), "{words}");
+        assert!(words.contains("waits on a branch of its own, on a card, until a head approves or denies it"));
+        assert!(words.contains("made for someone who may not change the channel"), "{words}");
+        assert!(words.contains("It only ever adds to a channel's history, never rewrites it."));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4526,7 +4558,7 @@ pub(crate) mod tests {
         };
         let own = Identity::of(&me, "https://host.example");
         let shown = plain_view(&state.layout, &[], &[]);
-        let told = |tools: Option<String>| instructions(&agent, "", &own, None, &[], &shown, "", tools, None);
+        let told = |tools: Option<String>| instructions(&agent, "", &own, &[], &shown, "", tools, None);
         let with = told(Some("Your workspace tools.".into()));
         assert!(with.contains("each request says its place and who asked. Messages from people reach you as notices"), "{with}");
         assert!(with.contains("read it at once and acknowledge it there at once"), "{with}");
@@ -4541,7 +4573,6 @@ pub(crate) mod tests {
             &agent,
             "",
             &own,
-            None,
             &[],
             &shown,
             "",
@@ -4571,7 +4602,6 @@ pub(crate) mod tests {
             &agent,
             "",
             &own,
-            None,
             &[],
             &shown,
             "",
@@ -4602,24 +4632,6 @@ pub(crate) mod tests {
         assert_eq!(merged_in_words(&subjects(&["Fix the thing"]), "Claude"), "\"Fix the thing\"");
         assert_eq!(merged_in_words(&subjects(&["docs: x", "fix: y", "fix: z"]), "Claude"), "\"docs: x\" (and 2 more commits)");
         assert_eq!(merged_in_words(&[], "Claude"), "Claude's work");
-    }
-
-    #[test]
-    fn commits_are_by_whoever_asked_unless_no_person_did() {
-        let party = |id: i64, is_agent: bool| -> User {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "username": format!("u{id}"), "display_name": format!("U{id}"), "role": if id == 1 { "head" } else { "member" },
-                "is_agent": is_agent,
-            }))
-            .unwrap()
-        };
-        let (admin, member, agent, other_agent) = (party(1, false), party(2, false), party(3, true), party(4, true));
-        assert_eq!(author_for(&member, &agent, false).map(|u| u.id), Some(2));
-        assert_eq!(author_for(&admin, &agent, false).map(|u| u.id), Some(1));
-        // A scheduled wake-up, in the admin's name, is the agent's own; so is what an agent asks.
-        assert!(author_for(&admin, &agent, true).is_none());
-        assert!(author_for(&agent, &agent, false).is_none());
-        assert!(author_for(&other_agent, &agent, false).is_none());
     }
 
     #[test]

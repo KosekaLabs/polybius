@@ -5,7 +5,7 @@
 
 use std::path::{Component, Path as FsPath, PathBuf};
 
-use polybius_protocol::words::Words;
+use polybius_protocol::words::{Words, words};
 
 use crate::{
     AppState,
@@ -22,29 +22,29 @@ pub enum Kept {
 impl Kept {
     fn full_path(self) -> Words {
         match self {
-            Kept::Backups => "Give the backups' folder as a full path (/var/backups/polybius, say).".into(),
-            Kept::Archive => "Give the archive's folder as a full path (/archive/polybius, say).".into(),
+            Kept::Backups => words("Give the backups' folder as a full path (/var/backups/polybius, say)."),
+            Kept::Archive => words("Give the archive's folder as a full path (/archive/polybius, say)."),
         }
     }
 
     fn inside(self) -> Words {
         match self {
-            Kept::Backups => "Backups go outside the workspace's own folder.".into(),
-            Kept::Archive => "The archive goes outside the workspace's own folder.".into(),
+            Kept::Backups => words("Backups go outside the workspace's own folder."),
+            Kept::Archive => words("The archive goes outside the workspace's own folder."),
         }
     }
 
     fn web(self) -> Words {
         match self {
-            Kept::Backups => "Backups cannot go where the web client is served from.".into(),
-            Kept::Archive => "The archive cannot go where the web client is served from.".into(),
+            Kept::Backups => words("Backups cannot go where the web client is served from."),
+            Kept::Archive => words("The archive cannot go where the web client is served from."),
         }
     }
 
     fn not_own(self) -> Words {
         match self {
-            Kept::Backups => "Choose a folder of Polybius's own, empty at first: make a polybius folder in your backups' folder (/var/backups/polybius, say).".into(),
-            Kept::Archive => "Choose a folder of Polybius's own, empty at first: make a polybius folder in your archives' folder (/archive/polybius, say).".into(),
+            Kept::Backups => words("Choose a folder of Polybius's own, empty at first: make a polybius folder in your backups' folder (/var/backups/polybius, say)."),
+            Kept::Archive => words("Choose a folder of Polybius's own, empty at first: make a polybius folder in your archives' folder (/archive/polybius, say)."),
         }
     }
 }
