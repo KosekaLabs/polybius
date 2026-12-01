@@ -247,17 +247,38 @@ pub async fn keep_undelivered(state: &AppState, agent: &User, channel: &Channel,
     true
 }
 
-/// For whom a notice of the agent `agent`'s, following up `asker`'s request of the message `request` (if any), is told
-/// now, following up which request, and what its words add of it (see `agent_jobs::tell`, `retry_once`). A follow-up
-/// lasts as long as the request it follows: while it is open or was answered in the last day (see
-/// `pending::followed_up`), it follows it up, for its asker, the words naming it; past that, or with its asker gone, it
-/// is a plain notice, the agent's own, which follows no one's request up (a job set again on each follow-up would
-/// otherwise keep its asker's name going for ever), the words saying why. Set for no request, it is told for its asker,
-/// while they are there.
-pub async fn told_for(state: &AppState, agent: &User, asker: Id, request: Option<Id>) -> (User, Option<Id>, Option<String>) {
+/// For whom a notice of the agent `agent`'s, set in the conversation `channel_id` following up `asker`'s request of
+/// the message `request` (if any), is told now, following up which request, and what its words add of it (see
+/// `agent_jobs::tell`, `retry_once`). A follow-up lasts as long as the request it follows: while it is open or was
+/// answered in the last day (see `pending::followed_up`), it follows it up, for its asker, the words naming it; past
+/// that, or with its asker gone from the workspace or out of that conversation (taken out of the channel: nothing of
+/// it is theirs any more), it is a plain notice, the agent's own, which follows no one's request up (a job set again
+/// on each follow-up would otherwise keep its asker's name going for ever), the words saying why. Set for no request,
+/// it is told for its asker, while they are there.
+pub async fn told_for(
+    state: &AppState,
+    agent: &User,
+    asker: Id,
+    request: Option<Id>,
+    channel_id: Id,
+) -> (User, Option<Id>, Option<String>) {
     let asker = crate::auth::user_by_id(&state.db, asker).await.ok().flatten();
     let own = |why: String| (agent.clone(), None, Some(why));
     let on_its_own = "it follows no one's request up, and what you do of it is on your own account";
+    // (Its asker no longer in the conversation it was set in, or that conversation gone or not to be read: as gone.)
+    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
+    if let Some(asker) = &asker
+        && asker.id != agent.id
+        && !channel.as_ref().is_some_and(|c| c.members.contains(&asker.id))
+    {
+        let named =
+            channel.as_ref().map_or_else(|| "the conversation it was set in".to_owned(), crate::agent_tools::named_place);
+        let what = match request {
+            Some(request) => format!("@{}'s request of message {request}", asker.username),
+            None => format!("@{}", asker.username),
+        };
+        return own(format!("It was set for {what}, who is no longer in {named}: {on_its_own}."));
+    }
     match (asker, request) {
         (Some(asker), None) => (asker, None, None),
         (Some(asker), Some(request)) if crate::pending::followed_up(&state.db, agent.id, request).await => {
@@ -358,7 +379,7 @@ async fn retry_once(state: &AppState) {
         };
         // (For whom, and following up which request, read again now: a request it followed up may be past its window,
         // its asker gone; then it is the agent's own, and its words say so.)
-        let (whom, followed, why) = told_for(state, &agent, asker, request).await;
+        let (whom, followed, why) = told_for(state, &agent, asker, request, channel_id).await;
         let mut said =
             format!("(Your session could not start to be told this at first: Polybius tells you again now.)\n{words}");
         if (whom.id, followed) != (asker, request)
@@ -462,7 +483,8 @@ mod tests {
     }
 
     /// A notice following up a request is told for its asker while that request is followed up; past its window, or
-    /// with its asker gone, it is the agent's own, its words saying why; one for no request, for its asker.
+    /// with its asker gone or out of the channel it was set in, it is the agent's own, its words saying why; one for no
+    /// request, for its asker.
     #[tokio::test]
     async fn a_notice_follows_its_request_up_only_while_that_request_is_followed_up_and_its_asker_is_there() {
         let (state, data, users) = crate::agent_tools::tests::workspace("told-for").await;
@@ -470,32 +492,47 @@ mod tests {
         let gone = 999;
         let place = (3, None);
         // For no request: for its asker, nothing added; its asker gone, the agent's own.
-        let (whom, request, why) = told_for(&state, agent, bo.id, None).await;
+        let (whom, request, why) = told_for(&state, agent, bo.id, None, 3).await;
         assert_eq!((whom.id, request, why), (bo.id, None, None));
-        let (whom, request, why) = told_for(&state, agent, gone, None).await;
+        let (whom, request, why) = told_for(&state, agent, gone, None, 3).await;
         assert_eq!((whom.id, request), (agent.id, None));
         assert!(why.unwrap().contains("no longer in the workspace"));
+        // Its asker not in the channel it was set in (taken out of it, or never in it), or that channel gone: the
+        // agent's own.
+        let (whom, request, why) = told_for(&state, agent, bo.id, None, 2).await;
+        assert_eq!((whom.id, request), (agent.id, None));
+        assert!(why.unwrap().contains("@bo, who is no longer in #design"));
+        let (whom, _, why) = told_for(&state, agent, bo.id, None, 99).await;
+        assert!(whom.id == agent.id && why.unwrap().contains("no longer in the conversation it was set in"));
         // For a request open, then answered within the day: it follows it up, for its asker, naming it.
         crate::pending::accept(&state.db, 41, place, bo.id, agent.id).await;
-        let (whom, request, why) = told_for(&state, agent, bo.id, Some(41)).await;
+        let (whom, request, why) = told_for(&state, agent, bo.id, Some(41), 3).await;
         assert_eq!((whom.id, request), (bo.id, Some(41)));
         assert!(why.unwrap().contains("names it with `for` (41)"));
         crate::pending::answered(&state.db, agent.id, &[41]).await;
-        assert_eq!(told_for(&state, agent, bo.id, Some(41)).await.1, Some(41));
+        assert_eq!(told_for(&state, agent, bo.id, Some(41), 3).await.1, Some(41));
         // Its asker gone: the agent's own, though the request is still followed up.
-        let (whom, request, why) = told_for(&state, agent, gone, Some(41)).await;
+        let (whom, request, why) = told_for(&state, agent, gone, Some(41), 3).await;
         assert_eq!((whom.id, request), (agent.id, None));
         assert!(why.unwrap().contains("someone no longer in the workspace"));
         // Answered more than a day ago (a follow-up never answers it again, so a chain of jobs set from its follow-ups
         // ends there too), or never kept: the agent's own.
         crate::pending::backdate(&state.db, agent.id, 41, 25 * 3_600_000).await;
-        let (whom, request, why) = told_for(&state, agent, bo.id, Some(41)).await;
+        let (whom, request, why) = told_for(&state, agent, bo.id, Some(41), 3).await;
         assert_eq!((whom.id, request), (agent.id, None));
         let why = why.unwrap();
         assert!(why.contains("no longer open nor answered in the last day") && !why.contains("names it with"), "{why}");
         crate::pending::answered(&state.db, agent.id, &[41]).await;
-        assert_eq!(told_for(&state, agent, bo.id, Some(41)).await.1, None, "answering it again moves nothing");
-        assert_eq!(told_for(&state, agent, bo.id, Some(99)).await.1, None);
+        assert_eq!(told_for(&state, agent, bo.id, Some(41), 3).await.1, None, "answering it again moves nothing");
+        assert_eq!(told_for(&state, agent, bo.id, Some(99), 3).await.1, None);
+        // Followed up, but its asker taken out of the channel since: the agent's own.
+        crate::pending::accept(&state.db, 42, place, bo.id, agent.id).await;
+        assert_eq!(told_for(&state, agent, bo.id, Some(42), 3).await.1, Some(42));
+        let out = "DELETE FROM members WHERE channel_id = 3 AND user_id = ?1";
+        state.db.conn().await.execute(out, [bo.id]).await.unwrap();
+        let (whom, request, why) = told_for(&state, agent, bo.id, Some(42), 3).await;
+        assert_eq!((whom.id, request), (agent.id, None));
+        assert!(why.unwrap().contains("@bo's request of message 42, who is no longer in #team"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

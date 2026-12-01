@@ -420,6 +420,9 @@ enum Note {
     /// A channel is no longer the agent's (archived or deleted): the session lets go of its copy of it, bringing in
     /// first what it holds when asked (`bring`: the channel stays, archived), and says so on `done` (see `let_go`).
     LetGo { channel: Id, bring: bool, done: tokio::sync::oneshot::Sender<()> },
+    /// The agent was taken out of a channel: what its containers show of it is taken away at once, in order with what
+    /// brings it back (`BackIn`, `LetGo`), and it says so on `done` (see `Task::withdraw`).
+    Withdraw { channel: Box<Channel>, done: tokio::sync::oneshot::Sender<()> },
 }
 
 pub(crate) use queued::Queued;
@@ -1407,6 +1410,22 @@ pub(super) async fn let_go_of(agent: Id, channel_id: Id) {
     let_go_in(session, channel_id, true).await;
 }
 
+/// Has the agent `agent`'s session take what its containers show of `channel`, which it was taken out of, away from
+/// them at once, in order with what brings it back (see `Task::withdraw`). Answers whether its task did: false with no
+/// session of its, or one that finished first (the caller does it then).
+pub(super) async fn withdraw_of(agent: Id, channel: &Channel) -> bool {
+    let Some(handle) = handles().get(&agent).cloned() else { return false };
+    let (done, said) = tokio::sync::oneshot::channel();
+    if handle.notes.send(Note::Withdraw { channel: Box::new(channel.clone()), done }).is_err() {
+        return false;
+    }
+    let mut finished = handle.done.clone();
+    tokio::select! {
+        said = said => said.is_ok(),
+        _ = finished.wait_for(|done| *done) => false,
+    }
+}
+
 /// `let_go`, for the sessions `sessions`.
 async fn let_go_in(sessions: Vec<Arc<Handle>>, channel_id: Id, bring: bool) {
     let each = sessions.into_iter().map(|handle| async move {
@@ -2320,6 +2339,10 @@ impl Task {
                     self.let_go(channel, bring).await;
                     let _ = done.send(());
                 }
+                Wake::Noted(Note::Withdraw { channel, done }) => {
+                    self.withdraw(&channel).await;
+                    let _ = done.send(());
+                }
                 Wake::Noted(Note::Restart) => {
                     self.restarting = true;
                     resident::stop(self.at.agent);
@@ -2666,12 +2689,12 @@ impl Task {
             Membership::Unknown => return self.let_go_later(channel_id, bring),
             Membership::Out => {}
         }
-        // (What its containers showed of it was taken away already, see `work::withdraw_channel`: the jobs it starts from
-        // now on never have it either.)
+        // (What its containers showed of it was taken away already, see `withdraw`: the jobs it starts from now on never
+        // have it either.)
         if let Some(tools) = &self.tools
             && let Some(jail) = tools.jail()
         {
-            tools.set_jail(Some(jail.without(&crate::withdraw::of_channel(&self.copies[index].name))));
+            tools.set_jail(Some(jail.without(&crate::withdraw::of_channel(&self.state.layout, &self.copies[index].channel))));
         }
         let marked = self.marked.contains(&channel_id);
         let commits = if marked { Landing::Branch("stopped") } else { Landing::Main };
@@ -2695,6 +2718,34 @@ impl Task {
         }
         tracing::info!("{}'s session let go of its copy of channel {channel_id}, no longer its", self.me.username);
         resident::renew_when_idle(self.at.agent);
+    }
+
+    /// Takes what the agent's containers show of `channel`, which it was taken out of, away from them at once (its
+    /// session's and its jobs', see `work::withdraw_channel`), and keeps the jobs it starts from now on from having it,
+    /// in order with what brings it back (`back_in`, `let_go`): its membership read just before, added back meanwhile
+    /// (or whether it works there not known), nothing is taken. Added back while it was taken away (its membership read
+    /// again after), its jobs have it again, and its container is made anew showing it once it is idle.
+    async fn withdraw(&self, channel: &Channel) {
+        if membership(&self.state, self.me.id, channel.id).await != Membership::Out {
+            return;
+        }
+        let folders = crate::withdraw::of_channel(&self.state.layout, channel);
+        let jail = self.tools.as_ref().and_then(|tools| tools.jail());
+        if let (Some(tools), Some(jail)) = (&self.tools, &jail) {
+            tools.set_jail(Some(jail.without(&folders)));
+        }
+        super::withdraw_channel(&self.state, self.me.id, channel, &folders).await;
+        if membership(&self.state, self.me.id, channel.id).await == Membership::Member {
+            tracing::info!(
+                "{} works in channel {} again, added back while it was taken away: its container is made anew once idle",
+                self.me.username,
+                channel.id
+            );
+            if let (Some(tools), Some(jail)) = (&self.tools, jail) {
+                tools.set_jail(Some(jail));
+            }
+            resident::renew_when_idle(self.at.agent);
+        }
     }
 
     /// Whether the agent works again in the channel `channel_id` it was taken out of (see `Shared::left`), its
@@ -3658,6 +3709,64 @@ pub(crate) mod tests {
         }
     }
 
+    /// Taken out of a channel, the agent's containers lose it through its session's task, in order with what brings it
+    /// back: its membership read first (still in it, nothing is taken), then the jobs it starts lose it too.
+    #[tokio::test]
+    async fn taken_out_of_a_channel_its_containers_lose_it_through_its_task() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-withdraw").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let mut task = task_for(&state, agent, ada, &general, Seat::new((general.id, None), agent.id), false);
+        let caller =
+            crate::agent_tools::Caller { place: Some((general.id, None)), ..crate::agent_tools::tests::caller(&users, 0) };
+        let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
+        let folders = crate::withdraw::of_channel(&state.layout, &team);
+        let data = folders[0].join("data");
+        let jail: crate::agent_jobs::Jail = serde_json::from_value(serde_json::json!({
+            "program": "sh",
+            "args": ["--bind", data, "/workspace/team.data", "--bind", "/srv/home", "/home/claude", "true"],
+            "binds": [["/workspace/team.data", data], ["/home/claude", "/srv/home"]],
+            "masks": [],
+            "home": "/home/claude",
+            "hidden": [],
+        }))
+        .unwrap();
+        tools.set_jail(Some(jail.clone()));
+        task.tools = Some(tools);
+        let jail_now = |task: &Task| task.tools.as_ref().unwrap().jail();
+        // Still in it (added back before its task got to it): nothing is taken.
+        task.withdraw(&team).await;
+        assert!(crate::work::withdrawn::of(&state).is_empty());
+        assert_eq!(jail_now(&task), Some(jail.clone()));
+        // Out of it: its containers lose it, and the jobs it starts from now on never have it.
+        let conn = state.db.conn().await;
+        conn.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (team.id, agent.id)).await.unwrap();
+        drop(conn);
+        task.withdraw(&team).await;
+        assert_eq!(crate::work::withdrawn::of(&state), [(agent.id, team.id, folders.clone())]);
+        assert_eq!(jail_now(&task), Some(jail.without(&folders)));
+        assert_ne!(jail.without(&folders), jail, "the channel's binds are gone from it");
+        assert!(!resident::renewing(agent.id), "made anew by its caller only (see `membership_changed`)");
+        // Through its handle: its task takes the note in order, and says so; with no task, the caller does it.
+        let (notes, mut noted) = mpsc::unbounded_channel();
+        let (_finished, done) = watch::channel(false);
+        handles().insert(agent.id, handle_with(&state, &general, (general.id, None), agent, ada, Vec::new(), notes, done));
+        let answered = tokio::spawn(async move {
+            let Some(Note::Withdraw { channel, done }) = noted.recv().await else { panic!("its task is asked") };
+            let _ = done.send(());
+            channel.id
+        });
+        assert!(withdraw_of(agent.id, &team).await);
+        assert_eq!(answered.await.unwrap(), team.id);
+        handles().remove(&agent.id);
+        assert!(!withdraw_of(agent.id, &team).await, "no session: the caller does it");
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn a_channel_no_longer_the_agents_is_let_go_of_wherever_its_session_began() {
         use crate::resident::tests::{QUICK, fake_claude, folder, next};
@@ -3691,13 +3800,19 @@ pub(crate) mod tests {
         // first), and lives on. Its channels change only once the caller says so (the channel's rows changed), never
         // before.
         let within = Duration::from_secs(5);
-        crate::work::leave_channel(&state, general.id, false, "Ada", within).await;
+        crate::work::leave_channel(&state, general.id, &general.members, false, "Ada", within).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(resident::is_live(agent.id), "archiving where it began never ends the agent's session");
         assert!(!resident::renewing(agent.id), "not made anew before the channel's rows say it is archived");
         // #team is deleted, elsewhere: let go of too, nothing of it brought in.
-        crate::work::leave_channel(&state, 3, true, "Ada", within).await;
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        crate::work::leave_channel(&state, 3, &team.members, true, "Ada", within).await;
         assert!(resident::is_live(agent.id) && !resident::renewing(agent.id));
+        // What its containers showed of each was taken away, by each channel's folder: the agent's alone, its people
+        // having no container.
+        let of = |channel: &Channel| crate::withdraw::of_channel(&state.layout, channel);
+        assert_eq!(crate::work::withdrawn::of(&state), [(agent.id, general.id, of(&general)), (agent.id, 3, of(&team))]);
+        assert!(of(&general)[0].ends_with(crate::layout::channel_folder(general.id)));
         // Its rows changed, the caller changes its channels: made anew only once it is idle.
         crate::work::membership_changed(&state, agent.id).await;
         assert!(resident::is_live(agent.id) && resident::renewing(agent.id));
@@ -3877,6 +3992,10 @@ pub(crate) mod tests {
         drop(conn);
         crate::work::agent_left_channel(&state, agent.id, team.id, "Ada", Duration::from_secs(5)).await;
         assert!(!lately().await);
+        // What its containers showed of #team was taken away (its task finishing without doing it, here: so the caller
+        // did), by the channel's folder.
+        let folders = crate::withdraw::of_channel(&state.layout, &team);
+        assert_eq!(crate::work::withdrawn::of(&state), [(agent.id, team.id, folders)]);
         // Nothing wakes its session there any more: a job's or a watch's end, work carried on, a note given again.
         let at = Seat::new(there, agent.id);
         assert!(!message_for(at, &team, ada, None, "A note from Polybius: your job 1 ended.", "job").await);
