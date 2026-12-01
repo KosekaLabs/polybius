@@ -376,6 +376,7 @@ mod tests {
             since,
             until,
             at_creation: since == 0,
+            workspace: None,
         };
         // The agent Aria (1) was @aria until 1000 s, then @ari; a new agent (2) is @aria from 2000 s. Bo (3) was @bo
         // until 1000 s, then @bob; Cy (4) is @bo from 1500 s.
@@ -424,6 +425,33 @@ mod tests {
         let asked_now = commit_at(1_600_000, "x@elsewhere.example", "aria@host.example", &["@bo"]);
         assert!(whom(&bob).counts(&asked_then) && !whom(&cy).counts(&asked_then));
         assert!(whom(&cy).counts(&asked_now) && !whom(&bob).counts(&asked_now));
+    }
+
+    #[test]
+    fn each_workspace_s_agent_keeps_its_commits_though_another_s_shares_its_handle() {
+        // This workspace's agent Aria (1) was made @aria at 0; another workspace's (9) at 1000 s, under the same handle
+        // (each workspace's first agent is made under one).
+        let agent = |user: Id, workspace: Id, since: Timestamp| Held {
+            user,
+            handle: "aria".into(),
+            since,
+            until: None,
+            at_creation: true,
+            workspace: Some(workspace),
+        };
+        let history = [agent(1, 1, 0), agent(9, 2, 1_000_000)];
+        let aria = User { id: 1, ..someone("aria", "Aria", true, None) };
+        let other = User { id: 9, ..someone("aria", "Aria", true, None) };
+        let here = Authors::of(std::slice::from_ref(&aria), &history, "https://host.example");
+        let there = Authors::of(std::slice::from_ref(&other), &history, "https://host.example");
+        // Each workspace's commits under @aria its own agent's, from before the other was made and since.
+        assert_eq!(here.party("aria@host.example", 500_000), Some(1));
+        assert_eq!(
+            (here.party("aria@host.example", 1_500_000), there.party("aria@host.example", 1_500_000)),
+            (Some(1), Some(9))
+        );
+        let commit = commit_at(1_500_000, "aria@host.example", "aria@host.example", &[]);
+        assert!(Whom::of(&aria, here).counts(&commit) && Whom::of(&other, there).counts(&commit));
     }
 
     /// Git in a repository of a test's own, as a person or the agent.
