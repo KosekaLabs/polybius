@@ -646,7 +646,8 @@ async fn finish(key: (Id, i64), ending: Ending) {
 
 /// Tells the agent's session where a job or watch was set (`standing`) something of it, naming the request it was set
 /// for: waking it (or starting one there) if `wake` and the agent still works there (see `work::works_in`), the turn
-/// it begins following that request up, else into its turn under way or with its next input, which never wakes it.
+/// it begins following that request up; kept to be given again if whether it works there cannot be told; else into its
+/// turn under way or with its next input, which never wakes it.
 async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'static str, wake: bool) {
     let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
     let (Some(agent), Some(asker)) = (user(standing.agent).await, user(standing.asker).await) else { return };
@@ -658,14 +659,19 @@ async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'stati
         ),
         None => text,
     };
+    // (Whether the agent still works there is read once, as it is woken: kept to be given again when that cannot be
+    // told, it is not given some other way meanwhile, or it would hear it twice.)
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
-    let works_there = crate::work::works_in(state, agent.id, standing.place.0).await;
-    if wake && works_there && let Some(channel) = channel {
+    if wake && let Some(channel) = channel {
         let (thread, request) = (standing.place.1, standing.request);
         let told = crate::agent_tools::wake_for(state, &agent, &asker, request, &channel, thread, text.clone(), kind);
         match told.await {
             Ok(_) => return,
-            Err(problem) => tracing::info!("{} could not be woken for its {kind}: {problem}", agent.username),
+            Err(not) if not.kept => {
+                tracing::info!("{} is told its {kind} later: {not}", agent.username);
+                return;
+            }
+            Err(not) => tracing::info!("{} could not be woken for its {kind}: {not}", agent.username),
         }
     }
     crate::work::note_for(state, standing.place, agent.id, asker.id, &text).await;

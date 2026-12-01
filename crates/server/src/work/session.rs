@@ -3819,7 +3819,8 @@ pub(crate) mod tests {
         let at = Seat::new(there, agent.id);
         assert!(!message_for(at, &team, ada, None, "A note from Polybius: your job 1 ended.", "job").await);
         let woken = crate::agent_tools::wake(&state, agent, ada, &team, None, "Your job 1 ended.".into(), "job").await;
-        assert!(woken.unwrap_err().contains("no longer work in #team"));
+        let not = woken.unwrap_err();
+        assert!(not.problem.contains("no longer work in #team") && !not.kept, "dropped, never kept: {not}");
         assert!(handle.shared().asks.is_empty(), "nothing went into its session");
         // Nor do its tools act there for anyone: its log, a task.
         let caller = crate::agent_tools::Caller { place: Some(home), ..crate::agent_tools::tests::caller(&users, 0) };
@@ -4144,7 +4145,8 @@ pub(crate) mod tests {
         // A job's end for it there is not given now, but kept to be given again.
         let said = "Your job 9 ended.";
         let woken = crate::agent_tools::wake(&state, agent, ada, &team, None, said.into(), "job").await;
-        assert!(woken.unwrap_err().contains("could not tell"));
+        let not = woken.unwrap_err();
+        assert!(not.problem.contains("could not tell") && not.kept, "kept, to be given again: {not}");
         // Its session keeps its copy, and its work there lands nowhere yet.
         task.let_go(team.id, true).await;
         assert_eq!(task.copies.len(), 1, "its copy stays");
