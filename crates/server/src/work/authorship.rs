@@ -72,6 +72,10 @@ const RELEASED: &str = "approved";
 const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s%x00%B%x1e";
 /// The most git may say of the new commits, in bytes (more and the work does not come in).
 const MAX_LOG: usize = 16 << 20;
+/// How far ahead of the server's clock a commit may be dated, in milliseconds (a clock's drift): one dated later is
+/// held, as an address at the server's host names whoever holds its handle at a commit's date, and no one knows who
+/// that will be.
+const DRIFT: Timestamp = 5 * 60 * 1000;
 /// How many held commits a card's text names (the others are counted).
 const SHOWN: usize = 20;
 /// The longest subject kept, in characters.
@@ -497,6 +501,8 @@ pub(super) struct Hold {
     not_allowed: Vec<String>,
     /// The `AGENTS.md` files the held commits change (in order, each once).
     instructions: Vec<String>,
+    /// The held commits dated later than they came (see `DRIFT`), by their short ids.
+    ahead: Vec<String>,
 }
 
 /// Someone an `Author:` line credits, as a card names them: `Name (@username)`.
@@ -549,6 +555,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     // commits for them (they sign, and let the agents commit in their name).
     let mut known: std::collections::HashMap<Id, (Person, bool)> = std::collections::HashMap::new();
     let mut hold = Hold::default();
+    let latest = crate::db::now().saturating_add(DRIFT);
     for commit in commits {
         // For whom it is.
         let asked: Result<User, String> = match commit.asked_by.as_slice() {
@@ -597,11 +604,17 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         let is_party = |name: &str, address: &str, at| person.is_some_and(|p| p.is(name, address, at));
         let is_credited =
             |name: &str, address: &str| credit_fits && matches!(&credited, Ok(Some((_, p))) if p.is(name, address, at));
-        let author_fits = agent.is(name, address, at) || is_party(name, address, at) || is_credited(name, address);
+        // (Dated later than now, it names no one yet.)
+        let author_fits =
+            at <= latest && (agent.is(name, address, at) || is_party(name, address, at) || is_credited(name, address));
         // (Committed by the agent, or by whom it is for, as Polybius commits what it signs for them.)
         let ((committer_name, committer_address), at) = (&commit.committer, commit.committed);
-        let committer_fits =
-            agent.is(committer_name, committer_address, at) || (commits_for && is_party(committer_name, committer_address, at));
+        let committer_fits = at <= latest
+            && (agent.is(committer_name, committer_address, at)
+                || (commits_for && is_party(committer_name, committer_address, at)));
+        if commit.written.max(commit.committed) > latest {
+            add_once(&mut hold.ahead, &commit.id.chars().take(7).collect::<String>());
+        }
         // (Each `AGENTS.md` it changes holds it, whatever else.)
         let changes = instructions.get(&commit.id);
         for file in changes.into_iter().flatten() {
@@ -687,6 +700,9 @@ pub(crate) struct Held {
     /// The `AGENTS.md` files they change (each held for it, whatever else).
     #[serde(default)]
     pub instructions: Vec<String>,
+    /// Those dated later than they came, by their short ids.
+    #[serde(default)]
+    pub ahead: Vec<String>,
     /// Once approved, where they went.
     #[serde(default)]
     pub outcome: Option<String>,
@@ -802,10 +818,21 @@ impl Held {
             let named = names_in_words(&self.unknown_asked);
             text.push_str(&format!("\nAn `Asked-by:` line names {named}: no party of the workspace goes by that."));
         }
+        if !self.ahead.is_empty() {
+            let (ids, verb) = (ahead_in_words(&self.ahead), if self.ahead.len() == 1 { "is" } else { "are" });
+            text.push_str(&format!(
+                "\n{ids} {verb} dated later than now: an address at this server names whoever holds its handle at a commit's date."
+            ));
+        }
         let wait = if n + self.others == 1 { "It waits" } else { "They wait" };
         text.push_str(&format!("\n{wait} on the branch {}.", self.branch));
         text
     }
+}
+
+/// Commits by their short ids, in words: `` `abc1234` ``, `` `abc1234` and `def5678` ``…
+fn ahead_in_words(ids: &[String]) -> String {
+    names_in_words(&ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>())
 }
 
 /// `1 commit`, `2 commits`.
@@ -945,6 +972,7 @@ pub(super) async fn hold(
         unknown_asked: hold.unknown_asked,
         not_allowed: hold.not_allowed,
         instructions: hold.instructions,
+        ahead: hold.ahead,
         outcome: None,
     };
     // Said where the work was asked and in the channel, in Polybius's words, of the agent in the third person.
@@ -1041,6 +1069,15 @@ pub(super) async fn hold(
         }
         if !instructions_only && !held.instructions.is_empty() {
             let more = words("The work also changes {files}.").with("files", files.clone());
+            said = words("{said} {more}").with("said", said).with("more", more);
+        }
+        if !held.ahead.is_empty() {
+            let more = counted(
+                held.ahead.len(),
+                "{commits} is dated later than now: an address at this server names whoever holds its handle at a commit's date.",
+                "{commits} are dated later than now: an address at this server names whoever holds its handle at a commit's date.",
+            )
+            .with("commits", ahead_in_words(&held.ahead));
             said = words("{said} {more}").with("said", said).with("more", more);
         }
         said
