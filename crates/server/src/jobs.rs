@@ -478,6 +478,19 @@ pub fn under_way_in(channel_id: Id) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id)
 }
 
+/// Stops the agent `agent`'s pieces of work under way in a channel's places, as `who` (it was taken out of the
+/// channel); its work elsewhere goes on. What each did so far comes in onto a branch of its own, as with any stop.
+pub fn stop_agent_in(agent: Id, channel_id: Id, who: &str) {
+    for entry in running().iter().filter(|r| r.job.channel_id == channel_id && r.job.user_id == agent) {
+        stop_as(entry, who);
+    }
+}
+
+/// Whether the agent `agent` has a piece of work under way in one of a channel's places.
+pub fn agent_under_way_in(agent: Id, channel_id: Id) -> bool {
+    running().iter().any(|r| r.job.channel_id == channel_id && r.job.user_id == agent)
+}
+
 /// A step, on one line and no longer than `STEP_LENGTH`.
 fn shortened(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();

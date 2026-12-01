@@ -699,7 +699,17 @@ pub async fn remove_member(
         // What they were writing there goes with them.
         let told = state.live.drafts(|d| d.left(user_id, id));
         crate::drafts::tell(&state, told);
-        crate::work::membership_changed(&state, user_id).await;
+        // An agent taken out lets go of the channel at once, as when it is archived: what was asked of it there is
+        // forgotten, its work there stops, and what its copy holds comes in onto a branch of its own; its tools refuse
+        // the channel from now on.
+        if users.iter().any(|u| u.id == user_id && u.is_agent) {
+            let (state, who) = (state.clone(), me.display_name.clone());
+            tokio::spawn(async move {
+                crate::work::agent_left_channel(&state, user_id, id, &who, crate::archive::WORK_ENDS_WITHIN).await;
+            });
+        } else {
+            crate::work::membership_changed(&state, user_id).await;
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await
