@@ -848,7 +848,7 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
         conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
         // (The handles the version before still kept as its own are free too, as that version freed them: see
         // `handle_history`.)
-        conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
+        crate::handle_history::free_all_for_the_version_before(&conn, agent).await?;
         Ok::<_, turso::Error>(())
     }
     .await;
@@ -1189,30 +1189,30 @@ mod tests {
         // The removed agents, and their workspaces, as the workspaces' own data tell them.
         let mut removed = std::collections::HashMap::from([(3, 6500), (7, 5000)]);
         let homes = std::collections::HashMap::from([(3, 1), (5, 1), (7, 1)]);
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 10_000).await.unwrap(), 7);
-        // (Each party's first row, begun as their account was made, the handle it was made with, as a new account's
-        // is: what they made under it before is theirs. Each agent's rows in its workspace, the agent Aria (4) from
-        // what its rows said once its account no longer says it.)
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 10_000).await.unwrap(), 7);
+        // (Each party's first row begun as their account was made, but not as the handle it was made with: nothing
+        // tells it, no signing key of theirs, so what was made under it before is no one's. Each agent's rows in its
+        // workspace, the agent Aria (4) from what its rows said once its account no longer says it.)
         let expected = [
-            (1, "ada", 1000, None, true, false, None),
-            (2, "b", 2000, Some(3000), true, false, None),
+            (1, "ada", 1000, None, false, false, None),
+            (2, "b", 2000, Some(3000), false, false, None),
             (2, "bo", 3000, Some(5000), false, false, None),
             (2, "bob", 5000, None, false, false, None),
-            (3, "aria", 1500, Some(6500), true, false, Some(1)),
+            (3, "aria", 1500, Some(6500), false, false, Some(1)),
             (3, "aria~3", 6500, None, false, false, Some(1)),
-            (4, "aria", 7000, None, true, false, Some(1)),
+            (4, "aria", 7000, None, false, false, Some(1)),
             // (Until now, as no removal is known: a guess.)
-            (5, "eve", 1600, Some(10_000), true, true, Some(1)),
+            (5, "eve", 1600, Some(10_000), false, true, Some(1)),
             (5, "eve~5", 10_000, None, false, false, Some(1)),
             // (Di's removal is known, Cy's rename is not: Cy took @x once Di gave it up, as far as anyone knows, so not
             // as its account was made.)
             (6, "x", 5000, None, false, false, Some(1)),
-            (7, "x", 100, Some(5000), true, false, Some(1)),
+            (7, "x", 100, Some(5000), false, false, Some(1)),
             (7, "x~7", 5000, None, false, false, Some(1)),
         ];
         assert_eq!(held().await, rows(&expected));
         // Again, nothing changes.
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 11_000).await.unwrap(), 0);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 11_000).await.unwrap(), 0);
         assert_eq!(held().await, rows(&expected));
         // A rollback, and the version before at work on this data, writing no row: Ada renamed @adele at 12000 (by a
         // version that still records renames), Bo renamed @bobby (by one that does not), the agent Aria (4) removed at
@@ -1232,28 +1232,28 @@ mod tests {
             .await
             .unwrap();
         removed.insert(4, 13_000);
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 20_000).await.unwrap(), 4);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 20_000).await.unwrap(), 4);
         let expected = [
-            (1, "ada", 1000, Some(12_000), true, false, None),
+            (1, "ada", 1000, Some(12_000), false, false, None),
             (1, "adele", 12_000, None, false, false, None),
-            (2, "b", 2000, Some(3000), true, false, None),
+            (2, "b", 2000, Some(3000), false, false, None),
             (2, "bo", 3000, Some(5000), false, false, None),
             // (Renamed with nothing recorded: held until now, as far as anyone knows.)
             (2, "bob", 5000, Some(20_000), false, true, None),
             (2, "bobby", 20_000, None, false, false, None),
-            (3, "aria", 1500, Some(6500), true, false, Some(1)),
+            (3, "aria", 1500, Some(6500), false, false, Some(1)),
             (3, "aria~3", 6500, None, false, false, Some(1)),
-            (4, "aria", 7000, Some(13_000), true, false, Some(1)),
+            (4, "aria", 7000, Some(13_000), false, false, Some(1)),
             (4, "aria~4", 13_000, None, false, false, Some(1)),
-            (5, "eve", 1600, Some(10_000), true, true, Some(1)),
+            (5, "eve", 1600, Some(10_000), false, true, Some(1)),
             (5, "eve~5", 10_000, None, false, false, Some(1)),
             (6, "x", 5000, None, false, false, Some(1)),
-            (7, "x", 100, Some(5000), true, false, Some(1)),
+            (7, "x", 100, Some(5000), false, false, Some(1)),
             (7, "x~7", 5000, None, false, false, Some(1)),
-            (8, "aria", 14_000, None, true, false, None),
+            (8, "aria", 14_000, None, false, false, None),
         ];
         assert_eq!(held().await, rows(&expected));
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 21_000).await.unwrap(), 0);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 21_000).await.unwrap(), 0);
         // What a later start knows puts right what was guessed: Eve's removal at 8000, read once its workspace can be;
         // and the rename Gil made at 4000, from @g, recorded by the version before, though a row was written for him
         // before a start brought it in (his rename at 21500, by this version, his account then held to have been @gil
@@ -1272,17 +1272,17 @@ mod tests {
             .await
             .unwrap();
         removed.insert(5, 8000);
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 22_000).await.unwrap(), 2);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 22_000).await.unwrap(), 2);
         let put_right: Vec<_> = held().await.into_iter().filter(|h| h.0 == 5 || h.0 == 9).collect();
         let expected = [
-            (5, "eve", 1600, Some(8000), true, false, Some(1)),
+            (5, "eve", 1600, Some(8000), false, false, Some(1)),
             (5, "eve~5", 8000, None, false, false, Some(1)),
-            (9, "g", 1000, Some(4000), true, false, None),
+            (9, "g", 1000, Some(4000), false, false, None),
             (9, "gil", 4000, Some(21_500), false, false, None),
             (9, "gill", 21_500, None, false, false, None),
         ];
         assert_eq!(put_right, rows(&expected));
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 23_000).await.unwrap(), 0);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 23_000).await.unwrap(), 0);
         // From then on, every change is kept as it is made.
         let cy = add_person(&*accounts.conn().await, "cy", "Cy", 1, Role::Member, 30_000).await.unwrap();
         change(&accounts, cy, Change { username: Some("cyd"), ..Default::default() }).await.unwrap();
@@ -1304,16 +1304,22 @@ mod tests {
         let (ada, bo) = (&users[0], &users[1]);
         let aria = add_agent(&state.accounts, state.workspace.id, "aria", "Aria").await.unwrap();
         mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(aria)).await.unwrap();
-        // As the version before left them: Bo's @bob, the agent's @ari, @zed someone's still, each kept a while.
+        // As the version before left them, the agent made long ago and no row written for it: Bo's @bob, the agent's
+        // @ari, @zed someone's still (Bo's, given up as he gave up @bob, which nothing tells he held then), each given up
+        // a day ago and kept 30 days.
+        let day = 24 * 60 * 60 * 1000;
+        let until = now() - day + 30 * day;
         state
             .accounts
             .conn()
             .await
-            .execute(
-                "INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES
-                    ('bob', ?1, NULL, 9999999999999), ('ari', ?2, 1, 9999999999999), ('zed', ?1, NULL, 9999999999999)",
-                (bo.id, aria),
-            )
+            .execute_batch(&format!(
+                "UPDATE users SET created_at = 0 WHERE id = {aria};
+                 DELETE FROM handle_history WHERE user_id = {aria};
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES
+                    ('bob', {bo}, NULL, {until}), ('ari', {aria}, 1, {until}), ('zed', {bo}, NULL, {until})",
+                bo = bo.id
+            ))
             .await
             .unwrap();
         let kept = || async {
@@ -1325,6 +1331,14 @@ mod tests {
             }
             all
         };
+        // While no start has brought them into the history (one failed to), they stay, for the next to read: Di takes
+        // @bob, and nothing goes.
+        let di = add_person(&*state.accounts.conn().await, "di", "Di", state.workspace.id, Role::Member, now()).await.unwrap();
+        change(&state.accounts, di, Change { username: Some("bob"), ..Default::default() }).await.unwrap();
+        assert_eq!(kept().await, ["ari", "bob", "zed"]);
+        change(&state.accounts, di, Change { username: Some("di"), ..Default::default() }).await.unwrap();
+        let (none, homes) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        crate::handle_history::reconcile(&state.accounts, &none, &homes, &[], now()).await.unwrap();
         // Ada takes @bob: it is no one's hold any more, there as here.
         change(&state.accounts, ada.id, Change { username: Some("bob"), ..Default::default() }).await.unwrap();
         assert_eq!(kept().await, ["ari", "zed"]);
