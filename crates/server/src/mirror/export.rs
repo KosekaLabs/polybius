@@ -14,8 +14,9 @@
 //! - A commit that changed only what is left out has no twin of its own: its children go on its parent's twin (a merge
 //!   too, once its parents' twins are one). A commit that was empty to begin with keeps its twin.
 //! - A signature over the commit holds nothing over its twin: the twin is signed again with the key of the one who
-//!   committed it, if Polybius keeps one for them (see `signing`), else it goes unsigned. A merged tag's signature
-//!   goes. A commit nothing changes in is its own twin, its signature kept.
+//!   committed it (whose its committer's address was when it was committed), if Polybius keeps one for them (see
+//!   `signing`), else it goes unsigned. A merged tag's signature goes. A commit nothing changes in is its own twin, its
+//!   signature kept.
 
 use std::{
     collections::HashMap,
@@ -23,6 +24,7 @@ use std::{
     process::Stdio,
 };
 
+use polybius_protocol::Id;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
@@ -224,7 +226,7 @@ pub struct Exporter<'a> {
     /// What each file became once the replacements were made, by its blob's id (itself if nothing changed).
     replaced: HashMap<String, String>,
     /// Whose keys sign the twins of signed commits: each key by the address of the one who committed (lowercase).
-    signers: &'a HashMap<String, PathBuf>,
+    signers: &'a HashMap<Id, PathBuf>,
     /// What each tree became, by its id, where it is, and the rules it was filtered by (none: left empty).
     filtered: HashMap<(String, String, String), Option<String>>,
     /// The patterns of each `.internal` read, by its blob's id.
@@ -243,7 +245,7 @@ impl<'a> Exporter<'a> {
         exclude: &'a Patterns,
         rewriter: &'a Rewriter,
         replacer: &'a Replacer,
-        signers: &'a HashMap<String, PathBuf>,
+        signers: &'a HashMap<Id, PathBuf>,
         twins: Twins,
         sha256: bool,
     ) -> Result<Self, String> {
@@ -402,8 +404,10 @@ impl<'a> Exporter<'a> {
         let author = raw.field("author").unwrap_or_default();
         let committer = raw.field("committer").unwrap_or_default();
         let (new_author, new_committer) = (self.rewriter.person(&author), self.rewriter.person(&committer));
+        // (Its message's addresses, and whose key signs it, as they were when it was committed.)
+        let committed = super::rules::when(&committer).unwrap_or_else(crate::db::now);
         let message = match std::str::from_utf8(&raw.message) {
-            Ok(text) => self.rewriter.text(text).into_bytes(),
+            Ok(text) => self.rewriter.text(text, committed).into_bytes(),
             Err(_) => raw.message.clone(),
         };
         let message = self.replacer.apply(&message).unwrap_or(message);
@@ -420,7 +424,9 @@ impl<'a> Exporter<'a> {
             return Ok(());
         }
         let payload = twin_of(&raw, &filtered, &twin_parents, &new_author, &new_committer, &message);
-        let key = person_in(&committer).and_then(|(_, address, _)| self.signers.get(&address.to_lowercase()));
+        let key = person_in(&committer)
+            .and_then(|(_, address, _)| self.rewriter.party(address, committed))
+            .and_then(|party| self.signers.get(&party));
         let object = match key {
             Some(key) if signed => with_signature(&payload, &crate::signing::sign(key, &payload).await?, id.len() == 64),
             _ => payload,

@@ -474,8 +474,7 @@ fn device_shown(device: &polybius_protocol::KnownDevice) -> Value {
 async fn commits_shown(state: &AppState, user: &User, theirs: &[&Channel], now: i64) -> Value {
     use crate::screentime::DAY;
     let hosted: Vec<&Channel> = theirs.iter().copied().filter(|c| c.repository.is_some()).collect();
-    let address = crate::signing::choices(state, user).await.identity.address;
-    let whom = crate::contributions::Whom::of(user, &state.public_origin).with_address(&address);
+    let whom = crate::contributions::Whom::load(state, user).await;
     let from = now - CALENDAR_DAYS * DAY;
     let ids: Vec<Id> = hosted.iter().map(|c| c.id).collect();
     let all = crate::contributions::commits(state, &whom, &ids, from).await;

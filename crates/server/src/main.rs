@@ -46,6 +46,7 @@ mod faults;
 mod files;
 mod folders;
 mod gateway;
+mod handle_history;
 mod harness;
 mod inbox;
 mod install;
