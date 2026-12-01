@@ -129,6 +129,8 @@ struct Resident {
     child: tokio::process::Child,
     input: tokio::process::ChildStdin,
     output: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    /// The socket the recordings the server opened are handed over by (`pass`), its other end the worker's.
+    files: std::os::unix::net::UnixStream,
 }
 
 /// Ends a worker let go of, if any, and reaps its process (a `Child` merely dropped is killed but may stay a zombie of
@@ -141,9 +143,11 @@ fn end(worker: Option<Resident>) {
     }
 }
 
-/// What the worker is asked: the recording at `audio`, from `from` seconds to `to` (its end if none), with the hints.
+/// What the worker is asked: the recording at `audio` (or `file`), from `from` seconds to `to` (its end if none), with
+/// the hints.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Ask {
+    /// Where the recording is; or, with `file`, what it is called (said in the server's log, never opened).
     pub audio: String,
     #[serde(default)]
     pub from: f64,
@@ -152,6 +156,13 @@ pub struct Ask {
     /// The admins' hints, weighed in as it is decoded (see `boost`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
+    /// The recording as the server opened it, handed to the worker over its socket (see `pass`): what the worker reads,
+    /// whatever is at its path by then, with no need to reach this process's files.
+    #[serde(skip)]
+    pub file: Option<std::sync::Arc<std::fs::File>>,
+    /// The worker receives the recording over its socket, sent before this line (`file`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
 }
 
 /// What the worker answers: first that the model is loaded (`ready`), then what each recording says (its words with
@@ -301,15 +312,25 @@ pub fn deadline() -> tokio::time::Instant {
 
 /// Transcribes what `ask` names, waiting for the model (behind what it hears now, and for it to load if it is not
 /// loaded), while transcription stays on, until `until` at most: a deadline passed still takes the model if it is free.
-/// Dropped while the worker is at it (what waits for it went away), the worker is ended at once and loaded again (see
-/// `Asking`).
+/// A worker that fails on it is loaded again, and asked again, within that time. Dropped while the worker is at it
+/// (what waits for it went away), the worker is ended at once and loaded again (see `Asking`).
 pub async fn transcribe(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> Result<Heard, String> {
-    Ok(timed(state, ask, until).await?.0)
+    loop {
+        if let Ok(heard) = hold(state, until, false).await?.ask(ask).await {
+            return heard.map(|(heard, _)| heard);
+        }
+    }
 }
 
-/// The same, with how long the worker took to hear it once it was its turn: from holding the worker to its answer,
-/// never the wait before (a voice message heard first, the model loading, the busy file keeping it off).
-pub async fn timed(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> Result<(Heard, Duration), String> {
+/// The worker, held (its lock, the model loaded: see `hold`) for one recording (`Held::ask`); let go of unasked when
+/// dropped first (what held it found there was no time left to hear anything).
+pub struct Held(Asking);
+
+/// Waits for the worker (behind what it hears now, and for it to load if it is not loaded), while transcription stays
+/// on, until `until` at most (a deadline passed still takes it if it is free), and holds it. If `failure_said`, a
+/// model that failed (to load, or as it heard) is said at once, rather than waited for until it is loaded again (an
+/// agent's call says it; a voice message waits).
+pub async fn hold(state: &AppState, until: tokio::time::Instant, failure_said: bool) -> Result<Held, String> {
     const LATE: &str = "the model was not ready in time: busy, or not loaded";
     loop {
         // (Told of the next load from now on, so none is missed between the look and the wait.)
@@ -324,28 +345,15 @@ pub async fn timed(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> 
                 tokio::time::sleep_until(until.min(tokio::time::Instant::now() + tests::OTHERS_WAIT)).await;
                 return Err(LATE.into());
             }
-            let mut asking = Asking { resident: Some(resident), settled: false };
-            if let Some(worker) = asking.worker() {
-                let hearing = tokio::time::Instant::now();
-                let answered = ask_worker(worker, ask).await;
-                asking.settled = true;
-                match answered {
-                    Ok(Ok(heard)) => return Ok((heard, hearing.elapsed())),
-                    // (The worker is well: the recording was not.)
-                    Ok(Err(problem)) => return Err(problem),
-                    Err(problem) => {
-                        end(asking.take());
-                        // (Unless the busy file or the switch ended it, which said why.)
-                        if now().held.is_some() {
-                            tracing::warn!("Transcription failed: {problem}");
-                            failed(format!("it failed: {problem}"));
-                        }
-                    }
-                }
+            if resident.is_some() {
+                return Ok(Held(Asking { resident: Some(resident), settled: true }));
             }
         }
         if !super::on(state).await {
             return Err("transcription is off".into());
+        }
+        if failure_said && let Standing::Failed { problem } = super::standing(state).await {
+            return Err(format!("the model is not loaded: {problem}"));
         }
         let now = tokio::time::Instant::now();
         if now >= until {
@@ -354,6 +362,37 @@ pub async fn timed(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> 
         tokio::select! {
             () = tokio::time::sleep_until(until.min(now + Duration::from_secs(1))) => {}
             () = loaded => {}
+        }
+    }
+}
+
+impl Held {
+    /// Asks the worker held for what `ask` names: what it heard, with how long it took (from asking to its answer,
+    /// never the wait for it before: a voice message heard first, the model loading), or the problem it had with the
+    /// recording; or, as the outer error, what went wrong with the worker itself (it is ended, and loaded again).
+    /// Dropped while the worker is at it, the worker is ended at once (see `Asking`).
+    pub async fn ask(mut self, ask: &Ask) -> Result<Result<(Heard, Duration), String>, String> {
+        self.0.settled = false;
+        let Some(worker) = self.0.worker() else {
+            self.0.settled = true;
+            return Err("it is not loaded".into());
+        };
+        let hearing = tokio::time::Instant::now();
+        let answered = ask_worker(worker, ask).await;
+        self.0.settled = true;
+        match answered {
+            Ok(Ok(heard)) => Ok(Ok((heard, hearing.elapsed()))),
+            // (The worker is well: the recording was not.)
+            Ok(Err(problem)) => Ok(Err(problem)),
+            Err(problem) => {
+                end(self.0.take());
+                // (Unless the busy file or the switch ended it, which said why.)
+                if now().held.is_some() {
+                    tracing::warn!("Transcription failed: {problem}");
+                    failed(format!("it failed: {problem}"));
+                }
+                Err(format!("it failed: {problem}"))
+            }
         }
     }
 }
@@ -404,13 +443,30 @@ pub const WORKER: &str = "redux-worker";
 
 /// Starts a worker, and waits for the model to be loaded.
 async fn spawn(dir: &Path) -> Result<Resident, String> {
+    use std::os::fd::AsRawFd;
     let mut command = worker_command(dir)?;
+    // (The socket the recordings are handed over by: its end the worker's, kept open across its start, and named to it.)
+    let (files, theirs) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+    files.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let fd = theirs.as_raw_fd();
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .env(FILES, fd.to_string())
         .kill_on_drop(true);
+    // SAFETY: run in the child between its fork and its start, it only makes one of its own descriptors (the socket's
+    // end, as numbered in the server) stay open across the start, by `fcntl`, which is safe to call there.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command.spawn().map_err(|e| e.to_string())?;
+    drop(theirs);
     let input = child.stdin.take().ok_or("no input")?;
     let mut output = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.stdout.take().ok_or("no output")?));
     let mut errors = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.stderr.take().ok_or("no output")?));
@@ -439,7 +495,7 @@ async fn spawn(dir: &Path) -> Result<Resident, String> {
             tracing::warn!("redux-worker: {line}");
         }
     });
-    Ok(Resident { child, input, output })
+    Ok(Resident { child, input, output, files })
 }
 
 /// The command a worker runs: this very program, as `redux-worker`, on the model's folder (in a test, its stand-in,
@@ -460,8 +516,12 @@ fn worker_command(dir: &Path) -> Result<tokio::process::Command, String> {
 /// with the worker itself (it stopped, or did not answer).
 async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Heard, String>, String> {
     use tokio::io::AsyncWriteExt;
-    let mut line = serde_json::to_string(ask).map_err(|e| e.to_string())?;
+    let mut line = serde_json::to_string(&Ask { passed: ask.file.is_some(), ..ask.clone() }).map_err(|e| e.to_string())?;
     line.push('\n');
+    // (The recording first, then the line that says it was sent.)
+    if let Some(file) = &ask.file {
+        pass(&worker.files, file).map_err(|e| format!("it stopped ({e})"))?;
+    }
     worker.input.write_all(line.as_bytes()).await.map_err(|e| format!("it stopped ({e})"))?;
     worker.input.flush().await.map_err(|e| format!("it stopped ({e})"))?;
     let answer = tokio::time::timeout(LONGEST, worker.output.next_line())
@@ -509,13 +569,25 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     };
     // (The hints made ready once, until they change.)
     let mut hints: (Vec<String>, Boost) = (Vec::new(), Boost::default());
+    // (The socket the server hands recordings over by, named by the server as it started this process.)
+    let files = std::env::var(FILES).ok().and_then(|fd| fd.parse::<std::os::fd::RawFd>().ok()).map(|fd| {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the descriptor the server kept open for this process alone, as it started it; nothing else here
+        // owns it.
+        unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) }
+    });
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let answer = match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| {
             if ask.hints != hints.0 {
                 hints = (ask.hints.clone(), engine.boost(&ask.hints));
             }
-            heard(&engine, &ask, &hints.1)
+            let file = match (ask.passed, &files) {
+                (false, _) => None,
+                (true, Some(files)) => Some(receive(files).map_err(|e| format!("The recording did not come ({e})."))?),
+                (true, None) => return Err("The recording did not come (no socket).".into()),
+            };
+            heard(&engine, &ask, file.as_ref(), &hints.1)
         }) {
                 Ok(heard) => Answer { heard, ..Answer::default() },
                 Err(problem) => Answer { problem: Some(problem), ..Answer::default() },
@@ -525,10 +597,13 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     Ok(())
 }
 
-/// What `ask` names, its loudness levelled (`level`), transcribed by `engine` with its hints made ready (`boost`): its
+/// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with its hints made ready (`boost`): its
 /// words' times, and the stretch heard, from the recording's start.
-fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
-    let mut audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
+fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost) -> Result<Heard, String> {
+    let mut audio = match file {
+        Some(file) => super::decode_file(file, ask.from, ask.to)?,
+        None => super::decode(Path::new(&ask.audio), ask.from, ask.to)?,
+    };
     super::level::level(&mut audio);
     let mut heard = engine.transcribe(&audio, boost).map_err(|e| e.to_string())?;
     for Word { from, to, .. } in &mut heard.words {
@@ -538,6 +613,71 @@ fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
     heard.from += ask.from;
     heard.to += ask.from;
     Ok(heard)
+}
+
+/// The environment variable naming the worker's end of the socket recordings are handed over by (see `pass`).
+const FILES: &str = "POLYBIUS_WORKER_FILES";
+
+/// Hands `file` over `socket` to the process at its other end (as `SCM_RIGHTS`, with a byte): the very file opened
+/// here, which that process reads without opening anything (see `receive`).
+pub(crate) fn pass(socket: &std::os::unix::net::UnixStream, file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut byte = [0_u8; 1];
+    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    // (Aligned as a control message's header is: room for one descriptor's.)
+    let mut control = [0_u64; 4];
+    #[allow(clippy::cast_possible_truncation)]
+    let one = size_of::<libc::c_int>() as u32;
+    // SAFETY: `msghdr` is plain data, all zeroes a valid empty one; its pointers are set to `iov` and `control`, which
+    // outlive the call, and its control message is written within `control` (`CMSG_SPACE` of one descriptor is no
+    // more than its 32 bytes), where `CMSG_FIRSTHDR` places it.
+    let sent = unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &raw mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = libc::CMSG_SPACE(one) as _;
+        debug_assert!(message.msg_controllen <= size_of_val(&control));
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(one) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>(), file.as_raw_fd());
+        libc::sendmsg(socket.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL)
+    };
+    if sent < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Receives a file handed over `socket` (see `pass`), waiting for it.
+pub(crate) fn receive(socket: &std::os::unix::net::UnixStream) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let mut byte = [0_u8; 1];
+    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    let mut control = [0_u64; 4];
+    // SAFETY: as in `pass`: the message's pointers are to `iov` and `control`, which outlive the call; the control
+    // message read is the kernel's, checked to be one descriptor's before its data is read, unaligned.
+    unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &raw mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = size_of_val(&control) as _;
+        let received = libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC);
+        if received < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        if received == 0
+            || header.is_null()
+            || message.msg_flags & libc::MSG_CTRUNC != 0
+            || (*header).cmsg_level != libc::SOL_SOCKET
+            || (*header).cmsg_type != libc::SCM_RIGHTS
+        {
+            return Err(std::io::Error::other("no file came"));
+        }
+        let fd = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>());
+        Ok(std::fs::File::from_raw_fd(fd))
+    }
 }
 
 #[cfg(test)]
@@ -695,6 +835,28 @@ pub(super) mod tests {
         let asked = tokio::time::Instant::now();
         assert_eq!(transcribe(&state, &ask("next.wav"), deadline()).await.unwrap().text(), "Heard.");
         assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+        drop(state);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_failed_to_load_is_said_to_an_agent_s_call_not_taken_for_a_busy_one() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("worker-failed").await;
+        // (No stand-in meanwhile: the model is not loaded, and it failed to be.)
+        let turn = TURN.lock().await;
+        failed("it could not be loaded: out of memory".into());
+        // An agent's call is told at once why.
+        let asked = tokio::time::Instant::now();
+        let problem = hold(&state, deadline(), true).await.err().unwrap_or_default();
+        assert!(problem.contains("could not be loaded: out of memory"), "{problem}");
+        assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+        // A voice message waits for it to load again, until its deadline.
+        let asked = tokio::time::Instant::now();
+        let late = hold(&state, asked + Duration::from_millis(300), false).await.err().unwrap_or_default();
+        assert!(late.contains("not ready in time") && asked.elapsed() >= Duration::from_millis(300), "{late}");
+        now().failed = None;
+        *FAILED_AT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        drop(turn);
         drop(state);
         let _ = std::fs::remove_dir_all(data);
     }
