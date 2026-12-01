@@ -1728,21 +1728,21 @@ fn microphone_problem(problem: &JsValue) -> String {
     web_sys::console::warn_2(&JsValue::from_str("The microphone could not start:"), problem);
     let secure = web_sys::window().is_some_and(|w| w.is_secure_context());
     let said = match name.as_str() {
-        _ if !secure => "The microphone needs Polybius opened over HTTPS.",
+        _ if !secure => tr("The microphone needs Polybius opened over HTTPS."),
         "NotAllowedError" | "SecurityError" => {
-            "The microphone is not allowed here. Allow it for this site in the browser's or the phone's settings, and try again."
+            tr("The microphone is not allowed here. Allow it for this site in the browser's or the phone's settings, and try again.")
         }
-        "NotFoundError" | "OverconstrainedError" => "No microphone was found on this device.",
-        "NotReadableError" | "AbortError" => "The microphone is busy elsewhere (a call, another app): free it and try again.",
+        "NotFoundError" | "OverconstrainedError" => tr("No microphone was found on this device."),
+        "NotReadableError" | "AbortError" => tr("The microphone is busy elsewhere (a call, another app): free it and try again."),
         // (A browser with no recorder at all, `MediaRecorder` missing and no Opus encoder for record.js to stand in
         // with, says so with a ReferenceError; record.js says what this browser cannot do for it, its audio or its
         // encoder, with a NotSupportedError or the encoder's EncodingError.)
         "NotSupportedError" | "InvalidStateError" | "TypeError" | "ReferenceError" | "EncodingError" => {
-            "This browser cannot record sound here."
+            tr("This browser cannot record sound here.")
         }
-        _ => "The microphone could not start. Try again.",
+        _ => tr("The microphone could not start. Try again."),
     };
-    tr(said).to_owned()
+    said.to_owned()
 }
 
 #[cfg(test)]

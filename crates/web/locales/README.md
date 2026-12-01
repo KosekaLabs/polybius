@@ -7,7 +7,7 @@ Polybius's interface is written in English, in the code, and shown in the langua
 1. In the code, wrap each sentence a person reads in `tr("…")` (Rust, `crate::i18n::tr`), a sentence with something in it in `trf("Idle for {time}", &[("time", &span)])`, and a count in `plural(n, "{n} file", "{n} files")` (or `pluralf` when the sentence holds more). Always a literal, so the test can find it: a whole sentence, never pieces glued together, since another language may order them otherwise.
    A short word with two meanings ("Open", a pull request's state, and "Open", a button) takes what it is said of before a `|` in its key, so that each has its own translation: `in_context(tr("pull request|Open"))` shows "Open" in English.
 2. In a JavaScript island (`public/`), use the island's `tr("…")`, which reads the same translations (`window.polybiusStrings`); write the sentence in double quotes.
-3. Add the sentence and its translation to each file here. `cargo test -p polybius-web i18n` fails while a sentence has no translation, or while a translation drops a `{name}` or breaks the typography below; it warns about translations no code uses any more.
+3. Add the sentence and its translation to each file here. `cargo test -p polybius-web i18n` fails while a sentence has no translation, or while a translation drops a `{name}` or breaks the typography below; it fails too on a translation no code uses any more (remove it; it comes back with the code that says it again).
 
 Names (people, channels, files, the workspace) and what people write are not translated.
 
