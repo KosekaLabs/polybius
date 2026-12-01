@@ -156,7 +156,8 @@ fn processes_of(proc: &FsPath, session: Option<&str>, task: &str) -> Vec<i32> {
     let Ok(entries) = std::fs::read_dir(proc) else { return Vec::new() };
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
-        if let Some(parent) = std::fs::read_to_string(entry.path().join("stat")).ok().as_deref().and_then(parent_in) {
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok();
+        if let Some(parent) = stat.as_deref().and_then(crate::processes::parent_in) {
             parents.insert(pid, parent);
         }
         let writes = std::fs::read_link(entry.path().join("fd/1")).is_ok_and(|out| out.to_string_lossy().ends_with(&ending));
@@ -180,12 +181,6 @@ fn processes_of(proc: &FsPath, session: Option<&str>, task: &str) -> Vec<i32> {
     let mut found: Vec<i32> = found.into_iter().collect();
     found.sort_unstable();
     found
-}
-
-/// A process's parent, from its `stat` (`pid (name) state ppid …`; the name may hold spaces and brackets).
-fn parent_in(stat: &str) -> Option<i32> {
-    let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Asks `processes` to end, then kills those still there after `GRACE`.
@@ -229,7 +224,6 @@ mod tests {
         assert_eq!(processes_of(&root, Some("s-1"), "../bx1"), Vec::<i32>::new());
         assert_eq!(processes_of(&root, Some("s-1"), "none"), Vec::<i32>::new());
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(parent_in("7 (a) b) c) S 3 7"), Some(3));
     }
 
     #[tokio::test]
