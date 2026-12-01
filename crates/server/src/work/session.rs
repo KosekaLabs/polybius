@@ -3523,7 +3523,8 @@ pub(crate) mod tests {
         assert_eq!(handle.askers(), [bo.id], "answered, it still counts until its work came in");
         handle.shared().brought_in();
         assert!(handle.askers().is_empty());
-        // What it posts through its tools now is recorded as asked by Cy.
+        // What it posts through its tools while Cy's request is open is recorded as asked by Cy.
+        crate::pending::accept(&state.db, 2, elsewhere, cy.id, agent.id).await;
         let call = |request: serde_json::Value| {
             let socket = tools.socket().to_path_buf();
             async move {
