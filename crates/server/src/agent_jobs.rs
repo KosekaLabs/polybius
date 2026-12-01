@@ -232,6 +232,9 @@ struct Standing {
     agent: Id,
     place: Place,
     asker: Id,
+    /// The request it was set for (its message), if a request was named or open: the turn its end begins follows it
+    /// up (see `agent_tools::for_request`).
+    request: Option<Id>,
     spec: Spec,
     started_at: i64,
     ends_at: i64,
@@ -259,13 +262,14 @@ fn live() -> MutexGuard<'static, HashMap<(Id, i64), Live>> {
 
 // Kept in the database.
 
-async fn insert(state: &AppState, agent: Id, place: Place, asker: Id, spec: &Spec, ends_at: i64) -> Result<i64, String> {
+async fn insert(state: &AppState, caller: &Caller, place: Place, spec: &Spec, ends_at: i64) -> Result<i64, String> {
     let json = serde_json::to_string(spec).map_err(|e| e.to_string())?;
     let conn = state.db.conn().await;
+    let (agent, asker, request) = (caller.agent.id, caller.asker.id, caller.request);
     conn.execute(
-        "INSERT INTO agent_jobs (agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        (agent, place.0, place.1.unwrap_or(0), asker, spec.kind(), json.as_str(), crate::db::now(), ends_at),
+        "INSERT INTO agent_jobs (agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, request_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (agent, place.0, place.1.unwrap_or(0), asker, spec.kind(), json.as_str(), crate::db::now(), ends_at, request),
     )
     .await
     .map_err(|e| format!("Polybius could not keep it ({e})."))?;
@@ -293,8 +297,8 @@ async fn end_row(state: &AppState, id: i64, outcome: &str) {
 async fn rows(state: &AppState, filter: &str, agent: Option<Id>) -> Vec<Standing> {
     let conn = state.db.conn().await;
     let sql = format!(
-        "SELECT id, agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, ended_at, outcome
-         FROM agent_jobs WHERE {filter} ORDER BY id"
+        "SELECT id, agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, ended_at, outcome,
+         request_id FROM agent_jobs WHERE {filter} ORDER BY id"
     );
     let read = async {
         let mut found = Vec::new();
@@ -312,6 +316,7 @@ async fn rows(state: &AppState, filter: &str, agent: Option<Id>) -> Vec<Standing
                 agent: row.get(1)?,
                 place: (row.get(2)?, (thread != 0).then_some(thread)),
                 asker: row.get(4)?,
+                request: row.get(11)?,
                 spec,
                 started_at: row.get(7)?,
                 ends_at: row.get(8)?,
@@ -483,7 +488,7 @@ pub(crate) async fn job(
         log_root: PathBuf::new(),
         socket: PathBuf::new(),
     };
-    let id = insert(state, caller.agent.id, place, caller.asker.id, &Spec::Job(spec.clone()), ends_at).await?;
+    let id = insert(state, caller, place, &Spec::Job(spec.clone()), ends_at).await?;
     let started = start_job(state, &jail, caller.agent.id, id, &mut spec).await;
     rewrite(state, id, &Spec::Job(spec.clone())).await;
     if let Err(problem) = started {
@@ -495,6 +500,7 @@ pub(crate) async fn job(
         agent: caller.agent.id,
         place,
         asker: caller.asker.id,
+        request: caller.request,
         spec: Spec::Job(spec.clone()),
         started_at: crate::db::now(),
         ends_at,
@@ -638,16 +644,25 @@ async fn finish(key: (Id, i64), ending: Ending) {
     tell(&state, &standing, text, "job", wake).await;
 }
 
-/// Tells the agent's session where a job or watch was set (`standing`) something of it: waking it (or starting one
-/// there) if `wake` and the agent still works there (see `work::works_in`), else into its turn under way or with its
-/// next input, which never wakes it.
+/// Tells the agent's session where a job or watch was set (`standing`) something of it, naming the request it was set
+/// for: waking it (or starting one there) if `wake` and the agent still works there (see `work::works_in`), the turn
+/// it begins following that request up, else into its turn under way or with its next input, which never wakes it.
 async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'static str, wake: bool) {
     let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
     let (Some(agent), Some(asker)) = (user(standing.agent).await, user(standing.asker).await) else { return };
+    let text = match standing.request {
+        Some(request) => format!(
+            "{text}\nIt was set for @{}'s request of message {request}: what follows it up (`log`, `task`, `remember`, \
+             `forget`, `job`, `watch`) names it with `for` ({request}).",
+            asker.username
+        ),
+        None => text,
+    };
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
     let works_there = crate::work::works_in(state, agent.id, standing.place.0).await;
     if wake && works_there && let Some(channel) = channel {
-        let told = crate::agent_tools::wake(state, &agent, &asker, &channel, standing.place.1, text.clone(), kind);
+        let (thread, request) = (standing.place.1, standing.request);
+        let told = crate::agent_tools::wake_for(state, &agent, &asker, request, &channel, thread, text.clone(), kind);
         match told.await {
             Ok(_) => return,
             Err(problem) => tracing::info!("{} could not be woken for its {kind}: {problem}", agent.username),
@@ -696,12 +711,13 @@ pub(crate) async fn watch(
     }
     let ends_at = crate::db::now() + hours_ms(hours);
     let spec = Spec::Watch(spec);
-    let id = insert(state, caller.agent.id, place, caller.asker.id, &spec, ends_at).await?;
+    let id = insert(state, caller, place, &spec, ends_at).await?;
     let standing = Standing {
         id,
         agent: caller.agent.id,
         place,
         asker: caller.asker.id,
+        request: caller.request,
         spec,
         started_at: crate::db::now(),
         ends_at,
@@ -1177,7 +1193,8 @@ mod tests {
             tests::{caller, workspace},
         };
         let (state, data, users) = workspace("agent-jobs").await;
-        let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        // (Set for a request of Ada's: its end follows it up.)
+        let here = Caller { place: Some((1, None)), request: Some(77), ..caller(&users, 0) };
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
         // No container, no jobs.
@@ -1205,6 +1222,8 @@ mod tests {
         };
         let job = ended(id).await;
         assert_eq!(job["state"], "ended with exit code 4", "{job}");
+        let kept = rows(&state, "id = ?1", Some(id)).await;
+        assert_eq!(kept.iter().map(|s| s.request).collect::<Vec<_>>(), [Some(77)]);
         let log = std::fs::read_to_string(root.join(format!("home/tmp/jobs/{id}.log"))).unwrap();
         assert_eq!(log, format!("{}\ndone\n", root.display()));
         // One stopped: it says so; and its keeper's folder is gone.

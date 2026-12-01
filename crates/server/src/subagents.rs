@@ -762,6 +762,7 @@ mod tests {
             agent: claude.clone(),
             folders: crate::agent_tools::Folders::default(),
             place: Some((9_902, None)),
+            request: None,
         };
         let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
         let ask = |id: &'static str| {
