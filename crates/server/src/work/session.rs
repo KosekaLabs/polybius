@@ -2949,6 +2949,8 @@ mod tests {
     async fn a_session_lets_go_of_one_channels_copy_and_keeps_the_others() {
         let (state, root, users) = crate::agent_tools::tests::workspace("session-let-go-copy").await;
         let (ada, agent) = (&users[0], &users[3]);
+        // (Letting go of a copy asks the agent's session to be made anew: another test's, were it live.)
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
         let channel = |id: Id| {
             let state = &state;
             async move { crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap() }
