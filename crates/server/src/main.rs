@@ -380,6 +380,7 @@ fn api() -> Router<AppState> {
         .route("/tools/update", post(tools::update_now))
         .route("/transcription", get(transcribe::view).put(transcribe::edit))
         .route("/transcription/corrections", put(transcribe::edit_corrections))
+        .route("/transcription/hints", put(transcribe::edit_hints))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit))

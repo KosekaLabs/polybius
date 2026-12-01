@@ -18,7 +18,10 @@ const MELS: usize = 128;
 const D_MODEL: usize = 1024;
 const HEADS: usize = 8;
 const LAYERS: usize = 24;
-use super::kernel::GROUP;
+use super::{
+    boost::{Boost, Boosting},
+    kernel::GROUP,
+};
 /// The longest piece heard at once, in seconds.
 const PIECE: f64 = 25.0;
 /// A frame of the encoder, in seconds.
@@ -299,43 +302,29 @@ impl Redux {
         Ok((x, sub))
     }
 
-    /// Greedy TDT decoding of the encoder's output: the tokens, each with the frame it was heard at and the frames it
-    /// lasts (its duration, a frame at least).
-    pub fn decode(&self, encoded: &Tensor) -> Result<Vec<(usize, usize, usize)>> {
+    /// The admins' hints, made ready for this model's decoder (see `boost`).
+    pub fn boost(&self, hints: &[String]) -> Boost {
+        Boost::new(hints, &self.vocabulary, super::boost::BONUS)
+    }
+
+    /// Greedy TDT decoding of the encoder's output, the hints weighed in (`boost`): the tokens, each with the frame it
+    /// was heard at and the frames it lasts (its duration, a frame at least).
+    pub fn decode(&self, encoded: &Tensor, boost: &Boost) -> Result<Vec<(usize, usize, usize)>> {
         let projected = self.linear(encoded, "encoder_projector")?; // [T, 640]
-        let (t_len, width) = projected.dims2()?;
-        let projected = projected.flatten_all()?.to_vec1::<f32>()?;
+        let (frames, width) = projected.dims2()?;
         let head = Dense::of(self.w("joint.head.weight")?, self.w("joint.head.bias")?)?;
-        let predictor = Predictor::of(self)?;
-        let mut state = vec![vec![0.0_f32; width]; 4]; // h0, h1, c0, c1
-        let mut g = predictor.step(self.blank, &mut state);
-        let vocab = self.blank + 1;
-        let (mut t, mut on_frame, mut tokens) = (0, 0, Vec::new());
-        let mut hidden = vec![0.0_f32; width];
-        let mut logits = vec![0.0_f32; head.rows];
-        while t < t_len {
-            for (h, (e, p)) in hidden.iter_mut().zip(projected[t * width..(t + 1) * width].iter().zip(&g)) {
-                *h = (e + p).max(0.0);
-            }
-            head.apply(&hidden, &mut logits);
-            let k = argmax(&logits[..vocab]);
-            let mut d = self.durations[argmax(&logits[vocab..])];
-            if k == self.blank {
-                d = d.max(1);
-            } else {
-                tokens.push((k, t, d.max(1)));
-                g = predictor.step(k, &mut state);
-                on_frame += 1;
-            }
-            if d > 0 {
-                on_frame = 0;
-            } else if on_frame >= self.max_symbols {
-                d = 1;
-                on_frame = 0;
-            }
-            t += d;
-        }
-        Ok(tokens)
+        let mut joint = Joint {
+            projected: projected.flatten_all()?.to_vec1::<f32>()?,
+            logits: vec![0.0_f32; head.rows],
+            head,
+            predictor: Predictor::of(self)?,
+            state: vec![vec![0.0_f32; width]; 4], // h0, h1, c0, c1
+            g: Vec::new(),
+            hidden: vec![0.0_f32; width],
+        };
+        joint.g = joint.predictor.step(self.blank, &mut joint.state);
+        let rule = Rule { blank: self.blank, durations: &self.durations, max_symbols: self.max_symbols };
+        Ok(greedy(frames, &rule, &mut Boosting::new(boost, self.blank), &mut joint))
     }
 
     /// The words the tokens say, each with when it was said: a token whose piece starts with the word mark (`▁`)
@@ -365,16 +354,17 @@ impl Redux {
         words
     }
 
-    /// What a recording (mono, 16 kHz) says, word by word with their times: a short one heard whole, a long one piece
-    /// by piece (`pieces`); and how much of it the voice detector holds for speech. Nothing for one too short to hear.
-    pub fn transcribe(&self, audio: &[f32]) -> Result<Said> {
+    /// What a recording (mono, 16 kHz) says, word by word with their times, the hints weighed in (`boost`): a short one
+    /// heard whole, a long one piece by piece (`pieces`); and how much of it the voice detector holds for speech.
+    /// Nothing for one too short to hear.
+    pub fn transcribe(&self, audio: &[f32], boost: &Boost) -> Result<Said> {
         if audio.len() < RATE / 4 {
             return Ok(Said::default());
         }
         #[allow(clippy::cast_precision_loss)]
         let seconds = audio.len() as f64 / RATE as f64;
         if seconds <= PIECE {
-            return self.heard(audio, 0.0);
+            return self.heard(audio, 0.0, boost);
         }
         let sub = self.subsampling(&self.features(audio)?)?;
         let speech = self.speech(&sub)?;
@@ -382,19 +372,19 @@ impl Redux {
         for (from, to) in pieces(&speech, seconds) {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let at = |s: f64| ((s * RATE as f64) as usize).min(audio.len());
-            said.words.extend(self.heard(&audio[at(from)..at(to)], from)?.words);
+            said.words.extend(self.heard(&audio[at(from)..at(to)], from, boost)?.words);
         }
         Ok(said)
     }
 
     /// What a piece says, heard whole, its words' times from `offset` seconds.
-    fn heard(&self, audio: &[f32], offset: f64) -> Result<Said> {
+    fn heard(&self, audio: &[f32], offset: f64, boost: &Boost) -> Result<Said> {
         if audio.len() < RATE / 4 {
             return Ok(Said::default());
         }
         let features = self.features(audio)?;
         let (encoded, sub) = self.encode(&features, &mut |_, _| {})?;
-        Ok(Said { words: self.words(&self.decode(&encoded)?, offset), speech: spoken(&self.speech(&sub)?) })
+        Ok(Said { words: self.words(&self.decode(&encoded, boost)?, offset), speech: spoken(&self.speech(&sub)?) })
     }
 
     /// A speech probability per 80 ms frame, from the subsampling's output.
@@ -486,7 +476,7 @@ fn pieces(speech: &[f32], seconds: f64) -> Vec<(f64, f64)> {
     packed.into_iter().map(|(start, end)| ((time(start) - PADDING).max(0.0), (time(end) + PADDING).min(seconds))).collect()
 }
 
-fn argmax(v: &[f32]) -> usize {
+pub(super) fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for (i, x) in v.iter().enumerate() {
         if *x > v[best] {
@@ -494,6 +484,77 @@ fn argmax(v: &[f32]) -> usize {
         }
     }
     best
+}
+
+/// The joint as the decoder sees it: the logits of a frame, the tokens' then the durations', as the prediction net
+/// stands; and the prediction net stepped by each token taken.
+trait Heads {
+    fn logits(&mut self, frame: usize) -> &[f32];
+    fn took(&mut self, token: usize);
+}
+
+/// The TDT decoding's rule: the blank, the durations the joint chooses among, and how many tokens a frame may hold.
+struct Rule<'a> {
+    blank: usize,
+    durations: &'a [usize],
+    max_symbols: usize,
+}
+
+/// Greedy TDT decoding over `frames` frames: at each step, the likeliest token (the hints weighed in, `boosting`) and
+/// the likeliest duration; a token stays on its frame unless its duration moves on, the blank moves on a frame at
+/// least, and `max_symbols` tokens on one frame move on too. The tokens, each with its frame and its duration.
+fn greedy(frames: usize, rule: &Rule, boosting: &mut Boosting, heads: &mut impl Heads) -> Vec<(usize, usize, usize)> {
+    let vocab = rule.blank + 1;
+    let (mut t, mut on_frame, mut tokens) = (0, 0, Vec::new());
+    while t < frames {
+        let logits = heads.logits(t);
+        let k = boosting.choose(&logits[..vocab]);
+        let mut d = rule.durations[argmax(&logits[vocab..])];
+        if k == rule.blank {
+            d = d.max(1);
+        } else {
+            tokens.push((k, t, d.max(1)));
+            boosting.took(k);
+            heads.took(k);
+            on_frame += 1;
+        }
+        if d > 0 {
+            on_frame = 0;
+        } else if on_frame >= rule.max_symbols {
+            d = 1;
+            on_frame = 0;
+        }
+        t += d;
+    }
+    tokens
+}
+
+/// The model's joint and prediction net, for `greedy`.
+struct Joint {
+    /// The encoder's output, projected: `[T, width]`.
+    projected: Vec<f32>,
+    head: Dense,
+    predictor: Predictor,
+    state: Vec<Vec<f32>>,
+    /// The prediction net's output.
+    g: Vec<f32>,
+    hidden: Vec<f32>,
+    logits: Vec<f32>,
+}
+
+impl Heads for Joint {
+    fn logits(&mut self, frame: usize) -> &[f32] {
+        let width = self.hidden.len();
+        for (h, (e, p)) in self.hidden.iter_mut().zip(self.projected[frame * width..(frame + 1) * width].iter().zip(&self.g)) {
+            *h = (e + p).max(0.0);
+        }
+        self.head.apply(&self.hidden, &mut self.logits);
+        &self.logits
+    }
+
+    fn took(&mut self, token: usize) {
+        self.g = self.predictor.step(token, &mut self.state);
+    }
 }
 
 /// A small dense layer kept as plain rows, for the decoder's one-vector steps.
@@ -651,5 +712,55 @@ mod tests {
         assert!((got[0].1 - (300.0 * FRAME + PADDING)).abs() < 1e-9, "cut at the quietest frame: {got:?}");
         // Silence alone: nothing to hear.
         assert!(pieces(&frames(&[(500, false)]), 40.0).is_empty());
+    }
+
+    /// A joint that hears, frame after frame, a token likeliest and another a margin behind it, and moves on a frame
+    /// after each (durations 0 and 1).
+    struct Scripted {
+        frames: Vec<(usize, usize, f32)>,
+        vocab: usize,
+        logits: Vec<f32>,
+    }
+
+    impl Heads for Scripted {
+        fn logits(&mut self, frame: usize) -> &[f32] {
+            let (best, second, margin) = self.frames[frame];
+            self.logits = vec![-10.0; self.vocab + 2];
+            self.logits[best] = 0.0;
+            self.logits[second] = -margin;
+            self.logits[self.vocab + 1] = 0.0;
+            &self.logits
+        }
+
+        fn took(&mut self, _: usize) {}
+    }
+
+    #[test]
+    fn a_hint_tips_a_close_call_in_decoding_and_no_hints_change_nothing() {
+        let vocabulary: Vec<String> = ["<unk>", "▁", "1", "0", "▁ans", "▁et", ""].iter().map(|p| (*p).to_owned()).collect();
+        let (blank, rule) = (6, Rule { blank: 6, durations: &[0, 1], max_symbols: 10 });
+        let id = |piece: &str| vocabulary.iter().position(|p| p == piece).unwrap();
+        let sure = |piece: &str| (id(piece), 0, 5.0);
+        // "▁100", a pause, then "▁ans" only just likelier than "▁" (on to "000"), then "000".
+        let heard = |margin: f32| {
+            let mut frames: Vec<_> = ["▁", "1", "0", "0"].iter().map(|p| sure(p)).collect();
+            frames.push((blank, id("▁ans"), 2.0));
+            frames.push((id("▁ans"), id("▁"), margin));
+            frames.extend(["0", "0", "0"].iter().map(|p| sure(p)));
+            frames
+        };
+        let decode = |hints: &[&str], margin: f32| -> String {
+            let boost = Boost::new(&hints.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>(), &vocabulary, 1.0);
+            let mut heads = Scripted { frames: heard(margin), vocab: blank + 1, logits: Vec::new() };
+            let tokens = greedy(heads.frames.len(), &rule, &mut Boosting::new(&boost, blank), &mut heads);
+            assert!(tokens.iter().enumerate().all(|(i, (_, frame, d))| *d == 1 && *frame == i + usize::from(i >= 4)));
+            tokens.iter().map(|(k, _, _)| vocabulary[*k].as_str()).collect()
+        };
+        // No hints, or none that matches: the likeliest token at each frame.
+        assert_eq!(decode(&[], 0.5), "▁100▁ans000");
+        assert_eq!(decode(&["et cetera", "Ada"], 0.5), "▁100▁ans000");
+        // The hint tips the close call, across the pause; not one the model is sure of.
+        assert_eq!(decode(&["100 000"], 0.5), "▁100▁000");
+        assert_eq!(decode(&["100 000"], 8.0), "▁100▁ans000");
     }
 }
