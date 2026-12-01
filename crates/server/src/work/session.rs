@@ -77,13 +77,8 @@ struct Handle {
     following: Vec<crate::agent_tools::Following>,
 }
 
-/// How long after they last asked someone still counts among those its commits may be for (see `Handle::askers`).
-const ASKERS_FOR: i64 = 24 * 3_600_000;
-
-/// Who asked a session, and what it works on now.
+/// What a session works on now.
 struct People {
-    /// Each who asked it, with when they last did (those of the last day are kept).
-    recent: Vec<(User, i64)>,
     /// Whose request it works on now (its focus).
     now: User,
     /// Where that request was asked, and its conversation.
@@ -118,23 +113,30 @@ impl Handle {
     /// answers goes in this way; what to write is made ready before (`write` only writes).
     async fn send_asked(&self, ask: Ask, write: impl Future<Output = Result<(), Refused>>) -> Result<(), Refused> {
         let _sending = self.sending.lock().await;
-        self.shared().asks.push_back(ask);
+        let new = {
+            let mut shared = self.shared();
+            let new = ask.for_whom().filter(|id| !shared.asked.contains(id));
+            shared.asked.extend(new);
+            shared.asks.push_back(ask);
+            new
+        };
         let sent = write.await;
         if sent.is_err() {
-            self.shared().asks.pop_back();
+            let mut shared = self.shared();
+            shared.asks.pop_back();
+            shared.asked.retain(|id| Some(*id) != new);
         }
         sent
     }
 
-    /// Those its commits may be for: whoever has a request of theirs open in it, or asked it in the last day.
+    /// Those its commits may be for (`Copy::askers`): the people whose requests were open in it during the turns since
+    /// all its copies held last came in (see `Shared::asked`), whoever has one open now included. Someone whose request
+    /// was answered before that is not among them, even if the agent follows it up later.
     fn askers(&self) -> Vec<Id> {
-        let since = crate::db::now() - ASKERS_FOR;
-        let mut all: Vec<Id> = self.people().recent.iter().filter(|(_, at)| *at >= since).map(|(u, _)| u.id).collect();
-        let open: Vec<Id> = self.shared().asks.iter().filter_map(Ask::asker).collect();
-        for id in open {
-            if !all.contains(&id) {
-                all.push(id);
-            }
+        let shared = self.shared();
+        let mut all = shared.asked.clone();
+        for id in shared.asks.iter().filter_map(Ask::for_whom) {
+            add_once(&mut all, id);
         }
         all
     }
@@ -143,13 +145,7 @@ impl Handle {
     /// on: its tools follow.
     fn works_for(&self, at: Seat, channel: &Channel, asker: &User, request: Option<Id>) {
         {
-            let now = crate::db::now();
             let mut people = self.people();
-            match people.recent.iter_mut().find(|(u, _)| u.id == asker.id) {
-                Some(known) => known.1 = now,
-                None => people.recent.push((asker.clone(), now)),
-            }
-            people.recent.retain(|(_, at)| now - *at < ASKERS_FOR);
             people.now = asker.clone();
             people.place = at.place;
             people.channel = channel.clone();
@@ -174,6 +170,9 @@ struct Shared {
     background: bool,
     /// The messages sent in and not answered yet, oldest first.
     asks: VecDeque<Ask>,
+    /// Whose requests (and wake-ups: their heads) were open in it since all its copies held last came in (see
+    /// `brought_in`), each once, in the order they asked: those its commits may be for (see `Handle::askers`).
+    asked: Vec<Id>,
     /// How many of those messages were taken into a turn: the turn's answer goes where they asked.
     taken: usize,
     /// The places whose requests someone stopped while the session worked on others (see `Task::stop_in`): what it
@@ -181,7 +180,29 @@ struct Shared {
     dropped: std::collections::HashSet<Place>,
 }
 
+/// Adds `id` to `list`, once.
+fn add_once(list: &mut Vec<Id>, id: Id) {
+    if !list.contains(&id) {
+        list.push(id);
+    }
+}
+
 impl Shared {
+    /// Whose requests `asks` are (see `asked`), each once.
+    fn asked_in<'a>(asks: impl IntoIterator<Item = &'a Ask>) -> Vec<Id> {
+        let mut asked = Vec::new();
+        for id in asks.into_iter().filter_map(Ask::for_whom) {
+            add_once(&mut asked, id);
+        }
+        asked
+    }
+
+    /// All its copies held came in (their commits and what was left uncommitted): its next commits are made in turns
+    /// from now on, for those whose requests are open now and those who ask next.
+    fn brought_in(&mut self) {
+        self.asked = Self::asked_in(&self.asks);
+    }
+
     fn idle(&self) -> bool {
         self.pending == 0 && !self.running && !self.background
     }
@@ -247,6 +268,14 @@ impl Ask {
         match self {
             Ask::Request { asker, .. } => Some(*asker),
             _ => None,
+        }
+    }
+
+    /// Whom what it asks is for: a request's asker, or the head who set a wake-up.
+    fn for_whom(&self) -> Option<Id> {
+        match self {
+            Ask::Request { asker, .. } | Ask::WakeUp { head: asker, .. } => Some(*asker),
+            Ask::Note { .. } | Ask::LastCall => None,
         }
     }
 }
@@ -982,10 +1011,19 @@ async fn start_with(
         }
         First::Told { kind, .. } => told_ask(kind, at.place, asker.id),
     }]);
-    let shared =
-        Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0, dropped: Default::default() };
+    let asked = Shared::asked_in(&asks);
+    let shared = Shared {
+        slot: None,
+        pending: 1,
+        running: false,
+        background: false,
+        asks,
+        asked,
+        taken: 0,
+        dropped: Default::default(),
+    };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
-    let people = People { recent: Vec::new(), now: asker.clone(), place: at.place, channel: channel.clone() };
+    let people = People { now: asker.clone(), place: at.place, channel: channel.clone() };
     let handle = Arc::new(Handle {
         agent: me.id,
         place: at.place,
@@ -1568,14 +1606,14 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     let harness = crate::harness::driver(state, me.id, &agent).await?;
     let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
     let mut recent = Vec::new();
-    for (id, asked) in &record.people {
+    for (id, _) in &record.people {
         if let Some(person) = user(*id).await {
-            recent.push((person, *asked));
+            recent.push(person);
         }
     }
     let now = match user(record.now).await {
         Some(now) => now,
-        None => recent.first().map(|(u, _)| u.clone()).ok_or("no one it worked for is here any more")?,
+        None => recent.first().cloned().ok_or("no one it worked for is here any more")?,
     };
     // Its copies, as they were (each where it started, for its commits to come in).
     let mut copies = Vec::new();
@@ -1641,12 +1679,18 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
             }
         }
     }
+    // (Those whose requests were open since its copies last came in, as kept, and whoever has one open.)
+    let mut asked: Vec<Id> = recent.iter().map(|u| u.id).collect();
+    for id in Shared::asked_in(&asks) {
+        add_once(&mut asked, id);
+    }
     let shared = Shared {
         slot: None,
         pending: record.task_pending,
         running: record.task_running,
         background: record.task_background,
         asks,
+        asked,
         taken: record.taken,
         dropped: Default::default(),
     };
@@ -1660,7 +1704,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         shared: Mutex::new(shared),
         sending: tokio::sync::Mutex::new(()),
         done,
-        people: Mutex::new(People { recent, now: now.clone(), place: focus, channel: focus_channel.clone() }),
+        people: Mutex::new(People { now: now.clone(), place: focus, channel: focus_channel.clone() }),
         following,
     });
     for following in &handle.following {
@@ -2144,9 +2188,11 @@ impl Task {
                 .collect();
             (asks, shared.taken, (shared.pending, shared.running, shared.background))
         };
-        let (people, now, place) = {
+        let asked_at = crate::db::now();
+        let people = self.handle.askers().into_iter().map(|id| (id, asked_at)).collect();
+        let (now, place) = {
             let people = self.handle.people();
-            (people.recent.iter().map(|(u, at)| (u.id, *at)).collect(), people.now.id, people.place)
+            (people.now.id, people.place)
         };
         let copies = self
             .copies
@@ -2539,8 +2585,10 @@ impl Task {
     /// `bring_in`, what was left uncommitted for `asker` (none: for no one, the agent's own).
     async fn bring_in_for(&mut self, landing: Landing, leftovers: bool, asker: Option<&User>) -> Vec<Words> {
         let mut changes = Vec::new();
-        // (Its commits are for any of those who asked it lately, as their `Asked-by:` lines say.)
+        // (Its commits are for any of those whose requests were open in the turns that made them, as their `Asked-by:`
+        // lines say: see `Handle::askers`.)
         let askers = self.handle.askers();
+        let mut all_in = leftovers;
         for copy in self.copies.iter_mut().filter(|c| c.writable) {
             copy.askers.clone_from(&askers);
             // A copy whose commits went onto a branch of their own goes back to the main branch only when nothing is at
@@ -2585,9 +2633,14 @@ impl Task {
                 Err(problem) => {
                     tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
                     self.kept = true;
+                    all_in = false;
                     changes.push(super::not_in_yet(&self.me, &copy.channel, &problem));
                 }
             }
+        }
+        // (Everything its copies held came in, none left on a branch to go back from: the turns to come make the next.)
+        if all_in && self.marked.is_empty() {
+            self.handle.shared().brought_in();
         }
         changes
     }
@@ -2738,6 +2791,7 @@ pub(crate) mod tests {
             running: true,
             background: false,
             asks: asks.into(),
+            asked: Vec::new(),
             taken: 4,
             dropped: Default::default(),
         };
@@ -2894,10 +2948,11 @@ pub(crate) mod tests {
             running: true,
             background: false,
             asks: VecDeque::new(),
+            asked: Vec::new(),
             taken: 0,
             dropped: Default::default(),
         };
-        let people = Mutex::new(People { recent: Vec::new(), now: asker.clone(), place, channel: channel.clone() });
+        let people = Mutex::new(People { now: asker.clone(), place, channel: channel.clone() });
         Arc::new(Handle {
             agent: agent.id,
             place,
@@ -3293,10 +3348,29 @@ pub(crate) mod tests {
         handle.works_for(Seat::new(elsewhere, agent.id), &team, &cy, Some(2));
         assert_eq!((handle.asker().id, handle.focus().0), (cy.id, elsewhere));
         assert_eq!((tools.following().now().id, tools.following().place()), (cy.id, Some(elsewhere)));
-        // Its commits may be for either: both asked in the last day; and for whoever has a request open.
+        // Its commits may be for whoever had a request open in the turns since its copies last came in: following
+        // someone makes no one an asker; Bo's and Cy's requests do, open, then answered, until all its copies held came in.
+        assert!(handle.askers().is_empty());
+        for (message, asker) in [(1, &bo), (2, &cy)] {
+            let ask = Ask::Request { message, anchor: None, place: at, asker: asker.id };
+            handle.send_asked(ask, async { Ok(()) }).await.unwrap();
+        }
         assert_eq!(handle.askers(), [bo.id, cy.id]);
-        handle.shared().asks.push_back(Ask::Request { message: 3, anchor: None, place: at, asker: 1 });
-        assert_eq!(handle.askers(), [bo.id, cy.id, 1]);
+        handle.shared().taken = 1;
+        let _ = handle.shared().answer();
+        assert_eq!(handle.askers(), [bo.id, cy.id], "Bo's, answered in these turns, still counts");
+        handle.shared().brought_in();
+        assert_eq!(handle.askers(), [cy.id], "once its work came in, only Cy's, still open");
+        // One that could not be sent in was never open; a wake-up's head counts as its asker.
+        let ask = Ask::Request { message: 3, anchor: None, place: at, asker: 1 };
+        assert!(handle.send_asked(ask, async { Err(Refused::Gone) }).await.is_err());
+        assert_eq!(handle.askers(), [cy.id]);
+        handle.send_asked(Ask::WakeUp { place: at, head: 1 }, async { Ok(()) }).await.unwrap();
+        assert_eq!(handle.askers(), [cy.id, 1]);
+        handle.shared().taken = 2;
+        let _ = handle.shared().answer();
+        handle.shared().brought_in();
+        assert!(handle.askers().is_empty());
         // What it posts through its tools now is recorded as asked by Cy.
         let call = |request: serde_json::Value| {
             let socket = tools.socket().to_path_buf();
