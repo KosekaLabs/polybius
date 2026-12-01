@@ -603,12 +603,14 @@ async fn tell_among(among: impl Fn(Id) -> bool, text: &str) -> usize {
 
 /// The head whose scheduled wake-up the agent's session has open (sent in, its turn not ended yet), and where it was
 /// set: that turn acts with their rights (see `agent_tools::for_request`). None when no wake-up is open: a turn begun
-/// for a job's end, say, or after the wake-up's turn ended, has no one's rights but those of a request still open.
+/// for a job's end, say, or after the wake-up's turn ended, has no one's rights but those of a request still open; nor
+/// does one set where its work was stopped, or in a channel it was taken out of.
 pub(crate) fn waking_for(agent: Id) -> Option<(Id, Place)> {
     let handle = handles().get(&agent).cloned()?;
     let shared = handle.shared();
+    // (Never where someone stopped its work, nor in a channel the agent was taken out of: see `Shared::out`.)
     shared.asks.iter().find_map(|ask| match ask {
-        Ask::WakeUp { place, head } => Some((*head, *place)),
+        Ask::WakeUp { place, head } if !shared.out(place) => Some((*head, *place)),
         _ => None,
     })
 }
@@ -1959,6 +1961,24 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
             (any.clone(), any)
         }
     };
+    // (The channels it no longer works in, archived or deleted while the server was away, or taken out of: what it was
+    // asked there is answered there no more, as when it is stopped there, nothing of it is said there, and where it
+    // worked there it works where its process began.)
+    let mut left = std::collections::HashSet::new();
+    let mut looked = std::collections::HashSet::new();
+    let kept_in = record.asks.iter().filter_map(|ask| match ask {
+        kept::KeptAsk::Request { place, .. } | kept::KeptAsk::Note { place, .. } => Some(place.0),
+        kept::KeptAsk::LastCall => None,
+    });
+    for channel_id in kept_in.chain([focus.0]) {
+        if looked.insert(channel_id) && membership(state, me.id, channel_id).await == Membership::Out {
+            left.insert(channel_id);
+        }
+    }
+    let (focus, focus_channel) = match left.contains(&focus.0) && !left.contains(&at.place.0) && channel.id == at.place.0 {
+        true => (at.place, channel.clone()),
+        false => (focus, focus_channel),
+    };
     let harness = crate::harness::driver(state, me.id, &agent).await?;
     let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
     let mut recent = Vec::new();
@@ -2017,21 +2037,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     let (events, happenings) = mpsc::unbounded_channel();
     let (notes, noted) = mpsc::unbounded_channel();
     let (finished, done) = watch::channel(false);
-    let asks: VecDeque<Ask> = record
-        .asks
-        .iter()
-        .map(|ask| match ask {
-            kept::KeptAsk::Request { message, anchor, place, asker } => {
-                Ask::Request { message: *message, anchor: anchor.clone(), place: *place, asker: *asker }
-            }
-            kept::KeptAsk::Note { place, head: Some(head), .. } => Ask::WakeUp { place: *place, head: *head },
-            kept::KeptAsk::Note { place, follows: Some(follows), .. } => {
-                Ask::FollowUp { place: *place, asker: follows.asker, request: follows.request }
-            }
-            kept::KeptAsk::Note { place, .. } => Ask::Note { place: *place },
-            kept::KeptAsk::LastCall => Ask::LastCall,
-        })
-        .collect();
+    let asks = taken_back_asks(&record.asks, |place| left.contains(&place.0));
     // (Its requests, answered by it once it is taken back: see `TAKEN_BACK`.)
     let requests: Vec<Id> = asks
         .iter()
@@ -2051,14 +2057,8 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     for id in Shared::asked_in(&asks) {
         stamp(&mut asked, id, taken_at);
     }
-    // (What it was asked in a channel archived or deleted while the server was away, or one it was taken out of, is
-    // answered there no more, as when it is stopped there.)
-    let mut dropped = std::collections::HashSet::new();
-    for place in asks.iter().filter_map(Ask::place) {
-        if !dropped.contains(&place) && membership(state, me.id, place.0).await == Membership::Out {
-            dropped.insert(place);
-        }
-    }
+    // (What it was asked in a channel it no longer works in is answered there no more, as when it is stopped there.)
+    let dropped = asks.iter().filter_map(Ask::place).filter(|place| left.contains(&place.0)).collect();
     let shared = Shared {
         slot: None,
         pending: record.task_pending,
@@ -2068,6 +2068,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         asked,
         taken: record.taken,
         dropped,
+        left,
     };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
     let handle = Arc::new(Handle {
@@ -2147,6 +2148,26 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     );
     note_for(Seat::new(focus, me.id), &told).await;
     Ok(())
+}
+
+/// What a session kept through a restart was given and had not answered (`kept`), as it is taken back: a scheduled
+/// wake-up or a follow-up in a place `out` says the agent no longer works in is a plain note there, lending no one's
+/// rights (see `waking_for`, `open_for`); each stays in its place in the queue, which the turns' answers count on.
+fn taken_back_asks(kept: &[kept::KeptAsk], out: impl Fn(&Place) -> bool) -> VecDeque<Ask> {
+    kept.iter()
+        .map(|ask| match ask {
+            kept::KeptAsk::Request { message, anchor, place, asker } => {
+                Ask::Request { message: *message, anchor: anchor.clone(), place: *place, asker: *asker }
+            }
+            kept::KeptAsk::Note { place, .. } if out(place) => Ask::Note { place: *place },
+            kept::KeptAsk::Note { place, head: Some(head), .. } => Ask::WakeUp { place: *place, head: *head },
+            kept::KeptAsk::Note { place, follows: Some(follows), .. } => {
+                Ask::FollowUp { place: *place, asker: follows.asker, request: follows.request }
+            }
+            kept::KeptAsk::Note { place, .. } => Ask::Note { place: *place },
+            kept::KeptAsk::LastCall => Ask::LastCall,
+        })
+        .collect()
 }
 
 /// A session's own task, and what it keeps to answer and bring the changes in. (Whom it works for is its handle's, see
@@ -4024,6 +4045,63 @@ pub(crate) mod tests {
         assert!(task.busy(&mut jobs).is_none() && jobs.is_empty());
         assert!(!crate::jobs::agent_under_way_in(agent.id, team.id));
         drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A scheduled wake-up lends its head's rights only while its work is the agent's: not once someone stopped it, nor in
+    /// a channel the agent was taken out of; and one kept through a restart in a channel the agent no longer works in
+    /// comes back as a plain note, lending nothing, in its place in the queue.
+    #[tokio::test]
+    async fn a_wake_up_lends_nothing_where_its_work_is_no_longer_the_agents() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-wake-up-dropped").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let (home, team) = ((general.id, None), (3, None));
+        let open = OpenAsks::new(&state, &general, home, agent);
+        open.wake_up(team, ada.id);
+        assert_eq!(waking_for(agent.id), Some((ada.id, team)));
+        open.0.shared().dropped.insert(team);
+        assert_eq!(waking_for(agent.id), None, "stopped there");
+        open.0.shared().dropped.clear();
+        open.0.shared().left.insert(team.0);
+        assert_eq!(waking_for(agent.id), None, "taken out of #team");
+        open.0.back_in(team.0);
+        assert_eq!(waking_for(agent.id), Some((ada.id, team)), "back in #team");
+        drop(open);
+        // Kept through a restart: in #team, which it no longer works in, a wake-up and a follow-up are plain notes there.
+        let follows = Some(kept::KeptFollowUp { asker: ada.id, request: Some(91) });
+        let kept = [
+            kept::KeptAsk::Request { message: 90, anchor: None, place: team, asker: ada.id },
+            kept::KeptAsk::Note { place: team, head: Some(ada.id), follows: None },
+            kept::KeptAsk::Note { place: (3, Some(4)), head: None, follows },
+            kept::KeptAsk::Note { place: home, head: Some(ada.id), follows: None },
+            kept::KeptAsk::Note { place: home, head: None, follows },
+            kept::KeptAsk::LastCall,
+        ];
+        let asks = taken_back_asks(&kept, |place| place.0 == 3);
+        let shown: Vec<String> = asks
+            .iter()
+            .map(|ask| match ask {
+                Ask::Request { message, .. } => format!("request {message}"),
+                Ask::Note { place } => format!("note {place:?}"),
+                Ask::WakeUp { place, .. } => format!("wake-up {place:?}"),
+                Ask::FollowUp { place, request, .. } => format!("follow-up {place:?} {request:?}"),
+                Ask::LastCall => "last call".to_owned(),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "request 90",
+                "note (3, None)",
+                "note (3, Some(4))",
+                "wake-up (1, None)",
+                "follow-up (1, None) Some(91)",
+                "last call"
+            ]
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
