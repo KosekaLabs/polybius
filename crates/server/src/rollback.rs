@@ -14,8 +14,11 @@
 //! written from then on), the rollback first sets the records as they are aside in a backup of their own, kept out of
 //! the rotation, and counts what goes (messages, tasks, channels, files, accounts made since); then it copies what
 //! differs from the update's backup beside the data (`.rolling-back-{moment}/` in the data folder) and swaps it in by
-//! renames, what it replaces going to `.rolled-back-{moment}/` there, every rename recorded, so a failure (or a restart
-//! into the version before that fails) puts everything back as it was. Once the version before serves (`tidy`, at every
+//! renames, what it replaces going to `.rolled-back-{moment}/` there, every rename journaled on the disk before the
+//! first is made, so a failure (or a restart into the version before that fails) puts everything back as it was, and a
+//! stop in the middle is finished or undone at the next start, before anything opens a database, as the program then
+//! in place needs (see `recover`). The channels and workspaces deleted since come back with their records alone, which
+//! the rollback says (see `Plan::gone`). Once the version before serves (`tidy`, at every
 //! start: a version brought back without it leaves it to the next one that has it), what
 //! that folder holds of the records goes, the backup set aside holding it; only the folders made since the update stay
 //! there, held nowhere else (the folder goes too when there are none). A version just installed that does not start
@@ -35,7 +38,8 @@ const DATA: &str = "polybius";
 
 /// A rollback's data, from the update's backup at `backup`, made at `made_at`, listing the folders there were then;
 /// and where what is written since goes aside (`set_aside_in`, the backups' folder, else the database copies'), with
-/// how many of the backups there are kept.
+/// how many of the backups there are kept; and, for its journal, the program the data is for now (`before`) and the
+/// one it is for once put back (`after`), when known (see `between`).
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub backup: PathBuf,
@@ -43,6 +47,8 @@ pub struct Plan {
     folders: Folders,
     pub set_aside_in: PathBuf,
     pub keep: usize,
+    before: Option<Program>,
+    after: Option<Program>,
 }
 
 impl Plan {
@@ -59,12 +65,78 @@ impl Plan {
         let Some(folders) = listed else {
             return Err(format!("{} does not list its folders ({})", backup.display(), backups::FOLDERS));
         };
-        Ok(Plan { backup: backup.to_owned(), made_at, folders, set_aside_in, keep })
+        Ok(Plan { backup: backup.to_owned(), made_at, folders, set_aside_in, keep, before: None, after: None })
+    }
+
+    /// The plan, its data swapped in while the program in place is `before` and for the program `after` (see
+    /// `recover`).
+    pub fn between(self, before: Option<Program>, after: Option<Program>) -> Plan {
+        Plan { before, after, ..self }
+    }
+
+    /// What was deleted since the update, in the data folder `data`, which the rollback brings back with its records
+    /// alone: the backup holds the records, never the repositories, data folders and homes.
+    pub fn gone(&self, data: &Path) -> Gone {
+        let workspaces = Path::new("workspaces");
+        let mut gone = Gone::default();
+        for workspace in &self.folders.workspaces {
+            if !data.join(workspaces).join(workspace).is_dir() {
+                gone.workspaces.push(workspace.clone());
+            }
+        }
+        for (workspace, then) in &self.folders.of {
+            let channels = data.join(workspaces).join(workspace).join(crate::channel_data::CHANNELS);
+            if gone.workspaces.contains(workspace) {
+                continue;
+            }
+            for channel in &then.channels {
+                if !channels.join(channel).is_dir() {
+                    gone.channels.push(workspaces.join(workspace).join(crate::channel_data::CHANNELS).join(channel));
+                }
+            }
+        }
+        gone
     }
 
     /// The moment the data goes back to, as people read it (`2026-12-01 00:02 UTC`).
     pub fn moment(&self) -> String {
         moment(self.made_at)
+    }
+}
+
+/// What was deleted since an update (see `Plan::gone`): the workspaces, by their folders' names, and the channels, by
+/// their folders' paths in the data folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gone {
+    pub workspaces: Vec<String>,
+    pub channels: Vec<PathBuf>,
+}
+
+impl Gone {
+    /// In words, if anything was deleted: that it comes back with its records alone.
+    pub fn said(&self) -> Option<String> {
+        let mut said = Vec::new();
+        if !self.channels.is_empty() {
+            let channels: Vec<String> = self.channels.iter().map(|c| c.display().to_string()).collect();
+            said.push(format!(
+                "The channels deleted since the update come back without their repository and data folder, which no \
+                 backup of the records holds (a whole backup made before they were deleted may): {}.",
+                channels.join(", ")
+            ));
+        }
+        if !self.workspaces.is_empty() {
+            said.push(format!(
+                "The workspaces deleted since the update come back with their records alone, without their channels' \
+                 repositories and data folders nor their agents' homes: {}.",
+                self.workspaces.join(", ")
+            ));
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    /// `said` after a space, or nothing.
+    pub fn after(&self) -> String {
+        self.said().map(|said| format!(" {said}")).unwrap_or_default()
     }
 }
 
@@ -192,13 +264,261 @@ fn acts(backup: &Path, data: &Path, folders: &Folders) -> std::io::Result<Vec<Ac
     Ok(acts)
 }
 
-/// A rollback's data in place: every rename it made (from, to), to undo them; where what it replaced went; and the
-/// folder it copied the backup into, gone once it is done.
+/// The identity of a program's file, as the system knows it (its device, inode, size and time): a rename (a version
+/// exchanged with the one before) keeps it, a copy (an update's new build) does not. A rollback's journal names the
+/// program the data before is for and the one the data put back is for, so a start after a stop in the middle of it
+/// knows which data the program in place needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Program {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: i64,
+    modified_ns: i64,
+}
+
+impl Program {
+    /// The program at `path` (never through a link), if it is there.
+    pub fn of(path: &Path) -> Option<Program> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok()?;
+        Some(Program { dev: m.dev(), ino: m.ino(), len: m.size(), modified: m.mtime(), modified_ns: m.mtime_nsec() })
+    }
+}
+
+/// The journal of a rollback under way, in the data folder: written to the disk before its first rename, and gone once
+/// the data and the program in place agree again (see `Done::settle`). A start that finds it (see `recover`) finishes
+/// the rollback or undoes it, as the program in place needs, before anything opens a database.
+const JOURNAL: &str = ".rollback-journal.json";
+
+/// What a rollback does to a part of the data folder (`rel`): what is there goes aside (`aside`: there was something),
+/// and the backup's copy comes in its place from the copies beside the data (`put`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Step {
+    rel: PathBuf,
+    aside: bool,
+    put: bool,
+}
+
+/// Where a step stands, as its paths tell: not begun, what was there gone aside only, or done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stands {
+    NotBegun,
+    Aside,
+    Done,
+}
+
+/// A rollback's journal (see `JOURNAL`): its folders (by their names in the data folder), its steps in order, the
+/// programs the data before and after is for, and, for its folder's note, the backup it set what was written since
+/// aside in and the folders made since it set aside whole.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Journal {
+    staging: PathBuf,
+    aside: PathBuf,
+    steps: Vec<Step>,
+    before: Option<Program>,
+    after: Option<Program>,
+    set_aside: Option<PathBuf>,
+    made_since: Vec<PathBuf>,
+}
+
+/// Whether anything is at `path` (a link included).
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Writes a folder's entries to the disk: a rename or a new file in it lasts through a stop once it is.
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// Renames `from` to `to`, making the folders it goes into.
+fn rename_into(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(from, to)
+}
+
+impl Journal {
+    /// Writes it for good: beside its place first, to the disk, renamed over it, the data folder written too.
+    fn write(&self, data: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let path = data.join(JOURNAL);
+        let part = with_end(&path, ".part");
+        let mut file = std::fs::File::create(&part)?;
+        file.write_all(&serde_json::to_vec(self).map_err(std::io::Error::other)?)?;
+        file.sync_all()?;
+        std::fs::rename(&part, &path)?;
+        sync_dir(data)
+    }
+
+    /// The journal in the data folder, if a rollback left one; else why it cannot be read.
+    fn read(data: &Path) -> Result<Option<Journal>, String> {
+        let path = data.join(JOURNAL);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("{} cannot be read ({e})", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{} cannot be read ({e})", path.display())),
+        }
+    }
+
+    /// A step's paths: the live one, its place aside, and the backup's copy beside the data.
+    fn paths(&self, data: &Path, step: &Step) -> (PathBuf, PathBuf, PathBuf) {
+        (data.join(&step.rel), data.join(&self.aside).join(&step.rel), data.join(&self.staging).join(&step.rel))
+    }
+
+    /// Where `step` stands, or why it stands nowhere a rollback leaves it (something else changed its paths).
+    fn stands(&self, data: &Path, step: &Step) -> Result<Stands, String> {
+        let (live, away, staged) = self.paths(data, step);
+        let (live, away, staged) = (exists(&live), exists(&away), exists(&staged));
+        let stands = match (step.aside, step.put) {
+            (true, true) => match (live, away, staged) {
+                (true, false, true) => Some(Stands::NotBegun),
+                (false, true, true) => Some(Stands::Aside),
+                (true, true, false) => Some(Stands::Done),
+                _ => None,
+            },
+            (false, true) => match (live, staged) {
+                (false, true) => Some(Stands::NotBegun),
+                (true, false) => Some(Stands::Done),
+                _ => None,
+            },
+            (true, false) => match (live, away) {
+                (true, false) => Some(Stands::NotBegun),
+                (false, true) => Some(Stands::Done),
+                _ => None,
+            },
+            (false, false) => Some(Stands::Done),
+        };
+        stands.ok_or_else(|| {
+            format!(
+                "{} stands as no rollback leaves it (there: {}; aside: {}; the backup's copy: {})",
+                step.rel.display(),
+                yes(live),
+                yes(away),
+                yes(staged)
+            )
+        })
+    }
+
+    /// Where every step stands, if each stands where a rollback leaves it; else what does not.
+    fn standing(&self, data: &Path) -> Result<Vec<Stands>, Vec<String>> {
+        let (stands, wrong): (Vec<_>, Vec<_>) = self.steps.iter().map(|step| self.stands(data, step)).partition(Result::is_ok);
+        if wrong.is_empty() {
+            Ok(stands.into_iter().flatten().collect())
+        } else {
+            Err(wrong.into_iter().filter_map(Result::err).collect())
+        }
+    }
+
+    /// Takes `step` (standing as `stands`) to its end: what is there aside, the backup's copy in its place.
+    fn forward(&self, data: &Path, step: &Step, stands: Stands) -> std::io::Result<()> {
+        let (live, away, staged) = self.paths(data, step);
+        if stands == Stands::NotBegun && step.aside {
+            rename_into(&live, &away)?;
+        }
+        if stands != Stands::Done && step.put {
+            rename_into(&staged, &live)?;
+        }
+        Ok(())
+    }
+
+    /// Takes `step` (standing as `stands`) back to where it began: the backup's copy back beside the data, what was
+    /// there back in its place.
+    fn backward(&self, data: &Path, step: &Step, stands: Stands) -> std::io::Result<()> {
+        let (live, away, staged) = self.paths(data, step);
+        if stands == Stands::Done && step.put {
+            rename_into(&live, &staged)?;
+        }
+        if stands != Stands::NotBegun && step.aside {
+            rename_into(&away, &live)?;
+        }
+        Ok(())
+    }
+
+    /// Takes every step forward (`forward`) or back: none if any stands where no rollback leaves it (what does is
+    /// said); else each in turn, what could not be done said.
+    fn take(&self, data: &Path, forward: bool) -> Result<(), Vec<String>> {
+        let standing = self.standing(data)?;
+        let mut left = Vec::new();
+        let mut steps: Vec<(&Step, Stands)> = self.steps.iter().zip(standing).collect();
+        if !forward {
+            steps.reverse();
+        }
+        for (step, stands) in steps {
+            let done = if forward { self.forward(data, step, stands) } else { self.backward(data, step, stands) };
+            if let Err(e) = done {
+                left.push(format!("{} ({e})", step.rel.display()));
+            }
+        }
+        if let Err(e) = self.sync(data) {
+            left.push(format!("the renames could not be written to the disk ({e})"));
+        }
+        if left.is_empty() { Ok(()) } else { Err(left) }
+    }
+
+    /// Writes to the disk every folder its steps change, up to the data folder: a rename lasts once they are.
+    fn sync(&self, data: &Path) -> std::io::Result<()> {
+        let mut folders = std::collections::BTreeSet::new();
+        for step in &self.steps {
+            let (live, away, staged) = self.paths(data, step);
+            for path in [live, away, staged] {
+                let mut folder = path.parent();
+                while let Some(dir) = folder.filter(|d| d.starts_with(data)) {
+                    if !folders.insert(dir.to_owned()) {
+                        break;
+                    }
+                    folder = dir.parent();
+                }
+            }
+        }
+        for folder in folders.iter().filter(|f| exists(f)) {
+            sync_dir(folder)?;
+        }
+        Ok(())
+    }
+
+    /// The rollback is over (the data and the program in place agree): the journal goes, then the copies beside the
+    /// data (what is left of them).
+    fn settle(&self, data: &Path) {
+        if let Err(e) = std::fs::remove_file(data.join(JOURNAL)).and_then(|()| sync_dir(data)) {
+            tracing::warn!("A rollback's journal could not be removed: {e}");
+        }
+        let _ = std::fs::remove_dir_all(data.join(&self.staging));
+    }
+
+    /// Takes every step back: the data as it was before the rollback, then the journal and the folders beside the data
+    /// gone. If anything could not be put back, all stays as it is (the journal too, for the next start), and what
+    /// could not is said.
+    fn undo(&self, data: &Path) -> Result<(), String> {
+        // (The journal again first: a restart that failed had settled it, and a stop meanwhile ends the undo at the
+        // next start.)
+        if let Err(e) = self.write(data) {
+            tracing::warn!("A rollback's journal could not be written again before its undo: {e}");
+        }
+        // (Its folder no longer says it holds what a backup holds: never tidied, should anything stay in it.)
+        let aside = data.join(&self.aside);
+        let _ = std::fs::remove_file(aside.join(ASIDE));
+        self.take(data, false).map_err(|left| left.join("; "))?;
+        let _ = std::fs::remove_dir_all(&aside);
+        self.settle(data);
+        Ok(())
+    }
+}
+
+/// "yes" or "no".
+fn yes(there: bool) -> &'static str {
+    if there { "yes" } else { "no" }
+}
+
+/// A rollback's data in place, the program in place not yet the version it is for: its journal (to undo it, or to
+/// settle it once the version before is in place); where what it replaced went.
 #[derive(Debug)]
 pub struct Done {
-    renamed: Vec<(PathBuf, PathBuf)>,
+    journal: Journal,
+    data: PathBuf,
     pub aside: PathBuf,
-    staging: PathBuf,
     /// How many parts it put back, and how many it set aside without putting anything back.
     pub replaced: usize,
     pub set_aside: usize,
@@ -207,22 +527,37 @@ pub struct Done {
 }
 
 impl Done {
-    /// Puts everything back as it was before the rollback (a restart into the version before that failed).
-    pub fn undo(&self) {
-        let mut whole = true;
-        for (from, to) in self.renamed.iter().rev() {
-            if let Some(parent) = from.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(e) = std::fs::rename(to, from) {
-                whole = false;
-                tracing::error!("The rollback could not put {} back: {e}", from.display());
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.staging);
-        if whole {
-            let _ = std::fs::remove_dir_all(&self.aside);
-        }
+    /// Puts everything back as it was before the rollback (a restart into the version before that failed). If
+    /// anything could not be put back, says what: then nothing may write in the data (a database may be aside, where
+    /// a start never looks), and the journal stays, for the next start to finish the undo (see `recover`).
+    pub fn undo(&self) -> Result<(), String> {
+        self.journal.undo(&self.data)
+    }
+
+    /// Whether `path` was in a folder made since the update, set aside whole (nothing may be written there now: it
+    /// would make the folder anew, in the way of an undo).
+    pub fn set_aside_whole(&self, path: &Path) -> bool {
+        self.made_since.iter().any(|rel| path.starts_with(self.data.join(rel)))
+    }
+
+    /// The version before is in place, with its record, written to the disk: the rollback is done, and its journal
+    /// goes (just before the process becomes that version).
+    pub fn settle(&self) {
+        self.journal.settle(&self.data);
+    }
+}
+
+/// Why a rollback's data could not be put in place, and whether the data is as it was: if not (`half`), nothing may
+/// write in it, and the next start finishes putting it back (see `recover`).
+#[derive(Debug)]
+pub struct Failed {
+    pub problem: String,
+    pub half: bool,
+}
+
+impl Failed {
+    fn whole(problem: String) -> Failed {
+        Failed { problem, half: false }
     }
 }
 
@@ -233,14 +568,18 @@ fn private_folder(path: &Path) -> std::io::Result<()> {
 }
 
 /// Puts the update's backup (`plan`) back in place of the data folder `data`'s records, as the top says: copied beside
-/// it first, then swapped in by renames, what it replaces set aside (`moment` names both folders). If anything fails,
-/// the data is as it was. Nothing may be using the records meanwhile: the server holds them, or has not opened them.
-pub fn put_back(data: &Path, plan: &Plan, moment: &str) -> Result<Done, String> {
+/// it first, then swapped in by renames journaled on the disk first, what it replaces set aside (`moment` names both
+/// folders), the folder aside noting where what it holds is kept too (`set_aside`, if anywhere). If anything fails,
+/// the data is as it was, or the failure says it is not. Nothing may be using the records meanwhile: the server holds
+/// them, or has not opened them. The journal stays until the version the data is for is in place (`Done::settle`).
+pub fn put_back(data: &Path, plan: &Plan, moment: &str, set_aside: Option<&Path>) -> Result<Done, Failed> {
     let backup = plan.backup.join(DATA);
-    let acts = acts(&backup, data, &plan.folders).map_err(|e| format!("the backup could not be read ({e})"))?;
-    let staging = data.join(format!(".rolling-back-{moment}"));
-    let aside = data.join(format!(".rolled-back-{moment}"));
-    // The backup's copies, beside the data (renames never cross a disk), each with its time, as a backup keeps it.
+    let acts =
+        acts(&backup, data, &plan.folders).map_err(|e| Failed::whole(format!("the backup could not be read ({e})")))?;
+    let (staging_name, aside_name) = (PathBuf::from(format!(".rolling-back-{moment}")), PathBuf::from(format!(".rolled-back-{moment}")));
+    let (staging, aside) = (data.join(&staging_name), data.join(&aside_name));
+    // The backup's copies, beside the data (renames never cross a disk), each with its time, as a backup keeps it, and
+    // written to the disk.
     let staged = || -> std::io::Result<()> {
         private_folder(&staging)?;
         for act in &acts {
@@ -251,48 +590,139 @@ pub fn put_back(data: &Path, plan: &Plan, moment: &str) -> Result<Done, String> 
                 }
                 std::fs::copy(&from, &to)?;
                 let modified = std::fs::metadata(&from)?.modified()?;
-                std::fs::File::options().write(true).open(&to)?.set_modified(modified)?;
+                let copy = std::fs::File::options().write(true).open(&to)?;
+                copy.set_modified(modified)?;
+                copy.sync_all()?;
             }
         }
         Ok(())
     };
     if let Err(e) = staged() {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("the backup could not be copied beside the data ({e}); nothing changed"));
+        return Err(Failed::whole(format!("the backup could not be copied beside the data ({e}); nothing changed")));
     }
-    let mut done = Done { renamed: Vec::new(), aside, staging, replaced: 0, set_aside: 0, made_since: Vec::new() };
-    let swapped = (|| -> std::io::Result<()> {
-        private_folder(&done.aside)?;
-        let mut rename = |from: PathBuf, to: PathBuf| -> std::io::Result<()> {
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&from, &to)?;
-            done.renamed.push((from, to));
-            Ok(())
-        };
-        for act in &acts {
-            let rel = act.path();
-            let live = data.join(rel);
-            if std::fs::symlink_metadata(&live).is_ok() {
-                rename(live.clone(), done.aside.join(rel))?;
-            }
-            if let Act::Replace(_) = act {
-                rename(done.staging.join(rel), live)?;
-            }
-        }
-        Ok(())
-    })();
-    if let Err(e) = swapped {
-        done.undo();
-        return Err(format!("the backup could not be put in place ({e}); the data is as it was"));
-    }
-    done.replaced = acts.iter().filter(|a| matches!(a, Act::Replace(_))).count();
-    done.set_aside = acts.len() - done.replaced;
-    done.made_since =
+    let made_since: Vec<PathBuf> =
         acts.iter().filter_map(|a| if let Act::MadeSince(rel) = a { Some(rel.clone()) } else { None }).collect();
-    let _ = std::fs::remove_dir_all(&done.staging);
-    Ok(done)
+    let journal = Journal {
+        steps: acts
+            .iter()
+            .map(|act| Step { rel: act.path().to_owned(), aside: exists(&data.join(act.path())), put: matches!(act, Act::Replace(_)) })
+            .collect(),
+        staging: staging_name,
+        aside: aside_name,
+        before: plan.before,
+        after: plan.after,
+        set_aside: set_aside.map(Path::to_owned),
+        made_since: made_since.clone(),
+    };
+    if let Err(e) = private_folder(&aside).and_then(|()| journal.write(data)) {
+        let _ = std::fs::remove_file(data.join(JOURNAL));
+        let _ = std::fs::remove_dir(&aside);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(Failed::whole(format!("the rollback's journal could not be written ({e}); nothing changed")));
+    }
+    let swapped = (|| -> Result<(), String> {
+        for step in &journal.steps {
+            let stands = journal.stands(data, step)?;
+            journal.forward(data, step, stands).map_err(|e| format!("{} ({e})", step.rel.display()))?;
+        }
+        journal.sync(data).map_err(|e| format!("the renames could not be written to the disk ({e})"))
+    })();
+    if let Err(problem) = swapped {
+        return Err(match journal.undo(data) {
+            Ok(()) => Failed::whole(format!("the backup could not be put in place ({problem}); the data is as it was")),
+            Err(left) => Failed {
+                problem: format!(
+                    "the backup could not be put in place ({problem}), and what it changed could not all be put back: {left}"
+                ),
+                half: true,
+            },
+        });
+    }
+    if let Some(set_aside) = set_aside {
+        note_aside(&aside, set_aside, &made_since);
+    }
+    let replaced = journal.steps.iter().filter(|s| s.put).count();
+    Ok(Done {
+        set_aside: journal.steps.len() - replaced,
+        replaced,
+        journal,
+        data: data.to_owned(),
+        aside,
+        made_since,
+    })
+}
+
+/// At the start, before anything opens a database: a rollback the server stopped in the middle of (its journal still
+/// in the data folder `data`) is finished or undone, as the program in place (`program`) needs, since the data follows
+/// the program: finished if it is the version the rollback brings back, undone if it is the version it began from (or
+/// cannot be told). A journal neither names is one another version ran past (a version that knew no journal, brought
+/// back by a rollback stopped as it restarted): it goes, and the data stays as it is. The copies of a backup no journal
+/// names (a rollback stopped while it copied, before it changed anything) go too. Answers what it did, if anything;
+/// else, if the data could not be made whole, why (the server then must not start: nothing is opened).
+pub fn recover(data: &Path, program: Option<&Path>) -> Result<Option<String>, String> {
+    let said = match Journal::read(data)? {
+        Some(journal) => Some(resume(&journal, data, program.and_then(Program::of))?),
+        None => None,
+    };
+    for entry in std::fs::read_dir(data).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".rolling-back-")
+            && let Err(e) = std::fs::remove_dir_all(entry.path())
+        {
+            tracing::warn!("A rollback's copies left beside the data ({}) could not be removed: {e}", entry.path().display());
+        }
+    }
+    Ok(said)
+}
+
+/// `recover` with a journal: what it did, or why the data could not be made whole.
+fn resume(journal: &Journal, data: &Path, now: Option<Program>) -> Result<String, String> {
+    let aside = data.join(&journal.aside);
+    let journal_path = data.join(JOURNAL);
+    match now {
+        Some(now) if Some(now) == journal.after => {
+            journal.take(data, true).map_err(|left| {
+                format!(
+                    "A rollback stopped in the middle could not be finished ({}): the program in place is the version \
+                     it brings back, which cannot read the data as it is. Nothing was opened; its journal, {}, says \
+                     every rename.",
+                    left.join("; "),
+                    journal_path.display()
+                )
+            })?;
+            if let Some(set_aside) = &journal.set_aside {
+                note_aside(&aside, set_aside, &journal.made_since);
+            }
+            journal.settle(data);
+            Ok(format!(
+                "A rollback stopped in the middle is finished: the data is as the update's backup holds it, what it \
+                 replaced in {}.",
+                aside.display()
+            ))
+        }
+        Some(now) if journal.before.is_some_and(|before| before != now) => {
+            journal.settle(data);
+            Ok(format!(
+                "A rollback's journal named neither the version in place nor the one it began from: another version \
+                 ran on the data since, which stays as it is. What the rollback replaced stays in {}.",
+                aside.display()
+            ))
+        }
+        _ => {
+            journal.undo(data).map_err(|left| {
+                format!(
+                    "A rollback stopped in the middle could not be undone ({left}): the program in place is the version \
+                     it began from, which must not open the data half put back. Nothing was opened; its journal, {}, \
+                     says every rename.",
+                    journal_path.display()
+                )
+            })?;
+            if let Some(set_aside) = &journal.set_aside {
+                let _ = std::fs::remove_dir_all(set_aside);
+            }
+            Ok("A rollback stopped in the middle is undone: the data is as it was before it.".to_owned())
+        }
+    }
 }
 
 /// The file in a rollback's `.rolled-back-{moment}/` that says where the records it holds are kept too, and which of
@@ -308,13 +738,13 @@ struct Aside {
     made_since: Vec<PathBuf>,
 }
 
-/// Notes in a rollback's folder of what it replaced (`done`) where the records it holds are kept too (`set_aside`), for
-/// `tidy` once the version before serves.
-fn note_aside(done: &Done, set_aside: &Path) {
-    let aside = Aside { set_aside: set_aside.to_owned(), made_since: done.made_since.clone() };
-    let written = serde_json::to_vec(&aside).map_err(std::io::Error::other).and_then(|b| std::fs::write(done.aside.join(ASIDE), b));
+/// Notes in a rollback's folder (`folder`) where the records it holds are kept too (`set_aside`), and the folders made
+/// since it holds (`made_since`), for `tidy` once the version before serves.
+fn note_aside(folder: &Path, set_aside: &Path, made_since: &[PathBuf]) {
+    let aside = Aside { set_aside: set_aside.to_owned(), made_since: made_since.to_vec() };
+    let written = serde_json::to_vec(&aside).map_err(std::io::Error::other).and_then(|b| std::fs::write(folder.join(ASIDE), b));
     if let Err(e) = written {
-        tracing::warn!("A rollback's folder {} could not note what it holds: it stays whole ({e})", done.aside.display());
+        tracing::warn!("A rollback's folder {} could not note what it holds: it stays whole ({e})", folder.display());
     }
 }
 
@@ -511,42 +941,46 @@ impl Counts {
     }
 }
 
-/// A rollback's data at its restart, in place: what it did (to undo, should the restart fail), and the backup it set
-/// what was written since aside in.
+/// A rollback's data at its restart, in place: what it did (to undo, should the restart fail; to settle once the version
+/// before is in place), and the backup it set what was written since aside in.
 pub struct Rolled {
     pub done: Done,
     pub set_aside: PathBuf,
 }
 
 impl Rolled {
-    /// Puts the data back as it was (the restart into the version before failed): the backup set aside goes too.
-    pub fn undo(&self) {
-        self.done.undo();
+    /// Puts the data back as it was (the restart into the version before failed): the backup set aside goes too, once
+    /// everything is back. If anything could not be put back, says what (see `Done::undo`), the backup set aside kept.
+    pub fn undo(&self) -> Result<(), String> {
+        self.done.undo()?;
         let _ = std::fs::remove_dir_all(&self.set_aside);
+        Ok(())
     }
 }
 
 /// At the rollback's restart, the agents done and every database held (`held`, with the backups' turn): sets the
 /// records as they are aside in a backup of their own, counts what goes, and puts the update's backup (`plan`) back.
-/// `note` hears what it does, for the update's log. If anything fails, the data is as it was.
+/// `note` hears what it does, for the update's log. If anything fails, the data is as it was, or the failure says it
+/// is not (see `Failed`).
 pub async fn at_restart(
     state: &AppState,
     plan: &Plan,
     held: &backups::Held<'_>,
     note: impl Fn(&str),
-) -> Result<Rolled, String> {
+) -> Result<Rolled, Failed> {
     let made = backups::Made {
         scope: backups::Scope::Records,
         kept: Some(backups::Kept::SetAside),
         held: Some(held),
         keep: plan.keep,
     };
-    let kept = backups::make_as(state, &plan.set_aside_in, &made)
-        .await
-        .map_err(|e| format!("what was written since could not be set aside ({})", e.words().english()))?;
+    let kept = backups::make_as(state, &plan.set_aside_in, &made).await.map_err(|e| {
+        Failed::whole(format!("what was written since could not be set aside ({})", e.words().english()))
+    })?;
     let set_aside = plan.set_aside_in.join(&kept.name);
     let mut counts = Counts::since(state, plan.made_at, Some(held)).await;
     counts.instructions = instructions_back(plan, state.layout.data());
+    let gone = plan.gone(state.layout.data());
     note(&format!(
         "Set aside what was written since {} in {}: {}.{}",
         plan.moment(),
@@ -554,39 +988,49 @@ pub async fn at_restart(
         counts.said().english(),
         counts.instructions_after()
     ));
-    let (data, owned, moment) = (state.layout.data().to_owned(), plan.clone(), backups::stamp(crate::db::now()));
-    let done = tokio::task::spawn_blocking(move || put_back(&data, &owned, &moment))
+    let (data, owned, moment, kept_in) =
+        (state.layout.data().to_owned(), plan.clone(), backups::stamp(crate::db::now()), set_aside.clone());
+    let done = tokio::task::spawn_blocking(move || put_back(&data, &owned, &moment, Some(&kept_in)))
         .await
-        .unwrap_or_else(|_| Err("the data could not be put back (it stopped)".into()));
+        .unwrap_or_else(|_| Err(Failed { problem: "the data could not be put back (it stopped)".into(), half: true }));
     match done {
         Ok(done) => {
-            note_aside(&done, &set_aside);
             let said = format!(
                 "The data is back as it was at {} (the update's backup, {}): what was written since ({}) is set aside \
-                 in {}.{} Polybius restarts into the version before.",
+                 in {}.{}{} Polybius restarts into the version before.",
                 plan.moment(),
                 plan.backup.display(),
                 counts.said().english(),
                 set_aside.display(),
-                counts.instructions_after()
+                counts.instructions_after(),
+                gone.after()
             );
+            // Only in the workspaces the data put back has: a workspace made since is aside whole, and nothing is
+            // written where it was.
             for workspace in state.install().all() {
+                if done.set_aside_whole(workspace.layout.root()) {
+                    continue;
+                }
                 let entry = crate::logbook::Entry::new(crate::logbook::kind::SERVER, "Polybius", said.clone());
                 crate::logbook::write_workspace(&workspace, entry).await;
             }
             note(&format!(
                 "Put back the data as the update's backup ({}) holds it: {} parts put back, {} set aside, what they \
-                 replaced in {} (its copy of the records removed once the version before serves).",
+                 replaced in {} (its copy of the records removed once the version before serves).{}",
                 plan.backup.display(),
                 done.replaced,
                 done.set_aside,
-                done.aside.display()
+                done.aside.display(),
+                gone.after()
             ));
             Ok(Rolled { done, set_aside })
         }
-        Err(problem) => {
-            let _ = tokio::fs::remove_dir_all(&set_aside).await;
-            Err(problem)
+        Err(failed) => {
+            // (Kept while the data is not as it was: it holds what was written since.)
+            if !failed.half {
+                let _ = tokio::fs::remove_dir_all(&set_aside).await;
+            }
+            Err(failed)
         }
     }
 }
@@ -663,7 +1107,7 @@ mod tests {
         write(&data.join(ws).join("AGENTS.md"), "# Rules now");
         assert_eq!(instructions_back(&plan, &data), 1);
         // Put back: as the backup holds it, what stays stays, and what it replaced is aside.
-        let done = put_back(&data, &plan, "test").unwrap();
+        let done = put_back(&data, &plan, "test", None).unwrap();
         assert_eq!(before("workspaces/atlas/AGENTS.md").as_deref(), Some("# Rules then"));
         assert_eq!(before("accounts.db").as_deref(), Some("accounts then"));
         assert_eq!(before("workspaces/atlas/workspace.db").as_deref(), Some("db then"));
@@ -683,9 +1127,11 @@ mod tests {
         assert_eq!(done.made_since.len(), 3, "{:?}", done.made_since);
         // (Its instructions as they were then: nothing more to say of them.)
         assert_eq!(instructions_back(&plan, &data), 0);
-        assert!(!data.join(".rolling-back-test").exists());
-        // Undone (the restart failed): everything as it was.
-        done.undo();
+        // Journaled until the version before is in place.
+        assert!(data.join(JOURNAL).is_file());
+        // Undone (the restart failed): everything as it was, the journal and the copies gone.
+        done.undo().unwrap();
+        assert!(!data.join(JOURNAL).exists() && !data.join(".rolling-back-test").exists());
         assert_eq!(before("accounts.db").as_deref(), Some("accounts now"));
         assert_eq!(before("accounts.db-shm").as_deref(), Some("index"));
         assert_eq!(before("workspaces/atlas/workspace.db").as_deref(), Some("db now"));
@@ -712,28 +1158,17 @@ mod tests {
         write(&one.join("workspaces/atlas/workspace.db"), "db now");
         write(&one.join("workspaces/atlas/files/3"), "three");
         write(&one.join("workspaces/atlas/channels/new/repository.git/HEAD"), "made since");
-        let mut done = Done {
-            renamed: Vec::new(),
-            aside: one.clone(),
-            staging: root.join("none"),
-            replaced: 0,
-            set_aside: 0,
-            made_since: vec![PathBuf::from("workspaces/atlas/channels/new")],
-        };
-        note_aside(&done, &set_aside);
+        note_aside(&one, &set_aside, &[PathBuf::from("workspaces/atlas/channels/new")]);
         // Another with nothing made since; one of an earlier version, which says nothing of itself; and one whose
         // backup set aside is gone.
         let two = data.join(".rolled-back-2026-12-01-000400");
         write(&two.join("accounts.db"), "accounts now");
-        done.aside = two.clone();
-        done.made_since = Vec::new();
-        note_aside(&done, &set_aside);
+        note_aside(&two, &set_aside, &[]);
         let earlier = data.join(".rolled-back-2026-11-01-000000");
         write(&earlier.join("accounts.db"), "accounts then");
         let orphan = data.join(".rolled-back-2026-11-02-000000");
         write(&orphan.join("accounts.db"), "accounts then");
-        done.aside = orphan.clone();
-        note_aside(&done, &root.join("backups/gone"));
+        note_aside(&orphan, &root.join("backups/gone"), &[]);
         let mut tidied = tidy(&data);
         tidied.sort_by(|a, b| a.folder.cmp(&b.folder));
         assert_eq!(tidied.len(), 2, "{tidied:?}");
@@ -751,6 +1186,180 @@ mod tests {
         assert!(earlier.join("accounts.db").is_file() && orphan.join("accounts.db").is_file());
         // Done again, nothing more happens.
         assert!(tidy(&data).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A data folder and an update's backup of it: the accounts and a workspace's database changed since, an attachment
+    /// added, and a workspace made since; a channel and a workspace deleted since (listed by the backup, gone now).
+    fn fixture(root: &Path) -> (PathBuf, Plan) {
+        let _ = std::fs::remove_dir_all(root);
+        let (data, backup) = (root.join("data"), root.join("backup"));
+        let mirror = backup.join(DATA);
+        write(&mirror.join("accounts.db"), "accounts then");
+        write(&mirror.join("workspaces/atlas/workspace.db"), "db then");
+        write(&mirror.join("workspaces/gone/workspace.db"), "gone then");
+        write(&backup.join("backup.json"), r#"{"made_at": 5, "version": "0", "size": 0, "scope": "records"}"#);
+        let folders = Folders {
+            workspaces: vec!["atlas".into(), "gone".into()],
+            of: [
+                ("atlas".to_owned(), backups::WorkspaceFolders { channels: vec!["kept".into(), "deleted".into()], agents: vec![] }),
+                ("gone".to_owned(), backups::WorkspaceFolders { channels: vec!["any".into()], agents: vec![] }),
+            ]
+            .into(),
+        };
+        write(&backup.join(backups::FOLDERS), &serde_json::to_string(&folders).unwrap());
+        write(&data.join("accounts.db"), "accounts now");
+        write(&data.join("workspaces/atlas/workspace.db"), "db now");
+        write(&data.join("workspaces/atlas/files/3"), "three");
+        write(&data.join("workspaces/atlas/channels/kept/repository.git/HEAD"), "kept");
+        write(&data.join("workspaces/later/workspace.db"), "made since");
+        (data, Plan::of(&backup, root.join("aside"), 14).unwrap())
+    }
+
+    /// The data folder as it reads: the accounts, the workspace's database, the attachment added since, the workspace
+    /// made since.
+    fn reads(data: &Path) -> [Option<String>; 4] {
+        ["accounts.db", "workspaces/atlas/workspace.db", "workspaces/atlas/files/3", "workspaces/later/workspace.db"]
+            .map(|p| std::fs::read_to_string(data.join(p)).ok())
+    }
+
+    const NOW: [Option<&str>; 4] = [Some("accounts now"), Some("db now"), Some("three"), Some("made since")];
+    const THEN: [Option<&str>; 4] = [Some("accounts then"), Some("db then"), None, None];
+
+    fn as_read(of: [Option<&str>; 4]) -> [Option<String>; 4] {
+        of.map(|o| o.map(str::to_owned))
+    }
+
+    /// Two programs: the version a rollback begins from, and the one it brings back.
+    fn programs(root: &Path) -> (PathBuf, PathBuf, Plan) {
+        let (new, old) = (root.join("polybius"), root.join("polybius.old"));
+        write(&new, "new binary");
+        write(&old, "old binary");
+        let plan = Plan::of(&root.join("backup"), root.join("aside"), 14).unwrap().between(Program::of(&new), Program::of(&old));
+        (new, old, plan)
+    }
+
+    /// A rollback stopped half way: its steps after the first `made` taken back, its journal left.
+    fn stopped_half_way(data: &Path, plan: &Plan, set_aside: &Path, made: usize) -> Journal {
+        let done = put_back(data, plan, "half", Some(set_aside)).unwrap();
+        let journal = done.journal.clone();
+        for step in journal.steps.iter().skip(made).rev() {
+            let stands = journal.stands(data, step).unwrap();
+            journal.backward(data, step, stands).unwrap();
+        }
+        // (A stop as it renamed: what was there aside, the backup's copy not yet in its place.)
+        let step = journal.steps.iter().find(|s| s.aside && s.put).unwrap();
+        let stands = journal.stands(data, step).unwrap();
+        if stands == Stands::NotBegun {
+            std::fs::rename(data.join(&step.rel), data.join(&journal.aside).join(&step.rel)).unwrap();
+        }
+        let _ = std::fs::remove_file(data.join(&journal.aside).join(ASIDE));
+        journal
+    }
+
+    #[test]
+    fn a_start_finishes_or_undoes_a_rollback_stopped_half_way_as_the_program_in_place_needs() {
+        let root = std::env::temp_dir().join(format!("polybius-rollback-journal-{}", std::process::id()));
+        let (data, _) = fixture(&root);
+        let (new, old, plan) = programs(&root);
+        let set_aside = root.join("backups/2026-12-01-000200");
+        write(&set_aside.join("backup.json"), r#"{"made_at": 6, "version": "0", "size": 0, "scope": "records"}"#);
+        assert_eq!(reads(&data), as_read(NOW));
+        // Nothing to do without a journal; copies left by a rollback stopped as it copied go.
+        write(&data.join(".rolling-back-2026-11-30-000000/accounts.db"), "a copy");
+        assert_eq!(recover(&data, Some(new.as_path())), Ok(None));
+        assert!(!data.join(".rolling-back-2026-11-30-000000").exists());
+
+        // Stopped half way, the version it began from in place: undone, the backup set aside gone with it.
+        let journal = stopped_half_way(&data, &plan, &set_aside, 0);
+        assert!(data.join(JOURNAL).is_file());
+        assert_ne!(reads(&data), as_read(NOW));
+        let said = recover(&data, Some(new.as_path())).unwrap().unwrap();
+        assert!(said.contains("is undone"), "{said}");
+        assert_eq!(reads(&data), as_read(NOW));
+        for gone in [data.join(JOURNAL), data.join(&journal.staging), data.join(&journal.aside), set_aside.clone()] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+
+        // Stopped half way, the version it brings back in place: finished, its folder noted for `tidy`.
+        write(&set_aside.join("backup.json"), r#"{"made_at": 6, "version": "0", "size": 0, "scope": "records"}"#);
+        let journal = stopped_half_way(&data, &plan, &set_aside, 2);
+        let said = recover(&data, Some(old.as_path())).unwrap().unwrap();
+        assert!(said.contains("is finished"), "{said}");
+        assert_eq!(reads(&data), as_read(THEN));
+        assert!(!data.join(JOURNAL).exists() && !data.join(&journal.staging).exists());
+        let aside = data.join(&journal.aside);
+        assert_eq!(std::fs::read_to_string(aside.join("accounts.db")).unwrap(), "accounts now");
+        assert_eq!(std::fs::read_to_string(aside.join("workspaces/later/workspace.db")).unwrap(), "made since");
+        assert!(aside.join(ASIDE).is_file());
+        assert_eq!(tidy(&data).len(), 1);
+        assert!(set_aside.join("backup.json").is_file());
+
+        // A journal naming neither program (another version ran since): it goes, the data as it is.
+        let (data, _) = fixture(&root);
+        let (new, _, plan) = programs(&root);
+        stopped_half_way(&data, &plan, &set_aside, 1);
+        let half = reads(&data);
+        let other = root.join("polybius.later");
+        write(&other, "a later binary");
+        let said = recover(&data, Some(other.as_path())).unwrap().unwrap();
+        assert!(said.contains("named neither"), "{said}");
+        assert_eq!(reads(&data), half);
+        assert!(!data.join(JOURNAL).exists());
+
+        // Something written in the way since (a folder set aside whole made anew): nothing moves, the start refused.
+        let (data, _) = fixture(&root);
+        let (_, _, plan) = programs(&root);
+        let done = put_back(&data, &plan, "in-the-way", Some(&set_aside)).unwrap();
+        write(&data.join("workspaces/later/logs/2026-12-01.md"), "a log written since");
+        let problem = recover(&data, Some(new.as_path())).unwrap_err();
+        assert!(problem.contains("workspaces/later stands as no rollback leaves it"), "{problem}");
+        assert!(data.join(JOURNAL).is_file());
+        assert_eq!(reads(&data)[0].as_deref(), Some("accounts then"));
+        drop(done);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_undo_that_cannot_put_everything_back_says_so_and_keeps_what_was_written_since() {
+        let root = std::env::temp_dir().join(format!("polybius-rollback-undo-{}", std::process::id()));
+        let (data, plan) = fixture(&root);
+        let set_aside = root.join("backups/2026-12-01-000200");
+        write(&set_aside.join("backup.json"), r#"{"made_at": 6, "version": "0", "size": 0, "scope": "records"}"#);
+        let done = put_back(&data, &plan, "test", Some(&set_aside)).unwrap();
+        // The workspace made since is aside whole: nothing may be written in it (its log, say).
+        assert!(done.set_aside_whole(&data.join("workspaces/later/logs")));
+        assert!(!done.set_aside_whole(&data.join("workspaces/atlas/logs")));
+        // Written there all the same, the undo cannot put it back: it says so, and keeps its journal, the folder aside
+        // (unnoted, never tidied) and the backup set aside.
+        write(&data.join("workspaces/later/logs/2026-12-01.md"), "a log written since");
+        let rolled = Rolled { done, set_aside: set_aside.clone() };
+        let left = rolled.undo().unwrap_err();
+        assert!(left.contains("workspaces/later"), "{left}");
+        assert!(data.join(JOURNAL).is_file());
+        assert!(rolled.done.aside.join("workspaces/later/workspace.db").is_file());
+        assert!(!rolled.done.aside.join(ASIDE).exists());
+        assert!(set_aside.join("backup.json").is_file());
+        assert_eq!(reads(&data)[0].as_deref(), Some("accounts then"), "nothing moved");
+        // Once out of the way, the next start puts everything back.
+        std::fs::remove_dir_all(data.join("workspaces/later")).unwrap();
+        assert!(recover(&data, None).unwrap().unwrap().contains("is undone"));
+        assert_eq!(reads(&data), as_read(NOW));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_was_deleted_since_is_said_to_come_back_with_its_records_alone() {
+        let root = std::env::temp_dir().join(format!("polybius-rollback-gone-{}", std::process::id()));
+        let (data, plan) = fixture(&root);
+        let gone = plan.gone(&data);
+        assert_eq!(gone.workspaces, ["gone"]);
+        assert_eq!(gone.channels, [PathBuf::from("workspaces/atlas/channels/deleted")]);
+        let said = gone.said().unwrap();
+        assert!(said.contains("without their repository and data folder") && said.contains("channels/deleted"), "{said}");
+        assert!(said.contains("records alone") && said.ends_with(": gone."), "{said}");
+        assert_eq!(Gone::default().said(), None);
+        assert_eq!(Gone::default().after(), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 
