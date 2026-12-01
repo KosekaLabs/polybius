@@ -1,9 +1,9 @@
 //! Voice messages: their transcripts, and where each person stopped in each.
 //!
-//! The transcript runs on our own machine, so no recording leaves it: Whisper large v3 turbo, run in Rust on the
-//! server's graphics card (`transcribe`), while an admin keeps transcription on; or, when the server names one (`POLYBIUS_TRANSCRIBE`), a command that
-//! receives the file's path as its last argument and prints the transcript, so any local speech-to-text tool can plug
-//! in. With transcription off, voice messages arrive without a transcript, and their senders can write one.
+//! The transcript runs on our own machine, so no recording leaves it: Parakeet Redux, run by Polybius's own code on
+//! the server's processor (`transcribe`), while an admin keeps transcription on; or, when the server names one
+//! (`POLYBIUS_TRANSCRIBE`), a command that receives the file's path as its last argument and prints the transcript, so
+//! any local speech-to-text tool can plug in. With transcription off, voice messages arrive without a transcript, and their senders can write one.
 //!
 //! Where someone stopped listening is kept for them alone, by voice message (`voice_positions`, migration 29), so a
 //! message starts there again for them after a reload or on another device; one played to its end starts over.
@@ -39,8 +39,9 @@ fn kept_live(id: Id, heard_live: Option<Result<String, String>>) -> Option<Strin
 }
 
 /// Transcribes the voice message `id` in the background: by the server's command if it names one, else by the model
-/// on the graphics card (`transcribe`, waiting for it there if need be), unless transcription is off. `live`: its uploader and the key of its recording, sent
-/// live as it was made, whose parts were transcribed then (only what is left after them is transcribed now).
+/// (`transcribe`, waiting for it if need be), unless transcription is off. `live`: its uploader and the key of its
+/// recording, sent live as it was made, whose parts were transcribed then (only what is left after them is transcribed
+/// now).
 pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
     tokio::spawn(async move {
         let path = file_path(&state.layout.files(), id);
