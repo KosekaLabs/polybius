@@ -137,8 +137,8 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
     // What was asked of the agent there is forgotten now; its work under way stops in the background, coming in onto a
     // branch of the channel's repository as any stopped work does. Nothing is posted there any more: no one is in it.
     crate::pending::forget_channel(&state.db, id).await;
-    let (state, who) = (state.clone(), me.display_name.clone());
-    tokio::spawn(async move { crate::work::leave_channel(&state, id, &who, WORK_ENDS_WITHIN).await });
+    let (state, who, members) = (state.clone(), me.display_name.clone(), channel.members.clone());
+    tokio::spawn(async move { crate::work::leave_channel(&state, id, &members, false, &who, WORK_ENDS_WITHIN).await });
     tracing::info!("{} archived the channel {id}", me.username);
     Ok(channel)
 }
@@ -187,6 +187,10 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
     crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
     state.live.send(Some(told_archived(state, me.id).await), Event::ArchivedChanged);
+    // An agent invited back has its channel again.
+    for member in &channel.members {
+        crate::work::membership_changed(state, *member).await;
+    }
     tracing::info!("{} brought the channel {id} back", me.username);
     Ok(channel)
 }
@@ -197,9 +201,9 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 /// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
 pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     heads_only(me, Act::DeleteChannel)?;
-    channel_of(&state.db, id).await?;
+    let members = channel_of(&state.db, id).await?.members;
     // Nothing the agent does there lands in what goes.
-    crate::work::leave_channel(state, id, &me.display_name, WORK_ENDS_WITHIN).await;
+    crate::work::leave_channel(state, id, &members, true, &me.display_name, WORK_ENDS_WITHIN).await;
     let channel = {
         let _gate = state.writes.lock().await;
         // (Read again: deleted meanwhile, it is gone already.)

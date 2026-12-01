@@ -122,6 +122,16 @@ pub fn answered_lately(agent: Id) -> Vec<(Pending, i64)> {
     kept.clone()
 }
 
+/// Makes the agent `agent`'s request of message `message`, answered, as if answered `by` milliseconds earlier (a test's
+/// request answered hours ago).
+#[cfg(test)]
+pub fn backdate(agent: Id, message: Id, by: i64) {
+    let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, at) in all.entry(agent).or_default().iter_mut().filter(|(p, _)| p.message == message) {
+        *at -= by;
+    }
+}
+
 /// How long an answered request may still be named by a call (`for`): a day.
 const ANSWERED_FOR: i64 = 24 * 3_600_000;
 

@@ -15,7 +15,10 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use polybius_protocol::{Channel, Event, Fault, Id, User, words::Notice};
+use polybius_protocol::{
+    Channel, Event, Fault, Id, User,
+    words::{Notice, phrase},
+};
 use serde::Deserialize;
 
 use crate::{
@@ -25,19 +28,20 @@ use crate::{
 };
 
 /// The sentences Polybius says when something went wrong (their English, as `words` keeps it): only these are errors.
+/// (Those it no longer says stay: the notices kept in the conversations still carry them.)
 const ERRORS: &[&str] = &[
-    "{agent} stopped before it could answer ({problem}).",
-    "{agent} could not do it just now ({problem}).",
-    "{agent} could not answer just now ({problem}).",
-    "{agent}'s session reached its {limit} limit and was closed after a {overtime} grace.",
-    "{agent}'s session reached its limit and was closed after a {overtime} grace.",
-    "{agent}'s session said nothing for {silence} with nothing of it at work, so it was taken as stuck and closed.",
-    "{agent}'s session ended before it could answer.",
-    "{agent} proposed a new {file}, but {why}, so it was not put to the heads.",
-    "{agent} proposed a new {file}, but {why}, so it was not put to anyone.",
-    "{agent} proposed a new {file}, but no channel's repository is called {name}, so it was not put to anyone.",
-    "{agent} proposed a new conduct for the agents, but {why}, so it was not put to the heads.",
-    "{agent}'s changes to #{channel} could not come in yet ({problem}); they are kept for next time.",
+    phrase("{agent} stopped before it could answer ({problem})."),
+    phrase("{agent} could not do it just now ({problem})."),
+    phrase("{agent} could not answer just now ({problem})."),
+    phrase("{agent}'s session reached its {limit} limit and was closed after a {overtime} grace."),
+    phrase("{agent}'s session reached its limit and was closed after a {overtime} grace."),
+    phrase("{agent}'s session said nothing for {silence} with nothing of it at work, so it was taken as stuck and closed."),
+    phrase("{agent}'s session ended before it could answer."),
+    phrase("{agent} proposed a new {file}, but {why}, so it was not put to the heads."),
+    phrase("{agent} proposed a new {file}, but {why}, so it was not put to anyone."),
+    phrase("{agent} proposed a new {file}, but no channel's repository is called {name}, so it was not put to anyone."),
+    phrase("{agent} proposed a new conduct for the agents, but {why}, so it was not put to the heads."),
+    phrase("{agent}'s changes to #{channel} could not come in yet ({problem}); they are kept for next time."),
 ];
 
 /// A notice split in two: what in it went wrong, and the rest.

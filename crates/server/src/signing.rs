@@ -449,10 +449,10 @@ pub async fn signed_up(state: &AppState, user: &User, form: &SignUp) {
 pub fn check_sign_up(form: &SignUp) -> ApiResult<()> {
     let bad = |problem: &'static str| ApiError::BadRequest(problem.into());
     if form.commit_name.trim().is_empty() {
-        return Err(bad("Give the name your commits will carry."));
+        return Err(bad(polybius_protocol::words::phrase("Give the name your commits will carry.")));
     }
     if form.commit_email.trim().is_empty() {
-        return Err(bad("Give the address your commits will carry (it need not receive mail)."));
+        return Err(bad(polybius_protocol::words::phrase("Give the address your commits will carry (it need not receive mail).")));
     }
     polybius_protocol::clean_commit_name(&form.commit_name).map_err(bad)?;
     polybius_protocol::clean_commit_email(&form.commit_email).map_err(bad)?;

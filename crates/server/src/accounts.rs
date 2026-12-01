@@ -274,12 +274,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     DROP INDEX providers_by_agent;
     CREATE UNIQUE INDEX providers_one_per_agent ON providers(workspace_id, agent_id) WHERE agent_id IS NOT NULL;
     ",
-    // 11: a handle given up is free for anyone at once (see `mentions`): the handles renamed a while ago, kept as still
-    // their party's (migration 7), go.
-    "
-    DROP INDEX retired_handles_by_handle;
-    DROP TABLE retired_handles;
-    ",
+    // 11: a handle given up is free for anyone at once (see `mentions`): nothing reads the handles renamed a while ago
+    // (migration 7) any more. Their table stays, rows and all, for an older version a rollback brings back onto this
+    // data (an update run by the deploy code of before records no backup to restore): a later migration drops it, once
+    // every rollback restores the update's backup.
+    "",
 ];
 
 /// The powers over the server, kept here.
@@ -1040,7 +1039,10 @@ mod tests {
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
         assert!(!username_taken(&accounts, "bo", None).await.unwrap());
         assert!(username_taken(&accounts, "bob", None).await.unwrap());
-        assert!(accounts.conn().await.query("SELECT 1 FROM retired_handles", ()).await.is_err());
+        // (The table stays, rows and all, for an older version brought back onto this data.)
+        let mut kept = accounts.conn().await.query("SELECT handle FROM retired_handles", ()).await.unwrap();
+        assert_eq!(kept.next().await.unwrap().unwrap().get::<String>(0).unwrap(), "bo");
+        drop(kept);
         drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }

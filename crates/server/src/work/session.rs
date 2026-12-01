@@ -289,6 +289,9 @@ enum Note {
     /// The server restarts: the session stops now, its commits come onto the main branch and what it left uncommitted
     /// onto a branch of its own, and what it was asked runs again after the restart.
     Restart,
+    /// A channel is no longer the agent's (archived or deleted): the session lets go of its copy of it, bringing in
+    /// first what it holds when asked (`bring`: the channel stays, archived), and says so on `done` (see `let_go`).
+    LetGo { channel: Id, bring: bool, done: tokio::sync::oneshot::Sender<()> },
 }
 
 static HANDLES: LazyLock<Mutex<HashMap<Id, Arc<Handle>>>> = LazyLock::new(Default::default);
@@ -871,9 +874,8 @@ async fn start_with(
     for copy in copies.iter().filter(|c| c.writable) {
         real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel))?;
     }
-    let author = super::author_for(asker, me, false);
     let Setup { copies, identity, tools, system, view, gpu, speaks, .. } =
-        set_up_with(state, agent, me, channel, asker, author, job, copies).await?;
+        set_up_with(state, agent, me, channel, asker, job, copies).await?;
     // Its inbox is the agent's, outside the agent's folder, and given to it read only.
     crate::inbox::empty(&state.layout)?;
     real_folders(state.layout.root(), &state.layout.agent_inbox())?;
@@ -1080,17 +1082,26 @@ pub(super) async fn close(at: Seat) {
     finished(handle).await;
 }
 
-/// Closes every session in a channel's places now (the channel is being archived or deleted), each bringing in what
-/// it can, and waits until their tasks have finished.
-pub(super) async fn close_in(channel_id: Id) {
-    let mut places: Vec<Seat> = live_seats().into_iter().filter(|at| at.place.0 == channel_id).collect();
-    let tasks: Vec<Seat> = all_seats().into_iter().filter(|at| at.place.0 == channel_id).collect();
-    for at in tasks {
-        if !places.contains(&at) {
-            places.push(at);
+/// Has every agent's session let go of its copy of a channel that is no longer anyone's (archived, or being deleted),
+/// whichever place its process began in: what it holds there comes in first when the channel stays (`bring`: archived,
+/// onto its main branch, and what was left uncommitted onto a branch of its own, as stopped work does), then nothing of
+/// it comes in any more, and its container is made anew once it is idle (see `membership_changed`). Nothing else of
+/// the session ends: its conversation and its other work go on. Waits until each has let go, or has finished.
+pub(super) async fn let_go(channel_id: Id, bring: bool) {
+    let sessions: Vec<Arc<Handle>> = handles().values().cloned().collect();
+    let each = sessions.into_iter().map(|handle| async move {
+        let (done, said) = tokio::sync::oneshot::channel();
+        if handle.notes.send(Note::LetGo { channel: channel_id, bring, done }).is_err() {
+            return;
         }
-    }
-    futures_util::future::join_all(places.iter().map(|at| close(*at))).await;
+        // (A task that finishes meanwhile brings in what it holds as it ends: it says nothing on `done`.)
+        let mut finished = handle.done.clone();
+        tokio::select! {
+            _ = said => {}
+            _ = finished.wait_for(|done| *done) => {}
+        }
+    });
+    futures_util::future::join_all(each).await;
 }
 
 /// Closes every live session of the agent `agent` now (it is being removed), each bringing in what it can, and waits
@@ -1502,10 +1513,17 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     // (The place its process began in, and the place of the request it works on now.)
     let (at, focus) = (Seat::new(record.home, me.id), record.place);
     let channel_of = |id: Id| async move { crate::chat::channel_by_id(&state.db, id).await.map_err(said_err) };
-    let channel = channel_of(at.place.0).await?.ok_or("the conversation its process began in is gone")?;
-    let focus_channel = match channel_of(focus.0).await? {
-        Some(focused) => focused,
-        None => channel.clone(),
+    // (Either may be gone, deleted while it lived: nothing of the session ends because of where it began. Its own
+    // copies keep the name of the place its process began in.)
+    let (home, focused) = (channel_of(at.place.0).await?, channel_of(focus.0).await?);
+    let (channel, focus_channel) = match (home, focused) {
+        (Some(home), Some(focused)) => (home, focused),
+        (Some(one), None) | (None, Some(one)) => (one.clone(), one),
+        (None, None) => {
+            let all = crate::chat::all_channels(&state.db).await.map_err(said_err)?;
+            let any = all.into_iter().find(|c| c.members.contains(&me.id)).ok_or("it is in no conversation any more")?;
+            (any.clone(), any)
+        }
     };
     let harness = crate::harness::driver(state, me.id, &agent).await?;
     let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
@@ -1767,7 +1785,7 @@ impl Task {
             // (What is kept for a restart changes with its turns, the messages taken and its background tasks.)
             let keeps = matches!(
                 wake,
-                Wake::Noted(Note::Job(_))
+                Wake::Noted(Note::Job(_) | Note::LetGo { .. })
                     | Wake::Happened(Some(
                         Happening::Turn | Happening::Taken | Happening::Result { .. } | Happening::Background { .. }
                     ))
@@ -1785,6 +1803,10 @@ impl Task {
                     }
                 }
                 Wake::Noted(Note::Settle) => {}
+                Wake::Noted(Note::LetGo { channel, bring, done }) => {
+                    self.let_go(channel, bring).await;
+                    let _ = done.send(());
+                }
                 Wake::Noted(Note::Restart) => {
                     self.restarting = true;
                     resident::stop(self.at.agent);
@@ -2025,6 +2047,27 @@ impl Task {
         if !slip(Seat::new(place, self.me.id), &note).await {
             keep_waiting(self.at, vec![note]);
         }
+    }
+
+    /// Lets go of its copy of the channel `channel_id`, no longer the agent's (archived or deleted; see `let_go`): what
+    /// it holds there comes in first when asked (`bring`), then the copy is no longer its, and its container is made
+    /// anew once it is idle. Nothing is posted: no one is in that channel any more, and its requests there were stopped.
+    async fn let_go(&mut self, channel_id: Id, bring: bool) {
+        let Some(index) = self.copies.iter().position(|c| c.channel.id == channel_id) else { return };
+        let mut copy = self.copies.remove(index);
+        let marked = self.marked.remove(&channel_id);
+        if bring && copy.writable {
+            copy.askers = self.handle.askers();
+            let commits = if marked { Landing::Branch("stopped") } else { Landing::Main };
+            for (landing, leftovers) in [(commits, false), (Landing::Branch("stopped"), true)] {
+                if let Err(problem) = bring_in_as(&self.state, &copy, &self.me, None, landing, leftovers).await {
+                    tracing::warn!("{}'s work in channel {channel_id} could not come in as it left it: {problem}", self.me.username);
+                }
+            }
+            super::lanes::keep(&self.state, &self.me, &copy).await;
+        }
+        tracing::info!("{}'s session let go of its copy of channel {channel_id}, no longer its", self.me.username);
+        resident::renew_when_idle(self.at.agent);
     }
 
     /// The conversation of `place`, as it knows it or as the database has it.
@@ -2773,6 +2816,21 @@ mod tests {
     ) -> Arc<Handle> {
         let (notes, _) = mpsc::unbounded_channel();
         let (_, done) = watch::channel(false);
+        handle_with(state, channel, place, agent, asker, following, notes, done)
+    }
+
+    /// `handle_for`, its task told through `notes`, its end said on `done`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_with(
+        state: &AppState,
+        channel: &Channel,
+        place: Place,
+        agent: &User,
+        asker: &User,
+        following: Vec<crate::agent_tools::Following>,
+        notes: mpsc::UnboundedSender<Note>,
+        done: watch::Receiver<bool>,
+    ) -> Arc<Handle> {
         let shared = Shared {
             slot: None,
             pending: 0,
@@ -2818,6 +2876,107 @@ mod tests {
             sockets: PathBuf::new(),
             own_copies: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_channel_no_longer_the_agents_is_let_go_of_wherever_its_session_began() {
+        use crate::resident::tests::{QUICK, fake_claude, folder, next};
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-let-go").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        // Its session's process began in #general, and runs a background task (at work, not idle).
+        let home = (general.id, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let context = crate::jobs::Context::new(home, ada.id, None);
+        resident::spawn_with(agent.id, context, fake_claude("let-go"), sender, QUICK).unwrap();
+        resident::send(agent.id, "hold it in the background").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        // Its task answers what it is told, as its loop does.
+        let (notes, mut noted) = mpsc::unbounded_channel();
+        let (finished, done) = watch::channel(false);
+        let handle = handle_with(&state, &general, home, agent, ada, Vec::new(), notes, done);
+        handles().insert(agent.id, handle.clone());
+        let told = tokio::spawn(async move {
+            let mut told = Vec::new();
+            while let Some(note) = noted.recv().await {
+                if let Note::LetGo { channel, bring, done } = note {
+                    told.push((channel, bring));
+                    let _ = done.send(());
+                }
+            }
+            told
+        });
+        // #general is archived, where its process began: the session lets go of its copy (what it held coming in
+        // first), and lives on, made anew only once it is idle.
+        let within = Duration::from_secs(5);
+        crate::work::leave_channel(&state, general.id, &[ada.id, agent.id], false, "Ada", within).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(resident::is_live(agent.id), "archiving where it began never ends the agent's session");
+        // #team is deleted, elsewhere: let go of too, nothing of it brought in.
+        crate::work::leave_channel(&state, 3, &[agent.id], true, "Ada", within).await;
+        assert!(resident::is_live(agent.id));
+        // A session whose task has finished says nothing: no one waits for it.
+        finished.send_replace(true);
+        handles().remove(&agent.id);
+        drop(handle);
+        let (other_notes, _kept) = mpsc::unbounded_channel();
+        let (_ended, ended) = watch::channel(true);
+        handles().insert(agent.id, handle_with(&state, &general, home, agent, ada, Vec::new(), other_notes, ended));
+        tokio::time::timeout(Duration::from_secs(2), let_go(general.id, false)).await.expect("a finished task is not waited for");
+        handles().remove(&agent.id);
+        assert_eq!(told.await.unwrap(), [(general.id, true), (3, false)]);
+        // Its channels changed: once idle (its background task done with the next message), it closes, to resume its
+        // conversation in a container made anew.
+        resident::send(agent.id, "hello").await.unwrap();
+        loop {
+            if let Happening::Closed { why } = next(&mut events).await {
+                assert_eq!(why, Some(Why::Retired));
+                break;
+            }
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(folder("let-go"));
+    }
+
+    #[tokio::test]
+    async fn a_session_lets_go_of_one_channels_copy_and_keeps_the_others() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-let-go-copy").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let channel = |id: Id| {
+            let state = &state;
+            async move { crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap() }
+        };
+        let (general, team) = (channel(1).await, channel(3).await);
+        let copy_of = |channel: &Channel| Copy {
+            channel: channel.clone(),
+            repo: state.git.path_of(channel.id),
+            path: root.join(channel.name.as_str()),
+            name: super::super::view::name(channel),
+            main: "dev".into(),
+            base: String::new(),
+            writable: true,
+            author: None,
+            asked_for: None,
+            askers: Vec::new(),
+            in_their_name: true,
+            place: None,
+            own: None,
+        };
+        let mut task = task_for(&state, agent, ada, &general, Seat::new((team.id, None), agent.id), true);
+        task.copies = vec![copy_of(&general), copy_of(&team)];
+        task.marked.insert(general.id);
+        // #general goes (deleted: nothing of it brought in), wherever the process began; #team's copy stays.
+        task.let_go(general.id, false).await;
+        assert_eq!(task.copies.iter().map(|c| c.channel.id).collect::<Vec<_>>(), [team.id]);
+        assert!(task.marked.is_empty());
+        // A channel it has no copy of changes nothing.
+        task.let_go(99, false).await;
+        assert_eq!(task.copies.len(), 1);
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
