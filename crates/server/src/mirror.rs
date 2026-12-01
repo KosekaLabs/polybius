@@ -151,6 +151,41 @@ pub async fn settings_of(state: &AppState, channel: Id) -> MirrorSettings {
     read(state, &settings_key(channel)).await.unwrap_or_else(|| defaults(state))
 }
 
+/// Names, by their id, the party each `github:username` rule kept before rules named theirs means (see
+/// `AddressRewrite::party`): whoever has that username now, as such a rule was read, so that from then on it follows
+/// them through renames. At every start, before anyone is renamed; a workspace whose rules could not be read or kept
+/// is tried again at the next.
+pub async fn settle(install: &crate::workspaces::Installation) {
+    for state in install.all() {
+        match name_parties(&state).await {
+            Ok(0) => {}
+            Ok(changed) => tracing::info!("The publication rules of {changed} channels now name their parties by their id"),
+            Err(problem) => tracing::warn!(
+                "The publication rules of workspace {} could not name their parties (the next start tries again): {problem}",
+                state.workspace.id
+            ),
+        }
+    }
+}
+
+/// Names the parties of the rules of `state`'s channels that name none (see `settle`). How many channels' rules
+/// changed.
+async fn name_parties(state: &AppState) -> Result<usize, String> {
+    let _one = CHANGES.lock().await;
+    let users = crate::auth::all_users(&state.db).await.map_err(|e| format!("{e:?}"))?;
+    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    let mut changed = 0;
+    for channel in set_channels(state).await? {
+        let key = settings_key(channel);
+        let Some(mut settings) = read::<MirrorSettings>(state, &key).await else { continue };
+        if rules::with_parties(&mut settings.rewrites, &parties) {
+            write(state, &key, &settings).await.map_err(|e| format!("{e:?}"))?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// `settings` as shown: each rewrite naming someone by their id (see `AddressRewrite::party`) names them by their
 /// username now, whatever they were called when it was kept.
 async fn as_shown(state: &AppState, mut settings: MirrorSettings) -> MirrorSettings {
