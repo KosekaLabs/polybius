@@ -1420,7 +1420,11 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
     let back = commit_in(&printed).or_else(|| before.previous.clone());
     let plan = rollback_plan(state, &before).await?;
     let counts = match &plan {
-        Some(plan) => Some(crate::rollback::Counts::since(state, plan.made_at, None).await),
+        Some(plan) => {
+            let mut counts = crate::rollback::Counts::since(state, plan.made_at, None).await;
+            counts.instructions = crate::rollback::instructions_back(plan, state.layout.data());
+            Some(counts)
+        }
         None => None,
     };
     let version = match &back {
@@ -1435,21 +1439,31 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
         (Some(plan), Some(counts)) => (
             format!(
                 "The data goes back as the update's backup holds it ({}, made at {}): what was written since is set \
-                 aside first, in a backup of its own, and leaves Polybius ({} so far).",
+                 aside first, in a backup of its own, and leaves Polybius ({} so far).{}",
                 plan.backup.display(),
                 plan.moment(),
-                counts.said().english()
+                counts.said().english(),
+                counts.instructions_after()
             ),
-            Some(counts.said()),
+            Some(*counts),
         ),
         _ => ("The update made no backup for a rollback: the program goes back alone, on the data as it is.".to_owned(), None),
     };
     match &set_aside {
-        Some(what) => remember(
+        Some(counts) if counts.instructions > 0 => remember(
+            &state.layout,
+            &words(
+                "{doing}: what was written since ({what} so far) is set aside first, in a backup of its own, and the \
+                 workspace's instructions go back as they were before the update…",
+            )
+            .with("doing", doing.clone())
+            .with("what", counts.said()),
+        ),
+        Some(counts) => remember(
             &state.layout,
             &words("{doing}: what was written since ({what} so far) is set aside first, in a backup of its own…")
                 .with("doing", doing.clone())
-                .with("what", what.clone()),
+                .with("what", counts.said()),
         ),
         None => remember(&state.layout, &words("{doing}…").with("doing", doing.clone())),
     }
@@ -1681,7 +1695,22 @@ pub fn started(state: &AppState) {
     }
     let state = state.clone();
     let kept = record.backup.clone().filter(|_| restart.why == Why::Update);
+    let rolled_back = restart.why == Why::Rollback;
     tokio::spawn(async move {
+        // A rollback that serves has succeeded: what it set beside the data and a backup holds goes (see `rollback`).
+        if rolled_back {
+            let data = state.layout.data().to_owned();
+            let tidied = tokio::task::spawn_blocking(move || crate::rollback::tidy(&data)).await.unwrap_or_default();
+            let log = state.layout.update_log();
+            for done in tidied {
+                let said = done.said();
+                note(&log, &said);
+                for workspace in state.install().all() {
+                    let entry = crate::logbook::Entry::new(crate::logbook::kind::SERVER, "Polybius", said.clone());
+                    crate::logbook::write_workspace(&workspace, entry).await;
+                }
+            }
+        }
         // The backups earlier updates kept for their rollbacks go into the rotation: only this one's can be put back.
         if let Some(kept) = kept {
             for folder in update_backup_folders(&state).await {

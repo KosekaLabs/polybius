@@ -2432,5 +2432,8 @@
 	"It has one session, whichever place it is asked in, which its harness compacts as it fills. If it keeps failing, or its conversation is broken, start it anew: its next request begins a new conversation, from its memory and its open requests.": "Il a une seule session, quel que soit l’endroit où on lui demande quelque chose, que son harnais compacte à mesure qu’elle se remplit. Si elle échoue sans cesse, ou si sa conversation est cassée, recommencez-la : sa prochaine demande commence une nouvelle conversation, à partir de sa mémoire et de ses demandes ouvertes.",
 	"Start a new session": "Commencer une nouvelle session",
 	"Start it anew?": "La recommencer ?",
-	"Started anew": "Recommencée"
+	"Started anew": "Recommencée",
+	"{doing}: what was written since ({what} so far) is set aside first, in a backup of its own, and the workspace's instructions go back as they were before the update…": "{doing} : ce qui a été écrit depuis ({what} jusqu’ici) est d’abord mis de côté, dans une sauvegarde à part, et les instructions de l’espace de travail reviennent telles qu’elles étaient avant la mise à jour…",
+	"The workspace's instructions go back as they were before the update: what was approved since is undone.": "Les instructions de l’espace de travail reviennent telles qu’elles étaient avant la mise à jour : ce qui a été approuvé depuis est défait.",
+	"The instructions of {n} workspaces go back as they were before the update: what was approved since is undone.": "Les instructions de {n} espaces de travail reviennent telles qu’elles étaient avant la mise à jour : ce qui a été approuvé depuis est défait."
 }
