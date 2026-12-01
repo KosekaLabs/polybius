@@ -8,13 +8,15 @@
 //! - the agents' memories and the workspace's instructions for agents, which name it (`#slug`) as the agents address it;
 //! - its repository's name.
 //!
+//! As the server starts, every channel whose slug is not the one its name makes takes it the same way (`settle`).
+//!
 //! Nothing on disk moves: its folder is named by an identifier that never changes (`layout::channel_folder`). The agents'
 //! sessions under way keep their copy of it under its former slug in their containers until they end: the next ones
 //! have it under the new.
 
 use std::path::PathBuf;
 
-use polybius_protocol::{Channel, ChannelKind, Id, User};
+use polybius_protocol::{Channel, ChannelKind, Event, Id, Role, User};
 
 use crate::{AppState, error::ApiResult};
 
@@ -105,6 +107,16 @@ pub struct Moved {
     pub memories: usize,
 }
 
+impl Moved {
+    /// What moved, as a channel's log says it.
+    pub fn said(&self) -> String {
+        format!(
+            "the links to its documents followed in {} messages, {} repositories' notes and {} agents' memories",
+            self.messages, self.repositories, self.memories
+        )
+    }
+}
+
 /// The channel `before` was given the display name `name` by `who`: it takes the slug that name makes, and everything
 /// that goes by its slug follows (see the module's notes). Called with the workspace's writes held, before its new
 /// display name is kept. Answers its new slug, if it changed, with what moved.
@@ -133,6 +145,108 @@ pub async fn follow(state: &AppState, before: &Channel, name: &str, who: &User) 
     rename_in_instructions(state, &rename);
     moved.repositories = relink_notes(state, &rename, who).await;
     Ok(Some((to, moved)))
+}
+
+/// Brings every channel's slug in line with its name, as the server starts: a channel whose slug is not the one its
+/// name makes (named before slugs followed names) takes it through `follow`, as a rename does, everything that goes by
+/// its slug following, and its log says so. A channel whose slug is already its name's is left as it is, so running it
+/// again moves nothing.
+///
+/// Two channels whose names make the same slug: the one that has it keeps it, and the other takes a number after it
+/// (`website-2`), as a rename does. A slug one channel gives up may be the one another's name makes: the moves to a
+/// slug as the name makes it go first, again and again while one frees another, then those that need a number. The
+/// commits in the notes are Polybius's, made through the workspace's first agent (else a head). Answers how many moves
+/// were made.
+pub async fn settle(state: &AppState) -> usize {
+    let Some(who) = acting(state).await else { return 0 };
+    let _gate = state.writes.lock().await;
+    let (mut count, mut passes) = (0, 0);
+    loop {
+        let ids = match named_channels(state).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::error!("Could not list the channels to bring their slugs in line: {e:?}");
+                return count;
+            }
+        };
+        // (Each move takes a channel to a slug earlier in its name's order, so this ends; the bound is only a guard.)
+        passes += 1;
+        if passes > 2 * (ids.len() + 1) {
+            break;
+        }
+        let plain = settle_pass(state, &ids, &who, true).await;
+        count += plain;
+        if plain > 0 {
+            continue;
+        }
+        let numbered = settle_pass(state, &ids, &who, false).await;
+        count += numbered;
+        if numbered == 0 {
+            break;
+        }
+    }
+    count
+}
+
+/// One pass of `settle` over the channels `ids`: each whose slug is not its name's takes it (only if it is the slug as
+/// the name makes it, with no number after it, when `plain_only`). Answers how many moved.
+async fn settle_pass(state: &AppState, ids: &[Id], who: &User, plain_only: bool) -> usize {
+    let mut count = 0;
+    for id in ids {
+        let Ok(Some(before)) = crate::chat::channel_by_id(&state.db, *id).await else { continue };
+        if plain_only {
+            let plain = crate::chat::slug_of(&before.display_name);
+            let conn = state.db.conn().await;
+            let to = crate::chat::free_slug(&conn, &before.display_name, Some(before.id)).await;
+            if !to.is_ok_and(|to| to == plain) {
+                continue;
+            }
+        }
+        let (slug, moved) = match follow(state, &before, &before.display_name, who).await {
+            Ok(Some(followed)) => followed,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::error!("Could not bring #{}'s slug in line with its name: {e:?}", before.name);
+                continue;
+            }
+        };
+        count += 1;
+        let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, *id).await else { continue };
+        state.live.send(crate::chat::audience(&channel), Event::ChannelUpdated(channel.clone()));
+        let text = format!(
+            "Brought #{} in line with its name, {}: it is #{slug} now, and {}.",
+            before.name,
+            channel.shown_name(),
+            moved.said()
+        );
+        let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, "Polybius", text);
+        crate::logbook::write_in(state, &channel, None, entry).await;
+    }
+    count
+}
+
+/// The channels (not archived) that have a display name of their own, oldest first: a channel with none goes by its
+/// slug, which is then its name.
+async fn named_channels(state: &AppState) -> ApiResult<Vec<Id>> {
+    let conn = state.db.conn().await;
+    let mut rows = conn
+        .query("SELECT id FROM channels WHERE kind = 'channel' AND archived_at IS NULL AND display_name != '' ORDER BY id", ())
+        .await?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ids.push(row.get(0)?);
+    }
+    Ok(ids)
+}
+
+/// Who Polybius acts as when it brings slugs in line by itself: the workspace's first agent, shown as Polybius, else
+/// its first head.
+async fn acting(state: &AppState) -> Option<User> {
+    if let Some(agent) = crate::agents::first(state).await {
+        return Some(User { display_name: "Polybius".to_owned(), ..agent });
+    }
+    let users = crate::auth::all_users(&state.db).await.ok()?;
+    users.into_iter().find(|u| !u.is_agent && !u.removed && polybius_protocol::access::workspace_role(u) == Role::Head)
 }
 
 /// In every workspace, the messages and message boxes linking to the channel's documents follow its new slug (each
@@ -348,5 +462,99 @@ mod tests {
         // A slug with letters of its own is written as the app writes it in addresses.
         let accented = Rename { from: "café", to: "bar", workspace: "atlas" };
         assert_eq!(accented.relinked("/?c=caf%C3%A9&file=x", true).as_deref(), Some("/?c=bar&file=x"));
+    }
+
+    /// Sets a channel's slug as if it had been left behind by its name (before slugs followed names).
+    async fn stale(state: &AppState, id: Id, slug: &str) {
+        state.db.conn().await.execute("UPDATE channels SET name = ?1 WHERE id = ?2", (slug, id)).await.unwrap();
+    }
+
+    async fn slug(state: &AppState, id: Id) -> String {
+        crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap().name
+    }
+
+    /// What a channel's log says of its settings (its slug brought in line, among them).
+    async fn logged(state: &AppState, id: Id) -> Vec<String> {
+        let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
+        let kinds = [crate::logbook::kind::SETTINGS.to_owned()];
+        let span = crate::logbook::Span { from: 0, to: i64::MAX, kinds: &kinds, last: 100 };
+        let book = crate::logbook::Book::of(&channel);
+        crate::logbook::read(state, &book, &span, |_| true).await.into_iter().map(|e| e.text).collect()
+    }
+
+    #[tokio::test]
+    async fn at_start_every_channel_s_slug_is_brought_in_line_with_its_name() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-settle").await;
+        let ada = &users[0];
+        let make = |name: &'static str| {
+            let state = state.clone();
+            let ada = ada.clone();
+            async move { crate::chat::make_channel(&state, &ada, name, "", None, Vec::new()).await.unwrap() }
+        };
+        // Website kept the slug of a name it had before; Design's is right.
+        let website = make("Website").await;
+        stale(&state, website.id, "old-site").await;
+        let design = make("Design").await;
+        let body = "See [[#old-site/Base.md]] and #old-site.";
+        let form =
+            polybius_protocol::NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let (linking, _) = crate::chat::post_as(&state, design.id, ada, form).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?1, 'fact', 'site', 'The site is in #old-site.', 'agent', 'active', 0, 0)",
+                [ada.id],
+            )
+            .await
+            .unwrap();
+        // Two whose names make the same slug, one of which has it; two that have each other's; and one whose slug is
+        // another's that will move.
+        let site = make("Site").await;
+        let other_site = make("Site").await;
+        stale(&state, other_site.id, "older-site").await;
+        let brand = make("Brand").await;
+        let web = make("Web").await;
+        stale(&state, brand.id, "web").await;
+        stale(&state, web.id, "brand").await;
+        let notes = make("Notes").await;
+        let ideas = make("Ideas").await;
+        stale(&state, notes.id, "old-notes").await;
+        stale(&state, ideas.id, "notes").await;
+
+        // (Brand moves twice: once to brand-2, so that Web takes web, then to brand.)
+        assert_eq!(settle(&state).await, 7);
+        assert_eq!(slug(&state, website.id).await, "website");
+        let linked = crate::chat::message_by_id(&state.db, linking.id).await.unwrap().unwrap();
+        assert_eq!(linked.body, "See [[#website/Base.md]] and #old-site.");
+        let memory: String = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT text FROM memories WHERE key = 'site'", ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(memory, "The site is in #website.");
+        let said = logged(&state, website.id).await;
+        assert!(
+            said.iter().any(|t| t.starts_with("Brought #old-site in line with its name, Website: it is #website now")),
+            "{said:?}"
+        );
+        // The one that had it keeps it; the other takes a number after it.
+        assert_eq!((slug(&state, site.id).await, slug(&state, other_site.id).await), ("site".into(), "site-2".into()));
+        // Each takes the slug the other gave up.
+        assert_eq!((slug(&state, brand.id).await, slug(&state, web.id).await), ("brand".into(), "web".into()));
+        // Notes waits for Ideas to give up its slug, and moves once.
+        assert_eq!((slug(&state, notes.id).await, slug(&state, ideas.id).await), ("notes".into(), "ideas".into()));
+        assert_eq!(logged(&state, notes.id).await.len(), 1);
+        // One already right is left as it is, with nothing in its log.
+        assert_eq!(slug(&state, design.id).await, "design");
+        assert!(logged(&state, design.id).await.is_empty());
+        assert!(logged(&state, site.id).await.is_empty());
+        // Again, nothing moves.
+        assert_eq!(settle(&state).await, 0);
+        assert_eq!(logged(&state, website.id).await.len(), said.len());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

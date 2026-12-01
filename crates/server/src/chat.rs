@@ -563,15 +563,7 @@ pub async fn edit_channel(
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
         if let Some((slug, moved)) = renamed {
-            let text = format!(
-                "Renamed #{} to #{slug} ({}): the links to its documents followed in {} messages, {} repositories' notes \
-                 and {} agents' memories.",
-                before.name,
-                channel.shown_name(),
-                moved.messages,
-                moved.repositories,
-                moved.memories,
-            );
+            let text = format!("Renamed #{} to #{slug} ({}): {}.", before.name, channel.shown_name(), moved.said());
             let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text);
             crate::logbook::write_in(&state, &channel, None, entry).await;
         }
