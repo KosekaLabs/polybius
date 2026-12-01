@@ -1563,9 +1563,10 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
     }
 }
 
-/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`, as `leave_channel` does
-/// for a channel archived: what was asked of it there and not answered yet is forgotten, its pieces of work under way
-/// there are stopped (its other requests going on), and its session lets go of its copy of the channel, what it holds
+/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`: what was asked of it there
+/// and not answered yet is forgotten, its pieces of work under way there end quietly, nothing said in the channel (its
+/// session, its other requests and its background work going on, see `Task::leave`), and its session lets go of its
+/// copy of the channel, what it holds
 /// there coming in first, onto a branch of its own (it is no longer a member: nothing of it lands on the main branch
 /// any more, see `REMOVED`). Its own jobs and watches set there end too (see `agent_jobs::stop_in`). Then its container is
 /// made anew once it is idle (see `membership_changed`). Waits until its work there has ended, `within` at most. Its
@@ -1579,7 +1580,11 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
     }
     crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
     crate::jobs::stop_agent_in(agent, channel_id, who);
-    crate::agent_jobs::stop_in(agent, channel_id, who);
+    let named = match crate::chat::channel_by_id(&state.db, channel_id).await {
+        Ok(Some(channel)) => crate::agent_tools::named_place(&channel),
+        _ => format!("channel {channel_id}"),
+    };
+    crate::agent_jobs::stop_in(agent, channel_id, &named, who);
     let ended = async {
         session::let_go_of(agent, channel_id).await;
         while crate::jobs::agent_under_way_in(agent, channel_id) {
@@ -2600,7 +2605,7 @@ pub(crate) mod tests {
     }
 
     /// A workspace to land the agent's work in: its admin (1, Ada), a member (2, Bo) and the agent (3, Claude).
-    async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
+    pub(super) async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
         let data = std::env::temp_dir().join(format!("polybius-landing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -2620,7 +2625,7 @@ pub(crate) mod tests {
     }
 
     /// A channel (with its admin in it) whose repository holds `files` on dev, a working tree of it, and the commit.
-    async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
+    pub(super) async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
         let id = {
             let conn = state.db.conn().await;
             conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])

@@ -86,14 +86,14 @@ pub(crate) async fn wake_kept(
                 tracing::info!("{} could not be told {what} again: {problem}", agent.username);
                 crate::told::retried(&own, id, false).await;
             }
+            // (In a channel it no longer works in, taken out of it meanwhile: dropped.)
+            (Err(problem), None) if !crate::work::works_in(&own, agent.id, channel.id).await => {
+                tracing::info!("{} was not told {what}: {problem}", agent.username);
+            }
             // (Stopped by someone: not to be given again.)
             (Err(problem), None) if problem.ends_with("stopped it") => {
                 tracing::info!("{} was not told {what}: {problem}", agent.username);
                 crate::work::note_for(&own, place, agent.id, asker.id, &said).await;
-            }
-            // (Kept to be given again, but in a channel it no longer works in: taken out of it meanwhile.)
-            (Err(problem), None) if !crate::work::works_in(&own, agent.id, channel.id).await => {
-                tracing::info!("{} was not told {what}: {problem}", agent.username);
             }
             (Err(problem), None) => {
                 let kept = crate::told::Undelivered { asker: asker.id, request, thread_root: thread, kind };
