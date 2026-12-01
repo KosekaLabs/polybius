@@ -623,9 +623,15 @@ impl Store {
         self.users.with(|users| users.iter().find(|u| u.id == id).cloned())
     }
 
-    /// The workspace's agent, if it has one (the first, if several): the one a mention brings into a channel.
+    /// The workspace's agent, if it has one (the first, if several).
     pub fn agent(&self) -> Option<User> {
         self.users.with(|users| users.iter().find(|u| u.is_agent && !u.removed).cloned())
+    }
+
+    /// An agent in `channel`, if one is (the first, if several): the one a mention there asks. A mention never makes
+    /// an agent a member: a channel's leads or a head add it, in its settings.
+    pub fn agent_in(&self, channel: &Channel) -> Option<User> {
+        self.users.with(|users| users.iter().find(|u| u.is_agent && !u.removed && channel.members.contains(&u.id)).cloned())
     }
 
     pub fn channel(&self, id: Id) -> Option<Channel> {

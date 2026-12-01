@@ -1758,9 +1758,9 @@ fn conversation_body(
     }
     let placeholder = box_words(store, &channel);
     let hint = match channel.kind {
-        ChannelKind::Channel => match store.agent() {
+        ChannelKind::Channel => match store.agent_in(&channel) {
             Some(agent) => trf(
-                "Say hello, or mention @{username} to bring {name} in.",
+                "Say hello, or mention @{username} to ask {name}.",
                 &[("username", &agent.username), ("name", &agent.display_name)],
             ),
             None => tr("Say hello.").to_owned(),

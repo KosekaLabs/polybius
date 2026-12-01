@@ -1,8 +1,8 @@
 //! Agents in the room: an AI agent is a member of the workspace (`@claude` by default), with a direct conversation with
 //! everyone. A workspace has its first agent, which the server's configuration sets up, and as many more as its heads
 //! make (see `create`), each with its own handle, name, folders, memory, sessions and rights. An agent answers when it
-//! is mentioned in a channel (in the message's thread; a mention invites it into the channel; a message mentioning
-//! none asks none) and in its own direct conversations. Working, it is told of what is new there by a notice and reads it with
+//! is mentioned in a channel it is a member of (in the message's thread; a mention never makes it a member, and in a
+//! channel it is not in it is not asked; a message mentioning none asks none) and in its own direct conversations. Working, it is told of what is new there by a notice and reads it with
 //! its tools (see `notices`); only talking, it reads the conversation as the people do: the recent messages, or the
 //! whole thread, with the voice messages' transcripts. It never reads a direct conversation between people. Asked
 //! anywhere, it works in the workspace, contained on the server, with every channel's repository (see `work`).
@@ -979,19 +979,20 @@ fn kind_name(backend: &Backend) -> &'static str {
 }
 
 /// Whether a message asks for the agent: any message in a direct conversation with it, or a mention of `@username` in
-/// a channel. A mention in a direct conversation between people does not reach it: it cannot read or answer there.
-fn addressed(body: &str, channel: &Channel, agent: Id, username: &str) -> bool {
-    match channel.kind {
-        ChannelKind::Direct => return channel.members.contains(&agent),
-        ChannelKind::Channel => {}
-    }
-    mentions(body, username)
+/// a channel it is a member of. A mention elsewhere does not reach it: it can neither read nor answer there (in a
+/// direct conversation between people, or a channel it is not in: a mention never makes it a member, only a channel's
+/// leads or a head do, in the channel's settings).
+pub(crate) fn addressed(body: &str, channel: &Channel, agent: Id, username: &str) -> bool {
+    channel.members.contains(&agent) && (channel.kind == ChannelKind::Direct || mentions(body, username))
 }
 
-/// Whether an edit from `before` to `after` newly asks for the agent: only in a channel, when the mention of
-/// `@username` is new. A direct conversation is left out: every message there already asks it.
-pub(crate) fn newly_addressed(before: &str, after: &str, channel: &Channel, username: &str) -> bool {
-    channel.kind == ChannelKind::Channel && !mentions(before, username) && mentions(after, username)
+/// Whether an edit from `before` to `after` newly asks for the agent: only in a channel it is a member of, when the
+/// mention of `@username` is new. A direct conversation is left out: every message there already asks it.
+pub(crate) fn newly_addressed(before: &str, after: &str, channel: &Channel, agent: Id, username: &str) -> bool {
+    channel.kind == ChannelKind::Channel
+        && channel.members.contains(&agent)
+        && !mentions(before, username)
+        && mentions(after, username)
 }
 
 /// Makes sure the configured agent is in the workspace, and that everyone has a direct conversation with every agent.
@@ -1052,7 +1053,7 @@ pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: 
 pub fn consider_edit(state: &AppState, channel: &Channel, before: &str, message: &Message, author: &User) {
     let before = before.to_owned();
     ask_if(state, channel, message, author, move |agent, channel, message| {
-        newly_addressed(&before, &message.body, channel, &agent.username)
+        newly_addressed(&before, &message.body, channel, agent.id, &agent.username)
     });
 }
 
@@ -1194,18 +1195,13 @@ where
     });
 }
 
-/// The agent `agent` answers `message`: a mention in a channel it is not in invites it there; the request is kept
+/// The agent `agent` answers `message`, in a conversation it is a member of (see `addressed`); the request is kept
 /// until its answer is posted.
 async fn ask(state: AppState, agent: User, channel: Channel, message: Message, asker: Id) {
     let Some(config) = config_of(&state.db, &agent).await else { return };
-    // Mentioned in a channel it is not in: the mention invites it.
-    let channel = match crate::chat::add_member(&state, channel, agent.id).await {
-        Ok(channel) => channel,
-        Err(e) => {
-            tracing::error!("Could not bring {} into channel: {e}", agent.username);
-            return;
-        }
-    };
+    if !channel.members.contains(&agent.id) {
+        return;
+    }
     crate::pending::accept(&state.db, message.id, place_of(&channel, &message), asker, agent.id).await;
     carry(&state, &config, &agent, channel, message, false).await;
 }
@@ -1866,7 +1862,7 @@ mod tests {
 
     #[test]
     fn mentions_and_directs() {
-        let general = channel(ChannelKind::Channel, vec![1, 2]);
+        let general = channel(ChannelKind::Channel, vec![1, 2, 9]);
         assert!(addressed("hey @claude, help", &general, 9, "claude"));
         assert!(addressed("@Claude?", &general, 9, "claude"));
         assert!(!addressed("mail me at me@claude.ai", &general, 9, "claude"));
@@ -1874,22 +1870,26 @@ mod tests {
         assert!(!addressed("@claude.smith can you review it?", &general, 9, "claude"));
         assert!(addressed("thanks @claude.", &general, 9, "claude"));
         assert!(!addressed("hello", &general, 9, "claude"));
-        assert!(addressed("ask @aria", &general, 9, "aria"));
         assert!(addressed("hello", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
         // A direct conversation between people never reaches it, mention or not.
         assert!(!addressed("@claude what do you think?", &channel(ChannelKind::Direct, vec![1, 2]), 9, "claude"));
+        // Nor a channel it is not a member of: a mention there asks it nothing.
+        let theirs = channel(ChannelKind::Channel, vec![1, 2]);
+        assert!(!addressed("ask @aria", &theirs, 8, "aria"));
     }
 
     #[test]
     fn edits_that_add_a_mention() {
-        let general = channel(ChannelKind::Channel, vec![1, 2]);
-        assert!(newly_addressed("can you help?", "@claude can you help?", &general, "claude"));
+        let general = channel(ChannelKind::Channel, vec![1, 2, 9]);
+        assert!(newly_addressed("can you help?", "@claude can you help?", &general, 9, "claude"));
         // Already asked, or no longer asked: nothing new.
-        assert!(!newly_addressed("@claude help", "@claude, help please", &general, "claude"));
-        assert!(!newly_addressed("@claude help", "help", &general, "claude"));
-        assert!(!newly_addressed("help", "@claude.smith help", &general, "claude"));
+        assert!(!newly_addressed("@claude help", "@claude, help please", &general, 9, "claude"));
+        assert!(!newly_addressed("@claude help", "help", &general, 9, "claude"));
+        assert!(!newly_addressed("help", "@claude.smith help", &general, 9, "claude"));
         // In a direct conversation every message already asks it.
-        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Direct, vec![1, 9]), "claude"));
+        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
+        // In a channel it is not in, a new mention asks it nothing.
+        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Channel, vec![1, 2]), 9, "claude"));
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {

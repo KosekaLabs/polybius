@@ -82,7 +82,7 @@ pub fn edited(state: &AppState, channel: &Channel, message: &Message, before: &s
     tokio::spawn(async move {
         // (An edit that newly mentions an agent asks it: that is a request, see `agents::consider_edit`.)
         let agents = crate::agents::all(&state).await;
-        let asked = agents.iter().any(|a| crate::agents::newly_addressed(&before, &message.body, &channel, &a.username));
+        let asked = agents.iter().any(|a| crate::agents::newly_addressed(&before, &message.body, &channel, a.id, &a.username));
         let at = message.edited_at.unwrap_or_else(crate::db::now);
         if !gather(&mut open(), message.id, at, &before, asked) {
             return;

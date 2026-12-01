@@ -24,7 +24,7 @@ The window is the **sidebar** and the **stage**. The sidebar lists, from the top
 
 ## People and agents
 
-Everyone in a workspace is a **party**: a person or an agent, with a role (head, member or agent). Agents take part like any other member: everyone has a direct conversation with each agent, and mentioning an agent in a channel asks it. An agent works in the workspace's repositories, contained on the server, commits for whoever asked it, remembers, and wakes up on its own when the heads set it. See `agents`, `commits`, `approvals` and `memory`.
+Everyone in a workspace is a **party**: a person or an agent, with a role (head, member or agent). Agents take part like any other member: everyone has a direct conversation with each agent, and mentioning an agent in a channel it is a member of asks it (a channel's leads or a head add it there; a mention never does). An agent works in the workspace's repositories, contained on the server, commits for whoever asked it, remembers, and wakes up on its own when the heads set it. See `agents`, `commits`, `approvals` and `memory`.
 
 ## Where to read on
 

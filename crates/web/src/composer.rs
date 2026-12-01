@@ -26,7 +26,7 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User, marks};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, NewMessage, User, marks};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -316,23 +316,17 @@ fn role_badge(role: polybius_protocol::access::Role) -> &'static str {
     }
 }
 
-/// Who may be mentioned in a conversation, the writer left out: those who read it (a channel's members, the people of
-/// a direct conversation), and in a channel the agents too, since a mention there brings one in (in a direct
-/// conversation between people, an agent can neither read nor answer). It all comes from the workspace the client
-/// holds, which lists only the conversations its person is in.
+/// Who may be mentioned in a conversation, the writer left out: those who read it (a channel's members, agents among
+/// them, the people of a direct conversation). A mention never makes anyone a member (a channel's leads or a head add
+/// them, in its settings), and an agent not in a channel can neither read nor answer there. It all comes from the
+/// workspace the client holds, which lists only the conversations its person is in.
 fn parties(store: Store, channel_id: Id) -> Vec<Party> {
     let me = store.me_id();
-    let Some((kind, members)) =
-        store.channels.with(|cs| cs.iter().find(|c| c.id == channel_id).map(|c| (c.kind, c.members.clone())))
-    else {
+    let Some(members) = store.channels.with(|cs| cs.iter().find(|c| c.id == channel_id).map(|c| c.members.clone())) else {
         return Vec::new();
     };
     store.users.with(|users| {
-        users
-            .iter()
-            .filter(|u| u.id != me && !u.removed && (members.contains(&u.id) || (kind == ChannelKind::Channel && u.is_agent)))
-            .map(Party::of)
-            .collect()
+        users.iter().filter(|u| u.id != me && !u.removed && members.contains(&u.id)).map(Party::of).collect()
     })
 }
 

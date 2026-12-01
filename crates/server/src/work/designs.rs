@@ -136,7 +136,6 @@ async fn bring_in_one(
     let _ = state.git.run(&repo, &["update-ref", "-d", incoming], None, 1024).await;
     let (said, now) = result?;
     if let Some(now) = &now {
-        let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
         crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
         level(state, copy, &repo, branch, tip, now).await;
     }

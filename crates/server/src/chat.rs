@@ -1804,6 +1804,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[tokio::test]
+    async fn a_mention_never_makes_a_member_and_a_partys_mentions_outlast_its_membership() {
+        let (state, data, users) = crate::deploy::tests::people("mention-members").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let say = async |who: &User, body: &str| {
+            let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+            post_as(&state, channel.id, who, form).await.unwrap().0
+        };
+        let members = async || channel_by_id(&state.db, channel.id).await.unwrap().unwrap().members;
+        let added = |user: Id| {
+            let state = state.clone();
+            let ada = ada.clone();
+            async move {
+                let form = Json(AddMember { user_id: user });
+                invite_member(State(state), CurrentUser(ada), Path(channel.id), form).await.unwrap();
+            }
+        };
+        let removed = |user: Id| {
+            let state = state.clone();
+            let ada = ada.clone();
+            async move { remove_member(State(state), CurrentUser(ada), Path((channel.id, user))).await.unwrap() }
+        };
+        let raw = async |id: Id| -> String {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT body FROM messages WHERE id = ?1", [id]).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        let shown = async |id: Id| messages_in(&state.db, channel.id, None, None).await.unwrap().into_iter().find(|m| m.id == id);
+
+        // A head mentions the agent, which is not in the channel: it is not made a member, and is not asked.
+        let asking = say(ada, "@claude can you look at it?").await;
+        assert_eq!(members().await, [ada.id, bo.id]);
+        let now = channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        assert!(!crate::agents::addressed(&asking.body, &now, claude.id, &claude.username));
+        // Its mention is kept as the party all the same, and shows as its handle.
+        assert_eq!(shown(asking.id).await.unwrap().body, "@claude can you look at it?");
+
+        // Added in the channel's settings, a mention asks it.
+        added(claude.id).await;
+        let now = channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        assert!(crate::agents::addressed(&asking.body, &now, claude.id, &claude.username));
+
+        // Taken out, a person and an agent keep their mentions exactly as they were; added back, nothing changed.
+        let thanks = say(ada, "Thanks @bo and @claude.").await;
+        let kept = raw(thanks.id).await;
+        assert_eq!(kept, format!("Thanks <@{}> and <@{}>.", bo.id, claude.id));
+        for user in [bo.id, claude.id] {
+            removed(user).await;
+        }
+        assert_eq!(members().await, [ada.id]);
+        assert_eq!(shown(thanks.id).await.unwrap().body, "Thanks @bo and @claude.");
+        assert_eq!(raw(thanks.id).await, kept);
+        let now = channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        assert!(!crate::agents::addressed(&asking.body, &now, claude.id, &claude.username));
+        for user in [bo.id, claude.id] {
+            added(user).await;
+        }
+        assert_eq!(shown(thanks.id).await.unwrap().body, "Thanks @bo and @claude.");
+        assert_eq!(raw(thanks.id).await, kept);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn a_broken_member_list_keeps_what_it_can() {
         assert_eq!(members_by_join(None), Vec::<Id>::new());

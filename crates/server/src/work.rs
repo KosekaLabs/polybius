@@ -1937,8 +1937,8 @@ enum Landing {
 
 /// Brings what the agent did in a copy into its channel's repository: what it left uncommitted is committed first;
 /// its commits leave the container as a bundle, which the repository takes in with all its checks; then they land as
-/// `landing` says. Told in the channel like any push (the agent joins the channel to tell it). Answers where they went,
-/// in words, if anywhere.
+/// `landing` says. Told in the channel like any push (the agent never joins it so: only its leads or a head add it).
+/// Answers where they went, in words, if anywhere.
 async fn bring_in(
     state: &AppState,
     copy: &Copy,
@@ -2052,9 +2052,9 @@ async fn bring_in_as(
     };
     let _ = state.git.run(&repo, &["update-ref", "-d", incoming], None, 1024).await;
     if let Ok(landed) = &result {
-        // The agent tells the channel, so it joins it if it is not in it yet. (Commits held for their authorship are
-        // not told as pushed: their notices would show them as from whom they name, before a head decides.)
-        let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
+        // The agent tells the channel (it joins none so: only its leads or a head add it). Commits held for their
+        // authorship are not told as pushed: their notices would show them as from whom they name, before a head
+        // decides.
         if !landed.held {
             crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
         }

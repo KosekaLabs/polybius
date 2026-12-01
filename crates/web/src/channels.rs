@@ -211,8 +211,8 @@ fn new_channel(store: Store) -> View {
     let agent_hint = match store.agent() {
         Some(agent) => {
             let said = trf(
-                "Mentioning @{handle} in the channel also brings {name} in.",
-                &[("handle", &agent.username), ("name", &agent.display_name)],
+                "{name} works in the channel once you add it there, in the channel's settings.",
+                &[("name", &agent.display_name)],
             );
             view! { p(class="hint") { (said) } }
         }
