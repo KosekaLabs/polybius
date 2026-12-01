@@ -48,7 +48,9 @@ Other versions of Polybius's interface, to try before one goes into Polybius. Ea
 
 ## Keyboard
 
-Polybius's own keyboard, for every field on a phone or a tablet, unless a keyboard is connected; on this device.
+Polybius's own keyboard, for every field on a phone or a tablet, unless a keyboard is connected; on this device. On a computer, the card holds first the key that records a voice message:
+
+- **Record with**: **Change**, then press the key or the combination that starts a voice message and, while it records, puts it in its message box (Escape keeps the one before). By default, two quick taps of the right ⌥ Option key on a Mac, of the right Alt key (AltGr) elsewhere. A key that types or moves the caret (a lone letter, digit or symbol, Space, Enter, an arrow), such a key with Shift or Alt alone, the Windows key, and the system's and the browser's own shortcuts are refused, saying why. **Double tap** starts with two quick taps and ends with one; **Single press** does each in turn. **Default** brings back the default key. The record button's label says it in the message boxes opened from then on.
 
 - **Keyboard** on or off.
 - **Layout**: Automatic follows the language of the interface (AZERTY in French, QWERTY in English), or a layout chosen. Hold a letter for its accents.
