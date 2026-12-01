@@ -18,6 +18,8 @@
 //! - **Agents' files:** an agent transcribes any audio or video file it is given or keeps (`agent_tools::voice`), a part
 //!   of a few minutes at a time (`transcript_of_part`: only that part decoded into memory), and Polybius keeps nothing
 //!   of it.
+//! - **The admins' hints** (`hints`): words or phrases to expect, weighed as each transcript is decoded (`boost`); and
+//!   their **corrections** (`corrections`), applied to each transcript once made.
 //! - **A command of the server's** (`POLYBIUS_TRANSCRIBE`, see `voice`) takes over when it is set.
 
 use std::{
@@ -29,7 +31,9 @@ use axum::{Json, extract::State};
 use polybius_protocol::{Correction, Standing, Transcription, access::Act};
 
 mod blocks;
+mod boost;
 mod corrections;
+mod hints;
 mod kernel;
 mod level;
 pub mod live;
@@ -312,7 +316,7 @@ pub fn cut_at_sentence(words: &[Word], until: f64) -> (usize, f64) {
 /// the model (waiting for it): for an agent's `transcribe` of a file, a part at a time, so that voice messages are heard
 /// between two.
 pub async fn transcript_of_part(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> Result<Heard, String> {
-    let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), from, to };
+    let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), from, to, ..worker::Ask::default() };
     part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
 }
 
@@ -326,11 +330,13 @@ async fn part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<H
     Ok(heard)
 }
 
-/// The same, as the model heard it, without the corrections (a live recording's part: see `live::finish`).
-async fn heard_part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
+/// The same, as the model heard it (the admins' hints weighed in), without the corrections (a live recording's part:
+/// see `live::finish`).
+async fn heard_part(state: &AppState, mut ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
     if !on(state).await {
         return Err("transcription is off".into());
     }
+    ask.hints = hints::kept(state).await;
     worker::transcribe(state, &ask, wait).await
 }
 
@@ -365,6 +371,7 @@ async fn overview(state: &AppState) -> Transcription {
         stands: standing(state).await,
         busy_file: worker::busy_file(state).await,
         corrections: corrections::kept(state).await,
+        hints: hints::kept(state).await,
     }
 }
 
@@ -404,6 +411,24 @@ pub async fn edit_corrections(
     corrections::keep(&state, &given).await?;
     tracing::info!("{} set {} transcription corrections", me.username, given.len());
     let text = format!("Set the transcription's corrections ({}).", given.len());
+    crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text))
+        .await;
+    Ok(Json(overview(&state).await))
+}
+
+/// `PUT /api/transcription/hints`: an admin sets the hints weighed as every transcript is decoded (all of them: those
+/// left out go).
+pub async fn edit_hints(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(given): Json<Vec<String>>,
+) -> ApiResult<Json<Transcription>> {
+    crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
+    let given: Vec<String> = given.into_iter().map(|h| h.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    polybius_protocol::check_hints(&given).map_err(|problem| ApiError::BadRequest(problem.into()))?;
+    hints::keep(&state, &given).await?;
+    tracing::info!("{} set {} transcription hints", me.username, given.len());
+    let text = format!("Set the transcription's hints ({}).", given.len());
     crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, &me.display_name, text))
         .await;
     Ok(Json(overview(&state).await))
@@ -706,6 +731,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
+    #[tokio::test]
+    async fn only_the_admins_keep_the_hints_and_each_transcript_is_asked_with_them() {
+        let (state, data, users) = crate::deploy::tests::people("transcription-hints").await;
+        let (admin, member, agent) = (&users[0], &users[1], &users[3]);
+        let wanted: Vec<String> = vec![" Polybius ".into(), "100\u{a0} 000".into()];
+        for who in [member, agent] {
+            let set = edit_hints(State(state.clone()), CurrentUser(who.clone()), Json(wanted.clone())).await;
+            assert!(matches!(set, Err(ApiError::Forbidden(_))));
+        }
+        assert!(hints::kept(&state).await.is_empty());
+        // Checked: a hint twice (whatever its case and spaces), one with no word, one too long.
+        for bad in [vec!["Bo  Cy".to_owned(), "bo cy".into()], vec!["...".into()], vec!["x".repeat(101)]] {
+            let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(bad)).await;
+            assert!(matches!(set, Err(ApiError::BadRequest(_))));
+        }
+        // Kept with their spaces made plain, shown to the admins; all replaced at each change, none taking the setting
+        // away.
+        let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(wanted)).await.unwrap().0;
+        let kept = vec!["Polybius".to_owned(), "100 000".into()];
+        assert_eq!(set.hints, kept);
+        assert_eq!(view(State(state.clone()), CurrentUser(admin.clone())).await.unwrap().0.hints, kept);
+        // What the worker is asked carries them (and nothing when there are none: an ask as before).
+        let ask = worker::Ask { audio: "a.wav".into(), hints: hints::kept(&state).await, ..worker::Ask::default() };
+        assert_eq!(serde_json::to_value(&ask).unwrap()["hints"], serde_json::json!(["Polybius", "100 000"]));
+        let cleared = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(vec![])).await.unwrap().0;
+        assert!(cleared.hints.is_empty());
+        assert_eq!(setting(&state.accounts, hints::SETTING).await.unwrap(), None);
+        let plain = worker::Ask { audio: "a.wav".into(), hints: hints::kept(&state).await, ..worker::Ask::default() };
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"audio":"a.wav","from":0.0,"to":null}"#);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
     #[test]
     fn resampling_by_tables_weighs_each_sample_as_one_by_one() {
         // (Noise, at the rates recordings come in: each output sample as the sinc worked out for it alone gives it.)
@@ -879,7 +936,7 @@ mod tests {
         let engine = Engine::load(&dir).unwrap();
         let mut audio = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
         level::level(&mut audio);
-        let heard = engine.transcribe(&audio).unwrap();
+        let heard = engine.transcribe(&audio, &boost::Boost::default()).unwrap();
         let text = heard.text();
         // Each word in its place: in order, within the recording, none longer than a few seconds.
         let length = audio.len() as f64 / 16_000.0;
@@ -899,7 +956,8 @@ mod tests {
     /// A long recording transcribed for real as the agents' `transcribe` hears a file, in parts of five minutes each
     /// ending at a whole sentence, when one is at hand (`POLYBIUS_REDUX_LONG`: a folder with the recording, `long.*`,
     /// and `expected.txt`: a stretch, `FROM TO` in seconds, on its first line, then what its blocks must hold, a line
-    /// each), with the model's files (`POLYBIUS_REDUX_TEST`).
+    /// each; and the hints to weigh, a line each, in `hints.txt` if there are any), with the model's files
+    /// (`POLYBIUS_REDUX_TEST`).
     #[test]
     #[ignore = "needs the model's files and a long recording"]
     #[allow(clippy::cast_precision_loss)]
@@ -915,6 +973,8 @@ mod tests {
         let mut lines = expected.lines();
         let stretch: Vec<f64> = lines.next().unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
         let engine = Engine::load(&model).unwrap();
+        let hints = std::fs::read_to_string(dir.join("hints.txt")).map(|t| polybius_protocol::parse_hints(&t).unwrap());
+        let boost = engine.boost(&hints.unwrap_or_default());
         let total = measure(&recording).unwrap() as f64 / 1000.0;
         let (part, started) = (5.0 * 60.0, std::time::Instant::now());
         let (mut at, mut words) = (0.0, Vec::new());
@@ -923,7 +983,7 @@ mod tests {
             let until = (at + part).min(total);
             let mut audio = decode(&recording, at, Some(until)).unwrap();
             level::level(&mut audio);
-            let mut heard = engine.transcribe(&audio).unwrap();
+            let mut heard = engine.transcribe(&audio, &boost).unwrap();
             for word in &mut heard.words {
                 word.from += at;
                 word.to += at;
