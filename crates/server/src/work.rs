@@ -59,7 +59,7 @@ pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
-pub(crate) use session::{WAKE_UP, adopt_all, reviews_kept, sweep_keepers, taken_back, waking_for};
+pub(crate) use session::{WAKE_UP, adopt_all, no_longer_in, reviews_kept, sweep_keepers, taken_back, waking_for, works_in};
 pub use session::{resident_told, resident_work};
 #[cfg(test)]
 pub(crate) use session::tests::OpenWakeUp;
@@ -1556,11 +1556,19 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
 /// for a channel archived: what was asked of it there and not answered yet is forgotten, its pieces of work under way
 /// there are stopped (its other requests going on), and its session lets go of its copy of the channel, what it holds
 /// there coming in first, onto a branch of its own (it is no longer a member: nothing of it lands on the main branch
-/// any more, see `REMOVED`). Then its container is made anew once it is idle (see `membership_changed`). Waits until its
-/// work there has ended, `within` at most. Its tools refuse the channel from the moment its membership's row is gone.
+/// any more, see `REMOVED`). Its own jobs and watches set there end too (see `agent_jobs::stop_in`). Then its container is
+/// made anew once it is idle (see `membership_changed`). Waits until its work there has ended, `within` at most. Its
+/// tools refuse the channel from the moment its membership's row is gone. Added back before this runs, it changes
+/// nothing; added back while its session lets go, its copy stays (see `Task::let_go`).
 pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
+    if session::works_in(state, agent, channel_id).await {
+        tracing::info!("Agent {agent} works in channel {channel_id} again: nothing of its work there stops");
+        membership_changed(state, agent).await;
+        return;
+    }
     crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
     crate::jobs::stop_agent_in(agent, channel_id, who);
+    crate::agent_jobs::stop_in(agent, channel_id, who);
     let ended = async {
         session::let_go_of(agent, channel_id).await;
         while crate::jobs::agent_under_way_in(agent, channel_id) {

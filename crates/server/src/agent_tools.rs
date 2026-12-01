@@ -739,6 +739,24 @@ async fn for_request(
     as_asker_of(state, caller, request.map(|p| (p.asker, p.place))).await
 }
 
+/// The place `channel` is, as the agent is told: `#name`, or a direct conversation.
+pub(crate) fn named_place(channel: &Channel) -> String {
+    if channel.kind == ChannelKind::Channel { format!("#{}", channel.name) } else { "that direct conversation".to_owned() }
+}
+
+/// Refuses what would act on the channel `channel_id` (or wake the agent's session there) when the agent no longer
+/// works there: it is not a member of it (taken out, or never in it), or it is archived (see `work::works_in`). Its
+/// tools do what a person in a channel can do, but only in its own channels.
+pub(crate) async fn working_in(state: &AppState, agent: Id, channel_id: Id) -> Result<(), String> {
+    if crate::work::works_in(state, agent, channel_id).await {
+        return Ok(());
+    }
+    match crate::chat::channel_by_id(&state.db, channel_id).await {
+        Ok(Some(channel)) => Err(crate::work::no_longer_in(&channel)),
+        _ => Err(format!("You do not work in channel {channel_id}: nothing of yours runs there.")),
+    }
+}
+
 /// `caller`, for `whose` (an asker, in a place) if any, else as it is.
 async fn as_asker_of(state: &AppState, caller: &Caller, whose: Option<(Id, Place)>) -> Result<Caller, String> {
     let Some((asker, place)) = whose else { return Ok(caller.clone()) };
@@ -1262,6 +1280,7 @@ async fn log(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, S
         let (name, channel) = (&asker.display_name, &channel.name);
         return Err(format!("{name} may not change #{channel}, so you cannot write in its log for them."));
     }
+    working_in(state, caller.agent.id, channel.id).await?;
     let text = args["text"].as_str().map(str::trim).unwrap_or_default();
     if text.is_empty() {
         return Err("Say what happened (`text`).".into());
@@ -1300,6 +1319,7 @@ async fn archive(state: &AppState, caller: &Caller, args: &Value) -> Result<Valu
         let (name, channel) = (&asker.display_name, &channel.name);
         return Err(format!("{name} may not change #{channel}, so you cannot archive in it for them."));
     }
+    working_in(state, agent.id, channel.id).await?;
     let Some(path) = args["path"].as_str().filter(|p| !p.trim().is_empty()) else {
         return Err("Say what to archive (`path`, in the repository: `old/notes.md`, `drafts`).".into());
     };
@@ -1330,6 +1350,7 @@ async fn release(state: &AppState, caller: &Caller, args: &Value) -> Result<Valu
         let (name, channel) = (&asker.display_name, &channel.name);
         return Err(format!("{name} may not change #{channel}, so you cannot release it for them."));
     }
+    working_in(state, agent.id, channel.id).await?;
     let step = crate::versioning::Step::parse(
         args["action"].as_str().unwrap_or_default(),
         args["name"].as_str(),
