@@ -766,7 +766,7 @@ mod tests {
         let vocab: serde_json::Map<_, _> = pieces.iter().enumerate().map(|(id, p)| ((*p).to_owned(), id.into())).collect();
         std::fs::write(&tokenizer, serde_json::json!({ "model": { "vocab": vocab } }).to_string()).unwrap();
         let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(vec!["Polybius".into(), "Zoë".into()])).await;
-        assert!(matches!(set, Err(ApiError::BadRequest(said)) if said.to_string() == "“Zoë” holds a character the model never writes."));
+        assert!(matches!(set, Err(ApiError::BadRequest(said)) if said.english() == "“Zoë” holds a character the model never writes."));
         // Kept with their spaces made plain, their accents composed and their apostrophes the model's, shown to the
         // admins; all replaced at each change, none taking the setting away.
         let set = edit_hints(State(state.clone()), CurrentUser(admin.clone()), Json(vec!["L’homme".into(), "Cafe\u{301}".into()])).await;
