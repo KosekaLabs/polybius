@@ -185,11 +185,11 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> 
     Ok(answer)
 }
 
-/// A copy of a file of the agent's own folders (see `drafting::Folders`), for the model to read while it transcribes
-/// it: removed when dropped.
+/// A copy of a file of the agent's own folders or of a channel's data folder, read only ones too (see
+/// `drafting::Folders::open_to_read`), for the model to read while it transcribes it: removed when dropped.
 fn copied(folders: &super::drafting::Folders, given: &str) -> Result<TempCopy, String> {
     use std::io::Write;
-    let (mut file, _) = folders.open(given, LARGEST)?;
+    let (mut file, _) = folders.open_to_read(given, LARGEST)?;
     let path = std::env::temp_dir().join(format!(
         "polybius-transcribe-{}-{}",
         std::process::id(),

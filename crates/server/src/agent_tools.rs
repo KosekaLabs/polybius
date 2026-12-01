@@ -2215,7 +2215,7 @@ fn workspace_listing() -> Value {
                 by another model, or cut short, and this gives what was said; the message keeps its own transcript (its \
                 sender corrects theirs). Or any audio or video file (MP3, M4A, \
                 MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
-                shows it), or one in your own folders (`path`, as your container shows it). A file is heard an hour at \
+                shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). A file is heard an hour at \
                 most at a time (`from` and `to` for another stretch; the answer says where to go on from). Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
                 pause. Polybius keeps nothing of it: write the text wherever the work needs it, when the \
@@ -2227,7 +2227,8 @@ fn workspace_listing() -> Value {
                     "file": { "type": "string", "description": "One of the message's files, by its name: an audio or \
                         video file to transcribe (without it, the message's voice recordings)." },
                     "path": { "type": "string", "description": "An audio or video file in your own folders (your \
-                        copies, your inbox, your home), as your container shows it." },
+                        copies, your inbox, your home) or in a channel's data folder (read only ones too), as your \
+                        container shows it." },
                     "from": { "type": ["number", "string"], "description": "Where to start in a file: seconds (`90`) or \
                         `m:ss` / `h:mm:ss` (`1:30`). Its start if not given." },
                     "to": { "type": ["number", "string"], "description": "Where to stop in a file, as `from`. Its end \
