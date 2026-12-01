@@ -962,9 +962,16 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
         lines.push(format!("Last said: {}", notice.text));
     }
     if u.can_roll_back {
-        lines.push(match &u.previous {
-            Some(commit) => format!("`polybius rollback` puts {} back.", short(commit)),
-            None => "`polybius rollback` puts the version before back.".to_owned(),
+        let version = match &u.previous {
+            Some(commit) => short(commit),
+            None => "the version before".to_owned(),
+        };
+        lines.push(match deploy::rollback_moment(&state.layout) {
+            Some(at) => format!(
+                "`polybius rollback` puts {version} back, with the data as it was at {at} (the update's backup): what \
+                 is written since is set aside first, in a backup of its own."
+            ),
+            None => format!("`polybius rollback` puts {version} back, on the data as it is (the update made no backup for it)."),
         });
     }
     let users = crate::auth::all_users(&state.db).await?;
@@ -1062,8 +1069,9 @@ pub async fn check_now(State(state): State<AppState>, CurrentUser(me): CurrentUs
     Ok(Json(overview(&state).await?))
 }
 
-/// Rolls back to the version before, by `who`, unless updates are managed outside Polybius here.
-pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
+/// Rolls back to the version before, with the data as the update's backup holds it, by `who`, unless updates are
+/// managed outside Polybius here.
+pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
