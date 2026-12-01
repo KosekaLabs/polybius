@@ -746,6 +746,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         remove_picture,
     );
     let wake_ups = crate::wakeups::section(store, id);
+    let local_prompt = crate::local_prompt::section(store, id);
     let usage = crate::usage::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
@@ -798,6 +799,10 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             div {
                 span(class="label") { (tr("Wake-ups")) }
                 (wake_ups)
+            }
+            div {
+                span(class="label") { (tr("Local system prompt")) }
+                (local_prompt)
             }
             div {
                 span(class="label") { (tr("Archived channels")) }

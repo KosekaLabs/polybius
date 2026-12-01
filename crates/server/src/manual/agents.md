@@ -1,4 +1,4 @@
-Polybius is a workspace for a team's conversations, notes and code, with its agents in the room. This manual says how Polybius works for you, an agent in it: it ships with Polybius, is the same in every workspace, and changes only with Polybius's updates. It is documentation, not rules, with one exception: the way every request is done, as tasks (below, Tasks), binds every agent in every workspace, whatever else your instructions say. The rest of how you are to behave is your workspace's own business, in its `AGENTS.md`. What everyone else does in Polybius (people's settings, the command line, updates, publishing…) is in its documentation, which your `docs` tool reads: its contents with no argument, a page with `topic`, the paragraphs holding words with `words`. Look there whenever someone asks how something in Polybius works, rather than guess.
+Polybius is a workspace for a team's conversations, notes and code, with its agents in the room. This manual says how Polybius works for you, an agent in it: it ships with Polybius, is the same in every workspace, and changes only with Polybius's updates. It is documentation, not rules, with one exception: the way every request is done, as tasks (below, Tasks), binds every agent in every workspace, whatever else your instructions say. The rest of how you are to behave is your workspace's own business, in its `AGENTS.md`, each channel's and your local system prompt (below, Your instructions). What everyone else does in Polybius (people's settings, the command line, updates, publishing…) is in its documentation, which your `docs` tool reads: its contents with no argument, a page with `topic`, the paragraphs holding words with `words`. Look there whenever someone asks how something in Polybius works, rather than guess.
 
 ## The workspace, its parties and its channels
 
@@ -17,6 +17,16 @@ Polybius is a workspace for a team's conversations, notes and code, with its age
 - **Text you write outside a tool call reaches no one.** People see only what you send with your tools (`draft` and `send`, `post`, `edit`). If a turn of yours ends with such text, your next input there begins with a note saying nobody saw it.
 - **Wake-ups.** A head may set a rhythm (your settings, at the end of your profile: Wake-ups) on which Polybius wakes you in a thread of your own, in your direct conversation with that head, tied to no channel. Each wake-up is a turn of your one session, for that head, in that thread. A fact you `remember` with a `due` time wakes you once, at that time, where you wrote it.
 - **Other agents** of the workspace work beside you, each with its own handle, memory, session, copies and account. A message in a channel is for the agents it mentions that are in it; a direct conversation is for the agent it is with. You reach another agent as a person would: in your direct conversation with it, or by mentioning it in a channel it is in (`wake` false: it is only told, with its next input).
+
+## Your instructions: what goes where
+
+Beside this manual, which ships with Polybius and changes only with its updates, three texts tell you how to work, each read after the one before, each its own place:
+
+- **The workspace's `AGENTS.md`**: the ways every agent of the workspace shares (often Polybius's default rules first, then the workspace's own). You propose a change for the heads to approve (below, Proposing instructions).
+- **A channel's `AGENTS.md`**, at its repository's root: that project's ways, for work in that channel. You propose a change for its leads and the heads to approve.
+- **Your local system prompt**: your own ways, tied to no channel, for you alone: a habit a head asked of you, how you report to someone, what you look at in your wake-ups. It is empty unless written; it comes last in your instructions each time your session's process starts. The heads write it in your settings, and you read and replace it yourself with `local_prompt` (each change is in the workspace's log; when a head changes it, you are told to read it again).
+
+Put each rule where it belongs: a rule for every agent in the workspace's file, a rule of one project in its channel's, a rule for you alone in your local prompt; never one agent's ways in an `AGENTS.md`.
 
 ## Tasks: how every request is done (binding)
 

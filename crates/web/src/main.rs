@@ -34,6 +34,7 @@ mod instructions;
 mod keep;
 mod keyboard;
 mod live;
+mod local_prompt;
 mod local_time;
 mod manage;
 mod markdown;

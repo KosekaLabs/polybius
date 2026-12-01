@@ -103,6 +103,13 @@ pub async fn tell_every_session(text: &str) -> usize {
     session::tell_all(text).await
 }
 
+/// Tells the agent `agent`'s live session something of Polybius's own for it alone that needs no turn of its own (its
+/// local system prompt changed): into its turn under way, or with its next input (see `session::tell_one`). Answers
+/// how many sessions it reaches (none or one).
+pub async fn tell_agent(agent: Id, text: &str) -> usize {
+    session::tell_one(agent, text).await
+}
+
 /// The workspace's instructions for agents, at its root.
 pub const INSTRUCTIONS: &str = "AGENTS.md";
 
@@ -1923,6 +1930,10 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
+    // Its local system prompt, its own ways, last (see `local_prompt`).
+    if let Some(own) = crate::local_prompt::text(state, me.id).await {
+        system.push_str(&crate::local_prompt::told(&own));
+    }
     let listed = tools.as_ref().map(crate::agent_tools::Tools::listed);
     let system = system_prompt(&system, listed.as_ref());
     Ok(Setup { copies, identity, tools, system, view, gpu, speaks })
