@@ -1266,6 +1266,29 @@ fn needed_packages(said: &str) -> Vec<String> {
 }
 
 
+/// The Chromium headless shell in a Playwright version's folder (`browsers/chromium_headless_shell-<revision>/…`), the
+/// agents' browser.
+pub fn headless_shell(at: &Path) -> Option<PathBuf> {
+    let browsers = at.join("browsers");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&browsers)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("chromium_headless_shell-"))
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    let folder = found.pop()?;
+    let names = ["chrome-headless-shell", "headless_shell"];
+    let direct = names.iter().map(|n| folder.join(n));
+    let nested = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .flat_map(|e| names.iter().map(move |n| e.path().join(n)));
+    direct.chain(nested).find(|p| p.is_file())
+}
+
 /// Reads all of a small file (for the tests' fixture).
 #[cfg(test)]
 fn read_all(path: &Path) -> Vec<u8> {
@@ -1337,6 +1360,19 @@ mod tests {
         let said = "sudo -- sh -c \"apt-get update&& apt-get install -y --no-install-recommends libnss3 libgtk-4-1 libx11-6 libnss3\"\n";
         assert_eq!(needed_packages(said), vec!["libgtk-4-1", "libnss3", "libx11-6"]);
         assert!(needed_packages("nothing to install").is_empty());
+    }
+
+    #[test]
+    fn the_agents_browser_is_found_in_playwrights_folder() {
+        let root = std::env::temp_dir().join(format!("polybius-tools-shell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(headless_shell(&root), None);
+        let shell = root.join("browsers/chromium_headless_shell-1200/chrome-headless-shell-linux64/chrome-headless-shell");
+        std::fs::create_dir_all(shell.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("browsers/chromium-1200")).unwrap();
+        std::fs::write(&shell, b"").unwrap();
+        assert_eq!(headless_shell(&root), Some(shell));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
