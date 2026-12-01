@@ -125,7 +125,8 @@ impl Handle {
     }
 
     /// The agent is known to work in the channel `channel_id` again (added back after it was taken out, see
-    /// `Shared::left`): what it is given there is said there again.
+    /// `Shared::left`): what it is given there is said there again. Only from its task, in order with `Task::leave`
+    /// (others ask it to look, see `look_back_in`).
     fn back_in(&self, channel_id: Id) {
         if self.shared().left.remove(&channel_id) {
             tracing::info!("Agent {} works in channel {channel_id} again: its session answers there again", self.agent);
@@ -135,6 +136,15 @@ impl Handle {
     /// Whether the agent was taken out of the channel `channel_id` while its session lived, and is not known to be back.
     fn has_left(&self, channel_id: Id) -> bool {
         self.shared().left.contains(&channel_id)
+    }
+
+    /// Something was given to it in the channel `channel_id` it was taken out of (see `Shared::left`), its membership
+    /// read as it was: its task looks whether it works there again (see `Task::back_in`), in order with what takes it
+    /// out (`Task::leave`), so a membership read just before it was taken out never brings it back.
+    fn look_back_in(&self, channel_id: Id) {
+        if self.has_left(channel_id) {
+            let _ = self.notes.send(Note::BackIn { channel: channel_id });
+        }
     }
 
     /// It works on `asker`'s request (`request`, none for Polybius's own words) in `at`'s place (in `channel`) from now
@@ -399,6 +409,9 @@ enum Note {
     Job(Box<(Job, Channel)>),
     /// Its state changed outside its events (a message that could not be sent): it looks again.
     Settle,
+    /// Something was given to it in a channel it was taken out of: it looks whether it works there again (see
+    /// `Task::back_in`).
+    BackIn { channel: Id },
     /// The server restarts: the session stops now, its commits come onto the main branch and what it left uncommitted
     /// onto a branch of its own, and what it was asked runs again after the restart.
     Restart,
@@ -894,9 +907,7 @@ async fn deliver(
         gave
     };
     // (Taken out of the channel while its session lived, and added back since: its answers go there again.)
-    if handle.has_left(at.place.0) && works_in(state, me.id, at.place.0).await {
-        handle.back_in(at.place.0);
-    }
+    handle.look_back_in(at.place.0);
     let sent = async {
         let session = crate::jobs::agent_session(&state.db, me.id).await.ok_or("the agent's session is not kept")?;
         // (What it read in this place before, and when.)
@@ -1555,7 +1566,7 @@ pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, reque
         tracing::info!("Agent {}'s session is not told {kind} in channel {}: it no longer works there", at.agent, at.place.0);
         return false;
     }
-    handle.back_in(at.place.0);
+    handle.look_back_in(at.place.0);
     handle.works_for(at, channel, asker, None);
     message(at, text, kind, told_ask(kind, at, asker.id, request)).await
 }
@@ -2297,6 +2308,7 @@ impl Task {
                     }
                 }
                 Wake::Noted(Note::Settle) => {}
+                Wake::Noted(Note::BackIn { channel }) => self.back_in(channel).await,
                 Wake::Noted(Note::LetGo { channel, bring, done }) => {
                     // (Taken out of it, what it was given there is dropped, quietly, whether or not it was at work
                     // there: see `leave`.)
@@ -2638,7 +2650,10 @@ impl Task {
     /// cannot be told (see `Membership::Unknown`), it keeps its copy, all it holds with it, and looks again `LOOK_AGAIN`
     /// later.
     async fn let_go(&mut self, channel_id: Id, bring: bool) {
-        let Some(index) = self.copies.iter().position(|c| c.channel.id == channel_id) else { return };
+        // (With no copy of it, added back meanwhile all the same: what it is given there is said there again.)
+        let Some(index) = self.copies.iter().position(|c| c.channel.id == channel_id) else {
+            return self.back_in(channel_id).await;
+        };
         match membership(&self.state, self.me.id, channel_id).await {
             // (Added back meanwhile, the agent works there again: its copy stays.)
             Membership::Member => {
@@ -2671,6 +2686,14 @@ impl Task {
         }
         tracing::info!("{}'s session let go of its copy of channel {channel_id}, no longer its", self.me.username);
         resident::renew_when_idle(self.at.agent);
+    }
+
+    /// Whether the agent works again in the channel `channel_id` it was taken out of (see `Shared::left`), its
+    /// membership read now, in order with `leave`: added back, what it is given there is said there again.
+    async fn back_in(&self, channel_id: Id) {
+        if self.handle.has_left(channel_id) && works_in(&self.state, self.me.id, channel_id).await {
+            self.handle.back_in(channel_id);
+        }
     }
 
     /// Has the session look again, `LOOK_AGAIN` from now, whether to let go of its copy of the channel `channel_id` (see
@@ -4050,6 +4073,76 @@ pub(crate) mod tests {
         assert_eq!(task.handle.focus().0, top);
         assert!(task.busy(&mut jobs).is_none() && jobs.is_empty());
         assert!(!crate::jobs::agent_under_way_in(agent.id, team.id));
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Taken out of a channel and added back, what it is given there is said there again only once its task, in order
+    /// with what took it out, reads that it works there: a membership read before it was taken out never brings it back,
+    /// and it is back even with no copy of the channel. Whatever ends there while it is out is posted nowhere.
+    #[tokio::test]
+    async fn taken_out_and_added_back_it_answers_there_again_only_once_its_task_knows() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-back-in").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let channel = |id: Id| {
+            let state = &state;
+            async move { crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap() }
+        };
+        let (general, team) = (channel(1).await, channel(3).await);
+        let home = (general.id, None);
+        let mut task = task_for(&state, agent, ada, &general, Seat::new(home, agent.id), true);
+        let (notes, mut noted) = mpsc::unbounded_channel();
+        let (_, done) = watch::channel(false);
+        task.handle = handle_with(&state, &general, home, agent, ada, Vec::new(), notes, done);
+        take_waiting(task.at);
+        let member = async |is: bool| {
+            let conn = state.db.conn().await;
+            let sql = match is {
+                true => "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)",
+                false => "DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2",
+            };
+            conn.execute(sql, (team.id, agent.id)).await.unwrap();
+        };
+        let mut jobs = HashMap::new();
+        member(false).await;
+        task.leave(team.id, &mut jobs).await;
+        take_waiting(task.at);
+        assert!(task.handle.has_left(team.id));
+        // Nothing of its is posted there meanwhile, whatever ends there.
+        let said_in_team = async || {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT COUNT(*) FROM messages WHERE channel_id = ?1", [team.id]).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        };
+        let before = said_in_team().await;
+        let ending = Ending::of("Done in #team.".into(), false, None, &[]);
+        crate::ended::post(&state, &team, agent, None, None, ending).await;
+        assert_eq!(said_in_team().await, before, "nothing posted where it no longer works");
+        // Something given there, its membership read just before it was taken out again: only its task is asked to
+        // look, and the task, reading it is out, keeps it out.
+        task.handle.look_back_in(team.id);
+        assert!(task.handle.has_left(team.id), "only its task brings it back");
+        let Ok(Note::BackIn { channel: asked }) = noted.try_recv() else { panic!("its task is asked to look") };
+        assert_eq!(asked, team.id);
+        task.back_in(team.id).await;
+        assert!(task.handle.has_left(team.id), "still out");
+        // Added back: its task reads it, and it answers there again.
+        member(true).await;
+        task.back_in(team.id).await;
+        assert!(!task.handle.has_left(team.id));
+        // Nothing is asked of a task for a channel it never left.
+        task.handle.look_back_in(team.id);
+        assert!(noted.try_recv().is_err());
+        // Taken out and added back quickly, with no copy of the channel: letting go of it brings it back all the same.
+        member(false).await;
+        task.leave(team.id, &mut jobs).await;
+        take_waiting(task.at);
+        member(true).await;
+        assert!(task.copies.is_empty() && task.handle.has_left(team.id));
+        task.let_go(team.id, true).await;
+        assert!(!task.handle.has_left(team.id));
         drop(task);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
