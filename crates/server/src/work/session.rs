@@ -124,6 +124,19 @@ impl Handle {
         all
     }
 
+    /// The agent is known to work in the channel `channel_id` again (added back after it was taken out, see
+    /// `Shared::left`): what it is given there is said there again.
+    fn back_in(&self, channel_id: Id) {
+        if self.shared().left.remove(&channel_id) {
+            tracing::info!("Agent {} works in channel {channel_id} again: its session answers there again", self.agent);
+        }
+    }
+
+    /// Whether the agent was taken out of the channel `channel_id` while its session lived, and is not known to be back.
+    fn has_left(&self, channel_id: Id) -> bool {
+        self.shared().left.contains(&channel_id)
+    }
+
     /// It works on `asker`'s request (`request`, none for Polybius's own words) in `at`'s place (in `channel`) from now
     /// on: its tools follow.
     fn works_for(&self, at: Seat, channel: &Channel, asker: &User, request: Option<Id>) {
@@ -162,6 +175,10 @@ struct Shared {
     /// The places whose requests someone stopped while the session worked on others (see `Task::stop_in`): what it
     /// answers there is posted no more.
     dropped: std::collections::HashSet<Place>,
+    /// The channels the agent was taken out of while it lived (see `Task::leave`), until it is known to work there again
+    /// (see `Handle::back_in`): nothing of its is said or shown there any more, whatever it was given there, works on
+    /// there, or is told of there (see `Shared::out`, `Shared::placed`).
+    left: std::collections::HashSet<Id>,
 }
 
 /// How long someone whose request was open in a session still counts among those its commits may be for, if its
@@ -174,6 +191,12 @@ fn stamp(asked: &mut Vec<(Id, i64)>, id: Id, at: i64) {
         Some(entry) => entry.1 = at,
         None => asked.push((id, at)),
     }
+}
+
+/// Whether nothing of a session's goes to `place` any more: someone stopped what was asked there (`dropped`), or the
+/// agent was taken out of its channel (`left`, see `Shared::left`).
+fn out_of(dropped: &std::collections::HashSet<Place>, left: &std::collections::HashSet<Id>, place: &Place) -> bool {
+    dropped.contains(place) || left.contains(&place.0)
 }
 
 /// Adds `id` to `list`, once.
@@ -219,6 +242,25 @@ impl Shared {
         let answered = Answered::of(self.asks.drain(..));
         self.undrop();
         answered
+    }
+
+    /// Whether nothing of its goes to `place` any more (see `out_of`).
+    fn out(&self, place: &Place) -> bool {
+        out_of(&self.dropped, &self.left, place)
+    }
+
+    /// `ask` as it is queued (see `Handle::send_asked`): Polybius's word for a channel the agent was taken out of (a
+    /// note, a job's end, a wake-up) is a plain note at `home` instead (the place its process began in): it lends no one's
+    /// rights, and what the turn that takes it says goes nowhere in that channel. (A request is left as it is: none is
+    /// accepted from a channel the agent is not in, and one asked there before is set apart already, see `Task::leave`.)
+    fn placed(&self, ask: Ask, home: Place) -> Ask {
+        match &ask {
+            Ask::Request { .. } | Ask::LastCall => ask,
+            Ask::Note { place } | Ask::FollowUp { place, .. } | Ask::WakeUp { place, .. } if self.left.contains(&place.0) => {
+                Ask::Note { place: home }
+            }
+            _ => ask,
+        }
     }
 
     /// The places stopped whose requests are all answered are no longer set apart.
@@ -445,9 +487,11 @@ mod queued {
             W: Future<Output = Result<(), Refused>>,
         {
             let _sending = self.sending.lock().await;
-            let whom = ask.for_whom();
-            let before = {
+            let (whom, before) = {
                 let mut shared = self.shared();
+                // (Never for a channel the agent was taken out of: see `Shared::placed`.)
+                let ask = shared.placed(ask, self.place);
+                let whom = ask.for_whom();
                 let now = crate::db::now();
                 shared.asked.retain(|(_, at)| now - at < ASKED_FOR);
                 let before = whom.and_then(|id| shared.asked.iter().find(|(p, _)| *p == id).map(|(_, at)| *at));
@@ -455,7 +499,7 @@ mod queued {
                     stamp(&mut shared.asked, id, now);
                 }
                 shared.asks.push_back(ask);
-                before
+                (whom, before)
             };
             let written = write(Queued(())).await;
             if let Err(refused) = &written {
@@ -582,11 +626,11 @@ pub(crate) struct OpenAsk {
 
 /// What the agent's session was given and has not answered yet, oldest first, that its tools may act for (see
 /// `agent_tools::for_request`): the requests, and the follow-ups of someone's work, outside the places where someone
-/// stopped them. None while no session of its is live: a request accepted but not given to it yet lends nothing.
+/// stopped them and the channels the agent was taken out of. None while no session of its is live: a request accepted but not given to it yet lends nothing.
 pub(crate) fn open_for(agent: Id) -> Vec<OpenAsk> {
     let Some(handle) = handles().get(&agent).cloned() else { return Vec::new() };
     let shared = handle.shared();
-    let open = |place: &Place| !shared.dropped.contains(place);
+    let open = |place: &Place| !shared.out(place);
     shared
         .asks
         .iter()
@@ -847,6 +891,10 @@ async fn deliver(
         shared.pending += 1;
         gave
     };
+    // (Taken out of the channel while its session lived, and added back since: its answers go there again.)
+    if handle.has_left(at.place.0) && works_in(state, me.id, at.place.0).await {
+        handle.back_in(at.place.0);
+    }
     let sent = async {
         let session = crate::jobs::agent_session(&state.db, me.id).await.ok_or("the agent's session is not kept")?;
         // (What it read in this place before, and when.)
@@ -1189,6 +1237,7 @@ async fn start_with(
         asked: Vec::new(),
         taken: 0,
         dropped: Default::default(),
+        left: Default::default(),
     };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
     let people = People { now: asker.clone(), place: at.place, channel: channel.clone() };
@@ -1504,6 +1553,7 @@ pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, reque
         tracing::info!("Agent {}'s session is not told {kind} in channel {}: it no longer works there", at.agent, at.place.0);
         return false;
     }
+    handle.back_in(at.place.0);
     handle.works_for(at, channel, asker, None);
     message(at, text, kind, told_ask(kind, at, asker.id, request)).await
 }
@@ -2488,6 +2538,8 @@ impl Task {
         let mut places: Vec<Place> = jobs.keys().copied().filter(|place| place.0 == channel_id).collect();
         let new = {
             let mut shared = self.handle.shared();
+            // (From now on nothing of its is said or shown there, whatever it is told of there: see `Shared::left`.)
+            shared.left.insert(channel_id);
             places.extend(shared.asks.iter().filter_map(Ask::place).filter(|place| place.0 == channel_id));
             places.sort_unstable();
             places.dedup();
@@ -2511,7 +2563,8 @@ impl Task {
              any more. Drop that work, and carry on with the rest (your work elsewhere goes on)."
         );
         tracing::info!("{} was taken out of channel {channel_id}: its work there is dropped, the rest goes on", self.me.username);
-        if !slip(Seat::new((channel_id, None), self.me.id), &note).await {
+        // (Told where its process began, never in the channel it left.)
+        if !slip(self.at, &note).await {
             keep_waiting(self.at, vec![note]);
         }
     }
@@ -2528,6 +2581,7 @@ impl Task {
             // (Added back meanwhile, the agent works there again: its copy stays.)
             Membership::Member => {
                 tracing::info!("{} works in channel {channel_id} again: its session keeps its copy", self.me.username);
+                self.handle.back_in(channel_id);
                 return;
             }
             Membership::Unknown => return self.let_go_later(channel_id, bring),
@@ -2715,11 +2769,11 @@ impl Task {
     /// posted to no one, and if it wrote some, its next input says so (see `speaking`); nothing is sent for it now.
     /// (Without its tools, its final text is its answer, posted where the first request asked unless it sent it itself.)
     async fn answered(&mut self, jobs: &mut HashMap<Place, Job>, text: String, is_error: bool, stopped: bool) {
-        let (pending, background, answered, dropped) = {
+        let (pending, background, answered, (dropped, left)) = {
             let mut shared = self.handle.shared();
-            let dropped = shared.dropped.clone();
+            let out = (shared.dropped.clone(), shared.left.clone());
             let answered = shared.answer();
-            (shared.pending, shared.background, answered, dropped)
+            (shared.pending, shared.background, answered, out)
         };
         let (focus, _) = self.handle.focus();
         if let Some(job) = jobs.get(&focus) {
@@ -2735,13 +2789,24 @@ impl Task {
         let landing = if is_error { Landing::Branch("stopped") } else { Landing::Main };
         let changes = self.bring_in(landing, leftovers, answered.askers.len() > 1).await;
         drop(held);
-        // The places it answers in: where its requests asked (not those someone stopped meanwhile), else where it works.
-        let mut places: Vec<Here> = answered.places.into_iter().filter(|here| !dropped.contains(&here.place)).collect();
-        if places.is_empty() {
-            places.push(Here { place: focus, anchor: None, requests: Vec::new() });
+        // The places it answers in: where its requests asked, else where it works, else where its process began; never
+        // where someone stopped them meanwhile, nor in a channel it was taken out of (then nowhere at all).
+        let out = |place: &Place| out_of(&dropped, &left, place);
+        let all: Vec<Place> = answered.places.iter().map(|here| here.place).collect();
+        let mut places: Vec<Here> = answered.places.into_iter().filter(|here| !out(&here.place)).collect();
+        // (A turn whose places are all out says nothing, but what came in, where it works or where its process began.)
+        let only_changes = places.is_empty() && !all.is_empty();
+        if places.is_empty()
+            && (!only_changes || !changes.is_empty())
+            && let Some(place) = [focus, self.at.place].into_iter().find(|place| !out(place))
+        {
+            places.push(Here { place, anchor: None, requests: Vec::new() });
         }
         let first = places.iter().position(|here| !here.requests.is_empty()).unwrap_or(0);
-        self.offer(places[first].place).await;
+        let first_place = places.get(first).map(|here| here.place);
+        if let Some(place) = first_place {
+            self.offer(place).await;
+        }
         // An update it asked for once its turn ended starts now, from what just came in (see `updates::after_turn`);
         // if it cannot, the session is woken to hear why.
         for here in &places {
@@ -2757,10 +2822,10 @@ impl Task {
             tracing::error!(
                 "{}'s session could not fit a turn in its model's window, even compacted (in channel {})",
                 self.me.username,
-                places[first].place.0
+                first_place.unwrap_or(focus).0
             );
         }
-        crate::jobs::ended(places[first].place, self.me.id, is_error && !stopped);
+        crate::jobs::ended(first_place.unwrap_or(self.at.place), self.me.id, is_error && !stopped);
         // (Its own answer, sent through its draft, is not posted again; a failure is said, by Polybius, in each place.)
         let wrote = self.rested();
         let (answer, failure) = if is_error {
@@ -2780,8 +2845,9 @@ impl Task {
         // running keeps it, so they live on.)
         let requests = places.iter().any(|here| !here.requests.is_empty());
         let nothing_left = !requests && !is_error && pending == 0 && !background;
-        // (Each place's asked once: taken for every one.)
-        let quiet_close = places.iter().filter(|here| take_quiet_close(Seat::new(here.place, self.me.id))).count() > 0;
+        // (Each place's asked once: taken for every one, those it says nothing in too.)
+        let asked: Vec<Place> = all.into_iter().chain(places.iter().map(|here| here.place)).collect();
+        let quiet_close = asked.into_iter().filter(|place| take_quiet_close(Seat::new(*place, self.me.id))).count() > 0;
         if quiet_close && nothing_left {
             tracing::info!("{}'s wake-up ended with nothing running: its session closes", self.me.username);
             tokio::spawn(resident::retire(self.at.agent));
@@ -2797,7 +2863,11 @@ impl Task {
             let quiet = here.requests.is_empty() && !answered.last_call && crate::agents::quiet(&answer);
             let answer = if quiet { String::new() } else { answer };
             let sent_here = wrote.contains(&here.place) && !is_error;
-            self.post_in(here.place, here.anchor.clone(), Ending::of(answer, sent_here, notice, changes)).await;
+            let ending = match only_changes {
+                true => Ending::of(String::new(), false, None, changes),
+                false => Ending::of(answer, sent_here, notice, changes),
+            };
+            self.post_in(here.place, here.anchor.clone(), ending).await;
         }
         self.forget(&places, answered.last_call).await;
         // Each place answered whose requests are all answered shows the agent at work there no more (where it works now
@@ -2851,20 +2921,31 @@ impl Task {
         // (Where it sent a message in its last turn, and the subagents it ran, as it ended.)
         let wrote = self.rested();
         let subagents = crate::under_way::running_in(self.at.agent);
-        let (working, answered, dropped) = {
+        let (working, answered, (dropped, left)) = {
             // (Once no write is under way: one that failed, or was cut off as the session ended, has left the queue,
             // and is not answered here, see `Handle::send_asked`.)
             let _written = self.handle.sending.lock().await;
             let mut shared = self.handle.shared();
-            let dropped = shared.dropped.clone();
-            (!shared.idle(), shared.answer_all(), dropped)
+            let out = (shared.dropped.clone(), shared.left.clone());
+            (!shared.idle(), shared.answer_all(), out)
         };
         let (focus, _) = self.handle.focus();
-        let mut places: Vec<Here> = answered.places.into_iter().filter(|here| !dropped.contains(&here.place)).collect();
-        if places.is_empty() {
-            places.push(Here { place: focus, anchor: None, requests: Vec::new() });
+        // (Where its requests asked, else where it works, else where its process began: never where someone stopped them,
+        // nor in a channel it was taken out of, as in `answered`.)
+        let out = |place: &Place| out_of(&dropped, &left, place);
+        let fallback = [focus, self.at.place].into_iter().find(|place| !out(place));
+        let asked_somewhere = !answered.places.is_empty();
+        let mut places: Vec<Here> = answered.places.into_iter().filter(|here| !out(&here.place)).collect();
+        // (Its places all out, it says nothing, but what came in: see below.)
+        let only_changes = places.is_empty() && asked_somewhere;
+        if places.is_empty()
+            && !only_changes
+            && let Some(place) = fallback
+        {
+            places.push(Here { place, anchor: None, requests: Vec::new() });
         }
         let first = places.iter().position(|here| !here.requests.is_empty()).unwrap_or(0);
+        let first_place = places.get(first).map(|here| here.place);
         let restarting = self.restarting && stopped.is_none();
         // Ended on its own while at work (its harness stopped, nothing asking it to), or by Polybius as it stopped
         // reading its input (`cut`, see `Refused::Cut`: the message cut off was not given, and goes to the next process
@@ -2873,7 +2954,7 @@ impl Task {
         let cut = matches!(why, Some(Why::Cut));
         let ended = working && stopped.is_none() && !restarting && (why.is_none() || cut);
         let carries_on = ended && carry_on_once(self.at);
-        let sent_here = wrote.contains(&places[first].place);
+        let sent_here = first_place.is_some_and(|place| wrote.contains(&place));
         let name = self.me.display_name.as_str();
         let answer = match (&stopped, working) {
             (Some((who, step)), _) => Some(crate::ended::stopped(who, name, step)),
@@ -2908,9 +2989,14 @@ impl Task {
             let landing = if answer.is_some() { Landing::Branch("stopped") } else { Landing::Main };
             self.bring_in(landing, true, several).await
         };
-        self.offer(places[first].place).await;
+        if let Some(place) = fallback.filter(|_| only_changes && !changes.is_empty()) {
+            self.post_in(place, None, Ending::notice(crate::ended::session_closed(&self.me.display_name), &changes)).await;
+        }
+        if let Some(place) = first_place {
+            self.offer(place).await;
+        }
         if answer.is_some() && stopped.is_none() && !restarting && !carries_on {
-            crate::jobs::ended(places[first].place, self.me.id, true);
+            crate::jobs::ended(first_place.unwrap_or(self.at.place), self.me.id, true);
         }
         for (n, here) in places.iter().enumerate() {
             let changes: &[Words] = if n == first { &changes } else { &[] };
@@ -2928,7 +3014,7 @@ impl Task {
         }
         self.forget(&places, restarting).await;
         if carries_on {
-            let place = places[first].place;
+            let place = first_place.unwrap_or(self.at.place);
             tracing::warn!("{}'s session ended while at work (in channel {}): it carries on", self.me.username, place.0);
             let asker = self.asker_in(place);
             crate::wakeups::carry_on_ended(&self.state, &self.me, asker, place, sent_here, cut, &subagents);
@@ -3249,6 +3335,7 @@ pub(crate) mod tests {
             asked: Vec::new(),
             taken: 4,
             dropped: Default::default(),
+            left: Default::default(),
         };
         // A turn that took three messages from two places (and a note of Polybius's for a third) answers each where it
         // asked: Ada's two in #4 where the first asked, Bo's in his thread.
@@ -3408,6 +3495,7 @@ pub(crate) mod tests {
             asked: Vec::new(),
             taken: 0,
             dropped: Default::default(),
+            left: Default::default(),
         };
         let people = Mutex::new(People { now: asker.clone(), place, channel: channel.clone() });
         Arc::new(Handle {
@@ -3746,6 +3834,93 @@ pub(crate) mod tests {
         // Followed again (its piece of work's end noted after), nothing new: not told twice.
         task.leave(team.id, &mut jobs).await;
         assert!(take_waiting(task.at).is_empty());
+        drop(jobs);
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Taken out of a channel, nothing of its session's turns lands there any more: neither the end of what it was given
+    /// there (in a thread too), nor what Polybius told it of the channel after (a job set there ending, a note), nor a
+    /// turn of its own while it worked there; a failure is said where its process began, never there.
+    #[tokio::test]
+    async fn taken_out_of_a_channel_nothing_of_its_turns_ends_lands_there() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-taken-out-turn-end").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let channel = |id: Id| {
+            let state = &state;
+            async move { crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap() }
+        };
+        let (general, team) = (channel(1).await, channel(3).await);
+        let (home, top, thread) = ((general.id, None), (team.id, None), (team.id, Some(7)));
+        // Without its tools, its final text is its answer, posted where it answers.
+        let mut task = task_for(&state, agent, ada, &general, Seat::new(home, agent.id), false);
+        take_waiting(task.at);
+        handles().insert(agent.id, task.handle.clone());
+        // At work on Ada's request in a thread of #team, where it works now.
+        task.handle.works_for(Seat::new(thread, agent.id), &team, ada, Some(71));
+        task.handle.shared().asks.push_back(Ask::Request { message: 71, anchor: None, place: thread, asker: ada.id });
+        let mut jobs = HashMap::from([(thread, crate::jobs::Job::begin(&state, &team, thread, agent.id, ada.id))]);
+        let said_in = |channel: Id| {
+            let state = &state;
+            async move {
+                let conn = state.db.conn().await;
+                let mut rows = conn.query("SELECT COUNT(*) FROM messages WHERE channel_id = ?1", [channel]).await.unwrap();
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            }
+        };
+        let before = (said_in(general.id).await, said_in(team.id).await);
+        // Ada takes it out of #team: its work there ends, and the channel is one it left.
+        let conn = state.db.conn().await;
+        conn.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (team.id, agent.id)).await.unwrap();
+        drop(conn);
+        task.leave(team.id, &mut jobs).await;
+        assert!(jobs.is_empty() && task.handle.has_left(team.id));
+        assert_eq!(take_waiting(task.at).len(), 1, "told once, where its process began");
+        // What Polybius tells it of #team from now on (a job set there ending, a wake-up there, a note) is queued as a
+        // plain note where its process began: no one's follow-up or wake-up, nothing of it for #team. Elsewhere, and a
+        // request, as they are.
+        {
+            let shared = task.handle.shared();
+            let of_team = [
+                Ask::Note { place: top },
+                told_ask("job", Seat::new(thread, agent.id), ada.id, Some(71)),
+                told_ask(WAKE_UP, Seat::new(top, agent.id), ada.id, None),
+            ];
+            for ask in of_team {
+                assert!(matches!(shared.placed(ask, home), Ask::Note { place } if place == home));
+            }
+            let elsewhere = told_ask("job", Seat::new(home, agent.id), ada.id, Some(73));
+            assert!(matches!(shared.placed(elsewhere, home), Ask::FollowUp { request: Some(73), .. }));
+            let request = Ask::Request { message: 72, anchor: None, place: home, asker: ada.id };
+            assert!(matches!(shared.placed(request, home), Ask::Request { message: 72, .. }));
+        }
+        // Whatever was queued for #team all the same (at its top level, where nothing set it apart) lends nothing, and
+        // the turn that took it with the request there says nothing, there or anywhere: it worked only on #team.
+        {
+            let mut shared = task.handle.shared();
+            shared.asks.push_back(Ask::Note { place: top });
+            shared.asks.push_back(Ask::FollowUp { place: top, asker: ada.id, request: Some(71) });
+            shared.taken = shared.asks.len();
+        }
+        assert!(open_for(agent.id).is_empty(), "{:?}", open_for(agent.id));
+        task.answered(&mut jobs, "Here is the fix for #team.".into(), false, false).await;
+        assert!(task.handle.shared().asks.is_empty());
+        // A turn of its own that fails while it works in #team: said where its process began, never in #team.
+        task.answered(&mut jobs, "it broke".into(), true, false).await;
+        assert!(crate::faults::showing_at(&state, thread).is_none() && crate::faults::showing_at(&state, top).is_none());
+        assert!(crate::faults::showing_at(&state, home).is_some(), "said where its process began");
+        assert!(!jobs.contains_key(&thread) && !jobs.contains_key(&top), "{:?}", jobs.keys());
+        // Its session ends with something for #team still queued: nothing said there either.
+        {
+            let mut shared = task.handle.shared();
+            shared.running = false;
+            shared.asks.push_back(Ask::Note { place: thread });
+        }
+        task.closed(None, None).await;
+        assert_eq!((said_in(general.id).await, said_in(team.id).await), before, "nothing said, there or anywhere");
+        handles().remove(&agent.id);
         drop(jobs);
         drop(task);
         drop(state);
