@@ -343,9 +343,10 @@ pub(crate) async fn told(state: &AppState, me: &User, asker: &User, place: Place
     if !held.is_empty() {
         told.push(format!(
             "These branches hold commits of yours that wait for a card (attributed to someone else than whom you worked \
-             for, or you, which a head alone decides; or changing an AGENTS.md, a CLAUDE.md or anything in a .claude \
-             folder, which the channel's leads or a head decide):\n{}\nLeave them: never merge them yourself; if their \
-             changes are still wanted, ask whoever asked for them.",
+             for, or you, which a head alone decides; or changing instructions: an AGENTS.md, a CLAUDE.md, a \
+             CLAUDE.local.md, anything in a .claude folder or the root's .mcp.json, which the channel's leads or a head \
+             decide):\n{}\nLeave them: never merge them yourself; if their changes are still wanted, ask whoever \
+             asked for them.",
             listed(held)
         ));
     }
