@@ -847,9 +847,10 @@ Expired: nobody answered in time.'
     ",
     // No permission modes any more: the cards of what agents no longer ask for (a command under a permission mode, a
     // read of a terminal) still waiting are retired, each saying so: nobody can decide them any more. (The settings of
-    // the modes and of asker-scoped reading, `agent_approvals`, `agent_reads_own_channels` and `permissions` in
-    // `agent_harness_<id>`, are read by no code now but stay this round: the live version's rollback puts the old
-    // program back on this data, without a backup, and it reads them. A later migration deletes them.)
+    // the modes and of asker-scoped reading, `agent_approvals` and `agent_reads_own_channels`, are read by no code now
+    // but stay this round: the live version's rollback puts the old program back on this data, without a backup, and
+    // it reads them. A later migration deletes them. An agent's `permissions` in `agent_harness_<id>` stays until its
+    // setting next changes, which drops it: an older version then runs that agent unrestricted, its default.)
     "
     UPDATE messages SET body = body || '
 

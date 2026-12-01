@@ -628,14 +628,16 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
 }
 
-/// The tools that act on the server, or outside the workspace, with the asker's rights: named (`for`), their request
-/// must still be open (the work under way), never one answered already, even a minute ago.
-const WITH_ASKERS_RIGHTS: [&str; 7] = ["update", "terminal", "server_list", "server_read", "server_run", "archive", "release"];
+/// The tools that act on the server, or outside the workspace, with the asker's rights, and the one that reads where
+/// the asker is (`location`, only for what they ask): named (`for`), their request must still be open (the work under
+/// way), never one answered already, even a minute ago.
+const WITH_ASKERS_RIGHTS: [&str; 8] =
+    ["update", "terminal", "server_list", "server_read", "server_run", "archive", "release", "location"];
 
 /// The tools that keep something for someone or in their name (the channel's log, the memory, a task, a job or a
-/// watch, their whereabouts): named (`for`), their request may be one answered in the last day too, for what follows
-/// an answer (closing its task, writing the log).
-const FOLLOWING_UP: [&str; 6] = ["log", "remember", "task", "job", "watch", "location"];
+/// watch): named (`for`), their request may be one answered in the last day too, for what follows an answer (closing
+/// its task, writing the log).
+const FOLLOWING_UP: [&str; 5] = ["log", "remember", "task", "job", "watch"];
 
 /// Whether `tool` acts for someone (`WITH_ASKERS_RIGHTS` or `FOLLOWING_UP`): with several people's requests open and
 /// none named (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
@@ -1747,7 +1749,7 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
 const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
     place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
     that acts for someone needs it. It names a request still open, or one answered in the last day (to follow it up), \
-    but update, terminal, the server tools, archive, release and a message in someone's name need one still open.";
+    but update, terminal, the server tools, archive, release, location and a message in someone's name need one still open.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
