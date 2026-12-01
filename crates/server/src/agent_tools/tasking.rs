@@ -51,7 +51,17 @@ async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(
     if !tasks::may_see(&caller.asker, &list) {
         return Err(format!("{} cannot see task {id}'s list, so neither can you for them.", caller.asker.display_name));
     }
+    of_its_channel(state, caller, &list).await?;
     Ok((task, list))
+}
+
+/// Refuses to change a channel's list of tasks the agent no longer works in (see `agent_tools::working_in`); the
+/// workspace's is everyone's.
+async fn of_its_channel(state: &AppState, caller: &Caller, list: &List) -> Result<(), String> {
+    match list {
+        List::Channel(channel) => super::working_in(state, caller.agent.id, channel.id).await,
+        List::Workspace => Ok(()),
+    }
 }
 
 /// Everyone, by id, to say who is who.
@@ -147,6 +157,7 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
             if !tasks::may_see(person, &list) {
                 return Err(format!("{} cannot see {}, so you cannot add to it for them.", person.display_name, list.name()));
             }
+            of_its_channel(state, caller, &list).await?;
             let title = text("title").unwrap_or_default();
             let body = text("text").unwrap_or_default();
             // (The message it was asked in, only one the person sees.)
