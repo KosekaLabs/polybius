@@ -2328,7 +2328,7 @@
 	"Each side of a correction is 100 characters at most.": "Chaque côté d’une correction fait 100 caractères au plus.",
 	"Each wrong spelling is corrected once.": "Chaque faute n’est corrigée qu’une fois.",
 	"Hints": "Indices",
-	"One a line: a word or phrase to expect (a name, a product, jargon, a number as it is written). The model leans towards them as it hears, whatever their case.": "Un par ligne : un mot ou une expression à attendre (un nom, un produit, du jargon, un nombre tel qu’il s’écrit). Le modèle penche vers eux à mesure qu’il entend, quelle que soit leur casse.",
+	"One a line: a word or phrase to expect (a name, a product, jargon, a number as it is written). The model leans towards them as it hears, whatever their case.": "Un par ligne : un mot ou une expression à attendre (un nom, un produit, du jargon, un nombre tel qu’il s’écrit). Le modèle penche vers eux à mesure qu’il entend, quelle que soit leur casse.",
 	"200 hints at most.": "200 indices au plus.",
 	"Each hint holds a word at least.": "Chaque indice contient au moins un mot.",
 	"Each hint is 100 characters at most.": "Chaque indice fait 100 caractères au plus.",
