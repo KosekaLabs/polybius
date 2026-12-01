@@ -21,7 +21,8 @@
 //! again: still under the process asked of, in the namespace it was found in, never the server's own, and still there
 //! after these were read (so they were read of that very process, its number not taken again by another's meanwhile). A
 //! process forked for it (one thread, as entering a user namespace needs) enters its namespaces through that pidfd at
-//! once (`setns` with `CLONE_NEWUSER | CLONE_NEWNS`) and detaches each mount found there (`umount2` with `MNT_DETACH`:
+//! once (`setns` with `CLONE_NEWUSER | CLONE_NEWNS`) and detaches each mount found there, by a path that follows no
+//! link, as what runs in the container may change its paths at will (`umount2` with `MNT_DETACH`:
 //! gone from every path at once, even while something in it is open: what keeps it open, a job working in it, is
 //! stopped by the caller, see `work::agent_left_channel`). Then the container's table is read again, and what is still
 //! bound (a mount bound again meanwhile, one under another, a container begun meanwhile) detached again, until a pass
@@ -64,8 +65,9 @@ pub async fn withdraw(root: Held, folders: Vec<PathBuf>) -> Result<usize, String
 
 fn withdraw_now(root: &Held, folders: &[PathBuf]) -> Result<usize, String> {
     let own = Own::read()?;
-    // (A folder that is not there was bound nowhere.)
-    let folders: Vec<PathBuf> = folders.iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
+    // (A folder no longer there is placed by its name: the mount table still places where it was, and a container that
+    // binds it still shows it, its root marked `//deleted`, which lies within it all the same.)
+    let folders: Vec<PathBuf> = folders.iter().map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())).collect();
     let sources = sources_in(&own.mountinfo, &folders);
     if sources.is_empty() {
         return Ok(0);
@@ -82,7 +84,7 @@ fn withdraw_now(root: &Held, folders: &[PathBuf]) -> Result<usize, String> {
             let Some(table) = container.table(root, &own) else { continue };
             if pass == 0 {
                 for at in reachable(&table, &sources) {
-                    tracing::warn!(
+                    tracing::error!(
                         "What is taken away from the container of process {} is still reachable at {} (a mount of a \
                          folder holding it)",
                         container.pids[0],
@@ -340,12 +342,21 @@ impl Member {
             return Err("it is the server's own mount namespace".into());
         }
         let flags = libc::CLONE_NEWNS | if user == own.user { 0 } else { libc::CLONE_NEWUSER };
-        let points: Vec<CString> =
-            points.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        // (Each by the folder it lies in and its name there: see `Member::detach`'s steps in the child.)
+        let mut targets: Vec<(CString, CString)> = Vec::new();
+        for point in points {
+            let (Some(parent), Some(name)) = (point.parent(), point.file_name()) else { continue };
+            let text = |part: &[u8]| CString::new(part).map_err(|e| e.to_string());
+            targets.push((text(parent.as_os_str().as_bytes())?, text(name.as_bytes())?));
+        }
+        // SAFETY: `open_how` is plain numbers, all of them zero a valid value.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = u64::try_from(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC).map_err(|e| e.to_string())?;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
         let pidfd = self.held.fd();
-        // SAFETY: the child forked here calls only `prctl`, `setns`, `umount2` and `_exit`, which are async-signal-safe,
-        // on what was made before the fork (the pidfd and the paths, kept alive by this frame until it has been waited
-        // for).
+        // SAFETY: the child forked here calls only `prctl`, `setns`, `openat2`, `fchdir`, `umount2` and `_exit`, plain
+        // system calls, on what was made before the fork (the pidfd, `how` and the paths, kept alive by this frame until
+        // it has been waited for).
         let code = unsafe {
             let child = libc::fork();
             if child < 0 {
@@ -361,8 +372,20 @@ impl Member {
                     libc::_exit(ENTER + (*libc::__errno_location()).clamp(1, 63));
                 }
                 let mut code = 0;
-                for point in &points {
-                    if libc::umount2(point.as_ptr(), libc::MNT_DETACH) != 0 {
+                // Each mount by a path followed through no link there (the container's own, which what runs in it may
+                // change at will, to have another detached instead): the folder it lies in opened through none
+                // (`RESOLVE_NO_SYMLINKS`), made the working folder, and the mount detached by its name in it, never
+                // following it if it is a link (`UMOUNT_NOFOLLOW`).
+                let size = std::mem::size_of::<libc::open_how>();
+                for (parent, name) in &targets {
+                    let folder = libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, parent.as_ptr(), &raw const how, size);
+                    let detached = match libc::c_int::try_from(folder) {
+                        Ok(folder) if folder >= 0 && libc::fchdir(folder) == 0 => {
+                            libc::umount2(name.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW)
+                        }
+                        _ => -1,
+                    };
+                    if detached != 0 {
                         match *libc::__errno_location() {
                             // (Gone meanwhile, with what it was under.)
                             libc::ENOENT => {}
@@ -451,13 +474,19 @@ mod tests {
             5 1 8:3 /ws/channels/abcde/copies/ada@other-1 /workspace/other rw - ext4 /dev/sdb1 rw\n\
             6 1 8:2 /ws/channels/abcd /workspace/elsewhere rw - ext4 /dev/sda2 rw\n\
             7 1 8:3 /ws/channels/abcd/data/my\\040dir /workspace/my\\040notes.data rw - ext4 /dev/sdb1 rw\n\
-            8 1 8:3 /ws /workspace/all rw - ext4 /dev/sdb1 rw\n";
+            8 1 8:3 /ws /workspace/all rw - ext4 /dev/sdb1 rw\n\
+            9 1 8:3 /ws/channels/abcd/copies/ada@gone//deleted /workspace/gone rw - ext4 /dev/sdb1 rw\n";
         assert_eq!(
             bound(table, &sources),
-            ["/workspace/team/target", "/workspace/team", "/workspace/team.git", "/workspace/my notes.data"].map(PathBuf::from),
-            "deepest first; another channel's (a name only beginning the same), another disk's, and a folder holding it \
-             whole are not its"
+            ["/workspace/team/target", "/workspace/team", "/workspace/team.git", "/workspace/my notes.data", "/workspace/gone"]
+                .map(PathBuf::from),
+            "deepest first, a folder removed while bound too; another channel's (a name only beginning the same), \
+             another disk's, and a folder holding it whole are not its"
         );
+        // The channel's own folder removed while bound: still its.
+        let gone = "1 0 0:50 / / rw - tmpfs tmpfs rw\n\
+            2 1 8:3 /ws/channels/abcd//deleted /workspace/team rw - ext4 /dev/sdb1 rw\n";
+        assert_eq!(bound(gone, &sources), [PathBuf::from("/workspace/team")]);
         assert_eq!(
             reachable(table, &sources),
             [PathBuf::from("/workspace/all/channels/abcd")],
@@ -496,8 +525,9 @@ mod tests {
     }
 
     /// A container of user and mount namespaces of its own, a channel's folder bound in it beside another's: the
-    /// channel's alone is taken away, the other's stays. (Only where user namespaces may be made: a sandbox that forbids
-    /// them, as some test runners are, has no containers to take anything from.)
+    /// channel's alone is taken away, the other's stays, and nothing at all while the process it is asked for has ended.
+    /// (Only where user namespaces may be made: a sandbox that forbids them, as some test runners are, has no containers
+    /// to take anything from. Where `POLYBIUS_REQUIRE_USERNS` is set, one that cannot be made fails the test.)
     #[tokio::test]
     async fn a_channels_folder_is_taken_away_from_a_live_container_and_nothing_else() {
         let base = std::env::temp_dir().join(format!("polybius-withdraw-live-{}", std::process::id()));
@@ -525,6 +555,10 @@ mod tests {
         let out = container.stdout.take().unwrap();
         let _ = tokio::io::AsyncReadExt::read_to_string(&mut tokio::io::AsyncReadExt::take(out, 6), &mut said).await;
         if said != "ready\n" {
+            assert!(
+                std::env::var_os("POLYBIUS_REQUIRE_USERNS").is_none(),
+                "No user namespace could be made here, yet POLYBIUS_REQUIRE_USERNS says one must be"
+            );
             eprintln!("No user namespace could be made here: nothing to take away");
             let _ = std::fs::remove_dir_all(&base);
             return;
@@ -533,6 +567,12 @@ mod tests {
         let held = Held::open(pid).unwrap();
         let table = || std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap();
         assert!(table().contains(&at("view")) && table().contains(&at("kept")));
+        // (Asked under its number with a pidfd of a process that has ended: told gone, its number never read.)
+        let mut ended = tokio::process::Command::new("true").spawn().unwrap();
+        let dead = Held::open(ended.id().unwrap()).unwrap();
+        ended.wait().await.unwrap();
+        assert_eq!(withdraw(dead.numbered(pid), vec![base.join("channel")]).await, Ok(0));
+        assert!(table().contains(&at("view")), "an ended process's number is never entered");
         assert_eq!(withdraw(held.clone(), vec![base.join("channel")]).await, Ok(1));
         assert!(!table().contains(&at("view")), "the channel's folder is gone from it");
         assert!(table().contains(&at("kept")), "the other's stays");
