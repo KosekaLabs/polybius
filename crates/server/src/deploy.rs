@@ -183,7 +183,7 @@ struct Record {
     /// `Installed::with_held`, `with_record`). A start puts back beside the ones in place only what this names (see
     /// `held_back`, `web_held_back`), and the record forgets it once nothing held there is left (see `held_gone`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    held: Option<u128>,
+    held_at: Option<u128>,
 }
 
 /// What a restart is for.
@@ -744,7 +744,7 @@ async fn run(
         placed: None,
         was: None,
         set_aside: staged.set_aside(),
-        held: Some(moment_of(&staged.held[0])),
+        held_at: Some(moment_of(&staged.held[0])),
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agents are done.");
     step(commit, words("Restarting"), started_at);
@@ -1401,8 +1401,8 @@ fn with_record<T>(
     let written = Record { placed, was: placed.map(|_| Box::new(replaced)), ..record.clone() };
     write_record(layout, &written).map_err(|e| format!("its record could not be written ({e})"))?;
     // (What `put` held aside, which it puts back as it fails, stays named should it not all go back: the next start
-    // puts it back. See `Record::held`.)
-    let back = Record { held: record.held.or(was.held), ..was };
+    // puts it back. See `Record::held_at`.)
+    let back = Record { held_at: record.held_at.or(was.held_at), ..was };
     put().map_err(|e| {
         if let Err(again) = write_record(layout, &back) {
             tracing::error!("The update's record could not be put back as it was: {again}");
@@ -1429,16 +1429,16 @@ fn written_to_disk(layout: &Layout, exe: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-/// The update's record no longer names where the ones before were held (see `Record::held`) once nothing held there is
+/// The update's record no longer names where the ones before were held (see `Record::held_at`) once nothing held there is
 /// left beside the program `exe` or the web client: all put back (by an undo, a failed swap or a start), or none held.
 fn held_gone(layout: &Layout, exe: &Path) {
     let record = read_record(layout);
-    let Some(moment) = record.held else { return };
+    let Some(moment) = record.held_at else { return };
     let places = [exe.to_owned(), web(layout)].map(|of| beside(&of, &format!(".held-{moment}")));
     if places.iter().any(|place| std::fs::symlink_metadata(place).is_ok()) {
         return;
     }
-    if let Err(e) = write_record(layout, &Record { held: None, ..record }) {
+    if let Err(e) = write_record(layout, &Record { held_at: None, ..record }) {
         tracing::warn!("The update's record could not be written again, nothing held being left: {e}");
     }
 }
@@ -1474,12 +1474,12 @@ fn record_follows(layout: &Layout, exe: &Path) -> Option<crate::rollback::Identi
 
 /// The update's record `record` as the program in place (`in_place`) needs it (see `record_follows`), and whether that
 /// is the record a swap replaced, which comes back. What a swap that stopped before anything went in place held goes
-/// with the versions of that record, which comes back naming where (see `Record::held`): the swap's, never an older one.
+/// with the versions of that record, which comes back naming where (see `Record::held_at`): the swap's, never an older one.
 fn following(record: Record, in_place: Option<crate::rollback::Identity>) -> (Record, bool) {
     let Some(placed) = record.placed else { return (record, false) };
-    let held = record.held;
+    let held = record.held_at;
     match record.was {
-        Some(was) if in_place != Some(placed) => (Record { held: held.or(was.held), ..*was }, true),
+        Some(was) if in_place != Some(placed) => (Record { held_at: held.or(was.held_at), ..*was }, true),
         _ => (Record { placed: None, was: None, ..record }, false),
     }
 }
@@ -1674,10 +1674,10 @@ impl Installed {
         Ok(())
     }
 
-    /// The record `back` an undo writes (see `undo`), naming where the ones before were held (see `Record::held`): the
+    /// The record `back` an undo writes (see `undo`), naming where the ones before were held (see `Record::held_at`): the
     /// undo puts them back beside the ones that ran, with which they go, and a start puts back what it left held.
     fn with_held(&self, back: Record) -> Record {
-        Record { held: Some(moment_of(&self.held[0])), ..back }
+        Record { held_at: Some(moment_of(&self.held[0])), ..back }
     }
 }
 
@@ -2370,7 +2370,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
             placed: None,
             was: None,
             set_aside: Vec::new(),
-            held: None,
+            held_at: None,
         };
         // The version before and its web client go back in place together, at the restart (the web client only if one
         // is kept: a version installed by hand may have none); what was put back goes back, should anything fail, and
@@ -2470,7 +2470,7 @@ fn recover_data_at(layout: &Layout, exe: Option<&Path>, by: crate::rollback::By)
 
 /// The program before, held aside by an update's swap that stopped before the program in place went beside it, or by
 /// one whose undo stopped before it put it back (see `hold_aside`), goes back beside it (`.old`) when none is there:
-/// the one held where the record names (see `Record::held`). One another update held (one that failed at start, say,
+/// the one held where the record names (see `Record::held_at`). One another update held (one that failed at start, say,
 /// which goes with a version the record no longer names) stays where it is, and that is said.
 fn held_back(layout: &Layout, exe: &Path) {
     let old = beside(exe, ".old");
@@ -2478,7 +2478,7 @@ fn held_back(layout: &Layout, exe: &Path) {
         return;
     }
     // (The record as the start keeps it, which `web_held_back` reads: see `record_follows`.)
-    let moment = following(read_record(layout), crate::rollback::Identity::of(exe)).0.held;
+    let moment = following(read_record(layout), crate::rollback::Identity::of(exe)).0.held_at;
     let holds: Vec<PathBuf> = held(exe).into_iter().filter(|place| place.is_file()).collect();
     let Some(hold) = holds.iter().find(|place| Some(moment_of(place)) == moment) else {
         if !holds.is_empty() {
@@ -2505,7 +2505,7 @@ fn held_back(layout: &Layout, exe: &Path) {
 /// The web client before, held aside by an update's swap that stopped before the one in place went beside it, or by
 /// one whose undo stopped before it put it back (see `hold_aside`), goes back beside the one in place (`.old`) once the
 /// start put that one right (see `web_follows`): the one held with the program before, where the record names (see
-/// `Record::held`), unless its stamp says it goes with another program than the one before (`previous`, if
+/// `Record::held_at`), unless its stamp says it goes with another program than the one before (`previous`, if
 /// known), or with the one in place (`commit`). It goes there when none is there, and also when the one there is
 /// stamped so (an undo that stopped as it exchanged the web clients, say, left there the one of the version that did
 /// not serve), which is set aside first (see `displaced`).
@@ -2523,7 +2523,7 @@ fn web_held_back(layout: &Layout, commit: Option<&str>, previous: Option<&str>) 
     if there && !not_before(&old) {
         return;
     }
-    let moment = read_record(layout).held;
+    let moment = read_record(layout).held_at;
     let ours = |place: &PathBuf| place.is_dir() && Some(moment_of(place)) == moment && !not_before(place);
     let Some(hold) = held(&web).into_iter().find(ours) else { return };
     let aside = displaced_place(&web);
@@ -2585,9 +2585,9 @@ fn recovered(record: &Record, restart: &Restart) -> Record {
         placed: None,
         was: None,
         // (What the update set aside stays, as after any update that did not go through: see `displaced`; and what it
-        // held, which no start puts back beside a version it does not go with: see `Record::held`.)
+        // held, which no start puts back beside a version it does not go with: see `Record::held_at`.)
         set_aside: Vec::new(),
-        held: None,
+        held_at: None,
     }
 }
 
@@ -3242,7 +3242,7 @@ pub fn started(state: &AppState) {
         return;
     };
     let set_aside = std::mem::take(&mut record.set_aside);
-    record.held = None;
+    record.held_at = None;
     if let Err(e) = write_record(&state.layout, &record) {
         tracing::warn!("Could not note that the restart is done: {e}");
     }
@@ -3949,7 +3949,7 @@ pub(crate) mod tests {
             placed: None,
             was: None,
             set_aside: Vec::new(),
-            held: None,
+            held_at: None,
         };
         write_record(&layout, &record).unwrap();
         (root, layout, exe)
@@ -4871,7 +4871,7 @@ pub(crate) mod tests {
         let moment = moment_of(&staging.held[0]);
         let done = staging.swap_in().unwrap();
         // (Its undo's record names where the ones before were held, which it puts back beside the ones that ran.)
-        assert_eq!(done.with_held(Record::default()).held, Some(moment));
+        assert_eq!(done.with_held(Record::default()).held_at, Some(moment));
         assert_eq!((reads(&exe), reads(&exe_old)), (Some("new binary".into()), Some("old binary".into())));
         assert_eq!((crate::rollback::Identity::of(&exe), crate::rollback::Identity::of(&exe_old)), (coming, before));
         assert_eq!((served_in(&site), served_in(&site_old)), (two.to_owned(), one.to_owned()));
@@ -5061,10 +5061,10 @@ pub(crate) mod tests {
             }
             not_beside_itself(&layout, &exe);
             let moment = moment_of(&held);
-            write_record(&layout, &Record { held: Some(moment + 1), ..Record::default() }).unwrap();
+            write_record(&layout, &Record { held_at: Some(moment + 1), ..Record::default() }).unwrap();
             held_back(&layout, &exe);
             assert!(held.exists() && !exe_old.exists(), "held by another update");
-            write_record(&layout, &Record { held: Some(moment), ..Record::default() }).unwrap();
+            write_record(&layout, &Record { held_at: Some(moment), ..Record::default() }).unwrap();
             held_back(&layout, &exe);
             assert!(!held.exists() && reads(&exe_old).as_deref() == Some("old binary"));
         }
@@ -5103,7 +5103,7 @@ pub(crate) mod tests {
         hold_aside(&exe, &held_exe).unwrap();
         hold_aside(&site, &held_web).unwrap();
         assert!(!exe_old.exists() && !site_old.exists());
-        write_record(&layout, &Record { held: Some(moment_of(&held_exe)), ..Record::default() }).unwrap();
+        write_record(&layout, &Record { held_at: Some(moment_of(&held_exe)), ..Record::default() }).unwrap();
         assert_eq!(recover_with(&layout, Some(&exe), Some(two), || std::io::Error::other("no restart in a test")), Ok(()));
         assert!(exe_old.exists() && page(&site_old).as_deref() == Some("before"));
         assert!(held(&exe).is_empty() && held(&site).is_empty());
@@ -5113,7 +5113,7 @@ pub(crate) mod tests {
             let [_, held_web] = hold_place(&exe, &site);
             hold_aside(&site, &held_web).unwrap();
             stamp(&held_web, stamped_for);
-            write_record(&layout, &Record { held: Some(moment_of(&held_web)), ..Record::default() }).unwrap();
+            write_record(&layout, &Record { held_at: Some(moment_of(&held_web)), ..Record::default() }).unwrap();
             web_held_back(&layout, Some(two), previous);
             assert_eq!((site_old.exists(), held_web.exists()), (back, !back), "stamped {stamped_for}, before {previous:?}");
             remove(&site_old).unwrap();
@@ -5127,7 +5127,7 @@ pub(crate) mod tests {
         let staging = staged();
         hold_aside(&exe, &staging.held[0]).unwrap();
         hold_aside(&site, &staging.held[1]).unwrap();
-        write_record(&layout, &Record { held: Some(moment_of(&staging.held[0])), ..Record::default() }).unwrap();
+        write_record(&layout, &Record { held_at: Some(moment_of(&staging.held[0])), ..Record::default() }).unwrap();
         swap_in(&exe_new, &exe).unwrap();
         held_back(&layout, &exe);
         web_follows(&layout, Some(two), None);
@@ -5152,11 +5152,11 @@ pub(crate) mod tests {
             marked(&held_web, "before");
             let other = beside(&site, &format!(".held-{}", moment_of(&held_web) + 1));
             marked(&other, "another's");
-            let update = Record { previous: Some(two.to_owned()), held: Some(moment_of(&held_web)), ..Record::default() };
+            let update = Record { previous: Some(two.to_owned()), held_at: Some(moment_of(&held_web)), ..Record::default() };
             let undo = Record {
                 previous: Some(one.to_owned()),
                 placed: crate::rollback::Identity::of(&exe),
-                held: update.held,
+                held_at: update.held_at,
                 was: Some(Box::new(update)),
                 ..Record::default()
             };
@@ -5175,9 +5175,9 @@ pub(crate) mod tests {
         // whose version did not start held, once the start put the version before back, with what it did not.)
         let named = |held: Option<u128>, placed, was: Option<u128>| Record {
             previous: Some(one.to_owned()),
-            held,
+            held_at: held,
             placed,
-            was: Some(Box::new(Record { previous: Some(two.to_owned()), held: was, ..Record::default() })),
+            was: Some(Box::new(Record { previous: Some(two.to_owned()), held_at: was, ..Record::default() })),
             ..Record::default()
         };
         for (record, kept) in [
@@ -5188,7 +5188,7 @@ pub(crate) mod tests {
             write_record(&layout, &record).unwrap();
             record_follows(&layout, &exe);
             let record = read_record(&layout);
-            assert_eq!((record.held, record.previous.as_deref(), record.was.is_none()), (kept.0, Some(kept.1), true));
+            assert_eq!((record.held_at, record.previous.as_deref(), record.was.is_none()), (kept.0, Some(kept.1), true));
         }
         write_record(&layout, &Record::default()).unwrap();
         let no_restart = || std::io::Error::other("no restart in a test");
@@ -5203,10 +5203,10 @@ pub(crate) mod tests {
         hold_aside(&exe, &held_exe).unwrap();
         hold_aside(&site, &held_web).unwrap();
         std::fs::write(&exe_new, "new binary").unwrap();
-        let undone = Record { previous: Some(one.to_owned()), held: Some(moment_of(&held_exe) - 1), ..Record::default() };
+        let undone = Record { previous: Some(one.to_owned()), held_at: Some(moment_of(&held_exe) - 1), ..Record::default() };
         let update = Record {
             previous: Some(two.to_owned()),
-            held: Some(moment_of(&held_exe)),
+            held_at: Some(moment_of(&held_exe)),
             placed: crate::rollback::Identity::of(&exe_new),
             was: Some(Box::new(undone)),
             ..Record::default()
@@ -5215,14 +5215,14 @@ pub(crate) mod tests {
         assert_eq!(recover_with(&layout, Some(&exe), Some(two), no_restart), Ok(()));
         assert_eq!((reads(&exe_old), page(&site_old)), (program_before.clone(), Some("before".into())));
         let record = read_record(&layout);
-        assert_eq!((record.previous.as_deref(), record.held), (Some(one), None));
+        assert_eq!((record.previous.as_deref(), record.held_at), (Some(one), None));
         // A swap that fails, the program before not put back as it fails (its rename failing too): the record written
         // back names where it is held, and the next start puts it back, then forgets it.
         let program = reads(&exe);
         let staging = staged();
         let held_exe = staging.held[0].clone();
         write_record(&layout, &Record { previous: Some(one.to_owned()), ..Record::default() }).unwrap();
-        let update = Record { previous: Some(two.to_owned()), held: Some(moment_of(&held_exe)), ..Record::default() };
+        let update = Record { previous: Some(two.to_owned()), held_at: Some(moment_of(&held_exe)), ..Record::default() };
         crate::rollback::tests::fail_once(&folder, "polybius");
         crate::rollback::tests::fail_after(&folder, "polybius.old", 1);
         assert!(with_record(&layout, &update, &exe_new, || staging.swap_in()).is_err());
@@ -5230,9 +5230,9 @@ pub(crate) mod tests {
         assert!(!exe_old.exists());
         assert_eq!((served_in(&site), page(&site_old)), (two.to_owned(), Some("before".into())));
         let record = read_record(&layout);
-        assert_eq!((record.previous.as_deref(), record.held), (Some(one), Some(moment_of(&held_exe))));
+        assert_eq!((record.previous.as_deref(), record.held_at), (Some(one), Some(moment_of(&held_exe))));
         assert_eq!(recover_with(&layout, Some(&exe), Some(two), no_restart), Ok(()));
-        assert_eq!((reads(&exe_old), read_record(&layout).held), (program_before, None));
+        assert_eq!((reads(&exe_old), read_record(&layout).held_at), (program_before, None));
         assert!(held(&exe).is_empty());
         write_record(&layout, &Record::default()).unwrap();
 
